@@ -1,0 +1,12 @@
+# behavior: a constrained newtype constructed through its module path refuses a value its constraint rejects, as through its imported name (#3852)
+# expect-stdout:
+#   2
+# expect-exit: 101
+
+import measures
+
+
+def main() -> None:
+    println(measures.Positive(2).0)
+    println(measures.Positive(0).0)
+    println("unreachable")

@@ -8,6 +8,7 @@ use crate::typechecker::ValidatedNewtypeCoercionMode;
 struct CheckedFieldIngress {
     slot: usize,
     owner: String,
+    owner_identity: CanonicalSymbolId,
     hook: CanonicalSymbolId,
     target: IncanType,
     constructor_label: String,
@@ -116,20 +117,13 @@ impl BodyBuilder<'_, '_> {
             self.type_info
                 .declarations
                 .newtype_construction
-                .get(&step.newtype_name)
-                .is_some_and(|facts| {
-                    facts.checked_constructor_identity.as_ref() == Some(*hook)
-                        && self
-                            .type_info
-                            .declarations
-                            .named_type_identities
-                            .get(&step.newtype_name)
-                            == Some(&wrapper.canonical)
-                })
+                .get(&wrapper.canonical)
+                .is_some_and(|facts| facts.checked_constructor_identity.as_ref() == Some(*hook))
         })?;
         Some(CheckedFieldIngress {
             slot,
             owner: wrapper.name.clone(),
+            owner_identity: wrapper.canonical.clone(),
             hook: hook.clone(),
             target,
             constructor_label: constructor.canonical.declaration_name.clone(),
@@ -161,6 +155,7 @@ impl BodyBuilder<'_, '_> {
                 checked = Some((
                     self.checked_newtype_hook_call(
                         &plan.owner,
+                        &plan.owner_identity,
                         plan.hook.clone(),
                         input,
                         &plan.target,

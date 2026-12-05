@@ -1,16 +1,13 @@
-# behavior: A Loaf publishes a method with a documented imported newtype return (#3841)
+# behavior: A Loaf publishes a method with a documented newtype return, and a caller uses its slot, method, and operator without importing the type (#3841, #3864)
 # expect-stdout:
 #   input.txt
 
-from std.fs import Path
 from pub::path_reader import Reader
 
 
-def path_text(path: Path) -> str:
-    """Read the text stored by the standard library's path type."""
-    return path.0
-
-
 def main() -> None:
-    """Read the path through the producer's public API."""
-    println(path_text(Reader(text="input.txt").path()))
+    """Use the members of the returned path through its declared type."""
+    reader = Reader(text="input.txt")
+    assert reader.path().name() == "input.txt"
+    assert (Reader(text="logs").path() / "input.txt").0 == "logs/input.txt"
+    println(reader.path().0)

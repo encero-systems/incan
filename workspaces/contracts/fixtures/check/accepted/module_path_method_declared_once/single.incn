@@ -1,0 +1,11 @@
+"""A value with one method."""
+
+
+pub model Single:
+    """A value whose `name` method is declared once."""
+
+    pub n: int = 0
+
+    pub def name(self) -> str:
+        """Its name."""
+        return "single"

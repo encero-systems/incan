@@ -356,7 +356,9 @@ pub(in crate::body_ir) fn collect_local_trait_implementations(
                 class.methods.as_slice(),
                 class.properties.as_slice(),
             ),
-            ast::Declaration::Newtype(newtype) if is_direct_replacement_checked_newtype(newtype, type_info) => {
+            ast::Declaration::Newtype(newtype)
+                if is_direct_replacement_checked_newtype(declaration.span, newtype, type_info) =>
+            {
                 (newtype.traits.as_slice(), newtype.methods.as_slice(), &[][..])
             }
             ast::Declaration::Enum(value) if is_direct_native_enum(value) => {

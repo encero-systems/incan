@@ -31,9 +31,7 @@ pub(super) fn write_type_name(
         Some(id) => f.write_str(style.collection_name(id)),
         None => {
             let name = match style {
-                TypeNameStyle::Diagnostic(identities) | TypeNameStyle::SourceDiagnostic(identities) => {
-                    diagnostic_nominal_name(name, identities)
-                }
+                TypeNameStyle::Diagnostic(names) | TypeNameStyle::SourceDiagnostic(names) => names.nominal(name),
                 _ => name,
             };
             write_nominal_name(f, name)
@@ -47,6 +45,28 @@ pub(crate) fn diagnostic_nominal_name<'a>(
     identities: &'a BTreeMap<String, CanonicalSymbolId>,
 ) -> &'a str {
     identities.get(name).map_or(name, |identity| &identity.declaration_name)
+}
+
+/// How a diagnostic names a nominal type: a provider-owned spelling for one private Loaf type key, when the caller
+/// gives one, and otherwise the declaration's name of a checked carrier. Both diagnostic styles name nominal types by
+/// this one rule; they differ only in how they spell built-in types.
+#[derive(Clone, Copy)]
+pub(super) struct DiagnosticNames<'a> {
+    identities: &'a BTreeMap<String, CanonicalSymbolId>,
+    provider_name: Option<(&'a str, &'a str)>,
+}
+
+impl<'a> DiagnosticNames<'a> {
+    /// The name a diagnostic gives the nominal type `name`.
+    fn nominal<'n>(self, name: &'n str) -> &'n str
+    where
+        'a: 'n,
+    {
+        match self.provider_name {
+            Some((key, declaration)) if key == name => declaration,
+            _ => diagnostic_nominal_name(name, self.identities),
+        }
+    }
 }
 
 /// Render canonical Incan source spellings directly from the borrowed semantic shape, without descriptor conversion.
@@ -63,9 +83,9 @@ pub(super) fn canonical_incan_type_name(ty: &ResolvedType) -> String {
 pub(super) enum TypeNameStyle<'a> {
     Source,
     Descriptor,
-    Diagnostic(&'a BTreeMap<String, CanonicalSymbolId>),
-    /// Source spellings, with checked carriers named by their declarations: a diagnostic that shows code to write.
-    SourceDiagnostic(&'a BTreeMap<String, CanonicalSymbolId>),
+    Diagnostic(DiagnosticNames<'a>),
+    /// Source spellings, with nominal types named as in `Diagnostic`: a diagnostic that shows code to write.
+    SourceDiagnostic(DiagnosticNames<'a>),
 }
 
 impl TypeNameStyle<'_> {
@@ -201,14 +221,18 @@ pub enum ResolvedType {
 }
 
 impl ResolvedType {
-    /// Borrow the checked type and the carrier identities for diagnostic rendering, including nested types.
+    /// Borrow a checked type and its carrier identities, with an optional provider-owned spelling for a nominal key.
     pub(crate) fn for_diagnostic<'a>(
         &'a self,
         identities: &'a BTreeMap<String, CanonicalSymbolId>,
+        provider_name: Option<(&'a str, &'a str)>,
     ) -> impl std::fmt::Display + 'a {
         DisplayType {
             ty: self,
-            style: TypeNameStyle::Diagnostic(identities),
+            style: TypeNameStyle::Diagnostic(DiagnosticNames {
+                identities,
+                provider_name,
+            }),
         }
     }
 
@@ -220,7 +244,10 @@ impl ResolvedType {
     ) -> impl std::fmt::Display + 'a {
         DisplayType {
             ty: self,
-            style: TypeNameStyle::SourceDiagnostic(identities),
+            style: TypeNameStyle::SourceDiagnostic(DiagnosticNames {
+                identities,
+                provider_name: None,
+            }),
         }
     }
 
@@ -507,8 +534,8 @@ impl std::fmt::Display for DisplayType<'_> {
             ResolvedType::RustPath(path) => {
                 f.write_str("rust::")?;
                 match self.style {
-                    TypeNameStyle::Diagnostic(identities) | TypeNameStyle::SourceDiagnostic(identities) => {
-                        write_rust_type_with_nominal_names(f, path, &|name| diagnostic_nominal_name(name, identities))
+                    TypeNameStyle::Diagnostic(names) | TypeNameStyle::SourceDiagnostic(names) => {
+                        write_rust_type_with_nominal_names(f, path, &|name| names.nominal(name))
                     }
                     _ => f.write_str(path),
                 }
