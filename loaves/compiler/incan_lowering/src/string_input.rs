@@ -66,6 +66,7 @@ pub fn synthetic_builder(program: ProgramContext, frame: SyntheticFrame) -> Buil
         source: String::new(),
         file: frame.file,
         line_starts: Vec::new(),
+        refusal_span: None,
         module_identity: frame.module_identity,
         callable_identity: None,
         loops: Vec::new(),

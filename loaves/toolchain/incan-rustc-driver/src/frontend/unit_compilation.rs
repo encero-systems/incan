@@ -175,6 +175,7 @@ impl CheckedUnit<'_> {
             self.overflow_checks,
             &self.source_path,
             &self.receipt,
+            &self.loaves,
             &mut published_unions,
             &linked_static_exports,
             self.native_products.take(),

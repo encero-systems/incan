@@ -13,8 +13,8 @@ mod miette;
 mod stable;
 
 pub use base::{
-    CompileError, DiagnosticRanges, DiagnosticRecipe, ErrorKind, RelatedDeclaration, RelatedSpan, format_error,
-    format_error_with_related_sources, print_error,
+    CompileError, DiagnosticRanges, DiagnosticRecipe, ErrorKind, RelatedDeclaration, RelatedSpan, SourceExcerpt,
+    format_error, format_error_with_excerpt, format_error_with_related_sources, print_error,
 };
 pub use catalog::{errors, lints};
 pub use miette::IncanDiagnostic;

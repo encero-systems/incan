@@ -408,7 +408,54 @@ pub fn format_error_with_related_sources<'a>(
     file_name: &str,
     source: &str,
     error: &CompileError,
+    source_for_origin: impl FnMut(&SymbolOrigin) -> Option<(&'a str, &'a str)>,
+) -> String {
+    format_error_at_sources(file_name, source, error, source_for_origin, None)
+}
+
+/// One external annotation, in its own source coordinate system.
+pub enum SourceExcerpt<'a> {
+    /// Checked offsets and available text from the same file.
+    Text {
+        /// Display name of the related file.
+        file: &'a str,
+        /// Exact authored text.
+        source: &'a str,
+        /// Checked byte range in that text.
+        span: Span,
+        /// Reader-facing role of the related location.
+        label: &'a str,
+    },
+    /// Recorded producer coordinates when the source itself is unavailable.
+    Coordinates {
+        /// Display name of the unavailable related file.
+        file: &'a str,
+        /// Recorded one-based line.
+        line: i64,
+        /// Recorded one-based column.
+        column: i64,
+        /// Reader-facing role of the related location.
+        label: &'a str,
+    },
+}
+
+/// Render a diagnostic with a related source place beside the checked use, using the same gutter as check.
+pub fn format_error_with_excerpt(
+    file_name: &str,
+    source: &str,
+    error: &CompileError,
+    excerpt: Option<SourceExcerpt<'_>>,
+) -> String {
+    format_error_at_sources(file_name, source, error, |_| None, excerpt)
+}
+
+/// Use the same heading, annotations and help for every diagnostic, including cross-file and coordinate-only sites.
+fn format_error_at_sources<'a>(
+    file_name: &str,
+    source: &str,
+    error: &CompileError,
     mut source_for_origin: impl FnMut(&SymbolOrigin) -> Option<(&'a str, &'a str)>,
+    excerpt: Option<SourceExcerpt<'_>>,
 ) -> String {
     let red = "\x1b[31m";
     let cyan = "\x1b[36m";
@@ -427,6 +474,36 @@ pub fn format_error_with_related_sources<'a>(
         "{bold}{kind_color}{heading}{reset}{bold}: {message}{reset}\n",
         message = crate::source_security::escape_bidirectional_controls(&error.message),
     );
+    if let Some(excerpt) = excerpt {
+        match excerpt {
+            SourceExcerpt::Text {
+                file,
+                source,
+                span,
+                label,
+            } => render_source_annotations(
+                &mut out,
+                file,
+                source,
+                &mut [SourceAnnotation {
+                    span,
+                    label: Some(label),
+                    style: SourceAnnotationStyle::Related,
+                }],
+                kind_color,
+                cyan,
+                reset,
+            ),
+            SourceExcerpt::Coordinates {
+                file,
+                line,
+                column,
+                label,
+            } => {
+                out.push_str(&format!("  {cyan}-->{reset} {file}:{line}:{column}: {label}\n"));
+            }
+        }
+    }
     let mut unresolved = Vec::new();
     for related in error.related_declarations() {
         match source_for_origin(&related.identity.origin) {
