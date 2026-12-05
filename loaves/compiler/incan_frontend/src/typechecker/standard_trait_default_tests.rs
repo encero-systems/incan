@@ -76,3 +76,40 @@ fn absent_standard_trait_method_preserves_checked_nominal_scope() -> Result<(), 
     assert!(consumer.trait_method_info_resolved(equality, "__eq__", span).is_some());
     Ok(())
 }
+
+/// In a standard-library trait default, a call on `self` of a method the trait declares, magic or not, is typed by that
+/// declaration, and so is a name bound from its result, as in a program's trait (#3894).
+#[test]
+fn standard_trait_default_calls_on_self_are_typed_by_the_declaration() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "pub trait Source[T]:\n    def __next__(mut self) -> Option[T]: ...\n\n    def first(mut self) -> Option[T]:\n        match self.__next__():\n            Some(item) => return Some(item)\n            None => return None\n\n    def fold[U](mut self, init: U, f: (U, T) -> U) -> U:\n        mut acc = init\n        while true:\n            match self.__next__():\n                Some(item) =>\n                    acc = f(acc, item)\n                None => return acc\n\n    def reduce[U](mut self, init: U, f: (U, T) -> U) -> U:\n        return self.fold(init, f)\n";
+    let parsed = program(source)?;
+    let mut checker = TypeChecker::new();
+    checker.set_current_module_path(Some(vec!["std".to_string(), "probe".to_string()]));
+    let checked = checker.check_test_program(&parsed);
+    assert!(checked.is_ok(), "standard trait default refused: {checked:?}");
+    let mut spans = Vec::new();
+    for expression in ["self.__next__()", "self.fold(init, f)"] {
+        spans.extend(
+            source
+                .match_indices(expression)
+                .map(|(start, _)| (start, start + expression.len())),
+        );
+    }
+    for (context, offset) in [
+        ("return Some(item)", "return Some(".len()),
+        ("f(acc, item)", "f(acc, ".len()),
+    ] {
+        let start = source.find(context).ok_or("the item read")? + offset;
+        spans.push((start, start + "item".len()));
+    }
+    assert_eq!(spans.len(), 5);
+    for (start, end) in spans {
+        let recorded = checker.type_info.expr_type(crate::ast::Span::new(start, end));
+        assert!(
+            recorded.is_some_and(|ty| !matches!(ty, super::ResolvedType::Unknown)),
+            "`{}` is typed: {recorded:?}",
+            &source[start..end]
+        );
+    }
+    Ok(())
+}

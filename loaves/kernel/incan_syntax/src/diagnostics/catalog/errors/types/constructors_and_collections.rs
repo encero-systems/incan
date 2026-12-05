@@ -252,21 +252,22 @@ pub fn index_value_type_mismatch(expected: &str, found: &str, span: Span) -> Com
     ))
 }
 
-/// Report that `list.append(value)` needs a cloneable element type because its argument reads a place.
+/// Report that `list.append(value)` needs a cloneable element type because the body cannot give its argument up.
 ///
-/// An argument that reads a name, field or element, or builds a value from one whose type is not `Clone`, leaves the
-/// list holding a copy so the place stays usable. A new value built only from call results, constructors, literals and
-/// `Copy` or `Clone` parts moves into the list and is never reported (#1821).
+/// The list keeps the value it is given. A new value built only from call results, constructors, literals and `Copy`
+/// or `Clone` parts moves into it, and so does a binding the body owns and does not use again. A binding the body
+/// still uses, a field, an element or an input it only reads leaves the list holding a copy so the place stays usable
+/// (#1821, #3894).
 pub fn list_append_requires_clone(elem_type: &str, span: Span) -> CompileError {
     CompileError::type_error(
         format!("List.append requires element type '{}' to be Clone", elem_type),
         span,
     )
     .with_note(
-        "List.append copies a value that reads a name, field or element, or is built from one, so the original stays usable",
+        "List.append copies a value the body still uses, a field, an element or an input it only reads, so the original stays usable",
     )
     .with_hint(
-        "Add @derive(Clone) to the element type, append a Copy type, or append a value built only from call results, constructors and literals",
+        "Add @derive(Clone) to the element type, append a Copy type, or append a new value or a binding the body does not use again",
     )
 }
 

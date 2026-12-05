@@ -8,6 +8,7 @@ use incan_lang::lang::types::ownership::{self, OwnershipMode};
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOrigin};
 
 mod admission;
+pub(in crate::typechecker) mod appended_values;
 mod builtins;
 mod checked;
 mod copy;

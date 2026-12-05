@@ -1,0 +1,15 @@
+# behavior: list.append of a field copies it out of the value the body keeps, so a type without Clone is refused (#3894)
+# expect-diagnostic: INCAN-T0001
+
+model Slot[T]:
+    value: Option[T]
+
+
+trait Source[T]:
+    def __next__(mut self) -> Option[T]: ...
+
+    def from_field(mut self) -> list[Option[T]]:
+        mut polls: list[Option[T]] = []
+        slot = Slot(value=self.__next__())
+        polls.append(slot.value)
+        return polls

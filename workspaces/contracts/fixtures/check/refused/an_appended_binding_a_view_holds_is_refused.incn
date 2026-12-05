@@ -1,0 +1,13 @@
+# behavior: list.append of a binding the body keeps a view of copies it, so a type without Clone is refused: the view may outlive the append (#3894)
+# expect-diagnostic: INCAN-T0001
+
+trait Source[T]:
+    def __next__(mut self) -> Option[T]: ...
+
+    def viewed(mut self) -> list[Option[T]]:
+        mut polls: list[Option[T]] = []
+        polled = self.__next__()
+        view: Borrowed[Option[T]] = polled
+        polls.append(polled)
+        println(len([view]))
+        return polls

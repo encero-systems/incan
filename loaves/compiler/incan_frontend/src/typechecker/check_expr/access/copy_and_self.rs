@@ -122,9 +122,10 @@ impl TypeChecker {
     /// every argument, and a method call's receiver, is itself a new value by this rule or has a `Copy` or `Clone`
     /// type: `spawn(work(n))` qualifies, while `Some(handle)`, `maybe.unwrap()` and `holder.get()` over a place whose
     /// type is not `Clone` do not, since building them would move or copy out of that place. A name, a field, an
-    /// element, `self` and every other shape read a place the program may use again; the checker does not decide
-    /// whether a read is the place's last use, so those are never new values. Parentheses and `?` yield the value of
-    /// the expression they wrap. The call's own callee is not a part of the value and is not inspected.
+    /// element, `self` and every other shape read a place the program may use again, so those are never new values;
+    /// whether an appended local binding is given up there is decided when its body ends (`appended_values`).
+    /// Parentheses and `?` yield the value of the expression they wrap. The call's own callee is not a part of the
+    /// value and is not inspected.
     pub(super) fn is_fresh_value(&self, expr: &Spanned<Expr>) -> bool {
         let arguments_are_fresh_or_copyable = |args: &[CallArg]| {
             args.iter().all(|arg| match arg {

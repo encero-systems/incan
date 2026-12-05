@@ -1,0 +1,9 @@
+# behavior: a `mut self` method that a type parameter's bound declares is refused through a shared borrow of the parameter, however many borrows deep (#3892)
+# expect-diagnostic: INCAN-T0001
+
+trait Gauge:
+    def bump(mut self) -> int: ...
+
+
+def raise_level[I with Gauge](counter: Borrowed[BorrowedMut[I]]) -> int:
+    return counter.bump()
