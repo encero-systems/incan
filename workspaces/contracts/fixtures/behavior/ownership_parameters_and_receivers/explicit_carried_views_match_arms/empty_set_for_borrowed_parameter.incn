@@ -1,0 +1,12 @@
+# behavior: An empty set passed to a borrowed parameter takes its element type from that parameter (#3783)
+# expect-stdout:
+#   0
+
+def count(items: Borrowed[set[str]]) -> int:
+    """How many items there are."""
+    return len(items)
+
+
+pub def main() -> None:
+    """Pass an empty set to a borrowed parameter."""
+    println(count(set()))
