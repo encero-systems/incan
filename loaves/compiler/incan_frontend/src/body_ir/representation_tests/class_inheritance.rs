@@ -99,5 +99,19 @@ fn class_receiver_publication_preserves_the_compiled_declaration() -> Result<(),
         return Err("missing governed receiver section".into());
     };
     assert!(bundle.bodies.iter().any(|body| body.name == "adjusted"));
+    assert!(
+        receivers
+            .index()
+            .implementation
+            .keys()
+            .any(|identity| identity.declaration_name == "add_offset")
+    );
+    assert!(
+        visible
+            .index()
+            .implementation
+            .keys()
+            .all(|identity| identity.declaration_name != "add_offset")
+    );
     Ok(())
 }
