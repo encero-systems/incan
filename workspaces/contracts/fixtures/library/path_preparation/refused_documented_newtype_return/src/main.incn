@@ -1,0 +1,11 @@
+# behavior: A Loaf refuses a return docstring that names the wrong checked newtype (#3841)
+# expect-stderr-contains:
+#   API docstring drift for `path`: documented return type `str` does not match checked return type `Path`
+# expect-exit: 1
+
+from pub::path_reader import Reader
+
+
+def main() -> None:
+    """Read the path through the producer's public API."""
+    println(Reader(text="input.txt").path().0)

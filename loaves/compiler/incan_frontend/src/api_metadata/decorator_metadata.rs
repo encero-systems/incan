@@ -24,9 +24,7 @@ pub(super) fn decorators_metadata(
                     .node
                     .type_args
                     .iter()
-                    .map(|type_arg| {
-                        type_ref_from_resolved(&crate::symbols::resolve_type(&type_arg.node, &checker.symbols))
-                    })
+                    .map(|type_arg| type_ref_from_resolved(&checker.resolve_known_annotation(&type_arg.node)))
                     .collect(),
                 args: decorator
                     .node
@@ -53,7 +51,7 @@ pub(super) fn decorator_arg_metadata(arg: &DecoratorArg, checker: &TypeChecker) 
         DecoratorArg::Named(name, DecoratorArgValue::Type(ty)) => DecoratorArgMetadata::Named {
             name: name.clone(),
             value: DecoratorValue::Type {
-                ty: type_ref_from_resolved(&crate::symbols::resolve_type(&ty.node, &checker.symbols)),
+                ty: type_ref_from_resolved(&checker.resolve_known_annotation(&ty.node)),
             },
         },
     }
@@ -125,9 +123,7 @@ pub(super) fn decorator_expr_value(expr: &Spanned<Expr>, checker: &TypeChecker) 
                 callee: path,
                 type_args: type_args
                     .iter()
-                    .map(|type_arg| {
-                        type_ref_from_resolved(&crate::symbols::resolve_type(&type_arg.node, &checker.symbols))
-                    })
+                    .map(|type_arg| type_ref_from_resolved(&checker.resolve_known_annotation(&type_arg.node)))
                     .collect(),
                 args: args
                     .iter()

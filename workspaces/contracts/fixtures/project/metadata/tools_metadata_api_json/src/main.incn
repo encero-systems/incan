@@ -1,4 +1,4 @@
-# behavior: `incan tools metadata api PATH` prints the checked public API of a source as 0.5.1's versioned document of modules and their typed declarations, now at schema version 2 (#3142).
+# behavior: API JSON names checked module-qualified types in function signatures, aliases, constants, and fields (#3863)
 # cli-commands:
 #   tools metadata api src/main.incn
 # expect-stdout-contains:
@@ -11,6 +11,11 @@
 #             "is_async": false,
 #             "kind": "function",
 #             "name": "add",
+#             "name": "open_path",
+#             "name": "CandidatePath",
+#             "name": "FALLBACK",
+#                   "name": "Path"
+#                     "name": "Path"
 #         "module_path": [
 #     "schema_version": 2
 # expect-stderr:
@@ -18,7 +23,17 @@
 
 """A small module for metadata."""
 
+import std.fs as fs
+
 pub const LIMIT: int = 3
+
+pub const FALLBACK: Option[fs.Path] = None
+
+pub type CandidatePath = fs.Path
+
+pub def open_path(value: fs.Path) -> fs.Path:
+    """Return a path."""
+    return value
 
 
 pub model Point:
@@ -26,6 +41,16 @@ pub model Point:
 
     pub x: int
     pub y: int = 0
+
+
+pub model Reader:
+    """Keep the caller's path."""
+
+    pub path: fs.Path
+
+    pub def read(self, path: fs.Path) -> fs.Path:
+        """Return the caller's path."""
+        return path
 
 
 pub def add(a: int, b: int = 2) -> int:
