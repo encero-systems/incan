@@ -1,0 +1,19 @@
+# behavior: a compiled path dependency exposes a generic trait method through its declaring trait and an inheriting trait (#4037)
+# expect-stdout:
+#   7
+#   9
+
+from pub::widgets import Catalog, OrderedCatalog, Parcel
+
+
+def first(catalog: Catalog[int]) -> int:
+    return catalog.item()
+
+
+def ordered(catalog: OrderedCatalog[int]) -> OrderedCatalog[int]:
+    return catalog.ordered()
+
+
+def main() -> None:
+    println(first(Parcel(value=7)))
+    println(ordered(Parcel(value=9)).item())

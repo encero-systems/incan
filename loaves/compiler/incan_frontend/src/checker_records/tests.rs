@@ -182,12 +182,12 @@ fn program_owner_publishes_exact_package_declaration_read() -> Result<(), Box<dy
     Ok(())
 }
 
-/// Public-package fields with the same spelling retain the selected model in each dependency identity.
+/// Public-package members retain the selected model, including fields bound through a module-qualified constructor.
 #[test]
 fn public_package_member_reads_keep_their_selected_nominal() -> Result<(), Box<dyn std::error::Error>> {
-    let provider = "pub model First:\n    pub pin: Option[int] = None\n\n    pub def message(self) -> str:\n        return \"first\"\n\npub model Second:\n    pub pin: Option[int] = None\n\n    pub def message(self) -> str:\n        return \"second\"\n";
+    let provider = "pub model First:\n    pub pin: Option[int] = None\n\n    pub def message(self) -> str:\n        return \"first\"\n\npub model Second:\n    pub pin: Option[int] = None\n\n    pub def message(self) -> str:\n        return \"second\"\n\npub model Constructed:\n    pub pin: int\n";
     let (loaves, _directory) = provider_index(provider)?;
-    let source = "from pub::provider import First, Second\n\ndef first(value: First) -> Option[int]:\n    return value.pin\n\ndef second(value: Second) -> Option[int]:\n    return value.pin\n\ndef first_message(value: First) -> str:\n    return value.message()\n\ndef second_message(value: Second) -> str:\n    return value.message()\n";
+    let source = "from pub::provider import First, Second\nimport pub::provider as dep\n\ndef first(value: First) -> Option[int]:\n    return value.pin\n\ndef second(value: Second) -> Option[int]:\n    return value.pin\n\ndef first_message(value: First) -> str:\n    return value.message()\n\ndef second_message(value: Second) -> str:\n    return value.message()\n\ndef construct() -> None:\n    _value = dep.Constructed(pin=1)\n";
     let consumer = program(source)?;
     let mut checker = TypeChecker::new();
     checker.set_current_module_path(Some(vec!["main".into()]));
@@ -210,12 +210,51 @@ fn public_package_member_reads_keep_their_selected_nominal() -> Result<(), Box<d
     assert_eq!(
         reads,
         vec![
+            "member/field:pub::provider::lib::pin#in(model:pub::provider::lib::Constructed)[0]",
             "member/field:pub::provider::lib::pin#in(model:pub::provider::lib::First)[0]",
             "member/field:pub::provider::lib::pin#in(model:pub::provider::lib::Second)[0]",
             "member/method:pub::provider::lib::message#in(model:pub::provider::lib::First)[0]",
             "member/method:pub::provider::lib::message#in(model:pub::provider::lib::Second)[0]",
         ]
     );
+    Ok(())
+}
+
+/// Direct and inherited calls publish the same declaring trait for a compiled generic method.
+#[test]
+fn public_generic_trait_methods_keep_their_declaring_trait() -> Result<(), Box<dyn std::error::Error>> {
+    let provider = "pub trait Catalog[T with Clone]:\n    def item(self) -> T\n\npub trait OrderedCatalog[T with Clone] with Catalog[T]:\n    def ordered(self) -> Self\n";
+    let (loaves, _directory) = provider_index(provider)?;
+    let consumer = program(
+        "from pub::provider import Catalog, OrderedCatalog\n\ndef direct(catalog: Catalog[int]) -> int:\n    return catalog.item()\n\ndef inherited(catalog: OrderedCatalog[int]) -> int:\n    return catalog.item()\n",
+    )?;
+    let module = vec!["main".into()];
+    let mut checker = TypeChecker::new();
+    checker.set_current_module_path(Some(module.clone()));
+    checker.set_loaves(loaves);
+    checker
+        .check_test_program(&consumer)
+        .map_err(|errors| format!("{errors:?}"))?;
+
+    let facts = checker.type_info().semantic_fact_store(&module);
+    let contexts = stable_dependency_contexts(&facts);
+    let references = checker
+        .type_info()
+        .references
+        .resolved_identities
+        .values()
+        .filter(|identity| identity.declaration_name == "item")
+        .collect::<Vec<_>>();
+    assert_eq!(references.len(), 2);
+    for member in references {
+        assert_eq!(
+            checker
+                .stable_dependency_identity_with_context(member, contexts.get(member))
+                .map(|stable| stable.render_compact())
+                .as_deref(),
+            Some("member/method:pub::provider::lib::item#in(trait:pub::provider::lib::Catalog)[0]")
+        );
+    }
     Ok(())
 }
 
