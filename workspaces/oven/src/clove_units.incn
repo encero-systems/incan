@@ -234,7 +234,7 @@ pub def entry_applies(entry: CCompile) -> Result[bool, str]:
                     return evaluate_cfg(tokens, flags, values)
 
 
-def expanded(name: str, root: str, pattern: str) -> Result[list[str], str]:
+pub def expanded(name: str, root: str, pattern: str) -> Result[list[str], str]:
     """One authored source or one-directory glob, as the exact Loaf-relative files it names."""
     parts = pattern.split("/")
     leaf = parts[-1]

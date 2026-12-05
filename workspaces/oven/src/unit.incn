@@ -13,6 +13,7 @@ from c_interop_target import CAbiTargetSelection, select_interop_target, selecte
 from features import ActiveGraph, FeatureRequest, resolve_features
 from home import StandardPackage, dependency_artifact_dir, standard_artifact_dir, standard_packages
 from intake import LocalIntake, LocalProject, ManifestReader, intake, source_root_of
+from workspace_inheritance import stands_alone
 from loaf_local_graph import LocalFacet, root_purpose
 from rust::std::rc import Rc
 from observation import SourceReading
@@ -236,10 +237,13 @@ def optional_text(value: Option[str]) -> JsonValue:
 pub def project_root_of(source: Path) -> Option[Path]:
     """
     The nearest directory at or above `source`'s directory that holds a `loaf.toml`. Discovery stops at a directory
-    that holds only the retired `incan.toml`; `discovered_project` reports that stop.
+    that holds only the retired `incan.toml`; `discovered_project` reports that stop. A file in a virtual workspace's
+    tree that lies in none of its members has no project: it stands alone (`stands_alone`).
     """
     for manifest in manifest_candidates(source):
         if manifest.is_file():
+            if stands_alone(source, manifest.parent()):
+                return None
             return Some(manifest.parent())
         if retired_manifest(manifest.parent()) is not None:
             return None
@@ -247,9 +251,14 @@ pub def project_root_of(source: Path) -> Option[Path]:
 
 
 pub def discovered_project(source: Path) -> Result[Option[Path], str]:
-    """The project `source` belongs to, refusing a directory on the way that holds `incan.toml` and no `loaf.toml`."""
+    """
+    The project `source` belongs to, refusing a directory on the way that holds `incan.toml` and no `loaf.toml`. A file
+    in a virtual workspace's tree that lies in none of its members belongs to none (`stands_alone`).
+    """
     for manifest in manifest_candidates(source):
         if manifest.is_file():
+            if stands_alone(source, manifest.parent()):
+                return Ok(None)
             return Ok(Some(manifest.parent()))
         match retired_refusal(manifest.parent()):
             Some(reason) => return Err(reason)

@@ -1,0 +1,104 @@
+"""
+A file in a virtual workspace's tree that lies in none of its members stands alone, as a project of its own there that
+is no member already does. A file inside a member, or under a root that is itself a project, still belongs to it, and
+a command at the virtual root still runs over its members.
+"""
+
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.environ import get_or
+from std.fs import Path
+from files import make_directory, write
+from scratch import scratch_directory
+from unit import discovered_project, project_root_of
+from lowering_record_fixtures import stop_example_engine
+from pub::incan_platform.error_text import io_result
+
+
+pub def test_a_loose_file_in_no_member_stands_alone() -> Result[None, str]:
+    """A loose file under a virtual workspace in none of its members has no project, and runs on its own."""
+    scratch = scratch_directory()?
+    root = virtual_workspace(scratch.path().joinpath("workspace"))?
+    loose = root.joinpath("loose/hello.incn")
+    write_program(loose, "println(\"loose\")")?
+    if let Some(found) = project_root_of(loose):
+        return Err(f"a loose file in no member belongs to {found.0}")
+    if let Some(found) = discovered_project(loose)?:
+        return Err(f"discovery placed a loose file in no member in {found.0}")
+    outcome = run(Command.new(binary()).arg("run").arg(loose.0), scratch.path())?
+    assert outcome == "loose\n", f"the loose file printed {outcome}"
+    # It gets nothing from the workspace: a member's Loaf it imports is a dependency it does not declare.
+    uses = root.joinpath("loose/uses.incn")
+    write(uses, "from pub::a import shout\n\n\ndef main() -> None:\n    println(shout())\n")?
+    match run(Command.new(binary()).arg("run").arg(uses.0), scratch.path()):
+        Ok(printed) => return Err(f"a loose file used a member's Loaf it does not declare: {printed}")
+        Err(refusal) =>
+            assert "Unknown `pub::` library `a`" in refusal, f"the refusal does not name the dependency: {refusal}"
+    stop_example_engine(binary(), scratch.path().joinpath("bakery"))?
+    return Ok(None)
+
+
+pub def test_a_file_inside_a_member_or_a_project_root_still_belongs_to_it() -> Result[None, str]:
+    """A file inside a member's directory belongs to that member; under a root that is itself a project, to it."""
+    scratch = scratch_directory()?
+    root = virtual_workspace(scratch.path().joinpath("workspace"))?
+    inside = root.joinpath("a/tools/helper.incn")
+    write_program(inside, "println(\"inside\")")?
+    match project_root_of(inside):
+        Some(found) => assert found.0 == root.joinpath("a").0, f"a file inside member a belongs to {found.0}"
+        None => return Err("a file inside a member stands alone")
+    rooted = scratch.path().joinpath("rooted")
+    make_directory(rooted)?
+    write(rooted.joinpath("loaf.toml"), project_manifest("rooted") + "[workspace]\nmembers = [\"a\"]\n")?
+    under = rooted.joinpath("tools/helper.incn")
+    write_program(under, "println(\"under\")")?
+    match project_root_of(under):
+        Some(found) => assert found.0 == rooted.0, f"a file under a project root belongs to {found.0}"
+        None => return Err("a file under a root that is itself a project stands alone")
+    return Ok(None)
+
+
+pub def test_a_command_at_the_virtual_root_runs_over_its_members() -> Result[None, str]:
+    """At the virtual root itself, a command still runs over the workspace's members, as before."""
+    scratch = scratch_directory()?
+    root = virtual_workspace(scratch.path().joinpath("workspace"))?
+    outcome = run(Command.new(binary()).arg("run").current_dir(root.0), scratch.path())?
+    over_members = "workspace member a" in outcome and outcome.endswith("member\n")
+    assert over_members, f"a run at the virtual root printed {outcome}"
+    stop_example_engine(binary(), scratch.path().joinpath("bakery"))?
+    return Ok(None)
+
+
+def virtual_workspace(root: Path) -> Result[Path, str]:
+    """A virtual workspace with one member, `a`, whose program prints `member`."""
+    make_directory(root)?
+    write(root.joinpath("loaf.toml"), "[workspace]\nmembers = [\"a\"]\n")?
+    write_program(root.joinpath("a/src/main.incn"), "println(\"member\")")?
+    write(root.joinpath("a/loaf.toml"), project_manifest("a"))?
+    return Ok(io_result(root.resolve())?)
+
+
+def project_manifest(name: str) -> str:
+    """A project's manifest whose script is `src/main.incn`."""
+    return f"[project]\nname = \"{name}\"\nversion = \"0.1.0\"\n[project.scripts]\nmain = \"src/main.incn\"\n"
+
+
+def write_program(path: Path, statement: str) -> Result[None, str]:
+    """A program at `path` whose `main` runs one statement."""
+    make_directory(path.parent())?
+    return write(path, f"def main() -> None:\n    {statement}\n")
+
+
+def binary() -> str:
+    """The Oven these tests run: the engine under test, or the installed one."""
+    return get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+
+
+def run(mut command: Command, scratch: Path) -> Result[str, str]:
+    """Run `command` with a Bakery of the test's own; what it printed, or its refusal."""
+    command.env("INCAN_BAKERY", scratch.joinpath("bakery").0).env_remove("INCAN_ENGINE_TRACE")
+    outcome = command.output().map_err((error) => str(error))?
+    printed = str(from_utf8(outcome.stdout).map_err((error) => str(error))?)
+    if not outcome.status.success():
+        return Err(f"{printed}{str(from_utf8(outcome.stderr).map_err((error) => str(error))?)}")
+    return Ok(printed)

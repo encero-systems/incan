@@ -328,6 +328,8 @@ def test_invocations_follow_the_declared_order_and_package_ownership() -> Result
     assert oven_b.joinpath("src/test_alpha.incn").is_file()
     assert oven_a.joinpath("tests/fixture.txt").is_file()
     assert oven_a.parent().parent().joinpath("workbench/app/loaf.toml").is_file()
+    copy_workspace = read(oven_a.parent().parent().joinpath("loaf.toml"))?
+    assert copy_workspace == "[workspace]\nmembers = [\"workspaces/oven\", \"loaves/group_b/loaf_a\"]\n", copy_workspace
     assert oven_a.parent().parent().joinpath("loaves").is_symlink()
     for oven in [oven_a, oven_b]:
         contracts_projects = oven.parent().joinpath("contracts/fixtures/project")
@@ -894,7 +896,11 @@ def live_pids(wanted: list[int]) -> Result[list[int], str]:
 
 
 def fixture(root: Path) -> Result[None, str]:
-    """A checkout with Oven units, Loaf tests, hidden and excluded entries, and the record contract sources."""
+    """
+    A checkout with Oven units, Loaf tests, hidden and excluded entries, the record contract sources, and the root
+    workspace manifest a copy of Oven reads its members from.
+    """
+    write(root, "loaf.toml", "[workspace]\nmembers = [\"workspaces/oven\", \"loaves/group_b/loaf_a\"]\n")?
     write(root, "workspaces/oven/loaf.toml", "[project]\nname = \"oven\"\nversion = \"0.1.0\"\n")?
     write(root, "workspaces/oven/src/test_beta.incn", "")?
     write(root, "workspaces/oven/src/test_alpha.incn", "")?
