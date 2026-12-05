@@ -38,11 +38,31 @@ pub(super) fn project_receivers(
     candidates: &BTreeSet<CanonicalSymbolId>,
     unrepresentable: &BTreeSet<CanonicalSymbolId>,
 ) -> BTreeMap<CanonicalSymbolId, AdmittedDeclaration> {
+    let parents: BTreeMap<_, _> = modules
+        .iter()
+        .flat_map(|module| &module.nominal_declarations)
+        .filter(|layout| layout.canonical.kind == SemanticSourceTargetKind::Class)
+        .map(|layout| {
+            (
+                &layout.canonical,
+                layout.class_inheritance.as_ref().map(|edge| &edge.parent),
+            )
+        })
+        .collect();
+    let mut reachable = BTreeSet::new();
+    for mut owner in public.iter().filter(|identity| parents.contains_key(identity)) {
+        while reachable.insert(owner) {
+            let Some(parent) = parents.get(owner).copied().flatten() else {
+                break;
+            };
+            owner = parent;
+        }
+    }
     let mut admitted = BTreeMap::new();
     for module in modules {
         let native_callables = module.loaf_callables.iter().collect::<Vec<_>>();
         for owner in &module.nominal_declarations {
-            if owner.canonical.kind != SemanticSourceTargetKind::Class || !public.contains(&owner.canonical) {
+            if !reachable.contains(&owner.canonical) {
                 continue;
             }
             let mut collected = ClassReceiverBodies {

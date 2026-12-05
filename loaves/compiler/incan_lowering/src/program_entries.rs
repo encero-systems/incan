@@ -996,8 +996,8 @@ fn test_return_type(ty: &PlanType, enums: &[EnumDeclaration]) -> bool {
 
 /// Export every body and type a Loaf compiles at its crate root, under the encoding of its canonical identity.
 ///
-/// A body emitted in several frames under one identity has no single item, so none is exported for it. A generic
-/// body emits no item. Generic nominal exports name their retained templates.
+/// A checked inherited receiver has its own compiled ABI identity. Other bodies emitted in several frames under
+/// one identity have no single item. Generic nominal exports name their retained templates.
 pub fn loaf_exports(
     context: &BodyIrModule,
     emitted: &[usize],
@@ -1007,12 +1007,26 @@ pub fn loaf_exports(
 ) -> Vec<PlanExport> {
     let mut exports: Vec<PlanExport> = Vec::new();
     let mut ambiguous: Vec<String> = Vec::new();
+    let derived_receivers: std::collections::BTreeMap<_, _> = context
+        .nominal_declarations
+        .iter()
+        .filter(|owner| owner.class_inheritance.is_some() && owner.type_parameters.is_empty())
+        .map(|owner| (owner.name.as_str(), owner))
+        .collect();
     for position in emitted {
         let body = &context.bodies[*position];
         if let Some(identity) = &body.canonical
             && is_package_identity(identity)
         {
-            let name = encode_incan_symbol_identity(identity);
+            let receiver = body.locals.first().and_then(|local| match (&local.origin, &local.ty) {
+                (incan_semantics_core::body_ir::LocalOrigin::Receiver { .. }, IncanType::Named(name)) => {
+                    derived_receivers.get(name.as_str())
+                }
+                _ => None,
+            });
+            let derived = receiver
+                .map(|owner| incan_semantics_core::body_ir::class_callable_identity(&owner.canonical, identity));
+            let name = encode_incan_symbol_identity(derived.as_ref().unwrap_or(identity));
             if exports.iter().any(|export| export.name == name) {
                 ambiguous.push(name);
             } else {

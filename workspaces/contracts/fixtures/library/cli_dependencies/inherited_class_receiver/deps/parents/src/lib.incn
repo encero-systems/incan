@@ -12,3 +12,10 @@ pub class Parent:
 
     pub def read(self) -> int:
         return self.reported
+
+
+pub class Middle extends Parent:
+    pub tag: int
+
+    pub def hook(self) -> int:
+        return self.value + self.tag

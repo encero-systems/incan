@@ -18,6 +18,51 @@ pub(super) struct SelectedReceivers {
     pub verified_bytes: u64,
 }
 
+/// Follow the parent identities in the ordinary checked layouts before opening any governed receiver bodies.
+/// A private ancestor is reachable through that authenticated Edge, even though no source import can name it.
+pub(super) fn receiver_owners(
+    modules: &BTreeMap<String, BodyIrModule>,
+    roots: &BTreeSet<CanonicalSymbolId>,
+) -> Result<BTreeSet<CanonicalSymbolId>, ExecutableResolutionError> {
+    let mut owners = BTreeSet::new();
+    for root in roots {
+        let mut current = root;
+        while owners.insert(current.clone()) {
+            let layout = canonical_module_identity(current)
+                .and_then(|module| modules.get(&module))
+                .and_then(|module| {
+                    module
+                        .nominal_declarations
+                        .iter()
+                        .find(|layout| &layout.canonical == current)
+                });
+            let Some(layout) = layout else {
+                return Err(ExecutableResolutionError::NotAPackageDeclaration {
+                    declaration: current.declaration_name.clone(),
+                });
+            };
+            let Some(inheritance) = &layout.class_inheritance else {
+                break;
+            };
+            current = &inheritance.parent;
+        }
+    }
+    Ok(owners)
+}
+
+/// Move authenticated templates into the ordinary modules that establish their source owner and type layout.
+pub(super) fn retain_receivers(
+    modules: &mut BTreeMap<String, BodyIrModule>,
+    providers: BTreeMap<String, BodyIrModule>,
+) {
+    for (name, provider) in providers {
+        if let Some(module) = modules.get_mut(&name) {
+            module.inherited_receiver_bodies = provider.inherited_receiver_bodies;
+            retain_native_callables(module, provider.loaf_callables);
+        }
+    }
+}
+
 /// Verify each reached provider section once, retaining only its demanded receiver fragments and their own roots.
 pub(super) fn load(
     loaves: &LoafIndex,
@@ -45,7 +90,7 @@ pub(super) fn load(
         };
         let coverage = section
             .index
-            .coverage(owner)
+            .execution_coverage(owner)
             .map_err(|error| artifact.unusable(error))?;
         let DeclarationCoverage::Covered {
             offset,
@@ -73,7 +118,6 @@ pub(super) fn load(
             .extend(publication.bodies.into_iter().map(std::sync::Arc::new));
         retain_native_callables(module, publication.callables);
         selected.decoded_bytes += *length;
-        selected.dependencies.insert((owner.clone(), false, false));
         selected.dependencies.extend(requirements.iter().filter(|identity| *identity != owner).map(|identity| {
             let same_package = matches!(&identity.origin, SymbolOrigin::Package { library: required, .. } if required == library);
             (identity.clone(), same_package, false)

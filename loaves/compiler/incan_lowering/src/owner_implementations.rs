@@ -54,7 +54,14 @@ pub fn owner_implementation(
         if let Some(inheritance) = &declaration.class_inheritance
             && let Some(implementation) = inheritance.methods.iter().find(|entry| entry.method == canonical)
         {
-            canonical = implementation.implementation.clone();
+            canonical = if declaration.native_item.is_empty() {
+                implementation.implementation.clone()
+            } else {
+                incan_semantics_core::body_ir::class_callable_identity(
+                    &declaration.canonical,
+                    &implementation.implementation,
+                )
+            };
         }
     }
     let mut selected: Option<&TraitImplementation> = None;

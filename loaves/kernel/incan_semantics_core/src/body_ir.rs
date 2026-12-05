@@ -226,6 +226,18 @@ pub struct BodyIrModule {
     pub inherited_receiver_bodies: Vec<std::sync::Arc<Body>>,
 }
 
+/// A compiled class publishes an inherited member under its own receiver ABI. Its original implementation keeps
+/// its source identity and ABI on its declaring class, while an authored override already owns the child's ABI.
+pub fn class_callable_identity(owner: &CanonicalSymbolId, implementation: &CanonicalSymbolId) -> CanonicalSymbolId {
+    if owner.origin == implementation.origin
+        && owner.declaration_span.start <= implementation.declaration_span.start
+        && implementation.declaration_span.end <= owner.declaration_span.end
+    {
+        return implementation.clone();
+    }
+    owner.generated_member(implementation.declaration_name.clone(), implementation.kind.clone())
+}
+
 impl BodyIrModule {
     /// A module that only declares, filled by its caller: a Loaf module's resolved declarations, or the Rust items a
     /// program holds (DD-0006). It has no bodies, storage or effects of its own.
