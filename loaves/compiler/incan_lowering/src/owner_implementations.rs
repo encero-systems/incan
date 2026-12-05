@@ -4,7 +4,9 @@
 //! two implementation records, and a call selects one of them by the slot arguments the checker resolved for it.
 
 use incan_mir_plan_native::PlanType;
-use incan_semantics_core::body_ir::{BodyIrModule, MethodTarget, TraitImplementation, TraitTypeArgument};
+use incan_semantics_core::body_ir::{
+    BodyIrModule, MethodTarget, NominalDeclaration, TraitImplementation, TraitTypeArgument, class_callable_identity,
+};
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind};
 
 use crate::method_calls::owner_identity;
@@ -46,24 +48,16 @@ pub fn owner_implementation(
         return Err("unsupported Body IR unproven Method".into());
     };
     let identity = owner_identity(module, owner)?;
-    let mut canonical = checked.clone();
-    for declaration in &module.nominal_declarations {
-        if declaration.canonical != identity {
-            continue;
-        }
-        if let Some(inheritance) = &declaration.class_inheritance
-            && let Some(implementation) = inheritance.methods.iter().find(|entry| entry.method == canonical)
-        {
-            canonical = if declaration.native_item.is_empty() {
-                implementation.implementation.clone()
-            } else {
-                incan_semantics_core::body_ir::class_callable_identity(
-                    &declaration.canonical,
-                    &implementation.implementation,
-                )
-            };
-        }
-    }
+    let class = module
+        .nominal_declarations
+        .iter()
+        .find(|declaration| declaration.canonical == identity && declaration.class_inheritance.is_some());
+    let ancestor = class.and_then(|declaration| declaration.class_inheritance.as_ref());
+    let direct = ancestor.and_then(|edge| edge.methods.iter().find(|entry| &entry.method == checked));
+    let canonical = direct.map_or_else(
+        || checked.clone(),
+        |entry| receiver_implementation(class, &entry.implementation),
+    );
     let mut selected: Option<&TraitImplementation> = None;
     for implementation in &module.trait_implementations {
         if implementation.owner != identity || implementation.method != canonical {
@@ -88,10 +82,16 @@ pub fn owner_implementation(
         }
     }
     match selected {
-        Some(implementation) => Ok(SelectedImplementation {
-            identity: implementation.implementation.clone(),
-            adoption: Some(implementation.type_arguments.clone()),
-        }),
+        Some(implementation) => {
+            let selected = &implementation.implementation;
+            let class = class.filter(|_| {
+                ancestor.is_some_and(|edge| edge.methods.iter().any(|entry| &entry.implementation == selected))
+            });
+            Ok(SelectedImplementation {
+                identity: receiver_implementation(class, selected),
+                adoption: Some(implementation.type_arguments.clone()),
+            })
+        }
         None => {
             let declared = match declared_name {
                 Some(name) if trait_arguments.is_none() && !method_belongs_to_owner(&canonical, &identity) => {
@@ -104,6 +104,16 @@ pub fn owner_implementation(
                 adoption: None,
             })
         }
+    }
+}
+
+/// An inherited body keeps its source identity on a local child and the child's own compiled ABI on a Loaf child.
+fn receiver_implementation(class: Option<&NominalDeclaration>, selected: &CanonicalSymbolId) -> CanonicalSymbolId {
+    match class {
+        Some(declaration) if !declaration.native_item.is_empty() => {
+            class_callable_identity(&declaration.canonical, selected)
+        }
+        _ => selected.clone(),
     }
 }
 

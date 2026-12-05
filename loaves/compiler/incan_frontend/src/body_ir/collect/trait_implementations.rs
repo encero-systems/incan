@@ -129,7 +129,7 @@ pub(super) fn slot_implementation(
         .iter()
         .map(semantic_type_from_resolved)
         .collect::<Vec<_>>();
-    match checked_slot_override(type_info, identity, &arguments, methods, selected_name) {
+    match checked_slot_override(type_info, identity, &arguments, methods, selected_name, owner) {
         SlotOverride::Selected(candidate) => Some((candidate, Vec::new())),
         SlotOverride::Missing if slot.node.body.is_some() => type_info
             .traits
@@ -177,19 +177,21 @@ enum SlotOverride {
 /// Use the checker's pairing to distinguish overloads of a trait method from ordinary same-named members.
 ///
 /// Conformance already proves a sole eligible declaration, including adoptions whose inferred arguments are
-/// recorded after source keys are frozen. An overload needs its own positive pairing for this exact instantiation.
+/// recorded after source keys are frozen. Inherited methods and overloads need a positive pairing for this exact
+/// instantiation to preserve targeted slots across receiver specialization.
 fn checked_slot_override(
     type_info: &TypeCheckInfo,
     slot: &CanonicalSymbolId,
     arguments: &[IncanType],
     methods: &[ast::Spanned<ast::MethodDecl>],
     name: &str,
+    owner: &CanonicalSymbolId,
 ) -> SlotOverride {
     let mut candidates = methods
         .iter()
         .filter(|candidate| candidate.node.name == name && method_fills_trait_slot(type_info, &candidate.node, slot));
     let Some(first) = candidates.next() else {
-        return SlotOverride::Missing;
+        return inherited_slot_override(type_info, slot, arguments, name, owner);
     };
     let mut remaining = candidates.peekable();
     let overloaded = remaining.peek().is_some();
@@ -214,6 +216,40 @@ fn checked_slot_override(
         (Some(identity), None) => SlotOverride::Selected(identity.clone()),
         (None, _) => SlotOverride::Missing,
         _ => SlotOverride::Ambiguous,
+    }
+}
+
+/// Project the checked effective member into trait dispatch through the same receiver edge used by direct calls.
+/// Several ancestor slots can select one implementation. Distinct implementations must still resolve to one
+/// checker-paired target before a body can be retained for this adoption.
+fn inherited_slot_override(
+    type_info: &TypeCheckInfo,
+    slot: &CanonicalSymbolId,
+    arguments: &[IncanType],
+    name: &str,
+    owner: &CanonicalSymbolId,
+) -> SlotOverride {
+    let Some(edge) = type_info
+        .declarations
+        .body_ir_class_inheritance
+        .get(&owner.declaration_name)
+    else {
+        return SlotOverride::Missing;
+    };
+    let mut matched = edge
+        .inheritance
+        .methods
+        .iter()
+        .map(|member| &member.implementation)
+        .filter(|member| {
+            member.kind == incan_semantics_core::SemanticSourceTargetKind::Method
+                && member.declaration_name == name
+                && paired_slot(type_info, member, slot, arguments) == Some(true)
+        });
+    match matched.next() {
+        Some(identity) if matched.all(|other| other == identity) => SlotOverride::Selected(identity.clone()),
+        Some(_) => SlotOverride::Ambiguous,
+        None => SlotOverride::Missing,
     }
 }
 
@@ -772,8 +808,8 @@ pub(super) fn retained_standard_trait_key(
     None
 }
 
-/// Select the body that fills one imported slot at one instantiation of its trait: the adopter's only method of that
-/// name the checker paired with it, else the slot's default when `defaults` admits it.
+/// Select the body that fills one imported slot at one instantiation of its trait: an authored or inherited
+/// implementation paired by the checker, else the slot's default when `defaults` admits it.
 pub(super) fn imported_slot_implementation(
     type_info: &TypeCheckInfo,
     method: &CanonicalSymbolId,
@@ -784,7 +820,7 @@ pub(super) fn imported_slot_implementation(
     owner: &CanonicalSymbolId,
 ) -> Option<CanonicalSymbolId> {
     let selected_name = checked_slot_method_name(type_info, owner, slot_name);
-    match checked_slot_override(type_info, method, arguments, methods, selected_name) {
+    match checked_slot_override(type_info, method, arguments, methods, selected_name, owner) {
         SlotOverride::Selected(candidate) => Some(candidate),
         SlotOverride::Missing if defaults && type_info.traits.default_method_identities.contains(method) => {
             Some(method.clone())

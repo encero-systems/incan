@@ -163,7 +163,7 @@ fn special_method_route(
     if let Some(owner) = receiver_owner(module, builder, receiver, span)? {
         let selected = owner_method_identity(module, target, &owner)?;
         if Some(&selected) != target.canonical.as_ref()
-            && !class_fills_source_slot(module, &owner, target)
+            && !class_fills_source_slot(module, &owner, Some(&selected))
             && let Some(index) = compiled_callable_index(module, &selected)
         {
             return Ok(MethodRoute::Library(
@@ -490,7 +490,7 @@ fn receiver_fills_source_slot(
     if !source {
         return Ok(false);
     }
-    if class_fills_source_slot(module, &owner, target) {
+    if class_fills_source_slot(module, &owner, target.canonical.as_ref()) {
         return Ok(true);
     }
     let identity = owner_identity(module, &owner)?;
@@ -499,17 +499,19 @@ fn receiver_fills_source_slot(
     }))
 }
 
-/// A checked child dispatch edge selects its receiver-specialized body before any ABI callable for the parent.
-fn class_fills_source_slot(module: &BodyIrModule, owner: &PlanType, target: &MethodTarget) -> bool {
+/// A checked source child selects the receiver-specialized body for the ancestor slot or its already selected
+/// implementation. Trait dispatch can reach the same implementation through its concrete adoption.
+fn class_fills_source_slot(module: &BodyIrModule, owner: &PlanType, target: Option<&CanonicalSymbolId>) -> bool {
     let PlanType::Model(index, _) = owner else { return false };
     module
         .nominal_declarations
         .get(table_position(*index))
+        .filter(|declaration| declaration.native_item.is_empty())
         .and_then(|declaration| declaration.class_inheritance.as_ref())
         .is_some_and(|edge| {
             edge.methods
                 .iter()
-                .any(|slot| Some(&slot.method) == target.canonical.as_ref())
+                .any(|slot| Some(&slot.method) == target || Some(&slot.implementation) == target)
         })
 }
 

@@ -28,14 +28,25 @@ pub fn validate_project_implementation(
     if !module.trait_arguments_are_project_owner_bound(implementation, modules) {
         return Err("invalid Body IR trait implementation arguments".into());
     }
-    if !fills_its_slot(implementation) {
+    let receiver = inherited_receiver_slot(module, implementation);
+    if !fills_its_slot(implementation, receiver) {
         return Err("invalid Body IR trait implementation slot filling".into());
     }
     if !retains_owner(module, &implementation.owner, modules) {
         return Err("invalid Body IR trait implementation owner".into());
     }
     let filled = &implementation.implementation;
-    let retained_body = |identity| retains_body(modules, identity) || retained_body(retained, identity);
+    let retained_body = |identity| {
+        retains_body(modules, identity)
+            || retained_body(retained, identity)
+            || receiver
+                && modules.iter().chain(std::iter::once(retained)).any(|scope| {
+                    scope
+                        .inherited_receiver_bodies
+                        .iter()
+                        .any(|body| body.canonical.as_ref() == Some(identity))
+                })
+    };
     if is_imported_slot(&implementation.method) {
         if implementation.implementation == implementation.method || retained_body(filled) {
             return Ok(());
@@ -67,8 +78,23 @@ fn is_imported_slot(slot: &CanonicalSymbolId) -> bool {
     }
 }
 
-/// Require a method slot filled by its default or checked own method, or a property filled by its own getter.
-fn fills_its_slot(implementation: &TraitImplementation) -> bool {
+/// A checked class edge authorizes a concrete trait adopter to select an ancestor's receiver body.
+fn inherited_receiver_slot(module: &BodyIrModule, implementation: &TraitImplementation) -> bool {
+    implementation.type_arguments.is_empty()
+        && module
+            .nominal_declarations
+            .iter()
+            .filter(|declaration| declaration.canonical == implementation.owner)
+            .filter_map(|declaration| declaration.class_inheritance.as_ref())
+            .any(|edge| {
+                edge.methods
+                    .iter()
+                    .any(|entry| entry.implementation == implementation.implementation)
+            })
+}
+
+/// Require a method slot filled by a default or a checked receiver body, or a property filled by a matching getter.
+fn fills_its_slot(implementation: &TraitImplementation, receiver: bool) -> bool {
     let slot = &implementation.method;
     let filled = &implementation.implementation;
     if slot.namespace != SymbolNamespace::Member {
@@ -86,7 +112,7 @@ fn fills_its_slot(implementation: &TraitImplementation) -> bool {
     if slot.kind == SemanticSourceTargetKind::Property && slot.declaration_name != filled.declaration_name {
         return false;
     }
-    filled.origin == implementation.owner.origin && contains(&implementation.owner, filled)
+    receiver || filled.origin == implementation.owner.origin && contains(&implementation.owner, filled)
 }
 
 /// Whether the adopter's own Rust trait adoption lists this slot; rustc checks the implementation itself.
