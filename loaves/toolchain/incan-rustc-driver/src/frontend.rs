@@ -661,11 +661,23 @@ fn check_compilation_source(
 }
 
 /// Select the same executable publication for a library build and its dependency report.
+/// Only a checked inheritance request with authenticated receiver bodies lends dependency frames to publication.
 fn prepare_native_executable_surface(program: &CheckedProgram) -> Result<Option<LoafSurfaceFragments>, String> {
     program
         .manifest
         .as_ref()
-        .map(|manifest| prepare_executable_fragments(manifest, &program.modules, true))
+        .map(|manifest| {
+            let (dependencies, authored) = program.modules.split_at(program.own);
+            let retained = if dependencies
+                .iter()
+                .any(|module| !module.inherited_receiver_bodies.is_empty())
+            {
+                program.modules.as_slice()
+            } else {
+                authored
+            };
+            prepare_executable_fragments(manifest, retained, true)
+        })
         .transpose()
         .map_err(|error| error.to_string())
 }

@@ -581,7 +581,10 @@ pub def signature_record(owner: Borrowed[SourceProjectionRecord]) -> SourceProje
     """Project one declaration's header without its implementation, preserving its kind-qualified source owner."""
     mut key = owner.key
     key.family = SourceFamily.DeclarationSignature.value()
-    return SourceProjectionRecord(key=key, text=declaration_surface(owner.text), start=owner.start, end=owner.end)
+    surface = match key.facet.startswith("class:"):
+        true => class_declaration_surface(owner.text)
+        false => declaration_surface(owner.text)
+    return SourceProjectionRecord(key=key, text=surface, start=owner.start, end=owner.end)
 
 
 def semantic_record(record: SourceProjectionRecord, text: str) -> SourceProjectionRecord:
@@ -642,6 +645,38 @@ def declaration_surface(source: str) -> str:
         if callable and not continuing and content.endswith(":"):
             return surface
     return source
+
+
+def class_declaration_surface(source: str) -> str:
+    """Keep class headers, fields, decorators, and member signatures in the declaration witness."""
+    mut base_indent = -1
+    mut member_indent = -1
+    mut keep = true
+    mut member_callable = false
+    mut continuing = false
+    mut statement = StatementContinuation()
+    mut surface: list[str] = []
+    for line in source.split("\n"):
+        content = line.strip()
+        indent = leading_whitespace(line)
+        if base_indent < 0:
+            base_indent = indent
+        elif indent > base_indent and not continuing:
+            if member_indent < 0:
+                member_indent = indent
+            if indent == member_indent:
+                keep = true
+                member = match content.startswith("pub "):
+                    true => content[4:]
+                    false => content
+                member_callable = callable_declaration(content) or member.startswith("property ")
+        if keep:
+            surface.append(line)
+        continuing = statement.after_line(line)
+        if member_callable and not continuing and content.endswith(":"):
+            keep = false
+            member_callable = false
+    return "\n".join(surface)
 
 
 def callable_declaration(line: str) -> bool:
