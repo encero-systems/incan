@@ -3,7 +3,8 @@
 use super::{
     BTreeMap, BTreeSet, BodyIrModule, CanonicalSymbolId, DeclarationCoverage, ExecutableDeclaration,
     ExecutableRepresentationError, ExecutableResolutionError, File, LoafIndex, PackageArtifact, Read, Seek, SeekFrom,
-    Sha256, SymbolOrigin, canonical_module_identity, demand_package, malformed, retain_native_callables,
+    Sha256, SymbolOrigin, canonical_module_identity, demand_package, malformed, retain_declaration,
+    retain_native_callables,
 };
 use incan_semantics_core::executable_representation::{SurfaceIndex, SurfaceReader, representation_version};
 use sha2::Digest;
@@ -16,6 +17,7 @@ pub(super) struct SelectedReceivers {
     pub dependencies: BTreeSet<(CanonicalSymbolId, bool, bool)>,
     pub decoded_bytes: u64,
     pub verified_bytes: u64,
+    pub auxiliary: Vec<(String, ExecutableDeclaration)>,
 }
 
 /// Follow the parent identities in the ordinary checked layouts before opening any governed receiver bodies.
@@ -54,12 +56,19 @@ pub(super) fn receiver_owners(
 pub(super) fn retain_receivers(
     modules: &mut BTreeMap<String, BodyIrModule>,
     providers: BTreeMap<String, BodyIrModule>,
+    auxiliary: Vec<(String, ExecutableDeclaration)>,
 ) {
     for (name, provider) in providers {
         if let Some(module) = modules.get_mut(&name) {
             module.inherited_receiver_bodies = provider.inherited_receiver_bodies;
             retain_native_callables(module, provider.loaf_callables);
         }
+    }
+    for (name, declaration) in auxiliary {
+        let module = modules
+            .entry(name.clone())
+            .or_insert_with(|| BodyIrModule::declarations_only(name));
+        retain_declaration(module, declaration);
     }
 }
 
@@ -72,6 +81,7 @@ pub(super) fn load(
 ) -> Result<SelectedReceivers, ExecutableResolutionError> {
     let mut selected = SelectedReceivers::default();
     let mut sections = BTreeMap::new();
+    let mut admitted = BTreeSet::new();
     for owner in inherited {
         let SymbolOrigin::Package { library, .. } = &owner.origin else {
             return Err(ExecutableResolutionError::NotAPackageDeclaration {
@@ -118,10 +128,7 @@ pub(super) fn load(
             .extend(publication.bodies.into_iter().map(std::sync::Arc::new));
         retain_native_callables(module, publication.callables);
         selected.decoded_bytes += *length;
-        selected.dependencies.extend(requirements.iter().filter(|identity| *identity != owner).map(|identity| {
-            let same_package = matches!(&identity.origin, SymbolOrigin::Package { library: required, .. } if required == library);
-            (identity.clone(), same_package, false)
-        }));
+        section.resolve_requirements(artifact, requirements, inherited, &mut admitted, &mut selected)?;
     }
     Ok(selected)
 }
@@ -134,6 +141,56 @@ struct ReceiverSection {
 }
 
 impl ReceiverSection {
+    /// Reach private declarations published only for inheritance, and leave ordinary requirements to the normal
+    /// resolver. The authenticated fragment authorizes every outgoing dependency, including private type context.
+    fn resolve_requirements(
+        &self,
+        artifact: &PackageArtifact,
+        requirements: &[CanonicalSymbolId],
+        inherited: &BTreeSet<CanonicalSymbolId>,
+        admitted: &mut BTreeSet<CanonicalSymbolId>,
+        selected: &mut SelectedReceivers,
+    ) -> Result<(), ExecutableResolutionError> {
+        let mut pending: BTreeSet<_> = requirements.iter().collect();
+        while let Some(identity) = pending.pop_first() {
+            if inherited.contains(identity) || !admitted.insert(identity.clone()) {
+                continue;
+            }
+            let Some(coverage) = self.index.implementation.get(identity) else {
+                let same_package = matches!(&identity.origin, SymbolOrigin::Package { library, .. } if library == &artifact.surface.name);
+                selected.dependencies.insert((identity.clone(), same_package, false));
+                continue;
+            };
+            match coverage {
+                DeclarationCoverage::TypeContext { owner } => {
+                    pending.insert(owner);
+                }
+                DeclarationCoverage::Covered {
+                    offset,
+                    length,
+                    requirements,
+                } => {
+                    let fragment = self.fragment(artifact, identity, *offset, *length)?;
+                    let module = canonical_module_identity(identity)
+                        .ok_or_else(|| artifact.unusable(malformed("receiver dependency has no declaring module")))?;
+                    selected.decoded_bytes += *length;
+                    selected.auxiliary.push((module, fragment));
+                    pending.extend(requirements);
+                }
+                DeclarationCoverage::CompilerProvided => {}
+                DeclarationCoverage::Uncovered(reason) => {
+                    return Err(ExecutableResolutionError::Uncovered {
+                        library: artifact.surface.name.clone(),
+                        version: artifact.surface.version.clone(),
+                        declaration: identity.declaration_name.clone(),
+                        reason: *reason,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Authenticate and index the independently bounded receiver section of one selected generation.
     fn open(artifact: &PackageArtifact, owner: &CanonicalSymbolId) -> Result<Self, ExecutableResolutionError> {
         let descriptor = artifact

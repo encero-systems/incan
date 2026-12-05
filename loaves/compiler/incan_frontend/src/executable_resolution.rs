@@ -371,10 +371,10 @@ fn resolve_from_catalog(
             let owners = inheritance::receiver_owners(&modules, roots)?;
             let selected = inheritance::load(loaves, catalog, &mut packages, &owners)?;
             pending.extend(selected.dependencies);
-            inheritance::retain_receivers(&mut modules, selected.modules);
             resolved.payload_bytes_read += selected.decoded_bytes;
             resolved.content_bytes_verified += selected.verified_bytes;
-            resolved.decoded_declarations += owners.len();
+            resolved.decoded_declarations += owners.len() + selected.auxiliary.len();
+            inheritance::retain_receivers(&mut modules, selected.modules, selected.auxiliary);
             continue;
         };
         // A native identity, such as a Rust trait's method or provided default, has no Incan fragment to load.

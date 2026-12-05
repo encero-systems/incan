@@ -1,8 +1,12 @@
+def add_offset(value: int) -> int:
+    return value + 10
+
+
 pub class Parent:
     pub value: int
 
     def adjusted(self) -> int:
-        return self.hook() + 10
+        return add_offset(self.hook())
 
     pub def hook(self) -> int:
         return self.value

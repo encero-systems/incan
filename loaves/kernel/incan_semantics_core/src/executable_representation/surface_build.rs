@@ -64,6 +64,7 @@ pub struct SurfaceFragments {
     declarations: BTreeMap<CanonicalSymbolId, DeclarationCoverage>,
     refusal_sites: BTreeMap<CanonicalSymbolId, (HirSourceSpan, Option<String>)>,
     receivers: BTreeMap<CanonicalSymbolId, AdmittedDeclaration>,
+    receiver_context: BTreeMap<CanonicalSymbolId, DeclarationCoverage>,
     /// The statics the plan must define before the fragments may be published.
     pub linked_statics: BTreeMap<CanonicalSymbolId, crate::body_ir::LinkedStaticAccessors>,
 }
@@ -102,8 +103,8 @@ impl SurfaceFragments {
                 package_version,
                 &owners,
                 self.receivers,
-                BTreeMap::new(),
-                None,
+                self.receiver_context,
+                linked_layout,
                 sources,
                 BTreeMap::new(),
             )?
@@ -148,11 +149,6 @@ pub fn prepare_surface_fragments(
     native_storage: bool,
 ) -> Result<SurfaceFragments, ExecutableRepresentationError> {
     let candidates = checked_candidates(modules, library, public);
-    let receivers = if native_storage {
-        super::class_receivers::project_receivers(modules, library, public, &candidates, unrepresentable)
-    } else {
-        BTreeMap::new()
-    };
     let mut declarations = uncovered_owned_declarations(library, &candidates);
     let mut refusal_sites = BTreeMap::new();
     let mut admitted = project_declarations(
@@ -175,7 +171,17 @@ pub fn prepare_surface_fragments(
         );
     }
     retain_only_satisfiable(library, &mut admitted, &mut declarations);
-    retain_reachable(library, public, &mut admitted, &mut declarations);
+    let mut receivers = if native_storage {
+        let classes = public
+            .iter()
+            .filter(|owner| owner.kind == crate::SemanticSourceTargetKind::Class && admitted.contains_key(*owner))
+            .cloned()
+            .collect();
+        super::class_receivers::project_receivers(modules, library, &classes, &candidates, unrepresentable)
+    } else {
+        BTreeMap::new()
+    };
+    let receiver_context = retain_reachable(library, public, &mut admitted, &mut declarations, &mut receivers);
     for coverage in declarations.values_mut() {
         if matches!(coverage, DeclarationCoverage::TypeContext { owner } if !admitted.contains_key(owner)) {
             *coverage = DeclarationCoverage::Uncovered(CoverageReason::RequiredDeclarationUnavailable);
@@ -183,7 +189,7 @@ pub fn prepare_surface_fragments(
     }
     let mut linked_statics = BTreeMap::new();
     if native_storage {
-        for (identity, entry) in &mut admitted {
+        for (identity, entry) in admitted.iter_mut().chain(receivers.iter_mut()) {
             let declaration = match &mut entry.declaration {
                 ExecutableDeclaration::Static(declaration) => declaration,
                 ExecutableDeclaration::DecoratedBody { storage, .. } => storage,
@@ -200,6 +206,7 @@ pub fn prepare_surface_fragments(
         declarations,
         refusal_sites,
         receivers,
+        receiver_context,
         linked_statics,
     })
 }
@@ -252,17 +259,44 @@ pub(super) fn checked_candidates(
     identities
 }
 
-/// Prune implementation fragments outside the satisfiable closure of finalized public exports.
-pub(super) fn retain_reachable(
+/// Keep public declaration dependencies in their original section and move private dependencies reached only by
+/// receiver templates to the receiver section. An ordinary call never needs to read those private fragments.
+fn retain_reachable(
     library: &str,
     public: &BTreeSet<CanonicalSymbolId>,
     admitted: &mut BTreeMap<CanonicalSymbolId, AdmittedDeclaration>,
     declarations: &mut BTreeMap<CanonicalSymbolId, DeclarationCoverage>,
-) {
-    let mut pending = public.clone();
+    receivers: &mut BTreeMap<CanonicalSymbolId, AdmittedDeclaration>,
+) -> BTreeMap<CanonicalSymbolId, DeclarationCoverage> {
+    let ordinary = reachable(public.clone(), library, admitted, declarations, &BTreeSet::new());
+    let required = receivers
+        .values()
+        .flat_map(|entry| &entry.requirements)
+        .filter(|identity| owned_by(identity, library))
+        .cloned()
+        .collect();
+    let receiver_only = reachable(required, library, admitted, declarations, &ordinary);
+    receivers.extend(admitted.extract_if(.., |identity, _| receiver_only.contains(identity)));
+    let receiver_context = declarations
+        .extract_if(.., |identity, _| receiver_only.contains(identity))
+        .collect();
+    admitted.retain(|identity, _| ordinary.contains(identity));
+    declarations.retain(|identity, _| ordinary.contains(identity));
+    receiver_context
+}
+
+/// Walk checked declaration requirements once, including separately addressed type context. A dependency already
+/// authenticated through the ordinary surface need not appear a second time in a receiver section.
+fn reachable(
+    mut pending: BTreeSet<CanonicalSymbolId>,
+    library: &str,
+    admitted: &BTreeMap<CanonicalSymbolId, AdmittedDeclaration>,
+    declarations: &BTreeMap<CanonicalSymbolId, DeclarationCoverage>,
+    earlier: &BTreeSet<CanonicalSymbolId>,
+) -> BTreeSet<CanonicalSymbolId> {
     let mut reached = BTreeSet::new();
     while let Some(identity) = pending.pop_first() {
-        if !reached.insert(identity.clone()) {
+        if earlier.contains(&identity) || !reached.insert(identity.clone()) {
             continue;
         }
         if let Some(DeclarationCoverage::TypeContext { owner }) = declarations.get(&identity) {
@@ -278,8 +312,7 @@ pub(super) fn retain_reachable(
             );
         }
     }
-    admitted.retain(|identity, _| reached.contains(identity));
-    declarations.retain(|identity, _| public.contains(identity) || reached.contains(identity));
+    reached
 }
 
 /// Start eligible identities at uncovered unless the check describes a compiler-provided Rust carrier.
