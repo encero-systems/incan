@@ -13,8 +13,8 @@ from engine_lowering_evidence import BODY_ROWS, FUNCTION_ROWS, LoweringEvidence,
 from engine_proof_records import ProofEvidence, append_evidence, render_report, report_json
 from graph_read_demands import GraphDemand
 from pub::incan_platform.error_text import store_result
+from record_pages import PAGE_ROWS, PageLane, encode_pages
 
-pub const PAGE_ROWS: int = 128
 const HEAD: bytes = b"prfhed\x00"
 const PAGE: bytes = b"prfseg\x00"
 const LOWERING_HEAD: bytes = b"prfh2d\x00"
@@ -118,34 +118,21 @@ pub def stage_pages(
     if let Some(work) = lowering:
         counts.bodies = len(work.body_roots)
         counts.functions = len(work.functions)
-    page_count = counts.width()
     shape = page_shape(lowering is not None)
+    mut lanes = [
+        PageLane(identity=b"demand", rows=demand_values(demands)),
+        PageLane(identity=b"frames", rows=frame_values(frames)),
+    ]
+    if let Some(work) = lowering:
+        lanes = [
+            PageLane(identity=b"bodies", rows=body_values(work.body_roots)),
+            lanes[0],
+            PageLane(identity=b"fnwork", rows=function_values(work.functions)),
+            lanes[1],
+        ]
     mut pages: list[Value] = []
-    mut offset = 0
-    while offset < page_count:
-        mut width = min([PAGE_ROWS, page_count - offset])
-        while true:
-            end = offset + width
-            mut fields = [
-                required_value(b"demand", Value.List(demand_values(demands[offset:end]))),
-                required_value(b"frames", Value.List(frame_values(frames[offset:end]))),
-                required_value(b"number", signed(len(pages))),
-            ]
-            if let Some(work) = lowering:
-                fields = [
-                    required_value(b"bodies", Value.List(body_values(work.body_roots[offset:end]))),
-                    fields[0],
-                    required_value(b"fnwork", Value.List(function_values(work.functions[offset:end]))),
-                ] + fields[1:]
-            match encode_graph_row(shape.selector, shape.description, fields):
-                Ok(encoded) =>
-                    pages.append(Value.Text(stage_content(transaction, encoded)))
-                    break
-                Err(reason) =>
-                    if width == 1 or not byte_limit(reason):
-                        return Err(reason)
-                    width = width // 2
-        offset += width
+    for encoded in encode_pages(f"the engine proof of run {run}", shape.selector, shape.description, lanes)?:
+        pages.append(Value.Text(stage_content(transaction, encoded)))
     mut manifest = [
         required_value(b"demand", signed(counts.demands)),
         required_value(b"frames", signed(counts.frames)),
@@ -163,11 +150,6 @@ pub def stage_pages(
     head = encode_graph_row(manifest_shape.selector, manifest_shape.description, manifest)?
     stage_put(transaction, key, head)
     return Ok(None)
-
-
-pub def byte_limit(reason: str) -> bool:
-    """A page can shrink only when the encoder rejects its byte budget."""
-    return reason == "Crumb request limit exceeded: bytes" or reason.startswith("encoded Crumb rows need ")
 
 
 def stage_content(mut transaction: Transaction, encoded: bytes) -> str:

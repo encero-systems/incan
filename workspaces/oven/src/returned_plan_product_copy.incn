@@ -10,8 +10,7 @@ from compiler_plan_modules import plan_module_admissions, plan_module_key, stage
 from compiler_plan_values import (
     LOWERING_PROFILE,
     PlanModuleSelection,
-    encode_plan_selection,
-    plan_selection_key,
+    stage_plan_selection,
     select_plan_modules,
 )
 from compiler_prepared_records import PreparedBodyRecordSource, prepared_product_request
@@ -171,8 +170,9 @@ def refresh_plan_selection(
 ) -> Result[Tuple[Snapshot, PlanModuleSelection, list[FrameRead]], str]:
     """Publish the new receipt before reusing the selected Plan without reading its frame."""
     prior = select_plan_modules(first, origin, [], [], cutoff=cutoff, compact_authority=true)?
-    kept = encode_plan_selection(origin, prior.kept)?
-    saved = store_result(commit(put(begin(first), plan_selection_key(origin), kept)))?
+    mut saving = begin(first)
+    stage_plan_selection(saving, origin, prior.kept)?
+    saved = store_result(commit(saving))?
     reissued_receipt = fixture_fold_receipt(saved, output, inputs)?
     reissued = publish_evaluation(saved, "plan-right-new-receipt", rank, value, reissued_receipt)?
     republished = reissued.snapshot
@@ -187,8 +187,9 @@ def refresh_plan_selection(
     selected_values = [read for read in refreshed_reads if read.key == value_key]
     assert len(selected_values) == 1 and selected_values[0].reads == 1
     # The next warm selection can withhold events only after the new evaluation is recorded in the store.
-    now_kept = encode_plan_selection(origin, refreshed.kept)?
-    current = store_result(commit(put(begin(republished), plan_selection_key(origin), now_kept)))?
+    mut keeping = begin(republished)
+    stage_plan_selection(keeping, origin, refreshed.kept)?
+    current = store_result(commit(keeping))?
     assert evaluation_revision(current, LOWERING_PROFILE, value_key)? == current_evaluation
     measure_frame_reads(true)
     choosing = select_plan_modules(current, origin, [], [], cutoff=cutoff, compact_authority=true)

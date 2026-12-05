@@ -102,9 +102,30 @@ pub fn field_value(identity: &[u8], value: Value, canonical: bool) -> ValueField
     }
 }
 
-/// Encode one model's rows through the public Crumb API and enforce the caller's byte boundary.
+/// Encode one model's rows through the public Crumb API and enforce the caller's byte boundary. A refusal names the
+/// model and the allowance it exceeded.
 pub fn encode_rows(description: &Description, records: Vec<RowRecord>, maximum: i64) -> Result<Vec<u8>, String> {
+    let allowance = OPERATION_BYTES.max(maximum * 4);
     encode_rows_within(description, records, maximum, &mut operation_budget(maximum * 4)?)
+        .map_err(|reason| refused_encoding(description, reason, allowance))
+}
+
+/// Prefix a refused encoding with its model's path; a spent byte allowance also states the allowance.
+fn refused_encoding(description: &Description, reason: String, allowance: i64) -> String {
+    let path = match &description.metadata {
+        Metadata::Map(entries) => entries
+            .iter()
+            .find_map(|entry| match (entry.key.as_str(), &entry.value) {
+                ("path", Metadata::Text(path)) => Some(path.clone()),
+                _ => None,
+            }),
+        _ => None,
+    }
+    .unwrap_or_else(|| "a Crumb model".to_owned());
+    if reason == "Crumb request limit exceeded: bytes" {
+        return format!("{path}: {reason}: encoding needs more than the allowance of {allowance} bytes");
+    }
+    format!("{path}: {reason}")
 }
 
 /// Encode rows as [`encode_rows`] does, charging the caller's work budget, for a family whose records need more work

@@ -1,0 +1,63 @@
+"""
+Encode a record whose content grows with the program or with what the store holds as ordered pages of rows, so no
+build is refused for the size of what it records.
+"""
+
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.values import Value, ValueField
+from pub::internal_models.crumb_rows import required_value
+from pub::internal_models.graph_crumb_fields import encode_graph_row, integer as signed
+
+# The most rows a page holds; a page whose encoding exceeds the record limit holds half as many.
+pub const PAGE_ROWS: int = 128
+
+
+pub model PageLane:
+    """One ordered list of rows, written under its field identity; every lane of a page covers the same offsets."""
+
+    pub identity: bytes
+    pub rows: list[Value]
+
+
+pub def encode_pages(
+    request: str, selector: bytes, description: Description, lanes: list[PageLane], fixed: list[ValueField] = [],
+) -> Result[list[bytes], str]:
+    """
+    Encode the lanes as pages of at most `PAGE_ROWS` rows in their order. A page's fields are each lane's rows at its
+    offsets, its ordinal under `number`, then the `fixed` fields every page repeats, which is the identity order the
+    description declares. A page whose encoding exceeds the record limit is halved; only a row that alone exceeds it
+    is refused, and the refusal names the request and the row.
+    """
+    mut count = 0
+    for lane in lanes:
+        count = max([count, len(lane.rows)])
+    mut pages: list[bytes] = []
+    mut offset = 0
+    while offset < count:
+        mut width = min([PAGE_ROWS, count - offset])
+        while true:
+            end = offset + width
+            mut fields = [required_value(lane.identity, Value.List(lane.rows[offset:end])) for lane in lanes]
+            fields.append(required_value(b"number", signed(len(pages))))
+            fields = fields + fixed
+            match encode_graph_row(selector, description, fields):
+                Ok(encoded) =>
+                    pages.append(encoded)
+                    break
+                Err(reason) =>
+                    if not size_limit(reason):
+                        return Err(reason)
+                    if width == 1:
+                        return Err(f"{request}: row {offset} of {count} alone exceeds the record limit: {reason}")
+                    width = width // 2
+        offset += width
+    return Ok(pages)
+
+
+pub def size_limit(reason: str) -> bool:
+    """A page can shrink only when the encoder rejects its byte or element allowance or its encoded length."""
+    return (
+        "Crumb request limit exceeded: bytes" in reason
+        or "Crumb request limit exceeded: elements" in reason
+        or "encoded Crumb rows need " in reason
+    )
