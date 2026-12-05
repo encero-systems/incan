@@ -43,7 +43,12 @@ impl TypeChecker {
             .chain(awaits.values_mut())
             .chain(arguments.values_mut().flatten())
             .chain(elements.values_mut())
-            .chain(conversions.iter_mut().map(|edge| &mut edge.call))
+            .chain(
+                conversions
+                    .iter_mut()
+                    .filter(|edge| edge.infallible)
+                    .map(|edge| &mut edge.call),
+            )
             .chain(fields.values_mut().flatten())
             .chain(function_values.values_mut())
         {
