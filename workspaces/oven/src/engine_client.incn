@@ -35,6 +35,7 @@ from unit_freshness import compiler_fingerprint, fingerprint
 from rust_target import inherited_deployment_configuration
 from home import home
 from home_paths import installation_catalog
+from home_journal import RESUBMISSION_JOURNAL, HomeJournal, home_journal
 from home_views import selected_home_view
 from request_directory import working_directory
 from jec import begin as begin_work, record as record_work
@@ -42,11 +43,6 @@ from pub::incan_platform.trace import Operation
 from files import parse_json
 from pub::incan_platform.error_text import store_result
 
-# Where a home records each request its clients submitted again after their engine went away; a release's installed
-# verification refuses a home that has one.
-pub const RESUBMISSION_JOURNAL: str = "engine-resubmissions"
-# The journal keeps only its newest entries, so a home's record of lost engines stays bounded.
-pub const RESUBMISSION_ENTRIES: int = 64
 # How long a client whose write failed waits for the answer its engine may already have sent.
 const ANSWER_AFTER_WRITE_SECONDS: u64 = 5
 
@@ -249,7 +245,7 @@ def execute_in(
     )
     # 2. Execution is impossible before a real captured epoch and a successful selected native result.
     mut delivery = RequestDelivery(
-        store=store, identity=identity, executable=executable()?, journal=resubmission_journal()?,
+        store=store, identity=identity, executable=executable()?, journal=home_journal(RESUBMISSION_JOURNAL)?,
     )
     answered = delivery.answered(submit, first)?
     record_work(Operation.EngineRequest, source.0, submitted)
@@ -572,7 +568,7 @@ pub class RequestDelivery:
     pub store: Path
     pub identity: Identity
     pub executable: str
-    pub journal: ResubmissionJournal
+    pub journal: HomeJournal
     pub resubmissions: int = 0
 
     pub def answered(mut self, submit: Submit, first: Channel) -> Result[Answered, str]:
@@ -626,31 +622,6 @@ pub class RequestDelivery:
         return self.journal.record(self.store, cause)
 
 
-pub class ResubmissionJournal:
-    """
-    Where a home records each request its clients submitted again after their engine went away. It keeps its newest
-    `RESUBMISSION_ENTRIES` entries, and every client appends under the journal's lock, so an append that drops the
-    oldest entries never loses one that another client is adding at the same moment.
-    """
-
-    pub path: Path
-
-    pub def record(self, store: Path, cause: str) -> Result[None, str]:
-        """Append one entry for `store` under the journal's lock, dropping the oldest past the bound."""
-        self.path.parent().mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
-        held = self.path.lock_exclusive().map_err((error) => f"cannot {error.message()}")?
-        mut entries: list[str] = []
-        if self.path.is_file():
-            text = self.path.read_text("utf-8", "strict").map_err((error) => f"cannot {error.message()}")?
-            entries = [entry for entry in text.split("\n") if entry != ""]
-        entries.append(f"{store.0}\t{cause}")
-        kept = entries[max([0, len(entries) - RESUBMISSION_ENTRIES]):]
-        # `held` keeps the lock until the rewrite has returned.
-        return self.path.write_text("\n".join(kept) + "\n", "utf-8", "strict", None).map_err(
-            (error) => f"cannot {error.message()}",
-        )
-
-
 def stream_lost(refusal: Refusal) -> Lost:
     """A read or write the stream refused: an ended or reset stream is a transport loss, anything else a fault."""
     match refusal.kind:
@@ -662,11 +633,6 @@ def stream_lost(refusal: Refusal) -> Lost:
 def answer(detail: str) -> Lost:
     """A failure that is no loss of the engine."""
     return Lost(detail=detail)
-
-
-pub def resubmission_journal() -> Result[ResubmissionJournal, str]:
-    """This home's journal of the requests its clients submitted again to a new engine."""
-    return Ok(ResubmissionJournal(path=home()?.joinpath("owners").joinpath(RESUBMISSION_JOURNAL)))
 
 
 def with_resubmissions(text: str, count: int) -> Result[str, str]:

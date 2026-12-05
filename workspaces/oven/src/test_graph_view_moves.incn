@@ -1,0 +1,162 @@
+"""
+A request publishing onto a shared graph view that another request moved after it selected the view: what it evaluated
+is published when every record it read still holds, and a read that no longer holds is a conflict.
+"""
+
+from std.fs import Path
+from scratch import scratch_directory
+from segment_store_fixtures import write_one
+from pub::incan_platform.store import Snapshot, Transaction, begin, begin_compared, commit, commit_group, get
+from pub::internal_models import ProducerRank, ProducerStage
+from pub::internal_models.checker_records import CHECKER_PROFILE
+from pub::internal_models.records import (
+    PreparationEvidence, ReadReceipt, ReadScope, RecordKey, RecordRead, RecordReads, RecordRequest, RecordSelection,
+    StoreRecordSource, encode_record_key,
+)
+from store_path_conversion import snapshot
+from compiler_graph_records import output_index_key, prepare_evaluation, retire_output
+from graph_view_moves import holding_evaluations, settle_on_moved_view
+from pub::incan_platform.error_text import store_result
+
+
+pub def test_a_move_that_changed_nothing_read_publishes_onto_the_current_view() -> Result[None, str]:
+    """
+    Another request changes a record this request did not read: the evaluation is validated against the current view,
+    and the transaction is then compared against that view's revision and commits.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("store")
+    read = dependency(root, "read", "before")?
+    _ = dependency(root, "other", "before")?
+    base = store_result(snapshot(root))?
+    mut transaction = evaluated(base, key("body-ir", "function:main"), [read])?
+    _ = store_result(write_one(root, encode_record_key(key("source", "other"))?, "after"))?
+    current = store_result(snapshot(root))?
+    moved = settle_on_moved_view(base, current, transaction, unchanged(), nothing())?
+    assert len(moved.stale) == 0, f"an unread change made {moved.stale} stale"
+    assert moved.validated == 1, f"{moved.validated} evaluations were validated"
+    match transaction.compared:
+        Some(revision) => assert revision == current.index, "the transaction is compared against another revision"
+        None => return Err("the transaction is not compared against the current view")
+    _ = store_result(commit_group([transaction]))?
+    return Ok(None)
+
+
+pub def test_a_record_another_request_changed_after_it_was_read_is_a_conflict() -> Result[None, str]:
+    """
+    Another request changes the record this request's evaluation read: the evaluation is stale, and it does not hold
+    on its own in the current view either, so nothing of it is published.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("store")
+    read = dependency(root, "read", "before")?
+    base = store_result(snapshot(root))?
+    reader = key("body-ir", "function:main")
+    mut transaction = evaluated(base, reader, [read])?
+    _ = store_result(write_one(root, encode_record_key(read.key)?, "after"))?
+    current = store_result(snapshot(root))?
+    moved = settle_on_moved_view(base, current, transaction, unchanged(), nothing())?
+    assert moved.stale == [encode_record_key(reader)?], f"the stale evaluations are {moved.stale}"
+    assert holding_evaluations(current, transaction)? is None, "a stale evaluation was published on its own"
+    return Ok(None)
+
+
+pub def test_on_a_conflict_the_evaluations_that_hold_on_their_own_are_published() -> Result[None, str]:
+    """
+    One of this request's two evaluations read a record another request then changed. The other read only a record
+    nothing changed, so it is published onto the current view, where the request's next run selects it.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("store")
+    changing = dependency(root, "changing", "before")?
+    steady = dependency(root, "steady", "before")?
+    base = store_result(snapshot(root))?
+    stale = key("body-ir", "function:main")
+    held = key("body-ir", "function:helper")
+    mut transaction = evaluated(base, stale, [changing])?
+    rank = ProducerRank(namespace=2, stage=ProducerStage.CheckBody, dependency=1)
+    _ = prepare_evaluation(transaction, "claim", rank, b"helper", receipt(base, held, [steady])?)?
+    _ = store_result(write_one(root, encode_record_key(changing.key)?, "after"))?
+    current = store_result(snapshot(root))?
+    holding = match holding_evaluations(current, transaction)?:
+        Some(found) => found
+        None => return Err("the evaluation that holds on its own was not staged")
+    published = store_result(commit_group([holding]))?
+    held_slot = output_index_key(CHECKER_PROFILE, encode_record_key(held)?)?
+    stale_slot = output_index_key(CHECKER_PROFILE, encode_record_key(stale)?)?
+    assert store_result(get(published, held_slot))? is not None, "the evaluation that holds was not published"
+    assert store_result(get(published, stale_slot))? is None, "the stale evaluation was published"
+    return Ok(None)
+
+
+pub def test_an_output_another_request_retired_after_it_was_read_is_a_conflict() -> Result[None, str]:
+    """
+    This request's evaluation reads another evaluation's output, which another request then retires: the output's
+    bytes stay as history, but no slot names it, so it is not used without that evaluation being asked again.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("store")
+    read = dependency(root, "read", "before")?
+    producer = key("local", "function:helper")
+    _ = store_result(commit(evaluated(store_result(snapshot(root))?, producer, [read])?))?
+    base = store_result(snapshot(root))?
+    output = RecordRequest(key=producer, selection=RecordSelection.Field("value"))
+    mut transaction = evaluated(base, key("body-ir", "function:main"), [output])?
+    mut retiring = begin(base)
+    retire_output(retiring, CHECKER_PROFILE, producer)?
+    _ = store_result(commit(retiring))?
+    current = store_result(snapshot(root))?
+    moved = settle_on_moved_view(base, current, transaction, unchanged(), nothing())?
+    assert len(moved.stale) == 1, f"a retired output read left {moved.stale} stale"
+    return Ok(None)
+
+
+def dependency(root: Path, name: str, value: str) -> Result[RecordRequest, str]:
+    """Write a source-like record and return a request reading its value."""
+    record = key("source", name)
+    _ = store_result(write_one(root, encode_record_key(record)?, value))?
+    return Ok(RecordRequest(key=record, selection=RecordSelection.Field("value")))
+
+
+def evaluated(base: Snapshot, output: RecordKey, reads: list[RecordRequest]) -> Result[Transaction, str]:
+    """A transaction compared against `base` that stages one checker evaluation of `output` making `reads`."""
+    mut transaction = begin_compared(base)
+    rank = ProducerRank(namespace=2, stage=ProducerStage.CheckBody, dependency=1)
+    value = f"{output.identity}".encode("utf-8")
+    _ = prepare_evaluation(transaction, "claim", rank, value, receipt(base, output, reads)?)?
+    return Ok(transaction)
+
+
+def receipt(base: Snapshot, output: RecordKey, requests: list[RecordRequest]) -> Result[ReadReceipt, str]:
+    """The completed checker receipt of an evaluation of `output` that reads `requests` from `base`, in order."""
+    scope = ReadScope(snapshot=base.digest, profile=CHECKER_PROFILE)
+    preparation = PreparationEvidence(output=output, rank_certificate="rank", selector_witnesses="selectors")
+    mut roots: list[str] = []
+    for request in requests:
+        roots.append(encode_record_key(request.key)?)
+    source = StoreRecordSource.open(base, scope, roots)
+    mut reads = RecordReads.start(scope, preparation, requests)
+    for request in requests:
+        match reads.read(source, request):
+            RecordRead.Failed(_) => return Err("the dependency read failed")
+            _ => pass
+    return reads.finish().map_err((_) => "the dependency receipt failed")
+
+
+def key(family: str, identity: str) -> RecordKey:
+    """A record key in one identity profile, origin and facet."""
+    return RecordKey(
+        family=family, identity=identity, identity_profile="profile", origin="origin", facet="facet", context="context",
+    )
+
+
+def unchanged() -> list[RecordKey]:
+    """No source record this request changes."""
+    keys: list[RecordKey] = []
+    return keys
+
+
+def nothing() -> set[str]:
+    """No owner this request kept."""
+    kept: set[str] = set()
+    return kept

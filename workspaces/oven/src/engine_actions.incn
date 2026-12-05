@@ -14,16 +14,19 @@ from files import write
 from engine_replies import send
 from request_directory import serve_from, served
 from engine_programs import (
-    PreparedProgram, ProgramOutcome, check_program, obtain, prepare_program, prepare_selection, program_handle, view_sealed,
+    NativeUnit, PreparedProgram, ProgramOutcome, check_program, obtain, prepare_program, prepare_selection,
+    program_handle, view_sealed,
 )
+from graph_view_moves import holding_evaluations, settle_on_moved_view
+from store_path_conversion import snapshot
 from graph_read_demands import begin_graph_demands, finish_graph_demands, note_graph_demand
 from engine_epochs import CapturedRequest, after_projection, initial_program_epoch
 from engine_capture import CaptureCounters, InputRole
 from engine_faults import FaultBoundary, fault_at
 from engine_proofs import retain, prepare_report
 from pub::incan_platform.store import (
-    SnapshotAdmission, Transaction, begin as begin_selection, commit, commit_pinned, read_counts,
-    measure_frame_reads, finish_frame_reads,
+    HOME_VIEW, Publication, SnapshotAdmission, Transaction, begin as begin_selection, commit, commit_group,
+    commit_pinned, read_counts, measure_frame_reads, finish_frame_reads,
 )
 from observation import trace
 from jec import begin, record
@@ -33,6 +36,11 @@ from trace_adapter import collect_reasons, collected_reasons, count_frozen_work,
 from toolchain import toolchain_directory
 from home import standard_library_dir
 from pub::incan_platform.error_text import store_result
+
+# How many times a request runs again because a record it read changed in the shared graph view while it ran.
+const GRAPH_CONFLICT_RERUNS: int = 3
+# How many times one publication looks at a shared graph view that keeps moving before the request runs again.
+const GRAPH_VIEW_LOOKS: int = 8
 
 
 pub model Pending:
@@ -105,7 +113,8 @@ def settled_request(
 
     1. Ask for the captured unit record, activating its epoch only on a miss.
     2. Return library builds or failed programs without selecting a native descriptor.
-    3. Select successful results in the caller's virtual view and hold an execution lease before replying.
+    3. Select successful results in the caller's virtual view and hold an execution lease before replying. A request
+       that read a record another request changed in the shared graph view meanwhile runs again on the new view.
     """
     # 1. The compiler owns whole-unit production; the engine holds no semantic closure after this activation.
     run = hexlify(pending.request)
@@ -114,6 +123,32 @@ def settled_request(
     if pending.command == "check":
         announce_capture(pending, channel)?
         return settled_check(store, admission, pending, directory.joinpath(run).0)
+    mut reruns = 0
+    while reruns <= GRAPH_CONFLICT_RERUNS:
+        mut counters = pending.capture.counters
+        mut produced = measured_program(
+            store, admission, pending, directory.joinpath(run).0, channel, receipts, counters, reruns == 0,
+        )?
+        produced.graph_conflict_reruns = reruns
+        # 2. Return library builds or failed programs without selecting a native descriptor.
+        if produced.library and produced.code == 0:
+            return settled_library(store, pending, run, counters, produced)
+        match take(produced.unit):
+            None => return settled_failure(store, run, counters, produced, pending.proofs)
+            Some(unit) =>
+                if let Some(ready) = selected_program(store, admission, pending, run, counters, produced, unit)?:
+                    return Ok(ready)
+        reruns += 1
+        trace(f"engine graph conflict: request {run} runs again on the moved graph view ({reruns})")
+    return Err("records this build read kept changing in the shared graph view while it ran; build again")
+
+
+def measured_program(
+    store: Path, mut admission: SnapshotAdmission, mut pending: BorrowedMut[Pending], console: str,
+    mut channel: BorrowedMut[Channel], mut receipts: BorrowedMut[ReceiptProjectionCache],
+    mut counters: BorrowedMut[CaptureCounters], announce: bool,
+) -> Result[ProgramOutcome, str]:
+    """Produce the request's program, counting the store reads and frozen work it took into the outcome."""
     producing = begin()
     toolchain = toolchain_directory()?.0 + "/"
     standard = standard_library_dir()?.0 + "/"
@@ -121,7 +156,7 @@ def settled_request(
     reading = read_counts()
     begin_graph_demands(pending.proofs)
     measure_frame_reads(pending.proofs)
-    produced_result = produce_program(store, admission, pending, directory.joinpath(run).0, channel, receipts)
+    produced_result = produce_program(store, admission, pending, console, channel, receipts, announce)
     frame_reads = finish_frame_reads()
     graph_demands = finish_graph_demands()
     frozen = finish_frozen_counting()
@@ -138,75 +173,115 @@ def settled_request(
     produced.store_digest_only_reads = read.digest_only_reads - reading.digest_only_reads
     produced.frame_reads = frame_reads
     produced.graph_demands = graph_demands
-    mut counters = pending.capture.counters
     counters.frozen.stats += frozen.stats
     counters.frozen.reads += frozen.reads
     counters.frozen.hashes += frozen.hashes
     record(Operation.EngineUnit, pending.capture.revision, producing)
-    # 2. Return library builds or failed programs without selecting a native descriptor.
-    if produced.library and produced.code == 0:
-        return settled_library(store, pending, run, counters, produced)
-    match produced.unit:
-        None => return settled_failure(store, run, counters, produced, pending.proofs)
-        Some(unit) =>
-            # 3. A completed native descriptor is selected independently for each caller.
-            mut observation = ""
-            selecting = begin()
-            mut captured = after_projection(pending.capture)?
-            mut selection = prepare_selection(
-                admission, pending.view, unit, pending.handle, restored=take(produced.restored_selection),
-            )?
-            mut group: list[Transaction] = []
-            if let Some(transaction) = take(captured.transaction):
-                group.append(transaction)
-            if let Some(transaction) = take(produced.transaction):
-                group.append(transaction)
-            if let Some(transaction) = take(produced.view_transaction):
-                group.append(transaction)
-            if let Some(transaction) = take(selection.transaction):
-                group.append(transaction)
-            mut warning_claim: Option[LockGuard] = None
-            if let Some(warnings) = take(produced.prepared_warnings):
-                warning_claim = Some(warnings.claim)
-                group.append(warnings.transaction)
-            if pending.proofs and produced.incomplete_provider_proof == "":
-                group.append(prepare_report(admission, run, counters, produced)?)
-                observation = run
-            if len(group) == 0:
-                group.append(begin_selection(selection.snapshot))
-            fault_at(FaultBoundary.Publishing)
-            published = store_result(commit_pinned(group, pending.view))?
-            fault_at(FaultBoundary.Committed)
-            drop(warning_claim)
-            selected = published.snapshot
-            # The commit flushed the baked unit's payloads; only now may the executable be viewed.
-            view_sealed(store, produced.sealed)?
-            if produced.native_bakes > 0:
-                trace(
-                    f"bakery {unit.identity[:12]}: baked program {Path(unit.binary).name()} (generation {selected.generation})",
-                )
+    return Ok(produced)
 
-            record(Operation.EngineSelect, pending.view, selecting)
-            pinning = begin()
-            held = required_pin(published.pin)?
-            record(Operation.EngineLease, pending.view, pinning)
-            handle = pending.handle
-            pin = ExecutionLease(token=pending.token, snapshot=selected.digest, handle=handle, held=held)
-            return Ok(
-                Ready(
-                    message=Complete(
-                        snapshot=selected.digest,
-                        admission_proof=unit.identity,
-                        result_handles=handle,
-                        binding_outcome=BindingOutcome.Selected,
-                        status=CompletionStatus.Success,
-                        observation_handle=observation,
-                    ),
-                    console=produced.console,
-                    pin=Some(pin),
-                    incomplete_proof=produced.incomplete_provider_proof,
-                ),
-            )
+
+def selected_program(
+    store: Path, mut admission: SnapshotAdmission, pending: Borrowed[Pending], run: str, counters: CaptureCounters,
+    mut produced: ProgramOutcome, unit: NativeUnit,
+) -> Result[Option[Ready], str]:
+    """
+    Select a completed native descriptor in the caller's own view and hold an execution lease before replying, or
+    nothing when the request read a record that changed in the shared graph view meanwhile and must run again.
+    """
+    # 3. A completed native descriptor is selected independently for each caller.
+    selecting = begin()
+    mut captured = after_projection(pending.capture)?
+    mut selection = prepare_selection(
+        admission, pending.view, unit, pending.handle, restored=take(produced.restored_selection),
+    )?
+    mut group: list[Transaction] = []
+    if let Some(transaction) = take(captured.transaction):
+        group.append(transaction)
+    mut graph = -1
+    if let Some(transaction) = take(produced.transaction):
+        graph = len(group)
+        group.append(transaction)
+    if let Some(transaction) = take(produced.view_transaction):
+        group.append(transaction)
+    if let Some(transaction) = take(selection.transaction):
+        group.append(transaction)
+    mut warning_claim: Option[LockGuard] = None
+    if let Some(warnings) = take(produced.prepared_warnings):
+        warning_claim = Some(warnings.claim)
+        group.append(warnings.transaction)
+    mut observation = ""
+    if pending.proofs and produced.incomplete_provider_proof == "":
+        observation = run
+    if len(group) == 0:
+        group.append(begin_selection(selection.snapshot))
+    fault_at(FaultBoundary.Publishing)
+    published = match published_program(store, admission, group, graph, pending, run, counters, produced)?:
+        Some(found) => found
+        None => return Ok(None)
+    fault_at(FaultBoundary.Committed)
+    drop(warning_claim)
+    selected = published.snapshot
+    # The commit flushed the baked unit's payloads; only now may the executable be viewed.
+    view_sealed(store, produced.sealed)?
+    if produced.native_bakes > 0:
+        name = Path(unit.binary).name()
+        trace(f"bakery {unit.identity[:12]}: baked program {name} (generation {selected.generation})")
+    record(Operation.EngineSelect, pending.view, selecting)
+    pinning = begin()
+    held = required_pin(published.pin)?
+    record(Operation.EngineLease, pending.view, pinning)
+    handle = pending.handle
+    pin = ExecutionLease(token=pending.token, snapshot=selected.digest, handle=handle, held=held)
+    complete = Complete(
+        snapshot=selected.digest,
+        admission_proof=unit.identity,
+        result_handles=handle,
+        binding_outcome=BindingOutcome.Selected,
+        status=CompletionStatus.Success,
+        observation_handle=observation,
+    )
+    incomplete = produced.incomplete_provider_proof
+    return Ok(Some(Ready(message=complete, console=produced.console, pin=Some(pin), incomplete_proof=incomplete)))
+
+
+def published_program(
+    store: Path, mut admission: SnapshotAdmission, group: list[Transaction], graph: int, pending: Borrowed[Pending],
+    run: str, counters: CaptureCounters, mut produced: BorrowedMut[ProgramOutcome],
+) -> Result[Option[Publication], str]:
+    """
+    Publish the request's views under one switch. Only when the shared graph view at `group[graph]` moved on since the
+    request selected it does the publication look at it: the request's evaluations are validated against the current
+    view, and what holds is published onto it. A read that no longer holds publishes only the evaluations that hold on
+    their own, and nothing else.
+    """
+    mut publishing = group
+    for look in range(GRAPH_VIEW_LOOKS):
+        mut attempt = publishing.clone()
+        if pending.proofs and produced.incomplete_provider_proof == "":
+            attempt.append(prepare_report(admission, run, counters, produced)?)
+        match commit_pinned(attempt, pending.view):
+            Ok(published) => return Ok(Some(published))
+            Err(error) =>
+                # Only the shared graph view moves under a request; every other view is its own.
+                if error.kind != "conflict" or error.object != HOME_VIEW or graph < 0:
+                    return Err(error.message())
+        base = match produced.graph_base:
+            Some(selected) => selected
+            None => return Err("the shared graph view moved under a request that selected no graph view")
+        current = store_result(snapshot(store, HOME_VIEW))?
+        mut transaction = publishing[graph]
+        produced.graph_view_moves += 1
+        moved = settle_on_moved_view(base, current, transaction, produced.changed_records, set(produced.kept_bodies))?
+        produced.graph_view_validations += moved.validated
+        produced.stale_readers_retired += moved.retired
+        if len(moved.stale) > 0:
+            trace(f"engine graph conflict: {len(moved.stale)} reads of request {run} no longer hold")
+            if let Some(holding) = holding_evaluations(current, transaction)?:
+                if let Err(reason) = commit_group([holding]):
+                    trace(f"engine graph conflict: holding evaluations unpublished: {reason.message()}")
+            return Ok(None)
+        publishing[graph] = transaction
+    return Ok(None)
 
 
 def settled_failure(
@@ -237,12 +312,16 @@ def settled_failure(
 
 def produce_program(
     store: Path, mut admission: SnapshotAdmission, mut pending: BorrowedMut[Pending], console: str,
-    mut channel: BorrowedMut[Channel], mut receipts: BorrowedMut[ReceiptProjectionCache],
+    mut channel: BorrowedMut[Channel], mut receipts: BorrowedMut[ReceiptProjectionCache], announce: bool = true,
 ) -> Result[ProgramOutcome, str]:
-    """Announce the selected epoch before using its exact handle, prepared unit and deferred receipt metadata."""
+    """
+    Announce the selected epoch before using its exact handle, prepared unit and deferred receipt metadata. A request
+    that runs again has announced its epoch already.
+    """
     prepared = prepare_initial_program(pending, console)?
     pending.handle = program_handle(pending.capture.identity, pending.producer, pending.view)?
-    announce_capture(pending, channel)?
+    if announce:
+        announce_capture(pending, channel)?
     if pending.proofs:
         note_graph_demand("capture-mode", pending.capture.snapshot, pending.capture.revision)
     return obtain(

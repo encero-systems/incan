@@ -1,6 +1,6 @@
 """Select captured source changes and exact provider witnesses against one engine graph."""
 
-from pub::incan_platform.store import HOME_VIEW, Snapshot, SnapshotAdmission, begin
+from pub::incan_platform.store import HOME_VIEW, Snapshot, SnapshotAdmission, begin, get
 from pub::incan_platform.trace import Operation
 from pub::internal_models.checker_records import CHECKER_PROFILE
 from compiler_body_values import reached_body_owners, select_body_inventory_except
@@ -25,6 +25,8 @@ pub model BodyReading:
 
     pub graph: Snapshot
     pub projected: PreparedSourceInputs
+    # A unit no request has validated in full yet: this request runs with the edit cutoff off and marks it.
+    pub unmarked: bool = false
 
 
 pub model BodySelection:
@@ -44,11 +46,14 @@ pub def body_reading(
     inputs: list[CapturedInput],
     record_writer: str,
     retain_projections: bool = false,
+    validated: bool = false,
+    trust_mark: bool = false,
 ) -> Result[BodyReading, str]:
     """
     Stage source changes against the graph that owns this request's checked bodies. An editor reads its own view.
     A linked build has a separate view because its bodies name the compiled provider's declarations. The shared
-    graph supplies ordinary source builds and checks. The writer generation is one input to the projections.
+    graph supplies ordinary source builds and checks. The writer generation is one input to the projections. With
+    `trust_mark`, a unit without the mark (`trust_mark_key`) is staged and selected as a validated request is.
     """
     mut graph_view = str(HOME_VIEW)
     if is_editor_view(view):
@@ -59,10 +64,15 @@ pub def body_reading(
     reading = begin_work()
     graph = store_result(admission.open(graph_view))?
     record_work(Operation.EngineSelect, "graph-snapshot", reading)
+    mut unmarked = false
+    if trust_mark and not validated:
+        unmarked = store_result(get(graph, trust_mark_key(source_origin(ready), ready.source)))? is None
     projecting = begin_work()
-    projected = prepare_captured_source_inputs(graph, begin(graph), ready, inputs, record_writer, retain_projections)?
+    projected = prepare_captured_source_inputs(
+        graph, begin(graph), ready, inputs, record_writer, retain_projections, validated or unmarked,
+    )?
     record_work(Operation.EngineSelect, "captured-sources", projecting)
-    return Ok(BodyReading(graph=graph, projected=projected))
+    return Ok(BodyReading(graph=graph, projected=projected, unmarked=unmarked))
 
 
 pub def select_bodies(
@@ -72,13 +82,17 @@ pub def select_bodies(
     inputs: list[CapturedInput],
     listing_refusals: bool,
     record_writer: str,
+    validated: bool = false,
 ) -> Result[BodySelection, str]:
     """
     Select the checked bodies a build reuses from the request's captured source and selected library shapes.
     Shape entries supply one exact current value or an admitted removal per provider owner. Listing refusals
-    check every owner afresh.
+    check every owner afresh. A `validated` selection has no edit cutoff: every retained record is validated, as the
+    retry of a request that met a stale record needs (`StaleRetention`).
     """
-    mut reading = body_reading(admission, view, ready, inputs, record_writer, retain_projections=true)?
+    mut reading = body_reading(
+        admission, view, ready, inputs, record_writer, retain_projections=true, validated=validated, trust_mark=true,
+    )?
     origin = source_origin(ready)
     selecting = begin_work()
     mut provider_shapes = selected_provider_call_shapes(ready, reading.projected.dependency_modules)?
@@ -92,7 +106,7 @@ pub def select_bodies(
         reading.graph,
         reading.projected.keys + unavailable,
         [CHECKER_PROFILE, LOWERING_PROFILE],
-        not listing_refusals,
+        not listing_refusals and not validated and not reading.unmarked,
     )?
     mut invalid: list[str] = []
     if listing_refusals:
@@ -105,3 +119,12 @@ pub def select_bodies(
     record_work(Operation.EngineSelect, "edit-readers", selecting)
     return Ok(BodySelection(reading=reading, invalid=invalid, reached=reached, provider_shapes=provider_shapes,
         recheck_provider_callers=recheck_provider_callers))
+
+
+pub def trust_mark_key(origin: str, source: str) -> str:
+    """
+    Where a graph view records that a request of the unit at `source` validated every evaluation it retained in full,
+    after which the edit cutoff may trust the unit's evaluations: every request that changes or removes a record retires
+    the readers it leaves stale, in any unit, so an evaluation the cutoff trusts read nothing changed since.
+    """
+    return f"incan.engine.cutoff-trust/1\t{origin}\t{source}"

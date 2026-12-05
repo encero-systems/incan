@@ -1,0 +1,205 @@
+"""
+Publish a request's records in the shared graph view when another request moved that view after this one selected it.
+The move is only the trigger to look: each evaluation this request made is published when every record it read outside
+this request still holds in the current view, and the readers the current view holds of the records this request
+changes are retired there, as they were in the view it selected. An evaluation whose read no longer holds is a
+conflict: the evaluations that hold on their own are published, and the request runs again on the new view.
+"""
+
+from pub::incan_platform.store import Snapshot, Transaction, begin_compared, get, stage_put
+from pub::incan_platform.store.codec import KIND_VALUE, Write
+from pub::internal_models import decode_read_receipt
+from pub::internal_models.checker_records import CHECKER_PROFILE
+from pub::internal_models.records import ReadReceipt, ReadWitness, RecordKey, RecordRequest, encode_record_key
+from pub::internal_models.source_value_records import SOURCE_PROFILE
+from compiler_graph_records import (
+    DirectReader, InputReaders, evaluation_keys, evaluation_record_key, output_index_key, select_edit_readers,
+    supersede_outputs, witness_request, witnesses_validate,
+)
+from compiler_graph_rows import read_pointer
+from compiler_owner_retirement import OWNER_FAMILIES, retire_stale_readers
+from compiler_plan_values import LOWERING_PROFILE
+from pub::incan_platform.error_text import store_result
+
+# Where a request stages each evaluation's read receipt; every evaluation it made has one.
+const RECEIPT_PREFIX: str = "incan.engine.receipt\t"
+
+
+pub model FreshEvaluation:
+    """One evaluation a request staged: its receipt, output key, owner and every key its publication writes."""
+
+    pub receipt: ReadReceipt
+    pub root: str
+    pub value_key: str
+    pub owner: str
+    pub keys: list[str]
+
+
+pub model MovedView:
+    """What looking at a moved graph view found for one request."""
+
+    # The evaluations this request made, each validated against the current view.
+    pub validated: int = 0
+    # The outputs whose reads no longer hold, and the source records another request changed to other values.
+    pub stale: list[str] = []
+    # The readers the current view held of the records this request changes, retired there.
+    pub retired: int = 0
+
+
+pub def settle_on_moved_view(
+    base: Snapshot, current: Snapshot, mut transaction: Transaction, changed: Borrowed[list[RecordKey]],
+    kept: Borrowed[set[str]],
+) -> Result[MovedView, str]:
+    """
+    Validate `transaction`, staged against `base`, against `current`. When every read holds, retire the readers
+    `current` holds of the records the transaction changes, which it did not write or keep as `base` named them, and
+    compare the transaction against `current`'s revision, so a later move is looked at again.
+    """
+    written = set([write.key for write in transaction.writes])
+    fresh = fresh_evaluations(transaction)?
+    mut stale = source_conflicts(base, current, transaction)?
+    for evaluation in fresh:
+        if not holds(current, evaluation, written)?:
+            stale.append(evaluation.value_key)
+    if len(stale) > 0:
+        return Ok(MovedView(validated=len(fresh), stale=stale))
+    direct = select_edit_readers(current, changed, [CHECKER_PROFILE, LOWERING_PROFILE], false)?.direct
+    unseen = unvalidated_readers(base, direct, kept)?
+    unkept: set[str] = set()
+    retired = retire_stale_readers(current, transaction, unseen, unkept)?
+    transaction.compared = Some(current.index)
+    return Ok(MovedView(validated=len(fresh), retired=retired))
+
+
+pub def holding_evaluations(current: Snapshot, transaction: Borrowed[Transaction]) -> Result[Option[Transaction], str]:
+    """
+    The evaluations of `transaction` that hold in `current` on their own, staged against `current`: each read holds
+    there or is another of these evaluations' output, and an owner's evaluations go together or not at all.
+    """
+    mut values: Dict[str, bytes] = {}
+    for write in transaction.writes:
+        if write.kind == KIND_VALUE:
+            values[write.key] = write.value
+    mut held = fresh_evaluations(transaction)?
+    mut changing = true
+    while changing:
+        produced = set([evaluation.value_key for evaluation in held])
+        mut failed: set[str] = set()
+        for evaluation in held:
+            if not holds(current, evaluation, produced)?:
+                failed.add(evaluation.owner)
+        changing = len(failed) > 0
+        held = [evaluation for evaluation in held if evaluation.owner not in failed]
+    if len(held) == 0:
+        return Ok(None)
+    mut staged = begin_compared(current)
+    for evaluation in held:
+        for key in evaluation.keys:
+            if key in values:
+                stage_put(staged, key, values[key])
+    supersede_outputs(current, staged)?
+    return Ok(Some(staged))
+
+
+def fresh_evaluations(transaction: Borrowed[Transaction]) -> Result[list[FreshEvaluation], str]:
+    """Each evaluation `transaction` stages, read from its receipt."""
+    mut fresh: list[FreshEvaluation] = []
+    for write in transaction.writes:
+        if write.kind != KIND_VALUE or not write.key.startswith(RECEIPT_PREFIX):
+            continue
+        receipt = decode_read_receipt(write.value)?
+        output = receipt.preparation.output
+        value_key = encode_record_key(output)?
+        # An owner's outputs follow from one check; any other evaluation stands alone.
+        mut owner = value_key
+        if output.family in OWNER_FAMILIES:
+            owner = f"{output.origin}\t{output.identity}"
+        keys = evaluation_keys(write.key, receipt)?
+        fresh.append(
+            FreshEvaluation(
+                receipt=receipt, root=write.key[len(RECEIPT_PREFIX):], value_key=value_key, owner=owner, keys=keys,
+            ),
+        )
+    return Ok(fresh)
+
+
+def holds(current: Snapshot, evaluation: Borrowed[FreshEvaluation], written: Borrowed[set[str]]) -> Result[bool, str]:
+    """
+    Whether every read of `evaluation` of a record outside `written` still holds in `current`: the record witnesses the
+    same meaning, and an output read is still its slot's current output, so a retired evaluation's output is never
+    used without that evaluation being asked again.
+    """
+    mut verified: Dict[str, tuple[RecordRequest, str]] = {}
+    if not witnesses_validate(current, evaluation.root, evaluation.receipt, verified, Some(written.clone()))?:
+        return Ok(false)
+    for witness in evaluation.receipt.witnesses:
+        if let ReadWitness.Found(_, _) = witness:
+            key = encode_record_key(witness_request(witness).key)?
+            if key not in written and not output_current(current, key)?:
+                return Ok(false)
+    return Ok(true)
+
+
+def output_current(current: Snapshot, key: str) -> Result[bool, str]:
+    """Whether a read record is not an evaluation's output, or is the output its slot names in `current`."""
+    fields = key.split("\t")
+    if len(fields) != 6 or fields[1] == SOURCE_PROFILE:
+        return Ok(true)
+    for profile in [CHECKER_PROFILE, LOWERING_PROFILE]:
+        if store_result(get(current, evaluation_record_key(profile, key)))? is None:
+            continue
+        match store_result(get(current, output_index_key(profile, key)?))?:
+            Some(pointer) => return Ok(read_pointer(pointer)? == key)
+            None => return Ok(false)
+    return Ok(true)
+
+
+def source_conflicts(base: Snapshot, current: Snapshot, transaction: Borrowed[Transaction]) -> Result[list[str], str]:
+    """The source records this request writes that another request changed, since `base`, to another value."""
+    mut conflicts: list[str] = []
+    for write in transaction.writes:
+        fields = write.key.split("\t")
+        if len(fields) != 6 or fields[1] != SOURCE_PROFILE:
+            continue
+        now = store_result(get(current, write.key))?
+        if same(now, store_result(get(base, write.key))?):
+            continue
+        mut mine: Option[bytes] = None
+        if write.kind == KIND_VALUE:
+            mine = Some(write.value)
+        if not same(now, mine):
+            conflicts.append(write.key)
+    return Ok(conflicts)
+
+
+def unvalidated_readers(
+    base: Snapshot, direct: list[InputReaders], kept: Borrowed[set[str]],
+) -> Result[list[InputReaders], str]:
+    """
+    The readers in `direct` this request did not validate: a reader it kept is left only while the current view still
+    indexes the very output `base` indexed, which is the evaluation this request validated.
+    """
+    mut unseen: list[InputReaders] = []
+    for input in direct:
+        mut readers: list[DirectReader] = []
+        for reader in input.readers:
+            if reader.profile == CHECKER_PROFILE and reader.output.identity in kept:
+                value_key = encode_record_key(reader.output)?
+                match store_result(get(base, output_index_key(reader.profile, value_key)?))?:
+                    Some(pointer) =>
+                        if read_pointer(pointer)? == value_key:
+                            continue
+                    None => pass
+            readers.append(reader)
+        unseen.append(InputReaders(input=input.input, readers=readers))
+    return Ok(unseen)
+
+
+def same(left: Option[bytes], right: Option[bytes]) -> bool:
+    """Whether two optional record values are both absent or both present with equal bytes."""
+    match left:
+        Some(value) =>
+            match right:
+                Some(other) => return value == other
+                None => return false
+        None => return right is None

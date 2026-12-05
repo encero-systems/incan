@@ -1,14 +1,13 @@
 """The E1a unit-record producer: obtain today's whole native unit and select its exact payload in a project view."""
 
-from pub::incan_platform.store import FrameRead, stage_put
+from pub::incan_platform.store import stage_put
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from std.environ import get_or
-from std.primitives.locking import LockGuard
 from rust::std::rc import Rc
 from rust::std::mem import drop, take
-from engine_body_selection import body_reading, select_bodies
+from engine_body_selection import body_reading, select_bodies, trust_mark_key
 from engine_capture import BuildEpoch, InputRole, SelectedHome
 from bakery import fact_file, find_executable_payload, find_launch_executable_payload
 from bakery_records import Fact
@@ -37,15 +36,16 @@ from compiler_plan_values import (
 )
 from compiler_plan_modules import PlanModuleAdmissions, plan_module_admissions
 from compiler_source_projection import SourceProjection
-from compiler_refusals import PreparedWarnings, replay_checked_warnings
+from compiler_refusals import replay_checked_warnings
 from compiler_graph_records import (
     EditCutoff, EditReaders, PlanImportReach, ReceiptProjectionCache,
     retire_compiler_versions, retire_executable_predecessors, supersede_outputs,
 )
 from compiler_body_fallbacks import plan_module_origins
-from graph_read_demands import GraphDemand, note_graph_demand
+from compiler_owner_retirement import retire_stale_readers
+from graph_read_demands import note_graph_demand
 from engine_epochs import load_epoch
-pub from engine_program_records import NativeUnit
+pub from engine_program_records import NativeUnit, ProgramOutcome, SealedProgram
 from engine_program_records import (
     RestoredProgramSelection, SELECTION_KEY, decode_program, encode_selection, program_key, program_view,
     selected_program_handle,
@@ -103,70 +103,6 @@ from compiler_runtime_requirements import (
 )
 from files import json_text, read_bytes
 from pub::incan_platform.error_text import io_result, store_result
-
-pub model SealedProgram:
-    """A baked executable's fact, the path of its view and whether it was linked against shared carriers."""
-
-    pub fact: Fact
-    pub binary: str
-    pub shared: bool
-
-
-pub model ProgramOutcome:
-    """One caller's selection and the whole-unit producer work performed for it."""
-
-    pub code: i32
-    pub unit: Option[NativeUnit] = None
-    pub evaluations: int = 0
-    pub body_evaluations: int = 0
-    pub incomplete_provider_proof: str = ""
-    # Checked bodies the compiler restored from the request view's records instead of checking them, as it reports.
-    pub body_reuses: int = 0
-    # Checked-body pages the request selected, encoded and wrote; and restored pages the compiler had to decode.
-    pub body_page_writes: int = 0
-    pub body_page_decodes: int = 0
-    pub body_ir_evaluations: int = 0
-    pub native_bakes: int = 0
-    pub plan_function_evaluations: int = 0
-    pub plan_function_reuses: int = 0
-    pub lowering_demand_evaluations: int = 0
-    pub lowering_demand_reuses: int = 0
-    pub native_interface_evaluations: int = 0
-    # Modules whose functions the compiler restored from their module plan records, lowering none of their bodies.
-    pub plan_module_reuses: int = 0
-    pub reusable_declarations: int = 0
-    pub all_declarations: int = 0
-    pub checker_reuse: str = "0/0 reusable declarations"
-    pub artifact_refusals: Dict[str, int] = {}
-    pub console: str = ""
-    pub epoch_reads: int = 0
-    # Index pages this engine read and keys it listed while producing the unit, before the request commits.
-    pub index_pages: int = 0
-    pub keys_listed: int = 0
-    pub store_frames_read: int = 0
-    pub store_frame_bytes: int = 0
-    pub store_decoded_bytes: int = 0
-    pub store_metadata_bytes_copied: int = 0
-    pub store_index_bytes_checked: int = 0
-    pub store_digest_only_payload_bytes: int = 0
-    pub store_digest_only_reads: int = 0
-    pub frame_reads: list[FrameRead] = []
-    pub graph_demands: list[GraphDemand] = []
-    # Present only when the reported activation can prove the complete lowering cohort.
-    pub lowering_work: Option[LoweringWork] = None
-    pub transaction: Option[Transaction] = None
-    # Source and checked-body records for an editor overlay or a library-linked executable in its own graph view.
-    pub view_transaction: Option[Transaction] = None
-    pub claim: Option[Rc[LockGuard]] = None
-    pub prepared_warnings: Option[PreparedWarnings] = None
-    # The executable this request baked, whose view waits for the request's commit: see `view_sealed`.
-    pub sealed: Option[SealedProgram] = None
-    # Why the records producer gave this unit no per-declaration records, when the engine compiled it whole.
-    pub whole_unit: str = ""
-    # A library build, which succeeds with no native descriptor to select.
-    pub library: bool = false
-    pub restored_selection: Option[RestoredProgramSelection] = None
-
 
 pub model CheckOutcome:
     """One compiler check completion and the console frame containing its text or JSON report."""
@@ -406,7 +342,7 @@ pub def obtain(
         selector=selector, console=console, epoch_reads=epoch_reads, record_writer=record_writer,
         listing_refusals=listing_refusals, report_lowering=report_lowering,
     )
-    mut outcome = obtain_record_program(request, admission, previous_view, view_retry, indexed_retry, receipts)?
+    mut outcome = retried_record_program(request, admission, previous_view, view_retry, indexed_retry, receipts)?
     return Ok(with_provider_body_work(outcome, preparation.provider_bodies))
 
 
@@ -425,10 +361,33 @@ def manifest_free_capture(captured: Borrowed[Option[BuildEpoch]]) -> bool:
         None => return false
 
 
-def obtain_record_program(
+def retried_record_program(
     request: RecordProgramRequest, mut admission: SnapshotAdmission, previous_view: Option[Snapshot],
     view_retry: Option[NativeUnit], indexed_retry: Option[NativeUnit],
     mut receipts: BorrowedMut[ReceiptProjectionCache],
+) -> Result[ProgramOutcome, str]:
+    """
+    Obtain the unit under the edit's cutoff. When publication meets a retained record the cutoff trusted that no longer
+    satisfies the build, the request runs once more with every retained record validated, so the stale ones are
+    compiled fresh and their new records replace them. The retry is traced, journaled and counted; a
+    stale record after full validation means the store itself is damaged.
+    """
+    first = obtain_record_program(request.clone(), admission, previous_view, view_retry, indexed_retry, receipts)?
+    match first.stale:
+        None => return Ok(first)
+        Some(stale) =>
+            stale.retried(request.store)?
+            mut second = obtain_record_program(request.clone(), admission, None, None, None, receipts, validated=true)?
+            if let Some(again) = second.stale:
+                return Err(again.damaged(request.store))
+            second.stale_retries = 1
+            return Ok(second)
+
+
+def obtain_record_program(
+    request: RecordProgramRequest, mut admission: SnapshotAdmission, previous_view: Option[Snapshot],
+    view_retry: Option[NativeUnit], indexed_retry: Option[NativeUnit],
+    mut receipts: BorrowedMut[ReceiptProjectionCache], validated: bool = false,
 ) -> Result[ProgramOutcome, str]:
     """Keep the request's sidecars and native claim alive through the success or failure that consumes them."""
     let ready: Borrowed[UnitDescription] = request.unit
@@ -451,6 +410,7 @@ def obtain_record_program(
     # 3. The native producer owns the payload claim. Checked records follow the graph that authorized them.
     mut selection = select_bodies(
         admission, request.view, ready, request.epoch.inputs, request.listing_refusals, request.record_writer,
+        validated,
     )?
     recheck_provider_callers = selection.recheck_provider_callers
     graph = selection.reading.graph
@@ -509,7 +469,7 @@ def obtain_record_program(
     drop(previous_payload)
     drop(held_view)
     return settle_record_program(
-        request, graph, projected, captured_sources, selection.reached.cutoff, selected,
+        request, graph, projected, captured_sources, selection.reached, selection.reading.unmarked, selected,
         produced, key, binary, body_output, records, plan_report, plan_counts, completed_plan_events, provider_shapes,
     )
 
@@ -624,11 +584,17 @@ def read_completed_plan_report(
 
 def settle_record_program(
     request: RecordProgramRequest, graph: Snapshot, projected: PreparedSourceInputs,
-    mut captured_sources: Dict[str, SourceProjection], cutoff: EditCutoff, selected: SelectedProgramRecords,
+    mut captured_sources: Dict[str, SourceProjection], reached: EditReaders, unmarked: bool,
+    selected: SelectedProgramRecords,
     produced: Made, key: Key, binary: Path, body_output: Path, records: Path, plan_report: Path, plan_counts: PlanRecordCounts,
     completed_plan_events: Option[CompletedPlanEvents], provider_shapes: ProviderCallShapeSelection,
 ) -> Result[ProgramOutcome, str]:
-    """Stage one successful unit, its compiler records and its index under their existing publication rules."""
+    """
+    Stage one successful unit, its compiler records and its index under their existing publication rules. Every
+    evaluation that read a record this request changed or removed, and that it neither wrote again nor kept, is retired
+    in the same transaction; a unit validated in full for the first time is marked, so the cutoff may trust it after.
+    """
+    let cutoff: Borrowed[EditCutoff] = reached.cutoff
     let epoch: Borrowed[BuildEpoch] = request.epoch
     origin = selected.origin
     # 4. Source edits cannot certify a native unit for a different captured epoch.
@@ -658,6 +624,8 @@ def settle_record_program(
             request, produced, request_transaction, graph, projected, captured_sources, cutoff,
             selected, body_output, records, plan_report, completed_plan_events, provider_shapes,
         )?
+        if let Some(stale) = bodies.stale:
+            return Ok(ProgramOutcome(code=0, stale=Some(stale), console=request.console))
         checker_counts = counts
         plan_module_reuses = module_reuses
         request_transaction = bodies.transaction
@@ -676,6 +644,18 @@ def settle_record_program(
     retire_executable_predecessors(graph, request_transaction, origin, CHECKER_PROFILE)?
     retire_compiler_versions(graph, request_transaction, origin, LOWERING_PROFILE)?
     supersede_outputs(graph, request_transaction)?
+    kept_bodies = [body.identity for body in selected.bodies]
+    kept = set(kept_bodies)
+    retired = retire_stale_readers(graph, request_transaction, reached.direct, kept)?
+    mut shared_base: Option[Snapshot] = None
+    if shared_graph:
+        # A publication that finds the shared view moved on validates this request against it first.
+        request_transaction.compared = Some(graph.index)
+        shared_base = Some(graph.clone())
+    mut validations = 0
+    if unmarked:
+        stage_put(request_transaction, trust_mark_key(origin, request.unit.source), b"")
+        validations = 1
     fact = produced_fact(produced.fact)?
     unit = NativeUnit(
         identity=key.digest, payload=executable_payload(fact, binary.name())?, binary=binary.0, warnings=produced.warnings,
@@ -719,6 +699,11 @@ def settle_record_program(
             view_transaction=view_records,
             claim=produced.claim,
             prepared_warnings=produced.prepared_warnings,
+            stale_readers_retired=retired,
+            unit_validations=validations,
+            graph_base=shared_base,
+            changed_records=projected.keys.clone(),
+            kept_bodies=kept_bodies,
             sealed=sealed,
         ),
     )

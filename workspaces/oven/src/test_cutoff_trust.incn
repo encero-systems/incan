@@ -1,0 +1,182 @@
+"""
+An edit's cutoff trusts an evaluation only while nothing it read has changed or gone since it was last validated,
+whichever request made the change and whichever unit the evaluation belongs to.
+"""
+
+from rust::std::process import Child, Command, Stdio
+from rust::std::str import from_utf8
+from std.environ import get_or
+from std.fs import Path
+from std.json import JsonValue
+from files import make_directory, write
+from json_fields import required_int
+from lowering_record_fixtures import command_proof
+from scratch import scratch_directory
+from test_engine_connections import linked_home, owner_stop
+
+
+pub def test_a_signature_one_project_changes_is_checked_again_for_another_project() -> Result[None, str]:
+    """
+    Two single-file projects of one workspace build in the shared graph and call different functions of the Loaf `dep`,
+    both of which call `base`. After `base` gains a defaulted parameter, the first project's build checks its own reader
+    again; the second project's next build finds `dep` already current, and still checks its reader of `base` again
+    instead of trusting it, prints the right value, and runs once.
+    """
+    scratch = scratch_directory()?
+    home = linked_home(scratch.path().joinpath("home"))?
+    root = scratch.path().joinpath("workspace")
+    store = scratch.path().joinpath("store")
+    make_directory(root.joinpath("dep/src"))?
+    write(root.joinpath("loaf.toml"), "[workspace]\nmembers = [\"first\", \"second\", \"dep\"]\n")?
+    write(root.joinpath("dep/loaf.toml"), "[project]\nname = \"dep\"\nversion = \"0.1.0\"\n")?
+    write(root.joinpath("dep/src/lib.incn"), library("", "1"))?
+    program(root.joinpath("first"), "first_value")?
+    program(root.joinpath("second"), "second_value")?
+    assert run(root.joinpath("first"), home, store)?.value == "1", "the first project before the change"
+    assert run(root.joinpath("second"), home, store)?.value == "2", "the second project before the change"
+    write(root.joinpath("dep/src/lib.incn"), library("step: int = 0", "1 + step"))?
+    assert run(root.joinpath("first"), home, store)?.value == "1", "the first project after the change"
+    second = run(root.joinpath("second"), home, store)?
+    assert second.value == "2", f"the second project printed {second.value}"
+    assert required_int(second.report, "stale_retries")? == 0, "the second project met a stale reader"
+    return owner_stop(binary(), home, store)
+
+
+pub def test_a_retired_reader_is_checked_again_and_its_callers_are_kept() -> Result[None, str]:
+    """
+    The second project's `helper` reads the signature of `dep`'s `base`, and `twice` reads `helper`'s. When the first
+    project's build changes `base`, it retires `helper` with every later stage of its check. The second project's next
+    build checks `helper` again and keeps `twice` and `main`, whose reads did not change, whether `helper`'s checked
+    output then differs (a new parameter) or not (a new docstring), and never runs twice. Each unit's first build
+    validates it in full and marks it; later builds trust the mark.
+    """
+    scratch = scratch_directory()?
+    home = linked_home(scratch.path().joinpath("home"))?
+    root = scratch.path().joinpath("workspace")
+    store = scratch.path().joinpath("store")
+    make_directory(root.joinpath("dep/src"))?
+    write(root.joinpath("loaf.toml"), "[workspace]\nmembers = [\"first\", \"second\", \"dep\"]\n")?
+    write(root.joinpath("dep/loaf.toml"), "[project]\nname = \"dep\"\nversion = \"0.1.0\"\n")?
+    write(root.joinpath("dep/src/lib.incn"), base("", "The base."))?
+    project(root.joinpath("first"), "from pub::dep import base\n\n\ndef main() -> None:\n    println(base())\n")?
+    project(root.joinpath("second"), callers())?
+    first = run(root.joinpath("first"), home, store)?
+    assert required_int(first.report, "unit_validations")? == 1, "the first project's first build marks it"
+    second = run(root.joinpath("second"), home, store)?
+    assert second.value == "22", f"the second project printed {second.value}"
+    assert required_int(second.report, "unit_validations")? == 1, "the second project's first build marks it"
+    for docstring in ["The base.", "The base, a base."]:
+        write(root.joinpath("dep/src/lib.incn"), base(", step: int = 0", docstring))?
+        changed = run(root.joinpath("first"), home, store)?
+        assert required_int(changed.report, "stale_readers_retired")? > 0, "the change retired no reader"
+        assert required_int(changed.report, "unit_validations")? == 0, "a marked unit was validated again"
+        after = run(root.joinpath("second"), home, store)?
+        assert after.value == "22", f"after `{docstring}` the second project printed {after.value}"
+        assert required_int(after.report, "body_evaluations")? == 1, "only `helper` is checked again"
+        assert required_int(after.report, "body_ir_evaluations")? == 1, "`helper`'s later stages follow its check"
+        assert required_int(after.report, "body_reuses")? == 2, "`twice` and `main` are kept"
+        assert required_int(after.report, "stale_retries")? == 0, "the second project met a stale reader"
+        assert required_int(after.report, "unit_validations")? == 0, "a marked unit was validated again"
+    return owner_stop(binary(), home, store)
+
+
+pub def test_builds_of_several_projects_in_one_graph_view_at_once_never_run_again() -> Result[None, str]:
+    """
+    Four single-file projects of one workspace build at once in the shared graph, before and after a change to the
+    Loaf they all read. A publication can find the view moved on by another, but none read a record another changed to
+    a different value, so none runs again, and each prints its value.
+    """
+    scratch = scratch_directory()?
+    home = linked_home(scratch.path().joinpath("home"))?
+    root = scratch.path().joinpath("workspace")
+    store = scratch.path().joinpath("store")
+    names = ["one", "two", "three", "four"]
+    make_directory(root.joinpath("dep/src"))?
+    members = ", ".join([f"\"{name}\"" for name in names])
+    write(root.joinpath("loaf.toml"), f"[workspace]\nmembers = [{members}, \"dep\"]\n")?
+    write(root.joinpath("dep/loaf.toml"), "[project]\nname = \"dep\"\nversion = \"0.1.0\"\n")?
+    write(root.joinpath("dep/src/lib.incn"), library("", "1"))?
+    for name in names:
+        program(root.joinpath(name), "first_value")?
+    for change in ["", "step: int = 0"]:
+        if change != "":
+            write(root.joinpath("dep/src/lib.incn"), library(change, "1 + step"))?
+        mut children: list[Child] = []
+        for name in names:
+            children.append(started(root.joinpath(name), home, store)?)
+        while len(children) > 0:
+            ran = finished(root, children.pop())?
+            assert ran.value == "1", f"a project printed {ran.value}"
+            assert required_int(ran.report, "graph_conflict_reruns")? == 0, "parallel builds ran a project again"
+            assert required_int(ran.report, "stale_retries")? == 0, "a project met a stale reader"
+    return owner_stop(binary(), home, store)
+
+
+def callers() -> str:
+    """The second project's script: `helper` reads `base`'s signature, `twice` reads `helper`'s."""
+    mut source = "from pub::dep import base\n\n\ndef helper() -> int:\n    \"\"\"Ten more than the base.\"\"\"\n"
+    source = source + "    return base() + 10\n\n\ndef twice() -> int:\n    \"\"\"Twice what helper returns.\"\"\"\n"
+    return source + "    return helper() * 2\n\n\ndef main() -> None:\n    println(twice())\n"
+
+
+def base(parameters: str, docstring: str) -> str:
+    """`dep`'s library: `base`, with `parameters` after its first and `docstring`."""
+    return f"pub def base(offset: int = 0{parameters}) -> int:\n    \"\"\"{docstring}\"\"\"\n    return 1 + offset\n"
+
+
+def project(root: Path, main: str) -> Result[None, str]:
+    """A one-file project depending on `dep`, whose script is `main`."""
+    make_directory(root.joinpath("src"))?
+    mut manifest = f"[project]\nname = \"{root.name()}\"\nversion = \"0.1.0\"\n"
+    manifest = manifest + "\n[project.scripts]\nmain = \"src/main.incn\"\n"
+    write(root.joinpath("loaf.toml"), manifest + "\n[dependencies]\ndep = { path = \"../dep\" }\n")?
+    return write(root.joinpath("src/main.incn"), main)
+
+
+def library(parameters: str, value: str) -> str:
+    """`dep`'s library: `base`, and two functions that call it."""
+    mut source = f"pub def base({parameters}) -> int:\n    \"\"\"The base.\"\"\"\n    return {value}\n\n\n"
+    source = source + "pub def first_value() -> int:\n    \"\"\"One.\"\"\"\n    return base()\n\n\n"
+    return source + "pub def second_value() -> int:\n    \"\"\"Two.\"\"\"\n    return base() + 1\n"
+
+
+def program(root: Path, function: str) -> Result[None, str]:
+    """A one-file project depending on `dep`, printing `function`'s value."""
+    return project(root, f"from pub::dep import {function}\n\n\ndef main() -> None:\n    println({function}())\n")
+
+
+model Ran:
+    """One build's engine report and what its program printed."""
+
+    pub report: JsonValue
+    pub value: str
+
+
+def run(project: Path, home: Path, store: Path) -> Result[Ran, str]:
+    """Run a project's program in release from `home`, as the lowering records are published, with an engine report."""
+    return finished(project, started(project, home, store)?)
+
+
+def started(project: Path, home: Path, store: Path) -> Result[Child, str]:
+    """Start a project's program in release from `home`, with an engine report, without waiting for it."""
+    mut command = Command.new(binary())
+    command.args(["run", "src/main.incn", "--profile", "release", "--engine-report"]).current_dir(project.0)
+    command.env("INCAN_HOME", home.0).env("INCAN_BAKERY", store.0).env_remove("INCAN_ENGINE_TRACE")
+    command.stdin(Stdio.null()).stdout(Stdio.piped()).stderr(Stdio.piped())
+    return command.spawn().map_err((error) => str(error))
+
+
+def finished(project: Path, child: Child) -> Result[Ran, str]:
+    """Wait for a started program: its engine report and what it printed. It must succeed."""
+    outcome = child.wait_with_output().map_err((error) => str(error))?
+    printed = str(from_utf8(outcome.stdout).map_err((error) => str(error))?)
+    if not outcome.status.success():
+        failed = str(from_utf8(outcome.stderr).map_err((error) => str(error))?)
+        return Err(f"{project.name()} failed: {printed}{failed}")
+    lines = printed.split("\n")
+    return Ok(Ran(report=command_proof(outcome.stdout)?, value="\n".join(lines[1:]).strip()))
+
+
+def binary() -> str:
+    """The Oven these tests run: the engine under test, or the installed one."""
+    return get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")

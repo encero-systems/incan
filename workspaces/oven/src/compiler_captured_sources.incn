@@ -108,11 +108,14 @@ pub def prepare_captured_source_inputs(
     inputs: list[CapturedInput],
     compiler: str = "",
     retain_projections: bool = false,
+    validated: bool = false,
 ) -> Result[PreparedSourceInputs, str]:
     """
     Stage captured source projections and report only keys whose semantic values differ from the selected view. The
     unit's compiler generation is one of them: under another compiler it changes, and every checked record reads it.
-    A dependency read from a pinned tree is no captured input; its modules are confirmed once per pin instead.
+    A dependency read from a pinned tree is no captured input; its modules are confirmed once per pin instead. A
+    `validated` staging projects every module afresh rather than carry a selected projection, as a retry over a stale
+    record does (`StaleRetention`): a record missing from the graph is staged again and its readers are checked again.
     """
     mut staging = SourceStaging(
         selected=selected,
@@ -121,6 +124,7 @@ pub def prepare_captured_source_inputs(
         origin=source_origin(unit),
         engine=observe(Path(executable()?))?.stamp,
         retain_projections=retain_projections,
+        validated=validated,
     )
     staging.generation(compiler)?
     for input in inputs:
@@ -143,6 +147,8 @@ model SourceStaging:
     # The projecting engine's stamp: every projection is made from it as well as from the module's bytes.
     engine: str
     retain_projections: bool
+    # Project every module afresh, carrying nothing from the selected graph.
+    validated: bool = false
     roots: CapturedDependencyRoots = CapturedDependencyRoots()
     changed: list[RecordKey] = []
     positioned: Dict[str, bytes] = {}
@@ -182,7 +188,7 @@ model SourceStaging:
             start=0,
             end=0,
         )
-        if carried_projection(self.selected, capture, identity, self.positioned)?:
+        if not self.validated and carried_projection(self.selected, capture, identity, self.positioned)?:
             if local:
                 self.carried.add(identity[1])
             return Ok(None)
@@ -265,7 +271,7 @@ model SourceStaging:
         mut previous: list[str] = []
         if let Some(stored) = store_result(get(self.selected, slot))?:
             text = source_text(key, stored)?
-            held = text.startswith(header)
+            held = text.startswith(header) and not self.validated
             for line in text.split("\n"):
                 parts = line.split("\t")
                 if len(parts) == 2 and held:
