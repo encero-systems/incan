@@ -21,10 +21,9 @@ pub model ProviderCallShape:
 
 
 pub model ProviderCallShapeSelection:
-    """Captured shape values, proven module coverage, and prior values a narrower capture cannot reuse."""
+    """Captured shape values and prior values a narrower capture cannot reuse."""
 
     pub values: Dict[str, ProviderCallShape] = {}
-    pub covered_modules: set[tuple[str, str]] = set()
     pub uncaptured: Dict[str, RecordKey] = {}
 
 
@@ -33,7 +32,6 @@ pub def selected_provider_call_shapes(
 ) -> Result[ProviderCallShapeSelection, str]:
     """Read each reached immutable member once and bind its owners to this request's authored source identities."""
     mut shapes: Dict[str, ProviderCallShape] = {}
-    mut covered: set[tuple[str, str]] = set()
     if len(unit.provider_call_shapes) == 0 or len(modules) == 0:
         return Ok(ProviderCallShapeSelection())
     origin = source_origin(unit)
@@ -45,12 +43,9 @@ pub def selected_provider_call_shapes(
         provider = unit.provider_call_shapes[loaf.dir]
         project = Path(provider[0])
         member = provider[1]
-        selected = read_provider_call_shapes(Path(loaf.dir).joinpath(member.path), member)?
-        for source in selected.covered_modules:
-            if let Some(module) = captured_provider_module(project, source, loaf.name, modules)?:
-                covered.add((loaf.name, module))
-        for owner in selected.owners:
-            # A complete library Fact can contain owners this request did not capture.
+        owners = read_provider_call_shapes(Path(loaf.dir).joinpath(member.path), member)?
+        for owner in owners:
+            # The library Fact can contain owners this request did not capture.
             module = match captured_provider_module(project, owner.module, loaf.name, modules)?:
                 Some(found) => found
                 None => continue
@@ -59,7 +54,7 @@ pub def selected_provider_call_shapes(
             if slot in shapes:
                 return Err(f"selected providers publish two checked call shapes for {loaf.name}:{module}:{owner.identity}")
             shapes[slot] = ProviderCallShape(key=key, digest=provider_call_shape_digest(owner)?)
-    return Ok(ProviderCallShapeSelection(values=shapes, covered_modules=covered))
+    return Ok(ProviderCallShapeSelection(values=shapes))
 
 
 def captured_provider_module(
@@ -79,7 +74,10 @@ pub def stage_provider_call_shapes(
     selected: Snapshot, mut prepared: Transaction, unit: UnitDescription,
     modules: Borrowed[Dict[str, tuple[str, str]]], mut shapes: BorrowedMut[ProviderCallShapeSelection],
 ) -> Result[list[RecordKey], str]:
-    """Stage each changed witness before traversing readers, including deletions authorized by the selected member."""
+    """
+    Stage changed witnesses before traversing their readers. A previously witnessed shape in a captured module is
+    withdrawn when the selected Fact has no value for it.
+    """
     origin = source_origin(unit)
     packages = set([loaf.name for loaf in unit.loaves if loaf.is_dependency()])
     captured = set([module for module in modules.values()])
@@ -94,17 +92,10 @@ pub def stage_provider_call_shapes(
         # A call-shape key names the provider package as its facet and the provider module as its context.
         package, provider_module = witnessed.facet, witnessed.context
         key = provider_call_shape_key(origin, package, provider_module, witnessed.identity)
-        if package in packages:
-            module = (package, provider_module)
-            if module not in captured:
-                # A narrower request cannot delete a shared fact or use it to restore a dependent.
-                shapes.uncaptured[previous] = key
-                continue
-            if module not in shapes.covered_modules:
-                return Err(
-                    f"selected provider {package} does not certify the previously witnessed call shape "
-                    + f"{provider_module}:{witnessed.identity}",
-                )
+        if package in packages and (package, provider_module) not in captured:
+            # A narrower request cannot delete a shared fact or use it to restore a dependent.
+            shapes.uncaptured[previous] = key
+            continue
         stage_delete(prepared, previous)
         changed.append(key)
     for slot in shapes.values.keys():
