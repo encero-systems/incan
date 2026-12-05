@@ -21,8 +21,10 @@ impl TypeChecker {
         let Some(path) = self.lifetime_bearing_rust_path(ty) else {
             return false;
         };
-        self.errors
-            .push(errors::rust_borrow_without_lifetime_contract(&path, span));
+        self.errors.push(errors::rust_borrow_without_lifetime_contract(
+            &self.diagnostic_rust_syntax(&path),
+            span,
+        ));
         true
     }
 

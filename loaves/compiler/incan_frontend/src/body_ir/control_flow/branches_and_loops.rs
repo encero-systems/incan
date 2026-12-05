@@ -586,7 +586,11 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     ) {
         let iter_ty = self.retained_expression_type(&for_stmt.iter);
         let item_ty = self.for_item_type(&for_stmt.pattern, &iter_ty);
-        if let Some(reason) = unsupported_for_pattern(&for_stmt.pattern.node, &item_ty) {
+        if let Some(reason) = unsupported_for_pattern(
+            &for_stmt.pattern.node,
+            &item_ty,
+            &self.type_info.declarations.named_type_identities,
+        ) {
             self.push_unsupported_stmt(reason, span, out);
             return;
         }

@@ -211,8 +211,11 @@ impl TypeChecker {
         let mut bindings = self.type_info.expressions.body_ir_open_calls[group].bindings.clone();
         let expected = substitute_resolved_type(expected, &bindings);
         if concrete(&expected) && !self.types_compatible(&expected, actual) {
-            self.errors
-                .push(errors::type_mismatch(&expected.to_string(), &actual.to_string(), span));
+            self.errors.push(errors::type_mismatch(
+                &self.diagnostic_type(&expected),
+                &self.diagnostic_type(actual),
+                span,
+            ));
             self.type_info.expressions.body_ir_open_calls[group].invalidated = true;
             return;
         }

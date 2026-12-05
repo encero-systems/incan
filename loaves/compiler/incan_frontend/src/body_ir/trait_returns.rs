@@ -710,7 +710,7 @@ mod carrier_identity_tests {
         let path = vec!["main".to_owned()];
         checker.set_current_module_path(Some(path.clone()));
         checker
-            .check_program(&program)
+            .check_test_program(&program)
             .map_err(|errors| format!("{errors:?}"))?;
         let providers = crate::body_ir::ProviderOperationCatalog::new();
         let module = crate::body_ir::build_body_ir_module(

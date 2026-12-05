@@ -343,7 +343,7 @@ mod tests {
         let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
         let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
         let mut checker = TypeChecker::new();
-        if let Err(errors) = checker.check_program(&program) {
+        if let Err(errors) = checker.check_test_program(&program) {
             checker.errors = errors;
         }
         Ok(checker
@@ -414,7 +414,7 @@ mod tests {
         let mut checker = TypeChecker::new();
         checker.set_current_module_path(Some(vec!["engine_messages".into()]));
         checker
-            .check_program(&program)
+            .check_test_program(&program)
             .map_err(|errors| format!("{errors:?}"))?;
 
         for name in ["Failed", "Cancelled"] {
@@ -451,7 +451,7 @@ mod tests {
         let mut checker = TypeChecker::new();
         checker.set_current_module_path(Some(vec!["engine_programs".into()]));
         checker
-            .check_program(&program)
+            .check_test_program(&program)
             .map_err(|errors| format!("{errors:?}"))?;
 
         let fields = checker

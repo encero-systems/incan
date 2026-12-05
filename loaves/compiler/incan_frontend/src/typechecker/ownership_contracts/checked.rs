@@ -665,7 +665,11 @@ impl TypeChecker {
         };
         if !self.types_compatible(&returned, &held) || !self.types_compatible(&held, &returned) {
             return Err(Self::ownership_source_error(
-                &format!("Returned view type '{returned}' differs from its source's type '{held}'"),
+                &format!(
+                    "Returned view type '{}' differs from its source's type '{}'",
+                    self.diagnostic_type(&returned),
+                    self.diagnostic_type(&held),
+                ),
                 signature.result.span,
             ));
         }

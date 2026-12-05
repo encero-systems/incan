@@ -461,7 +461,10 @@ impl TypeChecker {
                     )
                 {
                     self.errors.push(CompileError::type_error(
-                        format!("compiled nominal `{name}` has no unique admitted declaring artifact"),
+                        format!(
+                            "compiled nominal `{}` has no unique admitted declaring artifact",
+                            self.diagnostic_nominal_name(name)
+                        ),
                         Span::default(),
                     ));
                 }

@@ -77,13 +77,13 @@ impl TypeChecker {
             }
             let arguments = expected
                 .iter()
-                .map(render_resolved_type_as_rust_arg)
+                .map(|ty| self.diagnostic_rust_type(ty))
                 .collect::<Vec<_>>()
                 .join(", ");
             self.errors.push(CompileError::type_error(
                 format!(
                     "Rust type `{}` does not satisfy bound `{}<{}>`",
-                    render_resolved_type_as_rust_arg(&subject),
+                    self.diagnostic_rust_type(&subject),
                     predicate.path,
                     arguments,
                 ),

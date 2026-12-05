@@ -50,15 +50,19 @@ impl TypeChecker {
             } else {
                 self.errors.push(errors::type_mismatch(
                     "supported compound operator operands",
-                    &format!("{var_ty} {binop} {value_ty}"),
+                    &format!(
+                        "{} {binop} {}",
+                        self.diagnostic_type(&var_ty),
+                        self.diagnostic_type(&value_ty)
+                    ),
                     compound.value.span,
                 ));
                 return;
             };
             if !self.types_compatible(&result_ty, var_ty) {
                 self.errors.push(errors::type_mismatch(
-                    &var_ty.to_string(),
-                    &result_ty.to_string(),
+                    &self.diagnostic_type(&var_ty),
+                    &self.diagnostic_type(&result_ty),
                     compound.value.span,
                 ));
             }
@@ -66,22 +70,22 @@ impl TypeChecker {
             match self.resolve_compound_assignment_operator(var_ty, compound.op, &compound.value, value_ty, stmt_span) {
                 Some(result_ty) if !self.types_compatible(&result_ty, var_ty) => {
                     self.errors.push(errors::type_mismatch(
-                        &var_ty.to_string(),
-                        &result_ty.to_string(),
+                        &self.diagnostic_type(&var_ty),
+                        &self.diagnostic_type(&result_ty),
                         compound.value.span,
                     ));
                 }
                 Some(_) => {}
                 None => self.errors.push(errors::missing_method(
-                    &var_ty.to_string(),
+                    &self.diagnostic_type(&var_ty),
                     compound_assignment_fallback_dunder(compound.op),
                     stmt_span,
                 )),
             }
         } else if !self.types_compatible(value_ty, var_ty) {
             self.errors.push(errors::type_mismatch(
-                &var_ty.to_string(),
-                &value_ty.to_string(),
+                &self.diagnostic_type(&var_ty),
+                &self.diagnostic_type(&value_ty),
                 compound.value.span,
             ));
         }
@@ -138,8 +142,8 @@ impl TypeChecker {
     pub(in crate::typechecker) fn refuse_trait_type_nested_in_annotation(&mut self, ty: &ResolvedType, span: Span) {
         if let Some(trait_type) = self.trait_type_nested_in(ty) {
             self.errors.push(errors::trait_type_nested_in_annotation_unsupported(
-                &trait_type.to_string(),
-                &ty.to_string(),
+                &self.diagnostic_type(&trait_type),
+                &self.diagnostic_type(&ty),
                 span,
             ));
         }
@@ -365,8 +369,8 @@ impl TypeChecker {
             }
             if !self.types_compatible(&expected_ty, &target_ty) {
                 self.errors.push(errors::type_mismatch(
-                    &target_ty.to_string(),
-                    &expected_ty.to_string(),
+                    &self.diagnostic_type(&target_ty),
+                    &self.diagnostic_type(&expected_ty),
                     target.span,
                 ));
             }

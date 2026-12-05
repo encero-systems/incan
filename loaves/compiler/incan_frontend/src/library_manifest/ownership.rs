@@ -538,7 +538,7 @@ mod tests {
         let mut checker = TypeChecker::new();
         checker.set_current_package_identity(Some("provider".to_owned()));
         checker
-            .check_program(&program)
+            .check_test_program(&program)
             .map_err(|errors| format!("{errors:?}"))?;
         collect_checked_public_exports(&program, &checker)
             .into_iter()
@@ -583,7 +583,7 @@ mod tests {
         let mut checker = TypeChecker::new();
         checker.set_current_package_identity(Some("provider".into()));
         checker
-            .check_program(&program)
+            .check_test_program(&program)
             .map_err(|errors| format!("{errors:?}"))?;
         let api = crate::api_metadata::collect_checked_api_metadata(&program, &checker, Vec::new());
         assert_eq!(api.declarations.len(), 2);
@@ -639,7 +639,7 @@ mod tests {
         let consumer_tokens = lexer::lex(consumer_source).map_err(|errors| format!("{errors:?}"))?;
         let consumer_program = parser::parse(&consumer_tokens).map_err(|errors| format!("{errors:?}"))?;
         consumer
-            .check_program(&consumer_program)
+            .check_test_program(&consumer_program)
             .map_err(|errors| format!("{errors:?}"))?;
 
         assert_duplicate_and_missing_targets_are_refused(&manifest)?;
@@ -665,7 +665,7 @@ mod tests {
         target_checker.set_current_package_identity(Some("provider".into()));
         target_checker.set_current_module_path(Some(target_path.clone()));
         target_checker
-            .check_program(&target_program)
+            .check_test_program(&target_program)
             .map_err(|errors| format!("{errors:?}"))?;
         let target_exports = collect_checked_public_exports(&target_program, &target_checker);
 
@@ -676,7 +676,7 @@ mod tests {
         facade_checker.set_current_package_identity(Some("provider".into()));
         facade_checker.set_current_module_path(Some(facade_path.clone()));
         facade_checker
-            .check_with_imports(&facade_program, &[("views", &target_program)])
+            .check_test_program_with_imports(&facade_program, &[("views", &target_program)])
             .map_err(|errors| format!("{errors:?}"))?;
         let facade_exports = collect_checked_public_exports(&facade_program, &facade_checker);
 
@@ -878,7 +878,7 @@ mod tests {
         let mut checker = TypeChecker::new();
         checker.set_current_package_identity(Some("provider".into()));
         checker
-            .check_program(&program)
+            .check_test_program(&program)
             .map_err(|errors| format!("{errors:?}"))?;
         let mut api = CheckedApiMetadataPackage {
             schema_version: CHECKED_API_METADATA_SCHEMA_VERSION,
@@ -898,7 +898,7 @@ mod tests {
         let tokens = lexer::lex("from pub::provider.views import view\n").map_err(|errors| format!("{errors:?}"))?;
         let program = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
         let errors = consumer
-            .check_program(&program)
+            .check_test_program(&program)
             .err()
             .ok_or("ownership provider admitted")?;
         assert!(
@@ -916,7 +916,7 @@ mod tests {
         let program = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
         let mut checker = TypeChecker::new();
         checker.set_current_package_identity(Some("provider".into()));
-        assert!(checker.check_program(&program).is_err());
+        assert!(checker.check_test_program(&program).is_err());
         let exports = collect_checked_public_exports(&program, &checker);
         let manifest = LibraryManifest::from_checked_exports("provider", "1.0.0", &exports);
         let restored = LibraryManifest::from_json_str(&manifest.to_json_string()?)?;
@@ -957,7 +957,7 @@ mod tests {
         let program = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
         let mut checker = TypeChecker::new();
         checker.set_current_package_identity(Some("provider".into()));
-        assert!(checker.check_program(&program).is_err());
+        assert!(checker.check_test_program(&program).is_err());
         let exports = collect_checked_public_exports(&program, &checker);
         let manifest = LibraryManifest::from_checked_exports("provider", "1.0.0", &exports);
         let restored = LibraryManifest::from_json_str(&manifest.to_json_string()?)?;

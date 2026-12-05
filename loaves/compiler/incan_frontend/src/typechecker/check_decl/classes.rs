@@ -418,8 +418,8 @@ impl TypeChecker {
                     && !self.record_validated_newtype_coercion_if_possible(&default_ty, &field_ty, default.span)
                 {
                     self.errors.push(errors::type_mismatch(
-                        &field_ty.to_string(),
-                        &default_ty.to_string(),
+                        &self.diagnostic_type(&field_ty),
+                        &self.diagnostic_type(&default_ty),
                         default.span,
                     ));
                 }

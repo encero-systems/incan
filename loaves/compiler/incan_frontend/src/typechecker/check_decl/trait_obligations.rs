@@ -146,8 +146,8 @@ impl TypeChecker {
                         via_trait,
                         type_name,
                         property_name,
-                        &property_info.return_type.to_string(),
-                        &found.return_type.to_string(),
+                        &self.diagnostic_type(&property_info.return_type),
+                        &self.diagnostic_type(&found.return_type),
                         adoption_span,
                     ));
                 }
@@ -456,7 +456,7 @@ impl TypeChecker {
         }
     }
 
-    /// Render trait type arguments into a stable diagnostic and duplicate-detection key.
+    /// Retain the checked names in the duplicate-detection key so distinct declarations remain distinct.
     pub(super) fn trait_args_key(args: &[ResolvedType]) -> String {
         args.iter()
             .map(std::string::ToString::to_string)
@@ -469,11 +469,17 @@ impl TypeChecker {
         let mut seen: HashMap<(String, String), Span> = HashMap::new();
         for adoption in adoptions {
             let args_key = Self::trait_args_key(&adoption.args);
-            let key = (adoption.name.clone(), args_key.clone());
+            let key = (adoption.name.clone(), args_key);
             if let BindingRegistration::Collision { existing } = register_binding(&mut seen, key, adoption.span) {
+                let arguments = adoption
+                    .args
+                    .iter()
+                    .map(|ty| self.diagnostic_type(ty))
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 self.errors.push(errors::duplicate_trait_instantiation(
                     &adoption.name,
-                    &args_key,
+                    &arguments,
                     existing,
                     adoption.span,
                 ));
@@ -665,7 +671,7 @@ impl TypeChecker {
             let expected_output = adoption
                 .args
                 .first()
-                .map_or_else(|| "T".to_string(), ToString::to_string);
+                .map_or_else(|| "T".to_string(), |ty| self.diagnostic_type(ty));
             self.errors.push(errors::awaitable_adoption_not_realized(
                 type_name,
                 &expected_output,

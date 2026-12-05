@@ -36,7 +36,7 @@ impl TypeChecker {
                 owner_kind,
                 owner_name,
                 member,
-                &member_ty.to_string(),
+                &self.diagnostic_type(member_ty),
                 span,
             ));
             return;
@@ -48,8 +48,8 @@ impl TypeChecker {
             owner_kind,
             owner_name,
             member,
-            &member_ty.to_string(),
-            &holder.to_string(),
+            &self.diagnostic_type(member_ty),
+            &self.diagnostic_type(&holder),
             &missing,
             span,
         ));
@@ -181,8 +181,8 @@ impl TypeChecker {
         };
         let error = errors::collection_member_lacks_hash_derives(
             role,
-            &member_ty.to_string(),
-            &holder.to_string(),
+            &self.diagnostic_type(member_ty),
+            &self.diagnostic_type(&holder),
             &missing,
             self.hash_remedy(&holder),
             span,
@@ -293,8 +293,8 @@ impl TypeChecker {
         let error = errors::type_argument_lacks_hash_derives(
             callee_name,
             type_param,
-            &argument.to_string(),
-            &holder.to_string(),
+            &self.diagnostic_type(argument),
+            &self.diagnostic_type(&holder),
             &missing,
             self.hash_remedy(&holder),
             span,

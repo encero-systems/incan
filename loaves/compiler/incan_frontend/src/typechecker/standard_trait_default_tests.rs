@@ -14,7 +14,7 @@ fn standard_trait_default_unwraps_a_sibling_default_result() -> Result<(), Box<d
     let parsed = program(source)?;
     let mut checker = TypeChecker::new();
     checker.set_current_module_path(Some(vec!["std".to_string(), "probe".to_string()]));
-    let checked = checker.check_program(&parsed);
+    let checked = checker.check_test_program(&parsed);
     assert!(checked.is_ok(), "standard trait default refused: {checked:?}");
     Ok(())
 }
@@ -41,7 +41,7 @@ fn absent_standard_trait_method_preserves_checked_nominal_scope() -> Result<(), 
     provider.set_current_package_identity(Some(package.into()));
     provider.set_current_module_path(Some(path.clone()));
     provider
-        .check_program(&declarations)
+        .check_test_program(&declarations)
         .map_err(|errors| format!("{errors:?}"))?;
     let exports = collect_checked_public_exports(&declarations, &provider);
     let mut api = CheckedApiMetadataPackage {

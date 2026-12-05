@@ -227,8 +227,8 @@ impl TypeChecker {
                 self.errors.push(errors::method_decorator_receiver_spelling(
                     &format!("Method decorator '@{display}'"),
                     method_name,
-                    &slot.ty.to_string(),
-                    &receiver.surface_shape(shape).to_string(),
+                    &self.diagnostic_type(&slot.ty),
+                    &self.diagnostic_type(&receiver.surface_shape(shape)),
                     receiver.mutable,
                     decorator.span,
                 ));
@@ -243,7 +243,7 @@ impl TypeChecker {
                 &format!("Method decorator '@{display}'"),
                 method_name,
                 receiver.mutable,
-                &format!("Write `{}`", receiver.surface_shape(shape)),
+                &format!("Write `{}`", self.diagnostic_type(&receiver.surface_shape(shape))),
                 decorator.span,
             ));
             return ResolvedType::Unknown;
@@ -276,7 +276,7 @@ impl TypeChecker {
                 &format!("Method decorator '@{display}' returns a shape that"),
                 method_name,
                 receiver.mutable,
-                &format!("Return `{}`", receiver.surface_shape(&result)),
+                &format!("Return `{}`", self.diagnostic_type(&receiver.surface_shape(&result))),
                 decorator.span,
             ));
             return ResolvedType::Unknown;

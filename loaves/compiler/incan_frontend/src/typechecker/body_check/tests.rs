@@ -31,7 +31,7 @@ fn graph_body_records_restore_through_checked_body_assembly() -> Result<(), Box<
     let mut selected = TypeChecker::new();
     selected.set_graph_body_records(records.clone());
     selected
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
     let work = selected.check_work();
     assert_eq!(work.function_bodies, 0);
@@ -47,7 +47,7 @@ fn graph_body_records_restore_through_checked_body_assembly() -> Result<(), Box<
     let mut fallback = TypeChecker::new();
     fallback.set_graph_body_records(records);
     fallback
-        .check_program(&edited)
+        .check_test_program(&edited)
         .map_err(|errors| format!("{errors:?}"))?;
     let fallback_work = fallback.check_work();
     assert_eq!(fallback_work.function_bodies, 1);
@@ -101,7 +101,7 @@ impl TypeChecker {
         let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
         let mut checker = TypeChecker::new();
         let errors = checker
-            .check_program(&program)
+            .check_test_program(&program)
             .err()
             .ok_or("expected the invalid return to be refused")?;
         assert_eq!(errors.len(), 1, "nested owners retain each diagnostic once");
@@ -279,7 +279,7 @@ impl TypeChecker {
             )
         ));
         let mut base = TypeChecker::new();
-        assert!(base.check_program(&original).is_ok());
+        assert!(base.check_test_program(&original).is_ok());
         assert_eq!(base.checked_bodies.len(), 4);
         assert_eq!(base.check_work.callable_defaults, 1);
         for (body, expected_finalizations, expected_reuses) in
@@ -365,6 +365,8 @@ impl TypeChecker {
         let result = self.finish_program_check(edited);
         let mut legacy = TypeChecker::new();
         let fresh = legacy.legacy_check_program(edited);
+        self.assert_test_diagnostics(&result);
+        legacy.assert_test_diagnostics(&fresh);
         assert_eq!(result, fresh, "complete ordered diagnostics after edit");
         self.observe_body_local(Span::default());
         legacy.observe_body_local(Span::default());
@@ -454,7 +456,7 @@ impl CheckedRevision {
         let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
         let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
         let mut checker = TypeChecker::new();
-        let errors = checker.check_program(&program).err().ok_or("expected refusals")?;
+        let errors = checker.check_test_program(&program).err().ok_or("expected refusals")?;
         let work = checker.check_work();
         assert!(
             work.stored_diagnostics >= errors.len(),
@@ -673,8 +675,8 @@ fn assert_canonical_node_bindings() -> Result<(), Box<dyn std::error::Error>> {
     );
     let mut checked_before = TypeChecker::new();
     let mut checked_after = TypeChecker::new();
-    assert!(checked_before.check_program(&before).is_ok());
-    assert!(checked_after.check_program(&after).is_ok());
+    assert!(checked_before.check_test_program(&before).is_ok());
+    assert!(checked_after.check_test_program(&after).is_ok());
     let before_bindings = checked_before
         .checked_declaration(before.declarations[1].span)
         .ok_or("missing parameter writer")?;

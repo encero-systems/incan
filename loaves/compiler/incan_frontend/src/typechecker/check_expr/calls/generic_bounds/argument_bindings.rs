@@ -419,8 +419,8 @@ impl TypeChecker {
                 self.errors.push(errors::conflicting_type_argument_bindings(
                     callee,
                     type_param,
-                    &call_binding.to_string(),
-                    &found.to_string(),
+                    &self.diagnostic_type(&call_binding),
+                    &self.diagnostic_type(&found),
                     expr.span,
                 ));
             }

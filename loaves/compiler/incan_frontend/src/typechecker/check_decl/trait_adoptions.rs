@@ -248,7 +248,7 @@ impl TypeChecker {
         }
         for param in &m.params {
             if let Some(name) = param.name() {
-                parts.push(format!("{name}: {}", param.ty));
+                parts.push(format!("{name}: {}", self.diagnostic_type(&param.ty)));
             }
         }
         let async_kw = if m.is_async { "async " } else { "" };
@@ -256,7 +256,7 @@ impl TypeChecker {
             "{async_kw}def {name}({params}) -> {ret}",
             name = method_name,
             params = parts.join(", "),
-            ret = m.return_type
+            ret = self.diagnostic_type(&m.return_type)
         )
     }
 

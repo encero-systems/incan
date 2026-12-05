@@ -230,11 +230,6 @@ struct CompilerBuiltinMethodSelection {
     operation: Option<BuiltinMethodId>,
 }
 
-/// Diagnostic label for a Rust path receiver in type errors (`rust::{path}`).
-fn rust_receiver_display(path: &str) -> String {
-    format!("rust::{path}")
-}
-
 impl TypeChecker {
     /// Record `settled`, the type a `match` or `loop:` value's open `Result` sides were settled to, as the type of the
     /// value and, with its open parts filled from it, of each of its arm and `break` values, at any depth (#1561).
@@ -514,7 +509,7 @@ impl TypeChecker {
                 Some(found) if explicit_target.is_none() => {
                     self.errors.push(errors::type_mismatch(
                         "contextual Option[numeric] target",
-                        &found.to_string(),
+                        &self.diagnostic_type(&found),
                         span,
                     ));
                     return Some(ResolvedType::Unknown);
@@ -546,15 +541,21 @@ impl TypeChecker {
                 _ => contextual_target,
             };
             self.errors.push(errors::type_mismatch(
-                &format!("explicit resize target compatible with {contextual_result}"),
-                &target_ty.to_string(),
+                &format!(
+                    "explicit resize target compatible with {}",
+                    self.diagnostic_type(&contextual_result)
+                ),
+                &self.diagnostic_type(&target_ty),
                 span,
             ));
             return Some(ResolvedType::Unknown);
         }
         let Some(target) = super::super::numeric_type_id_for_compat(&target_ty) else {
-            self.errors
-                .push(errors::type_mismatch("numeric target", &target_ty.to_string(), span));
+            self.errors.push(errors::type_mismatch(
+                "numeric target",
+                &self.diagnostic_type(&target_ty),
+                span,
+            ));
             return Some(ResolvedType::Unknown);
         };
 
@@ -594,7 +595,7 @@ impl TypeChecker {
             NumericResizeMethodId::Lossless => {
                 if !incan_lang::numeric_values::numeric_type_losslessly_widens_to(source, target) {
                     self.errors.push(
-                        errors::type_mismatch("lossless numeric resize target", &target_ty.to_string(), span)
+                        errors::type_mismatch("lossless numeric resize target", &self.diagnostic_type(&target_ty), span)
                             .with_hint(
                                 "Use try_resize(), wrapping_resize(), or saturating_resize() for explicit lossy integer resizing.",
                             ),
@@ -607,7 +608,7 @@ impl TypeChecker {
                 if !integer_to_integer {
                     self.errors.push(errors::type_mismatch(
                         "integer resize target",
-                        &target_ty.to_string(),
+                        &self.diagnostic_type(&target_ty),
                         span,
                     ));
                     return None;
@@ -653,7 +654,7 @@ impl TypeChecker {
         if super::super::numeric_type_id_for_compat(&arg_types[0]) != Some(expected_operand) {
             self.errors.push(errors::type_mismatch(
                 numerics::as_str(expected_operand),
-                &arg_types[0].to_string(),
+                &self.diagnostic_type(&arg_types[0]),
                 span,
             ));
             return Some(ResolvedType::Unknown);
@@ -777,8 +778,11 @@ impl TypeChecker {
             ResolvedType::Named(name) if self.symbols.lookup(name).is_none() && surface.is_none()
         );
         if !(unresolved_external || open_runtime) {
-            self.errors
-                .push(errors::missing_method(&base_ty.to_string(), call.method, call.span));
+            self.errors.push(errors::missing_method(
+                &self.diagnostic_type(base_ty),
+                call.method,
+                call.span,
+            ));
         }
         ResolvedType::Unknown
     }

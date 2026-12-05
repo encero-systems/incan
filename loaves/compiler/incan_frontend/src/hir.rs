@@ -233,7 +233,7 @@ def add(x: int, y: int = 1) -> int:
         let mut checker = TypeChecker::new();
         checker.set_current_module_path(Some(module_path.clone()));
         checker
-            .check_program(&program)
+            .check_test_program(&program)
             .map_err(|errs| std::io::Error::other(format!("{errs:?}")))?;
 
         let first = build_hir_v0(&program, &module_path, checker.type_info()).render_snapshot();
@@ -262,7 +262,7 @@ def add(x: int, y: int = 1) -> int:
         let mut checker = TypeChecker::new();
         checker.set_current_module_path(Some(module_path.clone()));
         checker
-            .check_program(&program)
+            .check_test_program(&program)
             .map_err(|errs| std::io::Error::other(format!("{errs:?}")))?;
 
         let snapshot = build_semantic_module_snapshot_v0(&program, &module_path, checker.type_info()).render_snapshot();
@@ -299,7 +299,7 @@ def run() -> int:
         let mut checker = TypeChecker::new();
         checker.set_current_module_path(Some(module_path.clone()));
         checker
-            .check_with_imports(&main_program, &[("helpers", &helper_program)])
+            .check_test_program_with_imports(&main_program, &[("helpers", &helper_program)])
             .map_err(|errs| std::io::Error::other(format!("{errs:?}")))?;
 
         let hir = build_hir_v0(&main_program, &module_path, checker.type_info());
@@ -369,7 +369,7 @@ def run() -> int:
         let mut checker = TypeChecker::new();
         checker.set_current_module_path(Some(module_path.clone()));
         checker
-            .check_with_imports(&main_program, &[("helpers", &helper_program)])
+            .check_test_program_with_imports(&main_program, &[("helpers", &helper_program)])
             .map_err(|errs| std::io::Error::other(format!("{errs:?}")))?;
 
         let hir = build_hir_v0(&main_program, &module_path, checker.type_info());
@@ -433,7 +433,7 @@ def run() -> int:
         let mut checker = TypeChecker::new();
         checker.set_current_module_path(Some(module_path.clone()));
         checker
-            .check_with_imports(&main_program, &[("helpers", &helper_program)])
+            .check_test_program_with_imports(&main_program, &[("helpers", &helper_program)])
             .map_err(|errs| std::io::Error::other(format!("{errs:?}")))?;
 
         let hir = build_hir_v0(&main_program, &module_path, checker.type_info());
@@ -479,7 +479,7 @@ def render(value: str) -> str:
         let mut checker = TypeChecker::new();
         checker.set_current_module_path(Some(module_path.clone()));
         checker
-            .check_program(&program)
+            .check_test_program(&program)
             .map_err(|errs| std::io::Error::other(format!("{errs:?}")))?;
 
         let hir = build_hir_v0(&program, &module_path, checker.type_info());
@@ -525,7 +525,7 @@ def run() -> int:
         let mut checker = TypeChecker::new();
         checker.set_current_module_path(Some(module_path.clone()));
         checker
-            .check_with_imports(&main_program, &[("helpers", &helper_program)])
+            .check_test_program_with_imports(&main_program, &[("helpers", &helper_program)])
             .map_err(|errs| std::io::Error::other(format!("{errs:?}")))?;
 
         let snapshot =

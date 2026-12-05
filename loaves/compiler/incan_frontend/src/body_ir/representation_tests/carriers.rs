@@ -18,7 +18,7 @@ pub(super) fn assert_generic_newtype_provider_methods() -> Result<(), Box<dyn st
             checker.set_current_module_path(Some(module_path.clone()));
             checker.set_current_package_identity(Some(package.to_owned()));
             checker
-                .check_program(&program)
+                .check_test_program(&program)
                 .map_err(|errors| format!("{errors:?}"))?;
             let mut facts = checker.into_type_info();
             let owner = facts
@@ -199,7 +199,7 @@ pub(super) fn assert_package_provider_declaration_retains_own_carrier() -> Resul
     provider_checker.set_current_module_path(Some(provider_path.clone()));
     provider_checker.set_current_package_identity(Some(package.to_owned()));
     provider_checker
-        .check_program(&provider_program)
+        .check_test_program(&provider_program)
         .map_err(|errors| format!("{errors:?}"))?;
     let provider_facts = provider_checker.into_type_info();
     let providers = ProviderOperationCatalog::new();
@@ -240,7 +240,7 @@ pub(super) fn assert_package_provider_declaration_retains_own_carrier() -> Resul
     consumer_checker.set_current_package_identity(Some(package.to_owned()));
     consumer_checker.register_dependency_module_path_segments("provider", provider_path.clone());
     consumer_checker
-        .check_with_imports(&consumer_program, &[("provider", &provider_program)])
+        .check_test_program_with_imports(&consumer_program, &[("provider", &provider_program)])
         .map_err(|errors| format!("{errors:?}"))?;
     let consumer_facts = consumer_checker.into_type_info();
     let provider_modules = [provider.clone()];
@@ -458,7 +458,7 @@ pub model MetadataFacts:
             checker.set_current_module_path(Some(module_path.clone()));
             checker.set_current_package_identity(package.map(str::to_owned));
             checker
-                .check_program(&program)
+                .check_test_program(&program)
                 .map_err(|errors| format!("{errors:?}"))?;
             let facts = checker.into_type_info();
             let providers = ProviderOperationCatalog::new();
@@ -580,7 +580,7 @@ def prefer[W with (Dynamic, Static)](walker: W) -> int:
         );
         let tokens = crate::lexer::lex(&invalid).map_err(|errors| format!("{errors:?}"))?;
         let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
-        assert!(TypeChecker::new().check_program(&program).is_err());
+        assert!(TypeChecker::new().check_test_program(&program).is_err());
     }
     Ok(())
 }
@@ -591,7 +591,7 @@ pub(super) fn assert_nested_generic_static_call_bound_mismatch() -> Result<(), B
     let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut checker = TypeChecker::new();
-    assert!(checker.check_program(&program).is_err());
+    assert!(checker.check_test_program(&program).is_err());
     Ok(())
 }
 
@@ -852,7 +852,7 @@ pub model LocalRecord:
     let tokens = crate::lexer::lex(local).map_err(|errors| format!("{errors:?}"))?;
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let errors = TypeChecker::new()
-        .check_program(&program)
+        .check_test_program(&program)
         .expect_err("local same-spelled Serialize trait must not be a derive macro");
     assert!(
         errors

@@ -58,7 +58,11 @@ impl TypeChecker {
         };
         if !unsigned_int_literal_fits_numeric_target(literal, target) {
             self.errors.push(CompileError::type_error(
-                format!("Integer literal {} does not fit in {}", literal.repr, underlying),
+                format!(
+                    "Integer literal {} does not fit in {}",
+                    literal.repr,
+                    self.diagnostic_type(&underlying)
+                ),
                 arg.span,
             ));
             return None;
@@ -220,8 +224,8 @@ impl TypeChecker {
                     None => {
                         self.errors.push(errors::field_type_mismatch(
                             &field_name.node,
-                            &field_info.ty.to_string(),
-                            &field_result.ty.to_string(),
+                            &self.diagnostic_type(&field_info.ty),
+                            &self.diagnostic_type(&field_result.ty),
                             field_name.span,
                         ));
                         had_error = true;

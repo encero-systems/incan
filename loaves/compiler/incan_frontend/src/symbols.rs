@@ -35,8 +35,8 @@ mod type_infos;
 mod type_resolution;
 
 use resolved_types::canonical_incan_type_name;
-pub(crate) use resolved_types::resolved_type_contains_rust_path;
 pub use resolved_types::{ResolvedType, union_ty};
+pub(crate) use resolved_types::{diagnostic_nominal_name, resolved_type_contains_rust_path};
 pub use symbol_kinds::{
     CallableParam, FunctionInfo, FunctionOverloadInfo, RustImportBindingKind, RustItemInfo, ScopeKind, StaticInfo,
     Symbol, SymbolKind, TypeInfo, VariableInfo,
@@ -49,6 +49,7 @@ pub use type_infos::{
     field_record_canonical, field_record_identity, field_renamed_from, field_renamed_from_lifecycle,
     field_surface_type_name, made_private_from_decorators, members_are_type_private,
 };
+pub(crate) use type_resolution::render_rust_arg_with_nominal_names;
 pub use type_resolution::{render_resolved_type_as_rust_arg, resolve_type, resolve_type_with_rust_arg_renderer};
 
 /// Unique identifier for symbols

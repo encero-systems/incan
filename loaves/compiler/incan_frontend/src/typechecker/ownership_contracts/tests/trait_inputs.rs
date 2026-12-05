@@ -76,7 +76,7 @@ fn imported_trait_inputs_are_inherited() -> Result<(), Box<dyn std::error::Error
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut checker = TypeChecker::new();
     checker
-        .check_with_imports(&program, &[("protocols", &dependency)])
+        .check_test_program_with_imports(&program, &[("protocols", &dependency)])
         .map_err(|errors| format!("{errors:?}"))?;
     let crate::ast::Declaration::Class(owner) = &program.declarations[1].node else {
         return Err("missing Observer".into());

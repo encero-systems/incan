@@ -126,7 +126,7 @@ impl TypeChecker {
             return Vec::new();
         }
         let source = self.loop_item_source(&loop_.iter);
-        let item_type = item_type_display(item_type);
+        let item_type = self.loop_item_diagnostic_type(item_type);
         let body_end = loop_
             .body
             .last()
@@ -432,26 +432,35 @@ fn unparenthesized(expression: &Spanned<Expr>) -> &Spanned<Expr> {
     }
 }
 
-/// Render a non-copyable item type with the source-facing compiler registry spelling.
-fn item_type_display(ty: &ResolvedType) -> String {
-    match ty {
-        ResolvedType::RustPath(path) => surface_types::from_runtime_rust_path(path)
-            .map_or_else(|| ty.to_string(), |id| surface_types::as_str(id).to_string()),
-        ResolvedType::Generic(name, arguments)
-            if arguments
-                .iter()
-                .any(|argument| matches!(argument, ResolvedType::Unknown)) =>
-        {
-            name.clone()
+impl TypeChecker {
+    /// Name the item with its source declaration or registry spelling, omitting unbound generic arguments.
+    fn loop_item_diagnostic_type(&self, ty: &ResolvedType) -> String {
+        match ty {
+            ResolvedType::RustPath(path) => surface_types::from_runtime_rust_path(path)
+                .map_or_else(|| self.diagnostic_type(ty), |id| surface_types::as_str(id).to_string()),
+            ResolvedType::Generic(name, arguments)
+                if arguments
+                    .iter()
+                    .any(|argument| matches!(argument, ResolvedType::Unknown)) =>
+            {
+                self.diagnostic_nominal_name(name).to_owned()
+            }
+            ResolvedType::Generic(name, arguments) => {
+                let name = self.diagnostic_nominal_name(name);
+                let arguments = arguments
+                    .iter()
+                    .map(|arg| self.loop_item_diagnostic_type(arg))
+                    .collect::<Vec<_>>();
+                format!("{name}[{}]", arguments.join(", "))
+            }
+            ResolvedType::Tuple(items) => {
+                let items = items
+                    .iter()
+                    .map(|item| self.loop_item_diagnostic_type(item))
+                    .collect::<Vec<_>>();
+                format!("({})", items.join(", "))
+            }
+            other => self.diagnostic_type(other),
         }
-        ResolvedType::Generic(name, arguments) => {
-            let arguments = arguments.iter().map(item_type_display).collect::<Vec<_>>();
-            format!("{name}[{}]", arguments.join(", "))
-        }
-        ResolvedType::Tuple(items) => {
-            let items = items.iter().map(item_type_display).collect::<Vec<_>>();
-            format!("({})", items.join(", "))
-        }
-        other => other.to_string(),
     }
 }

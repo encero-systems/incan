@@ -40,8 +40,8 @@ impl TypeChecker {
                             trait_name,
                             &class.name,
                             field_name,
-                            &field_ty.to_string(),
-                            &found.ty.to_string(),
+                            &self.diagnostic_type(&field_ty),
+                            &self.diagnostic_type(&found.ty),
                             adoption_span,
                         ));
                     }

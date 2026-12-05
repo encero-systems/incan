@@ -141,8 +141,8 @@ impl TypeChecker {
                 && !self.types_compatible(actual, &param.ty)
             {
                 self.errors.push(errors::type_mismatch(
-                    &param.ty.to_string(),
-                    &actual.to_string(),
+                    &self.diagnostic_type(&param.ty),
+                    &self.diagnostic_type(&actual),
                     arg.value.span,
                 ));
             }

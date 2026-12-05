@@ -189,8 +189,8 @@ impl TypeChecker {
         }
         if !self.types_compatible(&actual_storage, &expected_storage) {
             self.errors.push(errors::type_mismatch(
-                &expected.to_string(),
-                &actual.to_string(),
+                &self.diagnostic_type(&expected),
+                &self.diagnostic_type(&actual),
                 expression.span,
             ));
         }
@@ -254,7 +254,7 @@ impl TypeChecker {
                     self.errors
                         .push(crate::diagnostics::errors::rust_callback_capture_missing_auto_trait(
                             &capture.name,
-                            &capture.ty.to_string(),
+                            &self.diagnostic_type(&capture.ty),
                             marker,
                             expression.span,
                         ));

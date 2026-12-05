@@ -224,7 +224,7 @@ impl TypeChecker {
         self.errors.push(CompileError::type_error(
             format!(
                 "Iterator.sum() requires int, float, or a newtype over a summable type; found {}",
-                elem
+                self.diagnostic_type(elem)
             ),
             span,
         ));
@@ -288,12 +288,15 @@ impl TypeChecker {
         }
         let expected = Self::iterator_callback_ty(params, ret);
         if !self.types_compatible(actual, &expected) {
-            self.errors
-                .push(errors::type_mismatch(&expected.to_string(), &actual.to_string(), span));
+            self.errors.push(errors::type_mismatch(
+                &self.diagnostic_type(&expected),
+                &self.diagnostic_type(&actual),
+                span,
+            ));
         }
         if !matches!(actual, ResolvedType::Function(_, _)) {
             self.errors.push(errors::missing_method(
-                &actual.to_string(),
+                &self.diagnostic_type(&actual),
                 &format!("__call__ for {method} callback"),
                 span,
             ));
@@ -310,15 +313,21 @@ impl TypeChecker {
         let ResolvedType::Function(params, ret) = actual else {
             if !matches!(actual, ResolvedType::Unknown) {
                 let expected = Self::iterator_callback_ty(vec![param_ty], ResolvedType::Unknown);
-                self.errors
-                    .push(errors::type_mismatch(&expected.to_string(), &actual.to_string(), span));
+                self.errors.push(errors::type_mismatch(
+                    &self.diagnostic_type(&expected),
+                    &self.diagnostic_type(&actual),
+                    span,
+                ));
             }
             return ResolvedType::Unknown;
         };
         if params.len() != 1 || !self.types_compatible(&params[0].ty, &param_ty) {
             let expected = Self::iterator_callback_ty(vec![param_ty], (**ret).clone());
-            self.errors
-                .push(errors::type_mismatch(&expected.to_string(), &actual.to_string(), span));
+            self.errors.push(errors::type_mismatch(
+                &self.diagnostic_type(&expected),
+                &self.diagnostic_type(&actual),
+                span,
+            ));
         }
         (**ret).clone()
     }
@@ -355,7 +364,7 @@ impl TypeChecker {
         // the `Iterator[T]` it returns (RFC 088), so `items.map(f)` is refused where `items.iter().map(f)` is meant.
         if !matches!(method_id, IteratorMethodId::Iter) && self.iterator_protocol_element_type(base_ty).is_none() {
             self.errors.push(errors::iterator_method_on_an_iterable(
-                &base_ty.to_string(),
+                &self.diagnostic_type(&base_ty),
                 method,
                 span,
             ));
@@ -419,7 +428,7 @@ impl TypeChecker {
                     && !self.types_compatible(arg_ty, &ResolvedType::Int)
                 {
                     self.errors
-                        .push(errors::type_mismatch("int", &arg_ty.to_string(), span));
+                        .push(errors::type_mismatch("int", &self.diagnostic_type(&arg_ty), span));
                 }
                 Some(Self::iterator_protocol_ty(iterator_elem))
             }
@@ -429,8 +438,11 @@ impl TypeChecker {
                 {
                     let expected = Self::iterator_protocol_ty(iterator_elem.clone());
                     if !self.types_compatible(arg_ty, &expected) {
-                        self.errors
-                            .push(errors::type_mismatch(&expected.to_string(), &arg_ty.to_string(), span));
+                        self.errors.push(errors::type_mismatch(
+                            &self.diagnostic_type(&expected),
+                            &self.diagnostic_type(&arg_ty),
+                            span,
+                        ));
                     }
                 }
                 Some(Self::iterator_protocol_ty(iterator_elem))
@@ -457,8 +469,11 @@ impl TypeChecker {
                                 Self::iterator_protocol_name().to_string(),
                                 vec![ResolvedType::Unknown],
                             );
-                            self.errors
-                                .push(errors::type_mismatch(&expected.to_string(), &arg_ty.to_string(), span));
+                            self.errors.push(errors::type_mismatch(
+                                &self.diagnostic_type(&expected),
+                                &self.diagnostic_type(&arg_ty),
+                                span,
+                            ));
                         }
                         ResolvedType::Unknown
                     });
@@ -473,7 +488,7 @@ impl TypeChecker {
                     && !self.types_compatible(arg_ty, &ResolvedType::Int)
                 {
                     self.errors
-                        .push(errors::type_mismatch("int", &arg_ty.to_string(), span));
+                        .push(errors::type_mismatch("int", &self.diagnostic_type(&arg_ty), span));
                 }
                 self.validate_iterator_batch_size_literal(args, span);
                 Some(Self::iterator_protocol_ty(list_ty(iterator_elem)))
@@ -512,8 +527,8 @@ impl TypeChecker {
                 let expected =
                     ResolvedType::Generic(Self::iterable_protocol_name().to_string(), vec![ResolvedType::Unknown]);
                 self.errors.push(errors::type_mismatch(
-                    &expected.to_string(),
-                    &returned.to_string(),
+                    &self.diagnostic_type(&expected),
+                    &self.diagnostic_type(&returned),
                     span,
                 ));
             }

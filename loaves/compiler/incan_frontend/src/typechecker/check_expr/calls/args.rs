@@ -800,12 +800,12 @@ impl TypeChecker {
             }
             let expected_display = expected_display
                 .map(str::to_owned)
-                .unwrap_or_else(|| expected.to_string());
+                .unwrap_or_else(|| self.diagnostic_type(expected));
             self.errors.push(errors::call_argument_type_mismatch(
                 callee,
                 parameter,
                 &expected_display,
-                &actual.to_string(),
+                &self.diagnostic_type(actual),
                 span,
             ));
         }

@@ -203,14 +203,14 @@ fn assert_interfaces_replay_identically(first: &crate::ast::Program) -> Result<(
     let mut first_builder = TypeChecker::default();
     first_builder.set_current_module_path(Some(vec!["first".to_string()]));
     first_builder
-        .check_program(first)
+        .check_test_program(first)
         .map_err(|errors| format!("{errors:?}"))?;
     let first_interface =
         first_builder.seal_current_module_dependency_interface("first", first, Arc::clone(&exports), true);
     let mut replay_builder = TypeChecker::default();
     replay_builder.set_current_module_path(Some(vec!["first".to_string()]));
     replay_builder
-        .check_program(first)
+        .check_test_program(first)
         .map_err(|errors| format!("{errors:?}"))?;
     let replayed_first_interface =
         replay_builder.seal_current_module_dependency_interface("first", first, exports, true);
@@ -224,7 +224,7 @@ fn assert_interfaces_replay_identically(first: &crate::ast::Program) -> Result<(
     let mut legacy_consumer = TypeChecker::default();
     legacy_consumer.register_dependency_module_path_segments("first", vec!["first".to_string()]);
     legacy_consumer
-        .check_with_imports(&consumer, &dependencies)
+        .check_test_program_with_imports(&consumer, &dependencies)
         .map_err(|errors| format!("{errors:?}"))?;
     let legacy_consumer_snapshot = legacy_consumer.dependency_interface_snapshot();
     let mut interface_builder = TypeChecker::default();
@@ -242,7 +242,7 @@ fn assert_interfaces_replay_identically(first: &crate::ast::Program) -> Result<(
     shared_consumer.register_dependency_module_path_segments("first", vec!["first".to_string()]);
     shared_consumer.select_dependency_interfaces(vec![Arc::clone(&direct_interface)]);
     shared_consumer
-        .check_with_imports(&consumer, &dependencies)
+        .check_test_program_with_imports(&consumer, &dependencies)
         .map_err(|errors| format!("{errors:?}"))?;
     assert_eq!(
         legacy_consumer_snapshot,
@@ -259,9 +259,9 @@ fn assert_interfaces_replay_identically(first: &crate::ast::Program) -> Result<(
         "{:?}",
         direct_consumer.dependency_interface_snapshot(),
     );
-    direct_consumer
-        .check_program_with_dependency_semantics(&consumer)
-        .map_err(|errors| format!("{errors:?}"))?;
+    let result = direct_consumer.check_program_with_dependency_semantics(&consumer);
+    direct_consumer.assert_test_diagnostics(&result);
+    result.map_err(|errors| format!("{errors:?}"))?;
     assert_interface_snapshots_match(
         &legacy_consumer_snapshot,
         &direct_consumer.dependency_interface_snapshot(),
@@ -286,7 +286,7 @@ fn dependency_interfaces_preserve_imported_static_decorator_bindings() -> Result
     let mut registry_checker = TypeChecker::default();
     registry_checker.set_current_module_path(Some(vec!["probe_registry".to_string()]));
     registry_checker
-        .check_program(&registry)
+        .check_test_program(&registry)
         .map_err(|errors| format!("{errors:?}"))?;
     let mut registry_builder = TypeChecker::default();
     registry_builder.set_current_module_path(Some(vec!["probe_registry".to_string()]));
@@ -303,7 +303,7 @@ fn dependency_interfaces_preserve_imported_static_decorator_bindings() -> Result
     legacy_decorated_checker
         .register_dependency_module_path_segments("probe_registry", vec!["probe_registry".to_string()]);
     legacy_decorated_checker
-        .check_with_imports(&decorated, &decorated_dependencies)
+        .check_test_program_with_imports(&decorated, &decorated_dependencies)
         .map_err(|errors| format!("{errors:?}"))?;
     let legacy_decorated_snapshot = legacy_decorated_checker.dependency_interface_snapshot();
     let mut decorated_checker = TypeChecker::default();
@@ -311,7 +311,7 @@ fn dependency_interfaces_preserve_imported_static_decorator_bindings() -> Result
     decorated_checker.register_dependency_module_path_segments("probe_registry", vec!["probe_registry".to_string()]);
     decorated_checker.select_dependency_interfaces(vec![Arc::clone(&registry_interface)]);
     decorated_checker
-        .check_with_imports(&decorated, &decorated_dependencies)
+        .check_test_program_with_imports(&decorated, &decorated_dependencies)
         .map_err(|errors| format!("{errors:?}"))?;
     assert_interface_snapshots_match(
         &legacy_decorated_snapshot,
@@ -344,11 +344,11 @@ fn dependency_interfaces_preserve_imported_static_decorator_bindings() -> Result
     legacy_consumer_checker
         .register_dependency_module_path_segments("probe_decorated", vec!["probe_decorated".to_string()]);
     legacy_consumer_checker
-        .check_with_imports(&consumer, &consumer_dependencies)
+        .check_test_program_with_imports(&consumer, &consumer_dependencies)
         .map_err(|errors| format!("{errors:?}"))?;
     let legacy_consumer_snapshot = legacy_consumer_checker.dependency_interface_snapshot();
     consumer_checker
-        .check_with_imports(&consumer, &consumer_dependencies)
+        .check_test_program_with_imports(&consumer, &consumer_dependencies)
         .map_err(|errors| format!("{errors:?}"))?;
     assert_interface_snapshots_match(
         &legacy_consumer_snapshot,
@@ -371,7 +371,7 @@ fn dependency_interfaces_preserve_decorated_generic_calls() -> Result<(), Box<dy
     let mut provider_checker = TypeChecker::default();
     provider_checker.set_current_module_path(Some(vec!["provider".to_string()]));
     provider_checker
-        .check_program(&provider)
+        .check_test_program(&provider)
         .map_err(|errors| format!("{errors:?}"))?;
     let mut provider_builder = TypeChecker::default();
     provider_builder.set_current_module_path(Some(vec!["provider".to_string()]));
@@ -385,14 +385,14 @@ fn dependency_interfaces_preserve_decorated_generic_calls() -> Result<(), Box<dy
     let mut legacy = TypeChecker::default();
     legacy.register_dependency_module_path_segments("provider", vec!["provider".to_string()]);
     legacy
-        .check_with_imports(&consumer, &dependencies)
+        .check_test_program_with_imports(&consumer, &dependencies)
         .map_err(|errors| format!("legacy: {errors:?}"))?;
 
     let mut shared = TypeChecker::default();
     shared.register_dependency_module_path_segments("provider", vec!["provider".to_string()]);
     shared.select_dependency_interfaces(vec![provider_interface]);
     shared
-        .check_with_imports(&consumer, &dependencies)
+        .check_test_program_with_imports(&consumer, &dependencies)
         .map_err(|errors| format!("shared: {errors:?}"))?;
     assert_interface_snapshots_match(
         &legacy.dependency_interface_snapshot(),

@@ -1,11 +1,14 @@
 //! The checked `ResolvedType` vocabulary, its queries, and its source and descriptor display.
 
+use std::collections::BTreeMap;
+
 use super::{
-    BuiltinTypeName, CallableParam, CollectionTypeId, Hash, NumericTypeId, ParamKind, StringLikeId, SurfaceTypeId,
-    TraitId, UNION_TYPE_NAME, builtin_type_name, collections, conventions, numerics,
+    BuiltinTypeName, CallableParam, CanonicalSymbolId, CollectionTypeId, Hash, NumericTypeId, ParamKind, StringLikeId,
+    SurfaceTypeId, TraitId, UNION_TYPE_NAME, builtin_type_name, collections, conventions, numerics,
     split_module_qualified_nominal_name, stringlike, surface_types, traits,
 };
 use incan_lang::lang::types::ownership::OwnershipMode;
+use incan_semantics_core::write_rust_type_with_nominal_names;
 
 /// Write a nominal type name the way users spell it: a module-qualified union member as `module.Name`.
 pub(super) fn write_nominal_name(f: &mut std::fmt::Formatter<'_>, name: &str) -> std::fmt::Result {
@@ -19,11 +22,29 @@ pub(super) fn write_nominal_name(f: &mut std::fmt::Formatter<'_>, name: &str) ->
 }
 
 /// Write a builtin collection base in the selected presentation style, preserving other nominal names and paths.
-pub(super) fn write_type_name(f: &mut std::fmt::Formatter<'_>, name: &str, style: TypeNameStyle) -> std::fmt::Result {
+pub(super) fn write_type_name(
+    f: &mut std::fmt::Formatter<'_>,
+    name: &str,
+    style: TypeNameStyle<'_>,
+) -> std::fmt::Result {
     match collections::from_str(name) {
         Some(id) => f.write_str(style.collection_name(id)),
-        None => write_nominal_name(f, name),
+        None => {
+            let name = match style {
+                TypeNameStyle::Diagnostic(identities) => diagnostic_nominal_name(name, identities),
+                _ => name,
+            };
+            write_nominal_name(f, name)
+        }
     }
+}
+
+/// Spell a checked carrier by its declaration's name. Other names keep their existing spelling.
+pub(crate) fn diagnostic_nominal_name<'a>(
+    name: &'a str,
+    identities: &'a BTreeMap<String, CanonicalSymbolId>,
+) -> &'a str {
+    identities.get(name).map_or(name, |identity| &identity.declaration_name)
 }
 
 /// Render canonical Incan source spellings directly from the borrowed semantic shape, without descriptor conversion.
@@ -37,16 +58,17 @@ pub(super) fn canonical_incan_type_name(ty: &ResolvedType) -> String {
 
 /// The source spelling retained by reflection differs from diagnostic type-descriptor spelling.
 #[derive(Clone, Copy)]
-pub(super) enum TypeNameStyle {
+pub(super) enum TypeNameStyle<'a> {
     Source,
     Descriptor,
+    Diagnostic(&'a BTreeMap<String, CanonicalSymbolId>),
 }
 
-impl TypeNameStyle {
+impl TypeNameStyle<'_> {
     /// Keep the source collection policy in the presentation boundary; registry identity remains authoritative.
     fn collection_name(self, id: CollectionTypeId) -> &'static str {
         match self {
-            Self::Descriptor => collections::descriptor(id),
+            Self::Descriptor | Self::Diagnostic(_) => collections::descriptor(id),
             Self::Source => match id {
                 CollectionTypeId::List => "list",
                 CollectionTypeId::Dict => "dict",
@@ -62,7 +84,7 @@ impl TypeNameStyle {
             (Self::Source, NumericTypeId::I64) => "int",
             (Self::Source, NumericTypeId::F64) => "float",
             (Self::Source, _) => numerics::as_str(id),
-            (Self::Descriptor, _) => numerics::descriptor(id),
+            (Self::Descriptor | Self::Diagnostic(_), _) => numerics::descriptor(id),
         }
     }
 
@@ -70,7 +92,7 @@ impl TypeNameStyle {
     fn string_name(self, id: StringLikeId) -> &'static str {
         match self {
             Self::Source => stringlike::as_str(id),
-            Self::Descriptor => stringlike::descriptor(id),
+            Self::Descriptor | Self::Diagnostic(_) => stringlike::descriptor(id),
         }
     }
 }
@@ -78,7 +100,7 @@ impl TypeNameStyle {
 /// Borrow a resolved type for recursive formatting with one consistent spelling policy.
 pub(super) struct DisplayType<'a> {
     ty: &'a ResolvedType,
-    style: TypeNameStyle,
+    style: TypeNameStyle<'a>,
 }
 
 impl<'a> DisplayType<'a> {
@@ -175,6 +197,17 @@ pub enum ResolvedType {
 }
 
 impl ResolvedType {
+    /// Borrow the checked type and the carrier identities for diagnostic rendering, including nested types.
+    pub(crate) fn for_diagnostic<'a>(
+        &'a self,
+        identities: &'a BTreeMap<String, CanonicalSymbolId>,
+    ) -> impl std::fmt::Display + 'a {
+        DisplayType {
+            ty: self,
+            style: TypeNameStyle::Diagnostic(identities),
+        }
+    }
+
     /// Return the semantic type of one numeric registry id.
     ///
     /// RFC 009 makes `int` an alias of `i64` and `float` an alias of `f64`, and an alias creates no separate type
@@ -455,7 +488,15 @@ impl std::fmt::Display for DisplayType<'_> {
             ResolvedType::RefMut(inner) => {
                 write!(f, "{}[{}]", OwnershipMode::BorrowedMut.as_str(), self.nested(inner))
             }
-            ResolvedType::RustPath(path) => write!(f, "rust::{}", path),
+            ResolvedType::RustPath(path) => {
+                f.write_str("rust::")?;
+                match self.style {
+                    TypeNameStyle::Diagnostic(identities) => {
+                        write_rust_type_with_nominal_names(f, path, &|name| diagnostic_nominal_name(name, identities))
+                    }
+                    _ => f.write_str(path),
+                }
+            }
             ResolvedType::CallSiteInfer => write!(f, "_"),
             ResolvedType::Unknown => write!(f, "?"),
         }

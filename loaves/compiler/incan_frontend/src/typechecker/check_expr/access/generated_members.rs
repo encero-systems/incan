@@ -138,8 +138,10 @@ impl TypeChecker {
             return Some(ResolvedType::Unknown);
         }
         if !self.is_clone_type(receiver) {
-            self.errors
-                .push(errors::value_clone_requires_clone(&receiver.to_string(), span));
+            self.errors.push(errors::value_clone_requires_clone(
+                &self.diagnostic_type(&receiver),
+                span,
+            ));
             return Some(ResolvedType::Unknown);
         }
         self.type_info.record_resolved_identity(
@@ -276,7 +278,7 @@ impl TypeChecker {
                 }
                 if !call.args.is_empty() {
                     self.errors.push(errors::builtin_arity(
-                        &format!("{}.value()", call.enum_name),
+                        &format!("{}.value()", self.diagnostic_nominal_name(call.enum_name)),
                         0,
                         call.args.len(),
                         call.span,
@@ -292,7 +294,7 @@ impl TypeChecker {
                 }
                 if call.args.len() != 1 {
                     self.errors.push(errors::builtin_arity(
-                        &format!("{}.from_value()", call.enum_name),
+                        &format!("{}.from_value()", self.diagnostic_nominal_name(call.enum_name)),
                         1,
                         call.args.len(),
                         call.span,
@@ -309,8 +311,8 @@ impl TypeChecker {
                     };
                     if !self.types_compatible(arg_ty, &expected) {
                         self.errors.push(errors::type_mismatch(
-                            &expected.to_string(),
-                            &arg_ty.to_string(),
+                            &self.diagnostic_type(&expected),
+                            &self.diagnostic_type(&arg_ty),
                             expr.span,
                         ));
                     }
