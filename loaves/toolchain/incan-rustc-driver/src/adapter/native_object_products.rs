@@ -1,7 +1,10 @@
 //! Preserve one ordinary link's regular products for a later, independently selected request.
 
 use super::PrivateOutput;
-use super::stable_link::{COMPLETED_ARGUMENT, LinkedObjects, PreviousObject, content_object_digest, file_identity};
+use super::stable_link::{
+    COMPLETED_ARGUMENT, LinkedObjects, PreviousObject, content_object_digest, content_object_path, file_identity,
+    recalls_regular_digest, remember_regular_digest,
+};
 use crate::byte_lengths::recorded_length;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -13,7 +16,8 @@ use std::path::{Path, PathBuf};
 
 pub(crate) const PREDECESSOR_LOCATOR: &str = "native-link-predecessor.json";
 const PRODUCT_LIMIT: u64 = 4 * 1024 * 1024;
-const FORMAT: u32 = 1;
+const LEGACY_FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 
 /// Private handoff owned by the compiler until the ordinary link and output publish return.
 pub(super) struct LinkCapture<'a> {
@@ -72,33 +76,66 @@ struct SelectedReceipt {
     sha256: String,
 }
 
-#[derive(Deserialize, Serialize)]
-struct StoredProduct {
+#[derive(Deserialize)]
+struct LegacyProduct {
     group: String,
     product: PreviousObject,
     saved_identity: String,
-    restored: bool,
+}
+
+#[derive(Deserialize)]
+struct LegacyLink {
+    format: u32,
+    finalized: PathBuf,
+    products: Vec<LegacyProduct>,
+}
+
+/// The content record of the link. Session placement and cache transfers are local observations.
+#[derive(Deserialize, Serialize)]
+struct StoredProduct {
+    group: String,
+    saved_name: String,
+    sha256: String,
 }
 
 #[derive(Deserialize, Serialize)]
 struct StoredLink {
     format: u32,
-    finalized: PathBuf,
     products: Vec<StoredProduct>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SelectedLink {
+    Canonical(StoredLink),
+    Legacy(LegacyLink),
 }
 
 /// Read only the earlier product independently admitted by Oven, while the current native holder owns the session.
 fn previous(locator: Option<&Path>, native_store: &Path, incremental: &Path) -> BTreeMap<String, PreviousObject> {
-    let Some((selected, receipt)) = locator.and_then(|path| read_previous(path, native_store, incremental)) else {
-        return BTreeMap::new();
-    };
+    match locator.and_then(|path| read_previous(path, native_store)) {
+        Some(SelectedLink::Canonical(link)) if link.format == FORMAT => {
+            canonical_products(link, native_store, incremental)
+        }
+        Some(SelectedLink::Legacy(link)) if link.format == LEGACY_FORMAT => {
+            legacy_products(link, native_store, incremental)
+        }
+        _ => BTreeMap::new(),
+    }
+}
+
+/// Admit the same saved slot and observation used by the earlier format, while an old Bakery is still readable.
+fn legacy_products(selected: LegacyLink, native_store: &Path, incremental: &Path) -> BTreeMap<String, PreviousObject> {
     let mut prior = BTreeMap::new();
+    if !finalized_in(&selected.finalized, incremental) {
+        return prior;
+    }
     for record in selected.products {
         let product = record.product;
         if !regular_name(&product.saved_name) || content_object_digest(native_store, &product.selected).is_none() {
             continue;
         }
-        if !fs::symlink_metadata(receipt.join(&product.saved_name)).is_ok_and(|metadata| {
+        if !fs::symlink_metadata(selected.finalized.join(&product.saved_name)).is_ok_and(|metadata| {
             metadata.is_file()
                 && metadata.dev() == product.device
                 && metadata.ino() == product.inode
@@ -113,8 +150,60 @@ fn previous(locator: Option<&Path>, native_store: &Path, incremental: &Path) -> 
     prior
 }
 
+/// Discover local saved slots independently of the payload and admit only memoized observations with its digest.
+fn canonical_products(
+    selected: StoredLink,
+    native_store: &Path,
+    incremental: &Path,
+) -> BTreeMap<String, PreviousObject> {
+    let mut prior = BTreeMap::new();
+    let sessions = finalized_sessions(incremental);
+    for product in selected.products {
+        let Some(path) =
+            content_object_path(native_store, &product.sha256).filter(|_| regular_name(&product.saved_name))
+        else {
+            continue;
+        };
+        let Some(metadata) = sessions.iter().find_map(|session| {
+            let metadata = fs::symlink_metadata(session.join(&product.saved_name)).ok()?;
+            (metadata.is_file() && recalls_regular_digest(native_store, &metadata, &product.sha256)).then_some(metadata)
+        }) else {
+            continue;
+        };
+        let record = PreviousObject {
+            saved_name: product.saved_name,
+            selected: path,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            length: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+        };
+        if prior.insert(product.group, record).is_some() {
+            return BTreeMap::new();
+        }
+    }
+    prior
+}
+
+/// Inspect only rustc's finalized children, preferring the newest fixed-width session timestamp as rustc does.
+fn finalized_sessions(incremental: &Path) -> Vec<PathBuf> {
+    let mut sessions = Vec::new();
+    for directory in fs::read_dir(incremental).into_iter().flatten().flatten() {
+        if directory.file_type().is_ok_and(|kind| kind.is_dir()) {
+            for entry in fs::read_dir(directory.path()).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) && finalized_name(&path) {
+                    sessions.push(path);
+                }
+            }
+        }
+    }
+    sessions.sort_by(|left, right| right.file_name().cmp(&left.file_name()));
+    sessions
+}
+
 /// Resolve only the named CAS member, and admit it by the independent selected publication's digest.
-fn read_previous(locator: &Path, native_store: &Path, incremental: &Path) -> Option<(StoredLink, PathBuf)> {
+fn read_previous(locator: &Path, native_store: &Path) -> Option<SelectedLink> {
     let products = locator.parent()?;
     let request = products.parent()?;
     let products_metadata = fs::symlink_metadata(products).ok()?;
@@ -145,12 +234,7 @@ fn read_previous(locator: &Path, native_store: &Path, incremental: &Path) -> Opt
     if hex::encode(Sha256::digest(&bytes)) != digest {
         return None;
     }
-    let stored: StoredLink = serde_json::from_slice(&bytes).ok()?;
-    if stored.format != FORMAT || !finalized_in(&stored.finalized, incremental) {
-        return None;
-    }
-    let finalized = stored.finalized.clone();
-    Some((stored, finalized))
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// Rustc uses a crate-specific child of the driver-owned incremental root.
@@ -160,10 +244,14 @@ fn finalized_in(finalized: &Path, incremental: &Path) -> bool {
     };
     finalized.parent().and_then(Path::parent) == Some(root.as_path())
         && fs::symlink_metadata(finalized).is_ok_and(|metadata| metadata.is_dir())
-        && finalized
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.starts_with("s-") && !name.ends_with("-working"))
+        && finalized_name(finalized)
+}
+
+/// Accept rustc's finalized session names, leaving working directories outside the reuse evidence.
+fn finalized_name(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("s-") && !name.ends_with("-working"))
 }
 
 /// Only a complete regular file from the same observed physical generation can supply optional evidence.
@@ -223,41 +311,108 @@ fn linked_products(receipt: &File, native_store: &Path, incremental: &Path) -> O
         return None;
     }
     let linked: LinkedObjects = serde_json::from_reader(file.take(PRODUCT_LIMIT)).ok()?;
-    if !finalized_in(&linked.finalized, incremental) {
-        return None;
-    }
+    let reusable = finalized_in(&linked.finalized, incremental);
     let mut products = Vec::with_capacity(linked.entries.len());
     for entry in linked.entries {
         let complete = entry.completed;
-        if !regular_name(&complete.saved_name) || content_object_digest(native_store, &entry.selected).is_none() {
-            continue;
-        }
-        let Ok(metadata) = fs::symlink_metadata(linked.finalized.join(&complete.saved_name)) else {
+        let Some(digest) =
+            content_object_digest(native_store, &entry.selected).filter(|_| regular_name(&complete.saved_name))
+        else {
             continue;
         };
-        if !metadata.is_file() || metadata.dev() != complete.device || metadata.ino() != complete.inode {
-            continue;
+        if reusable
+            && let Ok(metadata) = fs::symlink_metadata(linked.finalized.join(&complete.saved_name))
+            && metadata.is_file()
+            && metadata.dev() == complete.device
+            && metadata.ino() == complete.inode
+            && metadata.len() == complete.length
+            && (metadata.mtime(), metadata.mtime_nsec()) == complete.modified
+        {
+            remember_regular_digest(native_store, &metadata, digest);
         }
         products.push(StoredProduct {
             group: complete.group,
-            product: PreviousObject {
-                saved_name: complete.saved_name,
-                selected: entry.selected,
-                device: metadata.dev(),
-                inode: metadata.ino(),
-                length: metadata.len(),
-                modified: (metadata.mtime(), metadata.mtime_nsec()),
-            },
-            saved_identity: file_identity(&metadata),
-            restored: complete.cached_source.is_some(),
+            saved_name: complete.saved_name,
+            sha256: digest.to_owned(),
         });
     }
     if products.is_empty() {
         return None;
     }
+    products.sort_by(|left, right| left.group.cmp(&right.group));
     Some(StoredLink {
         format: FORMAT,
-        finalized: linked.finalized,
         products,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FORMAT, canonical_products, content_object_path, fs, linked_products};
+    use crate::adapter::stable_link::{CompletedObject, LinkedObject, LinkedObjects, file_identity};
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+
+    /// Two successful links can publish equal companions from different Bakery and rustc session placements.
+    #[test]
+    fn a_completed_object_witness_contains_only_logical_names_and_content() -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = tempfile::tempdir()?;
+        let first = completed_witness(&scratch.path().join("first"), "s-first-finalized", false)?;
+        let second = completed_witness(&scratch.path().join("second"), "s-second-finalized", true)?;
+        assert_eq!(first, second);
+        let witness: serde_json::Value = serde_json::from_slice(&first)?;
+        assert_eq!(witness["format"], FORMAT);
+        assert_eq!(witness["products"][0]["saved_name"], "regular.o");
+        assert_eq!(
+            witness["products"][0]["sha256"],
+            hex::encode(Sha256::digest(b"native object"))
+        );
+        assert_eq!(witness["products"][0].as_object().map(|member| member.len()), Some(3));
+        Ok(())
+    }
+
+    /// Give a real regular file identity to a synthetic completed-link handoff and inspect its wire projection.
+    fn completed_witness(root: &Path, session: &str, restored: bool) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let incremental = root.join("incremental");
+        let finalized = incremental.join("crate").join(session);
+        fs::create_dir_all(&finalized)?;
+        let source = finalized.join("regular.o");
+        fs::write(&source, b"native object")?;
+        let metadata = fs::metadata(&source)?;
+        let store = root.join("native-shared");
+        let digest = hex::encode(Sha256::digest(b"native object"));
+        let selected = content_object_path(&store, &digest).ok_or("invalid content name")?;
+        let entry = CompletedObject {
+            group: "regular".into(),
+            source: source.clone(),
+            source_identity: file_identity(&metadata),
+            cached_source: restored.then_some(source),
+            same_cache_file: restored,
+            saved_name: "regular.o".into(),
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            length: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+        };
+        let handoff = LinkedObjects {
+            finalized,
+            entries: vec![LinkedObject {
+                completed: entry,
+                selected,
+            }],
+        };
+        let receipt = tempfile::NamedTempFile::new_in(root)?;
+        serde_json::to_writer(receipt.as_file(), &handoff)?;
+        let witness = linked_products(receipt.as_file(), &store, &incremental).ok_or("missing witness")?;
+        let bytes = serde_json::to_vec(&witness)?;
+        let prior = canonical_products(witness, &store, &incremental);
+        assert_eq!(prior.len(), 1, "the finalized local object lost its digest memo");
+        let saved = prior.get("regular").ok_or("missing prior slot")?;
+        assert_eq!(
+            saved.selected,
+            content_object_path(&store, &digest).ok_or("invalid object name")?
+        );
+        Ok(bytes)
+    }
 }

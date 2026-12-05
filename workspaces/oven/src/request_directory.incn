@@ -7,6 +7,7 @@ names the client's directory here.
 """
 
 from rust::std::env import current_dir
+from rust::std::process import Command
 
 
 model Requested:
@@ -38,3 +39,14 @@ pub def working_directory() -> Result[str, str]:
         return Ok(REQUESTED.directory)
     working = current_dir().map_err((error) => f"native compiler working directory: {error}")?
     return Ok(working.to_string_lossy().into_owned())
+
+
+pub def compiler_command(program: str) -> Result[Command, str]:
+    """
+    Start a compiler process in the working directory its path remapping names. rustc writes its working directory
+    into a library's metadata and crate hash; an engine's own directory is its home's, so a library compiled there
+    would differ between homes under one unit identity, and a dependent built against one could not load the other.
+    """
+    mut command = Command.new(program)
+    command.current_dir(working_directory()?)
+    return Ok(command)

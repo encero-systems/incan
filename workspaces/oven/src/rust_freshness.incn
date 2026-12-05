@@ -150,7 +150,7 @@ pub def reconciled_rust_key(
     authored = fingerprint(sorted(sources))?
     native = fingerprint(sorted(artifacts))?
     ambient = fingerprint(environment_inputs(variables, environment, project)?)?
-    digest = "sha256:" + fingerprint(["incan.oven.rust-unit/1", compiler, command, authored, native, ambient])?
+    digest = "sha256:" + fingerprint(["incan.oven.rust-unit/2", compiler, command, authored, native, ambient])?
     codegen = "sha256:" + fingerprint([CODEGEN_DOMAIN, command, authored, ambient])?
     # 3. Provenance is recorded but deliberately absent from the digest above.
     return Ok(
