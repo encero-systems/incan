@@ -384,3 +384,37 @@ source-root = "library"
         },
     },
 ];
+
+/// A parent-relative import from a module under the source root that climbs above the root is refused at the import,
+/// naming the path as written, even when a file exists there (#3868).
+#[test]
+fn parent_relative_import_above_the_source_root_is_outside_it() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let app = tmp.path().join("app");
+    std::fs::create_dir_all(&app)?;
+    std::fs::write(tmp.path().join("leaf.incn"), "pub def value() -> int:\n    return 1\n")?;
+    let import = ImportDecl {
+        visibility: Visibility::Private,
+        kind: ImportKind::From {
+            module: ImportPath {
+                segments: vec!["leaf".to_string()],
+                is_absolute: false,
+                parent_levels: 1,
+            },
+            items: vec![],
+        },
+        alias: None,
+    };
+    let resolution = resolve_source_module_import(&app, Some(&app), &import);
+    assert_eq!(
+        resolution,
+        SourceModuleImportResolution::OutsideSourceRoot {
+            spelling: "..leaf".to_string()
+        }
+    );
+    // Without a source root there is no root to leave: the file above resolves.
+    let SourceModuleImportResolution::Local(_) = resolve_source_module_import(&app, None, &import) else {
+        return Err("a parent-relative import with no source root resolved nothing".into());
+    };
+    Ok(())
+}

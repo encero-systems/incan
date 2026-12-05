@@ -19,6 +19,7 @@ impl TypeChecker {
     /// module-level `INCAN-T0117` decision.
     pub fn check_expr(&mut self, expr: &Spanned<Expr>) -> ResolvedType {
         self.refuse_mut_params_held_in(expr);
+        let namespace_positions = self.enter_namespace_positions(expr);
         let ty = match &expr.node {
             Expr::Ident(name) => self.check_ident(name, expr.span),
             Expr::Literal(lit) => self.check_literal(lit, expr.span),
@@ -106,7 +107,10 @@ impl TypeChecker {
                 end,
                 inclusive: _,
             } => self.check_range_expr(start, end),
-            Expr::VocabBlock(block) if block.not_checked => ResolvedType::Unknown,
+            Expr::VocabBlock(block) if block.not_checked => {
+                self.unchecked_vocabulary_spans.insert(expr.span);
+                ResolvedType::Unknown
+            }
             Expr::VocabBlock(block) => {
                 self.errors.push(CompileError::type_error(
                     format!(
@@ -117,8 +121,12 @@ impl TypeChecker {
                 ));
                 ResolvedType::Unknown
             }
-            Expr::Embedded(fragment) => self.check_embedded_fragment_expr(fragment),
+            Expr::Embedded(fragment) => {
+                self.unchecked_vocabulary_spans.insert(expr.span);
+                self.check_embedded_fragment_expr(fragment)
+            }
         };
+        self.leave_namespace_positions(namespace_positions);
 
         // Record for downstream stages (lowering/codegen).
         self.record_expr_type(expr.span, ty.clone());
@@ -254,10 +262,16 @@ impl TypeChecker {
                 .check_bracketed_call(callee, type_args, args, expr.span, Some(expected_ty))
                 .unwrap_or(ResolvedType::Unknown),
             (Expr::Call(callee, type_args, args), Some(expected_ty)) => {
-                self.check_call_with_contextual_facts(expr, callee, type_args, args, expected_ty)
+                let namespace_positions = self.enter_namespace_positions(expr);
+                let ty = self.check_call_with_contextual_facts(expr, callee, type_args, args, expected_ty);
+                self.leave_namespace_positions(namespace_positions);
+                ty
             }
             (Expr::MethodCall(base, method, type_args, args), Some(expected_ty)) => {
-                self.check_method_call_with_contextual_facts(expr, base, method, type_args, args, expected_ty)
+                let namespace_positions = self.enter_namespace_positions(expr);
+                let ty = self.check_method_call_with_contextual_facts(expr, base, method, type_args, args, expected_ty);
+                self.leave_namespace_positions(namespace_positions);
+                ty
             }
             (Expr::Tuple(items), Some(ResolvedType::Unit)) if items.is_empty() => ResolvedType::Unit,
             (Expr::Tuple(items), Some(expected_ty)) => self.check_tuple_with_expected(items, expected_ty),

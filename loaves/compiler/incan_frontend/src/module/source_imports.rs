@@ -167,6 +167,9 @@ pub fn resolve_source_module_import_probing(
     let can_use_root_import = !path.is_absolute && path.parent_levels == 0;
 
     let primary_base = primary_import_base_dir(base_dir, source_root, path);
+    if let Some(spelling) = parent_import_above_source_root(base_dir, source_root, path, &primary_base) {
+        return SourceModuleImportResolution::OutsideSourceRoot { spelling };
+    }
     if let Some(module_ref) =
         resolve_first_source_candidate(&primary_base, identity_root.as_deref(), &candidates, probes)
     {
@@ -296,6 +299,7 @@ pub fn resolve_import_path(base_dir: &Path, import: &ImportDecl) -> Option<PathB
         SourceModuleImportResolution::SelfImport { .. }
         | SourceModuleImportResolution::Stdlib { .. }
         | SourceModuleImportResolution::Missing(_)
+        | SourceModuleImportResolution::OutsideSourceRoot { .. }
         | SourceModuleImportResolution::External => None,
     }
 }
@@ -341,6 +345,21 @@ pub(super) fn primary_import_base_dir(base_dir: &Path, source_root: Option<&Path
         base = base.parent().map(Path::to_path_buf).unwrap_or(base);
     }
     base
+}
+
+/// The written spelling of a parent-relative import from a module under `source_root` whose directory, `primary_base`,
+/// lies above that root (#3868).
+fn parent_import_above_source_root(
+    base_dir: &Path,
+    source_root: Option<&Path>,
+    path: &ImportPath,
+    primary_base: &Path,
+) -> Option<String> {
+    let root = source_root.filter(|_| path.parent_levels > 0 && !path.is_absolute)?;
+    let canonical = |directory: &Path| directory.canonicalize().unwrap_or_else(|_| directory.to_path_buf());
+    let root = canonical(root);
+    (canonical(base_dir).starts_with(&root) && !canonical(primary_base).starts_with(&root))
+        .then(|| missing_source_module(path, &[]).spelling)
 }
 
 /// Infer a source root from conventional project layout when no manifest-driven root is available.

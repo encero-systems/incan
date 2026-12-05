@@ -64,13 +64,25 @@ impl TypeChecker {
         trait_path: &str,
         member: &str,
     ) -> Option<ResolvedType> {
+        self.rust_binding_associated_type_for(binding, trait_path, &[], member)
+    }
+
+    /// Resolve an associated type of the impl selected by explicit trait arguments for a native binding, answered
+    /// through the native owner a source carrier is stored as, as `rust_binding_associated_type` answers.
+    pub(in crate::typechecker::check_expr) fn rust_binding_associated_type_for(
+        &self,
+        binding: &ResolvedType,
+        trait_path: &str,
+        trait_arguments: &[ResolvedType],
+        member: &str,
+    ) -> Option<ResolvedType> {
         let owner = match self.rust_bound_owner_item_path(binding) {
             Some(_) => None,
             None => self
                 .rust_adjusted_owner_path(binding)
                 .and_then(|path| self.rust_inference_owner_for_template(&path, binding)),
         };
-        self.rust_associated_type(owner.as_ref().unwrap_or(binding), trait_path, member)
+        self.rust_associated_type_for(owner.as_ref().unwrap_or(binding), trait_path, trait_arguments, member)
     }
 
     /// Bound recursive projection normalization and refuse competing equally specific associated values.

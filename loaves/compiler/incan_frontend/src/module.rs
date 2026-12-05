@@ -68,6 +68,12 @@ pub enum SourceModuleImportResolution {
     /// Source-graph consumers must refuse this before typechecking: no other provider serves a source module path,
     /// so the import would bind a name nothing declares and fail only later in compilation.
     Missing(MissingSourceModule),
+    /// A parent-relative import climbs above the project's source root (#3868).
+    ///
+    /// A source module is named by its path under the source root, so a file above it has no module path the program
+    /// could name. `spelling` is the module path as written (`..leaf`). Source-graph consumers refuse this at the
+    /// import.
+    OutsideSourceRoot { spelling: String },
     /// Import is not a source-backed Incan module: a `rust::`, `pub::` or `python` import, or `import this`.
     External,
 }
