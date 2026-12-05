@@ -3,6 +3,43 @@
 use super::checked_seed;
 use incan_semantics_core::SemanticSourceTargetKind;
 
+/// A checked trait re-adoption uses the inherited class body selected by the receiver edge.
+#[test]
+fn class_trait_readoption_retains_the_inherited_implementation() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+trait Score:
+    def score(self) -> int
+
+class Parent with Score:
+    pub value: int
+
+    def score(self) -> int:
+        return self.value
+
+class Child extends Parent with Score:
+    pub tag: int
+"#;
+    let (_, _, module) = checked_seed(source)?;
+    let child = module
+        .nominal_declarations
+        .iter()
+        .find(|declaration| declaration.name == "Child")
+        .ok_or("missing child")?;
+    let edge = child
+        .class_inheritance
+        .as_ref()
+        .ok_or("missing checked receiver edge")?;
+    let inherited = edge.methods.first().ok_or("missing inherited member")?;
+    let implementation = module
+        .trait_implementations
+        .iter()
+        .find(|implementation| implementation.owner == child.canonical)
+        .ok_or("missing checked child implementation")?;
+    assert_eq!(implementation.implementation, inherited.implementation);
+    assert_ne!(implementation.method, inherited.method);
+    Ok(())
+}
+
 /// The forward parent's field retains its original identity and its getter occupies a dispatch slot.
 #[test]
 fn forward_class_keeps_the_parent_field_and_getter() -> Result<(), Box<dyn std::error::Error>> {

@@ -490,6 +490,8 @@ impl LoafSurfaceFragments {
 }
 
 /// Select the checked fragments and native static bindings before the Loaf's plan is built.
+/// Dependency modules contribute receiver frames selected by checked class edges. Publication still limits its
+/// declaration inventory to the package that owns the manifest.
 pub fn prepare_executable_fragments(
     manifest: &LibraryManifest,
     bodies: &[BodyIrModule],

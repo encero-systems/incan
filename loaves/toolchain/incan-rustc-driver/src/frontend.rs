@@ -665,7 +665,7 @@ fn prepare_native_executable_surface(program: &CheckedProgram) -> Result<Option<
     program
         .manifest
         .as_ref()
-        .map(|manifest| prepare_executable_fragments(manifest, &program.modules[program.own..], true))
+        .map(|manifest| prepare_executable_fragments(manifest, &program.modules, true))
         .transpose()
         .map_err(|error| error.to_string())
 }

@@ -10,13 +10,15 @@
 #   11
 #   12
 #   17
+#   18
+#   18
 
-from pub::parents import Middle, Parent
+from pub::parents import Middle, Parent, Score
 
 class Plain extends Parent:
     pub tag: int
 
-class Child extends Parent:
+class Child extends Parent with Score:
     pub tag: int
 
     pub def hook(self) -> int:
@@ -27,6 +29,10 @@ class Leaf extends Middle:
 
     pub def hook(self) -> int:
         return self.value + self.tag + self.extra
+
+
+def score[T with Score](value: T) -> int:
+    return value.score()
 
 
 def main() -> None:
@@ -42,3 +48,5 @@ def main() -> None:
     println(middle.with_offset(3))
     println(middle.with_offset("four"))
     println(Plain(value=7, tag=1).read())
+    println(score(child))
+    println(score(middle))
