@@ -1,5 +1,7 @@
 //! Trait bound names and paths, derive trait adoptions, and imported and hidden trait symbols.
 
+use incan_lang::lang::stdlib::{STDLIB_PRELUDE_SEGMENT, STDLIB_ROOT};
+
 use super::{
     CanonicalSymbolId, ImportPath, SemanticSourceTargetKind, Span, Symbol, SymbolKind, TraitInfo, TypeBoundInfo,
     TypeChecker,
@@ -66,6 +68,7 @@ impl TypeChecker {
     /// package declaration's identity, so a bound on it is met by the package's own adopters as it is under
     /// `from pub::tags import Tag` (#1561).
     pub fn resolve_trait_bound_name(&mut self, name: &str, span: Span) -> String {
+        self.materialize_implicit_prelude_trait_bound(name, span);
         if name.contains('.')
             && let Some((canonical, info)) = self.resolve_qualified_trait(name)
         {
@@ -106,7 +109,6 @@ impl TypeChecker {
         if let Some(path) = self.imported_generic_rust_bound_path(name) {
             return path;
         }
-        self.materialize_implicit_prelude_trait_bound(name, span);
         self.resolve_trait_bound_name(name, span)
     }
 
@@ -123,17 +125,14 @@ impl TypeChecker {
         if name.contains('.') || self.lookup_symbol(name).is_some() || self.builtin_derive_bound(name).is_some() {
             return;
         }
-        let prelude_path = vec!["std".to_string(), "prelude".to_string()];
-        if let Some(info) = self.lookup_imported_module_trait(&prelude_path, name) {
-            self.define_hidden_trait_symbol(name, info, span);
-            self.source_import_targets.insert(
-                name.to_string(),
-                crate::typechecker::SourceTargetInfo {
-                    module_path: prelude_path,
-                    name: name.to_string(),
-                    kind: SemanticSourceTargetKind::Trait.to_string(),
-                },
-            );
+        let prelude = vec![STDLIB_ROOT.to_owned(), STDLIB_PRELUDE_SEGMENT.to_owned()];
+        let identity = self
+            .loaf_member_identity(&prelude, name)
+            .or_else(|| self.dependency_member_identity(&ImportPath::simple(prelude.clone()), name));
+        if let Some(identity) = identity.filter(|identity| identity.kind == SemanticSourceTargetKind::Trait)
+            && let Some(info) = self.lookup_imported_module_trait(&prelude, name)
+        {
+            self.define_hidden_trait_symbol_with_identity(name, info, Some(identity), span);
         }
     }
 

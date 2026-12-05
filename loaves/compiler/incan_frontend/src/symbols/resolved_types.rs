@@ -58,13 +58,12 @@ pub(crate) fn diagnostic_nominal_name<'a>(
         .unwrap_or(name)
 }
 
-/// How a diagnostic names a nominal type: a provider-owned spelling for one private Loaf type key, when the caller
-/// gives one, and otherwise the declaration's name of a checked carrier. Both diagnostic styles name nominal types by
-/// this one rule; they differ only in how they spell built-in types.
+/// How a diagnostic names a nominal type: the checked provider or carrier declaration even inside a composite type.
+/// Both diagnostic styles use this rule and differ only in how they spell built-in types.
 #[derive(Clone, Copy)]
 pub(super) struct DiagnosticNames<'a> {
     identities: &'a BTreeMap<String, CanonicalSymbolId>,
-    provider_name: Option<(&'a str, &'a str)>,
+    provider_name: Option<&'a dyn Fn(&str) -> Option<&'a str>>,
 }
 
 impl<'a> DiagnosticNames<'a> {
@@ -73,10 +72,9 @@ impl<'a> DiagnosticNames<'a> {
     where
         'a: 'n,
     {
-        match self.provider_name {
-            Some((key, declaration)) if key == name => declaration,
-            _ => diagnostic_nominal_name(name, self.identities),
-        }
+        self.provider_name
+            .and_then(|lookup| lookup(name))
+            .unwrap_or_else(|| diagnostic_nominal_name(name, self.identities))
     }
 }
 
@@ -232,11 +230,11 @@ pub enum ResolvedType {
 }
 
 impl ResolvedType {
-    /// Borrow a checked type and its carrier identities, with an optional provider-owned spelling for a nominal key.
+    /// Borrow a checked type and resolve each private provider key through the caller's checked naming scope.
     pub(crate) fn for_diagnostic<'a>(
         &'a self,
         identities: &'a BTreeMap<String, CanonicalSymbolId>,
-        provider_name: Option<(&'a str, &'a str)>,
+        provider_name: Option<&'a dyn Fn(&str) -> Option<&'a str>>,
     ) -> impl std::fmt::Display + 'a {
         DisplayType {
             ty: self,
@@ -252,12 +250,13 @@ impl ResolvedType {
     pub(crate) fn for_source_diagnostic<'a>(
         &'a self,
         identities: &'a BTreeMap<String, CanonicalSymbolId>,
+        provider_name: Option<&'a dyn Fn(&str) -> Option<&'a str>>,
     ) -> impl std::fmt::Display + 'a {
         DisplayType {
             ty: self,
             style: TypeNameStyle::SourceDiagnostic(DiagnosticNames {
                 identities,
-                provider_name: None,
+                provider_name,
             }),
         }
     }

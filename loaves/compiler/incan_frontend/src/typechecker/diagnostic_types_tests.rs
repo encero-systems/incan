@@ -1,3 +1,5 @@
+mod published_prelude;
+
 use super::TypeChecker;
 use crate::ast::Program;
 use crate::diagnostics::{CompileError, DiagnosticPhase, code_for_error, format_error};
@@ -224,4 +226,21 @@ fn method_bound_names_are_checked() -> Result<(), Box<dyn std::error::Error>> {
 #[test]
 fn abstract_method_bound_names_are_checked() -> Result<(), Box<dyn std::error::Error>> {
     assert_unknown_bound_name("trait Holder:\n    def item[T with MISSING](self, value: T) -> None\n")
+}
+
+/// An imported builtin bound and its ambient spelling prove the same requirement across declaration scopes.
+#[test]
+fn ambient_and_imported_clone_prove_the_same_bound() -> Result<(), Box<dyn std::error::Error>> {
+    use super::nominal_type_param_bounds::builtin_bound;
+    use incan_lang::lang::{stdlib, traits};
+
+    let name = traits::as_str(traits::TraitId::Clone);
+    let path = stdlib::trait_method_module_segments(name).ok_or("Clone has no declared module")?;
+    let ambient = builtin_bound(name);
+    let mut imported = builtin_bound("Clonable");
+    imported.source_name = Some(name.to_string());
+    imported.module_path = Some(path.iter().map(|component| (*component).to_string()).collect());
+
+    assert!(TypeChecker::new().type_bound_names_match(&ambient, &imported));
+    Ok(())
 }

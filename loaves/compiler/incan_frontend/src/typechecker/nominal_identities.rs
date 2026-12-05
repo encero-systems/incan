@@ -9,45 +9,63 @@ use super::{CheckingNominalScope, TypeChecker, split_canonical_public_library_ty
 use crate::symbols::{ResolvedType, diagnostic_nominal_name, render_rust_arg_with_nominal_names};
 
 impl TypeChecker {
-    /// Render a checked type for a diagnostic using the declaration identities already retained for its carriers.
+    /// Render a checked type with descriptor spellings and the declarations retained for its nominal types.
     pub(super) fn diagnostic_type(&self, ty: &ResolvedType) -> String {
-        ty.for_diagnostic(&self.type_info.declarations.named_type_identities, None)
-            .to_string()
+        ty.for_diagnostic(
+            &self.type_info.declarations.named_type_identities,
+            Some(&|name| self.diagnostic_provider_type_name(name)),
+        )
+        .to_string()
     }
 
-    /// Name the declaration of a missing-method receiver when its checked signature uses a private Loaf type key.
-    /// Direct source spellings, including import aliases, still name the type as the receiver spells it.
-    pub(super) fn diagnostic_method_receiver_type(&self, ty: &ResolvedType) -> String {
-        let provider_name = match ty {
-            ResolvedType::Named(name) | ResolvedType::Generic(name, _)
-                if split_canonical_public_library_type_name(name).is_some() =>
-            {
-                Some((name.as_str(), self.diagnostic_nominal_name(name)))
+    /// Render a call argument mismatch with enough provider qualification to distinguish two declarations.
+    ///
+    /// Short declaration names normally identify the types, including private names inside composite types.
+    /// When both sides render alike, show their retained provider paths if the paths distinguish them.
+    pub(super) fn diagnostic_argument_types(
+        &self,
+        expected: &ResolvedType,
+        actual: &ResolvedType,
+        expected_display: Option<&str>,
+    ) -> (String, String) {
+        let names = (
+            expected_display.map_or_else(|| self.diagnostic_type(expected), str::to_owned),
+            self.diagnostic_type(actual),
+        );
+        if names.0 == names.1 && expected != actual {
+            let identities = &self.type_info.declarations.named_type_identities;
+            let qualified = (
+                expected.for_diagnostic(identities, None).to_string(),
+                actual.for_diagnostic(identities, None).to_string(),
+            );
+            if qualified.0 != qualified.1 {
+                return qualified;
             }
-            _ => None,
-        };
-        ty.for_diagnostic(&self.type_info.declarations.named_type_identities, provider_name)
-            .to_string()
+        }
+        names
     }
 
     /// Render a checked type as the program spells it, for a diagnostic that names it in code to write or in a trait
     /// instantiation (`Tag[int]`), with carriers named by their declarations.
     pub(super) fn diagnostic_source_type(&self, ty: &ResolvedType) -> String {
-        ty.for_source_diagnostic(&self.type_info.declarations.named_type_identities)
-            .to_string()
+        ty.for_source_diagnostic(
+            &self.type_info.declarations.named_type_identities,
+            Some(&|name| self.diagnostic_provider_type_name(name)),
+        )
+        .to_string()
     }
 
     /// Name the declaration behind a checked nominal key, without rendering type arguments or changing source aliases.
     pub(super) fn diagnostic_nominal_name<'a>(&'a self, name: &'a str) -> &'a str {
-        if split_canonical_public_library_type_name(name).is_some()
-            && let Some(declaration) = self
-                .public_library_type_identities
-                .get(name)
-                .and_then(|identity| identity.canonical.as_ref())
-        {
-            return &declaration.declaration_name;
-        }
-        diagnostic_nominal_name(name, &self.type_info.declarations.named_type_identities)
+        self.diagnostic_provider_type_name(name)
+            .unwrap_or_else(|| diagnostic_nominal_name(name, &self.type_info.declarations.named_type_identities))
+    }
+
+    /// Name a private Loaf type key through its admitted declaration. Source aliases retain their own spelling.
+    fn diagnostic_provider_type_name(&self, key: &str) -> Option<&str> {
+        split_canonical_public_library_type_name(key)?;
+        let declaration = self.public_library_type_identities.get(key)?.canonical.as_ref()?;
+        Some(&declaration.declaration_name)
     }
 
     /// Keep a Rust signature's spelling while naming any checked nominal arguments by their declarations.
@@ -102,6 +120,37 @@ mod tests {
     use crate::symbols::{ResolvedType, ScopeKind, Symbol, SymbolKind, TypeInfo};
     use crate::typechecker::{PublicLibraryTypeIdentity, TypeAliasTarget};
     use incan_semantics_core::{HirSourceSpan, SemanticSourceTargetKind};
+
+    /// Keep a private provider key out of nested bound arguments while retaining builtin descriptor spelling.
+    #[test]
+    fn diagnostics_name_nested_provider_types() {
+        let mut checker = TypeChecker::new();
+        let key = "pub::paths::internal::Path";
+        let declaration = CanonicalSymbolId::module_declaration(
+            vec!["internal".into()],
+            "Path",
+            SemanticSourceTargetKind::Newtype,
+            HirSourceSpan::new(0, 4),
+        );
+        checker.public_library_type_identities.insert(
+            key.into(),
+            PublicLibraryTypeIdentity {
+                dependency_key: "paths".into(),
+                source_path: vec!["internal".into(), "Path".into()],
+                canonical: Some(declaration),
+                selected_provider: None,
+            },
+        );
+        let ty = ResolvedType::Generic(
+            "List".into(),
+            vec![ResolvedType::Tuple(vec![
+                ResolvedType::Named(key.into()),
+                ResolvedType::Int,
+            ])],
+        );
+        assert_eq!(checker.diagnostic_type(&ty), "List[(Path, Int)]");
+        assert_eq!(checker.diagnostic_source_type(&ty), "list[(Path, int)]");
+    }
 
     /// Parse the same source form accepted by an ordinary multi-module check.
     fn program(source: &str) -> Result<Program, String> {
