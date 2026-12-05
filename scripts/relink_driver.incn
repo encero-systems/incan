@@ -7,6 +7,7 @@ Run `incan run scripts/relink_driver.incn -- [--lowering] [--release] [--standar
 """
 
 from rust::std::env import args
+from rust::std::fs import read_link
 from rust::std::process import Command, exit, id
 from rust::std::string import String as RustString
 from rust::std::time import Instant
@@ -17,6 +18,7 @@ from std.hash import sha256
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.path_components import has_unnamed_component
+from pub::incan_platform.toolchain_location import generation_name
 from check_support import io_result, json_result, make_directory, write_stderr
 from native_build import (
     NativeContext,
@@ -33,7 +35,7 @@ from native_build import (
 from oven_tests import default_jobs, host_memory, shared_memory
 from registry_checksums import prepare_candidate_registry
 from release_helpers import SEED_GENERATION_SOURCES, command_text, require_commit
-from release_support import TOOLCHAIN_DIRECTORY, digest
+from release_support import TOOLCHAIN_DIRECTORY, TOOLCHAIN_VERSION, digest, installed_toolchain
 from relink_home import (
     build_conductor,
     commit_candidate,
@@ -197,11 +199,11 @@ pub def run(relink: Relink) -> Result[DriverBuild, str]:
     4. Rebuild the support crates and the standard Loaves there with the relinked compiler.
     5. Pack the candidate's toolchain with the release's own pack, install the archive into the candidate with its
        own install, and build and run one program through the candidate's Oven and compiler.
-    6. Commit as a release install does: the candidate's Oven becomes the home's and installs the archive into the
-       home. The candidate is removed, and the program runs again through the home's Oven and compiler.
+    6. Commit as a release install does: the candidate's Oven installs the archive into the home and selects their
+       complete generation in one step. The candidate is removed, and the program runs again through the home.
     """
     started = Instant.now()
-    toolchain = relink.toolchain_home.joinpath(TOOLCHAIN_DIRECTORY)
+    toolchain = installed_toolchain(relink.toolchain_home)?
     manifest = read_manifest(toolchain)?
     sysroot = absolute(manifest_text(manifest, "sysroot")?, toolchain.0)
     mut source: Option[OvenSourceDecision] = None
@@ -345,14 +347,14 @@ def build_candidate(building: Relink, relinked: InstalledRelink) -> Result[Path,
     record_oven_source(context, identity)?
     archive = building.toolchain_home.joinpath(CANDIDATE_ARCHIVE)
     pack_release_home(context, archive)?
-    install_release_archive(context, archive, "relink-candidate-install")?
+    install_release_archive(context, context.home.joinpath("bin/incan"), archive, "relink-candidate-install")?
     require_relinked_generation(context, building.repo, relinked.conductor)?
     return Ok(archive)
 
 
 def require_relinked_generation(context: NativeContext, repo: Path, conductor: Option[Path]) -> Result[None, str]:
     """One program built and run through the Oven and compiler of `context`'s home, named by the commit of both."""
-    toolchain = context.home.joinpath(TOOLCHAIN_DIRECTORY)
+    toolchain = installed_toolchain(context.home)?
     commit = command_text("git", ["-C", repo.0, "rev-parse", "--verify", "HEAD^{commit}"])?.strip()
     driver = absolute(manifest_text(read_manifest(toolchain)?, "driver")?, toolchain.0)
     mut origin = "kept from before this relink, with the same project source identity"
@@ -372,7 +374,7 @@ pub def open_candidate(home: Path, oven: Path) -> Result[Path, str]:
         io_result(candidate.unlink())?
     elif candidate.exists():
         io_result(candidate.remove_tree())?
-    seed_candidate_toolchain(home.joinpath(TOOLCHAIN_DIRECTORY), candidate.joinpath(TOOLCHAIN_DIRECTORY))?
+    seed_candidate_toolchain(installed_toolchain(home)?, candidate.joinpath(TOOLCHAIN_DIRECTORY))?
     make_directory(candidate.joinpath("bin"))?
     place_tool(oven, candidate.joinpath("bin/incan"))?
     io_result(candidate.joinpath("bin/oven").symlink_to(Path("incan")))?
@@ -496,29 +498,28 @@ pub def prepare_compiler_home(
     compiler = io_result(compiler_home.resolve())?
     if installed.0 == compiler.0:
         return Err("compiler home must be distinct from the installation")
-    selected = installed.joinpath(TOOLCHAIN_DIRECTORY)
+    selected = installed_toolchain(installed)?
     destination = compiler.joinpath(TOOLCHAIN_DIRECTORY)
     if not selected.joinpath("toolchain.json").is_file():
         return Err(f"missing installed manifest: {selected.0}/toolchain.json")
     make_directory(destination)?
-    # Loaf facts name native artifacts under `native/` and the registry closure names units under `registry/`, both
-    # relative to the toolchain directory, so the compiler home selects the installed trees rather than a copy.
-    nested = compiler.parent().0 == installed.0
-    for tree in ["loaves", "native", "registry"]:
-        spelling = match nested:
-            true => Some(Path(f"../../../{TOOLCHAIN_DIRECTORY}/{tree}"))
-            false => None
-        _ = share_tree(selected.joinpath(tree), destination.joinpath(tree), spelling)?
-    manifest = read_manifest(selected)?
     pending = match track_readmission:
         true => Some(readmission_marker(compiler))
         false => None
+    # Loaf facts name native artifacts under `native/` and the registry closure names units under `registry/`, both
+    # relative to the toolchain directory, so the compiler home selects the installed trees rather than a copy.
+    nested = compiler.parent().0 == installed.0
+    mut trees_changed = false
+    for tree in ["loaves", "native", "registry"]:
+        changed = bind_compiler_tree(installed, selected.joinpath(tree), destination.joinpath(tree), nested, pending)?
+        trees_changed = trees_changed or changed
+    manifest = read_manifest(selected)?
     selected_sysroot = manifest_text(manifest, "sysroot")?
     sysroot, runtime_changed = bind_runtime_sysroot(selected, destination, selected_sysroot, pending)?
     text = compiler_manifest(manifest, selected.0, sysroot)?
     target = destination.joinpath("toolchain.json")
     if target.is_file() and read_text(target)? == text:
-        return Ok(runtime_changed)
+        return Ok(trees_changed or runtime_changed)
     request_readmission(pending)?
     replace_text(target, text)?
     return Ok(true)
@@ -570,6 +571,34 @@ def share_tree(
     return Ok(true)
 
 
+def bind_compiler_tree(
+    home: Path, source: Path, link: Path, nested: bool, pending: Option[Path],
+) -> Result[bool, str]:
+    """Follow the installed generation and rebind a compiler-home link even after the earlier target was retired."""
+    if not source.exists():
+        return Ok(false)
+    prefix = match nested:
+        true => "../../../toolchains/"
+        false => home.joinpath("toolchains").0 + "/"
+    target = Path(prefix).joinpath(source.parent().name()).joinpath(source.name())
+    if let Ok(previous) = read_link(link.0):
+        prior = str(previous.to_string_lossy())
+        if prior == target.0:
+            return Ok(false)
+        if compiler_tree_link(prior, prefix, source.name()):
+            publish_compiler_alias(link, target, pending)?
+            return Ok(true)
+    return share_tree(source, link, Some(target), pending)
+
+
+def compiler_tree_link(target: str, prefix: str, member: str) -> bool:
+    """Recognize only the spelling this compiler home writes for the same member of its installation."""
+    if not target.startswith(prefix):
+        return false
+    parts = target[len(prefix):].split("/")
+    return len(parts) == 2 and parts[1] == member and (parts[0] == TOOLCHAIN_VERSION or generation_name(parts[0]))
+
+
 def bind_runtime_sysroot(
     source: Path, destination: Path, sysroot: str, pending: Option[Path],
 ) -> Result[tuple[str, bool], str]:
@@ -605,14 +634,20 @@ def replace_runtime_alias(link: Path, root: Path, pending: Option[Path]) -> Resu
             return Ok(false)
     elif link.exists():
         return Err(f"runtime alias would replace a non-symlink: {link.0}")
+    publish_compiler_alias(link, root, pending)?
+    return Ok(true)
+
+
+def publish_compiler_alias(link: Path, target: Path, pending: Option[Path]) -> Result[None, str]:
+    """Publish an owned derived link by rename and keep readmission pending until the caller completes it."""
     request_readmission(pending)?
     # The staging directory is a child of the link's directory, so move publishes the symlink by rename.
     location = Some(link.parent())
-    temporary = io_result(TemporaryDirectory.try_new_with("sysroot-", "", location))?
-    staged = temporary.path().joinpath(RUST_SYSROOT)
-    io_result(staged.symlink_to(root))?
+    temporary = io_result(TemporaryDirectory.try_new_with("compiler-alias-", "", location))?
+    staged = temporary.path().joinpath(link.name())
+    io_result(staged.symlink_to(target))?
     _ = io_result(staged.move(link))?
-    return Ok(true)
+    return Ok(None)
 
 
 def compiler_manifest(manifest: JsonValue, base: str, sysroot: str) -> Result[str, str]:

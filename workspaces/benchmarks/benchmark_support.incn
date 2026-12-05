@@ -11,6 +11,7 @@ from std.environ import EnvironError, get_or
 from std.fs import IoError, Path
 from std.hash import HashError, file_digest
 from std.json import JsonError, JsonValue
+from pub::incan_platform.toolchain_location import selected_generation
 
 pub const TOOLCHAIN_NAME: str = "0.6.0-dev.14"
 
@@ -51,6 +52,7 @@ pub model BenchmarkToolchain:
     pub home: Path
     pub driver: Path
     pub rustc: Path
+    pub version: str
 
 
 pub model Captured:
@@ -67,13 +69,14 @@ pub def select_toolchain() -> Result[BenchmarkToolchain, str]:
     home = Path(get_or("INCAN_HOME", get_or("HOME", "") + "/.incan"))
     # An unset INCAN means the entry point of the same home that owns the driver, never whichever CLI PATH finds first.
     incan = get_or("INCAN", home.joinpath("bin/incan").0)
-    root = home.joinpath(f"toolchains/{TOOLCHAIN_NAME}")
+    root = home.joinpath(selected_generation(home.0, TOOLCHAIN_NAME)?)
     manifest_path = root.joinpath("toolchain.json")
     if not manifest_path.is_file():
         return Err(f"missing installed toolchain manifest: {manifest_path.0}")
     manifest = JsonValue
         .parse(read(manifest_path)?)
         .map_err((error) => f"invalid installed toolchain manifest {manifest_path.0}: {error.message()}")?
+    version = required_text(manifest, manifest_path, "name")?
     driver = located(root, required_text(manifest, manifest_path, "driver")?)
     sysroot = located(root, required_text(manifest, manifest_path, "sysroot")?)
     rustc = sysroot.joinpath("bin/rustc")
@@ -81,7 +84,7 @@ pub def select_toolchain() -> Result[BenchmarkToolchain, str]:
         return Err(f"missing installed driver selected by {manifest_path.0}: {driver.0}")
     if not rustc.is_file():
         return Err(f"missing installed rustc selected by {manifest_path.0}: {rustc.0}")
-    return Ok(BenchmarkToolchain(incan=incan, home=home, driver=driver, rustc=rustc))
+    return Ok(BenchmarkToolchain(incan=incan, home=home, driver=driver, rustc=rustc, version=version))
 
 
 pub def capture(
@@ -130,7 +133,7 @@ pub def identity(root: Path, toolchain: BenchmarkToolchain, evidence: Path) -> R
     python_version = require("python3", ["--version"], root)?.stdout.strip()
     digest = hexlify(hash_result(file_digest(toolchain.driver, "sha256"))?)
     mut text = f"Measured: {DateTime.utc_now().isoformat()}Z\n\nCommit: `{commit}`\n\n"
-    text += f"Toolchain: `{TOOLCHAIN_NAME}`; driver SHA-256: `{digest}`.\n\n"
+    text += f"Toolchain: `{toolchain.version}`; driver SHA-256: `{digest}`.\n\n"
     text += f"Rust: `{rust_version}`; Python: `{python_version}`; host: `{OS} {ARCH}`.\n\n"
     text += f"Raw evidence directory: `{evidence.name()}` under `BENCH_SCRATCH` (default `workspaces/benchmarks/target`).\n\n"
     return Ok(text)

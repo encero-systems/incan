@@ -9,10 +9,10 @@ both names. Each surface runs only its own commands: an Oven command is unknown 
 language command by naming the `incan` command that runs it.
 """
 
-from rust::std::env import args, current_exe
-from rust::std::os::unix::fs import symlink
-from home_paths import home
+from rust::std::env import args
+from rust::std::fs import read_link
 from std.fs import Path
+from pub::incan_platform.error_text import io_result
 
 pub const OVEN: str = "oven"
 pub const INCAN: str = "incan"
@@ -156,37 +156,25 @@ def spelled(command: str, arguments: list[str]) -> str:
     return command
 
 
-pub def expose_entry_points() -> Result[Path, str]:
+pub def prepare_oven_alias(directory: Path) -> Result[None, str]:
     """
-    Expose the running program as both `oven` and `incan` in the home's `bin` directory, and return that directory.
-
-    The canonical `incan` entry point is a self-contained copy of a program invoked outside the home. `oven` is a
-    symbolic link to that copy. An entry point that already is this program is kept; any other file of that name is
-    refused, never replaced.
+    Make both command names follow the same executable selector. An earlier alias or equal Oven copy can become
+    the canonical link while it still names the earlier executable. Refuse an entry point owned by another program.
     """
-    executable = Path(str(current_exe().map_err((error) => f"cannot locate the running Oven: {error}")?.display()))
-    directory = home()?.joinpath("bin")
-    directory
-        .mkdir(true, true)
-        .map_err((error) => f"entry-point directory: cannot {error.message()}")?
+    io_result(directory.mkdir(true, true))?
     installed = directory.joinpath(INCAN)
-    if not installed.exists() and not installed.is_symlink():
-        executable
-            .copy(installed, true, true)
-            .map_err(
-                (error) => f"entry point {installed.0}: cannot {error.message()}",
-            )?
-    elif not same_program(installed, executable, INCAN)?:
-        return Err(f"{installed.0} exists and is not this Oven; remove it to expose the `{INCAN}` entry point")
     entry = directory.joinpath(OVEN)
-    if entry.exists() or entry.is_symlink():
-        if not same_program(entry, installed, OVEN)?:
-            return Err(f"{entry.0} exists and is not this Oven; remove it to expose the `{OVEN}` entry point")
-    else:
-        match symlink(INCAN, entry.0):
-            Err(error) => return Err(f"cannot expose `{OVEN}` at {entry.0}: {error}")
-            Ok(_) => pass
-    return Ok(directory)
+    if let Ok(link) = read_link(entry.0):
+        if str(link.to_string_lossy()) == INCAN:
+            return Ok(None)
+    if (entry.exists() or entry.is_symlink()) and not same_program(entry, installed, OVEN)?:
+        return Err(f"{entry.0} exists and is not this Oven; remove it to expose the `{OVEN}` entry point")
+    pending = directory.joinpath(".oven.next")
+    if pending.exists() or pending.is_symlink():
+        io_result(pending.unlink())?
+    io_result(pending.symlink_to(Path(INCAN)))?
+    _ = io_result(pending.replace(entry))?
+    return Ok(None)
 
 
 def same_program(entry: Path, executable: Path, name: str) -> Result[bool, str]:

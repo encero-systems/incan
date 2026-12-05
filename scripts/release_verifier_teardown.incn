@@ -93,17 +93,17 @@ def stop_verifier_workers(oven: Path) -> Result[None, str]:
     3. Return only after the OS reports that the private workers are gone.
     """
     # 1. The child invocation has exited, but both resident roles can outlive its process tree.
-    executable = io_result(oven.resolve())?.0
-    initial = verifier_workers(executable, [])?
+    executables = [oven.0, io_result(oven.resolve())?.0]
+    initial = verifier_workers(executables, [])?
     if len(initial) == 0:
         return Ok(None)
 
     # 2. Recheck each captured PID's start time and command before signaling only its own process.
-    signal_verifier_workers(executable, initial, "TERM")?
-    mut remaining = wait_verifier_workers(executable, initial)?
+    signal_verifier_workers(executables, initial, "TERM")?
+    mut remaining = wait_verifier_workers(executables, initial)?
     if len(remaining) > 0:
-        signal_verifier_workers(executable, remaining, "KILL")?
-        remaining = wait_verifier_workers(executable, remaining)?
+        signal_verifier_workers(executables, remaining, "KILL")?
+        remaining = wait_verifier_workers(executables, remaining)?
 
     # 3. A failed census or a surviving worker refuses cleanup of the installation.
     if len(remaining) > 0:
@@ -200,44 +200,46 @@ def worker_name(command: str, places: list[str]) -> str:
     return command
 
 
-def signal_verifier_workers(executable: str, targets: list[ReleaseMember], signal: str) -> Result[None, str]:
+def signal_verifier_workers(executables: list[str], targets: list[ReleaseMember], signal: str) -> Result[None, str]:
     """Signal a specific worker only while its recorded identity remains in the private Oven's process census."""
     for target in targets:
-        if target in verifier_workers(executable, targets)?:
+        if target in verifier_workers(executables, targets)?:
             _ = Command.new("/bin/kill").args([f"-{signal}", "--", str(target.pid)]).status()
     return Ok(None)
 
 
-def wait_verifier_workers(executable: str, retained: list[ReleaseMember]) -> Result[list[ReleaseMember], str]:
+def wait_verifier_workers(executables: list[str], retained: list[ReleaseMember]) -> Result[list[ReleaseMember], str]:
     """Poll for exit while retaining custody of confirmed descendants that become reparented."""
     mut live = retained
     for _attempt in range(POLL_LIMIT):
-        live = verifier_workers(executable, live)?
+        live = verifier_workers(executables, live)?
         if len(live) == 0:
             return Ok(live)
         sleep(Duration.from_millis(20))
-    return verifier_workers(executable, live)
+    return verifier_workers(executables, live)
 
 
-def verifier_workers(executable: str, retained: list[ReleaseMember]) -> Result[list[ReleaseMember], str]:
+def verifier_workers(executables: list[str], retained: list[ReleaseMember]) -> Result[list[ReleaseMember], str]:
     """The private Oven's engines and settlements, the retained members, and their descendants, in one sample."""
     mut processes: dict[int, ProcessRow] = {}
     for row in process_rows()?:
         processes[row.member.pid] = row
     mut roots: list[int] = []
     for row in processes.values():
-        if private_engine(row.command, executable) or row.member in retained:
+        if private_engine(row.command, executables) or row.member in retained:
             roots.append(row.member.pid)
     relations = [(row.member.pid, row.parent) for row in processes.values()]
     return Ok([processes[pid].member for pid in release_descendant_pids(relations, roots)])
 
 
-def private_engine(command: str, executable: str) -> bool:
-    """Whether a command is an engine or an engine settlement of exactly the private executable."""
-    return (
-        command.startswith(executable + " --internal-engine ")
-        or command.startswith(executable + " --internal-engine-settlement ")
-    )
+def private_engine(command: str, executables: list[str]) -> bool:
+    """Whether a command is an engine or settlement of the private executable under either installed spelling."""
+    for executable in executables:
+        if command.startswith(executable + " --internal-engine "):
+            return true
+        if command.startswith(executable + " --internal-engine-settlement "):
+            return true
+    return false
 
 
 def process_rows() -> Result[list[ProcessRow], str]:

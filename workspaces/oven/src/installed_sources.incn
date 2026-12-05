@@ -13,7 +13,7 @@ The comparison reads the same evidence the guard does: the producer's recorded s
 
 from std.fs import Path
 from files import read
-from home import TOOLCHAIN, home
+from home_paths import release_directory
 from loaf_local_graph import LocalFacet
 from observation import load_ledger, SETTLE_SECONDS
 from rust_build import RustBuild, native_artifacts, selected_toolchain
@@ -28,7 +28,7 @@ const SOURCES_PART: str = "sources "
 
 pub def mismatch(differing: list[str]) -> str:
     """The refusal: the rule, the crates it names, and both ways forward."""
-    standard = home().map((path) => path.joinpath("toolchains").joinpath(TOOLCHAIN).joinpath("stdlib").0)
+    standard = release_directory().map((path) => path.joinpath("stdlib").0)
     shipped = standard.unwrap_or("the installed toolchain's stdlib directory")
     names = ", ".join(differing)
     lines = [
