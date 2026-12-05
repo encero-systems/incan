@@ -6,5 +6,5 @@ version = "0.1.0"
 main = "src/main.incn"
 
 [dependencies]
-random2 = { loaf = "crates-io/getrandom", version = "0.2" }
-random3 = { loaf = "crates-io/getrandom", version = "0.3" }
+rand = { loaf = "crates-io/rand", version = "0.8" }
+tempfile = { loaf = "crates-io/tempfile", version = "3" }

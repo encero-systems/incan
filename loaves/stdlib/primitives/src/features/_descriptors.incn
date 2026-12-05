@@ -68,7 +68,7 @@ pub const namespaced_stdlib_references: FrozenList[CapabilityReference] = [
     CapabilityReference(label="Release 0.2", path="../../release_notes/0_2.md"),
 ]
 pub const rust_interop_boundary_forms: FrozenList[str] = [
-    "from rust::uuid import Uuid",
+    "from rust::regex import Regex",
     "from rust::std::time import Instant",
     "type UserId = rusttype i64",
 ]

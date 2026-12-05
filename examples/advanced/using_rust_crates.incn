@@ -12,9 +12,9 @@ from rust::serde_json import from_str as json_parse
 from rust::std::env import var as env_var
 from rust::std::time import Instant
 from rust::std::collections import HashMap
-from rust::uuid @ "1.0" with ["v4"] import Uuid
+from rust::semver @ "1.0.27" import Version
 from rust::rand import Rng, thread_rng
-from rust::serde @ "1.0" import Deserialize
+from rust::serde @ "1.0" with ["derive"] import Deserialize
 
 
 # =============================================================================
@@ -34,12 +34,12 @@ def parse_user_data(json_str: str) -> Result[UserData, str]:
 
 
 # =============================================================================
-# Example 2: UUID generation
+# Example 2: Semantic version construction
 # =============================================================================
 
-def create_user_id() -> str:
-    """Generate a new UUID v4 (random) identifier."""
-    return Uuid.new_v4().to_string()
+def format_version(major: u64, minor: u64, patch: u64) -> str:
+    """Construct and render a semantic version through Rust methods."""
+    return Version.new(major, minor, patch).to_string()
 
 
 # =============================================================================
@@ -131,7 +131,7 @@ def main() -> Result[None, str]:
     Run the Rust interop examples, propagating JSON parsing failures.
 
     1. Parse typed JSON.
-    2. Generate UUIDs.
+    2. Construct and format a semantic version.
     3. Count words with a HashMap.
     4. Measure an operation.
     5. Read environment variables.
@@ -147,10 +147,9 @@ def main() -> Result[None, str]:
     user = parse_user_data(user_json)?
     println(f"   Parsed user: {user.name} ({user.email})")
     
-    # Example 2: UUID generation
-    println("\n2. UUID Generation:")
-    for i in range(3):
-        println(f"   ID {i + 1}: {create_user_id()}")
+    # Example 2: Semantic version construction
+    println("\n2. Semantic Version:")
+    println(f"   Version: {format_version(1u64, 2u64, 3u64)}")
     
     # Example 3: Word frequency
     println("\n3. Word Frequency (HashMap):")

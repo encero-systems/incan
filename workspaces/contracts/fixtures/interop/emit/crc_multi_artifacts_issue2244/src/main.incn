@@ -1,4 +1,5 @@
 # behavior: a registry crate that also provides native library formats remains usable as a Rust dependency (#2244), and a native encoding result retains its unsized byte slice type argument until consumed into owned bytes
+# pending: The declared registry supply reaches no Rust dependency whose published manifest declares both a Rust library and an additional native library format.
 # expect-stdout:
 #   crc32 907060870
 #   2

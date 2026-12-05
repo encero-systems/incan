@@ -6,4 +6,4 @@ version = "0.1.0"
 main = "src/main.incn"
 
 [dependencies]
-uuid = { loaf = "crates-io/uuid", version = "1", features = ["v4"] }
+semver = { loaf = "crates-io/semver", version = "1.0.27" }
