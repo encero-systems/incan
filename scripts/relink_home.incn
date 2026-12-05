@@ -1,7 +1,8 @@
 """
 A home relink leaves the home holding what a release install holds, its Oven and compiler of one generation: a
 toolchain installed from an archive the release's own pack wrote, so the standard Loaves' native closures are relocated
-into it and its standard sources are this tree's, and an Oven that reads the relinked compiler's unit schema.
+into it and its standard sources are this tree's, and an Oven built for this tree's sources. It builds
+that generation in a candidate home beside the installation and commits it last, as a release install does.
 """
 
 from std.fs import Path
@@ -14,36 +15,31 @@ from release_support import digest
 const ROUND_TRIP_PROGRAM: str = "def main() -> None:\n    println(\"one generation\")\n"
 
 
-pub def build_conductor(context: NativeContext, schema: str) -> Result[Path, str]:
+pub def build_conductor(context: NativeContext) -> Result[Path, str]:
     """
     Build this tree's Oven with the home's own Oven and compiler before the driver changes, as a release's seed builds
-    its first Oven: the relinked compiler reads the unit schema `schema`, which the home's Oven does not write. A home
-    whose Oven and compiler are of different generations cannot build it, and the refusal says so; the home is
-    unchanged.
+    its first Oven. The source question did not establish that the home's Oven matches this tree. If the seed pair
+    cannot build the replacement, the home keeps its current installation.
     """
     match build_tool(context, "oven", false, "relink-conductor-build"):
         Ok(oven) => return Ok(oven)
         Err(reason) =>
             stopped = "relink stopped before the driver changed, and the home is unchanged: "
-            moved = f"the relinked compiler reads the unit schema `{schema}`, "
-            replaced = "so this tree's Oven must replace the home's, "
+            replaced = "this tree's source identity requires a replacement Oven, "
             failed = "and the home's Oven and compiler could not build it. "
             generations = "An Oven and a compiler of different generations cannot; "
             cure = "relink a home installed from a release bundle."
-            return Err(stopped + moved + replaced + failed + generations + cure + f"\n{reason}")
+            return Err(stopped + replaced + failed + generations + cure + f"\n{reason}")
 
 
-pub def stopped_after_driver(reason: str, conductor: Option[Path]) -> str:
+pub def stopped_before_commit(reason: str, candidate: Path) -> str:
     """
-    A home relink that stopped after the driver changed. The home's Oven reads the relinked compiler's unit schema
-    either way: it is this tree's when the schema moved, and the one it had when it did not. Relinking the home again
-    finishes it.
+    A home relink that stopped while it built its candidate. It wrote nothing the home's installation holds, so the home
+    keeps its Oven and compiler; the next relink removes the candidate and builds it again.
     """
-    mut state = "The home's Oven is the one it had, and the relinked compiler reads the same unit schema"
-    if conductor is not None:
-        built = "The home's Oven is this tree's, built before the driver changed,"
-        state = f"{built} so it reads the relinked compiler's units"
-    return f"relink stopped after the driver changed: {reason}\n{state}; relink the home again to finish it."
+    stopped = f"relink stopped before its commit, and the home is unchanged: {reason}\n"
+    kept = f"Its candidate stays in {candidate.0} until the next relink removes it; relink the home again to finish."
+    return stopped + kept
 
 
 pub def place_tool(built: Path, destination: Path) -> Result[None, str]:
@@ -56,16 +52,12 @@ pub def place_tool(built: Path, destination: Path) -> Result[None, str]:
     return Ok(None)
 
 
-pub def install_release_home(context: NativeContext) -> Result[None, str]:
+pub def pack_release_home(context: NativeContext, archive: Path) -> Result[None, str]:
     """
-    Install the home from the release's own archive of it, as a release installs its bundle: the home's Oven packs the
-    home's toolchain, which relocates the standard Loaves' native closures into the archive with this tree's standard
-    sources beside them, and installs the archive into the home.
+    Pack the home's toolchain into `archive` with the home's Oven, as a release packs its bundle: `incan toolchain pack`
+    relocates the standard Loaves' native closures into the archive, with this tree's standard sources beside them.
     """
     oven = context.home.joinpath("bin/incan")
-    # The archive is the relink's own and is gone when the relink returns.
-    temporary = io_result(TemporaryDirectory.try_new_with(".relink-pack-", "", Some(context.lane)))?
-    archive = temporary.path().joinpath("toolchain.tar.zst")
     packing = step(
         context,
         "relink-pack",
@@ -75,19 +67,42 @@ pub def install_release_home(context: NativeContext) -> Result[None, str]:
         context.repo,
         context.evidence.joinpath("relink-pack.log"),
     )
-    require_native_step(context, packing)?
+    return require_native_step(context, packing)
+
+
+pub def install_release_archive(context: NativeContext, archive: Path, phase: str) -> Result[None, str]:
+    """
+    Install `archive` into the home with the home's Oven and `incan toolchain install`, as a release installs its
+    bundle. The install moves the installed toolchain aside, renames the new one into place and removes the earlier one
+    only once the new one is prepared.
+    """
+    oven = context.home.joinpath("bin/incan")
     mut install = step(
         context,
-        "relink-install",
+        phase,
         oven.0,
         ["toolchain", "install", archive.0],
         tool_environment(context, oven),
         context.repo,
-        context.evidence.joinpath("relink-install.log"),
+        context.evidence.joinpath(f"{phase}.log"),
     )
     # As a release's verification install does, the installation selects its own Rust runtime.
     install.remove_environment.append("INCAN_SYSROOT")
     return require_native_step(context, install)
+
+
+pub def commit_candidate(candidate: NativeContext, home: NativeContext, archive: Path) -> Result[None, str]:
+    """
+    Commit a home relink's candidate, whose archive its own home installed and ran: as a release install does, the
+    candidate's Oven becomes the home's, then it installs the archive into the home. Before this, the relink wrote
+    nothing the home's installation holds.
+    """
+    built = candidate.home.joinpath("bin/incan")
+    oven = home.home.joinpath("bin/incan")
+    # `incan toolchain install` exposes the Oven that runs it as the home's and refuses to replace another one.
+    if not oven.is_file() or digest(oven)? != digest(built)?:
+        place_tool(built, oven)?
+    return install_release_archive(home, archive, "relink-commit")
 
 
 pub def require_one_generation(context: NativeContext, commit: str, driver: str, oven_origin: str) -> Result[None, str]:

@@ -1,0 +1,90 @@
+"""Ask the build for this tree's Oven source identity and carry it into the packed installation."""
+
+from rust::std::process import Command
+from rust::std::string import String as RustString
+from std.fs import Path
+from std.json import JsonValue
+from check_support import json_result
+from native_build import NativeContext, common_environment
+from release_helpers import manifest_string, read_json, replace_json
+
+pub const OVEN_SOURCE: str = "oven_source_identity"
+const SOURCE_OPTION: str = "--source-identity"
+const UNKNOWN_SOURCE_OPTION: str = "unknown option `--source-identity`"
+
+
+pub model OvenSourceDecision:
+    """Whether the installed Oven can be kept and the source identity its build command could supply."""
+
+    pub keep: bool = false
+    pub identity: Option[JsonValue] = None
+
+
+pub def ask_oven_sources(context: NativeContext, oven: Path) -> Result[Option[JsonValue], str]:
+    """Ask the selected Oven to resolve the checkout's sources with the relink's existing INCAN_STDLIB selection."""
+    project = context.repo.joinpath("workspaces/oven")
+    environment = common_environment(context)
+    mut command = Command.new(oven.0)
+    command.current_dir(context.repo.0)
+    command.arg("build").arg(project.0).arg("--profile").arg("release").arg(SOURCE_OPTION)
+    for key in environment.keys():
+        command.env(key, environment[key])
+    output = command.output().map_err((error) => f"cannot ask {oven.0} for its project sources: {error}")?
+    stdout = RustString.from_utf8_lossy(output.stdout).into_owned()
+    stderr = RustString.from_utf8_lossy(output.stderr).into_owned()
+    return oven_source_answer(output.status.code(), stdout, stderr)
+
+
+pub def oven_source_answer(status: Option[i32], stdout: str, stderr: str) -> Result[Option[JsonValue], str]:
+    """Decode a source answer, including a legacy question refusal or unavailable source evidence."""
+    code = match status:
+        Some(exited) => int(exited)
+        None => -1
+    if code == 3 or (code == 2 and UNKNOWN_SOURCE_OPTION in stderr):
+        return Ok(None)
+    if code != 0:
+        return Err(f"Oven source identity failed: {stderr}")
+    identity = json_result(JsonValue.parse(stdout))?
+    rule = manifest_string(identity, "rule")?
+    digest = manifest_string(identity, "digest")?
+    if rule == "" or len(digest) != 71 or not digest.startswith("sha256:"):
+        return Err("Oven source identity has no named rule or complete digest")
+    return Ok(Some(identity))
+
+
+pub def oven_source_decision(manifest: JsonValue, answer: Option[JsonValue]) -> OvenSourceDecision:
+    """Keep the installed Oven only when its record and this tree's answer agree on both rule and digest."""
+    if let Some(recorded) = manifest.get(OVEN_SOURCE):
+        if let Some(identity) = answer:
+            if same_source_identity(recorded, identity):
+                return OvenSourceDecision(keep=true, identity=answer)
+    return OvenSourceDecision(identity=answer)
+
+
+pub def require_oven_sources(context: NativeContext, oven: Path) -> Result[JsonValue, str]:
+    """A newly built Oven must answer its own source question before it can enter the installation."""
+    match ask_oven_sources(context, oven)?:
+        Some(identity) => return Ok(identity)
+        None => return Err(f"the newly built Oven at {oven.0} could not name its project's sources")
+
+
+pub def record_oven_source(context: NativeContext, identity: JsonValue) -> Result[None, str]:
+    """Write the selected Oven's source identity into the candidate manifest that pack will carry."""
+    path = context.toolchain_directory().joinpath("toolchain.json")
+    mut document = read_json(path)?
+    if let Some(recorded) = document.get(OVEN_SOURCE):
+        if same_source_identity(recorded, identity):
+            return Ok(None)
+    json_result(document.set(OVEN_SOURCE, identity))?
+    return replace_json(path, document)
+
+
+def same_source_identity(recorded: JsonValue, requested: JsonValue) -> bool:
+    """Compare the two fields of a validated source answer against the installed record."""
+    rule = manifest_string(recorded, "rule").unwrap_or("")
+    digest = manifest_string(recorded, "digest").unwrap_or("")
+    return (
+        rule != "" and digest != ""
+        and manifest_string(requested, "rule").unwrap_or("") == rule
+        and manifest_string(requested, "digest").unwrap_or("") == digest
+    )
