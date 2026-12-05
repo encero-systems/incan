@@ -1,0 +1,42 @@
+# behavior: a slice evaluates the sliced value, then its lower bound, upper bound and step (#3886)
+# expect-stdout:
+#   value
+#   lower
+#   upper
+#   step
+#   2
+
+
+def note(label: str, value: int) -> int:
+    """
+    Print `label` and return `value`.
+
+    Args:
+        label: The text to print.
+        value: The value to return.
+
+    Returns:
+        The value.
+    """
+    println(label)
+    return value
+
+
+def items(label: str) -> list[int]:
+    """
+    Print `label` and return a list.
+
+    Args:
+        label: The text to print.
+
+    Returns:
+        Three numbers.
+    """
+    println(label)
+    return [1, 2, 3]
+
+
+def main() -> None:
+    """Slice a computed list with computed bounds."""
+    part = items("value")[note("lower", 0):note("upper", 2):note("step", 1)]
+    println(len(part))

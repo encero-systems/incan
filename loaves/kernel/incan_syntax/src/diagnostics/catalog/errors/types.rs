@@ -68,9 +68,10 @@ pub use mismatches_and_functions::{
     fixture_timeout_config_not_supported, generator_requires_yield, generator_return_value_not_supported,
     generator_yield_requires_value, generic_function_reference, incomparable_integer_types, incompatible_error_type,
     local_partial_type_param_unfixed, loop_expression_requires_break, missing_return_type,
-    mixed_width_integer_arithmetic, result_wrapped_fallible_iterator_requires_local, return_type_mismatch,
-    testing_marker_runtime_call_not_supported, try_on_non_result, try_without_result_return, type_mismatch,
-    type_name_used_as_value, type_token_operation_not_supported, unknown_derive, yield_outside_generator,
+    mixed_width_integer_arithmetic, module_not_callable, result_wrapped_fallible_iterator_requires_local,
+    return_type_mismatch, testing_marker_runtime_call_not_supported, try_on_non_result, try_without_result_return,
+    type_mismatch, type_name_used_as_value, type_token_operation_not_supported, unknown_derive, value_not_callable,
+    yield_outside_generator,
 };
 pub use mutability::{
     MutArgumentPlace, MutParameterChange, MutParameterCopy, MutParameterLabel, ReadOnlyScrutinee, SelfMutation,

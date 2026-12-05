@@ -51,6 +51,7 @@ mod numeric_literals;
 mod ops;
 mod partials;
 mod printed_form;
+mod uncallable_values;
 
 pub(in crate::typechecker) use collections::fill_open_result_parts;
 
