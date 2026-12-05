@@ -110,6 +110,14 @@ impl TypeChecker {
         } else {
             self.check_new_binding_value(assign, annotated_ty.as_ref())
         };
+        let direct_alias = new_local
+            && explicit_mode.is_none()
+            && matches!(assign.value.node, Expr::Ident(_))
+            && self.type_info.ident_kind(assign.value.span) == Some(super::super::IdentKind::Static)
+            && annotated_ty.as_ref().is_none_or(|annotated| annotated == &value_ty);
+        if !direct_alias && !matches!(annotated_ty, Some(ResolvedType::Ref(_) | ResolvedType::RefMut(_))) {
+            self.require_copyable_static_value(&assign.value, &value_ty);
+        }
         // A local borrow lends its value for the borrow's life (RFC 164); it does not hold a `mut` parameter's value.
         if !matches!(annotated_ty, Some(ResolvedType::Ref(_) | ResolvedType::RefMut(_))) {
             self.refuse_mut_param_held_by(&assign.value);

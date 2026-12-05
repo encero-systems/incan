@@ -2,6 +2,7 @@
 //! call on a static's dictionary reads under the guard without copying the dictionary. No read loads the whole value.
 
 use incan_lang::lang::derives::{self, DeriveId};
+use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use std::sync::Arc;
 
 use incan_lang::lang::surface::dict_methods::DictMethodId;
@@ -10,7 +11,7 @@ use incan_mir_plan_native::{
     StatementKind, TerminatorKind, source_span,
 };
 use incan_semantics_core::body_ir::{
-    ArgumentElement, BodyIrModule, Constant as CheckedConstant, GlobalPlace, GlobalWritePolicy, LocalId,
+    ArgumentElement, BinOp, BodyIrModule, Constant as CheckedConstant, GlobalPlace, GlobalWritePolicy, LocalId,
     NominalDeclaration, Operand as CheckedOperand, OwnershipFact, Place as CheckedPlace, PlaceElem, PlaceOperand,
     Rvalue as CheckedRvalue, StaticDeclaration, StaticInitializer,
 };
@@ -24,6 +25,8 @@ use crate::frame::{Builder, place_type};
 use crate::hashed_collections::{collection_contains, dictionary_method};
 use crate::list_iteration::list_root_place;
 use crate::native_type_identity::constructor_index;
+use crate::operators::scalar_rvalue;
+use crate::options::retain_carrier;
 use crate::program_context::synthetic_program_context;
 use crate::static_storage::write_static;
 use crate::string_input::{SyntheticFrame, synthetic_builder};
@@ -256,6 +259,55 @@ fn accessed_slots(accessor: &Function) -> Vec<i64> {
 #[test]
 fn static_field_module_cases() {
     run_mut_rows(STATIC_FIELD_MODULE_CASES, module);
+}
+
+/// An owned Option read clones the selected field; inspecting its discriminant touches the field under the same guard.
+#[test]
+fn static_optional_read_distinguishes_owned_and_observed() -> Result<(), String> {
+    let mut module = module();
+    let optional = generic(collections::as_str(CollectionTypeId::Option), vec![text()]);
+    module.nominal_declarations[0] = model("Selection", 0, &[("optional", optional.clone())]);
+    let checked = selected_field(&module, "optional");
+    let mut builder = frame(&module, PlanType::Unit);
+    let mut intrinsics = Vec::new();
+    retain_carrier(builder.constructors(), &module, &mut intrinsics, &optional, "main.incn")?;
+    builder.intrinsics = intrinsics.clone();
+    place_read(&mut builder, &checked, OwnershipFact::Clone, &span())?;
+    let accessor = only_accessor(&builder, 0)?;
+    assert_eq!(accessed_slots(&accessor), [0]);
+    assert!(matches!(
+        callees(&accessor.blocks).as_slice(),
+        [CalleeKind::Instantiated(path, types)] if path == "core::clone::Clone::clone" && types.len() == 1
+    ));
+
+    let mut builder = frame(&module, PlanType::Unit);
+    builder.intrinsics = intrinsics;
+    let tested = CheckedOperand::Place(PlaceOperand {
+        place: checked,
+        fact: OwnershipFact::Borrow,
+        last_use: false,
+    });
+    let expression = CheckedRvalue::BinaryOp(BinOp::Is, tested, CheckedOperand::Constant(CheckedConstant::None));
+    scalar_rvalue(&module, &mut builder, &expression, &PlanType::Bool, &span())?;
+    let accessor = only_accessor(&builder, 0)?;
+    assert_eq!(accessor.return_type, PlanType::Bool);
+    assert!(
+        callees(&accessor.blocks).is_empty(),
+        "a discriminant read cloned its payload"
+    );
+    assert!(
+        accessor
+            .blocks
+            .iter()
+            .flat_map(|block| &block.statements)
+            .any(|statement| {
+                matches!(&statement.kind, StatementKind::Assign(_, value)
+            if matches!(&value.kind, RvalueKind::Discriminant(input)
+                if matches!(&input.projection, Projection::DerefFields(fields)
+                    if fields.len() == 1 && fields[0].slot == 0)))
+            })
+    );
+    Ok(())
 }
 
 const STATIC_FIELD_MODULE_CASES: &[MutRow<BodyIrModule, String>] = &[

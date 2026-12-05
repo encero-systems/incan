@@ -19,6 +19,7 @@ pub fn static_method_result_type(ty: &PlanType) -> bool {
             | PlanType::Model(..)
             | PlanType::Enum(..)
             | PlanType::List(..)
+            | PlanType::Tuple(_)
     )
 }
 

@@ -296,16 +296,13 @@ pub(in crate::body_ir) fn collect_statics(
                 .or_else(|| registry_effects::entry_type(storage, declaration.span, type_info))
                 .or_else(|| {
                     let checked = type_info.expr_type(storage.value.span)?;
-                    if matches!(checked, ResolvedType::Function(..)) {
-                        let declared = type_info.value_destination_type(storage.value.span).unwrap_or(checked);
-                        return Some(parameter_types::checked_context_type(
-                            declared,
-                            type_info,
-                            &[],
-                            lowering_facts.runtime_type_conflicts,
-                        ));
-                    }
-                    Some(semantic_type_from_resolved(checked))
+                    let declared = type_info.value_destination_type(storage.value.span).unwrap_or(checked);
+                    Some(parameter_types::checked_context_type(
+                        declared,
+                        type_info,
+                        &[],
+                        lowering_facts.runtime_type_conflicts,
+                    ))
                 })?;
             let canonical = type_info
                 .declarations

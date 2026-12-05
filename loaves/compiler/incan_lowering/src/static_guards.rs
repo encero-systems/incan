@@ -36,19 +36,8 @@ pub enum FieldCopy {
     Clone { reference: PlanType, callee: CalleeKind },
 }
 
-/// Whether `ty` is a source enum whose declaration retains no Clone, so no field of it can be cloned out.
-pub fn uncloned_enum(builder: &Builder, ty: &PlanType) -> bool {
-    let PlanType::Enum(index, _) = ty else {
-        return false;
-    };
-    !usize::try_from(*index)
-        .ok()
-        .and_then(|slot| builder.enums().get(slot))
-        .is_some_and(|declaration| has_derive(&declaration.derives, DeriveId::Clone))
-}
-
 /// Select how a field of type `result` is copied under the guard, declaring the runtime clone it calls; None for a
-/// carrier this route does not copy (an enum without Clone among them), which keeps the snapshot read.
+/// carrier this route does not copy. Intrinsic carriers use the native Clone of their concrete payload layout.
 pub fn field_copy(builder: &mut Builder, result: &PlanType, span: &SourceSpan) -> Result<Option<FieldCopy>, String> {
     if !snapshot_owns(result) {
         return Ok(Some(FieldCopy::Copy));
@@ -60,10 +49,29 @@ pub fn field_copy(builder: &mut Builder, result: &PlanType, span: &SourceSpan) -
             (PlanType::StringRef, CalleeKind::External(path.into()))
         }
         PlanType::Enum(index, name) => {
-            if uncloned_enum(builder, result) {
+            if usize::try_from(*index)
+                .ok()
+                .and_then(|slot| builder.enums().get(slot))
+                .is_some_and(|declaration| {
+                    declaration.native_item.is_empty() && !has_derive(&declaration.derives, DeriveId::Clone)
+                })
+            {
                 return Ok(None);
             }
             let reference = PlanType::EnumRef(*index, name.clone());
+            let path = "core::clone::Clone::clone";
+            declare(
+                builder,
+                path,
+                vec![result.clone()],
+                vec![reference.clone()],
+                result,
+                span,
+            );
+            (reference, CalleeKind::Instantiated(path.into(), vec![result.clone()]))
+        }
+        PlanType::Tuple(elements) => {
+            let reference = PlanType::TupleRef(elements.clone());
             let path = "core::clone::Clone::clone";
             declare(
                 builder,
