@@ -14,6 +14,8 @@ before any entry whose path ustar cannot hold, and two zero blocks at the end. T
 same bytes, which is what makes the archive digest a source Loaf's identity.
 """
 
+from std.encoding.hex import hexlify
+from std.hash import sha256
 from std.io import BytesIO, Endian, IoError, _BytesIO
 from pub::incan_platform.path_components import names_no_entry
 
@@ -108,6 +110,11 @@ pub def write_archive(entries: list[TarEntry]) -> Result[bytes, str]:
         write_data(out, entry.data)?
     write_zeros(out, 2 * BLOCK)?
     return Ok(out.getvalue())
+
+
+pub def archive_digest(entries: list[TarEntry]) -> Result[str, str]:
+    """A source tree's identity: `sha256:` and the digest of its deterministic archive, as a pin records it."""
+    return Ok("sha256:" + hexlify(sha256.digest(write_archive(entries)?)))
 
 
 def file_mode(executable: bool) -> str:
@@ -236,7 +243,7 @@ pub def path_problem(path: str) -> Option[str]:
     return None
 
 
-def checked_paths(entries: list[TarEntry]) -> Result[list[TarEntry], str]:
+pub def checked_paths(entries: list[TarEntry]) -> Result[list[TarEntry], str]:
     """Refuse a path no file system extracts as written, and two paths a case-folding file system takes for one file."""
     mut folded: Dict[str, str] = {}
     for entry in entries:
