@@ -1,7 +1,11 @@
 name: Release qualification
 
-# Every full qualification builds and verifies this checkout's compiler from the checked-in released seed, then runs
-# the byte-for-byte fixed-point rebuild. Stacked PRs use stack_checks.yml.
+# A tag builds this checkout's toolchain from the checked-in released seed, verifies it, runs the byte-for-byte
+# fixed-point rebuild, signs the bundle and verifies the signed bundle. Pull requests and pushes to main and release/**
+# build nothing: a line's boundary builds its toolchain from source and qualifies it on both hosts before the bundle is
+# published and pinned in build-toolchain.comic, so these runs check that the pinned bundle installs and passes on clean
+# hosted machines, and refuse when toolchain source changed since the commit it was built from. A run started by hand
+# builds from source as a tag does, unsigned. Stacked PRs use stack_checks.yml.
 on:
   push:
     branches: [main, release/**]
@@ -25,14 +29,61 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-14
+          - runner: macos-26
             target: aarch64-apple-darwin
           - runner: ubuntu-latest
             target: x86_64-unknown-linux-gnu
     runs-on: ${{ matrix.runner }}
-    env:
-      INCAN_STDLIB: ${{ github.workspace }}/loaves/stdlib
     steps:
+      - name: Report the runner's disk, processors and memory
+        shell: bash
+        run: |
+          report="$RUNNER_TEMP/runner-report.txt"
+          {
+            if [ "$RUNNER_OS" = "macOS" ]; then
+              df -h / /System/Volumes/Data
+              echo "processors: $(sysctl -n hw.ncpu)"
+              echo "open files: $(ulimit -Sn) soft, $(ulimit -Hn) hard"
+              echo "memory: $(( $(sysctl -n hw.memsize) / 1048576 )) MiB"
+            else
+              paths=(/ "$RUNNER_TEMP" /tmp)
+              if [ -d /mnt ]; then paths+=(/mnt); fi
+              df -h "${paths[@]}"
+              echo "processors: $(nproc)"
+              echo "open files: $(ulimit -Sn) soft, $(ulimit -Hn) hard"
+              free -h
+            fi
+          } > "$report"
+          cat "$report"
+          # The summary is stored when this step ends, so it outlives a runner that is lost later in the job.
+          { echo "### Runner"; echo '```text'; cat "$report"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Free disk on Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          # The image leaves 87 GiB free. The swap file below takes 16 GiB and the seed and the checkout about 10 GiB,
+          # which left 61 GiB when the pinned verification started; it wrote 55 GiB before its Oven tests ran into the
+          # store's free-space reserve. No step of this job uses these preinstalled SDKs.
+          df -h /
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /usr/share/dotnet /usr/lib/dotnet
+          sudo rm -rf /usr/local/.ghcup /opt/ghc
+          sudo rm -rf /usr/share/swift
+          sudo rm -rf /usr/lib/jvm
+          sudo rm -rf /usr/local/share/powershell
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: Add swap on Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          # The runner has 15 GiB of memory and 3 GiB of swap, while the shipped-tool builds and the seed census run
+          # together; a swap file on the root volume, which has the room, keeps that phase from running out.
+          sudo fallocate -l 16G /swap-release
+          sudo chmod 600 /swap-release
+          sudo mkswap /swap-release
+          sudo swapon /swap-release
+          free -h
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
@@ -42,20 +93,63 @@ jobs:
           path: |
             ${{ runner.temp }}/incan-build-toolchain/cache/release-reference
             ${{ runner.temp }}/incan-build-toolchain/cache/release-rust
-          key: release-v1-${{ matrix.target }}-${{ hashFiles('build-toolchain.json') }}-${{ github.sha }}
-          restore-keys: release-v1-${{ matrix.target }}-${{ hashFiles('build-toolchain.json') }}-
+          key: release-v1-${{ matrix.target }}-${{ hashFiles('build-toolchain.comic') }}-${{ github.sha }}
+          restore-keys: release-v1-${{ matrix.target }}-${{ hashFiles('build-toolchain.comic') }}-
       - name: Install the released build seed
+        id: seed
         uses: ./.github/actions/install-build-toolchain
         with:
           target: ${{ matrix.target }}
           token: ${{ secrets.GITHUB_TOKEN }}
       # A tag's release is stamped with scripts/release-signer.json, and a stamped incan installs only what the sign job
-      # signed, so a tag's run packs here and leaves installed verification to the verify job. Every other run is
-      # unstamped and runs every phase here.
-      - name: Build, verify and reproduce the checkout release
-        run: >-
-          incan run scripts/release.incn -- "$GITHUB_SHA" "$RUNNER_TEMP/release" --prove-fixed-point
-          --jobs 6 --timeout 600 ${{ startsWith(github.ref, 'refs/tags/v') && '--stamp-signer' || '' }}
+      # signed, so a tag's run packs here and leaves installed verification to the verify job. A run started by hand
+      # builds unstamped and runs every phase here. Pull requests and pushes run phases 1, 5 and 6 on the pinned bundle
+      # the seed step pulled: the release refuses it when a toolchain source path differs from the commit the pinned
+      # manifest names, then installs it into a fresh home and verifies it against the seed census.
+      - name: Verify the pinned release, or build and reproduce a tag's release
+        env:
+          FROM_SOURCE: ${{ startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' }}
+          STAMP: ${{ startsWith(github.ref, 'refs/tags/v') && '--stamp-signer' || '' }}
+          PINNED_BUNDLE: ${{ steps.seed.outputs.bundle }}
+        run: |
+          # The line is qualified under 65536 open files; `incan toolchain pack` holds about 18,000 at its peak until
+          # #3759 bounds it. The macOS runner starts a job at 10240, and its kernel ceilings keep the soft limit below
+          # 65536, so the step raises the ceilings first and fails at once when the soft limit stays under 32768.
+          # Linux runs one job per processor: 6 can starve a 4-processor, 16 GB runner. macOS keeps 6, which its
+          # 3-processor runner carried through the builds.
+          jobs=6
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            sudo sysctl -w kern.maxfiles=524288 kern.maxfilesperproc=262144
+            ulimit -n 65536 || true
+            limit="$(ulimit -Sn)"
+            echo "open files for the release: $limit"
+            if [ "$limit" != "unlimited" ] && [ "$limit" -lt 32768 ]; then
+              echo "::error::the release needs at least 32768 open files; the soft limit is $limit"
+              exit 1
+            fi
+          else
+            jobs="$(nproc)"
+            ulimit -n 65536 2>/dev/null || ulimit -n "$(ulimit -Hn)"
+          fi
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            # Memory and disk every 30 s, so a runner lost in this step still leaves its curve in the log.
+            while true; do
+              memory="$(free -m | awk 'NR == 2 { printf "memory used %s MiB, available %s MiB", $3, $7 }')"
+              swap="$(free -m | awk 'NR == 3 { printf "swap used %s MiB", $3 }')"
+              disk="$(df -h / | awk 'NR == 2 { printf "disk / used %s, free %s", $3, $4 }')"
+              echo "[$(date -u +%H:%M:%SZ)] $memory; $swap; $disk"
+              sleep 30
+            done &
+            sampler=$!
+            trap 'kill "$sampler" 2>/dev/null || true' EXIT
+          fi
+          if [ "$FROM_SOURCE" = "true" ]; then
+            mode=(--prove-fixed-point $STAMP)
+          else
+            mode=(--verify-pinned "$PINNED_BUNDLE")
+          fi
+          incan run scripts/release.incn -- "$GITHUB_SHA" "$RUNNER_TEMP/release" "${mode[@]}" \
+            --jobs "$jobs" --timeout 3600
       - name: Retain the bundle a tag signs
         if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/upload-artifact@v4
@@ -136,14 +230,61 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-14
+          - runner: macos-26
             target: aarch64-apple-darwin
           - runner: ubuntu-latest
             target: x86_64-unknown-linux-gnu
     runs-on: ${{ matrix.runner }}
-    env:
-      INCAN_STDLIB: ${{ github.workspace }}/loaves/stdlib
     steps:
+      - name: Report the runner's disk, processors and memory
+        shell: bash
+        run: |
+          report="$RUNNER_TEMP/runner-report.txt"
+          {
+            if [ "$RUNNER_OS" = "macOS" ]; then
+              df -h / /System/Volumes/Data
+              echo "processors: $(sysctl -n hw.ncpu)"
+              echo "open files: $(ulimit -Sn) soft, $(ulimit -Hn) hard"
+              echo "memory: $(( $(sysctl -n hw.memsize) / 1048576 )) MiB"
+            else
+              paths=(/ "$RUNNER_TEMP" /tmp)
+              if [ -d /mnt ]; then paths+=(/mnt); fi
+              df -h "${paths[@]}"
+              echo "processors: $(nproc)"
+              echo "open files: $(ulimit -Sn) soft, $(ulimit -Hn) hard"
+              free -h
+            fi
+          } > "$report"
+          cat "$report"
+          # The summary is stored when this step ends, so it outlives a runner that is lost later in the job.
+          { echo "### Runner"; echo '```text'; cat "$report"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Free disk on Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          # The image leaves 87 GiB free. The swap file below takes 16 GiB and the seed and the checkout about 10 GiB,
+          # which left 61 GiB when the pinned verification started; it wrote 55 GiB before its Oven tests ran into the
+          # store's free-space reserve. No step of this job uses these preinstalled SDKs.
+          df -h /
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /usr/share/dotnet /usr/lib/dotnet
+          sudo rm -rf /usr/local/.ghcup /opt/ghc
+          sudo rm -rf /usr/share/swift
+          sudo rm -rf /usr/lib/jvm
+          sudo rm -rf /usr/local/share/powershell
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: Add swap on Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          # The runner has 15 GiB of memory and 3 GiB of swap, while the shipped-tool builds and the seed census run
+          # together; a swap file on the root volume, which has the room, keeps that phase from running out.
+          sudo fallocate -l 16G /swap-release
+          sudo chmod 600 /swap-release
+          sudo mkswap /swap-release
+          sudo swapon /swap-release
+          free -h
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
@@ -153,8 +294,8 @@ jobs:
           path: |
             ${{ runner.temp }}/incan-build-toolchain/cache/release-reference
             ${{ runner.temp }}/incan-build-toolchain/cache/release-rust
-          key: release-v1-${{ matrix.target }}-${{ hashFiles('build-toolchain.json') }}-${{ github.sha }}
-          restore-keys: release-v1-${{ matrix.target }}-${{ hashFiles('build-toolchain.json') }}-
+          key: release-v1-${{ matrix.target }}-${{ hashFiles('build-toolchain.comic') }}-${{ github.sha }}
+          restore-keys: release-v1-${{ matrix.target }}-${{ hashFiles('build-toolchain.comic') }}-
       - name: Install the released build seed
         uses: ./.github/actions/install-build-toolchain
         with:
@@ -165,13 +306,41 @@ jobs:
         with:
           name: signed-bundle-${{ matrix.target }}
           path: ${{ runner.temp }}/signed
-      # An artifact keeps no file modes; the signatures cover the bytes.
-      - name: Make the signed programs executable
-        run: chmod +x "$RUNNER_TEMP/signed/incan" "$RUNNER_TEMP/signed/incan-lsp"
       - name: Install the signed bundle with its stamped incan and verify the installation
-        run: >-
-          incan run scripts/release.incn -- "$GITHUB_SHA" "$RUNNER_TEMP/release"
-          --verify-installed "$RUNNER_TEMP/signed" --jobs 6 --timeout 600
+        run: |
+          # The line is qualified under 65536 open files (#3759). The macOS runner starts a job at 10240, and its
+          # kernel ceilings keep the soft limit below 65536, so the step raises the ceilings first and fails at once
+          # when the soft limit stays under 32768.
+          # Linux runs one job per processor: 6 can starve a 4-processor, 16 GB runner. macOS keeps 6, which its
+          # 3-processor runner carried through the builds.
+          jobs=6
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            sudo sysctl -w kern.maxfiles=524288 kern.maxfilesperproc=262144
+            ulimit -n 65536 || true
+            limit="$(ulimit -Sn)"
+            echo "open files for the release: $limit"
+            if [ "$limit" != "unlimited" ] && [ "$limit" -lt 32768 ]; then
+              echo "::error::the release needs at least 32768 open files; the soft limit is $limit"
+              exit 1
+            fi
+          else
+            jobs="$(nproc)"
+            ulimit -n 65536 2>/dev/null || ulimit -n "$(ulimit -Hn)"
+          fi
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            # Memory and disk every 30 s, so a runner lost in this step still leaves its curve in the log.
+            while true; do
+              memory="$(free -m | awk 'NR == 2 { printf "memory used %s MiB, available %s MiB", $3, $7 }')"
+              swap="$(free -m | awk 'NR == 3 { printf "swap used %s MiB", $3 }')"
+              disk="$(df -h / | awk 'NR == 2 { printf "disk / used %s, free %s", $3, $4 }')"
+              echo "[$(date -u +%H:%M:%SZ)] $memory; $swap; $disk"
+              sleep 30
+            done &
+            sampler=$!
+            trap 'kill "$sampler" 2>/dev/null || true' EXIT
+          fi
+          incan run scripts/release.incn -- "$GITHUB_SHA" "$RUNNER_TEMP/release" \
+            --verify-installed "$RUNNER_TEMP/signed" --jobs "$jobs" --timeout 3600
       - name: Retain verification evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -189,8 +358,6 @@ jobs:
   docs:
     name: US English and strict docs
     runs-on: ubuntu-latest
-    env:
-      INCAN_STDLIB: ${{ github.workspace }}/loaves/stdlib
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6

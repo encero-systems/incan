@@ -57,7 +57,6 @@ from release_support import (
     append_timing,
     append_timing_file,
     installed_builder_bakery,
-    installed_toolchain,
     cancel_background_step,
     check_baseline,
     counts_json,
@@ -72,6 +71,7 @@ from release_support import (
     start_background_step,
     finish_background_step,
     tree_bytes,
+    verification_toolchain,
     verification_program,
     write_json,
 )
@@ -83,6 +83,7 @@ from release_helpers import (
     SEED_GENERATION_SOURCES,
     command_text,
     host_target,
+    install_program,
     manifest_string,
     optional_string,
     read_json,
@@ -105,6 +106,8 @@ from release_run import (
     require_release_step_at,
     timed_release_step_at,
 )
+from release_pin import C_TOOLCHAIN_PINS, RELEASE_TRUST, adopt_pinned_bundle, require_pinned_source
+from release_programs import bundle_programs
 from release_receipts import REFERENCE_ORIGIN, phase, refused, write_receipt
 from release_signer import adopt_signed_bundle, stamp_release_signer
 from release_verification import remove_passing_work_trees, verified_installation
@@ -172,7 +175,9 @@ pub def release(options: ReleaseOptions) -> Result[Path, str]:
 
     The release workflow signs between phases 4 and 6, in a job that runs nothing built here, so it invokes this twice:
     `--stamp-signer` stamps and leaves out phase 6; `--verify-installed BUNDLE` runs phases 1, 5 and 6 on the bundle
-    it signed. A local qualification runs all seven, unstamped.
+    it signed. `--verify-pinned BUNDLE` runs the same phases on the unsigned bundle `build-toolchain.comic` pins, once
+    phase 1 has found no toolchain source changed since the commit it was built from. A local qualification runs all
+    seven, unstamped.
 
     While a phase runs, the receipt says so; a refusal makes it that phase's refusal.
     """
@@ -184,12 +189,17 @@ pub def release(options: ReleaseOptions) -> Result[Path, str]:
 
 def qualify(run: ReleaseRun) -> Result[Path, str]:
     """Run the phases `release` names, each announced by its running receipt before its work starts."""
-    signed = run.options.signed_bundle != ""
+    adopted = run.options.verified_bundle != ""
 
     # 1. A release builds a full committed tree while its orchestration remains this compiled Incan program.
     phase(run, "checkout")?
     materialize_source(run)?
-    if not signed:
+    if run.options.pinned:
+        bundle = Path(run.options.verified_bundle)
+        _ = require_pinned_source(
+            run.root, run.paths.source, run.options.source_sha, run.target, bundle, run.paths.output, run.seed_home,
+        )?
+    if not adopted:
         phase(run, "seed-home")?
         prepare_candidate_home(run)?
 
@@ -200,7 +210,7 @@ def qualify(run: ReleaseRun) -> Result[Path, str]:
             phase(run, "reference-verification")?
             return Err(message)
 
-    # 3. The candidate is built here, or is the bundle the workflow signed; a refusal stops the overlapping census.
+    # 3. The candidate is built here, or is the signed or pinned bundle; a refusal stops the overlapping census.
     candidate = match produce_candidate(run):
         Ok(built) => built
         Err(message) => refuse_candidate_after_cancellation(reference, message)?
@@ -214,13 +224,13 @@ def qualify(run: ReleaseRun) -> Result[Path, str]:
     mut installed_directory: Option[Path] = None
     if not run.options.stamp_signer:
         prepared = prepare_installation(run, candidate)?
-        installed_directory = Some(installed_toolchain(prepared.home)?)
+        installed_directory = Some(verification_toolchain(prepared.home)?)
         installation = Some(prepared)
     evidence = driver_receipts(candidate.driver_evidence, candidate.driver_pair, installed_directory)?
-    if not run.options.prove_fixed_point and not signed:
+    if not run.options.prove_fixed_point and not adopted:
         reclaim(run, "build-lane", [run.paths.lane])?
     reclaim(run, "reference-scratch", [run.paths.output.joinpath("reference-contracts-scratch")])?
-    if not run.options.prove_fixed_point and not signed:
+    if not run.options.prove_fixed_point and not adopted:
         reclaim(run, "source-targets", generated_source_targets(run))?
     mut counts: Option[Counts] = None
     mut verification_receipt = JsonValue.null()
@@ -238,7 +248,7 @@ def qualify(run: ReleaseRun) -> Result[Path, str]:
                 reclaim(run, "verified-checkout", [prepared.verification])?
 
     # 7. Fixed-point work is an explicit release gate because it intentionally doubles native production.
-    if signed:
+    if adopted:
         reclaim(run, "verified-source", [run.paths.source])?
     elif run.options.prove_fixed_point:
         phase(run, "fixed-point")?
@@ -270,10 +280,13 @@ def refuse_candidate_after_cancellation(reference: BackgroundStep, message: str)
 
 
 def produce_candidate(run: ReleaseRun) -> Result[Candidate, str]:
-    """Phases 2 to 4: build and pack the candidate, or take the bundle the workflow signed without building anything."""
-    if run.options.signed_bundle != "":
+    """Phases 2 to 4: build and pack the candidate, or take the signed or pinned bundle without building anything."""
+    if run.options.verified_bundle != "":
         phase(run, "bundle")?
-        _ = adopt_signed_bundle(Path(run.options.signed_bundle), run.paths.bundle)?
+        if run.options.pinned:
+            _ = adopt_pinned_bundle(Path(run.options.verified_bundle), run.paths.bundle)?
+        else:
+            _ = adopt_signed_bundle(Path(run.options.verified_bundle), run.paths.bundle)?
         oven = run.paths.bundle.joinpath("incan")
         lsp = run.paths.bundle.joinpath("incan-lsp")
         return Ok(Candidate(context=native_context(run, oven, run.paths.home), oven=oven, lsp=lsp))
@@ -390,7 +403,7 @@ def positive_worker_value(text: str, name: str) -> Result[int, str]:
 
 
 def prepare_release(options: ReleaseOptions) -> Result[ReleaseRun, str]:
-    """Validate host and seed inputs, create the output layout, and publish an initial refused receipt."""
+    """Validate host and seed inputs, create the output layout, and publish the initializing receipt."""
     root = repository_root()?
     if options.output.exists():
         return Err(f"output already exists: {options.output.0}")
@@ -499,7 +512,7 @@ def prepare_candidate_home(run: ReleaseRun) -> Result[None, str]:
 
 def apply_release_trust(source: Path, toolchain: Path) -> Result[None, str]:
     """Carry the release-configured ordinary publisher defaults in the installed toolchain description."""
-    policy = read_json(source.joinpath("scripts/release-trust.json"))?
+    policy = read_json(source.joinpath(RELEASE_TRUST))?
     publishers = required_items(policy, "default_publishers")?
     path = toolchain.joinpath("toolchain.json")
     mut fields = json_result(read_json(path)?.expect_object())?
@@ -879,8 +892,8 @@ def prepare_installation(run: ReleaseRun, candidate: Candidate) -> Result[Prepar
     append_timing(run.paths.output.joinpath("timings.tsv"), "relocated-rust", rust_started.elapsed().as_secs_f64())?
     home = run.paths.output.joinpath("verification-home")
     make_directory(home.joinpath("bin"))?
-    _ = io_result(candidate.oven.copy(home.joinpath("bin/incan"), true, true))?
-    _ = io_result(candidate.lsp.copy(home.joinpath("bin/incan-lsp"), true, true))?
+    install_program(candidate.oven, home.joinpath("bin/incan"))?
+    install_program(candidate.lsp, home.joinpath("bin/incan-lsp"))?
     mut environment = build_environment(run, home, home.joinpath("bin/incan"))
     environment["RUSTUP_HOME"] = runtime.home.0
     environment["INCAN_LSP"] = home.joinpath("bin/incan-lsp").0
@@ -910,11 +923,11 @@ def prepare_installation(run: ReleaseRun, candidate: Candidate) -> Result[Prepar
             return Err(f"{reason}\nCannot clear the retained runtime receipt: {cleanup}")
         return Err(reason)
     cleared?
-    installed_manifest = installed_toolchain(home)?.joinpath("toolchain.json")
+    toolchain = verification_toolchain(home)?
     inputs = census_inputs(
         home.joinpath("bin/incan"),
         home.joinpath("bin/incan-lsp"),
-        installed_manifest,
+        toolchain.joinpath("toolchain.json"),
         verification,
         run.options.timeout_seconds,
     )?
@@ -922,7 +935,7 @@ def prepare_installation(run: ReleaseRun, candidate: Candidate) -> Result[Prepar
     environment["INCAN_BUILDER_HOME"] = run.paths.home.0
     # The installed tests reuse the release units from the bakery the builds above compiled into, while the
     # installation carries the native generations those units link.
-    reuse = installed_builder_bakery(get_or("INCAN_BAKERY", ""), run.paths.home, home)?
+    reuse = installed_builder_bakery(get_or("INCAN_BAKERY", ""), run.paths.home, home, toolchain)?
     if reuse == home.joinpath("bakery").0:
         println("installed verification: the build links natives the installation lacks; it reuses no build unit")
     environment["INCAN_BUILDER_BAKERY"] = reuse
@@ -1099,7 +1112,7 @@ def relocate_rust(run: ReleaseRun) -> Result[RelocatedRust, str]:
 
 def fetch_c_toolchain(run: ReleaseRun) -> Result[Path, str]:
     """Pull the pinned Linux Clang artifact with oras and unpack its sole gzip-compressed tar layer in Incan."""
-    pins = read_json(run.paths.source.joinpath("scripts/c-toolchain.json"))?
+    pins = read_json(run.paths.source.joinpath(C_TOOLCHAIN_PINS))?
     registry = manifest_string(pins, "registry")?
     clang = json_result(pins.require("clang").and_then((value) => value.require(run.target)))?
     repository = manifest_string(clang, "repository")?
@@ -1121,19 +1134,15 @@ def fetch_c_toolchain(run: ReleaseRun) -> Result[Path, str]:
         return Err("pinned Clang artifact must contain one .tar.gz layer")
     unpacked = run.paths.output.joinpath("c-toolchain-unpacked")
     make_directory(unpacked)?
+    program = bundle_programs().archive_unpack
+    arguments = program.build_arguments("run", run.paths.source.joinpath(program.project))
     require_release_step(
         run,
         release_step(
             run,
             "c-toolchain-unpack",
             run.seed_oven.0,
-            [
-                "run",
-                run.paths.source.joinpath("scripts/archive_unpack/src/main.incn").0,
-                "--",
-                archives[0].0,
-                unpacked.0,
-            ],
+            arguments + ["--", archives[0].0, unpacked.0],
             run.paths.source,
             build_environment(run, run.seed_home, run.seed_oven),
         ),

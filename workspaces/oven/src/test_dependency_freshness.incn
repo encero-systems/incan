@@ -326,6 +326,7 @@ model SemanticEditMatrix:
             .env("INCAN_NATIVE_TIMING", "1")
             .env("INCAN_TRACE_DIR", trace.0)
             .env("OVEN_TRACE", native.0)
+            .env_remove("INCAN_ENGINE_TRACE")
             .output()
             .map_err((error) => str(error))?
         wall_ms = int(started.elapsed().as_millis())

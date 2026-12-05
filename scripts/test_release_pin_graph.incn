@@ -1,0 +1,180 @@
+"""The pin guard places an Incan source change with the graphs of the programs that produce the bundle."""
+
+from std.fs import Path
+from std.json import JsonValue
+from std.tempfile import TemporaryDirectory
+from check_support import io_result, json_result, make_directory, required_items, write
+from release_pin import graph_candidates, pinned_source_refusal
+from release_pin_graph import (
+    ProgramCollection,
+    graph_refusals,
+    program_graph_record,
+    collect_changed_graphs,
+    place_changes,
+    read_program_graph,
+    require_entry_graph,
+)
+from release_programs import ReleaseProgram
+
+const ROOT: str = "/work/incan"
+const FIRST: str = "tools/first"
+const SECOND: str = "tools/second"
+const READ: str = "tools/first/src/read.incn"
+const PROBED: str = "tools/first/src/probed.incn"
+const TEST: str = "tools/first/src/test_version.incn"
+const SECOND_TEST: str = "tools/second/src/test_archive.incn"
+const MANIFEST: str = "[project.scripts]\nmain = \"src/main.incn\"\n"
+
+
+def first_program() -> ReleaseProgram:
+    """An explicitly selected release program in the first project."""
+    return ReleaseProgram(name="first", project=str(FIRST), entry="src/main.incn", profile="release")
+
+
+def second_program() -> ReleaseProgram:
+    """A second independent release project with a different build profile."""
+    return ReleaseProgram(name="second", project=str(SECOND), entry="src/start.incn", profile="debug")
+
+
+def report(read: list[str], absent: list[str]) -> Result[str, str]:
+    """A complete compiler report of the supplied repository-relative paths."""
+    return json_result(
+        JsonValue
+            .object(
+                {"read": JsonValue.array([JsonValue.string(f"{ROOT}/{path}") for path in read]), "absent": JsonValue.array(
+                    [JsonValue.string(f"{ROOT}/{path}") for path in absent],
+                ), "complete": JsonValue.bool(true)},
+            )
+            .to_json(),
+    )
+
+
+def first_collection() -> Result[ProgramCollection, str]:
+    """The first program reads one module and probes another."""
+    program = first_program()
+    text = report([program.source_path(), str(READ)], [str(PROBED)])?
+    return Ok(ProgramCollection(program=program, graph=read_program_graph(text, ROOT, program.source_path())))
+
+
+def test_complete_report_places_checkout_paths() -> Result[None, str]:
+    """A complete report names the entry and normalizes paths inside the checkout, including absent probes."""
+    entry = first_program().source_path()
+    paths = [entry, str(READ), "installed/stdlib/system/src/lib.incn"]
+    text = report(paths, [str(PROBED)])?.replace(f"{ROOT}/installed", "/other/installed")
+    graph = read_program_graph(text, ROOT, entry)?
+    assert graph.read == [entry, str(READ), "/other/installed/stdlib/system/src/lib.incn"]
+    assert graph.absent == [str(PROBED)]
+    assert read_program_graph(text, f"{ROOT}/", entry)?.read == graph.read
+    return Ok(None)
+
+
+def test_a_changed_test_outside_the_program_graph_is_excluded() -> Result[None, str]:
+    """A test outside the graph can change independently of the built program."""
+    placement = place_changes([str(TEST)], [str(TEST)], [first_collection()?])
+    assert placement.outside_graph == [str(TEST)]
+    assert placement.sources == []
+    record = json_result(program_graph_record(placement).require(first_program().name))?
+    outside = required_items(record, "outside_graph")?
+    assert len(outside) == 1
+    assert json_result(outside[0].expect_str())? == str(TEST)
+    return Ok(None)
+
+
+def test_every_program_in_the_project_can_place_a_read_or_probed_file() -> Result[None, str]:
+    """A project's built entries jointly account for changed modules, independent of which entry reads them."""
+    helper = ReleaseProgram(name="helper", project=str(FIRST), entry="src/helper.incn", profile="release")
+    helper_read = f"{FIRST}/src/helper_dependency.incn"
+    helper_report = report([helper.source_path(), helper_read], [])?
+    collection = ProgramCollection(program=helper, graph=read_program_graph(helper_report, ROOT, helper.source_path()))
+    changed = [str(READ), str(PROBED), helper_read, str(TEST)]
+    found = place_changes(changed, changed, [first_collection()?, collection])
+    assert found.sources == [str(READ), str(PROBED), helper_read]
+    assert found.outside_graph == [str(TEST)]
+    return Ok(None)
+
+
+def test_a_second_project_places_its_own_sources_and_whole_inputs_count() -> Result[None, str]:
+    """A second release project has its own graph. Packed trees and every non-Incan path count by path."""
+    second = second_program()
+    text = report([second.source_path()], [])?
+    collection = ProgramCollection(program=second, graph=read_program_graph(text, ROOT, second.source_path()))
+    kept = [f"{FIRST}/loaf.toml", f"{FIRST}/oven.lock", f"{SECOND}/facet.rs", "loaves/stdlib/system/src/other.incn"]
+    changed = kept + [str(TEST), str(SECOND_TEST), second.source_path()]
+    candidates = graph_candidates(changed)
+    assert candidates == [str(TEST), str(SECOND_TEST), second.source_path()]
+    found = place_changes(changed, candidates, [first_collection()?, collection])
+    assert found.sources == kept + [second.source_path()]
+    assert found.outside_graph == [str(TEST), str(SECOND_TEST)]
+    fields = json_result(program_graph_record(found).expect_object())?
+    assert sorted([key for key in fields.keys()]) == ["first", "second"]
+    return Ok(None)
+
+
+def test_invalid_reports_keep_the_project_with_the_reason() -> Result[None, str]:
+    """An incomplete or unrecognized report leaves every candidate in its own project counted."""
+    program = first_program()
+    entry = program.source_path()
+    valid = report([entry], [])?
+    cases = [
+        ("[]", "object"),
+        (valid.replace("\"complete\":true", "\"complete\":true,\"unknown\":[]"), "has a field this reader does not know"),
+        (valid.replace("true", "false"), "could not complete the program's collection"),
+        (report([str(READ)], [])?, f"does not read {entry}"),
+        (valid.replace(f"{ROOT}/{entry}", ""), "names a path that is not absolute"),
+    ]
+    for text, reason in cases:
+        collection = ProgramCollection(program=program, graph=read_program_graph(text, ROOT, entry))
+        found = place_changes([str(TEST)], [str(TEST)], [collection])
+        assert found.sources == [str(TEST)], text
+        assert found.outside_graph == [], text
+        rules = graph_refusals(found)
+        assert len(rules) == 1, text
+        assert rules[0].startswith(f"all of {FIRST}/ counted for first, because "), rules[0]
+        assert reason in rules[0], rules[0]
+    return Ok(None)
+
+
+def test_only_projects_with_candidates_are_collected_and_fail_closed() -> Result[None, str]:
+    """No graph is collected for unrelated paths. A missing unit collector preserves its affected project."""
+    scratch = io_result(TemporaryDirectory.try_new())?
+    root = scratch.path()
+    project = root.joinpath(FIRST)
+    make_directory(project)?
+    write(project.joinpath("loaf.toml"), MANIFEST)?
+    programs = [first_program(), second_program()]
+    home = root.joinpath("missing-home")
+    assert len(collect_changed_graphs([], programs, home, root, root)) == 0
+    found = collect_changed_graphs([str(TEST)], programs, home, root, root)
+    assert len(found) == 1
+    assert found[0].program.name == "first"
+    placement = place_changes([str(TEST)], [str(TEST)], found)
+    refusal = pinned_source_refusal("pinned", "checkout", placement.sources, graph_refusals(placement))
+    assert f"1 toolchain source path: {TEST}; all of {FIRST}/ counted for first, because cannot run " in refusal, refusal
+    return Ok(None)
+
+
+def test_a_project_build_requires_an_entry_graph_without_a_shared_library() -> Result[None, str]:
+    """Multiple manifest entries can share a library and keep a project whole, even when only one entry ships."""
+    program = first_program()
+    assert require_entry_graph(MANIFEST).is_ok()
+    assert require_entry_graph(MANIFEST.replace("src/main.incn", "src/other.incn")).is_ok()
+    assert program.build_arguments("build", Path(ROOT).joinpath(program.project)) == [
+        "build",
+        f"{ROOT}/{program.source_path()}",
+        "--profile",
+        "release",
+    ]
+
+    scratch = io_result(TemporaryDirectory.try_new())?
+    root = scratch.path()
+    project = root.joinpath(FIRST)
+    make_directory(project)?
+    write(project.joinpath("loaf.toml"), MANIFEST + "bench = \"src/bench.incn\"\n")?
+    changed = [str(TEST), str(READ)]
+    collections = collect_changed_graphs(changed, [program], root, root, root)
+    found = place_changes(changed, changed, collections)
+    assert found.sources == changed
+    assert graph_refusals(found) == [
+        f"all of {FIRST}/ counted for first, because the manifest declares multiple executable sources that can share a project library",
+    ]
+    return Ok(None)

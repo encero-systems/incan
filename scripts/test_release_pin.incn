@@ -1,0 +1,242 @@
+"""A pinned bundle stands in for a build only as the pin's own bytes, and only for the source it was built from."""
+
+from std.fs import Path
+from std.json import JsonValue
+from std.tempfile import TemporaryDirectory
+from build_toolchain_pin import PIN_FILE, BuildToolchainPin
+from check_support import io_result, json_result, make_directory, repository_root, write
+from release_helpers import command_text
+from release_pin import (
+    bundle_inputs,
+    changed_toolchain_sources,
+    manifest_name,
+    pinned_reference,
+    pinned_revision,
+    pinned_source_refusal,
+    toolchain_source,
+)
+from release_programs import bundle_programs
+from release_signer import SIGNED_ASSETS
+from release_support import digest
+
+const TARGET: str = "x86_64-unknown-linux-gnu"
+const REVISION: str = "c6321260d575e1c965a7b5f0d224d421ba9b7a86"
+const DIGEST: str = "sha256:459c756657c72e3062662e65118330149b7637bf8c2b22e5663fcd06d19724ea"
+const REPOSITORY: str = "ghcr.io/encero-systems/loaves.pub/toolchain/incan"
+
+
+def bundle_of(root: Path) -> Result[Path, str]:
+    """A pulled bundle directory holding one stand-in file per released asset."""
+    bundle = root.joinpath("bundle")
+    make_directory(bundle)?
+    for asset in SIGNED_ASSETS:
+        write(bundle.joinpath(asset), f"stand-in for {asset}\n")?
+    return Ok(bundle)
+
+
+def manifest_of(bundle: Path, target: str, revision: str) -> Result[JsonValue, str]:
+    """A toolchain manifest whose layers are the bundle's files, as `oras manifest fetch` prints a published one."""
+    mut layers: list[JsonValue] = []
+    for asset in SIGNED_ASSETS:
+        title = JsonValue.object({"org.opencontainers.image.title": JsonValue.string(asset)})
+        layer_digest = JsonValue.string("sha256:" + digest(bundle.joinpath(asset))?)
+        layers.append(JsonValue.object({"digest": layer_digest, "annotations": title}))
+    annotations = JsonValue.object(
+        {"dev.incan.toolchain.commit": JsonValue.string(revision), "dev.incan.toolchain.target": JsonValue.string(target), "org.opencontainers.image.revision": JsonValue.string(
+            revision,
+        )},
+    )
+    return Ok(
+        JsonValue.object(
+            {"artifactType": JsonValue.string("application/vnd.incan.toolchain.v1"), "annotations": annotations, "layers": JsonValue.array(
+                layers,
+            )},
+        ),
+    )
+
+
+def refused_revision(manifest: JsonValue, target: str, bundle: Path) -> str:
+    """Return a pinned manifest's refusal for concise assertions."""
+    match pinned_revision(manifest, target, bundle):
+        Ok(_) => return "accepted"
+        Err(message) => return message
+
+
+def git(repository: Path, arguments: list[str]) -> Result[str, str]:
+    """Run git in a scratch repository with a fixed identity and no signing."""
+    mut command = ["-C", repository.0, "-c", "user.name=release", "-c", "user.email=release@example.invalid"]
+    command.extend(["-c", "commit.gpgsign=false"])
+    command.extend(arguments)
+    return Ok(command_text("git", command)?.strip())
+
+
+def commit(repository: Path, files: list[str], message: str) -> Result[str, str]:
+    """Write each file with a message-specific body and commit them; return the new commit."""
+    for name in files:
+        path = repository.joinpath(name)
+        make_directory(path.parent())?
+        write(path, f"{message}\n")?
+    _ = git(repository, ["add", "--all"])?
+    _ = git(repository, ["commit", "--quiet", "--message", message])?
+    return git(repository, ["rev-parse", "HEAD"])
+
+
+def test_toolchain_source_is_what_the_release_builds_or_packs_into_a_bundle() -> Result[None, str]:
+    """
+    The Loaves, the release's Incan program projects and its committed bundle inputs count as toolchain source.
+    The release program, the contracts, CI and docs are outside that source comparison.
+
+    1. Each committed input exists, so a rename cannot drop it unnoticed.
+    """
+    programs = bundle_programs().all()
+    mut packed = ["loaves/stdlib/system/src/lib.incn"]
+    for program in programs:
+        packed.extend([program.source_path(), f"{program.project}/loaf.toml", f"{program.project}/oven.lock"])
+    for path in packed:
+        assert toolchain_source(path, programs), path
+    for path in bundle_inputs():
+        assert toolchain_source(path, programs), path
+    for path in ["scripts/release.incn", "scripts/native_build.incn", "scripts/check_us_english.incn", PIN_FILE]:
+        assert not toolchain_source(path, programs), path
+    for path in ["workspaces/contracts/x.txt", "workspaces/docs-site/docs/a.md", "workspaces/ide/a", "workspaces/oven"]:
+        assert not toolchain_source(path, programs), path
+    for path in [".github/workflows/release.yml", "docs/index.md", "examples/a.incn", "specs/a.md", "tools/a"]:
+        assert not toolchain_source(path, programs), path
+    for path in ["workbench/a", ".agents/skills/a.md", "Makefile", "README.md", "loaves", "loaves-old/a.incn"]:
+        assert not toolchain_source(path, programs), path
+    # 1. The inputs are files of this checkout.
+    root = repository_root()?
+    for path in bundle_inputs():
+        assert root.joinpath(path).is_file(), path
+    return Ok(None)
+
+
+def test_a_pin_names_its_manifest_by_digest_and_is_fetched_by_it() -> Result[None, str]:
+    """A host's pin must carry its manifest digest; the manifest is then fetched by repository and digest alone."""
+    tagged = f"{REPOSITORY}:{REVISION}-{TARGET}@{DIGEST}"
+    pins = BuildToolchainPin(version="0.6.0-dev.12", references={str(TARGET): tagged})
+    assert pinned_reference(pins, TARGET)? == tagged
+    assert manifest_name(tagged) == f"{REPOSITORY}@{DIGEST}"
+    assert manifest_name(f"localhost:5000/incan@{DIGEST}") == f"localhost:5000/incan@{DIGEST}"
+    match pinned_reference(pins, "aarch64-apple-darwin"):
+        Ok(_) => return Err("a host without a pin was given one")
+        Err(reason) =>
+            assert reason == f"{PIN_FILE} has no pin for aarch64-apple-darwin", reason
+    by_tag = BuildToolchainPin(version="0.6.0-dev.12", references={str(TARGET): f"{REPOSITORY}:latest"})
+    match pinned_reference(by_tag, TARGET):
+        Ok(_) => return Err("a pin by tag alone was taken")
+        Err(reason) =>
+            assert reason == f"{PIN_FILE} must pin {TARGET} by its manifest digest: {REPOSITORY}:latest", reason
+    return Ok(None)
+
+
+def test_the_pinned_manifest_names_its_commit_only_for_this_host_and_these_bytes() -> Result[None, str]:
+    """
+    The commit comes from a toolchain manifest of this host whose layers are the bundle's files, byte for byte.
+
+    1. A matching manifest yields the commit it names.
+    2. Another host's manifest, another artifact, or a manifest without a full commit is refused.
+    3. A bundle file that is not the pinned layer, or a missing layer, is refused by the asset's name.
+    """
+    scratch = io_result(TemporaryDirectory.try_new())?
+    bundle = bundle_of(scratch.path())?
+    # 1. The published form.
+    assert pinned_revision(manifest_of(bundle, TARGET, REVISION)?, TARGET, bundle)? == REVISION
+    # 2. Host, kind and commit.
+    other_host = refused_revision(manifest_of(bundle, "aarch64-apple-darwin", REVISION)?, TARGET, bundle)
+    assert other_host == f"the pinned manifest is the aarch64-apple-darwin toolchain, not the {TARGET} one", other_host
+    mut fields = json_result(manifest_of(bundle, TARGET, REVISION)?.expect_object())?
+    fields["artifactType"] = JsonValue.string("application/vnd.oci.image.manifest.v1+json")
+    other_kind = refused_revision(JsonValue.object(fields), TARGET, bundle)
+    assert other_kind.endswith(", not a toolchain bundle"), other_kind
+    short = refused_revision(manifest_of(bundle, TARGET, "c6321260d5")?, TARGET, bundle)
+    assert short == "the pinned manifest names no full source commit: c6321260d5", short
+    # 3. Bytes and layers.
+    manifest = manifest_of(bundle, TARGET, REVISION)?
+    rebuilt = SIGNED_ASSETS[1]
+    write(bundle.joinpath(rebuilt), "another build\n")?
+    changed = refused_revision(manifest, TARGET, bundle)
+    assert changed.startswith(f"the bundle's {rebuilt} is sha256:"), changed
+    mut layers = json_result(json_result(manifest.require("layers"))?.expect_array())?
+    _ = layers.pop()
+    mut fewer = json_result(manifest.expect_object())?
+    fewer["layers"] = JsonValue.array(layers)
+    write(bundle.joinpath(rebuilt), f"stand-in for {rebuilt}\n")?
+    last = SIGNED_ASSETS[2]
+    missing = refused_revision(JsonValue.object(fewer), TARGET, bundle)
+    assert missing == f"the pinned manifest has no {last} layer", missing
+    return Ok(None)
+
+
+def test_only_toolchain_source_changed_since_the_pinned_commit_refuses_the_pin() -> Result[None, str]:
+    """
+    A pin stands in for a later commit that changed only what the release does not build into a bundle, and not for one
+    that changed toolchain source.
+
+    1. Changes to the release program, CI, docs, the pin and the contracts leave no toolchain source changed.
+    2. Changes to program projects, Loaves and committed bundle inputs are named, including both sides of renames.
+    3. A pinned commit the repository does not have is refused by name.
+    """
+    scratch = io_result(TemporaryDirectory.try_new())?
+    repository = scratch.path().joinpath("repository")
+    make_directory(repository)?
+    _ = git(repository, ["init", "--quiet"])?
+    release = bundle_programs()
+    programs = release.all()
+    shipped = release.shipped
+    archive = release.archive_unpack
+    old = f"{shipped.project}/old.incn"
+    renamed = f"{shipped.project}/new.incn"
+    pinned = commit(repository, ["loaves/stdlib/a.incn", old, "scripts/release.incn"], "pinned")?
+    # 1. What the pinned bundle was not built from, including a new contract, which runs against the pinned bundle.
+    mut outside = ["scripts/release.incn", ".github/workflows/release.yml", "docs/a.md", "examples/a.incn", PIN_FILE]
+    outside.extend(["workspaces/contracts/fixtures/new_case.incn", "workspaces/docs-site/docs/a.md"])
+    ci = commit(repository, outside, "ci")?
+    unaffected = changed_toolchain_sources(repository, pinned, ci, programs)?
+    assert len(unaffected) == 0, str(unaffected)
+    # 2. Both built projects, a Loaf, both sides of a rename and a committed bundle input.
+    archive_test = f"{archive.project}/src/test_é.incn"
+    built = commit(repository, [shipped.source_path(), archive.source_path(), archive_test], "programs")?
+    program_changes = changed_toolchain_sources(repository, ci, built, programs)?
+    assert program_changes == sorted([shipped.source_path(), archive.source_path(), archive_test]), str(program_changes)
+    _ = git(repository, ["mv", old, renamed])?
+    source = commit(repository, ["loaves/stdlib/a.incn", bundle_inputs()[0]], "source")?
+    changed = changed_toolchain_sources(repository, pinned, source, programs)?
+    expected = sorted(
+        [
+            "loaves/stdlib/a.incn",
+            bundle_inputs()[0],
+            renamed,
+            old,
+            shipped.source_path(),
+            archive.source_path(),
+            archive_test,
+        ],
+    )
+    assert changed == expected, ", ".join(changed)
+    # 3. Unknown commits.
+    unknown = "0123456789abcdef0123456789abcdef01234567"
+    match changed_toolchain_sources(repository, unknown, source, programs):
+        Ok(_) => return Err("an unknown pinned commit was compared")
+        Err(reason) =>
+            assert reason == f"the pinned bundle's source does not identify a commit in this repository: {unknown}"
+    return Ok(None)
+
+
+def test_a_refusal_names_twenty_changed_paths_and_counts_the_rest() -> Result[None, str]:
+    """A refusal names the commit, the checkout and the first twenty changed paths, then counts the others."""
+    mut changed: list[str] = []
+    for index in range(23):
+        changed.append(f"loaves/a{index}.incn")
+    refusal = pinned_source_refusal(REVISION, "1111111111111111111111111111111111111111", changed)
+    assert refusal.startswith(
+        f"the pinned bundle was built from {REVISION}, and 1111111111111111111111111111111111111111 ",
+    )
+    assert "differs from it in 23 toolchain source paths: loaves/a0.incn, loaves/a1.incn," in refusal
+    assert "loaves/a19.incn and 3 more; only a build from source" in refusal, refusal
+    assert "loaves/a20.incn" not in refusal
+    one = pinned_source_refusal(REVISION, "1111111111111111111111111111111111111111", ["Makefile"])
+    assert one.endswith(
+        "1 toolchain source path: Makefile; only a build from source at the line's boundary, pinned again, verifies this source",
+    )
+    return Ok(None)

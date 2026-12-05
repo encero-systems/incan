@@ -129,6 +129,7 @@ pub def test_editing_one_configuration_recompiles_only_that_clove_unit() -> Resu
         .env("INCAN_CLOVE_REBUILD_PROOF_ROOT", scratch.path().0)
         .env("INCAN_C_COMPILER", "host")
         .env("OVEN_TRACE", trace.0)
+        .env_remove("INCAN_ENGINE_TRACE")
         .output()
         .map_err((error) => str(error))?
     if not outcome.status.success():

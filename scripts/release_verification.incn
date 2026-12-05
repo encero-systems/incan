@@ -5,7 +5,7 @@ from std.json import JsonValue
 from reference_cache import CensusInputs
 from release_helpers import command_text, manifest_string, read_json
 from release_run import ReleasePaths
-from release_support import digest, installed_toolchain
+from release_support import digest, verification_toolchain
 from check_support import io_result
 
 
@@ -27,7 +27,7 @@ pub def verified_installation(
     changes = command_text("git", ["-C", source.0, "status", "--porcelain", "--untracked-files=no"])?
     if len(revisions) != 2 or revisions[0] != expected_source or changes.strip() != "":
         return Err("installed verification source changed")
-    toolchain = installed_toolchain(home)?
+    toolchain = verification_toolchain(home)?
     manifest = toolchain.joinpath("toolchain.json")
     installed_digests = (
         digest(manifest)?, digest(home.joinpath("bin/incan"))?, digest(home.joinpath("bin/incan-lsp"))?,

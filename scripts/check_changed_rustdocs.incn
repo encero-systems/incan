@@ -195,6 +195,7 @@ def excluded_lines(lines: list[str]) -> list[int]:
     mut depth = 0
     mut test_depth = -1
     mut impl_depth = -1
+    mut header = ""
     mut quote_depth = 0
     mut quoted = false
     mut test_cfg = false
@@ -210,8 +211,15 @@ def excluded_lines(lines: list[str]) -> list[int]:
             test_cfg = false
         elif stripped != "" and not stripped.startswith("#["):
             test_cfg = false
-        if impl_depth < 0 and stripped.startswith("impl ") and " for " in stripped and "{" in stripped:
-            impl_depth = depth + opened
+        # A trait implementation's items take their documentation from the trait, as rustc's `missing_docs` has it.
+        if impl_depth < 0:
+            header = impl_header(header, stripped)
+            if header != "" and "{" in stripped:
+                if trait_implementation(header):
+                    impl_depth = depth + opened
+                header = ""
+            elif stripped.endswith(";"):
+                header = ""
         mut in_quote = quoted
         if not quoted and "quote!" in line and "{" in line:
             tail = "quote!".join(line.split("quote!")[1:])
@@ -229,6 +237,25 @@ def excluded_lines(lines: list[str]) -> list[int]:
         if impl_depth >= 0 and depth < impl_depth:
             impl_depth = -1
     return excluded
+
+
+def impl_header(header: str, stripped: str) -> str:
+    """
+    The `impl` header read so far: one this line starts (`impl`, `impl<…>`, `unsafe impl`), or one an earlier line
+    started and this line continues, up to the line that opens its block.
+    """
+    if header != "":
+        return header + " " + stripped
+    for start in ["impl ", "impl<", "unsafe impl ", "unsafe impl<"]:
+        if stripped.startswith(start):
+            return stripped
+    return ""
+
+
+def trait_implementation(header: str) -> bool:
+    """Whether an `impl` header, up to its opening brace, implements a trait for a type: `impl … Trait for Type`."""
+    head = header.split("{")[0]
+    return " for " in f" {head} "
 
 
 def occurrences(text: str, token: str) -> int:

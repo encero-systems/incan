@@ -79,7 +79,7 @@ jobs:
         if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.event.inputs.docs_version == 'dev')
         run: |
           export INCAN_DOCS_BASE_PREFIX="dev"
-          make docs
+          make docs-build
           mike deploy --push dev
           mike set-default --push dev
 
@@ -89,12 +89,26 @@ jobs:
           TAG: ${{ github.event.release.tag_name }}
           DOCS_VERSION: ${{ github.event.inputs.docs_version }}
         run: |
-          # Strip monorepo prefix for release tags: incan-v0.1.0 -> v0.1.0 -> v0.1.
+          # A release tag names a version, with or without the monorepo prefix and a `v`: incan-v0.6.0, v0.6.0 and
+          # 0.6.0 all give v0.6. A prerelease (a version with a part after `-`, such as 0.6.0-dev.9 or 0.6.0-rc.1)
+          # publishes no versioned docs: the dev docs from main cover an unreleased line, and `latest` stays on the
+          # last final release.
           if [ -n "${DOCS_VERSION}" ]; then
             MINOR="${DOCS_VERSION}"
           else
             VERSION="${TAG#incan-}"
-            MINOR="${VERSION%.*}"
+            VERSION="${VERSION#v}"
+            if ! printf '%s' "${VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-.+)?$'; then
+              echo "release tag must name a version such as 0.6.0 or v0.6.0, got: ${TAG}" >&2
+              exit 1
+            fi
+            case "${VERSION}" in
+              *-*)
+                echo "Skipping versioned docs: ${TAG} is a prerelease (${VERSION}); the dev docs from main cover it."
+                exit 0
+                ;;
+            esac
+            MINOR="v${VERSION%.*}"
           fi
 
           if ! printf '%s' "${MINOR}" | grep -Eq '^v[0-9]+\.[0-9]+$'; then
@@ -103,5 +117,5 @@ jobs:
           fi
 
           export INCAN_DOCS_BASE_PREFIX="${MINOR}"
-          make docs
+          make docs-build
           mike deploy --push --update-aliases --alias-type redirect "${MINOR}" latest

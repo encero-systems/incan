@@ -1,0 +1,92 @@
+"""The pin is read and printed only as canonical COMIC, whose host lines are exactly what the install action matches."""
+
+from build_toolchain_pin import PIN_FILE, PIN_TARGETS, BuildToolchainPin, pin_text, read_pin, target_field
+from check_support import compile_pattern, read, repository_root
+
+const ACTION: str = ".github/actions/install-build-toolchain/action.yml"
+# The install action's bootstrap match, as its step spells it in bash.
+const BOOTSTRAP_PATTERN: str = "pattern=\"^    ${field}=\\\"([a-z0-9./_-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64})\\\",\\$\""
+const DIGEST: str = "sha256:459c756657c72e3062662e65118330149b7637bf8c2b22e5663fcd06d19724ea"
+const REPOSITORY: str = "ghcr.io/encero-systems/loaves.pub/toolchain/incan"
+const REVISION: str = "c6321260d575e1c965a7b5f0d224d421ba9b7a86"
+
+
+def sample_pin() -> BuildToolchainPin:
+    """A pin naming one published-shape reference per host."""
+    mut references: dict[str, str] = {}
+    for target in PIN_TARGETS:
+        references[target] = f"{REPOSITORY}:{REVISION}-{target}@{DIGEST}"
+    return BuildToolchainPin(version="0.6.0-dev.12", references=references)
+
+
+def bootstrap_expression(field: str) -> str:
+    """The action's bash pattern for one host field, as the regular expression grep applies to each line."""
+    spelled = BOOTSTRAP_PATTERN[len("pattern=\""):len(BOOTSTRAP_PATTERN) - 1]
+    expression = spelled.replace("${field}", field).replace("\\\"", "\"").replace("\\$", "$")
+    return expression.replace("(", "(?P<reference>")
+
+
+def refused(text: str) -> str:
+    """Return a pin reader refusal for concise assertions."""
+    match read_pin(text):
+        Ok(_) => return "accepted"
+        Err(message) => return message
+
+
+def test_each_host_prints_as_the_one_line_the_install_action_matches() -> Result[None, str]:
+    """
+    The printer writes each host's reference on one line, which the action's pattern matches and no other line does.
+
+    1. The action still spells the pattern this test checks.
+    2. For each host, exactly one printed line matches, and its capture is that host's reference.
+    """
+    # 1. The action and this test share one pattern.
+    action = read(repository_root()?.joinpath(ACTION))?
+    assert BOOTSTRAP_PATTERN in action, f"{ACTION} no longer spells the pin pattern this test checks"
+    # 2. One line per host.
+    pin = sample_pin()
+    lines = pin_text(pin)?.split("\n")
+    for target in PIN_TARGETS:
+        field = target_field(target)
+        pattern = compile_pattern(bootstrap_expression(field))?
+        mut matched: list[str] = []
+        for line in lines:
+            if let Some(capture) = pattern.captures(line):
+                matched.append(capture.group("reference").unwrap_or(""))
+        assert len(matched) == 1, f"{target}: {len(matched)} matching lines"
+        assert matched[0] == pin.reference(target)?, matched[0]
+        assert f"    {field}=\"{matched[0]}\"," in lines
+    return Ok(None)
+
+
+def test_the_checked_in_pin_is_canonical_and_names_every_host() -> Result[None, str]:
+    """The repository's pin reads through the standard library, names every host and prints back byte for byte."""
+    text = read(repository_root()?.joinpath(PIN_FILE))?
+    pin = read_pin(text)?
+    for target in PIN_TARGETS:
+        reference = pin.reference(target)?
+        assert reference.endswith(f"-{target}@" + reference.split("@")[1]), reference
+    assert pin_text(pin)? == text
+    return Ok(None)
+
+
+def test_a_pin_outside_its_canonical_text_or_missing_a_host_is_refused() -> Result[None, str]:
+    """
+    Only the canonical text reads: a comment, another layout or another field order is refused, and so is a pin
+    without a host.
+    """
+    canonical = pin_text(sample_pin())?
+    not_canonical = f"{PIN_FILE} is not the canonical text of its pin; scripts/publish_build_toolchain.incn prints it"
+    assert refused(canonical) == "accepted"
+    assert refused("# pinned by hand\n" + canonical) == not_canonical
+    assert refused(canonical.replace("\n    ", "\n  ")) == not_canonical
+    lines = canonical.split("\n")
+    swapped = [lines[0], lines[1], lines[2], lines[4], lines[3], lines[5], lines[6]]
+    assert refused("\n".join(swapped)) == not_canonical
+    mut one_host: dict[str, str] = {}
+    one_host[PIN_TARGETS[0]] = sample_pin().reference(PIN_TARGETS[0])?
+    match pin_text(BuildToolchainPin(version="0.6.0-dev.12", references=one_host)):
+        Ok(_) => return Err("a pin without every host was printed")
+        Err(message) =>
+            assert message == f"{PIN_FILE} has no pin for {PIN_TARGETS[1]}", message
+    return Ok(None)

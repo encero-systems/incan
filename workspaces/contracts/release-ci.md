@@ -1,6 +1,6 @@
 # Verify an installed release toolchain
 
-Release qualification starts from the immutable host bundle in `build-toolchain.json`, builds the selected checkout's compiler and complete shipped closure, and verifies the candidate directly and through a fresh installation. Installing the released toolchain is a seed selection; it is not evidence that the checkout compiler passed. DD-0010's fixed-point mode becomes a required release-workflow stage once the separate reproducibility work lands.
+Release qualification starts from the immutable host bundle in `build-toolchain.comic`, builds the selected checkout's compiler and complete shipped closure, and verifies the candidate directly and through a fresh installation. Installing the released toolchain is a seed selection; it is not evidence that the checkout compiler passed. DD-0010's fixed-point mode becomes a required release-workflow stage once the separate reproducibility work lands.
 
 ## Installed verification
 
@@ -44,7 +44,7 @@ incan run scripts/publish_build_toolchain.incn -- \
   COMMIT MAC_ARCHIVE MAC_OVEN MAC_LSP LINUX_ARCHIVE LINUX_OVEN LINUX_LSP
 ```
 
-The program validates both complete bundles before publishing either, pushes each annotated OCI artifact once, reads the digest returned by that push, and atomically rewrites `build-toolchain.json` only after both pushes succeed. It does not change repository variables. A failed second push can leave the first immutable artifact present, but the checked-in pin remains unchanged.
+The program validates both complete bundles before publishing either, pushes each annotated OCI artifact once, reads the digest returned by that push, and atomically rewrites `build-toolchain.comic` only after both pushes succeed. It does not change repository variables. A failed second push can leave the first immutable artifact present, but the checked-in pin remains unchanged.
 
 ## Baseline maintenance
 

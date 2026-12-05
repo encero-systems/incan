@@ -1,6 +1,6 @@
 """Verify release argument, baseline, receipt, and byte-comparison contracts without native production."""
 
-from rust::std::fs import Permissions, set_permissions
+from rust::std::fs import Permissions, metadata, set_permissions
 from rust::std::os::unix::fs import PermissionsExt
 from rust::std::os::unix::process import CommandExt
 from rust::std::process import Child, Command, Stdio
@@ -47,7 +47,6 @@ from release_support import (
     digest,
     parse_process_identities,
     parse_release_options,
-    parse_verification_options,
     reference_census_jobs,
     reference_worker_arguments,
     process_identities,
@@ -61,6 +60,7 @@ from release_support import (
     run_step,
     same_bytes,
     seed_toolchain_directory,
+    verification_toolchain,
     signal_release_termination,
     start_background_step,
     tree_bytes,
@@ -68,9 +68,11 @@ from release_support import (
     verification_program,
 )
 from reference_cache import census_inputs
+from release_helpers import install_program
 from release_verification_fixture import assert_installed_verification_retention
 from release_verifier_teardown import finish_installed_verifier
 from relocated_sysroot import RelocatedRust, shared_relocated_sysroot
+from verification_options import parse_verification_options
 from verify_installation import (
     audit_relocation,
     census_arguments,
@@ -445,22 +447,34 @@ def test_release_arguments_keep_fixed_point_and_process_budgets_explicit() -> Re
     assert defaults.jobs == 4
     assert defaults.seed_source == ""
     assert not defaults.stamp_signer
-    assert defaults.signed_bundle == ""
+    assert defaults.verified_bundle == "" and not defaults.pinned
     return Ok(None)
 
 
 def test_the_release_workflow_packs_and_verifies_in_two_invocations() -> Result[None, str]:
     """`--stamp-signer` packs a stamped release; `--verify-installed BUNDLE` verifies the signed one; never both."""
     packing = parse_release_options([SHA, "out", "--stamp-signer"])?
-    assert packing.stamp_signer and packing.signed_bundle == ""
+    assert packing.stamp_signer and packing.verified_bundle == ""
     verifying = parse_release_options([SHA, "out", "--verify-installed", "signed"])?
-    assert verifying.signed_bundle == "signed" and not verifying.stamp_signer
+    assert verifying.verified_bundle == "signed" and not verifying.stamp_signer and not verifying.pinned
     assert refused_release([SHA, "out", "--verify-installed"]) == "--verify-installed needs the directory of the signed bundle"
     both = refused_release([SHA, "out", "--stamp-signer", "--verify-installed", "signed"])
     assert both == "--stamp-signer packs a release to sign; --verify-installed verifies the signed one: pass one"
     assert refused_release([SHA, "out", "--stamp-signer", "--retain-verified-home"]) == (
         "--retain-verified-home requires installed verification"
     )
+    return Ok(None)
+
+
+def test_a_pinned_bundle_is_verified_unsigned_and_never_beside_another_bundle_or_a_packing_run() -> Result[None, str]:
+    """`--verify-pinned BUNDLE` verifies the unsigned bundle the pin names; it takes no second bundle and no packing."""
+    pinned = parse_release_options([SHA, "out", "--verify-pinned", "pinned", "--jobs", "4"])?
+    assert pinned.verified_bundle == "pinned" and pinned.pinned and not pinned.stamp_signer
+    assert refused_release([SHA, "out", "--verify-pinned"]) == "--verify-pinned needs the directory of the pinned bundle"
+    two = refused_release([SHA, "out", "--verify-pinned", "pinned", "--verify-installed", "signed"])
+    assert two == "--verify-installed and --verify-pinned each name the bundle to verify: pass one"
+    packing = refused_release([SHA, "out", "--verify-pinned", "pinned", "--stamp-signer"])
+    assert packing == "--stamp-signer packs a release to sign; --verify-pinned verifies the pinned one: pass one"
     return Ok(None)
 
 
@@ -533,7 +547,7 @@ def test_release_arguments_refuse_ambiguous_or_unbounded_invocations() -> Result
     usage = (
         "usage: release.incn SHA OUT [--keep-trees] [--retain-verified-home] [--prove-fixed-point] "
         + "[--seed-source SHA] [--seed-bridge SHA] [--jobs N] [--timeout SECONDS] [--reference-cache DIR] "
-        + "[--stamp-signer | --verify-installed BUNDLE]"
+        + "[--stamp-signer | --verify-installed BUNDLE | --verify-pinned BUNDLE]"
     )
     assert refused_release([SHA]) == usage
     assert refused_release([SHA, "out", "--reference-cache"]) == "--reference-cache needs the directory of reusable seed censuses"
@@ -542,6 +556,27 @@ def test_release_arguments_refuse_ambiguous_or_unbounded_invocations() -> Result
     assert refused_release(["deadbeef", "out"]) == "SHA must be a full lowercase source commit"
     assert refused_release([SHA, "out", "--fast"]) == "unknown option `--fast`"
     assert refused_release([SHA, "out", "--jobs", "0"]) == "--jobs needs a positive integer"
+    return Ok(None)
+
+
+def test_a_placed_program_is_executable_whatever_mode_its_bundle_carried() -> Result[None, str]:
+    """
+    A pulled bundle's program carries no execute bit; the release places it executable, also over an earlier copy.
+    """
+    scratch = io_result(TemporaryDirectory.try_new())?
+    pulled = scratch.path().joinpath("pulled/incan")
+    make_directory(pulled.parent())?
+    write(pulled, "first\n")?
+    set_permissions(pulled.0, Permissions.from_mode(420)).map_err((error) => str(error))?
+    placed = scratch.path().joinpath("home/bin/incan")
+    make_directory(placed.parent())?
+    for content in ["first\n", "second\n"]:
+        write(pulled, content)?
+        install_program(pulled, placed)?
+        assert read(placed)? == content
+        mode = int(metadata(placed.0).map_err((error) => str(error))?.permissions().mode()) % 512
+        assert mode == 493, f"placed mode {mode}"
+    assert int(metadata(pulled.0).map_err((error) => str(error))?.permissions().mode()) % 512 == 420
     return Ok(None)
 
 
@@ -1034,6 +1069,7 @@ def test_a_seed_of_an_earlier_version_is_read_by_its_own_toolchain_directory() -
     write(seed.joinpath("toolchains/0.6.0-dev.8/toolchain.json"), "{}")?
     assert seed_toolchain_directory(seed)? == "toolchains/0.6.0-dev.8"
     assert seed_toolchain_directory(seed)? != TOOLCHAIN_DIRECTORY
+    assert verification_toolchain(seed)?.0 == seed.joinpath("toolchains/0.6.0-dev.8").0
     # 2. Nothing installed, or more than one generation, names no seed.
     empty = temporary.path().joinpath("empty")
     make_directory(empty.joinpath("toolchains"))?

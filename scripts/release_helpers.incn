@@ -1,7 +1,10 @@
 """Release helpers: the measured bytes of each release-owned tree, outcome differences, the host target, read-only
-command output, the seed generation's sources and small JSON document reads and replacements."""
+command output, the seed generation's sources, small JSON document reads and replacements, and the placing of the
+programs a release starts."""
 
 from rust::std::env::consts import ARCH, OS
+from rust::std::fs import Permissions, set_permissions
+from rust::std::os::unix::fs import PermissionsExt
 from rust::std::process import Command
 from rust::std::string import String as RustString
 from std.fs import Path
@@ -133,3 +136,19 @@ pub def optional_string(value: JsonValue, key: str) -> Result[str, str]:
     match value.get(key):
         Some(entry) => return entry.expect_str().map_err((error) => f"{key}: {error.message()}")
         None => return Ok("")
+
+
+pub def install_program(source: Path, destination: Path) -> Result[None, str]:
+    """
+    Place one release program at `destination` and make it executable.
+
+    A release asset travels without a file mode: `oras pull` writes the pinned bundle's programs, and an artifact
+    download the signed bundle's, without one. Every route places its programs through here, so a program the release
+    starts never depends on the mode its bundle happened to carry.
+    """
+    _ = io_result(source.copy(destination, true, false))?
+    # 0o755: the owner reads, writes and runs it; everyone else reads and runs it.
+    set_permissions(destination.0, Permissions.from_mode(493)).map_err(
+        (error) => f"cannot make {destination.0} executable: {error}",
+    )?
+    return Ok(None)

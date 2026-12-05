@@ -3,7 +3,7 @@ name: CI
 # Full CI runs on main, on release branches and on the development line's pull request into main. Stacked PRs get
 # stack_checks.yml instead.
 
-# Steps that run `incan` install the host bundle pinned in build-toolchain.json with Rust 1.98.0 and rustc-dev.
+# Steps that run `incan` install the host bundle pinned in build-toolchain.comic with Rust 1.98.0 and rustc-dev.
 
 on:
   push:
@@ -18,7 +18,6 @@ concurrency:
 
 env:
   INCAN_NO_BANNER: 1
-  INCAN_STDLIB: ${{ github.workspace }}/loaves/stdlib
 
 jobs:
   hygiene:
@@ -58,6 +57,4 @@ jobs:
       - name: Check the AGENTS.md skill table
         run: incan run scripts/check_agents_doc_sync.incn
       - name: Lint the Rust facets with clippy
-        run: |
-          rustup component add --toolchain 1.98.0 clippy
-          make lint
+        run: make lint

@@ -1,0 +1,39 @@
+"""The options of `scripts/verify_installation.incn`, which verifies a toolchain that is already installed."""
+
+from std.fs import Path
+from release_support import positive
+
+
+pub model VerificationOptions:
+    """Installed-verification evidence directory, worker count, and per-command timeout."""
+
+    pub output: Path
+    pub jobs: int
+    pub timeout_seconds: int
+
+
+pub def parse_verification_options(arguments: list[str]) -> Result[VerificationOptions, str]:
+    """Parse `OUT [--jobs N] [--timeout SECONDS]` for an already installed toolchain."""
+    mut positional: list[str] = []
+    mut jobs = 2
+    mut timeout = 120
+    mut index = 0
+    while index < len(arguments):
+        argument = str(arguments[index])
+        if argument == "--jobs" or argument == "--timeout":
+            if index + 1 >= len(arguments):
+                return Err(f"{argument} needs a positive integer")
+            value = positive(arguments[index + 1], argument)?
+            if argument == "--jobs":
+                jobs = value
+            else:
+                timeout = value
+            index += 2
+        elif argument.startswith("-"):
+            return Err(f"unknown option `{argument}`")
+        else:
+            positional.append(argument)
+            index += 1
+    if len(positional) != 1:
+        return Err("usage: verify_installation.incn OUT [--jobs N] [--timeout SECONDS]")
+    return Ok(VerificationOptions(output=Path(positional[0]), jobs=jobs, timeout_seconds=timeout))
