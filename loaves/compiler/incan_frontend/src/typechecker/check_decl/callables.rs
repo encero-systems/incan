@@ -671,7 +671,6 @@ impl TypeChecker {
             |mode| has_source || mode == incan_lang::lang::types::ownership::OwnershipMode::Owned,
             has_source,
         );
-        self.refuse_unbounded_nominal_type_arguments(&ty, annotation.span);
         self.refuse_trait_type_nested_in_annotation(&ty, annotation.span);
         let retained_native_result = has_source
             && self
@@ -704,7 +703,6 @@ impl TypeChecker {
                 let annotation = self.parameter_annotation(param, explicit_borrows);
                 let param_ty = self.resolve_type_checked_for_input(&annotation, defer_inputs);
                 let param_ty = self.canonical_borrow_type(param_ty, explicit_borrows);
-                self.refuse_unbounded_nominal_type_arguments(&param_ty, param.node.ty.span);
                 self.refuse_trait_type_nested_in_annotation(&param_ty, param.node.ty.span);
                 if param.node.kind != ParamKind::Normal {
                     return param_ty;

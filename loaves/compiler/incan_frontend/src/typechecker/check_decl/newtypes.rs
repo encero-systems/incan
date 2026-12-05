@@ -11,7 +11,6 @@ impl TypeChecker {
     /// checked construction hooks, and member bodies.
     pub(super) fn check_newtype(&mut self, nt: &NewtypeDecl, program: Option<&Program>) {
         self.symbols.enter_scope(ScopeKind::Block);
-        self.refuse_unbounded_newtype_members(nt);
 
         for param in &nt.type_params {
             self.symbols.define_with_target_kind(
@@ -25,6 +24,7 @@ impl TypeChecker {
             );
         }
         self.check_declaration_type_param_bounds(&nt.type_params);
+        self.enter_owner_bound_scope(&nt.type_params);
         self.refuse_unsupported_callable_markers(
             &nt.type_params,
             CallableMarkerOwner::Nominal {
@@ -122,6 +122,7 @@ impl TypeChecker {
             );
         }
 
+        self.current_type_param_bound_details.pop();
         self.symbols.exit_scope();
     }
 

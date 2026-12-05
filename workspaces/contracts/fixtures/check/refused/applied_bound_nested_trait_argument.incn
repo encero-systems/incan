@@ -1,0 +1,22 @@
+# behavior: A bound checks the type argument nested inside the adopted trait (#3884)
+# expect-diagnostic: INCAN-T0001
+
+import std.fs as fs
+
+pub trait Payload[T]:
+    def marker(self) -> int
+
+pub model Holder[T with Payload[list[list[fs.Path]]]]:
+    pub value: T
+
+pub model DoesNotAdopt with Payload[list[list[int]]]:
+    pub value: int
+
+    def marker(self) -> int:
+        return self.value
+
+def receive(value: Holder[DoesNotAdopt]) -> None:
+    pass
+
+def main() -> None:
+    println(1)

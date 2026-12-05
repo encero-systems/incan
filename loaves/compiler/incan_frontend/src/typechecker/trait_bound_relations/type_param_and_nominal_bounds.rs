@@ -110,6 +110,23 @@ impl TypeChecker {
             })
     }
 
+    /// Identify the declared source trait behind a supplied body requirement, even through an import alias.
+    pub(in crate::typechecker) fn callable_body_bound_trait(&self, bound: &TypeBoundInfo) -> Option<TraitId> {
+        let trait_id = builtin_traits::from_str(Self::type_bound_source_name(bound))?;
+        (bound.type_args.is_empty()
+            && matches!(
+                trait_id,
+                TraitId::Clone
+                    | TraitId::Debug
+                    | TraitId::PartialEq
+                    | TraitId::PartialOrd
+                    | TraitId::Eq
+                    | TraitId::Hash
+            )
+            && self.bound_is_builtin_trait(bound, trait_id))
+        .then_some(trait_id)
+    }
+
     /// Return whether an active type parameter explicitly or transitively carries one builtin trait bound.
     pub(in crate::typechecker) fn active_type_param_satisfies_builtin_bound(
         &self,

@@ -1,0 +1,22 @@
+# behavior: A generic argument in the applied bound argument position must satisfy the applied trait bound (#3884)
+# expect-diagnostic: INCAN-T0001
+
+import std.fs as fs
+
+pub trait Payload[T]:
+    def marker(self) -> int
+
+pub model Holder[T with Payload[fs.Path]]:
+    pub value: T
+
+pub model DoesNotAdopt:
+    pub value: int
+
+pub trait Parent[T with Payload[fs.Path]]:
+    def marker(self) -> int
+
+pub def receive[T with Parent[DoesNotAdopt]](value: T) -> None:
+    pass
+
+def main() -> None:
+    println(1)

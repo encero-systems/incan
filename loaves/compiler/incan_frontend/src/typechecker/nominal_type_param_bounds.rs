@@ -1,35 +1,23 @@
-//! Refuse a generic declaration that instantiates a bounded model, class or enum with a type parameter lacking the
-//! bound (#1280).
+//! Enforce declared bounds wherever a type or trait receives a generic argument (#1280, #3884).
 //!
-//! `model Stream[R with Clone]` declares that every `Stream[...]` needs a `Clone` argument, and the generated type
-//! carries that requirement wherever it is named. A generic declaration that names `Stream[T]` for its own `T` must
-//! therefore declare `T with Clone` too; when it did not, the checker accepted it and the build refused it. The
-//! requirement is the model's own declaration, so the checker refuses the use and names the bound to write, rather than
-//! inferring a bound the author did not state.
+//! `Holder[T with Payload[Path]]` requires each argument for `T` to adopt that instantiation of `Payload`. A lexical
+//! type parameter can supply the argument when its own declaration proves the requirement. Written annotations,
+//! trait applications and inferred constructions share the callable bound relation.
 //!
-//! The use is refused wherever the checker sees the type: a function or method parameter or return type, a field of a
-//! generic model or class, a variant payload of a generic enum, the underlying type of a generic newtype, and the type
-//! of any expression in a function or method body (a construction, a local, a call result). Trait default methods are
-//! not judged: their bodies are completed per adopter, where the adopter's own declaration supplies the bound.
-//!
-//! The declared bounds are recorded for the models, classes, enums and newtypes the checked module declares, for those
-//! of the source dependency modules it imports, for the standard-library models and classes it imports (read from the
-//! checked API a compiled standard-library provider publishes, or from the library's source when no provider serves
-//! the module), and for the models and classes of compiled libraries it imports (read from their manifests). They are
-//! keyed by the declaration a spelling's binding names, not by the spelling: two modules may each declare a `Node`.
-//! Records and lookups compute that key from the same identity: the binding in the module being checked
-//! ([`TypeChecker::nominal_declaration_key`]), or the provider identity that binding carries.
+//! The checking table takes bounds from source declarations and the checked API of compiled dependencies. It keys
+//! them by the declaration identity retained in the binding so consumers can use aliases and same-spelled
+//! declarations in different modules stay distinct.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::api_metadata::ApiDeclaration;
-use crate::ast::{ClassDecl, Declaration, EnumDecl, FieldDecl, ModelDecl, NewtypeDecl, Span, Spanned, TypeParam};
+use crate::ast::{Declaration, Span, Spanned, TraitBound, Type, TypeParam};
 use crate::diagnostics::errors::{self, TypeArgumentOrigin};
 use crate::library_manifest::{TypeParamExport, resolved_type_from_manifest_type_ref};
-use crate::symbols::{ResolvedType, TypeBoundInfo, TypeInfo, resolve_type};
-use incan_lang::lang::derives::{self, DeriveId};
-use incan_lang::lang::traits::{self as builtin_traits, TraitId};
+use crate::symbols::{ResolvedType, TypeBoundInfo};
+use incan_lang::lang::traits as builtin_traits;
+use incan_lang::lang::types::UNION_TYPE_NAME;
 use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin};
 
 use super::TypeChecker;
@@ -123,14 +111,6 @@ fn exported_type_param_bounds(
         .collect()
 }
 
-/// One type argument that lacks a bound its position declares.
-struct MissingNominalBound {
-    type_name: String,
-    type_param: String,
-    argument: String,
-    bound: String,
-}
-
 /// Build the bound record of a trait known by its declaration name alone, as a consumer's own bound on a builtin trait
 /// (`Clone`, `Eq`, `Ord`, ...) resolves.
 pub(in crate::typechecker) fn builtin_bound(name: &str) -> TypeBoundInfo {
@@ -174,14 +154,11 @@ impl TypeChecker {
                 if !known {
                     self.errors.push(errors::unknown_symbol(&bound.name, bound.name_span));
                 }
+                let resolved_args = self.resolve_trait_application_arguments(&name, bound, bound.name_span);
                 TypeBoundInfo {
                     name,
                     source_name: self.trait_bound_source_name(&bound.name),
-                    type_args: bound
-                        .type_args
-                        .iter()
-                        .map(|arg| self.resolve_type_checked(arg))
-                        .collect(),
+                    type_args: resolved_args,
                     module_path: self.trait_bound_module_path(&bound.name),
                     implementation_type_params: Vec::new(),
                     inferred: false,
@@ -375,34 +352,132 @@ impl TypeChecker {
             .collect()
     }
 
-    /// Refuse every place in a signature type where a bounded nominal receives a type parameter of the enclosing
-    /// callable or owner that does not declare the bound (#1280).
-    ///
-    /// Only type parameters active in the declaration being checked are judged; a concrete argument, `Self`, or a
-    /// type the checker cannot see into is left to the checks and the build that own it. `span` is the annotation's.
-    pub(in crate::typechecker) fn refuse_unbounded_nominal_type_arguments(&mut self, ty: &ResolvedType, span: Span) {
+    /// Activate a declaration's bounds while checking the annotations it owns. The body of a member has its own
+    /// frame, which adds the member's parameters without changing the enclosing declaration's obligations.
+    pub(super) fn enter_owner_bound_scope(&mut self, params: &[TypeParam]) {
+        let bounds = self.owner_type_param_bounds(params);
+        self.current_type_param_bound_details.push(bounds);
+    }
+
+    /// Check the arguments of a written type before expanding aliases. Both trees are already available from
+    /// annotation resolution, so nested instantiations retain their own source spans without resolving again.
+    pub(super) fn refuse_written_type_bounds(&mut self, written: &Spanned<Type>, resolved: &ResolvedType) {
         if self.nominal_type_param_bounds.is_empty() {
             return;
         }
-        let mut missing = Vec::new();
-        self.collect_unbounded_nominal_type_arguments(ty, &mut missing);
-        for missing in missing {
-            self.errors.push(errors::nominal_type_argument_missing_bound(
-                &missing.type_name,
-                &missing.type_param,
-                &missing.argument,
-                &missing.bound,
-                span,
-            ));
+        match (&written.node, resolved) {
+            (Type::Generic(name, source), _) if name == UNION_TYPE_NAME => {
+                // Union normalization can reorder and remove arms, so its semantic members no longer align with
+                // the source positions. Resolve each written arm against the already established name proofs.
+                for arm in source {
+                    let argument = self.resolve_unexpanded_annotation(&arm.node);
+                    self.refuse_written_type_bounds(arm, &argument);
+                }
+            }
+            (Type::Generic(_, source) | Type::DottedGeneric(_, source), ResolvedType::Generic(name, args)) => {
+                self.refuse_positional_nominal_arguments(
+                    name,
+                    args,
+                    source,
+                    written.span,
+                    TypeArgumentOrigin::Explicit,
+                );
+                for (source, argument) in source.iter().zip(args) {
+                    self.refuse_written_type_bounds(source, argument);
+                }
+            }
+            (
+                Type::Generic(_, source),
+                ResolvedType::FrozenList(item) | ResolvedType::FrozenSet(item) | ResolvedType::TypeToken(item),
+            ) => {
+                if let [source] = source.as_slice() {
+                    self.refuse_written_type_bounds(source, item);
+                }
+            }
+            (Type::Generic(_, source), ResolvedType::FrozenDict(key, value)) => {
+                if let [key_source, value_source] = source.as_slice() {
+                    self.refuse_written_type_bounds(key_source, key);
+                    self.refuse_written_type_bounds(value_source, value);
+                }
+            }
+            (Type::Tuple(source), ResolvedType::Tuple(items)) => {
+                for (source, item) in source.iter().zip(items) {
+                    self.refuse_written_type_bounds(source, item);
+                }
+            }
+            (Type::Function(source_params, source_result), ResolvedType::Function(params, result)) => {
+                for (source, parameter) in source_params.iter().zip(params) {
+                    self.refuse_written_type_bounds(source, &parameter.ty);
+                }
+                self.refuse_written_type_bounds(source_result, result);
+            }
+            (Type::Ref(source), ResolvedType::Ref(item)) | (Type::RefMut(source), ResolvedType::RefMut(item)) => {
+                self.refuse_written_type_bounds(source, item);
+            }
+            (Type::MutParam(source), item) => self.refuse_written_type_bounds(source, item),
+            _ => {}
         }
     }
 
-    /// Refuse the type of one expression in a function or method body when it names a bounded nominal with an
-    /// unbounded type parameter (#1280).
-    ///
-    /// Each expression that shows a gap reports it at its own span; an expression checked more than once reports it
-    /// once. The errors themselves are the record, so a speculative check whose errors are discarded does not suppress
-    /// the real report.
+    /// Resolve arguments of a written trait application using the ordinary annotation checker, then check the
+    /// bounds on the trait's own parameters at the application site.
+    pub(super) fn resolve_trait_application_arguments(
+        &mut self,
+        name: &str,
+        bound: &TraitBound,
+        span: Span,
+    ) -> Vec<ResolvedType> {
+        let resolved = bound
+            .type_args
+            .iter()
+            .map(|arg| self.resolve_type_checked(arg))
+            .collect::<Vec<_>>();
+        self.refuse_positional_nominal_arguments(name, &resolved, &bound.type_args, span, TypeArgumentOrigin::Explicit);
+        resolved
+    }
+
+    /// Bind already resolved positional arguments to the declaration's parameter names. Written paths use the
+    /// same obligation check as constructions whose arguments were inferred from values.
+    fn refuse_positional_nominal_arguments(
+        &mut self,
+        name: &str,
+        args: &[ResolvedType],
+        written: &[Spanned<Type>],
+        span: Span,
+        origin: TypeArgumentOrigin,
+    ) {
+        let Some(declared) = self.nominal_bounds_at(name, span) else {
+            return;
+        };
+        if declared.len() != args.len() {
+            return;
+        }
+        let bindings = declared
+            .iter()
+            .zip(args)
+            .map(|((parameter, _), arg)| (parameter.clone(), self.expand_type_aliases(arg.clone())))
+            .collect();
+        let errors = self.nominal_argument_errors((name, declared), &bindings, origin, written, span, false);
+        self.extend_nominal_argument_errors(errors, span);
+    }
+
+    /// Validate a qualified constructor's written arguments using its proven declaration. The field or payload
+    /// check already checks inferred arguments, so this pass only serves the written application.
+    pub(in crate::typechecker) fn refuse_module_constructor_type_arguments(
+        &mut self,
+        result: &ResolvedType,
+        written: &[Spanned<Type>],
+        span: Span,
+    ) {
+        if !written.is_empty()
+            && let ResolvedType::Generic(name, args) = result
+        {
+            self.refuse_positional_nominal_arguments(name, args, written, span, TypeArgumentOrigin::Explicit);
+        }
+    }
+
+    /// Check a completed nominal expression for an unproven argument inherited from the enclosing generic scope.
+    /// The expression has no separate written argument spans. Its concrete arguments are checked at instantiation.
     pub(in crate::typechecker) fn refuse_unbounded_nominal_expression_type(&mut self, ty: &ResolvedType, span: Span) {
         if self.nominal_type_param_bounds.is_empty()
             || self.current_type_param_bound_details.is_empty()
@@ -410,236 +485,134 @@ impl TypeChecker {
         {
             return;
         }
-        let mut missing = Vec::new();
-        self.collect_unbounded_nominal_type_arguments(ty, &mut missing);
-        for missing in missing {
-            let error = errors::nominal_type_argument_missing_bound(
-                &missing.type_name,
-                &missing.type_param,
-                &missing.argument,
-                &missing.bound,
-                span,
-            );
-            if !self
-                .errors
-                .iter()
-                .any(|existing| existing.span == error.span && existing.message == error.message)
-            {
-                self.errors.push(error);
-            }
-        }
+        self.visit_open_nominal_arguments(ty, span);
     }
 
-    /// Refuse the field types of a generic model that name a bounded nominal with an unbounded owner parameter.
-    pub(in crate::typechecker) fn refuse_unbounded_model_members(&mut self, model: &ModelDecl) {
-        let members = self.field_member_types(&model.name, &model.fields);
-        self.refuse_unbounded_member_types(&model.type_params, members);
-    }
-
-    /// Refuse the field types of a generic class that name a bounded nominal with an unbounded owner parameter.
-    pub(in crate::typechecker) fn refuse_unbounded_class_members(&mut self, class: &ClassDecl) {
-        let members = self.field_member_types(&class.name, &class.fields);
-        self.refuse_unbounded_member_types(&class.type_params, members);
-    }
-
-    /// Refuse the variant payloads of a generic enum that name a bounded nominal with an unbounded owner parameter.
-    pub(in crate::typechecker) fn refuse_unbounded_enum_members(&mut self, en: &EnumDecl) {
-        if en.type_params.is_empty() || self.nominal_type_param_bounds.is_empty() {
-            return;
-        }
-        let payloads = match self.lookup_type_info(&en.name) {
-            Some(TypeInfo::Enum(info)) => info.variant_fields.clone(),
-            _ => return,
-        };
-        let members = en
-            .variants
-            .iter()
-            .filter_map(|variant| {
-                let types = payloads.get(&variant.node.name)?;
-                Some(
-                    types
-                        .iter()
-                        .cloned()
-                        .zip(variant.node.fields.iter().map(|field| field.span))
-                        .collect::<Vec<_>>(),
-                )
-            })
-            .flatten()
-            .collect();
-        self.refuse_unbounded_member_types(&en.type_params, members);
-    }
-
-    /// Refuse the underlying type of a generic newtype that names a bounded nominal with an unbounded parameter.
-    pub(in crate::typechecker) fn refuse_unbounded_newtype_members(&mut self, nt: &NewtypeDecl) {
-        if nt.type_params.is_empty() || self.nominal_type_param_bounds.is_empty() {
-            return;
-        }
-        let underlying = match self.lookup_type_info(&nt.name) {
-            Some(TypeInfo::Newtype(info)) => info.underlying.clone(),
-            _ => return,
-        };
-        self.refuse_unbounded_member_types(&nt.type_params, vec![(underlying, nt.underlying.span)]);
-    }
-
-    /// Pair a model's or class's collected field types with the spans of their annotations.
-    fn field_member_types(&self, owner: &str, declared: &[Spanned<FieldDecl>]) -> Vec<(ResolvedType, Span)> {
-        let fields = match self.lookup_type_info(owner) {
-            Some(TypeInfo::Model(info)) => &info.fields,
-            Some(TypeInfo::Class(info)) => &info.fields,
-            _ => return Vec::new(),
-        };
-        declared
-            .iter()
-            .filter_map(|field| Some((fields.get(&field.node.name)?.ty.clone(), field.node.ty.span)))
-            .collect()
-    }
-
-    /// Judge member types with the owner's type parameters and their declared bounds active.
-    fn refuse_unbounded_member_types(&mut self, type_params: &[TypeParam], members: Vec<(ResolvedType, Span)>) {
-        if type_params.is_empty() || members.is_empty() || self.nominal_type_param_bounds.is_empty() {
-            return;
-        }
-        let active = self.owner_bound_frame(type_params);
-        self.current_type_param_bound_details.push(active);
-        for (ty, span) in members {
-            self.refuse_unbounded_nominal_type_arguments(&ty, span);
-        }
-        self.current_type_param_bound_details.pop();
-    }
-
-    /// Build the active-bound frame of a nominal's own type parameters for judging its member types.
-    ///
-    /// Member types are judged before the body check brings the parameters into scope, so a bound's type arguments
-    /// are resolved without validation here: an unvalidated parameter name stays a placeholder instead of being
-    /// reported as unknown, and the names themselves are validated by the declaration's own check.
-    fn owner_bound_frame(&mut self, type_params: &[TypeParam]) -> HashMap<String, Vec<TypeBoundInfo>> {
-        type_params
-            .iter()
-            .map(|param| {
-                let bounds = param
-                    .bounds
-                    .iter()
-                    .map(|bound| TypeBoundInfo {
-                        name: self.resolve_trait_bound_name(&bound.name, Span::default()),
-                        source_name: self.trait_bound_source_name(&bound.name),
-                        type_args: bound
-                            .type_args
-                            .iter()
-                            .map(|arg| resolve_type(&arg.node, &self.symbols))
-                            .collect(),
-                        module_path: self.trait_bound_module_path(&bound.name),
-                        implementation_type_params: Vec::new(),
-                        inferred: false,
-                    })
-                    .collect();
-                (param.name.clone(), bounds)
-            })
-            .collect()
-    }
-
-    /// Walk a type, collecting each type-parameter argument that lacks a bound its nominal position declares.
-    fn collect_unbounded_nominal_type_arguments(&self, ty: &ResolvedType, missing: &mut Vec<MissingNominalBound>) {
+    /// Check open arguments retained in an expression's semantic type. A fully concrete nominal expression already
+    /// received its obligations in the annotation or constructor that supplied its arguments.
+    fn visit_open_nominal_arguments(&mut self, ty: &ResolvedType, span: Span) {
         match ty {
-            ResolvedType::Generic(type_name, args) => {
-                if let Some(declared) = self.declared_nominal_bounds(type_name) {
-                    let bindings: HashMap<String, ResolvedType> = declared
+            ResolvedType::Generic(name, args) => {
+                if args.iter().any(|arg| self.active_type_param_name(arg).is_some())
+                    && let Some(declared) = self.declared_nominal_bounds(name)
+                {
+                    let bindings = declared
                         .iter()
-                        .map(|(param, _)| param.clone())
+                        .map(|(name, _)| name.clone())
                         .zip(args.iter().cloned())
                         .collect();
-                    for ((param, bounds), arg) in declared.iter().zip(args) {
-                        let Some(argument) = self.active_type_param_name(arg) else {
-                            continue;
-                        };
-                        for bound in bounds {
-                            if !self.active_type_param_satisfies_bound_info(argument, bound, &bindings)
-                                && !self.active_type_param_declares_same_trait(argument, bound)
-                            {
-                                missing.push(MissingNominalBound {
-                                    type_name: type_name.clone(),
-                                    type_param: param.clone(),
-                                    argument: argument.to_string(),
-                                    bound: Self::type_bound_source_name(bound).to_string(),
-                                });
-                            }
-                        }
-                    }
+                    let errors = self.nominal_argument_errors(
+                        (name, declared),
+                        &bindings,
+                        TypeArgumentOrigin::Inferred,
+                        &[],
+                        span,
+                        true,
+                    );
+                    self.extend_nominal_argument_errors(errors, span);
                 }
                 for arg in args {
-                    self.collect_unbounded_nominal_type_arguments(arg, missing);
+                    self.visit_open_nominal_arguments(arg, span);
                 }
             }
-            ResolvedType::Function(params, ret) => {
+            ResolvedType::Function(params, result) => {
                 for param in params {
-                    self.collect_unbounded_nominal_type_arguments(&param.ty, missing);
+                    self.visit_open_nominal_arguments(&param.ty, span);
                 }
-                self.collect_unbounded_nominal_type_arguments(ret, missing);
+                self.visit_open_nominal_arguments(result, span);
             }
             ResolvedType::Tuple(items) => {
                 for item in items {
-                    self.collect_unbounded_nominal_type_arguments(item, missing);
+                    self.visit_open_nominal_arguments(item, span);
                 }
             }
-            ResolvedType::FrozenList(inner)
-            | ResolvedType::FrozenSet(inner)
-            | ResolvedType::TypeToken(inner)
-            | ResolvedType::Ref(inner)
-            | ResolvedType::RefMut(inner) => self.collect_unbounded_nominal_type_arguments(inner, missing),
+            ResolvedType::FrozenList(item)
+            | ResolvedType::FrozenSet(item)
+            | ResolvedType::TypeToken(item)
+            | ResolvedType::Ref(item)
+            | ResolvedType::RefMut(item) => self.visit_open_nominal_arguments(item, span),
             ResolvedType::FrozenDict(key, value) => {
-                self.collect_unbounded_nominal_type_arguments(key, missing);
-                self.collect_unbounded_nominal_type_arguments(value, missing);
+                self.visit_open_nominal_arguments(key, span);
+                self.visit_open_nominal_arguments(value, span);
             }
             _ => {}
         }
     }
 
-    /// Refuse a construction of a bounded nominal whose concrete type argument does not satisfy a bound the nominal
-    /// declares (#1867).
-    ///
-    /// `bindings` map the nominal's type parameters to the type arguments the construction wrote (`Boxed[int](1)`) or
-    /// the checker inferred from its arguments (`Boxed(1)`). `newtype Boxed[T with Serialize]` declares that every
-    /// `Boxed[...]` needs a `Serialize` argument, and the generated type carries that requirement, so `int` is refused
-    /// here as it is for a bounded function's type argument. An argument that is still open, holds a type parameter
-    /// (whose bounds [`Self::refuse_unbounded_nominal_type_arguments`] judges) or is unknown is left alone.
+    /// Check a nominal's bound type arguments through the same conformance relation as a generic callable.
+    /// A written argument takes its own span; an inferred argument uses the enclosing expression.
     pub(in crate::typechecker) fn refuse_unsatisfied_nominal_type_arguments(
         &mut self,
-        type_name: &str,
+        name: &str,
         bindings: &HashMap<String, ResolvedType>,
         origin: TypeArgumentOrigin,
+        written: &[Spanned<Type>],
         span: Span,
     ) {
-        let Some(declared) = self.declared_nominal_bounds(type_name).cloned() else {
+        let Some(declared) = self.nominal_bounds_at(name, span) else {
             return;
         };
-        for (type_param, bounds) in &declared {
-            let Some(argument) = bindings.get(type_param) else {
+        let errors = self.nominal_argument_errors((name, declared), bindings, origin, written, span, false);
+        self.extend_nominal_argument_errors(errors, span);
+    }
+
+    /// Match each supplied argument against every declared bound, after substituting its sibling arguments.
+    /// Open inference slots have no type to check yet. A lexical parameter needs a bound established by its
+    /// declaration, since an inferred body operation cannot authorize a nominal instantiation.
+    fn nominal_argument_errors(
+        &self,
+        (name, declared): (&str, &NominalTypeParamBounds),
+        bindings: &HashMap<String, ResolvedType>,
+        origin: TypeArgumentOrigin,
+        written: &[Spanned<Type>],
+        span: Span,
+        open_only: bool,
+    ) -> Vec<crate::diagnostics::CompileError> {
+        let mut errors = Vec::new();
+        for (index, (parameter, bounds)) in declared.iter().enumerate() {
+            let Some(argument) = bindings.get(parameter) else {
                 continue;
             };
-            if !Self::is_settled_type_argument(argument) || self.active_type_param_name(argument).is_some() {
+            let placeholder = self.active_type_param_name(argument);
+            if placeholder.is_none() && (open_only || !Self::is_settled_type_argument(argument)) {
                 continue;
             }
+            let argument_span = written.get(index).map_or(span, |source| source.span);
             for bound in bounds {
-                if self.type_satisfies_explicit_bound_info(argument, bound, bindings) {
+                if self.type_argument_satisfies_declared_bound_info(argument, bound, bindings) {
                     continue;
                 }
-                let error = errors::generic_bound_not_satisfied(
-                    self.diagnostic_nominal_name(type_name),
-                    type_param,
-                    &self.type_bound_display(bound, bindings),
-                    self.generic_bound_target(&bound.name),
-                    &self.diagnostic_type(argument),
-                    origin,
-                    span,
-                );
-                // A construction with written type arguments is judged by them first and then again by what its
-                // value implies; the construction is reported once.
-                if !self
-                    .errors
-                    .iter()
-                    .any(|existing| existing.span == error.span && existing.message == error.message)
-                {
-                    self.errors.push(error);
-                }
+                let owner = self.diagnostic_nominal_name(name);
+                let required = self.type_bound_display(bound, bindings);
+                let error = if let Some(placeholder) = placeholder {
+                    errors::nominal_type_argument_missing_bound(owner, parameter, placeholder, &required, argument_span)
+                } else {
+                    errors::generic_bound_not_satisfied(
+                        owner,
+                        parameter,
+                        &required,
+                        self.generic_bound_target(&bound.name),
+                        &self.diagnostic_type(argument),
+                        origin,
+                        argument_span,
+                    )
+                };
+                errors.push(error);
+            }
+        }
+        errors
+    }
+
+    /// A construction may reveal one obligation first from a written argument and then again from its value.
+    /// Keep the first diagnostic, including the more precise written span, within that single application.
+    fn extend_nominal_argument_errors(&mut self, errors: Vec<crate::diagnostics::CompileError>, span: Span) {
+        for error in errors {
+            if !self.errors.iter().any(|existing| {
+                existing.message == error.message
+                    && (existing.span == error.span
+                        || (error.span == span && existing.span.start >= span.start && existing.span.end <= span.end))
+            }) {
+                self.errors.push(error);
             }
         }
     }
@@ -679,20 +652,14 @@ impl TypeChecker {
             .map(Arc::as_ref)
     }
 
-    /// Whether an active type parameter declares a bound on the required trait's declaration name, or `Copy` where
-    /// `Clone` is required (every `Copy` type is `Clone`).
-    ///
-    /// A bound recorded from another module's declaration carries that module's spelling of the trait; the consumer's
-    /// own bound on the same trait may resolve through a different import path, so the declaration name decides.
-    fn active_type_param_declares_same_trait(&self, placeholder: &str, required: &TypeBoundInfo) -> bool {
-        let required_name = Self::type_bound_source_name(required);
-        self.innermost_type_param_bounds(placeholder).is_some_and(|bounds| {
-            bounds.iter().any(|bound| {
-                let name = Self::type_bound_source_name(bound);
-                name == required_name
-                    || (required_name == builtin_traits::as_str(TraitId::Clone)
-                        && name == derives::as_str(DeriveId::Copy))
-            })
-        })
+    /// Follow the declaration already selected at a qualified use, or the lexical binding for an unqualified use.
+    fn nominal_bounds_at(&self, type_name: &str, span: Span) -> Option<&NominalTypeParamBounds> {
+        match self.type_info.resolved_identity(span) {
+            Some(identity) => self
+                .nominal_type_param_bounds
+                .get(&declaration_key(identity))
+                .map(Arc::as_ref),
+            None => self.declared_nominal_bounds(type_name),
+        }
     }
 }

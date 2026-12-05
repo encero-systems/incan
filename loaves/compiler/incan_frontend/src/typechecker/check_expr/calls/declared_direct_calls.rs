@@ -79,7 +79,13 @@ impl TypeChecker {
         );
         let explicit_constructor_context = self.explicit_constructor_type_context(name, type_info, type_args, span);
         if let Some((_, type_bindings)) = &explicit_constructor_context {
-            self.refuse_unsatisfied_nominal_type_arguments(name, type_bindings, TypeArgumentOrigin::Explicit, span);
+            self.refuse_unsatisfied_nominal_type_arguments(
+                name,
+                type_bindings,
+                TypeArgumentOrigin::Explicit,
+                type_args,
+                span,
+            );
         }
         let constructor_context = explicit_constructor_context
             .or_else(|| self.expected_constructor_type_context(name, type_info, expected_return_ty));

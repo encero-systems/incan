@@ -477,7 +477,7 @@ impl TypeChecker {
                     .cloned()
             })
             .collect::<Option<Vec<_>>>()?;
-        self.refuse_unsatisfied_nominal_type_arguments(enum_name, &bindings, TypeArgumentOrigin::Inferred, span);
+        self.refuse_unsatisfied_nominal_type_arguments(enum_name, &bindings, TypeArgumentOrigin::Inferred, &[], span);
         let payloads = declared_payloads
             .iter()
             .map(|payload| substitute_resolved_type(payload, &bindings))

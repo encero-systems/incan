@@ -13,7 +13,6 @@ impl TypeChecker {
         class: &ClassDecl,
     ) -> (crate::symbols::PreparedScope, Vec<ResolvedTraitAdoption>) {
         self.symbols.enter_scope(ScopeKind::Class);
-        self.refuse_unbounded_class_members(class);
 
         // ---- Generic scope and derives ----
         for param in &class.type_params {
@@ -28,6 +27,7 @@ impl TypeChecker {
             );
         }
         self.check_declaration_type_param_bounds(&class.type_params);
+        self.enter_owner_bound_scope(&class.type_params);
         self.refuse_unsupported_callable_markers(
             &class.type_params,
             CallableMarkerOwner::Nominal {
@@ -100,6 +100,7 @@ impl TypeChecker {
 
         self.check_class_fields(class, active_class_fields);
 
+        self.current_type_param_bound_details.pop();
         (self.symbols.suspend_scope(), resolved_trait_adoptions)
     }
 

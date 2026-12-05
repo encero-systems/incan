@@ -1,0 +1,20 @@
+# behavior: Adopting a different instantiation of the same trait fails the bound (#3884)
+# expect-diagnostic: INCAN-T0001
+
+import std.fs as fs
+
+pub trait Payload[T]:
+    def marker(self) -> int
+
+pub model Holder[T with Payload[fs.Path]]:
+    pub value: T
+
+pub model DoesNotAdopt with Payload[int]:
+    pub value: int
+
+    def marker(self) -> int:
+        return self.value
+
+def main() -> None:
+    value = Holder[DoesNotAdopt](value=DoesNotAdopt(value=1))
+    println(1)
