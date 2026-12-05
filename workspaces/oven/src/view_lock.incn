@@ -1,0 +1,82 @@
+"""Hold the operating-system lock of a replaceable artifact directory."""
+
+from std.fs import Path
+from std.fs.locking import FileLock
+from files import make_directory
+from jec import begin, record
+from pub::incan_platform.error_text import io_result
+from pub::incan_platform.trace import Operation
+
+
+pub def write_view_lock(directory: Path) -> Result[FileLock, str]:
+    """Take the view's exclusive hold, creating its parent before the sibling lock is opened."""
+    make_directory(directory.parent())?
+    return hold(directory, true)
+
+
+pub def write_project_view_lock(directory: Path) -> Result[Option[FileLock], str]:
+    """Serialize changes to a project Loaf view without creating locks beside installed or store-owned artifacts."""
+    if not project_view(directory):
+        return Ok(None)
+    return Ok(Some(write_view_lock(directory)?))
+
+
+pub def read_view_lock(directory: Path) -> Result[Option[FileLock], str]:
+    """Hold a project Loaf view shared, including when its first publication has yet to make the directory."""
+    if not project_view(directory):
+        return Ok(None)
+    make_directory(directory.parent())?
+    return Ok(Some(hold(directory, false)?))
+
+
+pub def read_view_locks(directories: list[str]) -> Result[list[FileLock], str]:
+    """Hold the selected project views together until the caller finishes reading them."""
+    mut held: list[FileLock] = []
+    mut seen: set[str] = set()
+    for path in sorted(directories):
+        if path in seen:
+            continue
+        seen.add(path)
+        if let Some(lock) = read_view_lock(Path(path))?:
+            held.append(lock)
+    return Ok(held)
+
+
+pub def project_view_paths(paths: list[str]) -> list[str]:
+    """Map members, including files inside nested vocabulary directories, to their replaceable Loaf views."""
+    mut result: list[str] = []
+    for path in paths:
+        mut directory = Path(path)
+        while directory.parent().0 != directory.0 and directory.0 != "." and directory.0 != "":
+            if project_view(directory):
+                result.append(directory.0)
+                break
+            directory = directory.parent()
+    return result
+
+
+pub def project_view(directory: Path) -> bool:
+    """Whether this directory has the project Loaf layout, including consumer-local dependency views."""
+    target = directory.parent().parent().parent()
+    return (
+        target.name() == "incan"
+        and target.parent().name() == "target"
+        and directory.parent().parent().name() == "loaves"
+    )
+
+
+def hold(directory: Path, exclusive: bool) -> Result[FileLock, str]:
+    """Keep the sibling lock inode alive across directory swaps, and observe time spent waiting for contention."""
+    available = match exclusive:
+        true => io_result(directory.try_lock_exclusive())?
+        false => io_result(directory.try_lock_shared())?
+
+    if let Some(lock) = available:
+        return Ok(lock)
+    waiting = begin()
+    result = match exclusive:
+        true => io_result(directory.lock_exclusive())
+        false => io_result(directory.lock_shared())
+
+    record(Operation.StoreLock, directory.0, waiting)
+    return result

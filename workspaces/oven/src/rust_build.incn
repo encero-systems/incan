@@ -11,6 +11,7 @@ from compiler_facts import admit_fact, fact_identity
 from frozen_inputs import observation as admitted_observation
 from observation import file_metadata
 from std.fs import Path
+from view_lock import project_view_paths, read_view_locks
 from std.hash import sha256
 from std.encoding.hex import hexlify
 from bakery_records import FactFile
@@ -667,8 +668,8 @@ pub model ToolchainLibraries:
     # The loader's token for the binary's own directory, so `<origin>/../sysroot` is the `sysroot` link beside `bin`.
     pub origin: str
     # `INCAN_DRIVER_RUSTC_IDENTITY`, `_LIBRARY` (relative to the sysroot) and `_LIBRARY_DIGEST`: content, not location.
-    pub environment: Dict[str, str]
 
+    pub environment: Dict[str, str]
     pub admitted_runtime: Option[InstalledRuntime] = None
     pub runtime_stamp: str = ""
     # The target of a cross build (RFC 163): the libraries are that target's, found in the sysroot under
@@ -812,6 +813,7 @@ pub def invoke_rustc(
     A plain rustc compiling for another target loads each procedural macro for the host and the target, as the
     compiler does by itself for the units it compiles (`cross_target.rs`), so the unit records the target's builds.
     """
+    held = read_view_locks(project_view_paths(extern_artifacts(arguments)))?
     mut command = Command.new(rustc)
     mut dual = false
     match driver:

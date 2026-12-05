@@ -2,6 +2,7 @@
 
 from rust::incan_loaf_names import artifact_stem
 from std.fs import Path
+from view_lock import read_view_locks
 from std.json import JsonValue
 from files import make_directory, parse_json, read_bytes, read_json
 from driver_command import driver_command
@@ -103,6 +104,7 @@ pub def published_bindings(
     standard: bool = false,
 ) -> Result[list[str], str]:
     """The requested native roots as the unit's authored Loaves publish them, or its standard Loaves with `standard`."""
+    held = read_view_locks([loaf.dir for loaf in unit.loaves])?
     mut paths: list[str] = []
     anchors = native_anchors()?
     for loaf in unit.loaves:

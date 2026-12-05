@@ -46,27 +46,39 @@ pub model MovedView:
     pub retired: int = 0
 
 
+model SourceComparison:
+    """The staged source keys already current or changed to different values by another publication."""
+
+    already_current: set[str]
+    conflicts: list[str] = []
+
+
 pub def settle_on_moved_view(
     base: Snapshot, current: Snapshot, mut transaction: Transaction, changed: Borrowed[list[RecordKey]],
     kept: Borrowed[set[str]],
 ) -> Result[MovedView, str]:
     """
-    Validate `transaction`, staged against `base`, against `current`. When every read holds, retire the readers
-    `current` holds of the records the transaction changes, which it did not write or keep as `base` named them, and
-    compare the transaction against `current`'s revision, so a later move is looked at again.
+    Validate `transaction`, staged against `base`, against the locked `current` view. When every read holds, retire its
+    readers of effective changes, except the readers the transaction writes or kept as `base` named them. Bind the
+    reconciled transaction to the same revision the publisher holds.
     """
     written = set([write.key for write in transaction.writes])
     fresh = fresh_evaluations(transaction)?
-    mut stale = source_conflicts(base, current, transaction)?
+    sources = compare_sources(base, current, transaction)?
+    mut stale = sources.conflicts
     for evaluation in fresh:
         if not holds(current, evaluation, written)?:
             stale.append(evaluation.value_key)
     if len(stale) > 0:
         return Ok(MovedView(validated=len(fresh), stale=stale))
-    direct = select_edit_readers(current, changed, [CHECKER_PROFILE, LOWERING_PROFILE], false)?.direct
+    mut effective: list[RecordKey] = []
+    for key in changed:
+        if encode_record_key(key)? not in sources.already_current:
+            effective.append(key)
+    direct = select_edit_readers(current, effective, [CHECKER_PROFILE, LOWERING_PROFILE], false)?.direct
     unseen = unvalidated_readers(base, direct, kept)?
     unkept: set[str] = set()
-    retired = retire_stale_readers(current, transaction, unseen, unkept)?
+    retired = retire_stale_readers(current, transaction, unseen, unkept, sources.already_current)?
     transaction.compared = Some(current.index)
     return Ok(MovedView(validated=len(fresh), retired=retired))
 
@@ -154,22 +166,25 @@ def output_current(current: Snapshot, key: str) -> Result[bool, str]:
     return Ok(true)
 
 
-def source_conflicts(base: Snapshot, current: Snapshot, transaction: Borrowed[Transaction]) -> Result[list[str], str]:
-    """The source records this request writes that another request changed, since `base`, to another value."""
-    mut conflicts: list[str] = []
+def compare_sources(
+    base: Snapshot, current: Snapshot, transaction: Borrowed[Transaction],
+) -> Result[SourceComparison, str]:
+    """Distinguish source values already published from overlapping changes to different values."""
+    already_current: set[str] = set()
+    mut compared = SourceComparison(already_current=already_current)
     for write in transaction.writes:
         fields = write.key.split("\t")
         if len(fields) != 6 or fields[1] != SOURCE_PROFILE:
             continue
         now = store_result(get(current, write.key))?
-        if same(now, store_result(get(base, write.key))?):
-            continue
         mut mine: Option[bytes] = None
         if write.kind == KIND_VALUE:
             mine = Some(write.value)
-        if not same(now, mine):
-            conflicts.append(write.key)
-    return Ok(conflicts)
+        if same(now, mine):
+            compared.already_current.add(write.key)
+        elif not same(now, store_result(get(base, write.key))?):
+            compared.conflicts.append(write.key)
+    return Ok(compared)
 
 
 def unvalidated_readers(

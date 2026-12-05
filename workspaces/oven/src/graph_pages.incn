@@ -13,6 +13,7 @@ within a page is selected by the request's ranking preferences, so `incan mcp` s
 """
 
 from std.fs import Path
+from view_lock import project_view_paths, read_view_locks
 from std.json import JsonValue
 from bakery import bakery
 from core_process import executable
@@ -80,8 +81,13 @@ pub def warm_page(key: str) -> Result[Option[GraphPage], str]:
     match record(key)?:
         None => return Ok(None)
         Some(document) =>
+            inputs = required_items(document, "inputs")?
+            mut paths: list[str] = []
+            for item in inputs:
+                paths.append(string_value(array_value(item)?[INPUT_PATH_PART])?)
+            held = read_view_locks(project_view_paths(paths))?
             mut anchor_changed = false
-            for item in required_items(document, "inputs")?:
+            for item in inputs:
                 fields = array_value(item)?
                 path = string_value(fields[INPUT_PATH_PART])?
                 anchor_only = (
@@ -95,6 +101,8 @@ pub def warm_page(key: str) -> Result[Option[GraphPage], str]:
                                 return Ok(None)
                             anchor_changed = true
                     Err(problem) =>
+                        if len(project_view_paths([path])) > 0:
+                            return Ok(None)
                         if not anchor_only:
                             return Err(problem)
                         anchor_changed = true

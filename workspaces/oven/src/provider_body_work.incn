@@ -1,6 +1,7 @@
 """Count only provider checker work completed during the current build request."""
 
 from rust::std::cell import RefCell
+from bakery_records import Fact
 from rust::std::ops import Deref, DerefMut
 from rust::std::rc import Rc
 
@@ -18,6 +19,8 @@ pub model PreparedUnitCompletion:
     pub code: i32
     pub plan_module_selection_digest: Option[str] = None
     pub provider_body_count: ProviderBodyCount = ProviderBodyCount()
+    # The exact library selected by preparation, independent of the project's editable view.
+    pub library_fact: Option[Fact] = None
 
 
 pub model ProviderBodyTotal:

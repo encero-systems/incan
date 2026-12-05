@@ -5,23 +5,27 @@ from rust::std::fs import File
 from rust::std::io import Read, Seek, SeekFrom
 from rust::std::string import String as RustString
 from std.fs import Path
+from std.fs.locking import FileLock
+from rust::std::rc import Rc
+from view_lock import project_view, read_view_locks
 from std.json import JsonValue, parse
 from bakery import bakery, claim
 from files import json_text, make_directory, parse_json, read
 from home import home
 from driver_command import driver_command
 from toolchain import Toolchain
-from observation import Ledger, SETTLE_SECONDS, load_ledger, note_directory, skipped_directory, trace
+from observation import Ledger, SETTLE_SECONDS, file_metadata, load_ledger, note_directory, skipped_directory, trace
 from graph_queries import relationship_keys, text
 from publication import publish
 from unit_freshness import artifact_identity, fingerprint
 from frozen_inputs import observation as frozen_observation
+
 from error_text import json_result
 from json_fields import array_value
 
-
 # The prepared form of a published graph's relationships; a change to its files or keys selects new entries.
 const RELATIONSHIP_DOMAIN: str = "incan.codegraph.relationships/1"
+pub const VIEW_CHANGED: str = "graph publication changed during inspection"
 const HEX_DIGITS: FrozenList[str] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
 # Where the record range sits in a relationship index row `MARK\tOFFSET\tLENGTH`.
 const OFFSET_COLUMN: int = 1
@@ -62,6 +66,9 @@ pub model GraphUnit:
     pub version: str = ""
     # Only source-backed exports observe current authored bytes; published Loaves remain bound to their artifact.
     pub source_root: str = ""
+    # The graph generation selected while its editable directory was held.
+    pub view_stamp: Option[str] = None
+    pub view_reads: Option[Rc[list[FileLock]]] = None
 
     pub def author(self, workspace: str) -> Author:
         """
@@ -96,6 +103,11 @@ pub model GraphUnit:
 
     pub def read_graph(self, toolchain: Toolchain, group: str, fields: str = "") -> Result[str, str]:
         """Decode indexed records with an optional field projection; only storage runs, never checking or codegen."""
+        held = hold_graph_views([self])?
+        return self.read_held_graph(toolchain, group, fields)
+
+    def read_held_graph(self, toolchain: Toolchain, group: str, fields: str) -> Result[str, str]:
+        """Decode one graph while its caller holds the view, through the child's exit."""
         if not self.path.is_file() and is_unchecked(self.path):
             return Ok("")
         mut command = driver_command(toolchain)?
@@ -120,6 +132,7 @@ pub model GraphUnit:
         2. A missing entry is prepared once, after rechecking its claim: this is the only time the whole group is decoded.
         3. Every later request reads only the relationships filed under its keys.
         """
+        views = hold_graph_views([self])?
         # 1. A replaced graph, another decoder or another root selects another entry.
         identity = artifact_identity(self.path)?
         name = fingerprint([RELATIONSHIP_DOMAIN, toolchain.driver, self.root.0, kind, identity])?
@@ -128,10 +141,39 @@ pub model GraphUnit:
         if not location.is_file():
             held = claim(bakery()?, fingerprint(["graph-relationships", name])?)?
             if not location.is_file():
-                write_relationships(location, self.read_graph(toolchain, kind)?)?
+                write_relationships(location, self.read_held_graph(toolchain, kind, "")?)?
                 trace(f"graph relationships prepared {self.path.0} {kind}")
         # 3. Only the relationships the keys can select are read.
         return relationship_candidates(location, keys)
+
+
+pub def graph_view_stamp(path: Path) -> Result[Option[str], str]:
+    """Capture the graph generation under the project view hold used to select it."""
+    if project_view(path.parent()):
+        if let Some(info) = file_metadata(path)?:
+            return Ok(Some(info.stamp()))
+    return Ok(None)
+
+
+pub def hold_graph_views(units: list[GraphUnit]) -> Result[list[FileLock], str]:
+    """Hold a request's editable graph views and confirm the selected files still have the same generation."""
+    held = read_view_locks([unit.path.parent().0 for unit in units if unit.view_reads is None])?
+    for unit in units:
+        if let Some(expected) = unit.view_stamp:
+            if project_view(unit.path.parent()) and graph_view_stamp(unit.path)? != Some(expected):
+                return Err(f"{VIEW_CHANGED}: {unit.path.0}")
+    return Ok(held)
+
+
+pub def pin_graph_views(units: list[GraphUnit]) -> Result[list[GraphUnit], str]:
+    """Retain one group of read holds through a prepared graph request and its derived output."""
+    held = Rc.new(hold_graph_views(units)?)
+    mut pinned: list[GraphUnit] = []
+    for unit in units:
+        mut selected = unit
+        selected.view_reads = Some(held)
+        pinned.append(selected)
+    return Ok(pinned)
 
 
 pub def unchecked_marker(graph: Path) -> Path:
@@ -217,6 +259,7 @@ pub def parse_origins(answer: str) -> Result[Dict[str, list[str]], str]:
 
 pub def read_origins_of(units: list[GraphUnit], toolchain: Toolchain) -> Result[Dict[str, list[str]], str]:
     """The origins of every given graph through one driver process; no process when none of them exists."""
+    held = hold_graph_views(units)?
     read = origin_reads(units)
     if len(read) == 0:
         return Ok({})

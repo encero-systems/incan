@@ -9,6 +9,8 @@ from bakery import bakery, claim
 from features import FeatureRequest
 from files import json_text, parse_json, read
 from graph_cache import (
+    VIEW_CHANGED,
+    pin_graph_views,
     GraphUnit,
     cache_file,
     save_observations,
@@ -475,26 +477,39 @@ def prepare_cold(selected: GraphOptions, key: str, toolchain: Toolchain) -> Resu
     # 1. Path failures are execution errors after syntax has been admitted.
     started = Instant.now()
     path = selected.inspected_path()?
-    if key != "":
-        watch_inputs()
-    # 2. An Incan source is inspected through its checked dependencies' interfaces; anything else is a Rust project.
-    source = entry_source(path)
+    # 2. Select the graph, then pin its views before returning a request that can render or cache its answer.
     mut paths: list[GraphUnit] = []
-    if source.is_file() and source.name().endswith(".incn"):
-        paths = inspect_source(source, selected.profile, toolchain, selected.substitutes, selected.request)?
-    else:
-        root = owning_project(path, selected.path)?
-        paths = inspect_rust(
-            root,
-            selected.profile,
-            selected.request,
-            selected.substitutes,
-            toolchain,
-            selected.query == "defs",
-        )?
+    while true:
+        if key != "":
+            watch_inputs()
+        match inspection_graphs(path, selected, toolchain).and_then((graphs) => pin_graph_views(graphs)):
+            Ok(pinned) =>
+                paths = pinned
+                break
+            Err(reason) =>
+                if key != "":
+                    _ = watched_inputs()
+                if not reason.startswith(VIEW_CHANGED):
+                    return Err(reason)
     trace(f"graph preparation: {started.elapsed().as_millis()} ms")
     # 3. CLI and service consumers share the same rendered facts and freshness checks.
     return Ok(PreparedInspection(paths=paths, root=path.0, selected=selected, toolchain=toolchain, key=key))
+
+
+def inspection_graphs(path: Path, selected: GraphOptions, toolchain: Toolchain) -> Result[list[GraphUnit], str]:
+    """Select graphs for an Incan source or for the Rust project owning the given path."""
+    source = entry_source(path)
+    if source.is_file() and source.name().endswith(".incn"):
+        return inspect_source(source, selected.profile, toolchain, selected.substitutes, selected.request)
+    root = owning_project(path, selected.path)?
+    return inspect_rust(
+        root,
+        selected.profile,
+        selected.request,
+        selected.substitutes,
+        toolchain,
+        selected.query == "defs",
+    )
 
 
 def keep_page(prepared: PreparedInspection, preferences: Dict[str, int], answered: Answered) -> None:

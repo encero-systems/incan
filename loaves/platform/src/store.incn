@@ -37,16 +37,16 @@ write requires the starting revision even when its bytes are equal.
 from rust::std::process import id
 from rust::std::rc import Rc
 from rust::std::str import from_utf8
+from rust::std::mem import drop, take
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from std.primitives.locking import LockGuard
 from std.primitives.views import MappedFile, MappedView
-from crate.trace.schema import Operation
+from crate.trace.schema import Clock, Operation
 from crate.ipc import session_id
 from crate.store.files import file_digest
 from crate.store.index import Location, entries as index_entries, find as index_find, insert
 from crate.store.index import first_stored_key as index_first_stored_key
-from crate.store.index import entries_for_keys as index_entries_for_keys
 from crate.store.index import entries_with_prefix as index_entries_with_prefix
 from crate.store.index import read_page as index_page, search as index_search
 from crate.store.index import copied_index_bytes, page_directory, page_path, page_checked_bytes, page_reads, pages_checked, view_digest
@@ -68,19 +68,17 @@ from crate.store.files import (
     sync_directory,
 )
 from crate.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, encoded_frames, leaf_entries
+pub from crate.store.codec import EXPECT_ABSENT, EXPECT_ABSENT_OR_DAMAGED, EXPECT_ANY, EXPECT_REPAIR
 from crate.store.manifest import MANIFEST_SCHEMA, VIEW_KEY_WORD, VIEW_ROOT_WORD, check_view_key
 pub from crate.store.manifest import manifest_path
 from crate.store.path import StorePath as Path
+from crate.store.pending import pending_writes
 
 const FORMAT: str = "incan.segment-store/4"
 # A store written before index packs; this version reads its page files, and its first commit marks it with `FORMAT`.
 const PAGE_FILE_FORMAT: str = "incan.segment-store/3"
 const STORE_ID_LENGTH: int = 32
 pub const HOME_VIEW: str = "home"
-pub const EXPECT_ANY: int = 0
-pub const EXPECT_ABSENT: int = 1
-pub const EXPECT_ABSENT_OR_DAMAGED: int = 2
-pub const EXPECT_REPAIR: int = 3
 
 pub enum Lookup:
     """What a snapshot holds under one full key; a found value is a view inside its segment, not a copy."""
@@ -321,6 +319,10 @@ pub class SnapshotAdmission:
     pub def for_store(root: Path) -> SnapshotAdmission:
         """Start without an authenticated generation or any selected views."""
         return SnapshotAdmission(root=root)
+
+    pub def store_root(self) -> Path:
+        """Return the store this admission can authenticate and publish."""
+        return self.root
 
     pub def open(mut self, view: str = HOME_VIEW) -> Result[Snapshot, StoreError]:
         """Select CURRENT for each open and reuse its inventory only while its generation and digest match."""
@@ -852,6 +854,133 @@ pub model Publication:
     pub pin: Option[Rc[LockGuard]] = None
 
 
+pub class PublicationOrder:
+    """One store's publication lock, for reconciling and committing against the same current revision."""
+
+    root: Path
+    held: Option[LockGuard]
+    admission: SnapshotAdmission
+    acquired: Option[Clock]
+    shared: Option[Snapshot] = None
+
+    @staticmethod
+    pub def acquire(admission: SnapshotAdmission) -> Result[PublicationOrder, StoreError]:
+        """Take the writer lock and reuse the caller's authenticated manifest while it is current."""
+        root = admission.store_root()
+        ensure_directory(root.joinpath("locks"))?
+        locking = begin_work()
+        held = root.joinpath("locks/publication").store_lock_exclusive().map_err((error) => io_failure(root, error))?
+        acquired = begin_work()
+        record_work(Operation.StoreLock, root.value, locking)
+        return Ok(PublicationOrder(root=root, held=Some(held), admission=admission, acquired=acquired))
+
+    pub def home(mut self) -> Result[Snapshot, StoreError]:
+        """Use one authenticated home view for reconciliation and the commit under this lock."""
+        if self.held is None:
+            return Err(failure("format", "publication", "this publication has already finished"))
+        if let Some(selected) = self.shared:
+            return Ok(selected)
+        selected = self.admission.open()?
+        self.shared = Some(selected)
+        return Ok(selected)
+
+    pub def commit(
+        mut self, transactions: list[Transaction], view: str = "", require_unchanged: bool = False,
+    ) -> Result[Publication, StoreError]:
+        """Commit and release the lock, pinning the execution view before the switch when named."""
+        if self.held is None:
+            return Err(failure("format", "publication", "this publication has already finished"))
+        published = self.publish_ordered(transactions, view, require_unchanged)
+        self.release()
+        return published
+
+    pub def release(mut self) -> None:
+        """Release the writer lock if reconciliation finishes without committing."""
+        drop(take(self.held))
+        record_work(Operation.StorePublication, self.root.value, take(self.acquired))
+
+    def open(mut self, view: str) -> Result[Snapshot, StoreError]:
+        """Open a view of the current selection while this publication owns the writer lock."""
+        if view == HOME_VIEW:
+            return self.home()
+        return self.admission.open(view)
+
+    def publish_ordered(
+        mut self, transactions: list[Transaction], execution_view: str, require_unchanged: bool,
+    ) -> Result[Publication, StoreError]:
+        """Validate and stage all writes under the writer lock before switching the manifest."""
+        if len(transactions) == 0:
+            return Err(failure("format", "transaction", "an empty group has no selected view"))
+        transaction_id = transactions[0].id
+        root = self.root
+        if transactions[0].root.placement != root.placement or transactions[0].root.value != root.value:
+            return Err(failure("format", "transaction", "a group needs the publication's store"))
+        mut selected_view = transactions[0].view
+        if execution_view != "":
+            selected_view = execution_view
+        latest = self.open(selected_view)?
+        staged = root.joinpath("staging").joinpath(transaction_id)
+        if len(transactions) == 1 and transactions[0].fork != "":
+            if execution_view != "":
+                return Err(failure("format", "transaction", "a fork does not select an execution view"))
+            return publish_fork(root, latest, transactions[0], staged).map((view) => Publication(snapshot=view))
+        # 1. Duplicate views are combined before their preconditions are checked.
+        mut writes: Dict[str, list[Write]] = {}
+        mut compared: Dict[str, str] = {}
+        for transaction in transactions:
+            if (
+                transaction.root.placement != root.placement
+                or transaction.root.value != root.value
+                or transaction.fork != ""
+            ):
+                return Err(failure("format", "transaction", "a group needs one store and no forks"))
+            check_view_key(transaction.view)?
+            if transaction.view not in writes:
+                writes[transaction.view] = []
+            writes[transaction.view].extend(transaction.writes)
+            if let Some(revision) = transaction.compared:
+                compared[transaction.view] = revision
+        mut changed: Dict[str, tuple[Snapshot, list[Write]]] = {}
+        for view in sorted([name for name in writes.keys()]):
+            current = match view == selected_view:
+                true => latest
+                false => self.open(view)?
+            base_moved = view in compared and compared[view] != current.index
+            if require_unchanged and base_moved:
+                return Err(revision_conflict(view))
+            remaining = pending_writes(current, writes[view])?
+            if len(remaining) > 0:
+                if base_moved:
+                    return Err(revision_conflict(view))
+                changed[view] = (current, remaining)
+        if len(changed) == 0:
+            return pinned_publication(latest, execution_view)
+
+        ensure_directory(staged)?
+        publication_boundary("staging-created")
+        # 2. Stage every view before switching the manifest. Pack all new index pages into one file.
+        writer = PageWriter()
+        mut staged_roots: Dict[str, str] = {}
+        for name in sorted([view for view in changed.keys()]):
+            directory = staged.joinpath(hexlify(sha256.digest(name.encode("utf-8"))))
+            change = changed[name]
+            current, remaining = change
+            staged_roots[name] = stage_view(root, current, remaining, directory, writer)?
+        installing = begin_work()
+        pages = staged.joinpath("pages")
+        ensure_directory(page_directory(root))?
+        pack = install_pack(root, writer, pages).map_err(index_failure)?
+        sync_pages(root)?
+        record_work(Operation.StorePagesStage, pages.value, installing)
+        publication_boundary("pages-installed")
+        mut views = latest.views.as_ref().clone()
+        for name in sorted([view for view in staged_roots.keys()]):
+            views = with_view(views, name, installed_reference(staged_roots[name], pack))
+        published = publish_switch(root, latest, views, transaction_id, execution_view)?
+        remove_tree(staged)
+        return Ok(published)
+
+
 pub def commit_group(transactions: list[Transaction]) -> Result[Snapshot, StoreError]:
     """Publish all requested views in one durable generation without an execution pin."""
     return publish_group(transactions, "").map((published) => published.snapshot)
@@ -864,82 +993,11 @@ pub def commit_pinned(transactions: list[Transaction], view: str) -> Result[Publ
 def publish_group(
     transactions: list[Transaction], execution_view: str, require_unchanged: bool = False
 ) -> Result[Publication, StoreError]:
-    """Validate and stage all writes under one lock before switching the manifest."""
+    """Enter the same publication order for a group that needs no caller reconciliation."""
     if len(transactions) == 0:
         return Err(failure("format", "transaction", "an empty group has no selected view"))
-    transaction_id = transactions[0].id
-    root = transactions[0].root
-    ensure_directory(root.joinpath("locks"))?
-    locking = begin_work()
-    held = root.joinpath("locks/publication").store_lock_exclusive().map_err((error) => io_failure(root, error))?
-    record_work(Operation.StoreLock, root.value, locking)
-    mut selected_view = transactions[0].view
-    if execution_view != "":
-        selected_view = execution_view
-    mut admission = SnapshotAdmission.for_store(root)
-    latest = admission.open(selected_view)?
-    staged = root.joinpath("staging").joinpath(transaction_id)
-    if len(transactions) == 1 and transactions[0].fork != "":
-        if execution_view != "":
-            return Err(failure("format", "transaction", "a fork does not select an execution view"))
-        return publish_fork(root, latest, transactions[0], staged).map((view) => Publication(snapshot=view))
-    # 1. Duplicate views are combined before their preconditions are checked.
-    mut writes: Dict[str, list[Write]] = {}
-    mut compared: Dict[str, str] = {}
-    for transaction in transactions:
-        if (
-            transaction.root.placement != root.placement
-            or transaction.root.value != root.value
-            or transaction.fork != ""
-        ):
-            return Err(failure("format", "transaction", "a group needs one store and no forks"))
-        check_view_key(transaction.view)?
-        if transaction.view not in writes:
-            writes[transaction.view] = []
-        writes[transaction.view].extend(transaction.writes)
-        if let Some(revision) = transaction.compared:
-            compared[transaction.view] = revision
-    mut changed: Dict[str, tuple[Snapshot, list[Write]]] = {}
-    for view in sorted([name for name in writes.keys()]):
-        current = match view == selected_view:
-            true => latest
-            false => admission.open(view)?
-        base_moved = view in compared and compared[view] != current.index
-        if require_unchanged and base_moved:
-            return Err(revision_conflict(view))
-        remaining = pending_writes(current, writes[view])?
-        if len(remaining) > 0:
-            if base_moved:
-                return Err(revision_conflict(view))
-            changed[view] = (current, remaining)
-    if len(changed) == 0:
-        return pinned_publication(latest, execution_view)
-
-    ensure_directory(staged)?
-    publication_boundary("staging-created")
-    # 2. The old manifest remains selected until all views have been staged. Every view's new index pages go into one
-    # pack, so the request installs one index file however many leaves its keys reach.
-    writer = PageWriter()
-    mut staged_roots: Dict[str, str] = {}
-    for name in sorted([view for view in changed.keys()]):
-        directory = staged.joinpath(hexlify(sha256.digest(name.encode("utf-8"))))
-        change = changed[name]
-        current, remaining = change
-        staged_roots[name] = stage_view(root, current, remaining, directory, writer)?
-    installing = begin_work()
-    pages = staged.joinpath("pages")
-    ensure_directory(page_directory(root))?
-    pack = install_pack(root, writer, pages).map_err(index_failure)?
-    sync_pages(root)?
-    record_work(Operation.StorePagesStage, pages.value, installing)
-    publication_boundary("pages-installed")
-    mut views = latest.views.as_ref().clone()
-    for name in sorted([view for view in staged_roots.keys()]):
-        views = with_view(views, name, installed_reference(staged_roots[name], pack))
-    # 3. One switch is the only visibility and durability boundary for the entire request.
-    published = publish_switch(root, latest, views, transaction_id, execution_view)?
-    remove_tree(staged)
-    return Ok(published)
+    mut order = PublicationOrder.acquire(SnapshotAdmission.for_store(transactions[0].root))?
+    return order.commit(transactions, execution_view, require_unchanged)
 
 
 def revision_conflict(view: str) -> StoreError:
@@ -1000,63 +1058,6 @@ def with_view(views: Borrowed[list[ViewRoot]], view: str, index: str) -> list[Vi
         by_name[entry.view] = entry.root
     by_name[view] = index
     return [ViewRoot(view=name, root=by_name[name]) for name in sorted([name for name in by_name.keys()])]
-
-
-def pending_writes(latest: Snapshot, writes: list[Write]) -> Result[list[Write], StoreError]:
-    """
-    The writes not already committed in `latest`, after checking each one's precondition.
-
-    The index is searched once for every written key; a damaged page falls back to one lookup per key, so each write
-    meets its own key's damage as its precondition says.
-    """
-    mut located: Dict[str, Location] = {}
-    match index_entries_for_keys(latest.root, latest.index, [write.key for write in writes]):
-        Err(_) => return pending_each(latest, writes)
-        Ok(found) =>
-            for entry in found:
-                match entry.location:
-                    Some(location) => located[entry.key] = location
-                    None => pass
-    mut remaining: list[Write] = []
-    for write in writes:
-        mut found: Result[Lookup, StoreError] = Ok(Lookup.Absent)
-        if write.key in located:
-            found = read_frame(latest.root, write.key, located[write.key])
-        if kept(write, found)?:
-            remaining.append(write)
-    return Ok(remaining)
-
-
-def pending_each(latest: Snapshot, writes: list[Write]) -> Result[list[Write], StoreError]:
-    """The writes not already committed in `latest`, each key looked up on its own."""
-    mut remaining: list[Write] = []
-    for write in writes:
-        if kept(write, lookup(latest, write.key))?:
-            remaining.append(write)
-    return Ok(remaining)
-
-
-def kept(write: Borrowed[Write], found: Result[Lookup, StoreError]) -> Result[bool, StoreError]:
-    """Whether `write` stays pending given its key's lookup, refusing it when its precondition no longer holds."""
-    match found:
-        Err(error) =>
-            if write.expect not in [EXPECT_ABSENT_OR_DAMAGED, EXPECT_REPAIR] or error.kind != "integrity":
-                return Err(error)
-            return Ok(true)
-        Ok(outcome) => return needed(write, outcome)
-
-
-def needed(write: Borrowed[Write], found: Lookup) -> Result[bool, StoreError]:
-    """Whether `write` changes what is committed, refusing it when its precondition no longer holds."""
-    match found:
-        Lookup.Found(value) =>
-            if write.kind == KIND_VALUE and value.len() == len(write.value) and value.0.as_bytes().starts_with(write.value.as_slice()):
-                return Ok(false)
-            if write.expect not in [EXPECT_ANY, EXPECT_REPAIR]:
-                return Err(failure("conflict", write.key, "another value was committed under this key"))
-            return Ok(true)
-        Lookup.Deleted => return Ok(write.kind == KIND_VALUE)
-        Lookup.Absent => return Ok(write.kind == KIND_VALUE)
 
 
 pub def install_segment(root: Path, data: bytes, source: Path) -> Result[str, StoreError]:
