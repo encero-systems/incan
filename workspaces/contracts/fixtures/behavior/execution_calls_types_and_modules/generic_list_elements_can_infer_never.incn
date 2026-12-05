@@ -1,0 +1,17 @@
+# behavior: a generic list can infer a Never element type from a witness (#3987)
+# expect-stdout:
+#   first
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+def build[T](witness: () -> T) -> list[T]:
+    """Call the witness to produce the specialized payload."""
+    return [witness()]
+
+def main() -> None:
+    """Exit before the first list element can be stored."""
+    println("first")
+    _item = build(() => exit(3))
+    println("after")

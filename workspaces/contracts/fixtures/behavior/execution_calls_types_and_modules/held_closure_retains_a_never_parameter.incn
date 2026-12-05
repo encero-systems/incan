@@ -1,0 +1,19 @@
+# behavior: a closure held in a name can have an inferred Never parameter (#3987)
+# expect-stdout:
+#   first
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+def hold[T](witness: () -> T) -> (T) -> int:
+    """Use the witness type to bind a closure with that input type."""
+    held: (T) -> int = (value) => 7
+    return held
+
+def main() -> None:
+    """Hold a closure with an uninhabited input and exit while supplying it."""
+    held = hold(() => exit(9))
+    println("first")
+    value = held(exit(3))
+    println(value)

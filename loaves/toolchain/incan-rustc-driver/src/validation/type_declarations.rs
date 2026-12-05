@@ -68,13 +68,14 @@ pub(super) fn hashable_enum(plan: &Plan, index: i64) -> bool {
             .all(|field| hashable_payload(plan, &scalar(field), index))
 }
 
-/// Whether a carrier payload hashes: a nonfloating scalar or text, a tuple of those, or a hashable model or an
-/// earlier hashable enum.
+/// Admit hashing for uninhabited payloads, supported scalars or text, tuples of those, and nominal carriers with
+/// hash authority.
 pub(super) fn hashable_payload(plan: &Plan, ty: &Scalar, carrier: i64) -> bool {
     match ty {
         Scalar::Int
         | Scalar::Bool
         | Scalar::Unit
+        | Scalar::Never
         | Scalar::U8
         | Scalar::String
         | Scalar::Decimal

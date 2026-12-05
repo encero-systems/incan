@@ -214,6 +214,7 @@ fn guard_owned_leaf(
         | ListLeaf::Numeric(_)
         | ListLeaf::USize
         | ListLeaf::Unit
+        | ListLeaf::Never
         | ListLeaf::Decimal
         | ListLeaf::FrozenStr
         | ListLeaf::FrozenBytes
