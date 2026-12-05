@@ -1,0 +1,20 @@
+# behavior: a Rust downcast returns a borrowed payload whose value is distinct from its declared source (#2947)
+# expect-stdout:
+
+from rust::std::any import Any
+from rust::std::boxed import Box
+
+
+model Original:
+    pub detail: str
+
+
+def original[E](payload: Borrowed[Any]) -> Option[Borrowed[E]] from payload:
+    return payload.downcast_ref[E]()
+
+
+def main() -> None:
+    retained: Box[Any] = Box.new(Original(detail="kept"))
+    match original[Original](retained.as_ref()):
+        Some(value) => assert value.detail == "kept"
+        None => assert false

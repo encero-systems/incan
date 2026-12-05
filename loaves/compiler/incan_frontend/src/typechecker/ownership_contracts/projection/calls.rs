@@ -18,6 +18,8 @@ pub(crate) enum CheckedInputSource {
     },
     /// A stored aggregate owns its carrier while retaining a checked loan to one borrowed component.
     CarriedLocal,
+    /// The native call materializes the reference while the source graph tracks the storage it borrows.
+    NativeReference(HirSourceSpan),
     /// The source graph owns the temporary's expression and invocation ancestry.
     Temporary,
 }
@@ -73,7 +75,11 @@ impl<'a> CheckedInputBody<'a> {
             .ok_or("explicit invocation has no checked parameters")?;
         let mut arguments = Vec::with_capacity(invocation.arguments.len());
         for argument in &invocation.arguments {
-            let source = argument.source.as_ref().map(project_source).transpose()?;
+            let source = if let Some(producer) = self.native_reference_argument(argument) {
+                Some(CheckedInputSource::NativeReference(producer))
+            } else {
+                argument.source.as_ref().map(project_source).transpose()?
+            };
             arguments.push(CheckedInputArgument {
                 span: argument.span,
                 slot: argument.slot,
@@ -112,6 +118,23 @@ impl<'a> CheckedInputBody<'a> {
             declaration_order: call.kind != super::super::InputCallKind::Indirect && call.receiver.is_none(),
             indirect: call.kind == super::super::InputCallKind::Indirect,
         })
+    }
+
+    /// Authenticate a native reference produced inside this argument. Its reborrow must descend from the
+    /// selected call's retained result loan, while the parent place remains the authority for conflicts.
+    fn native_reference_argument(&self, argument: &flow::InvocationArgument) -> Option<HirSourceSpan> {
+        let loan = self.graph.loans.get(argument.loan?.0)?;
+        let result = self.graph.loans.get(loan.parent?.0)?;
+        let span = result.span;
+        if span.start < argument.span.start || span.end > argument.span.end || loan.source != result.source {
+            return None;
+        }
+        let call = self.facts.rust.checked_calls.get(&span)?;
+        matches!(
+            call.return_type,
+            crate::symbols::ResolvedType::Ref(_) | crate::symbols::ResolvedType::RefMut(_)
+        )
+        .then_some(span)
     }
 }
 
@@ -168,6 +191,14 @@ impl TypeCheckInfo {
             view.source.fields.clone(),
             view.carried?,
         ))
+    }
+
+    /// Select a builtin carrier's payload regardless of whether that payload names the substituted place
+    /// or stores a returned reference.
+    pub(super) fn selected_builtin_carrier_payload(&self, span: HirSourceSpan) -> Option<usize> {
+        let view = self.selected_returned_view(span)?;
+        view.carried
+            .or_else(|| crate::ownership_metadata::builtin_carrier_payload(self.expr_type(span)?, view.component))
     }
 
     /// The returned view stored inside a user-defined or nested aggregate, including its complete result component.
