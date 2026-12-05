@@ -10,6 +10,7 @@ from pub::internal_models.crumb_rows import ModelField, model_description, requi
 from pub::internal_models.records import RecordKey
 from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, text
 from bakery_records import Fact
+from compiler_graph_records import InputReaders
 from compiler_refusals import PreparedWarnings
 from engine_lowering_evidence import LoweringWork
 from graph_read_demands import GraphDemand
@@ -254,6 +255,8 @@ pub model ProgramOutcome:
     pub graph_base: Option[Snapshot] = None
     pub changed_records: list[RecordKey] = []
     pub kept_bodies: list[str] = []
+    # The direct readers selected during production, reusable while the shared graph stays at that revision.
+    pub graph_readers: list[InputReaders] = []
     # Publications that found the shared graph view moved, the evaluations validated against it then, and the times
     # the request ran again because one of them read a record that no longer held.
     pub graph_view_moves: int = 0

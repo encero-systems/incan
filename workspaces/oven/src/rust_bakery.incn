@@ -62,7 +62,7 @@ pub def view_prior_evidence(
             if len(fact.files) != 2 or not program or not scan:
                 return Err(f"bakery {identity[:12]}: invalid binary evidence members for {name}")
             view(store, fact, scan_name, evidence)?
-        None => view_directory(store, fact, directory)?
+        None => _ = view_directory(store, fact, directory)?
     trace(f"bakery {identity[:12]}: viewed prior evidence of {name}")
     return Ok(None)
 

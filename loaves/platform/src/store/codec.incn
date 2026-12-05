@@ -12,6 +12,11 @@ const ENTRY_BYTES: int = 88
 const HEADER_BYTES: int = 16
 pub const KIND_VALUE: int = 0
 pub const KIND_TOMBSTONE: int = 1
+# Preconditions carried by a staged write.
+pub const EXPECT_ANY: int = 0
+pub const EXPECT_ABSENT: int = 1
+pub const EXPECT_ABSENT_OR_DAMAGED: int = 2
+pub const EXPECT_REPAIR: int = 3
 
 
 pub model Write:

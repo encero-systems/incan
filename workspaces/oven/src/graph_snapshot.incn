@@ -3,7 +3,7 @@
 from files import json_text
 from std.fs import Path
 from std.json import JsonValue
-from graph_cache import GraphUnit, save_observations, tree_inputs
+from graph_cache import GraphUnit, save_observations, tree_inputs, hold_graph_views
 from observation import Ledger, SETTLE_SECONDS, load_ledger
 from unit_freshness import fingerprint
 
@@ -57,6 +57,7 @@ def snapshot_parts(units: list[GraphUnit], root: str) -> Result[list[str], str]:
     3. Include current source observations for every distinct source root.
     4. Save artifact observations and return the sorted hash inputs.
     """
+    held = hold_graph_views(units)?
     # 1. Different homes can reuse artifact digests without writing into dependencies or toolchain artifacts.
     mut ledger = artifact_observations(root)
     # 2. Exported artifacts and their anchors identify the represented graph facts.

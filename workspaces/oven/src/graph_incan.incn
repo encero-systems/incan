@@ -4,6 +4,8 @@ from rust::incan_loaf_names import artifact_stem
 from rust::std::process import id
 from std.encoding.hex import hexlify
 from std.fs import Path
+from view_lock import write_project_view_lock
+from rust::std::mem import drop
 from std.hash import sha256
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
@@ -31,6 +33,7 @@ from unit_freshness import (
     vocabulary_facts,
 )
 from bakery_views import read_view
+from observation import observe
 from unit_compiler import crate_name, run_compiler, write_unit
 from toolchain import NativeCrate, Toolchain
 from unit import UnitDescription, UnitLoaf, describe
@@ -265,7 +268,7 @@ def checked_vocabulary_projection(directory: Path) -> Result[Option[JsonValue], 
 pub def published_library_graph(ready: UnitDescription, toolchain: Toolchain, directory: Path) -> Result[i32, str]:
     """Export a built library's checked graph and publish it beside the native library in `directory`."""
     graph = inspect_prepared(ready, toolchain)?
-    if not publish_prepared_graph(ready, toolchain, directory, graph)?:
+    if publish_prepared_graph(ready, toolchain, directory, graph)? is None:
         return Err(f"{ready.package}: native publication changed while exporting its graph; retry the build")
     return Ok(0)
 
@@ -275,11 +278,16 @@ pub def publish_prepared_graph(
     toolchain: Toolchain,
     directory: Path,
     cached: Path,
-) -> Result[bool, str]:
+) -> Result[Option[str], str]:
     """Publish a checked export beside an exact bakery view or direct-release publication, with an independent proof."""
     if is_unchecked(cached):
         return Err(f"{ready.package}: cannot publish an unchecked graph")
     key = unit_key(ready, toolchain)?
+    package = ready.package
+    if unit_key(ready, toolchain)?.replayed() != key.replayed():
+        return Err(f"{package}: inputs changed while exporting its graph; retry the build")
+    drop(ready)
+    held = write_project_view_lock(directory)?
     marker = read_view(directory)?
     release = directory.joinpath(".oven-inputs.sha256")
     mut current_native = false
@@ -287,20 +295,17 @@ pub def publish_prepared_graph(
         Some(selection) => current_native = selection.identity == key.digest
         None =>
             if release.is_file():
-                current_native = staleness(artifact_files(directory, ready.package)?, release, key)? == ""
+                current_native = staleness(artifact_files(directory, package)?, release, key)? == ""
     if not current_native:
-        return Ok(false)
-    graph = directory.joinpath(f"{artifact_stem(ready.package)}.incngraph")
+        return Ok(None)
+    graph = directory.joinpath(f"{artifact_stem(package)}.incngraph")
     stamp = directory.joinpath(".oven-codegraph.sha256")
     # The graph names source positions and text, so it is current only for the exact authored bytes.
     exported = replay_key(key)
-    if staleness([graph], stamp, exported)? == "":
-        return Ok(true)
-    if unit_key(ready, toolchain)?.replayed() != key.replayed():
-        return Err(f"{ready.package}: inputs changed while exporting its graph; retry the build")
-    publish_binary(graph, read_bytes(cached)?)?
-    record(stamp, exported, [graph])?
-    return Ok(true)
+    if staleness([graph], stamp, exported)? != "":
+        publish_binary(graph, read_bytes(cached)?)?
+        record(stamp, exported, [graph])?
+    return Ok(Some(observe(graph)?.stamp))
 
 
 pub def prepared_unit(
