@@ -3,8 +3,10 @@
 use super::{
     AdmittedDeclaration, BTreeMap, BTreeSet, Body, BodyIrModule, CanonicalSymbolId, CompilerNodeId, CoverageReason,
     DeclarationCoverage, EXECUTABLE_REPRESENTATION_VERSION, ExecutableDeclaration, ExecutableRepresentationError,
-    SurfaceIndex, append_trait_fields, linked_layout_codec, publication,
+    PublicationSource, PublishedSource, SurfaceIndex, append_trait_fields, linked_layout_codec, publication,
+    source_locations,
 };
+use crate::{HirSourceSpan, canonical_module_identity};
 
 /// Build public coverage and its deterministic execution closure from one declaring compilation.
 ///
@@ -38,12 +40,27 @@ pub struct PreparedSurface {
     pub bytes: Vec<u8>,
     /// One native binding per selected static or decorated replacement, in canonical order.
     pub linked_statics: BTreeMap<CanonicalSymbolId, crate::body_ir::LinkedStaticAccessors>,
+    /// Public declarations the publisher could not cover, with the original failing form when known.
+    pub uncovered: Vec<PublicationRefusal>,
+}
+
+/// One public declaration's recorded coverage reason and its producer-side diagnostic position.
+pub struct PublicationRefusal {
+    /// Public declaration that was left uncovered.
+    pub identity: CanonicalSymbolId,
+    /// Recorded reason exposed by the executable index.
+    pub reason: CoverageReason,
+    /// Earliest retained source form responsible for the refusal.
+    pub span: HirSourceSpan,
+    /// Checked description of the form when Body IR retained one.
+    pub form: Option<String>,
 }
 
 /// One checked executable surface before its producer's native plan has selected its compiled layouts.
 pub struct SurfaceFragments {
     admitted: BTreeMap<CanonicalSymbolId, AdmittedDeclaration>,
     declarations: BTreeMap<CanonicalSymbolId, DeclarationCoverage>,
+    refusal_sites: BTreeMap<CanonicalSymbolId, (HirSourceSpan, Option<String>)>,
     /// The statics the plan must define before the fragments may be published.
     pub linked_statics: BTreeMap<CanonicalSymbolId, crate::body_ir::LinkedStaticAccessors>,
 }
@@ -56,18 +73,22 @@ impl SurfaceFragments {
         package_version: &str,
         public: &BTreeSet<CanonicalSymbolId>,
         linked_layout: Option<LinkedLayoutProducer<'_>>,
+        sources: &BTreeMap<&str, PublicationSource<'_>>,
     ) -> Result<PreparedSurface, ExecutableRepresentationError> {
-        let bytes = encode_surface(
+        let (bytes, uncovered) = encode_surface(
             library,
             package_version,
             public,
             self.admitted,
             self.declarations,
             linked_layout,
+            sources,
+            self.refusal_sites,
         )?;
         Ok(PreparedSurface {
             bytes,
             linked_statics: self.linked_statics,
+            uncovered,
         })
     }
 }
@@ -89,6 +110,7 @@ pub fn prepare_surface(
         package_version,
         public,
         linked_layout,
+        &BTreeMap::new(),
     )
 }
 
@@ -102,7 +124,15 @@ pub fn prepare_surface_fragments(
 ) -> Result<SurfaceFragments, ExecutableRepresentationError> {
     let candidates = checked_candidates(modules, library, public);
     let mut declarations = uncovered_owned_declarations(library, &candidates);
-    let mut admitted = project_declarations(modules, library, &candidates, unrepresentable, &mut declarations)?;
+    let mut refusal_sites = BTreeMap::new();
+    let mut admitted = project_declarations(
+        modules,
+        library,
+        &candidates,
+        unrepresentable,
+        &mut declarations,
+        &mut refusal_sites,
+    )?;
     record_trait_slots(&admitted, &mut declarations);
     record_type_context_members(&admitted, &mut declarations);
     retain_only_satisfiable(library, &mut admitted, &mut declarations);
@@ -129,6 +159,7 @@ pub fn prepare_surface_fragments(
     Ok(SurfaceFragments {
         admitted,
         declarations,
+        refusal_sites,
         linked_statics,
     })
 }
@@ -211,7 +242,7 @@ pub(super) fn retain_reachable(
     declarations.retain(|identity, _| public.contains(identity) || reached.contains(identity));
 }
 
-/// Start every eligible identity this package declares at uncovered before dependency and reachability checks.
+/// Start eligible identities at uncovered unless the check describes a compiler-provided Rust carrier.
 ///
 /// An identity no later phase reaches keeps this answer, which is the safe direction: a consumer refuses a
 /// declaration this package could not publish, rather than attempting one whose payload was never written. Later
@@ -227,7 +258,11 @@ pub(super) fn uncovered_owned_declarations(
         .map(|identity| {
             (
                 identity.clone(),
-                DeclarationCoverage::Uncovered(CoverageReason::NoExecutableDeclaration),
+                if identity.kind == crate::SemanticSourceTargetKind::Rusttype {
+                    DeclarationCoverage::CompilerProvided
+                } else {
+                    DeclarationCoverage::Uncovered(CoverageReason::NoExecutableDeclaration)
+                },
             )
         })
         .collect()
@@ -249,6 +284,7 @@ pub(super) fn project_declarations(
     public: &BTreeSet<CanonicalSymbolId>,
     unrepresentable: &BTreeSet<CanonicalSymbolId>,
     declarations: &mut BTreeMap<CanonicalSymbolId, DeclarationCoverage>,
+    refusal_sites: &mut BTreeMap<CanonicalSymbolId, (HirSourceSpan, Option<String>)>,
 ) -> Result<BTreeMap<CanonicalSymbolId, AdmittedDeclaration>, ExecutableRepresentationError> {
     let mut admitted = BTreeMap::new();
     let native_callables = modules
@@ -322,12 +358,18 @@ pub(super) fn project_declarations(
             }
             // A compiled implementation publishes its declaration independently; a consumer-instantiated body must
             // retain the full executable closure and its ordinary refusal vocabulary.
+            let mut location = None;
+            let mut form = None;
             let projected = if publishes_compiled_frame(module, body) {
                 publication::project_compiled_frame(body, module, library, public)
             } else if unrepresentable.contains(identity) {
+                if let Some((description, span)) = body.first_representation_gap_at() {
+                    location = Some(span);
+                    form = Some(description.to_owned());
+                }
                 Err(CoverageReason::UnsupportedConstruct)
             } else {
-                publication::project_callable(body, module, library, public, &native_callables)
+                publication::project_callable(body, module, library, public, &native_callables, &mut location)
             };
             match projected {
                 Ok((declaration, requirements)) => {
@@ -341,6 +383,7 @@ pub(super) fn project_declarations(
                 }
                 Err(reason) => {
                     declarations.insert(identity.clone(), DeclarationCoverage::Uncovered(reason));
+                    refusal_sites.insert(identity.clone(), (location.unwrap_or(body.span), form));
                 }
             }
         }
@@ -606,11 +649,15 @@ pub(super) fn retain_only_satisfiable(
         let rejected = admitted
             .iter()
             .filter(|(_, entry)| {
-                entry
-                    .requirements
-                    .iter()
-                    .any(|required| owned_by(required, library) && !admitted.contains_key(required)
-                        && !matches!(declarations.get(required), Some(DeclarationCoverage::TypeContext { owner }) if admitted.contains_key(owner)))
+                entry.requirements.iter().any(|required| {
+                    owned_by(required, library)
+                        && !admitted.contains_key(required)
+                        && match declarations.get(required) {
+                            Some(DeclarationCoverage::CompilerProvided) => false,
+                            Some(DeclarationCoverage::TypeContext { owner }) => !admitted.contains_key(owner),
+                            _ => true,
+                        }
+                })
             })
             .map(|(identity, _)| identity.clone())
             .collect::<Vec<_>>();
@@ -657,9 +704,11 @@ pub(super) fn record_type_context_members(
         let members: Vec<&CanonicalSymbolId> = match &entry.declaration {
             ExecutableDeclaration::Nominal(value)
             | ExecutableDeclaration::NominalWithTraits(value, _)
-            | ExecutableDeclaration::NominalWithCallables { nominal: value, .. } => {
-                value.field_identities.iter().collect()
-            }
+            | ExecutableDeclaration::NominalWithCallables { nominal: value, .. } => value
+                .field_identities
+                .iter()
+                .chain(value.validated_constructor.iter().map(|contract| &contract.constructor))
+                .collect(),
             ExecutableDeclaration::FieldlessEnum(value) => {
                 value.variants.iter().map(|variant| &variant.canonical).collect()
             }
@@ -690,7 +739,7 @@ pub(super) fn record_type_context_members(
     }
 }
 
-/// Abstract public trait slots execute through their declaring trait and its concrete implementation records.
+/// Record how checked trait slots execute when they have no separately admitted fragment.
 pub(super) fn record_trait_slots(
     admitted: &BTreeMap<CanonicalSymbolId, AdmittedDeclaration>,
     declarations: &mut BTreeMap<CanonicalSymbolId, DeclarationCoverage>,
@@ -699,42 +748,71 @@ pub(super) fn record_trait_slots(
         if !matches!(entry.declaration, ExecutableDeclaration::Trait(_)) {
             continue;
         }
+        let compiler_iterator = is_standard_iterator(identity);
         for (member, coverage) in declarations.iter_mut() {
             if member.kind == crate::SemanticSourceTargetKind::Method
                 && member.origin == identity.origin
                 && member.declaration_span.start >= identity.declaration_span.start
                 && member.declaration_span.end <= identity.declaration_span.end
                 && !admitted.contains_key(member)
-                && matches!(
-                    coverage,
-                    DeclarationCoverage::Uncovered(CoverageReason::NoExecutableDeclaration)
-                )
             {
-                *coverage = DeclarationCoverage::TypeContext {
-                    owner: identity.clone(),
-                };
+                if compiler_iterator
+                    && incan_lang::lang::surface::methods::iterator_methods::from_str(&member.declaration_name)
+                        .is_some()
+                {
+                    *coverage = DeclarationCoverage::CompilerProvided;
+                } else if coverage.refusal_reason() == Some(CoverageReason::NoExecutableDeclaration) {
+                    *coverage = DeclarationCoverage::TypeContext {
+                        owner: identity.clone(),
+                    };
+                }
             }
         }
     }
+}
+
+/// Match the checked trait owner against the same standard Iterator identity used by protocol calls.
+fn is_standard_iterator(identity: &CanonicalSymbolId) -> bool {
+    use incan_lang::lang::traits;
+
+    let iterator = traits::TraitId::Iterator;
+    identity.declaration_name == traits::as_str(iterator)
+        && matches!(identity.origin, crate::SymbolOrigin::Package { .. })
+        && canonical_module_identity(identity).is_some_and(|module| {
+            traits::from_qualified_str(&format!("{module}::{}", identity.declaration_name)) == Some(iterator)
+        })
 }
 
 /// Encode the admitted fragments and the index that addresses them into the framed wire form.
 ///
 /// The frame is version, then index length, then index, then payload. A consumer reads the version before anything
 /// else, so it can refuse an interpretation it does not support without having to parse the rest.
-pub(super) fn encode_surface(
+#[allow(clippy::too_many_arguments)]
+fn encode_surface(
     library: &str,
     package_version: &str,
     public: &BTreeSet<CanonicalSymbolId>,
     admitted: BTreeMap<CanonicalSymbolId, AdmittedDeclaration>,
     mut declarations: BTreeMap<CanonicalSymbolId, DeclarationCoverage>,
     linked_layout: Option<LinkedLayoutProducer<'_>>,
-) -> Result<Vec<u8>, ExecutableRepresentationError> {
+    sources: &BTreeMap<&str, PublicationSource<'_>>,
+    mut refusal_sites: BTreeMap<CanonicalSymbolId, (HirSourceSpan, Option<String>)>,
+) -> Result<(Vec<u8>, Vec<PublicationRefusal>), ExecutableRepresentationError> {
     // ---- Payloads: encode in canonical order across public and implementation declarations ----
     let mut payload = Vec::new();
+    let mut line_indexes = BTreeMap::new();
     for (identity, mut entry) in admitted {
         let witness = linked_layout.and_then(|produce| produce(&mut entry.declaration));
         let mut encoded = postcard::to_allocvec(&entry.declaration).map_err(|error| malformed(error.to_string()))?;
+        if let Some(body) = entry.declaration.portable_body()
+            && let Some(owner) = canonical_module_identity(&identity)
+            && let Some((owner, source)) = sources.get_key_value(owner.as_str())
+        {
+            let starts = line_indexes
+                .entry(*owner)
+                .or_insert_with(|| source_locations::line_starts(source.text));
+            PublishedSource::from_index(source.file, starts, body.span).append(&mut encoded)?;
+        }
         if let Some((specialization, version)) = witness {
             linked_layout_codec::append(&mut encoded, &specialization, &version)?;
         }
@@ -756,6 +834,21 @@ pub(super) fn encode_surface(
     let implementation = declarations
         .extract_if(.., |identity, _| !public.contains(identity))
         .collect();
+    let uncovered = declarations
+        .iter()
+        .filter_map(|(identity, coverage)| {
+            let reason = coverage.refusal_reason()?;
+            let (span, form) = refusal_sites
+                .remove(identity)
+                .unwrap_or((identity.declaration_span, None));
+            Some(PublicationRefusal {
+                identity: identity.clone(),
+                reason,
+                span,
+                form,
+            })
+        })
+        .collect();
     let index = SurfaceIndex {
         library: library.to_owned(),
         package_version: package_version.to_owned(),
@@ -773,7 +866,7 @@ pub(super) fn encode_surface(
     );
     bytes.extend(encoded_index);
     bytes.extend(payload);
-    Ok(bytes)
+    Ok((bytes, uncovered))
 }
 
 /// Normalize codec and contract errors without coupling this layer to package filesystem diagnostics.

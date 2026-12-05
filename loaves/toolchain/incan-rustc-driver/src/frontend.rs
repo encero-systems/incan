@@ -12,7 +12,7 @@ use incan_driver::body_ir::{load_loaf_modules, required_loaf_identities};
 use incan_driver::diagnostics::{CliDiagnosticFailure, capture_warning_output};
 use incan_driver::loaf_publication::{
     LoafSurfaceFragments, PublicationFacts, prepare_executable_fragments, prepare_loaf_publication,
-    publish_native_unions, write_loaf,
+    publish_native_unions, report_uncovered_declarations, write_loaf,
 };
 use incan_driver::modules::collect_modules_detailed_with_session;
 use incan_driver::session::{CompilationAnalysis, CompilationSession, RustFactsSetup};
@@ -668,6 +668,33 @@ fn prepare_native_executable_surface(program: &CheckedProgram) -> Result<Option<
         .map(|manifest| prepare_executable_fragments(manifest, &program.modules[program.own..], true))
         .transpose()
         .map_err(|error| error.to_string())
+}
+
+/// Lend each publishing fragment the exact source that the check retained for its module.
+fn publication_sources<'a>(
+    program: &'a CheckedProgram,
+    project_root: &Path,
+) -> BTreeMap<&'a str, incan_semantics_core::executable_representation::PublicationSource<'a>> {
+    use incan_semantics_core::executable_representation::PublicationSource;
+
+    program.modules[program.own..]
+        .iter()
+        .zip(program.files[program.own..].iter().zip(&program.sources[program.own..]))
+        .filter_map(|(module, (file, text))| {
+            let file = Path::new(file);
+            let relative = file
+                .strip_prefix(project_root)
+                .ok()
+                .or_else(|| file.is_relative().then_some(file))?;
+            Some((
+                module.module_id.path(),
+                PublicationSource {
+                    file: relative.to_str()?,
+                    text,
+                },
+            ))
+        })
+        .collect()
 }
 
 /// Preserve ordinary-frame lowering while resolving only the authenticated runtime declarations it selects. A

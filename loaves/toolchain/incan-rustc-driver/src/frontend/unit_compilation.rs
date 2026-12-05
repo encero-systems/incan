@@ -1,11 +1,12 @@
 //! One unit through the native pipeline: check its source, lower its plan, and compile or hand off rustc.
 
 use super::{
-    Arc, BTreeSet, CheckedProgram, Dependencies, LibraryManifest, LoafNativeClosure, NativeAnchors,
+    Arc, BTreeSet, CanonicalSymbolId, CheckedProgram, Dependencies, LibraryManifest, LoafNativeClosure, NativeAnchors,
     NativeUnionDeclaration, Path, PathBuf, PlanAdmissions, PreparedSurface, RefusalReceipt, RuntimePlanRecords,
     UnitCompiled, UnitDescription, UnitKind, callable_products, census_complete, check_compilation_source,
     checked_program, lower_compilation_plan, macro_externs, native_crate_name, parse_dependencies,
-    prepare_loaf_publication, prepare_native_executable_surface, publish_native_unions, reached_names,
+    prepare_loaf_publication, prepare_native_executable_surface, publication_sources, publish_native_unions,
+    reached_names, report_uncovered_declarations,
 };
 
 /// Compile one unit with the invocation's immutable-input retention policy; source checking and native execution
@@ -188,12 +189,16 @@ impl CheckedUnit<'_> {
         let surface = fragments
             .zip(program.manifest.as_ref())
             .map(|(surface, manifest)| {
-                surface
-                    .encode(manifest, true, |identity| {
-                        let name = incan_semantics_core::encode_incan_symbol_identity(identity);
-                        plan.exports.iter().any(|export| export.name == name)
-                    })
-                    .map_err(|error| error.to_string())
+                let sources = publication_sources(program, &self.project_root);
+                let native_export = |identity: &CanonicalSymbolId| {
+                    let name = incan_semantics_core::encode_incan_symbol_identity(identity);
+                    plan.exports.iter().any(|export| export.name == name)
+                };
+                let surface = surface
+                    .encode(manifest, true, native_export, &sources)
+                    .map_err(|error| error.to_string())?;
+                report_uncovered_declarations(manifest, &surface, &sources);
+                Ok::<_, String>(surface)
             })
             .transpose()?;
         self.timing.mark("plan_lowered");

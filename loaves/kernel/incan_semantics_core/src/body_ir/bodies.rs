@@ -369,7 +369,13 @@ impl Body {
     /// statements of a deferred default computation, including closures' own parameters. This is the fact a consumer
     /// of Body IR needs before it commits to a body, and it does not depend on what any one consumer can execute.
     pub fn first_representation_gap(&self) -> Option<&str> {
+        self.first_representation_gap_at().map(|(description, _)| description)
+    }
+
+    /// Identify the rejected form without losing its position inside a deferred or nested computation.
+    pub fn first_representation_gap_at(&self) -> Option<(&str, HirSourceSpan)> {
         self.input_profile_gap()
+            .map(|description| (description, self.span))
             .or_else(|| params_default_representation_gap(&self.params))
             .or_else(|| statements_representation_gap(&self.block.stmts))
     }
@@ -472,31 +478,34 @@ impl Body {
 }
 
 /// Refuse unimplemented explicit input access and any gap inside a parameter's deferred default computation.
-pub(super) fn params_representation_gap(params: &[CallableParam]) -> Option<&str> {
-    if params.iter().any(|param| !param.input_access.is_inferred()) {
-        return Some("explicit input access in a nested callable lacks its own checked body profile");
+fn params_representation_gap(params: &[CallableParam]) -> Option<(&str, HirSourceSpan)> {
+    if let Some(parameter) = params.iter().find(|param| !param.input_access.is_inferred()) {
+        return Some((
+            "explicit input access in a nested callable lacks its own checked body profile",
+            parameter.span,
+        ));
     }
     params_default_representation_gap(params)
 }
 
 /// Deferred default computations retain their own representation obligations even in an admitted parent frame.
-pub(super) fn params_default_representation_gap(params: &[CallableParam]) -> Option<&str> {
+fn params_default_representation_gap(params: &[CallableParam]) -> Option<(&str, HirSourceSpan)> {
     params.iter().find_map(|param| match &param.default {
-        CallableParamDefault::Unsupported { description, .. } => Some(description.as_str()),
+        CallableParamDefault::Unsupported { description, span } => Some((description.as_str(), *span)),
         CallableParamDefault::Source(computation) => statements_representation_gap(&computation.stmts),
         CallableParamDefault::Required | CallableParamDefault::PartialPreset { .. } => None,
     })
 }
 
 /// The first gap in a statement sequence; see [`Body::first_representation_gap`].
-pub(super) fn statements_representation_gap(stmts: &[Statement]) -> Option<&str> {
+fn statements_representation_gap(stmts: &[Statement]) -> Option<(&str, HirSourceSpan)> {
     stmts.iter().find_map(statement_representation_gap)
 }
 
 /// The first gap in one statement, descending into every nested block and rvalue that holds statements.
-pub(super) fn statement_representation_gap(stmt: &Statement) -> Option<&str> {
+fn statement_representation_gap(stmt: &Statement) -> Option<(&str, HirSourceSpan)> {
     match &stmt.kind {
-        StatementKind::Unsupported { description } => Some(description.as_str()),
+        StatementKind::Unsupported { description } => Some((description.as_str(), stmt.span)),
         StatementKind::Assign { rvalue, .. } => rvalue_representation_gap(rvalue),
         StatementKind::If {
             then_block, else_block, ..
@@ -527,7 +536,7 @@ pub(super) fn statement_representation_gap(stmt: &Statement) -> Option<&str> {
 }
 
 /// The first gap inside an rvalue: closure and generator bodies and `match` arms carry their own statements.
-pub(super) fn rvalue_representation_gap(rvalue: &Rvalue) -> Option<&str> {
+fn rvalue_representation_gap(rvalue: &Rvalue) -> Option<(&str, HirSourceSpan)> {
     match rvalue {
         Rvalue::Closure { params, body, .. } => {
             params_representation_gap(params).or_else(|| statements_representation_gap(&body.stmts))

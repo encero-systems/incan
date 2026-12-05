@@ -140,6 +140,7 @@ pub def needed_ranges(roots: list[BodyDemand], surfaces: Dict[str, Surface], fra
                             if link.implementation == link.method:
                                 pending.append(BodyDemand(identity=encode_incan_symbol_identity(link.method)))
                     _ => pass
+            _ => pass  # Compiler-provided declarations have no executable range.
     return Ok((ranges, packages, members))
 
 
