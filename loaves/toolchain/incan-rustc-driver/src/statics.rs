@@ -40,9 +40,8 @@ pub(crate) fn method_name(slot: i64, method: &str) -> String {
     format!("__incan_static_method_{slot}_{method}")
 }
 
-/// Require the selected method's receiver to borrow exactly this cell's carrier, a model or a dictionary (shared, or
-/// exclusively for an insertion), and its result to outlive the storage guard. The same signature controls adapter
-/// declaration and plan validation.
+/// Require an exact guarded cell carrier and a result that outlives the guard. List element writes take the same
+/// exclusive guard as dictionary insertions and model writes.
 pub(crate) fn method_target<'plan>(plan: &'plan Plan, slot: i64, name: &str) -> Result<&'plan Function, PlanError> {
     let cell = cell(plan, slot)?;
     let method = plan
@@ -57,6 +56,7 @@ pub(crate) fn method_target<'plan>(plan: &'plan Plan, slot: i64, name: &str) -> 
     let carrier = match &receiver.ty {
         PlanType::ModelRef(owner, name) | PlanType::ModelMutRef(owner, name) => PlanType::Model(*owner, name.clone()),
         PlanType::DictRef(key, value) | PlanType::DictMutRef(key, value) => PlanType::Dict(key.clone(), value.clone()),
+        PlanType::ListMutRef(leaf, depth) => PlanType::List(leaf.clone(), *depth),
         _ => {
             return Err(PlanError::Invalid {
                 function: method.name.clone(),
@@ -293,7 +293,9 @@ pub(crate) fn linked_method_target<'plan>(
         .ok_or_else(|| PlanError::UnknownCallee(method.into()))?;
     let matching_guard = match function.parameters.first().map(|parameter| &parameter.ty) {
         Some(PlanType::ModelRef(..) | PlanType::DictRef(..)) => operation.starts_with("with_ref_"),
-        Some(PlanType::ModelMutRef(..) | PlanType::DictMutRef(..)) => operation.starts_with("with_mut_"),
+        Some(PlanType::ModelMutRef(..) | PlanType::DictMutRef(..) | PlanType::ListMutRef(..)) => {
+            operation.starts_with("with_mut_")
+        }
         _ => false,
     };
     if !matching_guard || !result_outlives_guard(plan, function, None) {
@@ -424,7 +426,10 @@ fn guarded_method_item(slot: i64, method: &Function, span: Span) -> Result<Box<a
         .parameters
         .first()
         .ok_or_else(|| PlanError::UnknownCallee(method.name.clone()))?;
-    let mutable = matches!(receiver.ty, PlanType::ModelMutRef(..) | PlanType::DictMutRef(..));
+    let mutable = matches!(
+        receiver.ty,
+        PlanType::ModelMutRef(..) | PlanType::DictMutRef(..) | PlanType::ListMutRef(..)
+    );
     let names = method
         .parameters
         .iter()

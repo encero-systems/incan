@@ -784,6 +784,22 @@ pub fn indexed_assignment_at(
         _ => element_plan_operand(builder, assigned, &element, span)?,
     };
     let subscript = list_index_operand(builder, destination, destination.projection.len() - 1, span)?;
+    set_list_element(builder, receiver, subscript, argument, span)
+}
+
+/// Replace one evaluated element through the shared native list mutation operation.
+pub fn set_list_element(
+    builder: &mut Builder,
+    receiver: Place,
+    subscript: Operand,
+    argument: Operand,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    let (leaf, depth) = require_list_shape(
+        &place_type(&builder.locals, &receiver),
+        "unsupported Body IR indexed assignment on non-list",
+    )?;
+    let element = list_element(&leaf, depth);
     let reference = list_borrow(builder, receiver, true, span)?;
     let unit = temporary(builder, PlanType::Unit, span);
     list_call(

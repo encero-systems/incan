@@ -477,6 +477,7 @@ pub(super) fn subject(
             binding: positional_binding(1),
             canonical: Some(identity),
             receiver_type: Some(ty.clone()),
+            trait_arguments: None,
         })),
         vec![bir::ArgumentElement::One(bir::Operand::Constant(bir::Constant::Str(
             qualified,

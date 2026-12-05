@@ -1,0 +1,9 @@
+[project]
+name = "associated_trait_calls"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+tags = { path = "deps/tags" }
