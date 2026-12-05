@@ -386,10 +386,13 @@ impl TypeChecker {
             .iter()
             .map(|arg| substitute_resolved_type(arg, bindings))
             .collect::<Vec<_>>();
-        let params_match = params
-            .iter()
-            .zip(&expected[..arity])
-            .all(|(actual, expected)| self.types_compatible(&actual.ty, expected));
+        let params_match = params.iter().zip(&expected[..arity]).all(|(actual, expected)| {
+            if self.function_input_mode(&actual.ty).is_some() || self.function_input_mode(expected).is_some() {
+                self.callable_param_types_compatible(&actual.ty, expected)
+            } else {
+                self.types_compatible(&actual.ty, expected)
+            }
+        });
         Some(params_match && self.types_compatible(return_type, &expected[arity]))
     }
 
@@ -484,10 +487,19 @@ impl TypeChecker {
         bound: &TypeBoundInfo,
     ) -> Option<callables::CallableTraitId> {
         let (module_path, trait_name) = self.type_bound_identity(bound)?;
-        if callables::module_path_matches(&module_path) {
-            return callables::from_str(&trait_name);
+        self.callable_trait_for_identity(&module_path, &trait_name)
+    }
+
+    /// Authenticate a callable trait from the module and declaration selected by method or bound resolution.
+    pub(in crate::typechecker) fn callable_trait_for_identity(
+        &self,
+        module_path: &[String],
+        trait_name: &str,
+    ) -> Option<callables::CallableTraitId> {
+        if callables::module_path_matches(module_path) {
+            return callables::from_str(trait_name);
         }
-        let selected = self.package_trait_declaration(&module_path, &trait_name)?;
+        let selected = self.package_trait_declaration(module_path, trait_name)?;
         let callable = callables::from_str(&selected.declaration_name)?;
         let standard_path = callables::MODULE_PATH
             .iter()

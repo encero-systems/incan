@@ -36,6 +36,14 @@ A call borrows each borrowed argument from existing storage for the invocation. 
 
 Each call takes its declared access for the invocation, whether the callee reads or writes the argument. Calls to ordinary functions from a body with explicit annotations keep the callee's inferred parameter contract. Such a body may otherwise use ordinary checked expressions, constructors, calls, matches, assignments, branches and loops; those operations retain their ordinary value and access contracts.
 
+### Function types
+
+`(Owned[T]) -> R` and `Callable[Owned[T], R]` describe the same input contract. A call through this type transfers a non-Copy `T` and copies a Copy `T`. `(Borrowed[T]) -> R` and `Callable[Borrowed[T], R]` lend shared access for the call, including when `T` is Copy. An unannotated `(T) -> R` retains its ordinary passing convention.
+
+The function type carries the mode through bindings, stored values, and Loaf interfaces. A lambda checked against the type receives each input with that mode. A named function with a matching input frame is used directly. An owned input may supply a shared parameter for the invocation. A shared input can supply a plain parameter that keeps its value when the referent is Copy or supports cloning. If the function needs its own value and the referent cannot be copied or cloned, the check refuses the conversion at the named function expression. An explicitly owned parameter is refused in a shared input slot.
+
+A parameter, local, or field that holds a function value can supply a slot with the same input modes without adding an adapter or clone. A change between plain, owned, and shared inputs on a held function value is refused.
+
 ### Trait implementations
 
 A trait method's explicit input contract also governs its implementations. An implementation may write the underlying type alone; it inherits the trait's mode for that parameter. Repeating the same mode is permitted. Writing a different mode, or implementing conflicting trait input contracts with one method, produces `INCAN-T0123`.

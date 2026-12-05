@@ -5,7 +5,8 @@ use std::collections::BTreeSet;
 use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess, SemanticSourceTargetKind};
 
 use super::{CheckedInputBody, flow};
-use crate::ast::FunctionDecl;
+use crate::ast::{FunctionDecl, MethodDecl};
+use crate::typechecker::ownership_contracts::CallableSource;
 
 impl CheckedInputBody<'_> {
     /// Retain every whole owner that an explicit call or Owned initializer actually transfers. Complete source
@@ -15,14 +16,31 @@ impl CheckedInputBody<'_> {
         &self,
         function: &FunctionDecl,
     ) -> Result<BTreeSet<CanonicalSymbolId>, &'static str> {
-        if self.canonical_owner().kind != SemanticSourceTargetKind::Function
-            || function.name != self.canonical_owner().declaration_name
-        {
+        self.whole_transfer_subjects_for(CallableSource::Function(function), SemanticSourceTargetKind::Function)
+    }
+
+    /// Methods with a checked explicit callable invocation use the same path-local transfer inventory as functions.
+    pub(crate) fn callable_method_transfer_subjects(
+        &self,
+        method: &MethodDecl,
+    ) -> Option<Result<BTreeSet<CanonicalSymbolId>, &'static str>> {
+        self.graph
+            .invocations
+            .keys()
+            .any(|span| self.facts.held_function_call_target(*span).is_some())
+            .then(|| self.whole_transfer_subjects_for(CallableSource::Method(method), SemanticSourceTargetKind::Method))
+    }
+
+    /// The checked source owns both the transfer event and the paths on which it can change an owner's cleanup.
+    fn whole_transfer_subjects_for(
+        &self,
+        callable: CallableSource<'_>,
+        kind: SemanticSourceTargetKind,
+    ) -> Result<BTreeSet<CanonicalSymbolId>, &'static str> {
+        if self.canonical_owner().kind != kind || callable.name() != self.canonical_owner().declaration_name {
             return Err("transfer inventory belongs to another source callable");
         }
-        self.validate_operation_coverage(crate::typechecker::ownership_contracts::CallableSource::Function(
-            function,
-        ))?;
+        self.validate_operation_coverage(callable)?;
         let mut subjects = BTreeSet::new();
         for invocation in self.graph.invocations.values() {
             for argument in &invocation.arguments {

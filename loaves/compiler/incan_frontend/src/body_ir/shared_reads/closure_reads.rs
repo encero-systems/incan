@@ -4,8 +4,8 @@
 use std::collections::HashSet;
 
 use super::{
-    Candidate, FieldTypes, ReadContext, Signatures, bir, call_parameter, operand_type, overlapping, readonly,
-    scalar_projection, uses, walk_mut, walk_neighbors,
+    Candidate, FieldTypes, IncanType, ReadContext, Signatures, bir, call_parameter, operand_type, overlapping,
+    readonly, scalar_projection, uses, walk_mut, walk_neighbors,
 };
 use incan_lang::lang::surface::result_methods::ResultMethodId;
 
@@ -267,4 +267,70 @@ pub(super) fn retain(
             }
         }
     });
+}
+
+/// Keep a named function's declared by-value callable shape by lowering its forwarding closure as an adapter when
+/// the selected body acquired inferred shared access. Direct function-item lowering is valid only when both input
+/// contracts agree; the adapter owns its callable argument and lends it only for the internal call.
+pub(super) fn retain_function_item_adapter(
+    statement: &mut bir::Statement,
+    locals: &[bir::LocalDecl],
+    signatures: &Signatures,
+    candidates: &HashSet<Candidate>,
+) {
+    let bir::StatementKind::Assign {
+        place,
+        rvalue: bir::Rvalue::Closure { params, body, .. },
+    } = &mut statement.kind
+    else {
+        return;
+    };
+    if !body.function_item {
+        return;
+    }
+    let [
+        bir::Statement {
+            kind: bir::StatementKind::Call { callee, args, .. },
+            ..
+        },
+    ] = body.stmts.as_slice()
+    else {
+        return;
+    };
+    if let Some(local) = place.local_id().and_then(|local| locals.get(local.index()))
+        && let IncanType::Function { params: inputs, .. } = &local.ty
+        && inputs.iter().any(|slot| {
+            matches!(
+                slot.input_access,
+                incan_semantics_core::IncanInputAccess::Shared | incan_semantics_core::IncanInputAccess::Owned
+            )
+        })
+    {
+        // The value retains the destination's contract. Authenticate the item against the settled declaration,
+        // so native lowering only makes a forwarding frame when their representations differ.
+        for (index, parameter) in params.iter_mut().enumerate() {
+            if call_parameter(callee, index, signatures, candidates)
+                .is_some_and(|slot| slot.access(candidates) == incan_semantics_core::IncanInputAccess::InferredShared)
+            {
+                parameter.input_access = incan_semantics_core::IncanInputAccess::InferredShared;
+            }
+        }
+        return;
+    }
+    let adapts_inferred_shared = args.iter().enumerate().any(|(index, _)| {
+        call_parameter(callee, index, signatures, candidates).is_some_and(|parameter| {
+            let settled_access = parameter.access(candidates);
+            settled_access == incan_semantics_core::IncanInputAccess::InferredShared
+                && params
+                    .get(index)
+                    .is_some_and(|adapter| adapter.input_access != settled_access)
+        })
+    });
+    if adapts_inferred_shared {
+        body.function_item = false;
+        // The adapter takes the whole callable signature and forwards every input, so no input is left to a default.
+        for parameter in params.iter_mut() {
+            parameter.default = bir::CallableParamDefault::Required;
+        }
+    }
 }

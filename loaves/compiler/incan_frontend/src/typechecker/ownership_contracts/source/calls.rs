@@ -87,6 +87,17 @@ impl Builder<'_> {
         if self.checker.type_info.resolved_collection_constructor(span).is_some() {
             return self.collection_construction(arguments, incoming);
         }
+        if self.checker.type_info.held_function_call_target(span).is_some() {
+            let incoming = match &callee.node {
+                Expr::Ident(_) => incoming,
+                _ => self.expression(callee, incoming, false)?,
+            };
+            let called = self.apply_call(None, arguments, span, incoming)?;
+            return Ok(match self.closure_local(callee) {
+                Some(closure) => self.use_closure_captures(&closure, span, called),
+                None => called,
+            });
+        }
         if !matches!(callee.node, Expr::Ident(_)) {
             return Err(Unavailable {
                 span,
@@ -688,6 +699,7 @@ impl Builder<'_> {
             .constructor_field_binding(expression.span)
             .is_some();
         let independent_source_result = self.independent_source_call_result(expression.span);
+        let independent_callable_result = self.checker.held_function_result_has_no_loan(expression.span, ty);
         let standard_path_join_result = match &expression.node {
             Expr::MethodCall(inner_receiver, _, _, inner_arguments) => self
                 .checker
@@ -711,6 +723,7 @@ impl Builder<'_> {
             && !matches!(expression.node, Expr::List(_))
             && !fresh_constructor
             && !independent_source_result
+            && !independent_callable_result
             && !standard_path_join_result
             && !independent_native_result
         {

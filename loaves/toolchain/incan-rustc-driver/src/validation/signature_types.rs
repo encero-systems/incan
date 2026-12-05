@@ -271,6 +271,7 @@ pub(super) fn callable_object_signature(signature: &[Scalar]) -> bool {
         && inputs.iter().all(|ty| {
             callable_object_value(ty)
                 || (matches!(ty, Scalar::Tuple(_)) && source_signature_type(ty))
+                || (shared_reference(ty) && external_signature_type(ty))
                 || matches!(
                     ty,
                     Scalar::ListRef(_, _)

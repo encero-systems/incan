@@ -615,6 +615,62 @@ fn explicit_calls_checked_cases() {
 }
 
 const EXPLICIT_CALLS_CHECKED_CASES: &[SourceRow<TypeChecker>] = &[
+    SourceRow {
+        name: "held_owned_input_reports_the_same_transfer_as_a_direct_call",
+        source: "def use(take: (Owned[str]) -> None, value: str) -> str:\n    take(value)\n    return value\n",
+        check: |_source, indirect| {
+            let direct = checked(
+                "def take(value: Owned[str]) -> None:\n    pass\ndef use(value: str) -> str:\n    take(value)\n    return value\n",
+            )?;
+            let messages = |checker: &TypeChecker| {
+                checker
+                    .errors
+                    .iter()
+                    .map(|error| (error.stable_code().map(str::to_owned), error.message.clone()))
+                    .collect::<Vec<_>>()
+            };
+            assert!(
+                indirect
+                    .errors
+                    .iter()
+                    .any(|error| error.stable_code() == Some("INCAN-T0126"))
+            );
+            assert_eq!(messages(indirect), messages(&direct));
+            Ok(())
+        },
+    },
+    SourceRow {
+        name: "a_shared_lambda_cannot_keep_an_input_without_clone",
+        source: "def use() -> None:\n    hold: (Borrowed[Generator[int]]) -> Generator[int] = (value) => value\n",
+        check: |_source, closure| {
+            let direct = checked("def keep(value: Borrowed[Generator[int]]) -> Generator[int]:\n    return value\n")?;
+            let message = |checker: &TypeChecker| {
+                checker
+                    .errors
+                    .iter()
+                    .find(|error| error.message.contains("cannot be cloned"))
+                    .map(|error| error.message.as_str().to_owned())
+            };
+            let expected = message(&direct).ok_or("missing direct borrowed-input diagnostic")?;
+            assert_eq!(message(closure), Some(expected), "{:?}", closure.errors);
+            Ok(())
+        },
+    },
+    SourceRow {
+        name: "a_shared_callable_cannot_take_a_declared_owner",
+        source: "def take(value: Owned[str]) -> None:\n    pass\ndef use() -> None:\n    callback: (Borrowed[str]) -> None = take\n",
+        check: |_source, checker| {
+            assert!(
+                checker
+                    .errors
+                    .iter()
+                    .any(|error| error.message.contains("Borrowed[Str]")),
+                "{:?}",
+                checker.errors
+            );
+            Ok(())
+        },
+    },
     // A selected method closes Self in its ownership contract using the same receiver as its parameter types; a
     // shared receiver and a shared argument may borrow the same owner.
     SourceRow {

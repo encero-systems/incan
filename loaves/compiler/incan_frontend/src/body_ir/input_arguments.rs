@@ -9,6 +9,18 @@ use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess};
 mod tests;
 
 impl BodyBuilder<'_, '_> {
+    /// Lower a held call's arguments using its checked storage identity and invocation flow.
+    pub(super) fn bind_held_input_args(
+        &mut self,
+        arguments: &[ast::CallArg],
+        span: ast::Span,
+        scope: bir::ScopeId,
+        out: &mut Vec<bir::Statement>,
+    ) -> Option<Result<(Vec<bir::ArgumentElement>, bir::ArgumentBinding), String>> {
+        let target = self.type_info.held_function_call_target(span)?.clone();
+        self.bind_explicit_input_args(Some(&target), arguments, span, scope, out)
+    }
+
     /// Keep ordinary argument lowering unchanged. An explicit obligation with missing owner, target or flow proof
     /// refuses rather than acquiring inferred passing semantics through a default or indirect evaluation frame.
     pub(super) fn bind_explicit_input_args(
@@ -145,7 +157,14 @@ impl BodyBuilder<'_, '_> {
                 .parameters
                 .get(*slot)
                 .ok_or("explicit input has no selected value parameter")?;
-            let ty = super::parameter_types::physical_type_argument(self.checked_type(&parameter.ty));
+            let value_type = if invocation.indirect {
+                self.type_info
+                    .checked_function_input(&parameter.ty)
+                    .map_or(&parameter.ty, |(_, value)| value)
+            } else {
+                &parameter.ty
+            };
+            let ty = super::parameter_types::physical_type_argument(self.checked_type(value_type));
             // RFC 164: an `Owned[T]` parameter never receives an implicit clone of a borrowed value.
             if argument.access == IncanInputAccess::Owned
                 && matches!(self.resolve_ty(expression.span), IncanType::Ref(_))

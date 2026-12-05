@@ -299,6 +299,11 @@ impl TypeChecker {
                     if let Some(fixed) = self.fix_open_rust_binding_by_destination(expr, expected) {
                         ty = fixed;
                     }
+                    if self.refuse_held_owned_input_mismatch(expr.span, &ty, expected)
+                        || self.contextual_function_item(expr.span, &ty, expected)
+                    {
+                        return expected.clone();
+                    }
                 }
                 return self.retain_declared_conversion(expr, &ty, expected);
             }

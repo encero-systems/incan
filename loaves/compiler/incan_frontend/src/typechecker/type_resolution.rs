@@ -67,10 +67,10 @@ impl TypeChecker {
         Some(Spanned::new(node, annotation.span))
     }
 
-    /// RFC 164: a borrow mode nested where no contract applies is the native reference, as `&T` is there. Inside a
-    /// callable type or a Rust type's arguments that holds in every annotation role; below the top of a parameter or
-    /// local binding annotation it holds everywhere (`everywhere`). A top-level mode, a returned view and a stored
-    /// view keep their contract mode, so the root itself is never respelled here. `None` when nothing changes.
+    /// RFC 164: a borrow mode nested where no contract applies is the native reference, as `&T` is there. Rust
+    /// type arguments and ordinary nested callable types allow native references in every annotation role. A
+    /// supported callable input, top-level mode, returned view or stored view retains its input or view contract.
+    /// `None` when nothing changes.
     pub(super) fn native_nested_borrows(&self, annotation: &Spanned<Type>, everywhere: bool) -> Option<Spanned<Type>> {
         self.respell_nested_borrows(annotation, false, everywhere)
     }
@@ -118,7 +118,21 @@ impl TypeChecker {
             }
             Type::Tuple(items) => Type::Tuple(children(native || everywhere, items)?),
             Type::Function(parameters, result) => {
-                let respelled_parameters = children(true, parameters);
+                let respelled: Vec<_> = parameters
+                    .iter()
+                    .map(|parameter| {
+                        let callable_input = matches!(&parameter.node, Type::Generic(name, args)
+                            if args.len() == 1 && self.explicit_ownership_mode(name) == Some(OwnershipMode::Borrowed));
+                        self.respell_nested_borrows(parameter, !callable_input, everywhere)
+                    })
+                    .collect();
+                let respelled_parameters = respelled.iter().any(Option::is_some).then(|| {
+                    respelled
+                        .into_iter()
+                        .zip(parameters)
+                        .map(|(new, old)| new.unwrap_or_else(|| old.clone()))
+                        .collect()
+                });
                 let respelled_result = inner(true, result);
                 if respelled_parameters.is_none() && respelled_result.is_none() {
                     return None;
@@ -362,12 +376,7 @@ impl TypeChecker {
                     self.refuse_result_ownership_except(argument, defer, deferred);
                 }
             }
-            Type::Function(parameters, result) => {
-                for parameter in parameters {
-                    self.refuse_result_ownership_except(parameter, defer, deferred);
-                }
-                self.refuse_result_ownership_except(result, defer, deferred);
-            }
+            Type::Function(..) => self.refuse_unimplemented_ownership_annotation(annotation),
             Type::Ref(inner) | Type::RefMut(inner) | Type::MutParam(inner) => {
                 self.refuse_result_ownership_except(inner, defer, deferred);
             }

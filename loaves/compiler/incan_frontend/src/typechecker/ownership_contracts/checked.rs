@@ -138,10 +138,11 @@ impl TypeChecker {
         }
     }
 
-    /// Retain a successful call through a callable parameter. Its canonical binding identifies the value read by
-    /// the call; a local closure keeps the existing capture-aware route instead of replacing it with this frame.
+    /// Retain a successful call through a callable parameter or an explicitly typed held value. Ordinary local
+    /// closures keep the existing capture-aware route.
     pub(in crate::typechecker) fn record_indirect_input_call(
         &mut self,
+        expression: Option<&Spanned<crate::ast::Expr>>,
         callee_span: Span,
         parameters: &[CallableParam],
         span: Span,
@@ -149,10 +150,16 @@ impl TypeChecker {
         let Some(owner) = self.current_body_identity().cloned() else {
             return;
         };
-        let Some(callee) = self.type_info.resolved_identity(callee_span).cloned() else {
-            return;
+        let explicit = self.note_held_function_input_modes(parameters);
+        let callee = if explicit {
+            expression
+                .and_then(|value| self.held_function_source(value))
+                .or_else(|| self.type_info.resolved_identity(callee_span))
+        } else {
+            self.type_info.resolved_identity(callee_span)
         };
-        if callee.kind != SemanticSourceTargetKind::Parameter {
+        let Some(callee) = callee.cloned() else { return };
+        if callee.kind != SemanticSourceTargetKind::Parameter && !explicit {
             return;
         }
         self.type_info.protocols.explicit_input_calls.insert(
@@ -970,11 +977,27 @@ impl TypeChecker {
                 arguments.iter().collect()
             }
             ResolvedType::Tuple(elements) => elements.iter().collect(),
-            ResolvedType::Function(parameters, result) => parameters
-                .iter()
-                .map(|parameter| &parameter.ty)
-                .chain(std::iter::once(result.as_ref()))
-                .collect(),
+            ResolvedType::Function(parameters, result) => {
+                for (slot, parameter) in parameters.iter().enumerate() {
+                    let mut input = component.clone();
+                    input.children.push(slot);
+                    // This mode governs invocation of the value. A nested mode in its referent still needs
+                    // the holder's structural checks.
+                    let value = if !parameter.is_mut
+                        && let Some((_, value)) = self.function_input_mode(&parameter.ty)
+                    {
+                        input.children.push(0);
+                        value
+                    } else {
+                        &parameter.ty
+                    };
+                    self.collect_ownership_modes(value, input, aliases, contract);
+                }
+                let mut output = component;
+                output.children.push(parameters.len());
+                self.collect_ownership_modes(result, output, aliases, contract);
+                return;
+            }
             ResolvedType::Ref(inner)
             | ResolvedType::RefMut(inner)
             | ResolvedType::FrozenList(inner)

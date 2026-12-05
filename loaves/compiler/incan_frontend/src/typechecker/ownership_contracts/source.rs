@@ -481,7 +481,7 @@ impl Builder<'_> {
         if let Some(plan) = self.fresh_newtype_slot(expression) {
             return self.apply_value_use(expression, plan, incoming);
         }
-        if self.is_resolved_immutable_value(expression) {
+        if self.checker.type_info.immutable_ownership_value(expression) {
             return Ok(incoming);
         }
         if self
@@ -490,6 +490,11 @@ impl Builder<'_> {
             .calls
             .resolved_operator_calls
             .contains_key(&expression.span)
+            && self
+                .checker
+                .type_info
+                .held_function_call_target(expression.span)
+                .is_none()
         {
             return Err(Unavailable {
                 span: expression.span,
@@ -594,27 +599,6 @@ impl Builder<'_> {
         }
     }
 
-    /// Whether the checker resolved this name or field to a module constant or an enum variant. Both are immutable
-    /// values, not storage places in this body's access graph, so evaluating them records no access.
-    fn is_resolved_immutable_value(&self, expression: &Spanned<Expr>) -> bool {
-        let resolved_as = |accepts: fn(&SemanticSourceTargetKind) -> bool| {
-            self.checker
-                .type_info
-                .resolved_identity(expression.span)
-                .is_some_and(|identity| accepts(&identity.kind))
-        };
-        match expression.node {
-            Expr::Ident(_) => resolved_as(|kind| *kind == SemanticSourceTargetKind::Const),
-            Expr::Field(_, _) => resolved_as(|kind| {
-                matches!(
-                    kind,
-                    SemanticSourceTargetKind::Const | SemanticSourceTargetKind::Variant
-                )
-            }),
-            _ => false,
-        }
-    }
-
     /// Access a field or index that the checker projected through a view: a consumed non-Copy value moves out of the
     /// viewed place, anything else reads it. Returns `None` when the expression is not a projected view place, leaving
     /// `incoming` for the ordinary place access.
@@ -713,6 +697,15 @@ impl Builder<'_> {
         arguments: &[CallArg],
         incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
+        if self
+            .checker
+            .type_info
+            .held_function_call_target(expression.span)
+            .is_some()
+        {
+            let incoming = self.expression(receiver, incoming, false)?;
+            return self.apply_call(None, arguments, expression.span, incoming);
+        }
         if self
             .checker
             .type_info

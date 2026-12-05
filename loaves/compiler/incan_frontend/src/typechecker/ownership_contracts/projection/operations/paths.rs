@@ -161,12 +161,13 @@ impl SourcePaths<'_> {
         let mut outgoing = Vec::new();
         let mut remaining = evaluated;
         for arm in arms {
+            let initialized = self.region(arm.node.pattern.span, remaining.clone());
             let arm_input = if let Some(guard) = &arm.node.guard {
-                let guarded = self.expression(guard, remaining)?;
+                let guarded = self.expression(guard, initialized)?;
                 remaining = guarded.clone();
                 guarded
             } else {
-                remaining.clone()
+                initialized
             };
             outgoing.extend(match &arm.node.body {
                 MatchBody::Expr(value) => self.expression(value, arm_input)?,

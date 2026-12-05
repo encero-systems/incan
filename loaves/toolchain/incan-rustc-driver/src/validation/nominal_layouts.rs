@@ -116,8 +116,16 @@ pub(super) fn generic_field_type(ty: &GenericLayoutType, parameters: &BTreeSet<&
         GenericLayoutType::Concrete(ty) => source_signature_type(&scalar(ty)),
         GenericLayoutType::Tuple(elements) => elements.iter().all(|element| generic_field_type(element, parameters)),
         GenericLayoutType::FunctionPointer(signature) => {
-            !signature.is_empty() && signature.iter().all(|element| generic_field_type(element, parameters))
+            let Some((result, inputs)) = signature.split_last() else {
+                return false;
+            };
+            generic_field_type(result, parameters)
+                && inputs.iter().all(|input| match input {
+                    GenericLayoutType::SharedReference(referent) => generic_field_type(referent, parameters),
+                    input => generic_field_type(input, parameters),
+                })
         }
+        GenericLayoutType::SharedReference(_) => false,
         GenericLayoutType::Applied(name, arguments) => {
             name.split("::").enumerate().all(|(index, segment)| {
                 (index == 0 && matches!(segment, "crate" | "core" | "std" | "alloc")) || identifier(segment)
