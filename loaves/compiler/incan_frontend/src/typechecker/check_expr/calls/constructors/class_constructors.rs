@@ -127,7 +127,7 @@ impl TypeChecker {
             };
 
             if let Some(identity) = field_info.identity.clone() {
-                self.type_info.record_resolved_identity(field_name.span, identity);
+                self.record_nominal_member_identity(type_name, field_name.span, identity);
             }
             self.record_body_ir_constructor_field_requirement(type_name, field_info, field_name.span);
 
