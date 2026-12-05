@@ -31,7 +31,9 @@ pub(super) fn write_type_name(
         Some(id) => f.write_str(style.collection_name(id)),
         None => {
             let name = match style {
-                TypeNameStyle::Diagnostic(identities) => diagnostic_nominal_name(name, identities),
+                TypeNameStyle::Diagnostic(identities) | TypeNameStyle::SourceDiagnostic(identities) => {
+                    diagnostic_nominal_name(name, identities)
+                }
                 _ => name,
             };
             write_nominal_name(f, name)
@@ -62,6 +64,8 @@ pub(super) enum TypeNameStyle<'a> {
     Source,
     Descriptor,
     Diagnostic(&'a BTreeMap<String, CanonicalSymbolId>),
+    /// Source spellings, with checked carriers named by their declarations: a diagnostic that shows code to write.
+    SourceDiagnostic(&'a BTreeMap<String, CanonicalSymbolId>),
 }
 
 impl TypeNameStyle<'_> {
@@ -69,7 +73,7 @@ impl TypeNameStyle<'_> {
     fn collection_name(self, id: CollectionTypeId) -> &'static str {
         match self {
             Self::Descriptor | Self::Diagnostic(_) => collections::descriptor(id),
-            Self::Source => match id {
+            Self::Source | Self::SourceDiagnostic(_) => match id {
                 CollectionTypeId::List => "list",
                 CollectionTypeId::Dict => "dict",
                 CollectionTypeId::Set => "set",
@@ -81,9 +85,9 @@ impl TypeNameStyle<'_> {
     /// Use source scalar names while retaining exact numeric widths and existing diagnostic descriptors.
     fn numeric_name(self, id: NumericTypeId) -> &'static str {
         match (self, id) {
-            (Self::Source, NumericTypeId::I64) => "int",
-            (Self::Source, NumericTypeId::F64) => "float",
-            (Self::Source, _) => numerics::as_str(id),
+            (Self::Source | Self::SourceDiagnostic(_), NumericTypeId::I64) => "int",
+            (Self::Source | Self::SourceDiagnostic(_), NumericTypeId::F64) => "float",
+            (Self::Source | Self::SourceDiagnostic(_), _) => numerics::as_str(id),
             (Self::Descriptor | Self::Diagnostic(_), _) => numerics::descriptor(id),
         }
     }
@@ -91,7 +95,7 @@ impl TypeNameStyle<'_> {
     /// Select the registry's source or descriptor spelling without changing string-like type identity.
     fn string_name(self, id: StringLikeId) -> &'static str {
         match self {
-            Self::Source => stringlike::as_str(id),
+            Self::Source | Self::SourceDiagnostic(_) => stringlike::as_str(id),
             Self::Descriptor | Self::Diagnostic(_) => stringlike::descriptor(id),
         }
     }
@@ -205,6 +209,18 @@ impl ResolvedType {
         DisplayType {
             ty: self,
             style: TypeNameStyle::Diagnostic(identities),
+        }
+    }
+
+    /// Borrow the checked type for a diagnostic that shows it as the program spells it (`int`, `list[str]`), with
+    /// checked carriers named by their declarations.
+    pub(crate) fn for_source_diagnostic<'a>(
+        &'a self,
+        identities: &'a BTreeMap<String, CanonicalSymbolId>,
+    ) -> impl std::fmt::Display + 'a {
+        DisplayType {
+            ty: self,
+            style: TypeNameStyle::SourceDiagnostic(identities),
         }
     }
 
@@ -491,7 +507,7 @@ impl std::fmt::Display for DisplayType<'_> {
             ResolvedType::RustPath(path) => {
                 f.write_str("rust::")?;
                 match self.style {
-                    TypeNameStyle::Diagnostic(identities) => {
+                    TypeNameStyle::Diagnostic(identities) | TypeNameStyle::SourceDiagnostic(identities) => {
                         write_rust_type_with_nominal_names(f, path, &|name| diagnostic_nominal_name(name, identities))
                     }
                     _ => f.write_str(path),

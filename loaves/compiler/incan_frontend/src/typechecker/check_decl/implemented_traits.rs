@@ -271,22 +271,134 @@ mod tests {
         Ok(())
     }
 
-    /// A direct call of a method that two methods of one signature declare stays the checker's ambiguity error: the
-    /// receiver does not say which instantiation it means.
-    #[test]
-    fn a_direct_call_of_two_methods_of_one_signature_stays_ambiguous() -> Result<(), Box<dyn std::error::Error>> {
-        let methods = "\n    def label(self) -> str:\n        return \"int\"\n\n    def label(self) -> str:\n        \
-                       return \"str\"\n\ndef main() -> None:\n    println(Boxed().label())\n";
-        let source = format!("{TAGGED}{methods}");
-        let tokens = crate::lexer::lex(&source).map_err(|errors| format!("{errors:?}"))?;
+    /// The two `label` methods of one signature that `Boxed` declares for `Tag[int]` and `Tag[str]`.
+    const LABELS: &str = "\n    def label(self) -> str:\n        return \"int\"\n\n    def label(self) -> str:\n        \
+                          return \"str\"\n";
+
+    /// The hint a same-signature ambiguity of `Boxed().label()` gives: only a bound can select one instantiation.
+    const LABEL_BOUND_HINT: &str = "Select one instantiation with a generic bound: in `def label_of[T with Tag[int]](value: \
+                                    T) -> str`, `value.label()` calls the `Tag[int]` method";
+
+    /// The hint offered when the candidates' parameter types differ.
+    const ARGUMENTS_HINT: &str = "Pass arguments whose types only one candidate's parameters accept";
+
+    /// The hint offered when the candidates' result types differ.
+    const EXPECTED_RESULT_HINT: &str = "Give the call an expected result type that only one candidate returns";
+
+    /// Check `source` as the module `tags` through the test helpers that refuse internal names in diagnostic text.
+    fn check_tags(source: &str) -> Result<Result<(), Vec<crate::diagnostics::CompileError>>, String> {
+        let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
         let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
         let mut checker = TypeChecker::new();
         checker.set_current_module_path(Some(vec!["tags".into()]));
-        let Err(errors) = checker.check_test_program(&program) else {
-            return Err("the direct call was accepted".into());
+        Ok(checker.check_test_program(&program))
+    }
+
+    /// The one ambiguity `source` is refused with: its message, notes and hints.
+    fn ambiguity(source: &str) -> Result<(String, Vec<String>, Vec<String>), Box<dyn std::error::Error>> {
+        let Err(errors) = check_tags(source)? else {
+            return Err("the ambiguous call was accepted".into());
         };
-        let messages = errors.iter().map(|error| error.message.as_str()).collect::<Vec<_>>();
-        assert_eq!(messages, ["Ambiguous trait method call 'label'"]);
+        let [error] = errors.as_slice() else {
+            return Err(format!("expected one error, found {errors:?}").into());
+        };
+        Ok((error.message.clone(), error.notes().to_vec(), error.hints().to_vec()))
+    }
+
+    /// A model `Boxed` that adopts `Tag[int]` and `Tag[str]` of a trait `Tag[T]` declaring `member`, with the two
+    /// methods `methods` in that order and a `main` whose body is `call`.
+    fn tagged(member: &str, methods: [&str; 2], call: &str) -> String {
+        let [first, second] = methods;
+        format!(
+            "trait Tag[T]:\n    {member}: ...\n\nmodel Boxed with (Tag[int], Tag[str]):\n    n: int = 0\n\n    \
+             {first}\n\n    {second}\n\ndef main() -> None:\n    {call}\n"
+        )
+    }
+
+    /// A direct call of a method that two methods of one signature declare stays the checker's ambiguity error: the
+    /// receiver does not say which instantiation it means. The diagnostic names both instantiations, and since neither
+    /// the arguments nor an expected result type can choose, it offers only RFC 025's bound form (#3789).
+    #[test]
+    fn a_direct_call_of_two_methods_of_one_signature_stays_ambiguous() -> Result<(), Box<dyn std::error::Error>> {
+        let source = format!("{TAGGED}{LABELS}\ndef main() -> None:\n    println(Boxed().label())\n");
+        let (message, notes, hints) = ambiguity(&source)?;
+        assert_eq!(message, "Ambiguous trait method call 'label'");
+        assert_eq!(notes, ["Candidates: `Tag[int].label`, `Tag[str].label`"]);
+        assert_eq!(hints, [LABEL_BOUND_HINT]);
+        Ok(())
+    }
+
+    /// Candidates whose parameter types differ are selected by the arguments, so that is the only fix offered; they
+    /// are named in the order the type adopts their instantiations, not the order it declares the methods.
+    #[test]
+    fn candidates_of_different_parameter_types_offer_the_arguments() -> Result<(), Box<dyn std::error::Error>> {
+        let source = tagged(
+            "def put(self, value: Option[T]) -> str",
+            [
+                "def put(self, value: Option[str]) -> str:\n        return \"str\"",
+                "def put(self, value: Option[int]) -> str:\n        return \"int\"",
+            ],
+            "println(Boxed().put(None))",
+        );
+        let (_, notes, hints) = ambiguity(&source)?;
+        assert_eq!(notes, ["Candidates: `Tag[int].put`, `Tag[str].put`"]);
+        assert_eq!(hints, [ARGUMENTS_HINT]);
+        Ok(())
+    }
+
+    /// Candidates whose result types differ are selected by an expected result type, so that is the only fix offered.
+    #[test]
+    fn candidates_of_different_result_types_offer_an_expected_type() -> Result<(), Box<dyn std::error::Error>> {
+        let source = tagged(
+            "def get(self) -> T",
+            [
+                "def get(self) -> int:\n        return 1",
+                "def get(self) -> str:\n        return \"one\"",
+            ],
+            "println(Boxed().get())",
+        );
+        let (_, notes, hints) = ambiguity(&source)?;
+        assert_eq!(notes, ["Candidates: `Tag[int].get`, `Tag[str].get`"]);
+        assert_eq!(hints, [EXPECTED_RESULT_HINT]);
+        Ok(())
+    }
+
+    /// Candidates that differ in both offer both fixes, and no bound.
+    #[test]
+    fn candidates_that_differ_in_both_offer_both_fixes() -> Result<(), Box<dyn std::error::Error>> {
+        let source = tagged(
+            "def pick(self, value: Option[T]) -> T",
+            [
+                "def pick(self, value: Option[int]) -> int:\n        return 1",
+                "def pick(self, value: Option[str]) -> str:\n        return \"one\"",
+            ],
+            "println(Boxed().pick(None))",
+        );
+        let (_, notes, hints) = ambiguity(&source)?;
+        assert_eq!(notes, ["Candidates: `Tag[int].pick`, `Tag[str].pick`"]);
+        assert_eq!(hints, [ARGUMENTS_HINT, EXPECTED_RESULT_HINT]);
+        Ok(())
+    }
+
+    /// A value bounded by both instantiations reports the same ambiguity through the bounds, from the same decision.
+    #[test]
+    fn a_value_bounded_by_both_instantiations_names_both() -> Result<(), Box<dyn std::error::Error>> {
+        let call = "\ndef both[T with (Tag[int], Tag[str])](value: T) -> str:\n    return value.label()\n";
+        let source = format!("{TAGGED}{LABELS}{call}");
+        let (_, notes, hints) = ambiguity(&source)?;
+        assert_eq!(notes, ["Candidates: `Tag[int].label`, `Tag[str].label`"]);
+        assert_eq!(hints, [LABEL_BOUND_HINT]);
+        Ok(())
+    }
+
+    /// The bound form the hint offers is accepted, as is RFC 025's rule 3 example of a bound through a type parameter.
+    #[test]
+    fn a_bound_that_names_one_instantiation_selects_it() -> Result<(), Box<dyn std::error::Error>> {
+        let functions = "\ndef label_of[T with Tag[int]](value: T) -> str:\n    return value.label()\n\ndef show[F, T \
+                         with Tag[F]](value: T) -> str:\n    return value.label()\n\ndef main() -> None:\n    \
+                         println(label_of(Boxed()))\n    println(show[str, Boxed](Boxed()))\n";
+        let source = format!("{TAGGED}{LABELS}{functions}");
+        check_tags(&source)?.map_err(|errors| format!("{errors:?}"))?;
         Ok(())
     }
 }
