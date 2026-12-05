@@ -8,6 +8,7 @@ use super::{
     numeric_ty_from_resolved, numeric_type_id_for_compat, numerics, pow_exponent_kind_from_ast, result_numeric_type,
     runtime_list_elem_type,
 };
+use incan_lang::{NumericOp, PowExponentKind};
 
 impl TypeChecker {
     /// Give an unsuffixed integer literal operand the exact-width integer type of the other operand.
@@ -132,7 +133,7 @@ impl TypeChecker {
         (right, right_ty): (&Spanned<Expr>, &ResolvedType),
         span: Span,
     ) -> ResolvedType {
-        let (Some(lhs), Some(rhs)) = (numeric_ty_from_resolved(left_ty), numeric_ty_from_resolved(right_ty)) else {
+        if numeric_ty_from_resolved(left_ty).is_none() || numeric_ty_from_resolved(right_ty).is_none() {
             let found = format!(
                 "{} {op} {}",
                 self.diagnostic_type(left_ty),
@@ -140,7 +141,7 @@ impl TypeChecker {
             );
             self.errors.push(errors::type_mismatch("numeric", &found, span));
             return ResolvedType::Unknown;
-        };
+        }
         let Some(num_op) = numeric_op_from_ast(&op) else {
             self.errors
                 .push(errors::type_mismatch("numeric operator", &op.to_string(), span));
@@ -153,14 +154,33 @@ impl TypeChecker {
         } else {
             None
         };
-        // `f32` operands must not flow through the two-class numeric promotion table: it only distinguishes `int` and
-        // `float`, so `f32 + f32` would incorrectly become `float`. Other float pairings still use that table.
-        if left_ty == right_ty && matches!(left_ty, ResolvedType::Numeric(NumericTypeId::F32)) {
-            return left_ty;
+        Self::typed_numeric_arithmetic_result(&left_ty, num_op, &right_ty, pow_exp)
+            .unwrap_or_else(|| self.integer_arithmetic_result_type(&left_ty, op, &right_ty, span))
+    }
+
+    /// Resolve a numeric operation on already typed operands, with no literal coercion.
+    ///
+    /// The scalar table supplies the result family. Preserve the width of equal integer inputs and the narrow float
+    /// carrier, and refuse integer arithmetic across widths. Bound checking uses the same result as an expression.
+    pub(in crate::typechecker) fn typed_numeric_arithmetic_result(
+        left: &ResolvedType,
+        op: NumericOp,
+        right: &ResolvedType,
+        exponent: Option<PowExponentKind>,
+    ) -> Option<ResolvedType> {
+        let lhs = numeric_ty_from_resolved(left)?;
+        let rhs = numeric_ty_from_resolved(right)?;
+        if left == right && matches!(left, ResolvedType::Numeric(NumericTypeId::F32)) {
+            return Some(left.clone());
         }
-        match result_numeric_type(num_op, lhs, rhs, pow_exp) {
-            NumericTy::Int => self.integer_arithmetic_result_type(&left_ty, op, &right_ty, span),
-            NumericTy::Float => ResolvedType::Float,
+        match result_numeric_type(op, lhs, rhs, exponent) {
+            NumericTy::Int
+                if op == NumericOp::Pow || numeric_type_id_for_compat(left) == numeric_type_id_for_compat(right) =>
+            {
+                Some(left.clone())
+            }
+            NumericTy::Int => None,
+            NumericTy::Float => Some(ResolvedType::Float),
         }
     }
 

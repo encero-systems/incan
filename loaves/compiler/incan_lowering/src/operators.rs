@@ -8,9 +8,11 @@ use incan_mir_plan_native::{
 };
 use incan_semantics_core::SemanticSourceTargetKind;
 use incan_semantics_core::body_ir::{
-    BinOp, BodyIrModule, Constant as SourceConstant, Operand as SourceOperand, OwnershipFact, Rvalue, UnOp,
+    ArgumentElement, BinOp, BodyIrModule, Constant as SourceConstant, MethodTarget, Operand as SourceOperand,
+    OwnershipFact, Place as SourcePlace, Rvalue, UnOp,
 };
 
+use crate::assignments::lower_assignment;
 use crate::bytes_plan::bytes_literal;
 use crate::call_arguments::shared_nominal_argument;
 use crate::calls::instantiated_external_call;
@@ -30,9 +32,10 @@ use crate::list_methods::materialized_receiver;
 use crate::list_values::{list_borrow, value_operand};
 use crate::lists::is_list;
 use crate::matches::enum_operand;
+use crate::method_calls::is_std_primitives_method;
 use crate::model_construction::checked_aggregate;
 use crate::models::model_place;
-use crate::numerics::{integer_carrier, is_float_constant};
+use crate::numerics::{integer_carrier, is_float_constant, numeric_carrier};
 use crate::operand_borrows::borrow_text_operand;
 use crate::optional_text_equality::optional_text_equality;
 use crate::options::carrier_layout;
@@ -48,6 +51,50 @@ use crate::value_enums::value_variant;
 /// The plan type an operand carries: its local's declared type, or its literal's type.
 pub fn operand_type(builder: &Builder, operand: &Operand) -> Result<PlanType, String> {
     crate::frame::value_type(builder, operand)
+}
+
+/// Lower a closed standard arithmetic slot on a number through the same operation as a scalar binary expression.
+///
+/// The checked declaration must own the slot. A source nominal keeps its method dispatch and a numeric slot has
+/// the same input and output carrier as a homogeneous primitive operation.
+pub fn lower_numeric_operator_slot(
+    module: &BodyIrModule,
+    builder: &mut Builder,
+    target: &MethodTarget,
+    arguments: &[ArgumentElement],
+    destination: &Option<SourcePlace>,
+    span: &SourceSpan,
+) -> Result<bool, String> {
+    let operator = match target.name.as_str() {
+        "__add__" => BinOp::Add,
+        "__sub__" => BinOp::Sub,
+        "__mul__" => BinOp::Mul,
+        _ => return Ok(false),
+    };
+    if !is_std_primitives_method(target, "traits", "ops", &target.name) {
+        return Ok(false);
+    }
+    let [ArgumentElement::One(left), ArgumentElement::One(right)] = arguments else {
+        return Ok(false);
+    };
+    let ty = source_operand_type(builder, left, span)?;
+    if !numeric_carrier(&ty) {
+        return Ok(false);
+    }
+    let Some(place) = destination else {
+        return Err("unsupported Body IR discarded numeric operator slot".into());
+    };
+    if ty != source_operand_type(builder, right, span)? {
+        return Err("unsupported Body IR mismatched numeric operator slot operands".into());
+    }
+    lower_assignment(
+        module,
+        builder,
+        place,
+        &Rvalue::BinaryOp(operator, left.clone(), right.clone()),
+        span,
+    )?;
+    Ok(true)
 }
 
 /// Translate only native scalar operations; operators with runtime semantics are separate calls.
