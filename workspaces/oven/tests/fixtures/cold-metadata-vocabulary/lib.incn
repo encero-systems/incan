@@ -1,0 +1,3 @@
+pub def marker() -> int:
+    """Supply the expression inside the query."""
+    return 42

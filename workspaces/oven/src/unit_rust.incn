@@ -56,7 +56,7 @@ from unit_freshness import Key, artifact_files, unit_key
 from unit_publication import record_payload
 from compiler_facts import admit_fact
 from frozen_inputs import observation as frozen_observation
-from vocabulary import prepare_vocabulary, published_workers, stage_vocabulary
+from vocabulary import prepare_vocabulary, published_workers, selected_vocabulary_entry, stage_vocabulary
 from compile_time_trust import MissingTrust, combine as combine_trust, decide, decide_registry
 
 
@@ -325,19 +325,37 @@ pub def prepare_linked(
     registry: Option[RegistryUnits] = None,
 ) -> Result[UnitDescription, str]:
     """
-    Bind exact native inputs and register a producer vocabulary after shared dependency preparation is complete.
-    A supplied registry is reused only for the generation's search index, without changing the unit's selected roots.
+    Bind exact native inputs and then register this producer's vocabulary for compilation.
 
-    The description names the toolchain generation's search index and lists only the directories beyond it: its Loaves'
-    and those their native closures add. A closure published before the index existed also lists the toolchain's own
-    directories, which are left out here.
+    A supplied registry is reused for the generation's search index. It does not change the unit's selected roots.
+    """
+    unit = prepare_linked_inputs(described, toolchain, checking_interfaces, registry)?
+    ready = prepare_vocabulary(unit, toolchain)?
+    return Ok(with_callable_products(ready, toolchain))
+
+
+pub def prepare_linked_inputs(
+    described: UnitDescription,
+    toolchain: Toolchain,
+    checking_interfaces: list[str] = [],
+    registry: Option[RegistryUnits] = None,
+    metadata_only: bool = false,
+) -> Result[UnitDescription, str]:
+    """
+    Bind selected interfaces and admitted native facts to one compiler description.
+
+    The description names the toolchain search index and lists the directories beyond it. These come from the
+    selected Loaves and their native closures. An older closure can also list directories the index already covers.
+    For checked metadata, all source interfaces bind the same validated registration path before export lookup.
 
     1. Name the search index and bind the toolchain's ABI caches, crates, declared libraries and available Loaves.
     2. Link each Loaf, collecting the directories beyond the toolchain's that its closure searches.
-    3. Keep each such directory once and register a producer vocabulary.
+    3. Keep each such directory once and admit ABI facts for installations that require it.
     """
     # 1. Every unit of the toolchain generation names the same index.
     mut unit = described
+    if metadata_only:
+        unit.vocab_entry = selected_vocabulary_entry(unit)?
     unit.search_index = Some(search_index(toolchain, registry)?)
     unit.rust_abi = toolchain.rust_abi
     unit = with_toolchain_crates(unit, toolchain)
@@ -368,8 +386,7 @@ pub def prepare_linked(
     if len(toolchain.compiler_facts) != len(toolchain.rust_abi) + 1:
         for cache in unit.rust_abi:
             admit_fact(Path(cache))?
-    ready = prepare_vocabulary(unit, toolchain)?
-    return Ok(with_callable_products(ready, toolchain))
+    return Ok(unit)
 
 
 def with_callable_products(unit: UnitDescription, toolchain: Toolchain) -> UnitDescription:
@@ -484,18 +501,7 @@ def resolve_dependencies(
     if not needs_local_preparation(unit, declared.kind):
         return Ok(unit)
     # 2. The edges are activated for the features the unit already has, against the toolchain's compiled registry.
-    rustc = rust_compiler(toolchain)
-    configuration = target_configuration(rustc)?
-    demand = LocalDemand(
-        project=unit.project_root,
-        domain=DependencyDomain.Target,
-        features=unit.active_features,
-        defaults=false,
-    )
-    mut facets = unit.facets
-    if len(facets) == 0:
-        facets = local_facets(demand, configuration, {}, unit.manifests)?
-    registry = registry_for_unit(unit, facets, toolchain)?
+    rustc, facets, registry = selected_dependencies(unit, toolchain)?
     local_trust = decide(facets, unit.project_root, unit.unattended, unit.manifests)?
     decision = combine_trust(local_trust, decide_registry(registry, unit.project_root, unit.unattended)?)
     unit.covered_by = decision.covered_by
@@ -535,6 +541,26 @@ def resolve_dependencies(
                 result = add_rust_root(result, NativeCrate(name=own.crate_name, path=own.artifact))?
             result = bind_edges(result, facet, built, registry)?
     return Ok(result)
+
+
+pub def selected_dependencies(
+    unit: UnitDescription,
+    toolchain: Toolchain,
+) -> Result[tuple[str, list[LocalFacet], RegistryUnits], str]:
+    """Read the unit's selected facets and registry inputs before acquiring compiler products."""
+    rustc = rust_compiler(toolchain)
+    configuration = target_configuration(rustc)?
+    demand = LocalDemand(
+        project=unit.project_root,
+        domain=DependencyDomain.Target,
+        features=unit.active_features,
+        defaults=false,
+    )
+    mut facets = unit.facets
+    if len(facets) == 0:
+        facets = local_facets(demand, configuration, {}, unit.manifests)?
+    registry = registry_for_unit(unit, facets, toolchain)?
+    return Ok((rustc, facets, registry))
 
 
 def with_prepared_loaves(unit: UnitDescription, missing: list[MissingTrust]) -> UnitDescription:

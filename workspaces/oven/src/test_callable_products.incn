@@ -10,6 +10,7 @@ from rust::std::time import Duration
 from callable_products import desugared_by_a_dependency, retain_callable_products
 from files import json_text
 from freshness_fixtures import fixture, write
+from manifest_vocabulary import manifest_vocabulary
 from scratch import scratch_directory
 from trace_adapter import count_work, finish_counting
 from unit import UnitLoaf
@@ -83,6 +84,21 @@ pub def test_an_edit_decodes_no_dependency_manifest_the_build_before_decoded() -
     again = finish_counting()
     assert republished.decodes == 1, f"the republished manifest was decoded {republished.decodes} times"
     assert again.decodes == 0, f"the republished manifest was decoded again {again.decodes} times"
+    # A checked-only manifest publishes vocabulary by the same typed metadata version.
+    digest = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+    vocab = f"{{\"metadata_version\": 1, \"checked_source\": {{\"export_digest\": \"{digest}\"}}}}"
+    write(manifest, f"{{\"vocab\": {vocab}}}")?
+    sleep(Duration.from_secs(3))
+    count_work(dependency.0)
+    observed = manifest_vocabulary(manifest)?
+    assert observed.published and observed.desugarer.is_null()
+    checked = finish_counting()
+    count_work(dependency.0)
+    reused = manifest_vocabulary(manifest)?
+    assert reused.published and reused.desugarer.is_null()
+    retained = finish_counting()
+    assert checked.decodes == 1, f"the checked manifest was decoded {checked.decodes} times"
+    assert retained.decodes == 0, f"the checked manifest was decoded again {retained.decodes} times"
     return Ok(None)
 
 

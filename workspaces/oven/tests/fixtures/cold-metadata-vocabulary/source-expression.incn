@@ -1,0 +1,33 @@
+from std.vocab import (
+    ClauseSurface,
+    DeclarationSurface,
+    DesugarError,
+    DesugarOutput,
+    DesugarRequest,
+    DesugarResponse,
+    DslSurface,
+    VocabRegistration,
+    VocabSyntaxNode,
+)
+
+
+pub def library_vocab() -> VocabRegistration:
+    """Register the query grammar for the source-expression fixture."""
+    expression = DeclarationSurface.named("query").with_clause_body().desugars_to_expression()
+    query = expression.with_clause(ClauseSurface.expr("FROM").required())
+    guarded_query = query.with_declaration(DeclarationSurface.named("guard"))
+    surface = DslSurface.on_import("queries").with_declaration(guarded_query)
+    fields = ClauseSurface.fields("WITH FIELDS").optional()
+    note = DeclarationSurface.named("note").with_header_args().with_clause_body().with_clause(fields)
+    always_active = DslSurface.always_on().with_declaration(note)
+    return VocabRegistration.new().with_surface(surface).with_surface(always_active).with_desugarer()
+
+
+pub def desugar(request: DesugarRequest) -> Result[DesugarResponse, DesugarError]:
+    """Return the original clause expression."""
+    match request.node:
+        VocabSyntaxNode.Declaration(declaration) =>
+            clause = declaration.clause("FROM")?
+            expression = clause.expression()?
+            return Ok(DesugarResponse(output=DesugarOutput.Expression(expression)))
+        _ => return Err(DesugarError.at(request.node.span(), "query requires a declaration"))
