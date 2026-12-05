@@ -7,7 +7,8 @@ from rust::std::string import String as RustString
 from std.environ import get_or
 from std.fs import Path
 from files import write, json_text, parse_json
-from bakery_roots import Collected, collect
+from bakery import find
+from bakery_roots import Collected, collect, leased_units
 from compiler_graph_records import ReceiptProjectionCache
 from engine_programs import (
     read_program,
@@ -909,12 +910,11 @@ def check_collection_before_selection() -> Result[None, str]:
 
 def check_collection_during_execution() -> Result[None, str]:
     """
-    A running program keeps executing from its selected view while collection retires obsolete layouts.
+    A running program keeps its unit while collection retires the settled build's snapshot.
 
     The program stops at a barrier: it writes `started`, waits until the test writes `release`, then writes `finished`.
-    While it waits, the test supersedes the store's generation and collects it. Collection must remove obsolete layouts
-    without retiring the running program's own, so the program still finishes and exits cleanly. The first turn runs
-    the program cold, the second warm from the store.
+    While it waits, the test supersedes and collects the generation that selected its unit. The execution pin keeps
+    the unit readable while the obsolete snapshot goes. The first turn runs the program cold, the second warm.
 
     1. Write the barrier program.
     2. Each turn: run it to the barrier, collect, release it, and check that it finished.
@@ -938,7 +938,7 @@ def check_collection_during_execution() -> Result[None, str]:
         alive = child.try_wait().map_err((error) => str(error))? is None
         write(barrier.release, "release")?
         status = child.wait().map_err((error) => str(error))?
-        assert alive and status.success() and barrier.finished.is_file(), "collection affected a running view"
+        assert alive and status.success() and barrier.finished.is_file(), "collection affected a running program"
         assert collected?.layouts_removed > 0
         barrier.reset()?
     # 3. The records engine the runs started keeps serving until it is told to stop.
@@ -1013,7 +1013,9 @@ def run_to_barrier(binary: str, source: Path, store: Path, barrier: Barrier) -> 
 
 
 def collect_superseded(store: Path) -> Result[Collected, str]:
-    """Supersede and compact layouts while another process holds an execution lease over the old generation."""
+    """Reclaim the obsolete snapshot and verify that the running program's exact unit remains intact."""
+    units = leased_units(store)?
+    assert len(units) == 1, "the running program has no distinct unit pin"
     fields = io_result(store.joinpath("CURRENT").read_text("utf-8", "strict"))?.strip().split(
         " ",
     )
@@ -1022,7 +1024,8 @@ def collect_superseded(store: Path) -> Result[Collected, str]:
         store_result(commit(put(begin(store_result(snapshot(store))?), "execution-test", str(turn).encode("utf-8"))))?
     store_result(compact(store))?
     reclaimed = collect(store, -1)?
-    assert manifest.is_file(), "collection discarded a running program's leased generation"
+    assert not manifest.is_file(), "execution retained a settled build snapshot"
+    assert find(store, units[0])? is not None, "collection discarded a running program's pinned unit"
     return Ok(reclaimed)
 
 

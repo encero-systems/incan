@@ -259,7 +259,7 @@ class Coordinator:
             self.poll_listener(listener, greetings)?
             greetings = greet_ready(greetings, self.clients, self.state, entropy, now)
             self.poll_clients()
-            # 2. A completed request releases its scheduling key, independently of its execution lease.
+            # 2. A completed request releases its scheduling key, independently of its scoped reader lease.
             self.poll_slots()
             self.dispatch_releases()
             self.meter()
@@ -268,7 +268,15 @@ class Coordinator:
             # 3. Drain also waits for pending interests and reader leases. Stop admits no new work.
             self.state.clients = len(self.clients) + len(greetings)
             self.state.workers = len([slot.identity for slot in self.slots if slot.active is not None])
-            if (self.state.stopping and self.state.workers == 0) or self.state.exits(now, idle * 1000):
+            if self.state.stopping and self.state.workers == 0:
+                return Ok(None)
+            if self.state.exits(now, idle * 1000):
+                if self.state.draining:
+                    state = self.state
+                    trace(
+                        f"engine drained: clients={state.clients} workers={state.workers} " +
+                        f"readers={len(state.pins)} requests={len(state.interests)}",
+                    )
                 return Ok(None)
             self.wait_for_work(listener, greetings, idle * 1000)?
 
