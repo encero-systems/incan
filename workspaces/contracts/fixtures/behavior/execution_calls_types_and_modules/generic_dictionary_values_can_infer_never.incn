@@ -1,0 +1,17 @@
+# behavior: a generic dictionary can infer a Never value type from a witness (#3987)
+# expect-stdout:
+#   first
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+def build[T](witness: () -> T) -> dict[int, T]:
+    """Call the witness to produce the specialized payload."""
+    return {7: witness()}
+
+def main() -> None:
+    """Exit before the first dictionary value can be stored."""
+    println("first")
+    _item = build(() => exit(3))
+    println("after")

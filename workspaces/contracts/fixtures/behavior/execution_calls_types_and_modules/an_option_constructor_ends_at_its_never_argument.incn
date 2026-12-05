@@ -1,0 +1,13 @@
+# behavior: an option constructor stops at a diverging argument (#3987)
+# expect-stdout:
+#   first
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+def main() -> None:
+    """Exit before the option can hold a payload."""
+    println("first")
+    value = Some(exit(3))
+    println(value)

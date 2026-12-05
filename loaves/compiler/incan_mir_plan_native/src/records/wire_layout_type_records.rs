@@ -4,13 +4,17 @@
 //! are read from their identity-ordered slots. A shape here and its description in `wire_schema.rs` change
 //! together.
 
-use super::schema_layout_type_records::{EXCLUSIVE_CLOSURE, EXCLUSIVE_CLOSURE_REF};
+use super::schema_layout_type_records::{
+    EXCLUSIVE_CLOSURE, EXCLUSIVE_CLOSURE_REF, NEVER, SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_LIST_LEAF,
+    SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_TUPLE_ELEMENT,
+};
 use crate::records::prelude::{
     Carrier, CheckedCallableParam, CheckedCallableParamKind, CheckedInputAccess, CheckedNumericType,
     CheckedPrimitiveType, CheckedRuntimeBuiltin, CheckedType, ListLeaf, PlanType, SizedNumeric, TupleElement, Wire,
     WireField, WirePositions, alternative, boolean_value, list, number, optional, read_list, read_optional, required,
     text, unit, unsigned_value, wire_fields, wire_variant,
 };
+use crate::wire::revised_alternative;
 
 /// The stored form of `StoredInstanceRequest` in the native-plan profile.
 #[derive(Clone, Debug, PartialEq)]
@@ -456,6 +460,7 @@ pub(crate) fn wire_list_leaf(value: &ListLeaf) -> Result<Wire, String> {
         ),
         ListLeaf::U8 => unit(b"4s\xd3\x8a\x12A"),
         ListLeaf::Unit => unit(b"NTY`\xf1\xbf"),
+        ListLeaf::Never => revised_alternative(&SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_LIST_LEAF, NEVER, Vec::new()),
         ListLeaf::Decimal => unit(b"\x18Q}3-\x1b"),
         ListLeaf::FrozenStr => unit(b"O\xab\xe1W\xe8\xf9"),
         ListLeaf::FrozenBytes => unit(b"\xa5\x1aU\xd1;\xee"),
@@ -503,6 +508,7 @@ fn read_list_leaf_alternative(
         }
         b"4s\xd3\x8a\x12A" if fields.is_empty() => ListLeaf::U8,
         b"NTY`\xf1\xbf" if fields.is_empty() => ListLeaf::Unit,
+        NEVER if fields.is_empty() => ListLeaf::Never,
         b"\x18Q}3-\x1b" if fields.is_empty() => ListLeaf::Decimal,
         b"O\xab\xe1W\xe8\xf9" if fields.is_empty() => ListLeaf::FrozenStr,
         b"\xa5\x1aU\xd1;\xee" if fields.is_empty() => ListLeaf::FrozenBytes,
@@ -1060,6 +1066,11 @@ pub(crate) fn wire_tuple_element(value: &TupleElement) -> Result<Wire, String> {
         TupleElement::Numeric(field0) => alternative(b"6u-l\xd1G", vec![wire_sized_numeric(field0)?]),
         TupleElement::Bool => unit(b"I\xf4\x11\xf0\xa1\xa7"),
         TupleElement::Unit => unit(b"NTY`\xf1\xbf"),
+        TupleElement::Never => revised_alternative(
+            &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_TUPLE_ELEMENT,
+            NEVER,
+            Vec::new(),
+        ),
         TupleElement::String => unit(b"\xb2\xef#\x0e\x7fO"),
         TupleElement::List(field0, field1) => {
             alternative(b"o /T\xa7\xb2", vec![wire_list_leaf(field0)?, Wire::integer(*field1)])
@@ -1123,6 +1134,7 @@ fn read_tuple_element_alternative(
         b"6u-l\xd1G" if fields.len() == 1 => TupleElement::Numeric(read_sized_numeric(&fields[0].value, positions)?),
         b"I\xf4\x11\xf0\xa1\xa7" if fields.is_empty() => TupleElement::Bool,
         b"NTY`\xf1\xbf" if fields.is_empty() => TupleElement::Unit,
+        NEVER if fields.is_empty() => TupleElement::Never,
         b"\xb2\xef#\x0e\x7fO" if fields.is_empty() => TupleElement::String,
         b"o /T\xa7\xb2" if fields.len() == 2 => {
             TupleElement::List(read_list_leaf(&fields[0].value, positions)?, number(&fields[1].value)?)

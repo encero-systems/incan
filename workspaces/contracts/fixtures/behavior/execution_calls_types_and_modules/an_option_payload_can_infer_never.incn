@@ -1,0 +1,17 @@
+# behavior: a generic option can infer a Never payload type from a witness (#3987)
+# expect-stdout:
+#   first
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+def build[T](witness: () -> T) -> Option[T]:
+    """Call the witness to produce the specialized payload."""
+    return Some(witness())
+
+def main() -> None:
+    """Exit before Some can hold a payload."""
+    println("first")
+    _item = build(() => exit(3))
+    println("after")

@@ -703,6 +703,7 @@ pub fn collection_leaf(ty: &PlanType) -> Result<ListLeaf, String> {
         PlanType::U8 => ListLeaf::U8,
         PlanType::USize => ListLeaf::USize,
         PlanType::Unit => ListLeaf::Unit,
+        PlanType::Never => ListLeaf::Never,
         PlanType::Decimal => ListLeaf::Decimal,
         PlanType::Tuple(elements) => ListLeaf::Tuple(elements.clone()),
         PlanType::Model(owner, name) => ListLeaf::Model(*owner, name.clone()),

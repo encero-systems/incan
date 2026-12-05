@@ -1,0 +1,17 @@
+# behavior: an empty list with inferred Never elements is a usable list (#3987)
+# expect-stdout:
+#   0
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+def empty[T](witness: () -> T) -> list[T]:
+    """Return an empty collection specialized to the witness return type."""
+    return []
+
+def main() -> None:
+    """Observe the empty list before exiting independently of its witness."""
+    held = empty(() => exit(9))
+    println(len(held))
+    exit(3)

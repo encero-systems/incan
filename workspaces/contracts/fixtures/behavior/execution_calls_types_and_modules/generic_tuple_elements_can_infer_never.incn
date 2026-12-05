@@ -1,0 +1,17 @@
+# behavior: a generic tuple result can retain an element of type Never (#3987)
+# expect-stdout:
+#   first
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+def build[T](witness: () -> T) -> (int, T):
+    """Call the witness to produce the specialized payload."""
+    return (7, witness())
+
+def main() -> None:
+    """Specialize the tuple and exit while evaluating its second element."""
+    println("first")
+    _item = build(() => exit(3))
+    println("after")

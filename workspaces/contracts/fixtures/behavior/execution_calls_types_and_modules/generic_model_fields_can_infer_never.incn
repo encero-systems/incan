@@ -1,0 +1,21 @@
+# behavior: a model field can specialize to Never through a constructor witness (#3987)
+# expect-stdout:
+#   first
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+model Record[T]:
+    """A model with a field of the witness type."""
+    value: T
+
+def build[T](witness: () -> T) -> Record[T]:
+    """Call the witness to produce the specialized payload."""
+    return Record[T](value=witness())
+
+def main() -> None:
+    """Specialize the model and exit while evaluating its field."""
+    println("first")
+    _item = build(() => exit(3))
+    println("after")

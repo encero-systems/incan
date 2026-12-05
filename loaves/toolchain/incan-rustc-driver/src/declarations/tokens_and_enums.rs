@@ -5,31 +5,16 @@ use super::{
     list_leaf_type, name_token, thin_vec, tuple_element_type, ty,
 };
 
-/// Mirror admitted paths, tuples, references, slices, and function-pointer signatures into procedural derive tokens
-/// while preserving explicit lifetimes.
+/// Mirror admitted types into procedural attribute tokens, preserving explicit lifetimes and qualified paths.
 pub(crate) fn type_tokens(ty: &ast::Ty) -> Vec<ast::tokenstream::AttrTokenTree> {
     use ast::token::{Delimiter, Token, TokenKind};
     use ast::tokenstream::{AttrTokenStream, AttrTokenTree, DelimSpacing, DelimSpan, Spacing};
     match &ty.kind {
-        ast::TyKind::Path(None, path) => {
-            let mut tokens = Vec::new();
-            for (index, segment) in path.segments.iter().enumerate() {
-                if segment.ident.name == rustc_span::kw::PathRoot {
-                    continue;
-                }
-                if index != 0 {
-                    tokens.push(AttrTokenTree::Token(
-                        Token::new(TokenKind::PathSep, ty.span),
-                        Spacing::Alone,
-                    ));
-                }
-                tokens.push(name_token(segment.ident.name.as_str(), ty.span));
-                if let Some(arguments) = &segment.args {
-                    tokens.extend(generic_argument_tokens(arguments, ty.span));
-                }
-            }
-            tokens
-        }
+        ast::TyKind::Path(qualified, path) => path_tokens(qualified.as_deref(), path, ty.span),
+        ast::TyKind::Never => vec![AttrTokenTree::Token(
+            Token::new(TokenKind::Bang, ty.span),
+            Spacing::Alone,
+        )],
         ast::TyKind::Tup(elements) => {
             let mut tokens = Vec::new();
             for element in elements {
@@ -77,6 +62,38 @@ pub(crate) fn type_tokens(ty: &ast::Ty) -> Vec<ast::tokenstream::AttrTokenTree> 
             unreachable!("the admitted AST type builder emits paths, tuples, references, slices, and function pointers")
         }
     }
+}
+
+/// Preserve the trait and associated item of a qualified type, including root-qualified segments on both sides.
+fn path_tokens(qualified: Option<&ast::QSelf>, path: &ast::Path, span: Span) -> Vec<ast::tokenstream::AttrTokenTree> {
+    use ast::token::{Token, TokenKind};
+    use ast::tokenstream::{AttrTokenTree, Spacing};
+    let token = |kind| AttrTokenTree::Token(Token::new(kind, span), Spacing::Alone);
+    let mut tokens = Vec::new();
+    if let Some(qualified) = qualified {
+        tokens.push(token(TokenKind::Lt));
+        tokens.extend(type_tokens(&qualified.ty));
+        if qualified.position > 0 {
+            tokens.push(keyword_token("as", span));
+        }
+    }
+    for (index, segment) in path.segments.iter().enumerate() {
+        if segment.ident.name == rustc_span::kw::PathRoot {
+            continue;
+        }
+        let closes_qualification = qualified.is_some_and(|qualified| qualified.position == index);
+        if closes_qualification {
+            tokens.push(token(TokenKind::Gt));
+        }
+        if index != 0 || closes_qualification {
+            tokens.push(token(TokenKind::PathSep));
+        }
+        tokens.push(name_token(segment.ident.name.as_str(), span));
+        if let Some(arguments) = &segment.args {
+            tokens.extend(generic_argument_tokens(arguments, span));
+        }
+    }
+    tokens
 }
 
 /// Mirror the safe, ordinary function-pointer AST builder's exact inputs and output without inventing token types.

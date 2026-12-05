@@ -1,0 +1,15 @@
+# behavior: a capturing closure can infer Never as its return type (#3987)
+# expect-stdout:
+#   first
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+def main() -> None:
+    """Call a nonreturning closure that captures its exit code."""
+    code: i32 = 3
+    held = () => exit(code)
+    println("first")
+    value: str = held()
+    println(value)

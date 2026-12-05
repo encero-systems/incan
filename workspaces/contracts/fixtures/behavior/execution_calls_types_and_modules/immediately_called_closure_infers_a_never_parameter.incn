@@ -1,0 +1,17 @@
+# behavior: an immediately called closure infers Never from a diverging argument (#3987)
+# expect-stdout:
+#   first
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+def report() -> int:
+    """Print the first observation and return a value for the closure."""
+    println("first")
+    return 7
+
+def main() -> None:
+    """Print before the call reaches its diverging argument."""
+    result: str = ((first, stopped) => first)(report(), exit(3))
+    println(result)

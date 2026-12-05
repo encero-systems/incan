@@ -856,6 +856,10 @@ pub(crate) static SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_TUPLE_ELEMENT: Shape =
 
 pub(crate) const EXCLUSIVE_CLOSURE: &[u8] = b"\x4b\x87\x66\xd5\xf3\xa5";
 pub(crate) const EXCLUSIVE_CLOSURE_REF: &[u8] = b"\x6f\x12\x65\xe7\x6b\xcf";
+/// The existing canonical member identity for the exact uninhabited type.
+pub(crate) const NEVER: &[u8] = b"c\x00\xef\x80\x0b\xb8";
+/// The one-step extension of the two owned aggregate descriptions.
+pub(crate) const OWNED_NEVER_VARIANT: &[ShapeVariant] = &[variant(NEVER, "Never", &[])];
 pub(crate) const EXCLUSIVE_TYPE_VARIANTS: &[ShapeVariant] = &[
     variant(
         EXCLUSIVE_CLOSURE,

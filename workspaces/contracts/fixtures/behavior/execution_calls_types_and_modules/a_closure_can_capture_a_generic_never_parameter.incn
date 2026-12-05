@@ -1,0 +1,18 @@
+# behavior: a generic captured parameter can specialize to Never (#3987)
+# expect-stdout:
+#   first
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+def test[T](stopped: T) -> T:
+    """Capture and read the supplied value through a closure."""
+    held = () => stopped
+    return held()
+
+def main() -> None:
+    """Exit while supplying the argument that the generic closure would capture."""
+    println("first")
+    value = test(exit(3))
+    println(value)

@@ -6,6 +6,8 @@ use incan_semantics_core::semantic_digest::semantic_digest;
 use internal_models_bindings::{MappedView, view_len};
 use sha2::{Digest, Sha256};
 
+use crate::positions::WirePositions;
+use crate::records::wire_function_records::{read_stored_external, wire_stored_external};
 use crate::records::wire_schema::{STORED_EXTERNAL_SCHEMA, STORED_PRODUCT_SCHEMA};
 use crate::wire::{
     Schema, Shape, ShapeBody, ShapeField, Wire, admit_root, admit_root_view, decode_graph_row, encode_graph_row, items,
@@ -286,8 +288,18 @@ impl LoweringDemands {
         }
         let mut externals = Vec::new();
         let mut size = key.len();
-        for signature in items(&row.read_field(RUNTIME_FIELD)?)? {
-            let encoded = write_wire(EXTERNAL_ROOT, &STORED_EXTERNAL_SCHEMA, signature.clone())?;
+        let scoped = STORED_PRODUCT_SCHEMA.has_scoped_revision(&slots);
+        let Wire::List(signatures) = row.read_field(RUNTIME_FIELD)? else {
+            return Err("expected compiler graph list".to_owned());
+        };
+        for signature in signatures {
+            // Owning enums can share a member identity. Restore their scope before writing a separate signature row.
+            let signature = if scoped {
+                wire_stored_external(&read_stored_external(&signature, &WirePositions::preserve())?)?
+            } else {
+                signature
+            };
+            let encoded = write_wire(EXTERNAL_ROOT, &STORED_EXTERNAL_SCHEMA, signature)?;
             size += encoded.len();
             externals.push(encoded);
         }

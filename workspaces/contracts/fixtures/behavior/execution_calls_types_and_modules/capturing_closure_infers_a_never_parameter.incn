@@ -1,0 +1,14 @@
+# behavior: a capturing closure can infer a Never parameter from a diverging argument (#3987)
+# expect-stdout:
+#   first
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+def main() -> None:
+    """Exit while evaluating the first argument of a capturing closure."""
+    fixed = 7
+    println("first")
+    value: str = ((stopped, last) => fixed)(exit(3), println("last"))
+    println(value)
