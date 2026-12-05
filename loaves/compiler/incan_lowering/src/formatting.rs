@@ -28,6 +28,7 @@ use crate::option_tests::is_union_carrier;
 use crate::options::{clone_tuple_operand, format_carrier};
 use crate::plan_indices::{plan_index, table_position};
 use crate::slice_inputs::slice_element;
+use crate::static_observations::{StaticObservation, borrow_observed_place};
 use crate::text_plan::{
     clone_text, clone_text_reference, format_parts, owned_borrowed_text, owned_literal, owned_slice_text,
 };
@@ -82,6 +83,9 @@ fn append_format_part(
 
 /// Borrow structural nominal places through their retained Debug implementation before materializing other values.
 fn debug_operand(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan) -> Result<Place, String> {
+    if let Some(text) = format_static_place(builder, value, FormatStyle::Debug, span)? {
+        return Ok(text);
+    }
     if let Some(text) = native_enum_text(builder, value, true, span)? {
         return Ok(text);
     }
@@ -168,6 +172,14 @@ fn display_value_operand(
     span: &SourceSpan,
     type_parameter: bool,
 ) -> Result<Place, String> {
+    let style = if type_parameter {
+        FormatStyle::TypeParameterDisplay
+    } else {
+        FormatStyle::Display
+    };
+    if let Some(text) = format_static_place(builder, value, style, span)? {
+        return Ok(text);
+    }
     if let Some(text) = display_model_operand(builder, value, span)? {
         return Ok(text);
     }
@@ -232,6 +244,63 @@ fn display_value_operand(
     }
     let operand = value_operand(builder, value, span)?;
     display_plan_value(builder, operand, span, type_parameter)
+}
+
+/// Render a guarded static's selected value in place. Only the formatted text leaves the storage guard.
+fn format_static_place(
+    builder: &mut Builder,
+    value: &SourceOperand,
+    style: FormatStyle,
+    span: &SourceSpan,
+) -> Result<Option<Place>, String> {
+    let SourceOperand::Place(read) = value else {
+        return Ok(None);
+    };
+    let Some(observation) = StaticObservation::for_place(builder, &read.place, span)? else {
+        return Ok(None);
+    };
+    let output = observation.emit(builder, PlanType::String, Vec::new(), span, |frame, source| {
+        let text = format_borrowed_static(frame, source, style, span)?;
+        Ok(read_place(text, true, span))
+    })?;
+    Ok(Some(output))
+}
+
+/// Dispatch retained formatting on a borrowed place using the same display style as an ordinary source value.
+fn format_borrowed_static(
+    builder: &mut Builder,
+    source: Place,
+    style: FormatStyle,
+    span: &SourceSpan,
+) -> Result<Place, String> {
+    let ty = place_type(&builder.locals, &source);
+    let debug = matches!(style, FormatStyle::Debug);
+    let generic = matches!(style, FormatStyle::TypeParameterDisplay);
+    if !debug
+        && let PlanType::Enum(owner, _) = &ty
+        && *owner >= plan_index(builder.enums().len())
+        && builder.intrinsics[table_position(carrier_position(*owner))].carrier != Carrier::Declared
+    {
+        return format_carrier(builder, source, span);
+    }
+    if !debug
+        && let PlanType::Enum(owner, _) = &ty
+        && let Ok(value_enum) = usize::try_from(value_enum_owner(builder, *owner))
+    {
+        return display_value_enum(builder, value_enum, source, span);
+    }
+    if !debug && ty == PlanType::String {
+        return clone_text(builder, source, span);
+    }
+    let debug = debug || is_owned_list(&ty) || is_owned_collection(&ty) || tuple_debug_formatted(&ty);
+    if debug || generic || matches!(ty, PlanType::Enum(..) | PlanType::Model(..)) {
+        let reference = borrow_observed_place(builder, source, span)?;
+        return native_format_text(builder, reference, debug, span);
+    }
+    if is_tuple_type(&ty) {
+        return display_tuple(builder, source, span);
+    }
+    display_plan_value(builder, read_place(source, false, span), span, generic)
 }
 
 /// Read literal bytes for text observation without discarding the constant's retained storage identity.

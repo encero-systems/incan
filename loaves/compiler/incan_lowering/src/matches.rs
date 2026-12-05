@@ -33,6 +33,8 @@ use crate::patterns::{
 };
 use crate::plan_indices::{plan_index, table_position};
 use crate::statements::{is_nominal_type, lower_statement};
+use crate::static_matches::StaticMatch;
+use crate::static_observations::StaticObservation;
 use crate::text_plan::clone_text;
 use crate::tuples::{is_tuple_type, owned_carrier, tuple_fields, tuple_has_owners};
 
@@ -102,6 +104,13 @@ pub fn lower_enum_match(
     if builder.owned.contains(&target.local) {
         return Err("unsupported Body IR initialized owned match destination".into());
     }
+    if let SourceOperand::Place(read) = scrutinee
+        && arms.iter().all(|arm| arm.guard.is_none())
+        && let Some(observation) = StaticObservation::for_place(builder, &read.place, span)?
+    {
+        let selected = StaticMatch::select(builder, observation, arms, span)?;
+        return lower_selected_static_match(module, builder, target, arms, &selected, span);
+    }
     let source = match_scrutinee_place(builder, scrutinee, arms, span)?;
     let PlanType::Enum(owner, _) = place_type(&builder.locals, &source) else {
         return lower_structural_match(module, builder, target, source, arms, span);
@@ -153,6 +162,56 @@ pub fn lower_enum_match(
         &arm_owners,
         span,
         false,
+    )
+}
+
+/// Run only the arm chosen under the static guard; the guard has ended before any user arm statement runs.
+fn lower_selected_static_match(
+    module: &BodyIrModule,
+    builder: &mut Builder,
+    target: Place,
+    arms: &[MatchArm],
+    selected: &StaticMatch,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    let join = builder.new_block(span);
+    let with_selection = builder.owned.clone();
+    let incoming: Vec<_> = with_selection
+        .iter()
+        .copied()
+        .filter(|local| *local != selected.scratch())
+        .collect();
+    let mark = builder.released.len();
+    let mut arm_ends = Vec::new();
+    let mut arm_owners = Vec::new();
+    for (index, arm) in arms.iter().enumerate() {
+        let missed = builder.new_block(span);
+        let moved = builder.moved_tuple_fields.clone();
+        selected.enter_arm(builder, index, arm, missed, span)?;
+        let arm_target = ArmTarget {
+            target: &target,
+            owners: &incoming,
+            mark,
+        };
+        let outcome = lower_matched_arm(module, builder, arm, &arm_target, selected.scratch(), missed, span)?;
+        if let Some(owners) = outcome.ended {
+            arm_ends.push(plan_index(builder.current));
+            arm_owners.push(owners);
+        }
+        builder.select(missed);
+        builder.owned = with_selection.clone();
+        builder.moved_tuple_fields = moved;
+    }
+    finish_match(
+        builder,
+        &target,
+        &incoming,
+        mark,
+        join,
+        &arm_ends,
+        &arm_owners,
+        span,
+        true,
     )
 }
 
@@ -265,7 +324,7 @@ fn is_binding_alternation(pattern: &Pattern) -> bool {
 }
 
 /// Report whether an arm's pattern binds through an alternation: at its top, or as an item of a tuple there.
-fn binds_through_alternation(pattern: &Pattern) -> bool {
+pub(crate) fn binds_through_alternation(pattern: &Pattern) -> bool {
     if is_binding_alternation(pattern) {
         return true;
     }
@@ -277,7 +336,7 @@ fn binds_through_alternation(pattern: &Pattern) -> bool {
 /// The checker requires every alternative to bind the same names, which share one local each, so every path reaches
 /// `selected` owning the same bound locals. The owners at `selected` are returned. A pattern that is not itself an
 /// alternation is its own single alternative.
-fn bind_alternatives(
+pub(crate) fn bind_alternatives(
     builder: &mut Builder,
     source: &Place,
     pattern: &Pattern,
@@ -468,6 +527,15 @@ fn match_scrutinee_place(
         return match operand.kind {
             OperandKind::Move(place) | OperandKind::Copy(place) => Ok(place),
             _ => Err("unsupported Body IR nonplace enum match scrutinee".into()),
+        };
+    }
+    if read.place.global().is_some() && arms.iter().any(|arm| arm.guard.is_some()) {
+        // A guard runs arbitrary source code and may write the static before the next pattern tests its subject.
+        // Retain the evaluated value across that boundary and release the storage lock before running any guard.
+        let operand = value_operand(builder, scrutinee, span)?;
+        return match operand.kind {
+            OperandKind::Move(place) | OperandKind::Copy(place) => Ok(place),
+            _ => Err("invalid static match scrutinee without a value place".into()),
         };
     }
     let source = scalar_place(builder, &read.place, span)?;

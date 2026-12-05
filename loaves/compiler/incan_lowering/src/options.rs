@@ -39,6 +39,7 @@ use crate::nominal_frames::{closed_arguments, closed_type, declaration_storage};
 use crate::numerics::numeric_carrier;
 use crate::plan_indices::{plan_index, table_position};
 use crate::program_entries::frame_label;
+use crate::static_matches::{binding_carrier, pattern_locals};
 use crate::text_plan::clone_text;
 use crate::trace_channel::{emit, tracing_products};
 use crate::tuples::{is_tuple_type, tuple_fields, tuple_has_owners};
@@ -426,9 +427,14 @@ impl<'a> CarrierPass<'a> {
                 }
             }
             StatementKind::Assign {
-                rvalue: Rvalue::Match { arms, .. },
+                rvalue: Rvalue::Match { scrutinee, arms },
                 ..
             } => {
+                if matches!(scrutinee, Operand::Place(read) if read.place.global().is_some())
+                    && arms.iter().all(|arm| arm.guard.is_none())
+                {
+                    self.retain_static_match_bindings(body, arms)?;
+                }
                 for arm in arms {
                     self.retain_poll_arm(body, arm, taking)?;
                 }
@@ -450,6 +456,18 @@ impl<'a> CarrierPass<'a> {
                 }
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    /// Demand only the concrete optional carriers used to transport bindings out of a guarded selection.
+    fn retain_static_match_bindings(&mut self, body: &Body, arms: &[MatchArm]) -> Result<(), String> {
+        let mut locals = Vec::new();
+        for arm in arms {
+            pattern_locals(&arm.pattern, &mut |local| locals.push(local));
+        }
+        for local in locals {
+            self.retain(&binding_carrier(&body.locals[local.index()].ty))?;
         }
         Ok(())
     }

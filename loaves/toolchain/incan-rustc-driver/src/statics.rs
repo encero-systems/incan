@@ -53,17 +53,10 @@ pub(crate) fn method_target<'plan>(plan: &'plan Plan, slot: i64, name: &str) -> 
         function: name.into(),
         reason: "unsupported static method without receiver".into(),
     })?;
-    let carrier = match &receiver.ty {
-        PlanType::ModelRef(owner, name) | PlanType::ModelMutRef(owner, name) => PlanType::Model(*owner, name.clone()),
-        PlanType::DictRef(key, value) | PlanType::DictMutRef(key, value) => PlanType::Dict(key.clone(), value.clone()),
-        PlanType::ListMutRef(leaf, depth) => PlanType::List(leaf.clone(), *depth),
-        _ => {
-            return Err(PlanError::Invalid {
-                function: method.name.clone(),
-                reason: "unsupported static method receiver".into(),
-            });
-        }
-    };
+    let (carrier, _) = incan_lowering::reference_contract(&receiver.ty).map_err(|reason| PlanError::Invalid {
+        function: method.name.clone(),
+        reason,
+    })?;
     if cell.ty != carrier || !result_outlives_guard(plan, method, None) {
         return Err(PlanError::Invalid {
             function: method.name.clone(),
@@ -292,13 +285,11 @@ pub(crate) fn linked_method_target<'plan>(
         .iter()
         .find(|function| function.name == method)
         .ok_or_else(|| PlanError::UnknownCallee(method.into()))?;
-    let matching_guard = match function.parameters.first().map(|parameter| &parameter.ty) {
-        Some(PlanType::ModelRef(..) | PlanType::DictRef(..)) => operation.starts_with("with_ref_"),
-        Some(PlanType::ModelMutRef(..) | PlanType::DictMutRef(..) | PlanType::ListMutRef(..)) => {
-            operation.starts_with("with_mut_")
-        }
-        _ => false,
-    };
+    let matching_guard = function
+        .parameters
+        .first()
+        .and_then(|parameter| incan_lowering::reference_contract(&parameter.ty).ok())
+        .is_some_and(|(_, mutable)| operation.starts_with(if mutable { "with_mut_" } else { "with_ref_" }));
     if !matching_guard || !result_outlives_guard(plan, function, None) {
         return Err(PlanError::Invalid {
             function: method.into(),
@@ -427,10 +418,10 @@ fn guarded_method_item(slot: i64, method: &Function, span: Span) -> Result<Box<a
         .parameters
         .first()
         .ok_or_else(|| PlanError::UnknownCallee(method.name.clone()))?;
-    let mutable = matches!(
-        receiver.ty,
-        PlanType::ModelMutRef(..) | PlanType::DictMutRef(..) | PlanType::ListMutRef(..)
-    );
+    let (_, mutable) = incan_lowering::reference_contract(&receiver.ty).map_err(|reason| PlanError::Invalid {
+        function: method.name.clone(),
+        reason,
+    })?;
     let names = method
         .parameters
         .iter()

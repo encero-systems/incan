@@ -470,6 +470,14 @@ pub fn lower_runtime_helper(
         _ => {}
     }
     if let Some((name, result)) = text_helper(helper) {
+        if let Some(operator) = text_helper_comparison(helper)
+            && let [ArgumentElement::One(left), ArgumentElement::One(right)] = arguments
+            && let Some(value) = crate::operators::compare_static_place(builder, operator, left, right, span)?
+        {
+            let output = call_destination(builder, destination, result, span)?;
+            builder.emit(plan_assign(output, RvalueKind::Use(value), span));
+            return Ok(());
+        }
         return lower_text_helper(builder, name, result, arguments, destination, span);
     }
     match helper {
@@ -516,6 +524,20 @@ pub fn lower_runtime_helper(
         HelperOp::ValidationErrorWithCode => lower_validation_error(builder, arguments, destination, true, span),
         _ => Err(format!("unsupported Body IR Helper {helper:?}")),
     }
+}
+
+/// Read the comparison kind of a checked text helper without relying on its native symbol spelling.
+fn text_helper_comparison(helper: HelperOp) -> Option<incan_semantics_core::body_ir::BinOp> {
+    use incan_semantics_core::body_ir::BinOp;
+    Some(match helper {
+        HelperOp::StrEq => BinOp::Eq,
+        HelperOp::StrNe => BinOp::Ne,
+        HelperOp::StrLt => BinOp::Lt,
+        HelperOp::StrLe => BinOp::Le,
+        HelperOp::StrGt => BinOp::Gt,
+        HelperOp::StrGe => BinOp::Ge,
+        _ => return None,
+    })
 }
 
 /// Raise the checked value error with its borrowed message; the call never returns.
