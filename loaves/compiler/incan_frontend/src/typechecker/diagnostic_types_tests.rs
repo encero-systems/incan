@@ -228,6 +228,28 @@ fn abstract_method_bound_names_are_checked() -> Result<(), Box<dyn std::error::E
     assert_unknown_bound_name("trait Holder:\n    def item[T with MISSING](self, value: T) -> None\n")
 }
 
+/// Report a forwarded requirement at the call that binds it to a concrete type (#3916).
+#[test]
+fn forwarded_bound_rejects_the_concrete_argument() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+model Plain:
+    value: int
+
+def same[T with PartialEq](value: T) -> bool:
+    return value == value
+
+def forward[U](value: U) -> bool:
+    return same(value)
+
+def main() -> None:
+    forward(Plain(value=1))
+"#;
+    let error = one_type_error(source, &[])?;
+    assert!(error.message.contains("Call to 'forward' violates generic bound"));
+    assert!(error.message.contains("requires 'PartialEq' but got 'Plain'"));
+    Ok(())
+}
+
 /// Verify that the checked argument must prove the full applied bound, with a source-spelled refusal.
 fn assert_applied_bound(check: &str) -> Result<(), Box<dyn std::error::Error>> {
     let header = "model Path:\n    value: int\n\ntrait Payload[T]:\n    def marker(self) -> int\n\nmodel Holder[T with Payload[Path]]:\n    value: T\n\n";

@@ -2,7 +2,7 @@
 
 use super::{
     CallArg, CallableParam, CompileError, ParamKind, ResolvedType, Span, Spanned, TraitId, Type, TypeArgumentOrigin,
-    TypeChecker, builtin_traits, callables, errors, is_hash_key_bound, substitute_resolved_type,
+    TypeChecker, builtin_traits, callables, derives, errors, is_hash_key_bound, substitute_resolved_type,
 };
 
 impl TypeChecker {
@@ -397,7 +397,8 @@ impl TypeChecker {
         self.display_bound_refusal(func_name, type_param, actual_ty, call_span)
     }
 
-    /// Emit diagnostics when inferred concrete generic bindings violate explicit `with` bounds.
+    /// Check resolved type arguments against the callee's requirements. A project's own calls may use body
+    /// inference, and a compiled package needs a bound established by the caller's declaration.
     ///
     /// An `Eq` or `Hash` bound the provider inferred from its body (a compiled library's hashed type parameter, #1758)
     /// is refused with `INCAN-T0114`: a concrete type argument only when it is known to lack the derive, as for a
@@ -405,7 +406,7 @@ impl TypeChecker {
     /// bound.
     pub(in crate::typechecker::check_expr) fn emit_explicit_bound_errors(
         &mut self,
-        func_name: &str,
+        (func_name, project_source): (&str, bool),
         bounds_by_param: &std::collections::HashMap<String, Vec<String>>,
         bound_details_by_param: &std::collections::HashMap<String, Vec<crate::symbols::TypeBoundInfo>>,
         bindings: &std::collections::HashMap<String, ResolvedType>,
@@ -419,9 +420,8 @@ impl TypeChecker {
             if let Some(details) = bound_details_by_param.get(type_param)
                 && !details.is_empty()
             {
-                // Inferred `Eq` and `Hash` bounds are the callee's hashed type parameter (#1758): a concrete type
-                // argument is refused only when it is known to lack them, and the caller's own type parameter unless
-                // its declaration carries them.
+                // Inferred hash requirements retain the hash-key diagnostic (#1758). A callable can carry either
+                // bound individually when it forwards a written requirement from another source callable.
                 let inferred_hash = details
                     .iter()
                     .filter(|bound| bound.inferred && is_hash_key_bound(bound))
@@ -429,39 +429,34 @@ impl TypeChecker {
                 if !inferred_hash.is_empty() {
                     match self.active_type_param_name(actual_ty) {
                         Some(placeholder) => self.refuse_type_parameter_without_hash_bounds(
-                            func_name,
+                            (func_name, project_source),
                             type_param,
                             placeholder,
                             &inferred_hash,
                             bindings,
                             call_span,
                         ),
-                        None => self.refuse_unhashable_type_argument(func_name, type_param, actual_ty, call_span),
-                    }
-                }
-                if let Some(placeholder) = self.active_type_param_name(actual_ty) {
-                    for bound in details
-                        .iter()
-                        .filter(|bound| bound.inferred && !is_hash_key_bound(bound))
-                    {
-                        if !self.active_type_param_satisfies_bound_info(placeholder, bound, bindings) {
-                            self.errors.push(errors::generic_bound_not_satisfied(
-                                func_name,
-                                type_param,
-                                &self.type_bound_display(bound, bindings),
-                                self.generic_bound_target(&bound.name),
-                                placeholder,
-                                actual_origin,
-                                call_span,
-                            ));
+                        None => {
+                            let required = inferred_hash
+                                .iter()
+                                .filter_map(|bound| derives::from_str(&bound.name))
+                                .collect::<Vec<_>>();
+                            self.refuse_type_argument_missing_hash_derives(
+                                func_name, type_param, actual_ty, &required, call_span,
+                            );
                         }
                     }
                 }
-                // Every type argument is judged by the bounds its callee declares. An inferred bound is a Rust
-                // requirement of the callee's generated body: the caller's own type parameter must carry it (above),
-                // and rustc proves it for a concrete type argument.
-                for bound in details.iter().filter(|bound| !bound.inferred) {
-                    if !self.type_satisfies_explicit_bound_info(actual_ty, bound, bindings) {
+                for bound in details
+                    .iter()
+                    .filter(|bound| !(bound.inferred && is_hash_key_bound(bound)))
+                {
+                    let satisfies = if project_source {
+                        self.type_satisfies_explicit_bound_info(actual_ty, bound, bindings)
+                    } else {
+                        self.type_argument_satisfies_declared_bound_info(actual_ty, bound, bindings)
+                    };
+                    if !satisfies {
                         let error = self
                             .unsatisfied_display_bound(func_name, type_param, &bound.name, actual_ty, call_span)
                             .unwrap_or_else(|| {
