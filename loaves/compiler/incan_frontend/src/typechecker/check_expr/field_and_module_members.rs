@@ -14,8 +14,10 @@ impl TypeChecker {
     /// [`Self::check_display_operand`]); an `Error` adopter with no `__str__` is recorded to render its `message()`
     /// (#1778). A `{value:?}` part asks for the value's structure through `Debug`, and a value with none is refused the
     /// same way (see [`Self::check_debug_operand`]). A part with any other format spec (`{value:x}`) names a specifier
-    /// the language does not support and is refused outright.
-    pub(super) fn check_fstring_parts(&mut self, parts: &[FStringPart]) {
+    /// the language does not support and is refused outright. Return the f-string's type: `str`, or `Never` when an
+    /// interpolated value is of type `Never`.
+    pub(super) fn check_fstring_parts(&mut self, parts: &[FStringPart]) -> ResolvedType {
+        let mut part_types = Vec::new();
         for part in parts {
             let FStringPart::Expr { expr, format } = part else {
                 continue;
@@ -30,7 +32,9 @@ impl TypeChecker {
                     .errors
                     .push(errors::unsupported_fstring_format_specifier(spec, expr.span)),
             }
+            part_types.push(ty);
         }
+        Self::never_after_operands(&part_types).unwrap_or(ResolvedType::Str)
     }
 
     /// Resolve a field by canonical name or alias, returning the canonical name and FieldInfo.

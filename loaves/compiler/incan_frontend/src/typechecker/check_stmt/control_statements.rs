@@ -112,7 +112,9 @@ impl TypeChecker {
             _ => {
                 let iter_ty = self.check_expr(&for_stmt.iter);
                 let iter_ty = self.settle_open_constructor_sides_in_place(&for_stmt.iter, iter_ty);
-                self.infer_iterator_element_type_from_expr(&for_stmt.iter, &iter_ty)
+                // A value of type Never is never iterated: the loop's items are of type Never.
+                Self::never_after_operands([&iter_ty])
+                    .unwrap_or_else(|| self.infer_iterator_element_type_from_expr(&for_stmt.iter, &iter_ty))
             }
         };
         let loop_view_param = self.loop_view_param(&for_stmt.iter);
@@ -185,7 +187,9 @@ impl TypeChecker {
                 ));
                 vec![ResolvedType::Unknown; arity]
             }
-            TupleShape::Recovery => vec![ResolvedType::Unknown; arity],
+            TupleShape::Recovery => {
+                vec![Self::never_after_operands([value_ty]).unwrap_or(ResolvedType::Unknown); arity]
+            }
         }
     }
 
@@ -316,7 +320,9 @@ impl TypeChecker {
                         ));
                         vec![ResolvedType::Unknown; items.len()]
                     }
-                    TupleShape::Recovery => vec![ResolvedType::Unknown; items.len()],
+                    TupleShape::Recovery => {
+                        vec![Self::never_after_operands([ty]).unwrap_or(ResolvedType::Unknown); items.len()]
+                    }
                 };
 
                 for (i, item) in items.iter().enumerate() {

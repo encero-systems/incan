@@ -1,0 +1,29 @@
+# behavior: an index of type Never ends the program after the indexed value is evaluated (#3862)
+# expect-stdout:
+#   items
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+
+def note(label: str, value: int) -> int:
+    """
+    Print `label` and return `value`.
+
+    Args:
+        label: The text to print.
+        value: The value to return.
+
+    Returns:
+        The value.
+    """
+    println(label)
+    return value
+
+
+def main() -> None:
+    """Index a computed list with a value that does not return."""
+    items = [note("items", 1)]
+    value = items[exit(3)]
+    println(value)

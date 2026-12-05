@@ -274,6 +274,15 @@ impl TypeChecker {
         let probe_is_shared_borrow = matches!(left_checked, ResolvedType::Ref(_));
         let left_ty = crate::typechecker::helpers::borrowed_value_type(left_checked);
         let right_ty = crate::typechecker::helpers::borrowed_value_type(self.check_expr(right));
+        // `and` and `or` evaluate their right side only sometimes.
+        let evaluated = if matches!(op, BinaryOp::And | BinaryOp::Or) {
+            [Some(&left_ty), None]
+        } else {
+            [Some(&left_ty), Some(&right_ty)]
+        };
+        if let Some(never) = Self::never_after_operands(evaluated.into_iter().flatten()) {
+            return never;
+        }
 
         match op {
             BinaryOp::Add
