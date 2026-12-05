@@ -440,7 +440,10 @@ fn bind_shared_enum_payload(
     span: &SourceSpan,
 ) -> Result<bool, String> {
     let target = builder.locals[table_position(local)].ty.clone();
-    if !builder.reference_values.contains(&local) || is_exclusive_borrow(&target) {
+    if !builder.reference_values.contains(&local)
+        || is_exclusive_borrow(&target)
+        || matches!(target, PlanType::ScalarMutRef(_) | PlanType::SliceMutRef(_))
+    {
         return Ok(false);
     }
     if !reference_read_fact(fact) {

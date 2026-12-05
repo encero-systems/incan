@@ -15,7 +15,10 @@ use crate::checked_values::{clone_nominal_operand, scalar_place};
 use crate::collections::{is_collection, is_owned_collection};
 use crate::element_places::{element_place_type, is_element_place};
 use crate::enum_display::{borrowed_enum_debug, display_enum_operand, native_enum_owner, native_enum_text};
-use crate::frame::{Builder, drop_owned, forget_owned, place_type, read_place, temporary, terminate_call, value_type};
+use crate::frame::{
+    Builder, dereferenced_place, drop_owned, forget_owned, place_type, read_place, temporary, terminate_call,
+    value_type,
+};
 use crate::list_values::{element_read, value_operand};
 use crate::lists::{is_list, is_owned_list};
 use crate::model_construction::lower_string_field_assignment;
@@ -193,6 +196,11 @@ fn display_value_operand(
             return display_plan_value(builder, operand, span, type_parameter);
         }
         match &ty {
+            PlanType::ScalarMutRef(elements) if matches!(elements.as_slice(), [referent] if numeric_carrier(referent) || *referent == PlanType::Bool) =>
+            {
+                let referent = dereferenced_place(&place, elements[0].clone(), span)?;
+                return display_plan_value(builder, read_place(referent, false, span), span, type_parameter);
+            }
             PlanType::ValidationError | PlanType::ValidationErrorRef => {
                 return display_validation_error(builder, place, span);
             }

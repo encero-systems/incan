@@ -832,6 +832,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         self.push_call_temp(
             bir::Callee::Function(bir::CallableTarget::Named(bir::NamedCallableTarget {
                 receiver_type,
+                trait_arguments: self
+                    .checked_trait_arguments(self.type_info.resolved_method_call(span).map(|call| &call.dispatch)),
                 name: spelling,
                 direct_call_id,
                 canonical: Some(canonical),

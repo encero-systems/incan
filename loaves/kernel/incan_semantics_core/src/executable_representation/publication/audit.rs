@@ -711,7 +711,7 @@ impl<'a> PublicationAudit<'a> {
     pub(super) fn callee(&mut self, callee: &mut Callee) -> Result<(), CoverageReason> {
         match callee {
             Callee::Function(CallableTarget::Named(target)) => {
-                for ty in &target.type_args {
+                for ty in target.type_args.iter().chain(target.trait_arguments.iter().flatten()) {
                     self.ty(ty)?;
                 }
                 if target.builtin.is_none() {

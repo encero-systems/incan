@@ -510,6 +510,7 @@ impl BodyBuilder<'_, '_> {
                 binding,
                 canonical: Some(canonical),
                 receiver_type: None,
+                trait_arguments: None,
             })),
             operands,
             result,

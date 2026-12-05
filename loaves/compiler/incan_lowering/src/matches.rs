@@ -24,6 +24,7 @@ use crate::hashed_collections::cloned_collection;
 use crate::list_values::{list_base_place, list_borrow, list_index_operand, value_operand};
 use crate::lists::{is_list, list_element, require_list_shape};
 use crate::model_lists::{prefix_place, structural_prefix};
+use crate::mutable_parameters::exclusive_referent;
 use crate::numerics::numeric_carrier;
 use crate::options::{carrier_payload_value, clone_tuple_operand, variant_condition};
 use crate::patterns::{
@@ -843,15 +844,17 @@ pub fn enum_payload_read(
 ) -> Result<Operand, String> {
     // Legacy matches a cloned enum by value, so a moved payload binding is materialized like a cloned one.
     match fact {
-        OwnershipFact::Copy => return Ok(read_place(place, false, span)),
-        OwnershipFact::Clone | OwnershipFact::Borrow | OwnershipFact::Move => {}
+        OwnershipFact::Copy | OwnershipFact::Clone | OwnershipFact::Borrow | OwnershipFact::Move => {}
         _ => return Err("unsupported Body IR enum payload binding ownership".into()),
     }
     let payload_type = place_type(&builder.locals, &place);
+    if let Some(referent) = exclusive_referent(&payload_type) {
+        return reborrowed_payload(builder, place, payload_type, referent, span);
+    }
     // The canonical frozen wrapper's Clone is its Copy value; it owns no allocation or custom clone hook. A type
     // parameter's payload binding is cloned by its checked fact, which is Rust's copy-valued Clone once the instance
     // makes the payload a concrete scalar.
-    if payload_type == PlanType::FrozenStr || callable_copy_type(&payload_type) {
+    if fact == OwnershipFact::Copy || payload_type == PlanType::FrozenStr || callable_copy_type(&payload_type) {
         return Ok(read_place(place, false, span));
     }
     match &payload_type {
@@ -860,9 +863,6 @@ pub fn enum_payload_read(
         | PlanType::SliceRef(_)
         | PlanType::NativeArrayRef(..)
         | PlanType::StrRef => return Ok(read_place(place, false, span)),
-        PlanType::ModelMutRef(..) | PlanType::EnumMutRef(..) | PlanType::StringMutRef | PlanType::TupleMutRef(_) => {
-            return reborrowed_payload(builder, place, payload_type, span);
-        }
         _ => {}
     }
     if numeric_carrier(&payload_type) || matches!(payload_type, PlanType::Bool | PlanType::Unit) {
@@ -892,15 +892,9 @@ fn reborrowed_payload(
     builder: &mut Builder,
     place: Place,
     reference: PlanType,
+    referent: PlanType,
     span: &SourceSpan,
 ) -> Result<Operand, String> {
-    let referent = match &reference {
-        PlanType::StringMutRef => PlanType::String,
-        PlanType::ModelMutRef(owner, name) => PlanType::Model(*owner, name.clone()),
-        PlanType::EnumMutRef(owner, name) => PlanType::Enum(*owner, name.clone()),
-        PlanType::TupleMutRef(elements) => PlanType::Tuple(elements.clone()),
-        _ => return Err("invalid Body IR mutable parameter reference".into()),
-    };
     let referent = dereferenced_place(&place, referent, span)?;
     let reborrow = temporary(builder, reference, span);
     builder.emit(plan_assign(reborrow.clone(), RvalueKind::MutBorrow(referent), span));
