@@ -16,6 +16,10 @@ from rust_source import crate_identifier
 from toolchain_types import Toolchain
 
 pub const CLOSURE_DOCUMENT: str = "incan.oven.closure/1"
+# A closure compiles its host-domain units, which run while units are compiled, in one profile whatever profile it
+# compiles its target-domain units in, as the installed registry holds them: so the units of both profiles record
+# the same build of each procedural macro, and a lookup by name finds one build of it.
+pub const HOST_UNIT_PROFILE: str = "debug"
 
 
 pub model ClosureOptions:
@@ -535,32 +539,37 @@ def retain_products(realized: list[RealizedUnit], mut units: Dict[str, RealizedU
     """Retain the first verified physical view for an identical Unit and its complete product set."""
     for unit in realized:
         if unit.unit in units:
-            if not same_publication(units[unit.unit], unit):
-                return Err(graph_error(unit.binding, "one published Unit identity names different realized inputs or products"))
+            difference = publication_difference(units[unit.unit], unit)
+            if difference != "":
+                reason = f"one published Unit identity names different realized inputs or products ({difference})"
+                return Err(graph_error(unit.binding, reason))
         else:
             units[unit.unit] = unit
     return Ok(None)
 
 
-def same_publication(left: RealizedUnit, right: RealizedUnit) -> bool:
-    """Deduplicate one authenticated Unit and its products independently of the incoming old lock entry name."""
-    return (
-        left.binding.source == right.binding.source
-        and left.binding.domain == right.binding.domain
-        and left.binding.target == right.binding.target
-        and left.binding.features == right.binding.features
-        and left.source_root.0 == right.source_root.0
-        and left.kind == right.kind
-        and left.crate_name == right.crate_name
-        and left.metadata_name == right.metadata_name
-        and left.crate_hash == right.crate_hash
-        and left.library.path.name() == right.library.path.name()
-        and left.library.digest == right.library.digest
-        and left.graph.digest == right.graph.digest
-        and left.portable.digest == right.portable.digest
-        and left.installed_edges == right.installed_edges
-        and linked_units(left.edges) == linked_units(right.edges)
-    )
+def publication_difference(left: RealizedUnit, right: RealizedUnit) -> str:
+    """
+    What differs between two realizations of one authenticated Unit, independently of the incoming old lock entry
+    name; empty when they are one publication.
+    """
+    checks = [
+        ("source", left.binding.source == right.binding.source),
+        ("domain", left.binding.domain == right.binding.domain),
+        ("target", left.binding.target == right.binding.target),
+        ("features", left.binding.features == right.binding.features),
+        ("source root", left.source_root.0 == right.source_root.0),
+        ("kind", left.kind == right.kind),
+        ("crate name", left.crate_name == right.crate_name and left.metadata_name == right.metadata_name),
+        ("crate hash", left.crate_hash == right.crate_hash),
+        ("library name", left.library.path.name() == right.library.path.name()),
+        ("library", left.library.digest == right.library.digest),
+        ("graph", left.graph.digest == right.graph.digest),
+        ("portable inputs", left.portable.digest == right.portable.digest),
+        ("installed edges", left.installed_edges == right.installed_edges),
+        ("edges", linked_units(left.edges) == linked_units(right.edges)),
+    ]
+    return ", ".join([name for name, same in checks if not same])
 
 
 def linked_units(edges: list[RealizedEdge]) -> list[str]:

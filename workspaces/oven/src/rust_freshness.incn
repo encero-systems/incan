@@ -149,7 +149,7 @@ pub def reconciled_rust_key(
     command = fingerprint(invocation_facts(arguments, project, directory))?
     authored = fingerprint(sorted(sources))?
     native = fingerprint(sorted(artifacts))?
-    ambient = fingerprint(environment_inputs(variables, environment)?)?
+    ambient = fingerprint(environment_inputs(variables, environment, project)?)?
     digest = "sha256:" + fingerprint(["incan.oven.rust-unit/1", compiler, command, authored, native, ambient])?
     codegen = "sha256:" + fingerprint([CODEGEN_DOMAIN, command, authored, ambient])?
     # 3. Provenance is recorded but deliberately absent from the digest above.
@@ -383,20 +383,22 @@ pub def extern_paths(arguments: list[str]) -> list[str]:
     return paths
 
 
-def environment_inputs(names: list[str], environment: Dict[str, str]) -> Result[list[str], str]:
+def environment_inputs(names: list[str], environment: Dict[str, str], project: Path) -> Result[list[str], str]:
     """
     Observe tracked variables with package overrides, distinguishing unset from empty Unicode values. A watching request
-    also records each variable it read from the process environment, by `environment_observation`.
+    also records each variable it read from the process environment, by `environment_observation`. A value naming a
+    location inside the unit's own source root, such as the `OUT_DIR` a recorded build-script fact restores there, is
+    observed relative to that root, like the unit's sources.
     """
     mut inputs: list[str] = []
     for name in sorted(names):
         inputs.append(name)
         if name in environment:
-            inputs.extend(observed_environment_value(name, environment[name])?)
+            inputs.extend(observed_environment_value(name, environment[name], project)?)
             continue
         note_variable(name, environment_observation(name)?)
         match env_var(name):
-            Ok(value) => inputs.extend(observed_environment_value(name, str(value))?)
+            Ok(value) => inputs.extend(observed_environment_value(name, str(value), project)?)
             Err(error) =>
                 match error:
                     VarError.NotPresent => inputs.append("unset")
@@ -473,8 +475,13 @@ def dependency_target(target: str, prefixes: list[str]) -> str:
     return target
 
 
-def observed_environment_value(name: str, value: str) -> Result[list[str], str]:
-    """Refuse an embedded physical location rather than give location-dependent programs equal identities."""
+def observed_environment_value(name: str, value: str, project: Path) -> Result[list[str], str]:
+    """
+    Refuse an embedded physical location rather than give location-dependent programs equal identities; a location
+    inside the unit's source root is the same location wherever the root is.
+    """
+    if value == project.0 or value.startswith(project.0 + "/"):
+        return Ok(["source-root", value[len(project.0):]])
     if value.startswith("/") or value.startswith("\\\\") or (len(value) > 2 and value[1:3] in [":/", ":\\"]):
         return Err(f"unit identity refused: Rust observes location-bearing environment {name}")
     return Ok(["set", value])

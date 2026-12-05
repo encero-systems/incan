@@ -530,14 +530,18 @@ fn compilation_arguments(
     if kind == UnitKind::Test {
         args.push("--test".into());
     }
-    if kind != UnitKind::Library && debuginfo != "0" {
-        args.push("-Csplit-debuginfo=unpacked".into());
+    if let Some(split) = split_debuginfo(kind, debuginfo, &identity.target) {
+        args.push(format!("-Csplit-debuginfo={split}"));
     }
-    for (name, path) in externs {
-        args.push("--extern".into());
-        args.push(format!("{name}={}", path.display()));
-    }
+    args.extend(crate::cross_target::extern_arguments(externs));
     args
+}
+
+/// Leave a development executable's debug information in its objects, except on Apple targets, whose debug map names
+/// the objects the development link keeps. Elsewhere a split writes each codegen unit's `.dwo` under a name carrying
+/// rustc's per-invocation suffix, which the executable records, so a warm and a cold build of one source would differ.
+fn split_debuginfo(kind: UnitKind, debuginfo: &str, target: &str) -> Option<&'static str> {
+    (kind != UnitKind::Library && debuginfo != "0" && target.ends_with("-apple-darwin")).then_some("unpacked")
 }
 
 /// Select unoptimized native code for the debug profile and optimized native code for the release profile.
@@ -623,7 +627,10 @@ fn absolute_rpaths(linked: &[(String, PathBuf)], identity: &DriverIdentity, darw
 
 #[cfg(test)]
 mod tests {
-    use super::{PrivateOutput, UnitKind, debuginfo, incremental_session, native_incremental, optimization_level};
+    use super::{
+        PrivateOutput, UnitKind, debuginfo, incremental_session, native_incremental, optimization_level,
+        split_debuginfo,
+    };
     use std::path::{Path, PathBuf};
 
     const CALLABLE_LENDING_SOURCE: &str = r#"def twice(callback: (int) -> bool) -> bool:
@@ -1202,6 +1209,27 @@ pub def owned(limit: int) -> bool:
         assert_eq!(debuginfo(UnitKind::Test, false), "0");
         assert_eq!(debuginfo(UnitKind::Program, true), "2");
         assert_eq!(debuginfo(UnitKind::Library, false), "2");
+    }
+
+    /// Only Apple targets split a development executable's debug information: elsewhere the split names would make a
+    /// warm and a cold build differ.
+    #[test]
+    fn split_debug_information_follows_the_target() {
+        assert_eq!(
+            split_debuginfo(UnitKind::Program, "2", "aarch64-apple-darwin"),
+            Some("unpacked")
+        );
+        assert_eq!(
+            split_debuginfo(UnitKind::Test, "2", "x86_64-apple-darwin"),
+            Some("unpacked")
+        );
+        assert_eq!(
+            split_debuginfo(UnitKind::Program, "2", "x86_64-unknown-linux-gnu"),
+            None
+        );
+        assert_eq!(split_debuginfo(UnitKind::Test, "2", "aarch64-unknown-linux-gnu"), None);
+        assert_eq!(split_debuginfo(UnitKind::Program, "0", "aarch64-apple-darwin"), None);
+        assert_eq!(split_debuginfo(UnitKind::Library, "2", "aarch64-apple-darwin"), None);
     }
 
     /// Debug compilation remains fast while release compilation retains optimized native code.

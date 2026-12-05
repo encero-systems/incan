@@ -3,7 +3,7 @@
 from rust::std::fs import OpenOptions, metadata
 from std.fs import Path
 from std.json import JsonValue
-from c_interop import CArtifactKind, CArtifactOrigin, CInteropArtifact, CInteropTarget, host_triple
+from c_interop import CArtifactKind, CArtifactOrigin, CInteropArtifact, CInteropTarget, target_triple
 from dependency_commands import DependencyVerb, parse_dependency_command
 from dependency_plans import (
     chosen_name,
@@ -355,7 +355,7 @@ pub def test_a_changed_static_archive_is_refused_by_a_locked_build() -> Result[N
     scratch = scratch_directory()?
     root = scratch.path().joinpath("app")
     make_directory(root.joinpath("src"))?
-    manifest = f"[project]\nname = \"app\"\nversion = \"0.1.0\"\n\n[interop.c]\n\n[[interop.c.targets]]\ntarget = \"{host_triple()}\"\n\n[[interop.c.targets.artifacts]]\nname = \"bridge\"\nkind = \"static\"\npath = \"libbridge.a\"\n"
+    manifest = f"[project]\nname = \"app\"\nversion = \"0.1.0\"\n\n[interop.c]\n\n[[interop.c.targets]]\ntarget = \"{target_triple()}\"\n\n[[interop.c.targets.artifacts]]\nname = \"bridge\"\nkind = \"static\"\npath = \"libbridge.a\"\n"
     write(root.joinpath("loaf.toml"), manifest)?
     write(root.joinpath("src/main.incn"), "def main() -> None:\n    println(\"app\")\n")?
     archive = root.joinpath("libbridge.a")
@@ -367,7 +367,7 @@ pub def test_a_changed_static_archive_is_refused_by_a_locked_build() -> Result[N
         Err(message) =>
             assert "would change at static artifact" in message
             assert "bridge" in message
-            assert host_triple() in message
+            assert target_triple() in message
             assert "oven lock" in message
     return Ok(None)
 

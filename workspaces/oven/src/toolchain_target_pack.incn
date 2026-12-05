@@ -1,0 +1,79 @@
+"""
+Pack a target's support component as that target's own installation (RFC 163).
+
+A build host compiles a target's support with its own driver, against a registry whose host-domain units run here.
+The target host installs it with the target's driver and the target's builds of those host-domain units. The support
+component names what that installation ships in place of the build host's:
+
+- `host_driver`: the target's compiler driver, `incan-rustc-driver-<suffix>`, with `incan-link-<suffix>` beside it;
+- `host_registry_units` and `host_registry_lock`: the target's registry closure, its host-domain units the target's
+  builds and every edge to them rebound;
+- its `host_units` and `local_host_units` listings: the target's builds of the host-domain crates its support links.
+
+Compiler records are sealed by the driver that reads them, so the target host seals them when it packs the
+installation again.
+"""
+
+from std.fs import Path
+from std.json import JsonValue
+from files import read_json
+from json_fields import required_items, required_text
+from target_link import ShippedHostUnit, located, shipped_host_units
+from target_selection import cross_target
+from toolchain import NativeCrate, Toolchain, toolchain_directory
+from unit_publication import import_payload
+
+
+pub model TargetInstallation:
+    """The toolchain a target's installation ships, and the driver that seals its compiler records here, if any."""
+
+    pub shipped: Toolchain
+    pub sealing_driver: str
+
+
+pub def target_installation(toolchain: Toolchain) -> Result[TargetInstallation, str]:
+    """
+    The selected target's support, described as that target's installation.
+
+    1. Ship the target's driver and registry closure in place of the build host's.
+    2. Admit the shipped registry's artifacts under their closure entries, so they are packed by identity.
+    3. Link the target's builds of the host-domain crates in place of the build host's.
+    """
+    target = cross_target()
+    directory = toolchain_directory()?
+    document = read_json(directory.joinpath("toolchain.json"))?
+    # 1. The support names what its installation ships; the build host's driver stays here.
+    mut shipped = toolchain
+    shipped.driver = located(directory, field(document, "host_driver", target)?).0
+    shipped.registry_units = located(directory, field(document, "host_registry_units", target)?).0
+    shipped.registry_lock = located(directory, field(document, "host_registry_lock", target)?).0
+    shipped.c_compiler = ""
+    # 2. A shipped unit carries the identity its closure entry names.
+    closure = Path(shipped.registry_units)
+    for row in required_items(read_json(closure)?, "units")?:
+        artifact = located(closure.parent(), required_text(row, "artifact")?)
+        import_payload(artifact, required_text(row, "entry")?)?
+    # 3. Each build of a procedural macro that runs here gives way to the target's build of the same crate.
+    shipped.externs = target_externs(toolchain.externs, shipped_host_units()?)
+    return Ok(TargetInstallation(shipped=shipped, sealing_driver=""))
+
+
+def target_externs(externs: list[NativeCrate], shipped: list[ShippedHostUnit]) -> list[NativeCrate]:
+    """The support's crates, each build host's procedural macro replaced by the target's build of the same crate."""
+    mut result: list[NativeCrate] = []
+    for native in externs:
+        mut selected = native
+        if native.path.endswith(".dylib") or native.path.endswith(".dll"):
+            for unit in shipped:
+                if unit.crate_name == native.name:
+                    selected = NativeCrate(name=native.name, path=unit.artifact)
+                    break
+        result.append(selected)
+    return result
+
+
+def field(document: JsonValue, name: str, target: str) -> Result[str, str]:
+    """One required text field of the target support that names part of its installation."""
+    return document.require(name).and_then((found) => found.expect_str()).map_err(
+        (error) => f"the {target} support cannot ship as an installation: {name}: {error.message()}",
+    )

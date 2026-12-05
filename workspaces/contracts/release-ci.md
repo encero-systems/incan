@@ -1,6 +1,6 @@
 # Verify an installed release toolchain
 
-Release qualification starts from the immutable host bundle in `build-toolchain.json`, builds the selected checkout's compiler and complete shipped closure, and verifies the candidate directly and through a fresh installation. Installing the released toolchain is a seed selection; it is not evidence that the checkout compiler passed. DD-0010's fixed-point mode becomes a required release-workflow stage once the separate reproducibility work lands.
+Release qualification starts from the immutable host bundle in `build-toolchain.comic`, builds the selected checkout's compiler and complete shipped closure, and verifies the candidate directly and through a fresh installation. Installing the released toolchain is a seed selection; it is not evidence that the checkout compiler passed. DD-0010's fixed-point mode becomes a required release-workflow stage once the separate reproducibility work lands.
 
 ## Installed verification
 
@@ -33,7 +33,7 @@ The seed census is read back instead of run when a finished census of the same t
 
 The candidate census must have the same case keys as the seed census over the same committed fixture tree, preserve every seed PASS, and preserve the committed baseline. A fresh installation at another source, home, and Rust-sysroot path must reproduce every direct candidate outcome. Linux additionally pulls the pinned Clang artifact with oras and unpacks it through Incan libraries; macOS evidence does not establish that branch.
 
-The toolchain version directory remains `0.6.0-dev.11` because it is the installed release identity, not an orchestration name.
+The toolchain version directory remains `0.6.0-dev.12` because it is the installed release identity, not an orchestration name.
 
 ## Publication
 
@@ -44,7 +44,7 @@ incan run scripts/publish_build_toolchain.incn -- \
   COMMIT MAC_ARCHIVE MAC_OVEN MAC_LSP LINUX_ARCHIVE LINUX_OVEN LINUX_LSP
 ```
 
-The program validates both complete bundles before publishing either, pushes each annotated OCI artifact once, reads the digest returned by that push, and atomically rewrites `build-toolchain.json` only after both pushes succeed. It does not change repository variables. A failed second push can leave the first immutable artifact present, but the checked-in pin remains unchanged.
+The program validates both complete bundles before publishing either, pushes each annotated OCI artifact once, reads the digest returned by that push, and atomically rewrites `build-toolchain.comic` only after both pushes succeed. It does not change repository variables. A failed second push can leave the first immutable artifact present, but the checked-in pin remains unchanged.
 
 ## Baseline maintenance
 

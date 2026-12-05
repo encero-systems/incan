@@ -85,6 +85,18 @@ pub model RegistryUnits:
     # A project lock's mode orders compatible versions before the existing producer and profile tie-breaks.
     pub resolution_mode: str = ""
 
+    pub def with_host_units(self, hosted: RegistryUnits) -> RegistryUnits:
+        """These units with their host-domain units replaced by `hosted`'s, for another host's installation."""
+        kept = [unit for unit in self.units if unit.domain != "host"]
+        units = kept + [unit for unit in hosted.units if unit.domain == "host"]
+        installed = [binding for binding in self.installation_bindings if binding[0] != "host"] + [
+            binding for binding in hosted.installation_bindings if binding[0] == "host"
+        ]
+        return RegistryUnits(
+            units=units, search=self.search + hosted.search, anchors=self.anchors + hosted.anchors,
+            installation_bindings=installed,
+        )
+
     pub def artifact_for(self, selection: RegistrySelection, domain: str) -> Result[str, str]:
         """Bind a root only from the graph's recorded selection, selecting a singleton request when needed."""
         demand = RegistryDemand(selection=selection, domain=domain)

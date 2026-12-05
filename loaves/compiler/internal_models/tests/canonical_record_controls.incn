@@ -313,7 +313,7 @@ def compiled_output_size_controls(
     local: CheckedRecord,
     final: CheckedRecord,
 ) -> Result[None, str]:
-    """Many owner rows may exceed the former aggregate bound while one oversized owner remains refused."""
+    """Owner rows past the former aggregate bound are written and decode one by one; one oversized owner is refused."""
     body_ir = "".join(["x" for _ in range(1000000)]).encode()
     mut values: list[CompiledBodyValue] = []
     for index in range(70):
@@ -369,11 +369,15 @@ def compiled_output_size_controls(
                 reason="fixture",
             ),
         )
-    match encoded_body_rows(CompiledBodyOutputs(values=[], fallbacks=fallbacks)):
-        Err(CodecFault.LimitExceeded(bound, observed, maximum)) =>
-            assert bound == "compiled-output-row-count"
-            assert observed == 4097 and maximum == 4096
-        _ => return Err("compiled output accepted too many owner rows")
+    # A program has as many rows as it has owners: past the former bound of 4,096, every row is written and decodes.
+    owner_rows = encoded_body_rows(CompiledBodyOutputs(values=[], fallbacks=fallbacks)).map_err(
+        (_) => "compiled output of 4,097 owner rows encode",
+    )?
+    assert len(owner_rows) == 4097
+    last = owner_rows[len(owner_rows) - 1].clone()
+    match decode_compiled_body_row(last).map_err((_) => "the 4,097th owner row decode")?:
+        CompiledBodyOutput.Fallback(decoded) => assert decoded.name == "owner_14096"
+        _ => return Err("the 4,097th owner row decoded as another output kind")
     return Ok(None)
 
 

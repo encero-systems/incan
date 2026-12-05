@@ -55,6 +55,8 @@ from bakery_records import FactFile
 from provider_call_shapes import PROVIDER_CALL_SHAPES
 from provider_body_work import PreparedUnitCompletion, ProviderBodyWork
 from rust_registry import selected_registry
+from target_link import cross_link
+from target_selection import baked_selection
 from rust_manifest import RustFacet, package_environment, rust_facet
 from rust_build import (
     BuiltUnit,
@@ -774,14 +776,18 @@ pub def library_compile_arguments(
         context = fingerprint([unit, declared.package, declared.version])?
         metadata = rust_metadata(profile, context)
     outputs = ["--out-dir", directory.0, "-C", metadata, "-C", f"extra-filename=-{unit}"]
+    linked = linking_with_profile(facet, request, built, search, profile)?
+    mut unit_options: list[str] = []
+    # A published registry unit is compiled as its authors released it: its lints never fail a consumer's build.
+    if request.publisher is not None:
+        unit_options = ["--cap-lints", "allow"]
+    # A procedural macro or other shared library compiled for another target links against that target's files.
+    if declared.kind in ["proc-macro", "dylib", "cdylib"] and "--target" in linked:
+        if let Some(link) = cross_link()?:
+            unit_options = unit_options + link.arguments
     return Ok(
-        arguments + outputs + ["--emit", f"link,dep-info={dependencies.0}"] + linking_with_profile(
-            facet,
-            request,
-            built,
-            search,
-            profile,
-        )? + remap_arguments(facet.project, [], Path(request.rustc).parent().parent().0)?,
+        arguments + outputs + ["--emit", f"link,dep-info={dependencies.0}"] + linked + unit_options
+        + remap_arguments(facet.project, [], Path(request.rustc).parent().parent().0)?,
     )
 
 
@@ -931,7 +937,8 @@ def compile_local_rust_library(
     observed = observed_publisher_externs(arguments, request.publisher)
     reached_search = facet_search(facet, built)?
     store = rust_store()?
-    name = rust_unit_name("library", declared.crate_name, context)
+    selected = baked_selection(context, declared.version, facet.domain == DependencyDomain.Host)
+    name = rust_unit_name("library", declared.crate_name, selected)
     # 2. One bake per name at a time, in any checkout; a waiter finds what the holder baked.
     held = claim_rust(store, name)?
     view_prior_evidence(store, name, directory, dependencies)?
@@ -1118,7 +1125,7 @@ def compile_rust_producer(
     invoke_rustc(request.rustc, discovered, environment, false, declared.crate_name)?
     observations = compilation_observations(Path(facet.project), dependencies, arguments, linked, toolchain)?
     identified = rust_library_producer_key(facet, directory, arguments, environment, request, toolchain)?
-    trace(f"unit {declared.crate_name} rust: compiled identity={identified.digest} (not baked)")
+    trace(f"unit {declared.crate_name} rust: compiled identity={identified.digest} (not baked) {identified.refusal}")
     pending = directory.joinpath(f"{declared.crate_name}.incngraph.{id()}.pending")
     scratch = incremental_directory(request, facet, "library")
     incremental = rust_incremental_arguments(scratch, arguments)

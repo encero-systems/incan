@@ -20,13 +20,24 @@ source at a time, so concurrent generations never share mutable output. The Oven
 which the first of them to start builds. Loaf tests start with one source from each root while it builds, and the
 other Oven sources follow. Logs still join in the order above. The worker projects are removed after all invocations exit.
 
+Every invocation's tests make their scratch directories in one directory of the step's own (`OVEN_TEST_SCRATCH`), made
+under the temporary directory the step inherits. The step removes it when its invocations have exited, whether they
+passed, failed or the step stopped on an error, together with anything a test sealed there, such as the Rust runtime an
+installer retains read-only in a test home. The processes they start keep the inherited temporary directory, so a
+resident that outlives the step never depends on the removed one.
+
+When an invocation exits, the step stops every process it observed under it, except the residents its invocations
+share: an engine or settlement of the builder bakery or of the installed home's bakery, and a compiler worker of that
+home, whichever invocation happened to start it. Another invocation may be mid-request on one of them, so the step
+leaves them to their owner: the home's `oven owner stop`, or a release's installed-verifier teardown.
+
 A source that needs a settled installation runs alone after every other invocation has exited. Its compile-only
 listing (`--list`, logged as `NNN-<source>-compile.log` and never joined) starts first among the others, so the run
 alone reuses the compiled unit and only its tests wait.
 """
 
 from rust::std::cell import RefCell
-from rust::std::env import args
+from rust::std::env import args, temp_dir
 from rust::std::fs import File
 from rust::std::io import copy as copy_stream
 from rust::std::os::unix::process import CommandExt
@@ -38,6 +49,9 @@ from rust::std::time import Duration, Instant
 from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
+from std.tempfile import TemporaryDirectory
+from pub::incan_platform.directory_retention import remove_retained_tree
+from shared_residents import shared_places, spared_members
 from check_support import compile_pattern, io_result, make_directory, read, repository_root, write, write_stderr
 from release_support import (
     ReleaseMember,
@@ -107,6 +121,8 @@ pub model Invocation:
     pub workers: list[str] = []
     # Retain this invocation's child trace through an ordinary traced release, even outside the opening wave.
     pub observe_timing: bool = false
+    # Stores and homes whose residents every invocation shares, which no single invocation's end stops.
+    pub shared: list[str] = []
 
 
 pub model Summary:
@@ -148,6 +164,8 @@ model Running:
     # When its process tree was last probed, in milliseconds after it started; none before the first probe.
     probed_ms: Option[int] = None
     trace_span: Option[ReleaseSpan] = None
+    # The stores and homes whose residents its end leaves running, as its invocation names them.
+    shared: list[str] = []
 
 
 model ActiveSettlement:
@@ -252,8 +270,13 @@ def run(options: Options) -> Result[str, str]:
     logs = options.evidence.joinpath("oven-tests")
     make_directory(logs)?
     bakery = selected_builder_bakery(get_or("INCAN_BUILDER_BAKERY", ""), get_or("INCAN_BUILDER_HOME", ""))
-    planned = invocations(root, options.evidence, logs, options.jobs, bakery)?
-    outcome = planned_outcome(options.oven, planned, options.jobs, options.memory, options.keep_going)?
+    scratch = step_scratch()?
+    planned = invocations(root, options.evidence, logs, options.jobs, bakery, scratch.path().0)?
+    finished = planned_outcome(options.oven, planned, options.jobs, options.memory, options.keep_going)
+    # The tests' temporary files go whether the step passed, failed or stopped on an error.
+    released = remove_test_scratch(scratch.path())
+    outcome = finished?
+    released?
     remove_worker_projects(planned)?
     log = options.evidence.joinpath("oven-tests.log")
     joined = join_logs(outcome.started, log)?
@@ -262,19 +285,39 @@ def run(options: Options) -> Result[str, str]:
     return report(options.evidence, summary, outcome.succeeded)
 
 
+pub def step_scratch() -> Result[TemporaryDirectory, str]:
+    """
+    A fresh directory for the step's temporary files, made under the temporary directory it inherits and resolved, so
+    every path a test builds on it has the one spelling Oven records.
+    """
+    inherited = Path(str(temp_dir().display()))
+    resolved = io_result(inherited.resolve())?
+    return io_result(TemporaryDirectory.try_new_with("oven-tests-", "", Some(resolved)))
+
+
+pub def remove_test_scratch(directory: Path) -> Result[None, str]:
+    """Remove the step's temporary directory with everything its tests left there, thawing what they sealed."""
+    return remove_retained_tree(directory.0).map_err(
+        (error) => f"cannot remove the Oven tests' temporary directory {directory.0}: {error}",
+    )
+
+
 pub def invocations(
     root: Path,
     evidence: Path,
     logs: Path,
     jobs: int,
     builder_bakery: str = "",
+    scratch: str = "",
 ) -> Result[list[Invocation], str]:
     """
     Plan fixed-order invocations; each Oven source may run in any of one private worker project per job.
 
     A nonempty `builder_bakery` names the Bakery selected for installed verification. Oven sources, release-profile
     Loaf tests, and their nested commands use it to find any unit whose full identity matches. The installed Oven
-    step's compile-ahead prepares the shared project library in that same Bakery.
+    step's compile-ahead prepares the shared project library in that same Bakery. A nonempty `scratch` is the
+    directory every invocation's tests make their scratch directories in. The builder bakery and the installed home
+    (`INCAN_HOME`) are the places whose residents the invocations share.
     """
     mut planned: list[Invocation] = []
     oven = root.joinpath("workspaces/oven")
@@ -287,6 +330,9 @@ pub def invocations(
     mut shared: Dict[str, str] = {}
     if builder_bakery != "":
         shared["INCAN_BAKERY"] = builder_bakery
+    if scratch != "":
+        shared["OVEN_TEST_SCRATCH"] = scratch
+    residents = shared_places([builder_bakery, get_or("INCAN_HOME", "")])
     for source in sources:
         if not source.is_file():
             return Err("Oven test sources are absent")
@@ -295,6 +341,7 @@ pub def invocations(
         mut planned_source = invocation(unit, "", PROJECT_RESERVATION_BYTES, logs, len(planned), source, alone, workers)
         planned_source.environment = shared
         planned_source.observe_timing = alone or source.name() == "test_bakery.incn"
+        planned_source.shared = residents
         planned.append(planned_source)
     compiler = root.joinpath("loaves/compiler").0 + "/"
     for source in loaf_tests(root.joinpath("loaves"))?:
@@ -303,6 +350,7 @@ pub def invocations(
         arguments = ["test", source.0, "--profile", "release"]
         mut planned_loaf = invocation(arguments, loaf.0, reservation_of(source, compiler), logs, len(planned), source)
         planned_loaf.environment = shared
+        planned_loaf.shared = residents
         planned.append(planned_loaf)
     return Ok(planned)
 
@@ -421,6 +469,7 @@ pub def compile_ahead(planned: list[Invocation]) -> list[Invocation]:
                 timeout_seconds=item.timeout_seconds,
                 workers=item.workers,
                 observe_timing=item.observe_timing,
+                shared=item.shared,
             ),
         )
     return ahead
@@ -689,6 +738,7 @@ def poll_active_once(active: list[Running], ignored_prefix: int, trace: Option[R
                             worker=item.worker,
                             probed_ms=probed_ms,
                             trace_span=item.trace_span,
+                            shared=item.shared,
                         ),
                     )
     if stopped or len(errors) > 0:
@@ -749,6 +799,7 @@ def start_waiting(
                         census_error=None,
                         worker=worker,
                         trace_span=span,
+                        shared=planned[index].shared,
                     ),
                 )
                 if len(errors) > 0:
@@ -806,7 +857,9 @@ def settle_invocation(
             Ok(_) => None
             Err(message) => errors.append(message)
     custody = running_custody(item, probe)
-    if let Some(message) = stop_owned_child(item.child.clone(), custody, item.position):
+    # Residents the invocations share stay up: another invocation may be mid-request on one this one started.
+    spared = spared_members(custody, item.shared)
+    if let Some(message) = stop_owned_child(item.child.clone(), custody, item.position, spared):
         errors.append(message)
     return errors
 
@@ -819,9 +872,14 @@ def stop_owned_children(active: list[Running], trace: Option[ReleaseTrace]) -> l
     return errors
 
 
-def stop_owned_child(child: Rc[RefCell[Child]], custody: ReleaseTermination, position: int) -> Option[str]:
-    """Stop one owned process tree and convert its cleanup result into an accumulable diagnostic."""
-    match stop_child_process_tree(child, custody, f"Oven test invocation {position}"):
+def stop_owned_child(
+    child: Rc[RefCell[Child]],
+    custody: ReleaseTermination,
+    position: int,
+    spared: list[int],
+) -> Option[str]:
+    """Stop one owned process tree but `spared`, and convert its cleanup result into an accumulable diagnostic."""
+    match stop_child_process_tree(child, custody, f"Oven test invocation {position}", spared):
         Ok(_) => return None
         Err(message) => return Some(message)
 
@@ -873,9 +931,6 @@ def start(oven: str, planned: Invocation, worker: str, observe_timing: bool) -> 
         io_result(directory.mkdir(true, false))?
         command.env("INCAN_ENGINE_TRACE", directory.0)
         command.env("INCAN_NATIVE_TIMING", "1")
-    # The scheduler drains each child's descendants when the invocation settles. Keep its resident compiler
-    # workers in that same lifetime while allowing artifact reuse through the selected Bakery.
-    command.env("INCAN_RELEASE_INVOCATION", planned.log.0)
     command.stdin(Stdio.null()).process_group(0)
     command.stdout(log)
     command.stderr(errors)

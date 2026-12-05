@@ -6,6 +6,7 @@ from rust::std::time import Instant
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
+from release_programs import RELEASE_PROFILE, ReleaseProgram, bundle_programs
 from release_support import (
     STANDARD_PACKAGES,
     TOOLCHAIN_DIRECTORY,
@@ -29,7 +30,6 @@ const GIB: int = 1073741824
 pub const LOWERING_RESERVATION_BYTES: int = 6 * GIB
 pub const PROJECT_RESERVATION_BYTES: int = 2 * GIB
 pub const STANDARD_RESERVATION_BYTES: int = 2 * GIB
-const SUPPORT_PROGRAM: str = "workspaces/oven/src/toolchain_native.incn"
 const OVEN_OBSERVATION: str = "bundle/memory-oven-1"
 
 
@@ -47,6 +47,17 @@ pub model NativeContext:
     pub memory: int
     pub timeout_seconds: int
     pub trace: Option[ReleaseTrace] = None
+    # A target other than the build host (RFC 163): native production writes that target's support, and the owner
+    # substitute for its link facts when no published artifact reproduces their recorded owner.
+    pub target: str = ""
+    pub link_owner: str = ""
+
+    pub def toolchain_directory(self) -> Path:
+        """The toolchain this context produces: the release's, or the selected target's support inside it."""
+        release = self.home.joinpath(TOOLCHAIN_DIRECTORY)
+        if self.target == "":
+            return release
+        return release.joinpath("targets").joinpath(self.target)
 
     pub def with_repo(self, repo: Path) -> NativeContext:
         """This context reading its sources from `repo`, as the seed's tools read the seed's tool source."""
@@ -62,6 +73,8 @@ pub model NativeContext:
             memory=self.memory,
             timeout_seconds=self.timeout_seconds,
             trace=self.trace,
+            target=self.target,
+            link_owner=self.link_owner,
         )
 
 
@@ -245,6 +258,8 @@ def reserve_project_capacity(context: NativeContext, jobs: int, memory: int) -> 
         memory=memory,
         timeout_seconds=context.timeout_seconds,
         trace=context.trace,
+        target=context.target,
+        link_owner=context.link_owner,
     )
 
 
@@ -384,7 +399,7 @@ pub def beside_project(context: NativeContext) -> NativeContext:
 
 pub def require_unique_runtime_root(context: NativeContext) -> Result[None, str]:
     """Require every direct native root name in the candidate manifest to occur exactly once."""
-    manifest = read_json(context.home.joinpath(f"{TOOLCHAIN_DIRECTORY}/toolchain.json"))?
+    manifest = read_json(context.toolchain_directory().joinpath("toolchain.json"))?
     mut seen: set[str] = set()
     for entry in entries(manifest, "externs")?:
         name = manifest_text(entry, "name")?
@@ -459,7 +474,7 @@ def prepare_standard_package(
     if not project.joinpath("loaf.toml").is_file():
         return Err(f"unknown standard package: {package}")
     name = project_name(project.joinpath("loaf.toml"))?
-    toolchain = context.home.joinpath(TOOLCHAIN_DIRECTORY)
+    toolchain = context.toolchain_directory()
     manifest = read_json(toolchain.joinpath("toolchain.json"))?
     driver = absolute(manifest_text(manifest, "driver")?, toolchain)
     sysroot = absolute(manifest_text(manifest, "sysroot")?, toolchain)
@@ -708,7 +723,7 @@ pub def require_native_step(context: NativeContext, child: Step) -> Result[None,
 
 pub def common_environment(context: NativeContext) -> Dict[str, str]:
     """Pair the selected builder and its Rust workers with the same release home."""
-    return {
+    mut environment = {
         "INCAN_HOME": context.home.0,
         "INCAN_STDLIB": context.stdlib,
         "INCAN_NO_BANNER": "1",
@@ -722,6 +737,11 @@ pub def common_environment(context: NativeContext) -> Dict[str, str]:
         "SELFBUILD_OVEN": context.builder,
         "SELFBUILD_STDLIB": context.stdlib,
     }
+    if context.target != "":
+        environment["INCAN_TARGET"] = context.target
+    if context.link_owner != "":
+        environment["INCAN_OVEN_LINK_OWNER_SUBSTITUTE"] = context.link_owner
+    return environment
 
 
 pub def step(
@@ -770,7 +790,7 @@ pub def tool_build_plan(context: NativeContext, name: str, rebuild: bool, phase:
             io_result(stamp.unlink())?
     mut environment = common_environment(context)
     environment["OVEN_TRACE"] = "-"
-    child = tool_build_step(context, project, environment, phase)
+    child = tool_build_step(context, project, environment, phase, name)
     return Ok(
         NativeBuildPlan(
             name=name,
@@ -782,19 +802,29 @@ pub def tool_build_plan(context: NativeContext, name: str, rebuild: bool, phase:
     )
 
 
-def tool_build_step(context: NativeContext, project: Path, environment: Dict[str, str], phase: str) -> Step:
+def tool_build_step(
+    context: NativeContext,
+    project: Path,
+    environment: Dict[str, str],
+    phase: str,
+    name: str,
+) -> Step:
     """
     Build an ordinary tool directly, or sample the shipped Oven build the release already requires.
 
     The shipped Oven build runs beside the debug standard waves, so both it and the program observing it compile in the
     release profile: a debug compile there could link a debug package beside one still behind its link to `release`.
     """
+    program = bundle_programs().shipped
+    mut build = ["build", project.0, "--profile", str(RELEASE_PROFILE)]
+    if name == program.name:
+        build = program.build_arguments("build", project)
     if phase != "oven-build":
         return step(
             context,
             phase,
             context.builder,
-            ["build", project.0, "--profile", "release"],
+            build,
             environment,
             context.repo,
             context.evidence.joinpath(f"{phase}.log"),
@@ -806,7 +836,7 @@ def tool_build_step(context: NativeContext, project: Path, environment: Dict[str
         [
             "run",
             "--profile",
-            "release",
+            program.profile,
             context.repo.joinpath("scripts/memory_budget.incn").0,
             "--",
             "--observe-oven",
@@ -824,8 +854,11 @@ def tool_build_step(context: NativeContext, project: Path, environment: Dict[str
 
 def support_build_plan(context: NativeContext, builder_home: Path) -> Result[NativeBuildPlan, str]:
     """Plan the support helper in a private Oven project so it may build beside the release conductor."""
-    project = prepare_support_project(context)?
-    output = project.joinpath("target/incan/release/bin/oven")
+    programs = bundle_programs()
+    program = programs.native_support
+    root = prepare_support_project(context, program)?
+    project = root.joinpath(program.project)
+    output = project.joinpath(f"target/incan/{program.profile}/bin/{programs.shipped.name}")
     mut environment = common_environment(context)
     environment["INCAN_HOME"] = builder_home.0
     return Ok(
@@ -837,7 +870,7 @@ def support_build_plan(context: NativeContext, builder_home: Path) -> Result[Nat
                 context,
                 "support-tool-build",
                 context.builder,
-                ["build", project.joinpath("src/toolchain_native.incn").0, "--profile", "release"],
+                program.build_arguments("build", project),
                 environment,
                 project,
                 context.evidence.joinpath("support-tool-build.log"),
@@ -847,16 +880,17 @@ def support_build_plan(context: NativeContext, builder_home: Path) -> Result[Nat
     )
 
 
-def prepare_support_project(context: NativeContext) -> Result[Path, str]:
-    """Copy Oven sources into a release-owned root while sharing only immutable Loaf source inputs."""
+def prepare_support_project(context: NativeContext, program: ReleaseProgram) -> Result[Path, str]:
+    """Stage an isolated copy of the support project and return its private repository root."""
     root = context.lane.joinpath("support-build")
-    project = root.joinpath("workspaces/oven")
+    project = root.joinpath(program.project)
+    authored = context.repo.joinpath(program.project)
     make_directory(project)?
-    _ = io_result(context.repo.joinpath("workspaces/oven/loaf.toml").copy(project.joinpath("loaf.toml"), true, false))?
-    _ = io_result(context.repo.joinpath("workspaces/oven/src").copy(project.joinpath("src"), true, false))?
+    _ = io_result(authored.joinpath("loaf.toml").copy(project.joinpath("loaf.toml"), true, false))?
+    _ = io_result(authored.joinpath("src").copy(project.joinpath("src"), true, false))?
     # A lane relinks into one home many times and prepares this project again over its previous one.
     replace_symlink(context.repo.joinpath("loaves"), root.joinpath("loaves"))?
-    return Ok(project)
+    return Ok(root)
 
 
 def run_build_plans(context: NativeContext, plans: list[NativeBuildPlan]) -> Result[None, str]:
@@ -891,13 +925,15 @@ def complete_build_plan(plan: NativeBuildPlan) -> Result[Path, str]:
 
 def tool_paths(context: NativeContext, name: str) -> Result[tuple[Path, Path, Path], str]:
     """Resolve source output and stable lane destination for one shipped or qualification tool."""
-    if name == "oven" or name == "contracts":
-        project = context.repo.joinpath(f"workspaces/{name}")
-        output = project.joinpath(f"target/incan/release/bin/{name}")
-        mut destination = context.lane.joinpath("oven-bin/incan")
-        if name == "contracts":
-            destination = context.lane.joinpath("contracts-bin/contracts")
-        return Ok((project, output, destination))
+    program = bundle_programs().shipped
+    if name == program.name:
+        project = context.repo.joinpath(program.project)
+        output = project.joinpath(f"target/incan/{program.profile}/bin/{program.name}")
+        return Ok((project, output, context.lane.joinpath("oven-bin/incan")))
+    if name == "contracts":
+        project = context.repo.joinpath("workspaces/contracts")
+        output = project.joinpath("target/incan/release/bin/contracts")
+        return Ok((project, output, context.lane.joinpath("contracts-bin/contracts")))
     if name == "lsp":
         project = context.repo.joinpath("loaves/toolchain/incan-lsp")
         output = project.joinpath("target/incan/rust/release/bin/incan-lsp")

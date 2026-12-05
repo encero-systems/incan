@@ -1,0 +1,44 @@
+"""
+A program's compiled output has as many rows as the program has owners and modules. The compiler writes them and Oven
+reads them back one row file at a time, so neither side bounds their number (#3685).
+"""
+
+from pub::internal_models import CompiledBodyFallback, CompiledBodyOutputs, encode_compiled_body_rows
+from compiler_body_rows import read_compiled_body_outputs
+from publication import publish_binary
+from scratch import scratch_directory
+from pub::incan_platform.error_text import io_result
+
+# One row over the 4,096 that the compiler's writer and Oven's reader each refused before.
+const ROWS: int = 4097
+
+
+pub def test_a_compiled_output_past_the_former_row_bound_is_written_and_read() -> Result[None, str]:
+    """
+    4,097 owner rows go through the compiler's writer and are written one file each, named by their position as the
+    compiler names them. Oven reads every one back in its canonical order.
+    """
+    scratch = scratch_directory()?
+    output = scratch.path().joinpath("compiled-body-output")
+    io_result(output.mkdir(true, true))?
+    mut fallbacks: list[CompiledBodyFallback] = []
+    for index in range(ROWS):
+        fallbacks.append(
+            CompiledBodyFallback(module="src/main.incn", name=owner_name(index), identity=None, reason="fixture"),
+        )
+    rows = encode_compiled_body_rows(CompiledBodyOutputs(namespaces=[], values=[], fallbacks=fallbacks)).map_err(
+        (error) => f"the writer refused {ROWS} owner rows: {error:?}",
+    )?
+    assert len(rows) == ROWS
+    for index in range(ROWS):
+        # The compiler names each row file by its eight-digit position, so name order is row order.
+        publish_binary(output.joinpath(str(100000000 + index)[1:] + ".crumb"), rows[index])?
+    read = read_compiled_body_outputs(output)?
+    assert len(read.fallbacks) == ROWS and len(read.values) == 0
+    assert [fallback.name for fallback in read.fallbacks] == [owner_name(index) for index in range(ROWS)]
+    return Ok(None)
+
+
+def owner_name(index: int) -> str:
+    """An owner name whose text order is its index order."""
+    return "owner_" + str(10000 + index)

@@ -12,7 +12,7 @@ from engine_channel import Channel, SendOutcome
 from engine_messages import Message, Stop
 from engine_state import Identity
 from engine_wire import Refusal, RefusalKind, zero_id
-from resident_endpoints import bindable, prepare_directory, socket_prefix
+from resident_endpoints import bindable, prepare_directory, record_socket, recorded_socket, socket_prefix
 from unit_freshness import fingerprint
 from files import discard_file
 from publication import publish
@@ -221,7 +221,7 @@ pub def record_endpoint(record: str, socket: str) -> Result[None, Refusal]:
     Record where this generation's service listens, for callers whose runtime directory names another socket path.
     The socket path depends on the caller's environment; this record depends only on the store and the generation.
     """
-    return publish(Path(record), socket + "\n").map_err(transport)
+    return record_socket(Path(record), socket).map_err(transport)
 
 
 pub def withdraw_endpoint(record: str, socket: str) -> None:
@@ -235,13 +235,7 @@ pub def withdraw_endpoint(record: str, socket: str) -> None:
 
 pub def recorded_endpoint(record: str) -> Option[str]:
     """The socket this generation's service recorded, or `None` without a readable record."""
-    match Path(record).read_text("utf-8", "strict"):
-        Ok(text) =>
-            recorded = text.strip()
-            if recorded.startswith("/"):
-                return Some(recorded)
-            return None
-        Err(_) => return None
+    return recorded_socket(record)
 
 
 pub def record_identity(record: str, identity: Identity) -> Result[None, Refusal]:

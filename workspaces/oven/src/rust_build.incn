@@ -19,8 +19,10 @@ from driver_command import driver_command
 from intake import ManifestReader
 from loaf_local_graph import LocalFacet
 from provider_body_work import PreparedUnitCompletion, ProviderBodyWork
-from rust_activation import ActivationPurpose
-from registry_units import RegistryUnits, is_dynamic_library
+from rust_activation import ActivationPurpose, DependencyDomain
+from target_link import ShippedHostUnit, cross_link, shipped_host_units
+from target_selection import cross_target, output_profile, rustc_target_arguments, toolchain_host
+from registry_units import RegistryUnits, is_dynamic_library, sole_library
 from retained_readings import installed_digest
 from rust_target import (
     compiler_sysroot, compiler_version, decoded, deployment_target, host_triple,
@@ -29,6 +31,7 @@ from rust_target import (
 from toolchain import NativeCrate, Toolchain, load_toolchain
 from toolchain_types import InstalledRuntime
 from unit_freshness import Key, cache_identities, compiler_fingerprint, fingerprint, sdk_content_identity
+from unit_publication import import_payload
 from rust_freshness import extern_paths
 from rust_manifest import RustFacet
 from rust_publisher_inputs import PublisherArchive, PublisherRustInputs
@@ -164,7 +167,7 @@ pub model RustBuild:
 
 pub def rust_output(project: Path, profile: str) -> Path:
     """Where a project's Rust units and the receipt of its last build are stored for a profile."""
-    return project.joinpath("target").joinpath("incan").joinpath("rust").joinpath(profile)
+    return project.joinpath("target").joinpath("incan").joinpath("rust").joinpath(output_profile(profile))
 
 
 pub def prepared_build(request: RustBuild) -> Result[RustBuild, str]:
@@ -278,7 +281,17 @@ pub def select_executable_link(
 def select_platform_link(
     compiler: str, sysroot: Path, environment: Dict[str, str], native: str,
 ) -> Result[SelectedExecutableLink, str]:
-    """Frame the effective platform link, including the SDK and tools chosen by the Apple system driver."""
+    """
+    Frame the effective platform link, including the SDK and tools chosen by the Apple system driver, or the target's
+    platform files and link tools in a cross build.
+    """
+    if let Some(cross) = cross_link()?:
+        tools = [tool.0 for tool in cross.tools]
+        identity = link_tool_identity(fingerprint([native, cross.platform])?, tools)?
+        return Ok(SelectedExecutableLink(
+            environment=environment, identity=identity, arguments=cross.arguments, inputs=tools,
+            observations=link_input_observations(tools)?,
+        ))
     if OS != "macos":
         identity = linker_compiler_identity(native, sdk_content_identity(sysroot.0)?)?
         return Ok(SelectedExecutableLink(environment=environment, identity=identity))
@@ -299,7 +312,7 @@ def selected_apple_link(
         return Ok(unresolved_apple_link(environment, native, "an absolute compiler search path is required"))
     target_bin = sysroot.joinpath("lib/rustlib/aarch64-apple-darwin/bin").0
     candidates = [Path(directory).joinpath("cc").0 for directory in [target_bin] + search]
-    mut observations = apple_link_observations(candidates + sdk_paths(sysroot.0)?)?
+    mut observations = link_input_observations(candidates + sdk_paths(sysroot.0)?)?
     if first_executable(candidates)? != "/usr/bin/cc":
         return Ok(unresolved_apple_link(environment, native, "cc does not select Apple's system driver"))
     sdk = selected_sdk(sysroot.0)?
@@ -316,7 +329,7 @@ def selected_apple_link(
     sdk_settings = Path(sdk).joinpath("SDKSettings.json").0
     inputs = [cc, linker, sdk_settings]
     observations[linker] = link_input_stamp(Path(linker))?
-    identity = apple_link_identity(native, inputs)?
+    identity = link_tool_identity(native, inputs)?
     # rustc passes the selected SDK to its own linker child. Do not change what the Rust source sees.
     link = SelectedExecutableLink(
         environment=environment,
@@ -353,7 +366,7 @@ def link_input_stamp(path: Path) -> Result[str, str]:
     return Ok("absent")
 
 
-def apple_link_observations(paths: list[str]) -> Result[Dict[str, str], str]:
+def link_input_observations(paths: list[str]) -> Result[Dict[str, str], str]:
     """Capture tool and SDK selectors before resolving the compiler driver and linker."""
     mut observations: Dict[str, str] = {}
     for path in paths:
@@ -362,7 +375,7 @@ def apple_link_observations(paths: list[str]) -> Result[Dict[str, str], str]:
     return Ok(observations)
 
 
-def apple_link_identity(native: str, paths: list[str]) -> Result[str, str]:
+def link_tool_identity(native: str, paths: list[str]) -> Result[str, str]:
     """Bind the ordered compiler, linker and SDK settings bytes independently of their paths."""
     mut identities = ["incan.rust-final-link/1", native]
     for path in paths:
@@ -410,6 +423,7 @@ pub def linking_with_profile(
     2. The search directories: the registry's and the toolchain's, then those of the libraries built for the graph.
     3. One `--extern` per local edge, then one per registry edge.
     4. The optimization and debug settings of the profile.
+    5. The target of a cross build, for a target-domain unit.
     """
     # 1. The unit's code sees the features the graph activated, as `cfg(feature = ...)`.
     mut arguments: list[str] = []
@@ -417,23 +431,31 @@ pub def linking_with_profile(
         arguments.append("--cfg")
         arguments.append(f"feature=\"{feature}\"")
     # 2. The libraries the unit links, and what they link in turn, are found in the search directories, each once.
+    #    A target-domain unit of a cross build also finds the target's builds of the procedural macros it reaches.
+    shipped = shipped_host_units()?
+    mut shipped_search: list[str] = []
+    if facet.domain != DependencyDomain.Host:
+        shipped_search = [Path(unit.artifact).parent().0 for unit in shipped]
     mut searched: set[str] = set()
-    for directory in request.registry.search + request.toolchain_search + facet_search(facet, built)?:
+    for directory in request.registry.search + request.toolchain_search + facet_search(facet, built)? + shipped_search:
         if directory in searched:
             continue
         searched.add(directory)
         arguments.append("-L")
         arguments.append(f"dependency={directory}")
     # 3. Each edge names its library exactly, local edges first, so no library is chosen by scanning a directory.
-    arguments = arguments + local_externs(facet, built)? + registry_externs(facet, request)?
+    arguments = arguments + local_externs(facet, built, shipped)? + registry_externs(facet, request, shipped)?
     # 4. Both unit languages read their flags from one profile table.
     arguments = arguments + rust_arguments(profile)
-    return Ok(arguments)
+    # 5. A cross build compiles target-domain units for its target; host-domain units run here during the build.
+    return Ok(arguments + rustc_target_arguments(facet.domain == DependencyDomain.Host))
 
 
-def local_externs(facet: LocalFacet, built: Dict[str, BuiltUnit]) -> Result[list[str], str]:
+def local_externs(
+    facet: LocalFacet, built: Dict[str, BuiltUnit], shipped: list[ShippedHostUnit],
+) -> Result[list[str], str]:
     """One `--extern alias=library` per local edge; an edge whose unit is not built is an error."""
-    return Ok(extern_arguments(local_bindings(facet, built)?))
+    return Ok(extern_arguments(with_shipped_macros(facet, local_bindings(facet, built)?, built, shipped, None)?))
 
 
 pub def facet_search(facet: LocalFacet, built: Dict[str, BuiltUnit]) -> Result[list[str], str]:
@@ -470,9 +492,10 @@ def local_bindings(facet: LocalFacet, built: Dict[str, BuiltUnit]) -> Result[lis
     return Ok(bindings)
 
 
-def registry_externs(facet: LocalFacet, request: RustBuild) -> Result[list[str], str]:
+def registry_externs(facet: LocalFacet, request: RustBuild, shipped: list[ShippedHostUnit]) -> Result[list[str], str]:
     """One `--extern alias=library` per registry edge, naming the edge when no compiled library serves it."""
-    return Ok(extern_arguments(registry_bindings(facet, request.registry)?))
+    bindings = registry_bindings(facet, request.registry)?
+    return Ok(extern_arguments(with_shipped_macros(facet, bindings, {}, shipped, Some(request.registry))?))
 
 
 def registry_bindings(facet: LocalFacet, registry: RegistryUnits) -> Result[list[NativeCrate], str]:
@@ -489,12 +512,70 @@ def registry_bindings(facet: LocalFacet, registry: RegistryUnits) -> Result[list
 
 
 def extern_arguments(bindings: list[NativeCrate]) -> list[str]:
-    """Render selected structured bindings once at rustc's argument boundary."""
+    """
+    Render selected structured bindings once at rustc's argument boundary. A procedural macro of a cross build is
+    bound twice, to its host and its target build: rustc's dual loading takes from the same crate name's paths the
+    one built for the host to run and the one built for the target to record.
+    """
     mut arguments: list[str] = []
+    mut seen: set[str] = set()
     for binding in bindings:
-        arguments.append("--extern")
-        arguments.append(f"{binding.name}={binding.path}")
+        rendered = f"{binding.name}={binding.path}"
+        if rendered in seen:
+            continue
+        seen.add(rendered)
+        arguments.extend(["--extern", rendered])
     return arguments
+
+
+def with_shipped_macros(
+    facet: LocalFacet, bindings: list[NativeCrate], built: Dict[str, BuiltUnit], shipped: list[ShippedHostUnit],
+    registry: Option[RegistryUnits],
+) -> Result[list[NativeCrate], str]:
+    """
+    Add the target's build beside each procedural macro a target-domain unit of a cross build names directly, so the
+    unit records the build the target host compiles against. A build of the target host's own installation compiles
+    its host-domain units for that host already: they are the target's builds.
+    """
+    if facet.domain == DependencyDomain.Host or len(shipped) == 0 or toolchain_host() == cross_target():
+        return Ok(bindings)
+    mut result: list[NativeCrate] = []
+    for binding in bindings:
+        result.append(binding)
+        if not binding.path.endswith(".dylib") and not binding.path.endswith(".so"):
+            continue
+        match shipped_build(binding, built, shipped, registry)?:
+            Some(path) => result.append(NativeCrate(name=binding.name, path=path))
+            None => return Err(f"{facet.project} links `{binding.name}`: the target support has no target build of it")
+    return Ok(result)
+
+
+def shipped_build(
+    binding: NativeCrate, built: Dict[str, BuiltUnit], shipped: list[ShippedHostUnit], registry: Option[RegistryUnits],
+) -> Result[Option[str], str]:
+    """The target's build of the host-domain library one binding names: by Loaf version and features, or crate name."""
+    if let Some(units) = registry:
+        for unit in units.units:
+            if unit.domain != "host" or sole_library(unit)? != binding.path:
+                continue
+            for candidate in shipped:
+                same = candidate.loaf == unit.loaf and candidate.version == unit.version
+                if same and candidate.features == sorted(unit.features):
+                    return Ok(Some(admitted_shipped(candidate)?))
+        return Ok(None)
+    for unit in built.values():
+        if unit.artifact != binding.path:
+            continue
+        for candidate in shipped:
+            if candidate.crate_name == unit.crate_name:
+                return Ok(Some(admitted_shipped(candidate)?))
+    return Ok(None)
+
+
+def admitted_shipped(unit: ShippedHostUnit) -> Result[str, str]:
+    """A shipped build, admitted under the closure entry that produced it, so units linking it keep their identity."""
+    import_payload(Path(unit.artifact), unit.entry)?
+    return Ok(unit.artifact)
 
 
 pub def facet_bindings(
@@ -522,12 +603,11 @@ pub def artifact_context(facet: LocalFacet, declared: RustFacet, profile: str) -
 
     rustc records its extra filename in crate metadata, so it is a real invocation fact rather than mere provenance.
     The full unit identity controls qualification's symbol disambiguator; iteration keeps this context stable.
+    Builds of one procedural macro for two hosts share it: rustc's dual loading finds the host's build by the extra
+    filename the target's build recorded.
     """
-    digest = fingerprint(
-        [declared.crate_name, declared.edition, declared.kind, facet.domain.value()] + sorted(facet.features) + rust_arguments(
-            profile,
-        ),
-    )?
+    selection = [declared.crate_name, declared.edition, declared.kind, facet.domain.value()] + sorted(facet.features)
+    digest = fingerprint(selection + rust_arguments(profile))?
     return Ok(digest[:16])
 
 
@@ -589,6 +669,9 @@ pub model ToolchainLibraries:
 
     pub admitted_runtime: Option[InstalledRuntime] = None
     pub runtime_stamp: str = ""
+    # The target of a cross build (RFC 163): the libraries are that target's, found in the sysroot under
+    # `lib/rustlib/<target>/lib`, and the binary carries only runpaths relative to itself.
+    pub target: str = ""
 
     pub def runtime_identity(self) -> Result[tuple[str, Dict[str, str]], str]:
         """Bind the named libraries in both runtime search directories by content, keeping their stamps separate."""
@@ -675,6 +758,44 @@ pub def toolchain_libraries(rustc: str, runtime: Option[InstalledRuntime] = None
     )
 
 
+pub def target_toolchain_libraries(rustc: str, sysroot: str, target: str) -> Result[ToolchainLibraries, str]:
+    """
+    The `rustc_driver` library of the pinned release for `target`, from a target sysroot that holds its rustc-dev
+    component, for a binary built here to run on that target. The target's compiler identity is this release's version
+    output for that host: the release prints the same lines on every host but its `host`.
+    """
+    directory = Path(sysroot).joinpath("lib").joinpath("rustlib").joinpath(target).joinpath("lib")
+    if not directory.is_dir():
+        return Err(f"the target sysroot holds no libraries for {target}: {directory.0}")
+    mut found: list[Path] = []
+    for candidate in directory.iterdir().map_err((error) => f"{directory.0}: {error.message()}")?:
+        if candidate.name().startswith("librustc_driver-") and is_dynamic_library(candidate.name()):
+            found.append(candidate)
+    if len(found) != 1:
+        count = len(found)
+        return Err(f"{directory.0} holds {count} rustc_driver libraries; the rustc-dev component gives exactly one")
+    mut lines: list[str] = []
+    for line in compiler_version(rustc)?.split("\n"):
+        if line.startswith("host: "):
+            lines.append(f"host: {target}")
+        else:
+            lines.append(line)
+    mut origin = "$ORIGIN"
+    if target.endswith("apple-darwin"):
+        origin = "@loader_path"
+    environment: Dict[str, str] = {
+        "INCAN_DRIVER_RUSTC_IDENTITY": "\n".join(lines),
+        "INCAN_DRIVER_LIBRARY": f"lib/{found[0].name()}",
+        "INCAN_DRIVER_LIBRARY_DIGEST": installed_digest(found[0])?,
+    }
+    return Ok(
+        ToolchainLibraries(
+            directories=["lib", f"lib/rustlib/{target}/lib"], sysroot=sysroot, origin=origin, environment=environment,
+            target=target,
+        ),
+    )
+
+
 pub def invoke_rustc(
     rustc: str,
     arguments: list[str],
@@ -683,17 +804,26 @@ pub def invoke_rustc(
     unit: str,
     driver: Option[Toolchain] = None,
 ) -> Result[None, str]:
-    """Run the pinned rustc for one unit; a failure carries rustc's diagnostics."""
+    """
+    Run the pinned rustc for one unit; a failure carries rustc's diagnostics.
+
+    A plain rustc compiling for another target loads each procedural macro for the host and the target, as the
+    compiler does by itself for the units it compiles (`cross_target.rs`), so the unit records the target's builds.
+    """
     mut command = Command.new(rustc)
-    if let Some(toolchain) = driver:
-        command = driver_command(toolchain)?
+    mut dual = false
+    match driver:
+        Some(toolchain) => command = driver_command(toolchain)?
+        None => dual = cross_target() != "" and "--target" in arguments
     for argument in arguments:
         command.arg(argument)
+    if dual:
+        command.arg("-Zdual-proc-macros")
     for name in sorted([key for key in environment.keys()]):
         value = environment[name]
         command.env(name, value)
     command.env_remove("RUSTC_BOOTSTRAP")
-    if unstable:
+    if unstable or dual:
         command.env("RUSTC_BOOTSTRAP", "1")
     match command.output():
         Err(error) => return Err(f"cannot run {rustc}: {error}")

@@ -172,7 +172,7 @@ pub(crate) fn link_externs(
             ));
         };
         for (_, other) in candidates {
-            if !same_artifact(artifact, other)? {
+            if !crate::cross_target::host_and_target_builds(artifact, other) && !same_artifact(artifact, other)? {
                 return Err(format!(
                     "native dependency `{root}` names conflicting artifacts in the selected Loaf closure"
                 ));

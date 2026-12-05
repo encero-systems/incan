@@ -326,6 +326,7 @@ model SemanticEditMatrix:
             .env("INCAN_NATIVE_TIMING", "1")
             .env("INCAN_TRACE_DIR", trace.0)
             .env("OVEN_TRACE", native.0)
+            .env_remove("INCAN_ENGINE_TRACE")
             .output()
             .map_err((error) => str(error))?
         wall_ms = int(started.elapsed().as_millis())
@@ -990,6 +991,15 @@ def verify_native_alias_artifacts(scratch: Path) -> Result[None, str]:
             assert false, "a missing candidate cannot prove artifact identity"
         Err(reason) =>
             assert copy.0 in reason
+    # A procedural macro's builds for two platforms bind one alias side by side, each once.
+    host = scratch.joinpath("libderive.dylib")
+    target = scratch.joinpath("libderive.so")
+    write(host, "host build")?
+    write(target, "target build")?
+    mut paired = add_extern(setup.unit, NativeCrate(name="derive", path=host.0))?
+    paired = add_extern(paired, NativeCrate(name="derive", path=target.0))?
+    paired = add_extern(paired, NativeCrate(name="derive", path=target.0))?
+    assert len([native for native in paired.externs if native.name == "derive"]) == 2
     return Ok(None)
 
 def verify_completed_library_abi(scratch: Path) -> Result[None, str]:

@@ -110,8 +110,71 @@ struct ArchivePatch {
     replacement: Vec<u8>,
 }
 
+/// One member's name, where its bytes sit in the archive, and how many leading payload bytes it occupies.
+struct MemberName {
+    name: Vec<u8>,
+    /// Where a long name's bytes sit, so a replacement of the same length can overwrite them; none for a header name.
+    offset: Option<u64>,
+    /// Payload bytes the name takes: a BSD long name precedes the member's own data.
+    embedded: u64,
+}
+
+/// Read one member's name after its header. A BSD archive, as rustc writes for Darwin, stores a long name at the start
+/// of the member (`#1/<length>`); a GNU archive, as rustc writes for Linux, stores it in the `//` name table
+/// (`/<offset>`, ended by `/\n`); a short name sits in the header itself.
+fn member_name(
+    archive: &mut std::fs::File,
+    field: &str,
+    data_start: u64,
+    size: u64,
+    table: Option<&(u64, Vec<u8>)>,
+) -> Result<MemberName, Box<dyn std::error::Error>> {
+    if let Some(length) = field.strip_prefix("#1/") {
+        let length = length.trim().parse::<usize>()?;
+        let embedded = u64::try_from(length)?;
+        if embedded > size {
+            return Err("rlib member name exceeds its member size".into());
+        }
+        let mut name = vec![0_u8; length];
+        archive.read_exact(&mut name)?;
+        name.truncate(name.iter().rposition(|byte| *byte != 0).map_or(0, |end| end + 1));
+        return Ok(MemberName {
+            name,
+            offset: Some(data_start),
+            embedded,
+        });
+    }
+    let position = field
+        .strip_prefix('/')
+        .filter(|digits| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()));
+    if let Some(position) = position {
+        let (table_start, names) = table.ok_or("rlib names a long member name before its name table")?;
+        let position = position.parse::<usize>()?;
+        let rest = names
+            .get(position..)
+            .ok_or("rlib long member name lies outside its name table")?;
+        let length = rest
+            .windows(2)
+            .position(|pair| pair == b"/\n")
+            .ok_or("rlib long member name is unterminated")?;
+        let offset = table_start
+            .checked_add(u64::try_from(position)?)
+            .ok_or("rlib name table offset overflow")?;
+        return Ok(MemberName {
+            name: rest[..length].to_vec(),
+            offset: Some(offset),
+            embedded: 0,
+        });
+    }
+    Ok(MemberName {
+        name: field.trim_end_matches('/').as_bytes().to_vec(),
+        offset: None,
+        embedded: 0,
+    })
+}
+
 /// Canonicalize the Rust object names and the linker metadata that points at them. Both replacements preserve the
-/// member sizes and offsets used by the Darwin archive symbol table.
+/// member sizes and offsets the archive's symbol table records, in the BSD and the GNU archive format alike.
 fn canonicalize_archive(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let mut archive = OpenOptions::new().read(true).write(true).open(path)?;
     let mut magic = [0_u8; 8];
@@ -123,6 +186,7 @@ fn canonicalize_archive(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     // ---- Member names and link metadata extent ----
     let mut names = BTreeMap::new();
     let mut link = None;
+    let mut table = None;
     loop {
         let member_start = archive.stream_position()?;
         let mut header = [0_u8; 60];
@@ -140,41 +204,25 @@ fn canonicalize_archive(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
             .and_then(|end| end.checked_add(size % 2))
             .ok_or("rlib member offset overflow")?;
         let name_field = std::str::from_utf8(&header[..16])?.trim();
-        let extended = name_field.strip_prefix("#1/");
-        let mut stored_name = Vec::new();
-        let name = if let Some(length) = extended {
-            let length = length.trim().parse::<usize>()?;
-            if u64::try_from(length)? > size {
-                return Err("rlib member name exceeds its member size".into());
-            }
-            stored_name.resize(length, 0);
-            archive.read_exact(&mut stored_name)?;
-            stored_name
-                .iter()
-                .rposition(|byte| *byte != 0)
-                .map_or(&stored_name[..0], |end| &stored_name[..=end])
-        } else {
-            name_field.trim_end_matches('/').as_bytes()
-        };
-        if name == LINK_METADATA_NAME {
+        if name_field == "//" {
+            let mut long_names = vec![0_u8; usize::try_from(size)?];
+            archive.read_exact(&mut long_names)?;
+            table = Some((data_start, long_names));
+            archive.seek(SeekFrom::Start(next))?;
+            continue;
+        }
+        let member = member_name(&mut archive, name_field, data_start, size, table.as_ref())?;
+        if member.name == LINK_METADATA_NAME {
             if link.replace((member_start, next - member_start)).is_some() {
                 return Err("rlib repeats its link metadata member".into());
             }
-        } else if extended.is_some() && name.ends_with(b".rcgu.o") {
-            let digest = member_digest(&mut archive, size - u64::try_from(stored_name.len())?)?;
-            let replacement = canonical_member_name(name.len(), &digest)?;
-            if replacement != name {
-                let original = std::str::from_utf8(name)?.to_owned();
-                if names
-                    .insert(
-                        original,
-                        ArchivePatch {
-                            offset: data_start,
-                            replacement,
-                        },
-                    )
-                    .is_some()
-                {
+        } else if let Some(offset) = member.offset.filter(|_| member.name.ends_with(b".rcgu.o")) {
+            archive.seek(SeekFrom::Start(data_start + member.embedded))?;
+            let digest = member_digest(&mut archive, size - member.embedded)?;
+            let replacement = canonical_member_name(member.name.len(), &digest)?;
+            if replacement != member.name {
+                let original = String::from_utf8(member.name)?;
+                if names.insert(original, ArchivePatch { offset, replacement }).is_some() {
                     return Err("rlib repeats a Rust object name".into());
                 }
             }
@@ -302,6 +350,7 @@ impl rustc_driver::Callbacks for Observer {
     /// Give hand-written Rust invocations the same opt-in phase diagnostics as Incan's native boundary.
     fn config(&mut self, config: &mut interface::Config) {
         crate::native_timing::Timing::requested().configure(config);
+        crate::cross_target::configure(config);
         if self.codegen {
             config.override_queries = Some(|_session, providers| crate::native_timing::provide_codegen(providers));
         }
@@ -340,7 +389,70 @@ impl rustc_driver::Callbacks for Observer {
 
 #[cfg(test)]
 mod tests {
-    use super::write_graph;
+    use super::{ARCHIVE_MAGIC, canonicalize_archive, write_graph};
+
+    /// One `ar` member header: the name field, zero times and owners, and the payload size.
+    fn header(name: &str, size: usize) -> Vec<u8> {
+        format!("{name:<16}{:<12}{:<6}{:<6}{:<8}{size:<10}`\n", 0, 0, 0, 644).into_bytes()
+    }
+
+    /// A GNU archive, as rustc writes for Linux: the object's long name sits in the `//` table.
+    fn gnu_archive(object: &str, payload: &[u8]) -> Vec<u8> {
+        let table = format!("{object}/\n");
+        let mut bytes = ARCHIVE_MAGIC.to_vec();
+        bytes.extend(header("//", table.len()));
+        bytes.extend(table.as_bytes());
+        bytes.extend(std::iter::repeat_n(b'\n', table.len() % 2));
+        bytes.extend(header("/0", payload.len()));
+        bytes.extend(payload);
+        bytes.extend(std::iter::repeat_n(b'\n', payload.len() % 2));
+        bytes
+    }
+
+    /// A BSD archive, as rustc writes for Darwin: the object's long name precedes its data inside the member.
+    fn bsd_archive(object: &str, payload: &[u8]) -> Vec<u8> {
+        let size = object.len() + payload.len();
+        let mut bytes = ARCHIVE_MAGIC.to_vec();
+        bytes.extend(header(&format!("#1/{}", object.len()), size));
+        bytes.extend(object.as_bytes());
+        bytes.extend(payload);
+        bytes.extend(std::iter::repeat_n(b'\n', size % 2));
+        bytes
+    }
+
+    /// Objects whose names differ only in rustc's per-invocation suffix give one archive in both formats, and the
+    /// canonical name replaces the suffixed one in place.
+    #[test]
+    fn invocation_suffixes_canonicalize_in_both_archive_formats() -> Result<(), Box<dyn std::error::Error>> {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("incan-archive-names-{unique}"));
+        std::fs::create_dir_all(&directory)?;
+        let objects = ["unit-0123.cgu0.1t5b42f.rcgu.o", "unit-0123.cgu0.1ggxlf0.rcgu.o"];
+        let formats: [(&str, fn(&str, &[u8]) -> Vec<u8>); 2] = [("gnu", gnu_archive), ("bsd", bsd_archive)];
+        for (format, write) in formats {
+            let mut archives = Vec::new();
+            for (index, object) in objects.iter().enumerate() {
+                let path = directory.join(format!("{format}-{index}.rlib"));
+                let original = write(object, b"object bytes");
+                std::fs::write(&path, &original)?;
+                canonicalize_archive(&path)?;
+                let canonical = std::fs::read(&path)?;
+                if canonical.len() != original.len()
+                    || canonical.windows(object.len()).any(|name| name == object.as_bytes())
+                {
+                    return Err(format!("{format}: `{object}` was not renamed in place").into());
+                }
+                archives.push(canonical);
+            }
+            if archives[0] != archives[1] {
+                return Err(format!("{format}: the two invocations' archives still differ").into());
+            }
+        }
+        std::fs::remove_dir_all(&directory)?;
+        Ok(())
+    }
 
     /// A graph publication failure identifies the exact output that could not be written.
     #[test]

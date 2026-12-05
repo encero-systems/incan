@@ -72,6 +72,7 @@ from shared_link import carriers_present, development_link, library_witness, lin
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
 from pub::incan_platform.error_text import io_result
+from target_selection import cross_target, output_profile
 
 
 pub model CheckedUnit:
@@ -644,9 +645,12 @@ def root_registration(unit: UnitDescription) -> str:
 
 pub def executable_view(project: Path, profile: str, directory: str, name: str) -> Path:
     """The ordinary derived output location of a named executable, independent of how its unit was obtained."""
-    return project.joinpath("target/incan").joinpath(profile).joinpath(directory).joinpath(name)
+    return project.joinpath("target/incan").joinpath(output_profile(profile)).joinpath(directory).joinpath(name)
 
 
 pub def executable_project_root(binary: Path) -> str:
     """Recover the diagnostic root from an admitted executable view without reading its manifest."""
-    return binary.parent().parent().parent().parent().parent().0
+    mut root = binary.parent().parent().parent().parent().parent()
+    if cross_target() != "":
+        root = root.parent()
+    return root.0

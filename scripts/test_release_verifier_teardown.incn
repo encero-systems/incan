@@ -1,0 +1,43 @@
+"""
+The installed verifier's teardown leaves no compiler worker of the verification home alive: `oven owner stop` retires
+them, and one that outlives the stop is ended and named in the release's refusal.
+"""
+
+from rust::std::process import Command, Stdio
+from rust::std::thread import sleep
+from rust::std::time import Duration
+from std.environ import get_or
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from check_support import io_result, make_directory
+from release_verifier_teardown import finish_installed_verifier
+
+
+def test_a_compiler_worker_that_outlives_the_owner_stop_is_ended_and_named() -> Result[None, str]:
+    """
+    A verification home without workers returns the step's outcome. A process started from the home's toolchains that
+    `oven owner stop` does not retire is ended, and the teardown refuses naming its process and program.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = io_result(temporary.path().resolve())?
+    home = root.joinpath("verification home")
+    oven = home.joinpath("bin/incan")
+    make_directory(oven.parent())?
+    installed = Path(get_or("INCAN", get_or("INCAN_HOME", "") + "/bin/incan"))
+    _ = io_result(installed.copy(oven, true, true))?
+    assert finish_installed_verifier(oven.0, Ok(7))? == 7
+    worker = home.joinpath("toolchains/0.0.0/bin/incan-rustc-driver-test")
+    make_directory(worker.parent())?
+    # A link, not a copy: macOS refuses to run a copied system program, and the command still names the home's file.
+    io_result(worker.symlink_to(Path("/bin/sleep")))?
+    mut child = Command.new(worker.0).arg("60").stdin(Stdio.null()).spawn().map_err((error) => str(error))?
+    pid = int(child.id())
+    sleep(Duration.from_millis(200))
+    refused = finish_installed_verifier(oven.0, Ok(7))
+    status = child.wait().map_err((error) => str(error))?
+    match refused:
+        Ok(_) => return Err("a compiler worker that outlived `oven owner stop` passed the teardown")
+        Err(message) =>
+            assert message.contains(f"{pid} incan-rustc-driver-test 60"), message
+    assert not status.success(), "the leftover worker was not ended"
+    return Ok(None)

@@ -34,7 +34,7 @@ pub def activate_bootstrap_sources(
     return Ok(IssuedSourceGraph(facets=facets, sources=sources))
 
 
-def source_for(
+pub def source_for(
     selection: IssuedSourceSelection, parent: LocalDemand, edge: RustDependencyDeclaration, _features: list[str], _defaults: bool,
 ) -> Result[Path, str]:
     """Choose from the enrolled issuer's compatible source versions before ordinary feature activation."""

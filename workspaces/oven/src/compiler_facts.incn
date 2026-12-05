@@ -10,19 +10,30 @@ from pub::internal_models.crumb_rows import ModelField, model_description, requi
 from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, text
 from home_paths import home
 from json_fields import required_text
-from observation import file_digest, observe
+from observation import SETTLE_SECONDS, Observation, file_digest, observe, settled_since
 from publication import publish_binary
 from frozen_inputs import payload as frozen_payload
 
 
 const FACT_ROW: bytes = b"cmpfac\x00"
+# Marks an admission recorded less than `SETTLE_SECONDS` after its file last changed. A rewrite within the same
+# timestamp tick can leave the metadata as they were, so such an observation never vouches for the bytes: the next
+# admission hashes the file again, as the ledgers do with an unsettled observation.
+const UNSETTLED: str = "|unsettled"
 
 
 pub model FactAdmission:
     """A verified compiler fact generation, independent of its staging location."""
 
     pub digest: str
+    # The filesystem stamp it was admitted at, carrying the unsettled mark while the admission cannot vouch for it.
     pub observation: str
+
+    pub def stamp(self) -> str:
+        """The filesystem stamp it was admitted at, without the mark, as a file's own observation reads it."""
+        if self.observation.endswith(UNSETTLED):
+            return self.observation[:len(self.observation) - len(UNSETTLED)]
+        return self.observation
 
 
 pub def verified_fact(path: Path) -> Result[FactAdmission, str]:
@@ -34,7 +45,7 @@ pub def verified_fact(path: Path) -> Result[FactAdmission, str]:
 
 pub def relocate_fact(path: Path, admission: FactAdmission) -> Result[None, str]:
     """Retain a compiler fact after rename only when the exact verified filesystem generation survives."""
-    if observe(path)?.stamp != admission.observation:
+    if observe(path)?.stamp != admission.stamp():
         return Err(f"{path.0}: compiler fact changed while publishing installation")
     return record_fact(path, admission.digest, admission.observation)
 
@@ -49,9 +60,11 @@ pub def admit_fact(path: Path) -> Result[None, str]:
     """
     # 1. Physical aliases share admission evidence but never enter the recorded content digest.
     location = fact_record(path)?
-    before = observe(path)?.stamp
+    observed = observe(path)?
+    before = observed.stamp
     if location.is_file():
         stored = read_admission(location)?
+        # An unsettled admission carries its mark, so it never matches and the file is hashed again.
         if stored.observation == before:
             return Ok(None)
     # 2. Hashing belongs to admission, not to naming this fact in another unit's key.
@@ -59,7 +72,14 @@ pub def admit_fact(path: Path) -> Result[None, str]:
     if observe(path)?.stamp != before:
         return Err(f"{path.0}: compiler fact changed during admission")
     # 3. A replacement compiler or ABI cache is a new fact, identified by its content.
-    return record_fact(path, digest, before)
+    return record_fact(path, digest, retained_observation(observed))
+
+
+def retained_observation(observed: Observation) -> str:
+    """The observation an admission retains: its stamp once old enough to vouch for the bytes, else marked unsettled."""
+    if settled_since(observed.newest, SETTLE_SECONDS):
+        return observed.stamp
+    return observed.stamp + UNSETTLED
 
 
 def record_fact(path: Path, digest: str, observation: str) -> Result[None, str]:
@@ -104,7 +124,7 @@ pub def fact_identity(path: Path) -> Result[str, str]:
         return Ok(admission.payload)
     location = fact_record(path)?
     stored = read_admission(location)?
-    if stored.observation != observe(path)?.stamp:
+    if stored.stamp() != observe(path)?.stamp:
         return Err(f"{path.0}: compiler fact changed after admission")
     return Ok(stored.digest)
 

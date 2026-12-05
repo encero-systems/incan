@@ -1,7 +1,8 @@
 """Select optimization flags for native units and frame the flags the Incan compiler receives."""
 
 from rust::std::process import id
-from rust::std::env::consts import OS
+from target_link import cross_link
+from target_selection import cross_target, targets_apple
 from std.environ import get_or
 from std.fs import Path
 from request_directory import working_directory
@@ -48,7 +49,7 @@ pub def native_executable_arguments(profile: str) -> list[str]:
     mut arguments = native_arguments(profile)
     if profile == "release":
         arguments.append("-Cstrip=debuginfo")
-        if OS == "macos":
+        if targets_apple():
             arguments.append("-Clink-arg=-Wl,-reproducible")
             arguments.append("-Clink-arg=-Wl,-no_adhoc_codesign")
     return arguments
@@ -59,7 +60,7 @@ pub def rust_executable_arguments(profile: str) -> list[str]:
     mut arguments: list[str] = []
     if profile == "release":
         arguments.extend(["-C", "strip=debuginfo"])
-        if OS == "macos":
+        if targets_apple():
             arguments.extend(["-C", "link-arg=-Wl,-reproducible"])
             arguments.extend(["-C", "link-arg=-Wl,-no_adhoc_codesign"])
     return arguments
@@ -143,8 +144,18 @@ pub def compiled_arguments(
     dependencies: list[Tuple[str, str]] = [],
     sysroot: str = "",
 ) -> Result[list[str], str]:
-    """Use one effective unit profile and symbol identity for Oven and direct native source producers."""
+    """
+    Use one effective unit profile and symbol identity for Oven and direct native source producers. A cross build
+    compiles for its target, and links an executable against the target's platform files.
+    """
     mut arguments = driver_arguments(profile, executable) + ["--rustc-arg", "-C" + unit_metadata(identity)]
     for argument in remap_arguments(project, dependencies, sysroot)?:
         arguments.extend(["--rustc-arg", argument])
+    target = cross_target()
+    if target != "":
+        arguments.extend(["--rustc-arg", f"--target={target}"])
+    if executable:
+        if let Some(link) = cross_link()?:
+            for index in range(0, len(link.arguments), 2):
+                arguments.extend(["--rustc-arg", link.arguments[index] + link.arguments[index + 1]])
     return Ok(arguments)

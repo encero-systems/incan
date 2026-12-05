@@ -235,10 +235,25 @@ impl Dependencies {
             source: Some(std::sync::Arc::new(crate::rust_facts::RustcFacts {
                 unit: unit.clone(),
                 sysroot: sysroot.to_path_buf(),
+                target: self.compilation_target(),
                 externs: self.externs.clone(),
                 search: self.directories.clone(),
             })),
         }
+    }
+
+    /// The target Oven selects in the forwarded rustc arguments, when it is not the compiler's host.
+    pub(crate) fn compilation_target(&self) -> Option<String> {
+        let mut arguments = self.rustc_args.iter();
+        while let Some(argument) = arguments.next() {
+            if let Some(target) = argument.strip_prefix("--target=") {
+                return Some(target.to_owned());
+            }
+            if argument == "--target" {
+                return arguments.next().cloned();
+            }
+        }
+        None
     }
 
     /// The products the current invocation keeps live through Plan publication and native compilation.
@@ -281,7 +296,7 @@ fn parse_dependencies(
     checking: bool,
     allow_provider_body_count: bool,
 ) -> Result<Dependencies, String> {
-    let externs = exact_unit_externs(unit)?;
+    let externs = exact_unit_externs(unit, crate::cross_target::selects_other_target(arguments))?;
     let mut library = false;
     let mut collect_codegraph = true;
     let mut inspection = false;
@@ -427,12 +442,16 @@ fn graph_body_inputs(
     Ok((records, Some(pages)))
 }
 
-/// Validate the exact externs in declaration order before reading compiler options.
-fn exact_unit_externs(unit: &UnitDescription) -> Result<Vec<(String, PathBuf)>, String> {
-    let mut names = std::collections::BTreeSet::new();
+/// Validate the exact externs in declaration order before reading compiler options. A unit compiled for another
+/// target names a procedural macro twice: the build that runs here and the target's build it records.
+fn exact_unit_externs(unit: &UnitDescription, cross: bool) -> Result<Vec<(String, PathBuf)>, String> {
+    let allowed = if cross { 2 } else { 1 };
+    let mut names = std::collections::BTreeMap::new();
     let mut externs = Vec::new();
     for native in &unit.externs {
-        if !names.insert(&native.name) {
+        let named = names.entry(&native.name).or_insert(0);
+        *named += 1;
+        if *named > allowed {
             return Err(format!("unit names more than one exact `{}` artifact", native.name));
         }
         if !native.path.is_file() {

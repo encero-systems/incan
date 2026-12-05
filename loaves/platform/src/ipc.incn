@@ -179,7 +179,12 @@ pub class Connection:
                     Some(open) => _ = open.set_write_timeout(Some(Duration.from_secs(seconds)))
 
     pub def readable(self) -> Result[bool, str]:
-        """Ask the OS whether a byte or EOF is waiting, without consuming or retaining protocol data."""
+        """
+        Ask the OS whether a byte or EOF is waiting, without consuming or retaining protocol data.
+
+        A peer that closed while bytes it never read were waiting resets the connection on Linux, where macOS reports
+        end of file. Either is the closure a read then reports, so both answer readable.
+        """
         match self.stream.lock().map_err((_) => "the connection lock is poisoned")?.as_ref():
             None => return Err(CLOSED)
             Some(open) =>
@@ -192,6 +197,8 @@ pub class Connection:
                     Err(error) =>
                         if error.kind() == ErrorKind.WouldBlock:
                             return Ok(false)
+                        if error.kind() == ErrorKind.ConnectionReset:
+                            return Ok(true)
                         return Err(f"cannot poll socket: {error}")
 
 

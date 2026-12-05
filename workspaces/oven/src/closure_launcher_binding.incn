@@ -1,7 +1,7 @@
 """The final Oven launcher binds ordinary lock and authenticated publisher compile-closure."""
 
 from std.fs import Path
-pub from project_lock import lock_project
+from project_lock import LockCommand, LockResult, lock_project as installed_lock
 from closure_activation import activate_locked_units
 from closure_command import ClosureSourceAdmission, compile_closure_command
 from closure_compile import ActivatedUnit, ClosureOptions, ClosureProducer, FactContext, FactState, NativeClosureContext, PreparedUnit, RealizedUnit
@@ -15,6 +15,14 @@ from rust_target import compiler_version, target_configuration
 from toolchain import load_toolchain, rust_compiler
 from unit_freshness import compiler_fingerprint
 from unix_source_mode import set_unix_source_mode
+from target_source_lock import lock_target_sources, target_sources
+
+
+pub def lock_project(command: LockCommand) -> Result[LockResult, str]:
+    """Lock against the installed registry closure, or from issued sources when a release names a target plan."""
+    if let Some(plan) = target_sources()?:
+        return lock_target_sources(command, plan)
+    return installed_lock(command)
 
 
 pub def run_compile_closure(options: ClosureOptions) -> Result[i32, str]:
