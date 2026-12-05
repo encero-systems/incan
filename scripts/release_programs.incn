@@ -1,0 +1,65 @@
+"""Declare the Incan programs that produce the bundle's executables and native inputs."""
+
+from std.fs import Path
+
+pub const RELEASE_PROFILE: str = "release"
+
+
+pub model ReleaseProgram:
+    """The project, project-relative entry and profile of an Incan program used to produce the bundle."""
+
+    pub name: str
+    pub project: str
+    pub entry: str
+    pub profile: str
+
+    pub def contains(self, path: str) -> bool:
+        """Whether the repository-relative path is inside the declared project."""
+        return path.startswith(self.project + "/")
+
+    pub def affected_by(self, paths: list[str]) -> bool:
+        """Whether any changed path belongs to the project."""
+        for path in paths:
+            if self.contains(path):
+                return true
+        return false
+
+    pub def source_path(self) -> str:
+        """The repository-relative entry source."""
+        return self.project + "/" + self.entry
+
+    pub def build_arguments(self, action: str, project: Path) -> list[str]:
+        """The command prefix that selects this program and its declared build profile."""
+        return [action, project.joinpath(self.entry).0, "--profile", self.profile]
+
+
+pub model BundlePrograms:
+    """The program declarations read by the bundle's build steps and the pin guard."""
+
+    pub shipped: ReleaseProgram
+    pub native_support: ReleaseProgram
+    pub archive_unpack: ReleaseProgram
+
+    pub def all(self) -> list[ReleaseProgram]:
+        """Every release program whose output contributes to a bundle on a supported host."""
+        return [self.shipped, self.native_support, self.archive_unpack]
+
+
+pub def bundle_programs() -> BundlePrograms:
+    """Declare the source, project and profile of the shipped executable and both production helpers."""
+    project = "workspaces/oven"
+    return BundlePrograms(
+        shipped=ReleaseProgram(name="oven", project=project, entry="src/main.incn", profile=str(RELEASE_PROFILE)),
+        native_support=ReleaseProgram(
+            name="toolchain-native",
+            project=project,
+            entry="src/toolchain_native.incn",
+            profile=str(RELEASE_PROFILE),
+        ),
+        archive_unpack=ReleaseProgram(
+            name="archive-unpack",
+            project="scripts/archive_unpack",
+            entry="src/main.incn",
+            profile="debug",
+        ),
+    )

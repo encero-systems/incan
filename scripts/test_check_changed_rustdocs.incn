@@ -1,6 +1,6 @@
 """Verify rustdoc recognition across the attribute forms used in Rust source."""
 
-from check_changed_rustdocs import has_doc_comment
+from check_changed_rustdocs import has_doc_comment, missing_docs
 from check_support import repository_above
 from std.fs import Path
 
@@ -38,3 +38,37 @@ def test_an_undocumented_function_behind_a_multi_line_attribute_is_still_reporte
 def test_an_undocumented_function_is_reported() -> None:
     """An undocumented function remains undocumented across blank lines."""
     assert not has_doc_comment(["fn g() {}", "", "fn f() {}"], 2)
+
+
+def test_the_items_of_an_unsafe_trait_impl_take_their_docs_from_the_trait() -> None:
+    """`unsafe impl … for` implements a trait, so its methods are not reported, as rustc's `missing_docs` has it."""
+    source = (
+        "unsafe impl GlobalAlloc for Counting {\n"
+        + "    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {\n        null_mut()\n    }\n}"
+    )
+    assert undocumented(source) == []
+
+
+def test_the_items_of_a_generic_trait_impl_take_their_docs_from_the_trait() -> None:
+    """`impl<T> … for` implements a trait."""
+    assert undocumented("impl<T: Clone> Probe for Holder<T> {\n    fn probe(&self) {}\n}") == []
+
+
+def test_a_trait_impl_header_over_several_lines_still_covers_its_items() -> None:
+    """A header whose `for` and opening brace come on later lines still opens a trait implementation."""
+    source = "impl<T> Probe\n    for Holder<T>\nwhere\n    T: Clone,\n{\n    fn probe(&self) {}\n}"
+    assert undocumented(source) == []
+
+
+def test_the_undocumented_methods_of_an_inherent_impl_are_still_reported() -> None:
+    """An `impl` without `for` is inherent, also a generic one behind a higher-ranked bound: its methods need docs."""
+    source = "impl<F> Holder<F>\nwhere\n    F: for<'a> Fn(&'a u8),\n{\n    fn run(&self) {}\n}\n\nunsafe fn raw() {}"
+    assert undocumented(source) == ["5: fn `run`", "8: fn `raw`"], str(undocumented(source))
+
+
+def undocumented(source: str) -> list[str]:
+    """The findings for `source` with every line changed."""
+    lines = source.split("\n")
+    match missing_docs(lines, [index + 1 for index in range(len(lines))]):
+        Ok(findings) => return findings
+        Err(message) => return [message]
