@@ -50,7 +50,8 @@ use incan_lang::interop::{RustItemKind, RustItemMetadata};
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::body_ir::NativeUnionDeclaration;
 use incan_semantics_core::executable_representation::{
-    EXECUTABLE_REPRESENTATION_VERSION, PreparedSurface, SurfaceFragments, SurfaceReader, prepare_surface_fragments,
+    EXECUTABLE_REPRESENTATION_VERSION, PreparedSurface, PublicationSource, SurfaceFragments, SurfaceReader,
+    prepare_surface_fragments,
 };
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind};
 
@@ -435,7 +436,7 @@ pub fn prepare_executable_surface(
     native_storage: bool,
 ) -> CliResult<PreparedSurface> {
     let surface = prepare_executable_fragments(manifest, bodies, native_storage)?;
-    surface.encode(manifest, native_storage, |_| false)
+    surface.encode(manifest, native_storage, |_| false, &BTreeMap::new())
 }
 
 /// Checked Loaf fragments and the exact public identities used to select them.
@@ -452,6 +453,7 @@ impl LoafSurfaceFragments {
         manifest: &LibraryManifest,
         native_storage: bool,
         native_export: impl Fn(&CanonicalSymbolId) -> bool,
+        sources: &BTreeMap<&str, PublicationSource<'_>>,
     ) -> CliResult<PreparedSurface> {
         let linked_layout = |fragment: &mut incan_semantics_core::executable_representation::ExecutableDeclaration| {
             if let Some(model) = fragment.nominal_mut()
@@ -471,6 +473,7 @@ impl LoafSurfaceFragments {
                 &manifest.version,
                 &self.public,
                 native_storage.then_some(&linked_layout),
+                sources,
             )
             .map_err(|error| {
                 CliError::failure(format!(
@@ -509,6 +512,50 @@ pub fn prepare_executable_fragments(
             ))
         })?;
     Ok(LoafSurfaceFragments { public, fragments })
+}
+
+/// Report each unavailable public declaration once, using the same audit that selected the published surface.
+pub fn report_uncovered_declarations(
+    manifest: &LibraryManifest,
+    surface: &PreparedSurface,
+    sources: &BTreeMap<&str, PublicationSource<'_>>,
+) {
+    use incan_frontend::{ast::Span, diagnostics::CompileError};
+    use incan_semantics_core::{SemanticSourceTargetKind, canonical_module_identity};
+
+    for refusal in &surface.uncovered {
+        let Some(owner) = canonical_module_identity(&refusal.identity) else {
+            continue;
+        };
+        let Some(source) = sources.get(owner.as_str()) else {
+            continue;
+        };
+        let detail = refusal
+            .form
+            .as_deref()
+            .map_or_else(|| refusal.reason.to_string(), str::to_owned);
+        let hint = match refusal.identity.kind {
+            SemanticSourceTargetKind::Function
+            | SemanticSourceTargetKind::Method
+            | SemanticSourceTargetKind::Partial => {
+                "Programs cannot call this declaration until its body compiles. Fix the form here and rebuild the Loaf."
+            }
+            _ => {
+                "Programs that need this declaration's executable representation cannot use it until the Loaf can publish it."
+            }
+        };
+        let warning = CompileError::warning(
+            format!(
+                "Loaf `{}` version {} could not publish `{}`: {detail}",
+                manifest.name, manifest.version, refusal.identity.declaration_name,
+            ),
+            Span::new(refusal.span.start, refusal.span.end),
+        )
+        .with_stable_code("INCAN-N0101")
+        .with_primary_label("publication stopped here")
+        .with_hint(hint);
+        crate::diagnostics::render_module_warnings(source.file, source.text, &[warning]);
+    }
 }
 
 /// Prepare a Loaf's artifact set using the same executable surface that selected its native bindings.

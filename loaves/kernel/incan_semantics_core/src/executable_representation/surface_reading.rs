@@ -2,8 +2,8 @@
 
 use super::{
     AdmittedLayoutFrame, BTreeMap, Body, CanonicalSymbolId, DeclarationCoverage, ExecutableDeclaration,
-    ExecutableRepresentationError, MAX_SURFACE_INDEX_BYTES, SurfaceIndex, SurfaceReader, linked_layout_codec,
-    malformed, publication, require_supported_version, restore_trait_fields,
+    ExecutableRepresentationError, MAX_SURFACE_INDEX_BYTES, PublishedDeclaration, PublishedSource, SurfaceIndex,
+    SurfaceReader, linked_layout_codec, malformed, publication, require_supported_version, restore_trait_fields,
 };
 
 impl SurfaceIndex {
@@ -38,7 +38,8 @@ impl SurfaceIndex {
                             crate::SemanticSourceTargetKind::Method,
                             crate::SemanticSourceTargetKind::Trait
                         )
-                    ) || publication::is_generated_value_enum_member(identity, owner))
+                    ) || publication::is_generated_value_enum_member(identity, owner)
+                        || is_validated_constructor(identity, owner))
                     || !matches!(self.execution_coverage(owner), Ok(DeclarationCoverage::Covered { .. })))
             {
                 return Err(malformed(
@@ -110,6 +111,15 @@ impl SurfaceIndex {
         identity: &CanonicalSymbolId,
         bytes: &[u8],
     ) -> Result<ExecutableDeclaration, ExecutableRepresentationError> {
+        Ok(self.decode_published_declaration(identity, bytes)?.declaration)
+    }
+
+    /// Decode exactly the selected range, retaining producer positions for a later instance refusal.
+    pub fn decode_published_declaration(
+        &self,
+        identity: &CanonicalSymbolId,
+        bytes: &[u8],
+    ) -> Result<PublishedDeclaration, ExecutableRepresentationError> {
         self.decode_fragment(identity, bytes, None)
     }
 
@@ -118,9 +128,10 @@ impl SurfaceIndex {
         &self,
         identity: &CanonicalSymbolId,
         bytes: Vec<u8>,
-    ) -> Result<(ExecutableDeclaration, Option<AdmittedLayoutFrame>), ExecutableRepresentationError> {
-        let declaration = self.decode_declaration(identity, &bytes)?;
+    ) -> Result<(PublishedDeclaration, Option<AdmittedLayoutFrame>), ExecutableRepresentationError> {
+        let declaration = self.decode_published_declaration(identity, &bytes)?;
         let frame = declaration
+            .declaration
             .linked_layout_witness()
             .cloned()
             .map(|witness| AdmittedLayoutFrame { bytes, witness });
@@ -133,7 +144,7 @@ impl SurfaceIndex {
         &self,
         identity: &CanonicalSymbolId,
         frame: &AdmittedLayoutFrame,
-    ) -> Result<ExecutableDeclaration, ExecutableRepresentationError> {
+    ) -> Result<PublishedDeclaration, ExecutableRepresentationError> {
         self.decode_fragment(identity, &frame.bytes, Some(&frame.witness))
     }
 
@@ -143,7 +154,7 @@ impl SurfaceIndex {
         identity: &CanonicalSymbolId,
         bytes: &[u8],
         admitted: Option<&crate::body_ir::LinkedLayoutWitness>,
-    ) -> Result<ExecutableDeclaration, ExecutableRepresentationError> {
+    ) -> Result<PublishedDeclaration, ExecutableRepresentationError> {
         let DeclarationCoverage::Covered { length, .. } = self.execution_coverage(identity)? else {
             return Err(ExecutableRepresentationError::DeclarationNotCovered {
                 declaration: identity.declaration_name.clone(),
@@ -154,6 +165,10 @@ impl SurfaceIndex {
         }
         let (mut declaration, remainder): (ExecutableDeclaration, _) =
             postcard::take_from_bytes(bytes).map_err(|error| malformed(error.to_string()))?;
+        let (source, remainder) = PublishedSource::read(remainder)?;
+        if source.is_some() && declaration.portable_body().is_none() {
+            return Err(malformed("source coordinates have no executable body"));
+        }
         let remainder = linked_layout_codec::restore(&mut declaration, remainder, admitted)?;
         match declaration.nominal_mut() {
             Some(nominal) => restore_trait_fields(std::slice::from_mut(nominal), remainder)?,
@@ -163,8 +178,18 @@ impl SurfaceIndex {
         if declaration.identity() != Some(identity) {
             return Err(malformed("fragment identity differs from its index"));
         }
-        Ok(declaration)
+        Ok(PublishedDeclaration { declaration, source })
     }
+}
+
+/// Recognize the canonical address shared by a checked Validate constructor and its model.
+fn is_validated_constructor(identity: &CanonicalSymbolId, owner: &CanonicalSymbolId) -> bool {
+    owner.kind == crate::SemanticSourceTargetKind::Model
+        && identity
+            == &owner.generated_member(
+                incan_lang::lang::conventions::NEW_METHOD,
+                crate::SemanticSourceTargetKind::Method,
+            )
 }
 
 impl<'bytes> SurfaceReader<'bytes> {
