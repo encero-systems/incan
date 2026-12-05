@@ -632,8 +632,7 @@ def verify_installation_check(scratch: Path) -> Result[None, str]:
     Installation uses one ordinary run and then one ordinary test, validates their output and removes the temporary
     project on either outcome.
     """
-    directory = scratch.joinpath("checked-installation")
-    make_directory(directory)?
+    project = scratch.joinpath("installation-check")
     oven = scratch.joinpath("installation-oven")
     calls = scratch.joinpath("installation-calls")
     mut script = "#!/bin/sh\n" + f"printf 'x' >> '{calls.0}'\n"
@@ -643,15 +642,14 @@ def verify_installation_check(scratch: Path) -> Result[None, str]:
     script += "printf 'incan installation verified\\n'\n"
     write(oven, script)?
     make_executable(oven)?
-    verify_runtime(oven.0, directory)?
+    verify_runtime(oven.0, project)?
     assert read(calls)? == "xx"
     write(oven, script + "exit 1\n")?
     make_executable(oven)?
-    match verify_runtime(oven.0, directory):
+    match verify_runtime(oven.0, project):
         Ok(_) =>
             assert false, "installation accepted a failed runtime"
         Err(_) => pass
     assert read(calls)? == "xxx"
-    for path in io_result(scratch.iterdir())?:
-        assert not path.name().startswith(".installation-check-")
+    assert not project.exists()
     return Ok(None)

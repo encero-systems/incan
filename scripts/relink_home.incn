@@ -70,13 +70,11 @@ pub def pack_release_home(context: NativeContext, archive: Path) -> Result[None,
     return require_native_step(context, packing)
 
 
-pub def install_release_archive(context: NativeContext, archive: Path, phase: str) -> Result[None, str]:
+pub def install_release_archive(context: NativeContext, oven: Path, archive: Path, phase: str) -> Result[None, str]:
     """
-    Install `archive` into the home with the home's Oven and `incan toolchain install`, as a release installs its
-    bundle. The install moves the installed toolchain aside, renames the new one into place and removes the earlier one
-    only once the new one is prepared.
+    Run the Oven that belongs to the archive against the destination home. The install qualifies both together
+    before the home's executable selector can name either.
     """
-    oven = context.home.joinpath("bin/incan")
     mut install = step(
         context,
         phase,
@@ -93,16 +91,11 @@ pub def install_release_archive(context: NativeContext, archive: Path, phase: st
 
 pub def commit_candidate(candidate: NativeContext, home: NativeContext, archive: Path) -> Result[None, str]:
     """
-    Commit a home relink's candidate, whose archive its own home installed and ran: as a release install does, the
-    candidate's Oven becomes the home's, then it installs the archive into the home. Before this, the relink wrote
-    nothing the home's installation holds.
+    Commit the archive the candidate installed and ran. Its Oven runs the installer from the candidate while the
+    destination keeps using its own Oven until the complete new generation is selected.
     """
     built = candidate.home.joinpath("bin/incan")
-    oven = home.home.joinpath("bin/incan")
-    # `incan toolchain install` exposes the Oven that runs it as the home's and refuses to replace another one.
-    if not oven.is_file() or digest(oven)? != digest(built)?:
-        place_tool(built, oven)?
-    return install_release_archive(home, archive, "relink-commit")
+    return install_release_archive(home, built, archive, "relink-commit")
 
 
 pub def require_one_generation(context: NativeContext, commit: str, driver: str, oven_origin: str) -> Result[None, str]:

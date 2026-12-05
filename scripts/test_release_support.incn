@@ -60,6 +60,7 @@ from release_support import (
     run_step,
     same_bytes,
     seed_toolchain_directory,
+    verification_toolchain,
     signal_release_termination,
     start_background_step,
     tree_bytes,
@@ -1068,6 +1069,7 @@ def test_a_seed_of_an_earlier_version_is_read_by_its_own_toolchain_directory() -
     write(seed.joinpath("toolchains/0.6.0-dev.8/toolchain.json"), "{}")?
     assert seed_toolchain_directory(seed)? == "toolchains/0.6.0-dev.8"
     assert seed_toolchain_directory(seed)? != TOOLCHAIN_DIRECTORY
+    assert verification_toolchain(seed)?.0 == seed.joinpath("toolchains/0.6.0-dev.8").0
     # 2. Nothing installed, or more than one generation, names no seed.
     empty = temporary.path().joinpath("empty")
     make_directory(empty.joinpath("toolchains"))?

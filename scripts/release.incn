@@ -6,6 +6,7 @@ from std.environ import args, get_or
 from std.fs import Path
 from std.json import JsonValue
 from pub::incan_platform.directory_retention import remove_retained_runtime_receipt, write_retained_runtime_receipt
+from pub::incan_platform.toolchain_location import TOOLCHAINS
 from check_support import (
     io_result,
     json_result,
@@ -45,6 +46,7 @@ from release_support import (
     REFERENCE_CACHE_ARGUMENT, REFERENCE_JOBS_ARGUMENT, REFERENCE_OUTPUT_ARGUMENT, REFERENCE_SEED_HOME_ARGUMENT,
     REFERENCE_SEED_LSP_ARGUMENT, REFERENCE_SOURCE_ARGUMENT, REFERENCE_TIMEOUT_ARGUMENT,
     TOOLCHAIN_DIRECTORY,
+    TOOLCHAIN_VERSION,
     BackgroundStep,
     BaselineReport,
     Counts,
@@ -69,6 +71,7 @@ from release_support import (
     start_background_step,
     finish_background_step,
     tree_bytes,
+    verification_toolchain,
     verification_program,
     write_json,
 )
@@ -218,12 +221,12 @@ def qualify(run: ReleaseRun) -> Result[Path, str]:
 
     # 6. The installed verifier prepares and runs its tests with the selected Bakery. A packing invocation leaves it out.
     mut installation: Option[PreparedInstallation] = None
-    mut installed_toolchain: Option[Path] = None
+    mut installed_directory: Option[Path] = None
     if not run.options.stamp_signer:
         prepared = prepare_installation(run, candidate)?
-        installed_toolchain = Some(prepared.home.joinpath(TOOLCHAIN_DIRECTORY))
+        installed_directory = Some(verification_toolchain(prepared.home)?)
         installation = Some(prepared)
-    evidence = driver_receipts(candidate.driver_evidence, candidate.driver_pair, installed_toolchain)?
+    evidence = driver_receipts(candidate.driver_evidence, candidate.driver_pair, installed_directory)?
     if not run.options.prove_fixed_point and not adopted:
         reclaim(run, "build-lane", [run.paths.lane])?
     reclaim(run, "reference-scratch", [run.paths.output.joinpath("reference-contracts-scratch")])?
@@ -400,7 +403,7 @@ def positive_worker_value(text: str, name: str) -> Result[int, str]:
 
 
 def prepare_release(options: ReleaseOptions) -> Result[ReleaseRun, str]:
-    """Validate host and seed inputs, create the output layout, and publish an initial refused receipt."""
+    """Validate host and seed inputs, create the output layout, and publish the initializing receipt."""
     root = repository_root()?
     if options.output.exists():
         return Err(f"output already exists: {options.output.0}")
@@ -476,8 +479,11 @@ def prepare_candidate_home(run: ReleaseRun) -> Result[None, str]:
     seed = run.seed_home.joinpath(seed_directory)
     make_directory(run.paths.toolchain)?
     # A seed of the previous version reads the candidate home through its own version's directory name.
-    if seed_directory != TOOLCHAIN_DIRECTORY:
-        alias = run.paths.home.joinpath(seed_directory)
+    seed_version = manifest_string(read_json(seed.joinpath("toolchain.json"))?, "name")?
+    if seed_version != TOOLCHAIN_VERSION:
+        if seed_version == "" or Path(seed_version).name() != seed_version or seed_version in [".", ".."]:
+            return Err(f"the seed toolchain manifest has an invalid version: {seed_version}")
+        alias = run.paths.home.joinpath(TOOLCHAINS).joinpath(seed_version)
         io_result(alias.symlink_to(Path(run.paths.toolchain.name())))?
     seed_candidate_toolchain(seed, run.paths.toolchain)?
     apply_release_trust(run.paths.source, run.paths.toolchain)?
@@ -898,7 +904,7 @@ def prepare_installation(run: ReleaseRun, candidate: Candidate) -> Result[Prepar
         runtime.home.0,
         runtime.member,
         runtime.tree_digest,
-        physical_home.joinpath(TOOLCHAIN_DIRECTORY).0,
+        physical_home.joinpath(TOOLCHAINS).0,
     )?
     mut install = release_step(
         run,
@@ -917,11 +923,11 @@ def prepare_installation(run: ReleaseRun, candidate: Candidate) -> Result[Prepar
             return Err(f"{reason}\nCannot clear the retained runtime receipt: {cleanup}")
         return Err(reason)
     cleared?
-    installed_manifest = home.joinpath(TOOLCHAIN_DIRECTORY).joinpath("toolchain.json")
+    toolchain = verification_toolchain(home)?
     inputs = census_inputs(
         home.joinpath("bin/incan"),
         home.joinpath("bin/incan-lsp"),
-        installed_manifest,
+        toolchain.joinpath("toolchain.json"),
         verification,
         run.options.timeout_seconds,
     )?
@@ -929,7 +935,7 @@ def prepare_installation(run: ReleaseRun, candidate: Candidate) -> Result[Prepar
     environment["INCAN_BUILDER_HOME"] = run.paths.home.0
     # The installed tests reuse the release units from the bakery the builds above compiled into, while the
     # installation carries the native generations those units link.
-    reuse = installed_builder_bakery(get_or("INCAN_BAKERY", ""), run.paths.home, home)?
+    reuse = installed_builder_bakery(get_or("INCAN_BAKERY", ""), run.paths.home, home, toolchain)?
     if reuse == home.joinpath("bakery").0:
         println("installed verification: the build links natives the installation lacks; it reuses no build unit")
     environment["INCAN_BUILDER_BAKERY"] = reuse

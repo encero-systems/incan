@@ -92,7 +92,7 @@ pub def installed_oven() -> Result[Path, str]:
     """The installed `oven` entry point, which is the launcher under test."""
     selected = Path(get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan"))
     oven = selected.parent().joinpath("oven")
-    assert io_result(oven.resolve())?.0 == selected.0
+    assert io_result(oven.resolve())?.0 == io_result(selected.resolve())?.0
     return Ok(oven)
 
 

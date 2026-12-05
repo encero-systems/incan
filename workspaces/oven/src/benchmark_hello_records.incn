@@ -11,7 +11,7 @@ from benchmark_body_ranges import BodyDemand, Surface, indexed_surface, needed_r
 from benchmark_graph_frames import GraphFrames, required_graph_frames
 from compiler_record_admission import compiler_record_profile
 from files import parse_json, read, read_bytes, read_json, write
-from home_paths import TOOLCHAIN
+from home_paths import release_directory_at
 from json_fields import array_value, required_flag, required_int, required_items, required_text, string_value
 from observation import file_digest
 from sealed_set import (
@@ -91,7 +91,7 @@ def inspect_dependencies(hello: Path, output: Path) -> Result[tuple[Selection, P
     """Check the measured pins, then inspect the same source with a separate Bakery."""
     oven = Path(get_or("INCAN", ""))
     home = Path(get_or("INCAN_HOME", ""))
-    toolchain = home.joinpath("toolchains").joinpath(TOOLCHAIN)
+    toolchain = release_directory_at(home)?
     manifest = read_json(toolchain.joinpath("toolchain.json"))?
     provenance = read(hello.parent().joinpath("identity.txt"))?.split("\n")
     if (

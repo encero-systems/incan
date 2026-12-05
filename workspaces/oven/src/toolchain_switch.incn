@@ -1,0 +1,148 @@
+"""Prepare and retire sibling installations around the home's single executable selector."""
+
+from rust::std::fs import rename
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from pub::incan_platform.error_text import io_result
+from pub::incan_platform.toolchain_location import (
+    GENERATION_PREFIX, OVEN_MEMBER, TOOLCHAINS, active_generation, generation_name, legacy_generations,
+    selector_target,
+)
+from core_process import executable
+from files import make_directory
+from installation_page import admitted_identity, restore_selection
+from surfaces import prepare_oven_alias
+
+pub const SIGNER_DIRECTORY: str = ".admitted"
+pub const DECOMPRESSED_ARCHIVE: str = ".installing.tar"
+
+
+pub model InstallSwitch:
+    """The one complete generation an installer prepares under its exclusive home claim."""
+
+    pub home: Path
+    pub active: Option[str]
+    pub generation: str
+
+    pub def stage(self) -> Path:
+        """The new generation's permanent physical location, private until the selector names it."""
+        return self.home.joinpath(self.generation)
+
+    pub def plain_archive(self) -> Path:
+        """The one decompressed archive a stopped installer may leave under its home claim."""
+        return self.stage().joinpath(DECOMPRESSED_ARCHIVE)
+
+    pub def qualification_project(self) -> Path:
+        """The runtime check's private sibling, reclaimed under the same install claim after a stop."""
+        return qualification_project(self.stage())
+
+    pub def trust_directory(self) -> Path:
+        """The only carried signer selected by this installation, including the earlier layout."""
+        return trust_directory(self.home, self.active)
+
+    pub def reclaim_interrupted(self) -> Result[None, str]:
+        """Clear abandoned private generations before unpacking while keeping the selected installation."""
+        self.discard_scratch()?
+        return self.reclaim_generations(self.active)
+
+    pub def discard_unfinished(self) -> Result[None, str]:
+        """Discard this installer's private candidate after a refusal."""
+        self.discard_scratch()?
+        return retire(self.stage())
+
+    pub def discard_scratch(self) -> Result[None, str]:
+        """Remove the two temporary links without affecting any entry point."""
+        remove_file(self.pending())?
+        remove_file(self.home.joinpath("bin/.oven.next"))?
+        return Ok(None)
+
+    pub def stage_oven(self) -> Result[Path, str]:
+        """Give the new compiler the running installer's Oven before qualifying them together."""
+        source = Path(executable()?)
+        destination = self.stage().joinpath(OVEN_MEMBER)
+        make_directory(destination.parent())?
+        _ = io_result(source.copy(destination, true, true))?
+        return Ok(destination)
+
+    pub def publish(self) -> Result[None, str]:
+        """Replace the entry point once, after it can name a verified generation."""
+        entry = self.home.joinpath(OVEN_MEMBER)
+        prepare_oven_alias(entry.parent())?
+        io_result(self.pending().symlink_to(Path(selector_target(self.generation))))?
+        rename(self.pending().0, entry.0).map_err((error) => f"cannot publish toolchain at {entry.0}: {error}")?
+        return Ok(None)
+
+    pub def retire_unselected(self) -> Result[None, str]:
+        """Remove what the selector no longer names, including an earlier layout left by a stopped migration."""
+        self.discard_scratch()?
+        self.reclaim_generations(None)?
+        for earlier in legacy_generations(self.home.0)?:
+            retire(self.home.joinpath(earlier))?
+        return Ok(None)
+
+    def reclaim_generations(self, keep: Option[str]) -> Result[None, str]:
+        """Keep this attempt and the requested earlier generation; remove other managed placements."""
+        for directory in io_result(self.home.joinpath(TOOLCHAINS).iterdir())?:
+            relative = f"{TOOLCHAINS}/{directory.name()}"
+            if generation_name(directory.name()) and relative != self.generation and Some(relative) != keep:
+                retire(directory)?
+        return Ok(None)
+
+    def pending(self) -> Path:
+        """A sibling of the executable entry, so its replacement stays on one filesystem."""
+        return self.home.joinpath("bin/.incan.next")
+
+
+pub def install_switch(home: Path, expected: Option[str]) -> Result[InstallSwitch, str]:
+    """Reserve a unique private generation while the caller owns the installation claim."""
+    for owned in [home.joinpath(TOOLCHAINS), home.joinpath("bin")]:
+        if owned.is_symlink():
+            return Err(f"cannot install through a shared directory: {owned.0}")
+    active = active_generation(home.0)?
+    if active != expected:
+        return Err("the installed toolchain changed during admission; run the install again")
+    toolchains = home.joinpath(TOOLCHAINS)
+    make_directory(toolchains)?
+    # A child still finishing a stopped install never receives the next attempt's directory name.
+    temporary = io_result(TemporaryDirectory.try_new_with(GENERATION_PREFIX, "", Some(toolchains)))?
+    stage = io_result(temporary.persist())?
+    return Ok(InstallSwitch(home=home, active=active, generation=f"{TOOLCHAINS}/{stage.name()}"))
+
+
+pub def trust_directory(home: Path, active: Option[str]) -> Path:
+    """Only a verified record under the selected generation can replace the earlier home's trust anchor."""
+    match active:
+        None => return home
+        Some(generation) => return home.joinpath(generation).joinpath(SIGNER_DIRECTORY)
+
+
+def retire(directory: Path) -> Result[None, str]:
+    """Withdraw this directory's catalog binding before removing the unselected directory itself."""
+    if generation_name(directory.name()):
+        project = qualification_project(directory)
+        if project.is_symlink():
+            return Err(f"installation qualification project is a symbolic link: {project.0}")
+        if project.is_dir():
+            io_result(project.remove_tree())?
+    if directory.is_symlink():
+        return io_result(directory.unlink())
+    if directory.is_dir():
+        if admitted_identity(directory)?.is_some():
+            restore_selection(directory, None)?
+        io_result(directory.remove_tree())?
+    return Ok(None)
+
+
+def qualification_project(directory: Path) -> Path:
+    """Name the runtime check scratch by its owning generation, distinct from every other attempt."""
+    return directory.parent().joinpath(f".installation-check-{directory.name()}")
+
+
+def remove_file(path: Path) -> Result[None, str]:
+    """Unlink only this exact scratch name, tolerating an already removed entry."""
+    match path.unlink():
+        Ok(_) => return Ok(None)
+        Err(error) =>
+            if error.kind == "not_found":
+                return Ok(None)
+            return Err(error.message())
