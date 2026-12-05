@@ -143,7 +143,7 @@ fn validate_declarations_and_bodies(module: &BodyIrModule, modules: &[BodyIrModu
         }
     }
     for declaration in &module.nominal_declarations {
-        if !module.is_well_formed_nominal_declaration(declaration) {
+        if !module.is_well_formed_nominal_declaration_in_project(declaration, modules) {
             return Err(format!(
                 "invalid Body IR nominal declaration identity {} in {}",
                 declaration.name,
@@ -162,7 +162,7 @@ fn validate_declarations_and_bodies(module: &BodyIrModule, modules: &[BodyIrModu
         }
     }
     for body in &module.bodies {
-        if !module.body_has_canonical_direct_call_id(body) {
+        if !module.body_has_canonical_direct_call_id_in_project(body, modules) {
             return Err(format!(
                 "unsupported Body IR body identity {}::{}",
                 module.module_id.path(),

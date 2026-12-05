@@ -17,6 +17,8 @@ mod borrowed_plans;
 mod borrowed_values;
 mod callable_values;
 mod carriers;
+mod class_inheritance;
+
 mod comparison;
 mod construction_order;
 mod equality;

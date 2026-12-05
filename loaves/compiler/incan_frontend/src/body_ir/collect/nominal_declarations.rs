@@ -359,7 +359,6 @@ pub(super) fn retain_inherited_layout(
     if facts.field_identities.len() != layout.fields.len()
         || !layout.missing_fields.is_empty()
         || !layout.unmaterializable_defaults.is_empty()
-        || layout.fields.iter().any(|field| field.default.is_some())
     {
         return None;
     }
@@ -369,7 +368,7 @@ pub(super) fn retain_inherited_layout(
     retained.field_types = layout
         .fields
         .iter()
-        .map(|field| parameter_types::checked_semantic_type(&field.ty, type_info))
+        .map(|field| parameter_types::checked_parameter_type(&field.ty, type_info, &retained.type_parameters))
         .collect();
     retained.field_public = layout
         .fields
@@ -377,7 +376,6 @@ pub(super) fn retain_inherited_layout(
         .map(|field| field.visibility == ast::Visibility::Public)
         .collect();
     retained.class_inheritance = Some(facts.inheritance.clone());
-    retained.has_field_defaults = false;
     Some(retained)
 }
 

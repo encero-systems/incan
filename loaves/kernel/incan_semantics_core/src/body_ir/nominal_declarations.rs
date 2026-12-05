@@ -608,12 +608,12 @@ pub(super) fn is_rust_identifier(segment: &str) -> bool {
         && segment.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
-/// A checked local class inheritance edge and the nearest implementations of its ancestor source method slots.
+/// A checked class inheritance edge and the nearest implementations of its ancestor receiver slots.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClassInheritance {
     /// The actual parent declaration identity; aliases cannot mint another class owner.
     pub parent: CanonicalSymbolId,
-    /// Ancestor slots mapped to the implementation selected by checking, in canonical slot order.
+    /// Ancestor method and getter slots mapped to their checked implementation, in canonical slot order.
     pub methods: Vec<ClassMethodImplementation>,
 }
 

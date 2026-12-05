@@ -179,8 +179,8 @@ impl BodyBuilder<'_, '_> {
     }
 
     /// Close a nominal getter's declared result from its checked owner frame, preserving trait-bound read facts.
-    /// Only identical canonical nominal owners authorize substitution, including retained carrier keys backed by
-    /// checked identities; absent local signatures retain the checked result.
+    /// Canonical owners authorize substitution. A checked ancestor slot can supply a getter to a different receiver
+    /// with its own binders, which do not substitute for the declaring class's parameters.
     fn property_result_type(
         &self,
         base: &ast::Spanned<ast::Expr>,
@@ -218,9 +218,17 @@ impl BodyBuilder<'_, '_> {
             IncanType::Generic { base, args } => (base, args.as_slice()),
             _ => return Err("computed property without retained nominal receiver".into()),
         };
-        if parameter_types::retained_nominal_identity(name, self.type_info) != Some(owner)
-            || arguments.len() != binding.owner_parameters.len()
-        {
+        let receiver_owner = parameter_types::retained_nominal_identity(name, self.type_info);
+        if receiver_owner != Some(owner) {
+            if binding.owner_parameters.is_empty()
+                && let Some(receiver_owner) = receiver_owner
+                && self.inherits_property(receiver_owner, canonical)
+            {
+                return Ok(self.resolve_ty(span));
+            }
+            return Err("computed property owner differs from checked getter frame".into());
+        }
+        if arguments.len() != binding.owner_parameters.len() {
             return Err("computed property owner differs from checked getter frame".into());
         }
 
@@ -236,6 +244,21 @@ impl BodyBuilder<'_, '_> {
             parameter_types::retain_parameter_type(returned, &binding.owner_parameters),
             &parameters,
         ))
+    }
+
+    /// Authenticate a different getter receiver against its existing checked class dispatch slots.
+    fn inherits_property(&self, receiver: &CanonicalSymbolId, getter: &CanonicalSymbolId) -> bool {
+        self.type_info
+            .declarations
+            .declaration_identities
+            .values()
+            .any(|identity| identity == receiver)
+            && self
+                .type_info
+                .declarations
+                .body_ir_class_inheritance
+                .get(&receiver.declaration_name)
+                .is_some_and(|facts| facts.inheritance.methods.iter().any(|slot| &slot.method == getter))
     }
 }
 
