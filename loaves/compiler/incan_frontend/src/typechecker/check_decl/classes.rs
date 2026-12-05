@@ -157,12 +157,12 @@ impl TypeChecker {
         resolved_trait_adoptions: &[ResolvedTraitAdoption],
     ) {
         if let Some(TypeInfo::Class(info)) = self.lookup_type_info(&class.name).cloned() {
-            let method_spans = Self::method_decl_spans_by_name(&class.methods);
             self.validate_multi_instantiation_trait_surface(
                 &class.name,
                 resolved_trait_adoptions,
                 &info.method_overloads,
-                &method_spans,
+                &class.fields,
+                &class.methods,
             );
         }
         let member_spans = class

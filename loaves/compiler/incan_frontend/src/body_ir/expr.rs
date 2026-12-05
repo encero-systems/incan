@@ -6,6 +6,7 @@ use super::{
     BodyBuilder, CanonicalSymbolId, HirSourceSpan, IncanPrimitiveType, IncanType, SemanticSourceTargetKind, ast, bir,
     checked_json, collect, hir_span, lower_unary_op, parameter_types, registry_effects,
 };
+use crate::typechecker::CheckedCallTarget;
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_semantics_core::SymbolNamespace;
 
@@ -15,7 +16,10 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// whole call. Function references do not enter this boundary and keep their callable types.
     pub(super) fn published_expression_type(&self, expr: &ast::Spanned<ast::Expr>) -> Option<IncanType> {
         let span = match &expr.node {
-            ast::Expr::Call(callee, _, _) => callee.span,
+            ast::Expr::Call(callee, _, _) => match self.type_info.checked_call_target(callee) {
+                CheckedCallTarget::Direct(callee) | CheckedCallTarget::Indexed(callee) => callee.span,
+                CheckedCallTarget::Method(_, _) => expr.span,
+            },
             ast::Expr::MethodCall(_, _, _, _) => expr.span,
             ast::Expr::Field(base, _) => return self.published_field_type(base, expr.span),
             _ => return None,
@@ -436,7 +440,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 self.source_place_operand(place, &ty)
             }
             ast::Expr::Literal(lit) => bir::Operand::Constant(lower_checked_literal(lit, &self.resolve_ty(expr.span))),
-            ast::Expr::Paren(inner) => self.lower_expr_to_operand(inner, scope, out),
+            ast::Expr::Paren(inner) | ast::Expr::BracketCallee(inner) => self.lower_expr_to_operand(inner, scope, out),
             ast::Expr::Field(base, name) => self.lower_field_value(expr, base, name, scope, span, out),
             ast::Expr::Index(base, index) => {
                 if let Some(place) = self.reevaluated_index_target(expr.span) {

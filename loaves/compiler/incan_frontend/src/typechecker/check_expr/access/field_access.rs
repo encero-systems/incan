@@ -344,6 +344,44 @@ impl TypeChecker {
         self.check_nominal_field(base, base_ty, field, span)
     }
 
+    /// Classify a bracketed instance member using the same field names and aliases as a field read.
+    /// A method and an enum's type-owned variant continue through declaration-based call resolution.
+    pub(super) fn bracket_member_is_value(&self, receiver: &Spanned<Expr>, ty: &ResolvedType, member: &str) -> bool {
+        let retained = self.retained_source_field_receiver(receiver.span);
+        let mut ty = retained.as_ref().unwrap_or(ty);
+        while let ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) = ty {
+            ty = inner;
+        }
+        let name = match ty {
+            ResolvedType::Named(name) | ResolvedType::Generic(name, _) => name,
+            ResolvedType::Tuple(elements) => return member.parse::<usize>().is_ok_and(|index| index < elements.len()),
+            ResolvedType::Never => return true,
+            ResolvedType::SelfType => {
+                return self
+                    .current_trait_requires
+                    .as_ref()
+                    .is_some_and(|fields| fields.contains_key(member))
+                    || self
+                        .current_trait_properties
+                        .as_ref()
+                        .is_some_and(|properties| properties.contains_key(member));
+            }
+            _ => return false,
+        };
+        match self.lookup_semantic_type_info(name) {
+            Some(TypeInfo::Model(info)) => {
+                self.resolve_field_info(&info.fields, member, true, false).is_some()
+                    || info.properties.contains_key(member)
+            }
+            Some(TypeInfo::Class(info)) => {
+                self.resolve_field_info(&info.fields, member, false, true).is_some()
+                    || info.properties.contains_key(member)
+            }
+            Some(TypeInfo::Newtype(info)) => !info.is_rusttype && member == conventions::NEWTYPE_TUPLE_FIELD,
+            _ => false,
+        }
+    }
+
     /// Retain a source declaration's exact field owner without replacing a source surface wrapper with its native
     /// storage type.
     pub(super) fn retained_source_field_receiver(&self, span: Span) -> Option<ResolvedType> {

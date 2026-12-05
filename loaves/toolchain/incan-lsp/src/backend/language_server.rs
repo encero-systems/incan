@@ -300,7 +300,9 @@ impl LanguageServer for IncanLanguageServer {
                 return Ok(hover);
             }
 
-            if let Some(hover) = call_site_type_hover(ast, &doc.source, offset) {
+            if let Some(hover) = call_site_type_hover(ast, &doc.source, offset)
+                && !call_site_type_args::checked_index_at_offset(ast, &doc.checked_identities.occurrences, offset)
+            {
                 return Ok(Some(hover));
             }
 

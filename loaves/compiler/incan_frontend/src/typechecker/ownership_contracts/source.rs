@@ -16,6 +16,7 @@ use crate::ast::{
 };
 use crate::ownership_metadata::SourceSlot;
 use crate::symbols::{ResolvedType, SymbolKind};
+use crate::typechecker::type_info::CheckedCallTarget;
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_lang::lang::types::ownership::OwnershipMode;
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind};
@@ -533,7 +534,14 @@ impl Builder<'_> {
                     reason: "a carried view needs `?`, a match, unpacking or a returned carried view position".into(),
                 })
             }
-            Expr::Call(callee, _, arguments) => self.call(callee, arguments, expression.span, incoming),
+            Expr::Call(callee, _, arguments) => match self.checker.type_info.checked_call_target(callee) {
+                CheckedCallTarget::Direct(callee) | CheckedCallTarget::Indexed(callee) => {
+                    self.call(callee, arguments, expression.span, incoming)
+                }
+                CheckedCallTarget::Method(receiver, method) => {
+                    self.method_call_expression(expression, receiver, method, arguments, incoming)
+                }
+            },
             Expr::MethodCall(receiver, method, _, arguments) => {
                 self.method_call_expression(expression, receiver, method, arguments, incoming)
             }

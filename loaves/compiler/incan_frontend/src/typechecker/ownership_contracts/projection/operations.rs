@@ -8,6 +8,7 @@ use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanInputAccess, S
 use super::{CheckedInputBody, flow};
 use crate::ast::{AssertKind, CallArg, Condition, Expr, FStringPart, ListEntry, MatchBody, Span, Spanned, Statement};
 use crate::typechecker::ownership_contracts::CallableSource;
+use crate::typechecker::type_info::CheckedCallTarget;
 
 mod paths;
 
@@ -275,9 +276,14 @@ impl CheckedInputBody<'_> {
                 }
                 self.require_operation(expression.span, &operands, parameters, execution, seen)?;
             }
-            Expr::Call(callee, _, arguments) => {
-                self.visit_call_operation(expression, callee, arguments, parameters, execution, seen)?
-            }
+            Expr::Call(callee, _, arguments) => match self.facts.checked_call_target(callee) {
+                CheckedCallTarget::Direct(callee) | CheckedCallTarget::Indexed(callee) => {
+                    self.visit_call_operation(expression, callee, arguments, parameters, execution, seen)?
+                }
+                CheckedCallTarget::Method(receiver, _) => {
+                    self.visit_method_operation(expression, receiver, arguments, parameters, execution, seen)?
+                }
+            },
             Expr::MethodCall(receiver, _, _, arguments) => {
                 self.visit_method_operation(expression, receiver, arguments, parameters, execution, seen)?
             }

@@ -15,16 +15,16 @@ pub trait Error:
     ```incan
     model AgeValidationError with Error:
         field: str
-        message: str
+        detail: str
         
         def message(self) -> str:
-            return f"Validation failed for '{self.field}': {self.message}"
+            return f"Validation failed for '{self.field}': {self.detail}"
 
     def validate_age(age: int) -> Result[int, AgeValidationError]:
         if age < 0:
-            return Err(AgeValidationError(field="age", message="cannot be negative"))
+            return Err(AgeValidationError(field="age", detail="cannot be negative"))
         if age > 150:
-            return Err(AgeValidationError(field="age", message="seems unrealistic"))
+            return Err(AgeValidationError(field="age", detail="seems unrealistic"))
         return Ok(age)
 
     def main() -> None:

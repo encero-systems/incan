@@ -312,9 +312,11 @@ where
         Expr::Binary(left, _, right) | Expr::Index(left, right) => {
             expr_has(&left.node, pred) || expr_has(&right.node, pred)
         }
-        Expr::Unary(_, operand) | Expr::Try(operand) | Expr::Paren(operand) | Expr::Field(operand, _) => {
-            expr_has(&operand.node, pred)
-        }
+        Expr::Unary(_, operand)
+        | Expr::Try(operand)
+        | Expr::Paren(operand)
+        | Expr::Field(operand, _)
+        | Expr::BracketCallee(operand) => expr_has(&operand.node, pred),
         Expr::Call(callee, _type_args, args) => {
             expr_has(&callee.node, pred) || args.iter().any(|arg| call_arg_has_expr(arg, pred))
         }

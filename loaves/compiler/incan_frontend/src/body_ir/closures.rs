@@ -144,7 +144,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         let closure_scope = self.new_scope(Some(scope), hir_span_value);
 
         // ---- Capture every free variable exactly once, at this closure-creation site ----
-        let free_names = free_vars_in_closure_body(params, body_expr);
+        let free_names = free_vars_in_closure_body(params, body_expr, Some(self.type_info));
         let mut captured_operands = Vec::with_capacity(free_names.len());
         let mut capture_locals = Vec::with_capacity(free_names.len());
         let mut saved_bindings: Vec<(String, Option<bir::LocalId>)> = Vec::new();

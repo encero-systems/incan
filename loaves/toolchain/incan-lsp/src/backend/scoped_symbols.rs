@@ -385,6 +385,7 @@ pub(super) fn scoped_symbol_in_expr<'a>(
         | Expr::Slice(inner, _)
         | Expr::Try(inner)
         | Expr::Paren(inner)
+        | Expr::BracketCallee(inner)
         | Expr::Yield(Some(inner)) => scoped_symbol_in_expr(inner, ident, symbol_span, surfaces, found),
         Expr::Call(callee, _, args) => {
             scoped_symbol_in_expr(callee, ident, symbol_span, surfaces, found);

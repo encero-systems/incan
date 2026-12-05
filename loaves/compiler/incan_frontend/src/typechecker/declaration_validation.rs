@@ -44,6 +44,7 @@ impl TypeChecker {
                         &model.properties,
                         &model.methods,
                     );
+                    self.validate_automatic_clone_field(&model.name, decl.span, &model.fields, &model.methods);
                     self.validate_method_alias_declarations(&model.name, &model.method_aliases, &model.methods);
                     self.validate_method_partial_declarations(
                         &model.name,
@@ -61,6 +62,7 @@ impl TypeChecker {
                         &class.properties,
                         &class.methods,
                     );
+                    self.validate_automatic_clone_field(&class.name, decl.span, &class.fields, &class.methods);
                     self.validate_method_alias_declarations(&class.name, &class.method_aliases, &class.methods);
                     self.validate_method_partial_declarations(
                         &class.name,

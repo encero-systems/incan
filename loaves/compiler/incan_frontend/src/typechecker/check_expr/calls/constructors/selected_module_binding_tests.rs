@@ -41,10 +41,11 @@ fn qualified_generic_constructor_retains_selected_owner_and_field_slots() -> Res
     let Statement::Assignment(assignment) = &function.body.first().ok_or("missing constructor assignment")?.node else {
         return Err("expected a constructor assignment".into());
     };
-    let Expr::MethodCall(_, _, type_args, arguments) = &assignment.value.node else {
+    let Expr::Call(callee, type_args, arguments) = &assignment.value.node else {
         return Err("expected a module-qualified constructor call".into());
     };
     let span = assignment.value.span;
+    assert!(matches!(callee.bracket_callee(), Some((_, head)) if matches!(head.node, Expr::Field(..))));
     let canonical_name = "pub::shapes::Holder";
     let mut checker = TypeChecker::new();
     assert!(checker.lookup_type_info(canonical_name).is_none());

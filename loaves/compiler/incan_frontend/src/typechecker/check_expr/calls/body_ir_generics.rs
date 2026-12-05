@@ -6,6 +6,7 @@ use super::TypeChecker;
 use crate::ast::{CallArg, Expr, Literal, Span, Spanned};
 use crate::resolved_type_subst::substitute_resolved_type;
 use crate::symbols::{FunctionInfo, MethodInfo, ResolvedType, TypeBoundInfo, TypeInfo};
+use crate::typechecker::CheckedCallTarget;
 use incan_lang::interop::is_rust_capability_bound;
 use incan_lang::lang::surface::constructors::ConstructorId;
 use incan_lang::lang::testing::{self, TestingAssertHelperId};
@@ -431,15 +432,17 @@ impl TypeChecker {
             })
     }
 
-    /// Retain a checked async call as a future argument while leaving legacy's eventual-output expression type alone.
+    /// Retain a checked async call's future argument type using the selected callee's identity.
     fn body_ir_argument_type(&self, expression: &Spanned<Expr>, actual: &ResolvedType) -> ResolvedType {
         if matches!(actual, ResolvedType::Generic(name, args) if name == "Awaitable" && args.len() == 1) {
             return actual.clone();
         }
-        let callee_span = match &expression.node {
-            Expr::Call(callee, _, _) => callee.span,
-            Expr::MethodCall(_, _, _, _) => expression.span,
-            Expr::Paren(inner) => return self.body_ir_argument_type(inner, actual),
+        if let Expr::Paren(inner) = &expression.node {
+            return self.body_ir_argument_type(inner, actual);
+        }
+        let callee_span = match self.type_info.checked_expr_call_target(&expression.node) {
+            Some(CheckedCallTarget::Direct(callee)) => callee.span,
+            Some(CheckedCallTarget::Method(..)) => expression.span,
             _ => return actual.clone(),
         };
         let source_async = self.type_info.resolved_identity(callee_span).is_some_and(|identity| {

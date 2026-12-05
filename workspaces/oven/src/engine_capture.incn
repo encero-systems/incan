@@ -646,14 +646,14 @@ model Capture:
                 if self.is_frozen(directory):
                     self.counters.frozen.inputs += 1
                     continue
-                if self.pinned(directory)?:
+                if self.capture_pinned_dependency(directory)?:
                     continue
                 if self.manifest(Path(directory).joinpath("loaf.toml").0)?:
                     source = self.incan_membership(directory)?
                     self.members(source)?
         return Ok(None)
 
-    def pinned(mut self, directory: str) -> Result[bool, str]:
+    def capture_pinned_dependency(mut self, directory: str) -> Result[bool, str]:
         """
         Take a dependency read from a pinned Git tree or an admitted copy as the home's installed sources are taken: as
         one input, the store record that names the tree's digest. The tree's files are never checked, and its manifest
