@@ -425,6 +425,10 @@ fn collect_file(
                 missing_modules.push(missing_module_error(session, &missing, span));
                 continue;
             }
+            SourceModuleImportResolution::OutsideSourceRoot { spelling } => {
+                missing_modules.push(diagnostics::errors::source_module_outside_root(&spelling, span));
+                continue;
+            }
             SourceModuleImportResolution::External => continue,
         };
         let dep_path_str = module_ref.file_path.to_string_lossy().to_string();

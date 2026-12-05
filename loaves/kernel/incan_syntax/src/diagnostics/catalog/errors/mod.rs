@@ -55,6 +55,7 @@ pub use derive_contract::{
     derive_member_lacks_derive, derive_not_applicable, derive_requires_derive, dunder_conflicts_with_derive,
     dunder_signature_mismatch, operator_not_provided, receiver_on_static_method, sorted_element_not_ordered,
 };
+pub use modules::source_module_outside_root;
 pub use modules::{
     cannot_read_file, circular_import, duplicate_library_export, import_link_loop, import_made_private,
     import_not_exported, import_not_exported_by_module, import_not_reexported_by_namespace,

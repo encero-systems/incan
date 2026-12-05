@@ -41,6 +41,7 @@ from models import *                          # refused: wildcard (INCAN-P0001)
 - A run of `n` leading dots climbs `n - 1` directories. Each `super` climbs one. A single leading `.` is refused (`INCAN-P0001`).
 - The source root is the `[build] source-root` of `loaf.toml`; else the project's `src/` directory, when present; else the project root, the directory that holds `loaf.toml`.
 - Modules may import each other in a cycle. A module that imports itself is refused (`INCAN-T0001`).
+- A relative path that climbs above the source root is refused at the import (`INCAN-I0001`), even when a file exists there: a file above the source root has no module path.
 
 A module path `a.b` names the first of these files that exists: `a/b.incn`, `a/b.incan`, `a/b/mod.incn`, `a/b/mod.incan`, `a/b/__init__.incn`, `a/b/__init__.incan`.
 
