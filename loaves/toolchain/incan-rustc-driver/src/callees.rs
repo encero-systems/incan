@@ -345,10 +345,12 @@ fn external_with_signature(
                 inherent_function_in(tcx, &type_inherent_impls(tcx, target), segment)
                     .ok_or_else(|| PlanError::UnknownCallee(path.into()))?
             }
-            DefKind::Trait => trait_function(tcx, current, segment).ok_or_else(|| PlanError::Unsupported {
-                function: path.into(),
-                reason: "the SDK trait publishes no method with this name".into(),
-            })?,
+            DefKind::Trait => trait_function(tcx, current, segment)
+                .or_else(|| object_inherent_function(tcx, current, segment, external))
+                .ok_or_else(|| PlanError::Unsupported {
+                    function: path.into(),
+                    reason: "the SDK trait publishes no method with this name".into(),
+                })?,
             _ => return Err(PlanError::UnknownCallee(path.into())),
         };
     }
@@ -430,6 +432,27 @@ fn trait_function(tcx: TyCtxt<'_>, owner: DefId, name: &str) -> Option<DefId> {
     found.next().is_none().then_some(selected)
 }
 
+/// Select an inherent method on the exact trait object named by the checked receiver. A trait implementation
+/// and an inherent method on its object are distinct native declarations.
+fn object_inherent_function(
+    tcx: TyCtxt<'_>,
+    principal: DefId,
+    name: &str,
+    external: Option<&crate::plan::ExternalFunction>,
+) -> Option<DefId> {
+    let receiver = crate::types::native_type(tcx, external?.parameters.first()?).ok()?;
+    let ty::Ref(_, object, _) = receiver.kind() else {
+        return None;
+    };
+    let ty::Dynamic(predicates, _) = object.kind() else {
+        return None;
+    };
+    if predicates.principal_def_id() != Some(principal) {
+        return None;
+    }
+    inherent_function_in(tcx, &type_inherent_impls(tcx, *object), name)
+}
+
 /// Select one public inherent associated function from the exact nominal owner. The caller instantiates the owner's
 /// type parameters separately before validating the signature.
 fn inherent_function(tcx: TyCtxt<'_>, owner: DefId, name: &str) -> Option<DefId> {
@@ -490,12 +513,17 @@ pub fn has_const_parameters(tcx: TyCtxt<'_>, def: DefId) -> bool {
         .any(|parameter| matches!(parameter.kind, ty::GenericParamDefKind::Const { .. }))
 }
 
-/// Every inherent impl rustc's method lookup reaches for a nominal owner: the impls in its defining crate and the
-/// incoherent ones another crate attaches to it. `std::io::Error` is defined below `std`, which supplies its
+/// Every inherent impl rustc's method lookup reaches for an ADT or trait object: the impls in its defining crate and
+/// the incoherent ones another crate attaches to it. `std::io::Error` is defined below `std`, which supplies its
 /// OS-backed constructors (`new`, `other`, `last_os_error`) as incoherent impls.
 pub fn owner_inherent_impls(tcx: TyCtxt<'_>, owner: DefId) -> Vec<DefId> {
     let mut implementations = tcx.inherent_impls(owner).to_vec();
-    implementations.extend_from_slice(tcx.incoherent_impls(SimplifiedType::Adt(owner)));
+    let bucket = if tcx.def_kind(owner) == DefKind::Trait {
+        SimplifiedType::Trait(owner)
+    } else {
+        SimplifiedType::Adt(owner)
+    };
+    implementations.extend_from_slice(tcx.incoherent_impls(bucket));
     implementations
 }
 
@@ -505,6 +533,9 @@ pub fn owner_inherent_impls(tcx: TyCtxt<'_>, owner: DefId) -> Vec<DefId> {
 pub(crate) fn type_inherent_impls<'tcx>(tcx: TyCtxt<'tcx>, owner: Ty<'tcx>) -> Vec<DefId> {
     let implementations = match owner.kind() {
         rustc_middle::ty::Adt(adt, _) => owner_inherent_impls(tcx, adt.did()),
+        ty::Dynamic(predicates, _) if let Some(principal) = predicates.principal_def_id() => {
+            owner_inherent_impls(tcx, principal)
+        }
         _ => primitive_inherent_impls(tcx, owner).to_vec(),
     };
     implementations

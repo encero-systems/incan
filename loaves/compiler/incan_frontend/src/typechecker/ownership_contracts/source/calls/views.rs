@@ -6,6 +6,7 @@ use super::super::{
 };
 use crate::ast::{Expr, Receiver, Spanned};
 use crate::typechecker::ownership_contracts::{InputCallKind, builtins, native};
+use crate::typechecker::type_info::CheckedCallTarget;
 use incan_semantics_core::IncanInputAccess;
 
 impl Builder<'_> {
@@ -49,10 +50,10 @@ impl Builder<'_> {
         match &expression.node {
             Expr::Paren(inner) => self.view_source(inner),
             Expr::Try(inner) => {
-                let Some((identity, payload)) = self.bound_carrier(inner) else {
+                let Some((identity, carrier)) = self.bound_carrier(inner) else {
                     return Ok(None);
                 };
-                if payload != 0 {
+                if carrier.payload != 0 {
                     return Err(Unavailable {
                         span: expression.span,
                         reason: "`?` passing on an error that carries a view".into(),
@@ -61,7 +62,7 @@ impl Builder<'_> {
                 if self.view_carried == Some(1) {
                     return Err(error_view_try(expression.span));
                 }
-                Ok(Some(ViewSource::Carrier(identity)))
+                Ok((!carrier.stores_reference).then_some(ViewSource::Carrier(identity)))
             }
             _ => Ok(None),
         }
@@ -197,20 +198,8 @@ impl Builder<'_> {
     ) -> Result<(Vec<usize>, Vec<LoanId>), Unavailable> {
         let expression = builtins::view_call(expression);
         let span = expression.span;
-        let incoming = match &expression.node {
-            Expr::MethodCall(receiver, _, _, arguments) => {
-                self.apply_call(Some(receiver), arguments, span, incoming)?
-            }
-            Expr::Call(callee, _, arguments) if matches!(callee.node, Expr::Ident(_)) => {
-                self.apply_call(None, arguments, span, incoming)?
-            }
-            _ => {
-                return Err(Unavailable {
-                    span,
-                    reason: "native borrowed result needs a checked call".into(),
-                });
-            }
-        };
+        let incoming =
+            self.apply_result_invocation(expression, incoming, "native borrowed result needs a checked call")?;
         let invocation = self.graph.invocations.get(&span).cloned().ok_or(Unavailable {
             span,
             reason: "native borrowed result has no checked invocation".into(),
@@ -277,7 +266,7 @@ impl Builder<'_> {
     ) -> Result<(Vec<usize>, Path), Unavailable> {
         let span = expression.span;
         let aggregate = !relation.component.is_empty();
-        let incoming = match &expression.node {
+        match &expression.node {
             // `?` continues on the carried view's place; its error path leaves the body carrying no loan.
             Expr::Paren(inner) | Expr::Try(inner) => return self.evaluate_view_call(inner, relation, incoming),
             Expr::Surface(surface) if builtins::awaited(surface).is_some() => {
@@ -289,19 +278,10 @@ impl Builder<'_> {
                 self.awaited.insert(call.span);
                 return self.evaluate_view_call(awaited, relation, incoming);
             }
-            Expr::MethodCall(receiver, _, _, arguments) => {
-                self.apply_call(Some(receiver), arguments, span, incoming)?
-            }
-            Expr::Call(callee, _, arguments) if matches!(callee.node, Expr::Ident(_)) => {
-                self.apply_call(None, arguments, span, incoming)?
-            }
-            _ => {
-                return Err(Unavailable {
-                    span,
-                    reason: "returned view call needs a checked callee".into(),
-                });
-            }
-        };
+            _ => {}
+        }
+        let incoming =
+            self.apply_result_invocation(expression, incoming, "returned view call needs a checked callee")?;
         let invocation = self.graph.invocations.get(&span).ok_or(Unavailable {
             span,
             reason: "returned view call has no checked invocation".into(),
@@ -347,6 +327,32 @@ impl Builder<'_> {
                 through: Some(loan),
             },
         ))
+    }
+
+    /// Evaluate the invocation selected by checking before retaining its result loans.
+    ///
+    /// Bracketed generic calls borrow through the declaration or receiver that checking selected. Indexing used
+    /// as a callable value keeps its separate access rules.
+    fn apply_result_invocation(
+        &mut self,
+        expression: &Spanned<Expr>,
+        incoming: Vec<usize>,
+        missing_callee: &'static str,
+    ) -> Result<Vec<usize>, Unavailable> {
+        let unavailable = || Unavailable {
+            span: expression.span,
+            reason: missing_callee.into(),
+        };
+        let arguments = match &expression.node {
+            Expr::Call(_, _, arguments) | Expr::MethodCall(_, _, _, arguments) => arguments,
+            _ => return Err(unavailable()),
+        };
+        let receiver = match self.checker.type_info.checked_expr_call_target(&expression.node) {
+            Some(CheckedCallTarget::Method(receiver, _)) => Some(receiver),
+            Some(CheckedCallTarget::Direct(callee)) if matches!(callee.node, Expr::Ident(_)) => None,
+            _ => return Err(unavailable()),
+        };
+        self.apply_call(receiver, arguments, expression.span, incoming)
     }
 
     /// Evaluate an aggregate returned view and retain both its immediate source storage and every dependency stored

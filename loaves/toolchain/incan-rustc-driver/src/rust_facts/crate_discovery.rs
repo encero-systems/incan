@@ -17,7 +17,11 @@ pub(super) fn describe_paths(
     let mut facts = BTreeMap::new();
     let mut pending = Vec::new();
     for path in paths {
-        if let Some(def) = resolve(tcx, path, false) {
+        if let Some(principal) = path.strip_prefix("dyn ") {
+            if let Some(def) = resolve(tcx, principal, false) {
+                pending.push((path.clone(), def));
+            }
+        } else if let Some(def) = resolve(tcx, path, false) {
             pending.push((path.clone(), def));
         } else if let Some(prefix) = restricted_prefix(tcx, path) {
             facts.insert(prefix.clone(), visibility_fence(&prefix));
@@ -29,6 +33,12 @@ pub(super) fn describe_paths(
             if api_item_is_described(&facts, &path) {
                 continue;
             }
+            if path.starts_with("dyn ") {
+                if let Some(kind) = object_methods(tcx, def, &mut named) {
+                    facts.insert(path.clone(), object_method_metadata(path, kind));
+                }
+                continue;
+            }
             pending.extend(
                 layout_dependencies(tcx, def)
                     .into_iter()
@@ -37,6 +47,12 @@ pub(super) fn describe_paths(
             );
             pending.extend(public_associated_constants(tcx, def, &path));
             let metadata = describe(tcx, def, &path, &mut named);
+            if matches!(metadata.kind, RustItemKind::Trait(_))
+                && let Some(kind) = object_methods(tcx, def, &mut named)
+            {
+                let object = format!("dyn {path}");
+                facts.insert(object.clone(), object_method_metadata(object, kind));
+            }
             for (constructor_path, constructor) in enum_constructors(tcx, def, &path) {
                 let metadata = describe(tcx, constructor, &constructor_path, &mut named);
                 facts.entry(constructor_path).or_insert(metadata);
@@ -79,6 +95,12 @@ pub(super) fn close_api_dependencies(
             continue;
         }
         let metadata = describe(tcx, def, &path, &mut pending);
+        if matches!(metadata.kind, RustItemKind::Trait(_))
+            && let Some(kind) = object_methods(tcx, def, &mut pending)
+        {
+            let object = format!("dyn {path}");
+            facts.insert(object.clone(), object_method_metadata(object, kind));
+        }
         facts.insert(path, metadata);
     }
 }
@@ -178,6 +200,7 @@ pub(super) fn describe_crates(tcx: TyCtxt<'_>, crates: &BTreeSet<String>) -> BTr
     let mut facts = BTreeMap::new();
     let mut named = HashSet::new();
     let mut described = HashMap::new();
+    let mut objects = HashMap::new();
     for name in crates {
         let Some(krate) = crate::native_crates::root(tcx, name) else {
             continue;
@@ -197,6 +220,13 @@ pub(super) fn describe_crates(tcx: TyCtxt<'_>, crates: &BTreeSet<String>) -> BTr
             if let RustItemKind::Trait(info) = &mut metadata.kind {
                 info.derive_macro =
                     resolve(tcx, &path, true).map(|_| RustMacroInfo::with_forms(vec![RustMacroForm::Derive]));
+                if let Some(kind) = objects
+                    .entry(def)
+                    .or_insert_with(|| object_methods(tcx, def, &mut named))
+                {
+                    let object = format!("dyn {path}");
+                    facts.insert(object.clone(), object_method_metadata(object, kind.clone()));
+                }
             }
             if matches!(metadata.kind, RustItemKind::Macro(_))
                 && facts
@@ -237,6 +267,28 @@ pub(super) fn describe_crates(tcx: TyCtxt<'_>, crates: &BTreeSet<String>) -> BTr
     }
     close_api_dependencies(tcx, &mut facts, named);
     facts
+}
+
+/// Inspect inherent object methods separately from the principal trait's associated items.
+fn object_methods(tcx: TyCtxt<'_>, principal: DefId, named: &mut HashSet<DefId>) -> Option<RustItemKind> {
+    if tcx.def_kind(principal) != DefKind::Trait {
+        return None;
+    }
+    let methods = inherent_methods(tcx, &crate::callees::owner_inherent_impls(tcx, principal), named);
+    (!methods.is_empty()).then_some(RustItemKind::Type(RustTypeInfo {
+        methods,
+        ..RustTypeInfo::default()
+    }))
+}
+
+/// Package an inspected object's inherent method table using the existing native type fact schema.
+fn object_method_metadata(path: String, kind: RustItemKind) -> RustItemMetadata {
+    RustItemMetadata {
+        canonical_path: path,
+        definition_path: None,
+        visibility: RustVisibility::Public,
+        kind,
+    }
 }
 
 /// Publish the same unsized text owner under its primitive re-exports. Their methods and trait facts come from

@@ -64,10 +64,8 @@ impl<'a> CheckedInputBody<'a> {
         })
     }
 
-    /// The loan of a local still holding a carried call's result, when an expression names one through
-    /// parentheses: the local's loan is a carried call's result loan and its own type is that carrier. `?` and a
-    /// `match` read it through that loan rather than consume it, and the view they take reborrows it, keyed to the
-    /// same call; a view bound with `view = call()?` has the payload's type instead.
+    /// The result loan of a local still holding the full carrier, through parentheses. Extracting a payload
+    /// reborrows this loan under the original call's span.
     pub(in crate::typechecker) fn carrier_loan(
         &self,
         expression: &Spanned<Expr>,
@@ -83,7 +81,7 @@ impl<'a> CheckedInputBody<'a> {
         }
         let id = *self.graph.local_loans.get(self.facts.resolved_identity(local.span)?)?;
         let loan = self.graph.loans.get(id.0)?;
-        self.facts.selected_carried_view(loan.span)?;
+        self.facts.selected_builtin_carrier_payload(loan.span)?;
         Some((id, loan))
     }
 
@@ -129,15 +127,21 @@ impl<'a> CheckedInputBody<'a> {
         }))
     }
 
-    /// The access held by an unannotated local that owns a user-defined or nested aggregate returned from one
-    /// authenticated view call. The aggregate remains value storage; its one dependency loan must be keyed to the
-    /// initializer call selected by the checker.
+    /// The access held by a local that stores a returned aggregate whole. Extracting a stored payload with `?`
+    /// initializes a reference-valued binding through the ordinary assignment path.
     pub(crate) fn aggregate_view_local(
         &self,
         destination: &CanonicalSymbolId,
         initializer: &Spanned<Expr>,
     ) -> Result<Option<IncanInputAccess>, &'static str> {
         if self.facts.protocols.explicit_local_modes.contains_key(destination) {
+            return Ok(None);
+        }
+        let mut expression = initializer;
+        while let Expr::Paren(inner) = &expression.node {
+            expression = inner;
+        }
+        if matches!(expression.node, Expr::Try(_)) {
             return Ok(None);
         }
         let Some(loans) = self.graph.dependent_locals.get(destination) else {
