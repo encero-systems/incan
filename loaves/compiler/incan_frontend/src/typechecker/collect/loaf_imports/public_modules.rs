@@ -164,6 +164,9 @@ impl TypeChecker {
                     .all(|identity| identity.as_ref() == Some(first))
             })
             .or(projected_canonical);
+        if let ([declaration], Some(identity)) = (declarations.as_slice(), canonical.as_ref()) {
+            self.record_api_nominal_type_param_bounds(declaration, identity);
+        }
         self.remap_symbol_kind_through_declaring_module(library, manifest, canonical.as_ref(), &mut kind);
         self.remap_symbol_kind_with_import_aliases(&mut kind, &remapping);
         if let Some((_, target)) = &mut type_alias {
