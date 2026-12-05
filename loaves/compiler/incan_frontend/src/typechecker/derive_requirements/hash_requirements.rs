@@ -240,15 +240,11 @@ impl TypeChecker {
         }
     }
 
-    /// Refuse a caller's own type parameter passed where a compiled library's callee hashes its type parameter, unless
-    /// the caller declares the callee's inferred `Eq` and `Hash` bounds on it (#1758).
-    ///
-    /// A callee of this checker's own modules passes its requirement on to the caller's signature instead
-    /// ([`Self::infer_hash_key_type_params`]); a library's cannot, since the caller's generated signature carries only
-    /// the bounds its declaration spells. `placeholder` is the caller's type parameter the call binds.
+    /// Refuse an open argument missing a callee's hash-key requirements. Inference can prove it within the project.
+    /// A compiled library requires evidence in the caller's declaration (#1758).
     pub(in crate::typechecker) fn refuse_type_parameter_without_hash_bounds(
         &mut self,
-        callee_name: &str,
+        (callee_name, project_source): (&str, bool),
         type_param: &str,
         placeholder: &str,
         inferred: &[&TypeBoundInfo],
@@ -257,7 +253,13 @@ impl TypeChecker {
     ) {
         let missing = inferred
             .iter()
-            .filter(|bound| !self.active_type_param_satisfies_bound_info(placeholder, bound, bindings))
+            .filter(|bound| {
+                if project_source {
+                    !self.active_type_param_satisfies_bound_info(placeholder, bound, bindings)
+                } else {
+                    !self.active_type_param_declares_bound_info(placeholder, bound, bindings)
+                }
+            })
             .filter_map(|bound| derives::from_str(&bound.name))
             .map(derives::as_str)
             .collect::<Vec<_>>();
@@ -287,7 +289,25 @@ impl TypeChecker {
         argument: &ResolvedType,
         span: Span,
     ) {
-        let Some((holder, missing)) = self.first_missing_derives(argument, &[DeriveId::Eq, DeriveId::Hash]) else {
+        self.refuse_type_argument_missing_hash_derives(
+            callee_name,
+            type_param,
+            argument,
+            &[DeriveId::Eq, DeriveId::Hash],
+            span,
+        );
+    }
+
+    /// Report a failure against the exact hash derives retained for the callee's parameter.
+    pub(in crate::typechecker) fn refuse_type_argument_missing_hash_derives(
+        &mut self,
+        callee_name: &str,
+        type_param: &str,
+        argument: &ResolvedType,
+        required: &[DeriveId],
+        span: Span,
+    ) {
+        let Some((holder, missing)) = self.first_missing_derives(argument, required) else {
             return;
         };
         let error = errors::type_argument_lacks_hash_derives(

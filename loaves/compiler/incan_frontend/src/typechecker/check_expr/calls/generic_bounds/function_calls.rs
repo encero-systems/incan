@@ -329,8 +329,11 @@ impl TypeChecker {
             self.type_info
                 .record_call_site_callable_params(call_span, &resolved_params);
         }
+        let project_source = callee_identity
+            .as_ref()
+            .is_some_and(|identity| self.callable_source_is_in_current_project(identity));
         self.emit_explicit_bound_errors(
-            func_name,
+            (func_name, project_source),
             &info.type_param_bounds,
             &info.type_param_bound_details,
             &instantiation,
