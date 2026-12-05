@@ -12,8 +12,8 @@ use crate::body_ir_declarations::CompilerBodyIrModule;
 use crate::checked_body_counts::CheckedBodyCounts;
 use crate::checker_publication::CheckerRecordCounts;
 use crate::checker_record_models::{
-    CompiledBodyDependencyRead, CompiledBodyOutputs, CompiledBodyValue, CompiledNamespaceValue, GraphNamespaceValue,
-    SettledCallContract, SettledCallRead,
+    CompiledBodyDependencyRead, CompiledBodyFallback, CompiledBodyOutputs, CompiledBodyValue, CompiledNamespaceValue,
+    GraphNamespaceValue, SettledCallContract, SettledCallRead,
 };
 use crate::compiler_contributors::CompilerContributors;
 use crate::compiler_records::HirSourceSpan;
@@ -68,6 +68,10 @@ published_defaults!(GraphNamespaceValue {
 published_defaults!(CompiledBodyValue {
     __incan_default_dependency_reads -> Vec<CompiledBodyDependencyRead> = Vec::new(),
     __incan_default_scope_names -> Vec<String> = Vec::new(),
+});
+
+published_defaults!(CompiledBodyFallback {
+    __incan_default_dependency_reads -> Vec<CompiledBodyDependencyRead> = Vec::new(),
 });
 
 published_defaults!(CompiledNamespaceValue {

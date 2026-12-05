@@ -27,6 +27,7 @@ const PUBLISHED_NAMESPACE_SELECTOR: &[u8] = b"cmpns7\x00";
 const SCOPED_VALUE_SELECTOR: &[u8] = b"cmpscp\x00";
 const VALUE_SELECTOR: &[u8] = b"cmpval\x00";
 const FALLBACK_SELECTOR: &[u8] = b"cmpfbk\x00";
+const READING_FALLBACK_SELECTOR: &[u8] = b"cmpfbr\x00";
 
 /// One independently bounded compiler output row, never a whole-program transport envelope.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,7 +98,8 @@ pub fn decode_compiled_body_row(encoded: &[u8]) -> Result<CompiledBodyOutput, Co
         namespace_description(2),
         value_description(true),
         value_description(false),
-        fallback_description(),
+        fallback_description(true),
+        fallback_description(false),
     ];
     let rows = decode_rows(encoded, &descriptions, MAX_ROW_BYTES).map_err(|_| Malformed)?;
     let [row] = rows.as_slice() else {
@@ -118,7 +120,8 @@ pub fn decode_compiled_body_row(encoded: &[u8]) -> Result<CompiledBodyOutput, Co
         }
         SCOPED_VALUE_SELECTOR => CompiledBodyOutput::Value(decode_compiled_body_value(value, true)?),
         VALUE_SELECTOR => CompiledBodyOutput::Value(decode_compiled_body_value(value, false)?),
-        FALLBACK_SELECTOR => CompiledBodyOutput::Fallback(decode_compiled_body_fallback(value)?),
+        FALLBACK_SELECTOR => CompiledBodyOutput::Fallback(decode_compiled_body_fallback(value, false)?),
+        READING_FALLBACK_SELECTOR => CompiledBodyOutput::Fallback(decode_compiled_body_fallback(value, true)?),
         _ => return Err(Malformed),
     })
 }
@@ -367,29 +370,9 @@ fn encode_compiled_body_value(value: &CompiledBodyValue) -> Result<Vec<u8>, Code
         + value.name.len()
         + value.identity.len();
     raw += value.scope_names.iter().map(String::len).sum::<usize>();
-    for read in &value.dependency_reads {
-        raw += optional_identity(&read.package).len()
-            + read.module.len()
-            + read.name.len()
-            + read.identity.len()
-            + read.reference_subject.len();
-    }
+    raw += dependency_read_bytes(&value.dependency_reads);
     require_row_room(raw)?;
-    let mut dependency_reads = Vec::with_capacity(value.dependency_reads.len() * 6);
-    let mut previous = String::new();
-    for read in &value.dependency_reads {
-        admit_read(read, &mut previous)?;
-        let package = optional_identity(&read.package);
-        let marker = if package.is_empty() { "none" } else { "some" };
-        dependency_reads.extend([
-            Value::Text(marker.into()),
-            Value::Text(package.to_owned()),
-            Value::Text(read.module.clone()),
-            Value::Text(read.name.clone()),
-            Value::Text(read.identity.clone()),
-            Value::Text(read.reference_subject.clone()),
-        ]);
-    }
+    let dependency_reads = flattened_dependency_reads(&value.dependency_reads)?;
     let mut fields = vec![
         required_value(b"bodyir", Value::Binary(value.body_ir.clone())),
         required_value(b"declar", Value::Binary(value.declaration.clone())),
@@ -411,19 +394,82 @@ fn encode_compiled_body_value(value: &CompiledBodyValue) -> Result<Vec<u8>, Code
     encoded_row(&value_description(false), record(VALUE_SELECTOR, fields))
 }
 
-/// Encode one explicit full-source decision as a Crumb row independently of eligible owner payloads.
+/// The raw bytes of a list of dependency reads, counted against the row bound.
+fn dependency_read_bytes(reads: &[CompiledBodyDependencyRead]) -> usize {
+    reads
+        .iter()
+        .map(|read| {
+            optional_identity(&read.package).len()
+                + read.module.len()
+                + read.name.len()
+                + read.identity.len()
+                + read.reference_subject.len()
+        })
+        .sum()
+}
+
+/// Six text cells per dependency read, in their admitted order.
+fn flattened_dependency_reads(reads: &[CompiledBodyDependencyRead]) -> Result<Vec<Value>, CodecFault> {
+    let mut flattened = Vec::with_capacity(reads.len() * 6);
+    let mut previous = String::new();
+    for read in reads {
+        admit_read(read, &mut previous)?;
+        let package = optional_identity(&read.package);
+        let marker = if package.is_empty() { "none" } else { "some" };
+        flattened.extend([
+            Value::Text(marker.into()),
+            Value::Text(package.to_owned()),
+            Value::Text(read.module.clone()),
+            Value::Text(read.name.clone()),
+            Value::Text(read.identity.clone()),
+            Value::Text(read.reference_subject.clone()),
+        ]);
+    }
+    Ok(flattened)
+}
+
+/// Restore the dependency reads of one flattened field, refusing a partial or out-of-order read.
+fn restored_dependency_reads(value: &Value) -> Result<Vec<CompiledBodyDependencyRead>, CodecFault> {
+    let flattened = text_values(value)?;
+    if flattened.len() % 6 != 0 || flattened.len() / 6 > MAX_FIELDS {
+        return Err(Malformed);
+    }
+    let mut dependency_reads = Vec::with_capacity(flattened.len() / 6);
+    let mut previous = String::new();
+    for cells in flattened.chunks_exact(6) {
+        let read = CompiledBodyDependencyRead {
+            package: decoded_package(&cells[0], &cells[1])?,
+            module: cells[2].clone(),
+            name: cells[3].clone(),
+            identity: cells[4].clone(),
+            reference_subject: cells[5].clone(),
+        };
+        admit_read(&read, &mut previous)?;
+        dependency_reads.push(read);
+    }
+    Ok(dependency_reads)
+}
+
+/// Encode one explicit full-source decision as a Crumb row independently of eligible owner payloads. A fallback whose
+/// body named resolved declarations carries those reads in its own row shape.
 fn encode_compiled_body_fallback(fallback: &CompiledBodyFallback) -> Result<Vec<u8>, CodecFault> {
     if fallback.module.is_empty() || fallback.name.is_empty() || fallback.reason.is_empty() {
         return Err(Malformed);
     }
     let identity = encoded_optional_identity(&fallback.identity)?;
-    let fields = vec![
+    let reason = bounded_reason(&fallback.reason);
+    let mut fields = vec![
         required_value(b"ident_", identity),
         required_value(b"module", Value::Text(fallback.module.clone())),
         required_value(b"name__", Value::Text(fallback.name.clone())),
-        required_value(b"reason", Value::Text(bounded_reason(&fallback.reason))),
+        required_value(b"reason", Value::Text(reason)),
     ];
-    encoded_row(&fallback_description(), record(FALLBACK_SELECTOR, fields))
+    if fallback.dependency_reads.is_empty() {
+        return encoded_row(&fallback_description(false), record(FALLBACK_SELECTOR, fields));
+    }
+    require_row_room(fallback.module.len() + fallback.name.len() + dependency_read_bytes(&fallback.dependency_reads))?;
+    fields.insert(0, required_value(b"deps__", Value::List(flattened_dependency_reads(&fallback.dependency_reads)?)));
+    encoded_row(&fallback_description(true), record(READING_FALLBACK_SELECTOR, fields))
 }
 
 /// Keep one fallback reason inside the metadata bound.
@@ -442,23 +488,7 @@ fn bounded_reason(reason: &str) -> String {
 /// Restore one value row after checking its exact fields and flattened dependency ordering.
 fn decode_compiled_body_value(value: &Value, scoped: bool) -> Result<CompiledBodyValue, CodecFault> {
     let fields = record_fields(value, if scoped { 9 } else { 8 })?;
-    let flattened = text_values(&fields[2].value)?;
-    if flattened.len() % 6 != 0 || flattened.len() / 6 > MAX_FIELDS {
-        return Err(Malformed);
-    }
-    let mut dependency_reads = Vec::with_capacity(flattened.len() / 6);
-    let mut previous = String::new();
-    for cells in flattened.chunks_exact(6) {
-        let read = CompiledBodyDependencyRead {
-            package: decoded_package(&cells[0], &cells[1])?,
-            module: cells[2].clone(),
-            name: cells[3].clone(),
-            identity: cells[4].clone(),
-            reference_subject: cells[5].clone(),
-        };
-        admit_read(&read, &mut previous)?;
-        dependency_reads.push(read);
-    }
+    let dependency_reads = restored_dependency_reads(&fields[2].value)?;
     let mut scope_names = Vec::new();
     if scoped {
         scope_names = text_values(&fields[8].value)?;
@@ -638,19 +668,27 @@ fn decode_compiled_namespace_value(value: &Value, version: i64) -> Result<Compil
     Ok(restored)
 }
 
-/// Restore one explicit full-source row and retain identity absence as its own state.
-fn decode_compiled_body_fallback(value: &Value) -> Result<CompiledBodyFallback, CodecFault> {
-    let fields = record_fields(value, 4)?;
+/// Restore one explicit full-source row and retain identity absence as its own state. A row with reads holds them
+/// first, before the four fields every fallback row holds.
+fn decode_compiled_body_fallback(value: &Value, reading: bool) -> Result<CompiledBodyFallback, CodecFault> {
+    let first = usize::from(reading);
+    let fields = record_fields(value, 4 + first)?;
+    let mut dependency_reads = Vec::new();
+    if reading {
+        dependency_reads = restored_dependency_reads(&fields[0].value)?;
+    }
     let fallback = CompiledBodyFallback {
-        module: text_value(&fields[1].value)?,
-        name: text_value(&fields[2].value)?,
-        identity: optional_text_value(&fields[0].value)?,
-        reason: text_value(&fields[3].value)?,
+        module: text_value(&fields[first + 1].value)?,
+        name: text_value(&fields[first + 2].value)?,
+        identity: optional_text_value(&fields[first].value)?,
+        reason: text_value(&fields[first + 3].value)?,
+        dependency_reads,
     };
     if fallback.module.is_empty()
         || fallback.name.is_empty()
         || fallback.reason.is_empty()
         || fallback.reason.len() > MAX_METADATA_BYTES
+        || reading && fallback.dependency_reads.is_empty()
     {
         return Err(Malformed);
     }
@@ -845,17 +883,18 @@ fn value_description(scoped: bool) -> Description {
 }
 
 /// Describe one explicit full-source fallback without encoding absence as an empty string.
-fn fallback_description() -> Description {
-    model_description(
-        FALLBACK_SELECTOR,
-        "incan.checker-compiled-fallback/1",
-        &[
-            ModelField::new(b"ident_", "identity", "option<string>"),
-            ModelField::new(b"module", "module", "string"),
-            ModelField::new(b"name__", "name", "string"),
-            ModelField::new(b"reason", "reason", "string"),
-        ],
-    )
+fn fallback_description(reading: bool) -> Description {
+    let mut fields = vec![
+        ModelField::new(b"ident_", "identity", "option<string>"),
+        ModelField::new(b"module", "module", "string"),
+        ModelField::new(b"name__", "name", "string"),
+        ModelField::new(b"reason", "reason", "string"),
+    ];
+    if reading {
+        fields.insert(0, ModelField::new(b"deps__", "dependency_reads", "list<string>"));
+        return model_description(READING_FALLBACK_SELECTOR, "incan.checker-compiled-fallback/2", &fields);
+    }
+    model_description(FALLBACK_SELECTOR, "incan.checker-compiled-fallback/1", &fields)
 }
 
 /// Require one declaration and a matching local/final pair under the compiler-owned stable identity.

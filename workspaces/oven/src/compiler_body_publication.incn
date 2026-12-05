@@ -63,7 +63,7 @@ from compiler_plan_values import AdmittedPlanModule, RetainedPlanInputs, carried
 from compiler_body_fallbacks import fallback_lowering_event, retained_namespace_event
 from compiler_body_projection import (
     dependency_projection_refusal,
-    dependency_read_key,
+    dependency_read_keys,
     dependency_signature_key,
     dependency_span_key,
     namespace_dependency_reads,
@@ -81,7 +81,6 @@ from selected_provider_call_shapes import ProviderCallShapeSelection, dependency
 from compiler_source_projection import (
     SourceFamily,
     SourceProjection,
-    SourceProjectionRecord,
     compiled_owner_source,
     compiler_generation_record,
     declaration_index_key,
@@ -93,9 +92,8 @@ from compiler_source_projection import (
     scope_member,
     signature_scope_key,
 )
+from compiler_source_staging import stage_editable_dependency, stage_source_record
 from compiler_projection_cache import (
-    cached_editable_dependency_signature_record,
-    cached_editable_dependency_span_record,
     cached_project_signature_record,
     project_dependency_module,
     projection_cache,
@@ -319,8 +317,9 @@ def stage_compiled_scope_and_namespaces(
     executable = staged.source.stage_call_contracts(staged.transaction, origin, authenticated.outputs.namespaces)?
     mut local_receipts = PublicationLocalReceipts.open(selected, has_plan)
     dependencies = namespace_dependency_reads(
-        staged.projections, authenticated.outputs.values, retained, authenticated.restored_owners, selected,
-        staged.editable_packages, origin, cutoff, local_receipts, provider_shapes, authenticated.scopes.typed,
+        staged.projections, authenticated.outputs.values, authenticated.outputs.fallbacks, retained,
+        authenticated.restored_owners, selected, staged.editable_packages, origin, cutoff, local_receipts,
+        provider_shapes, authenticated.scopes.typed,
     )?
     for slot in dependencies.retained.keys():
         staged.source.add(slot, dependencies.retained[slot])
@@ -364,10 +363,7 @@ def stage_compiled_body_values(
         owner = compiled_owner_source(projection, value.module, value.name, value.identity)?
         declaration_key = declarations[value.identity]
         local_key = body_key("local", origin, value.identity, "checked", root(value.local)?)
-        mut local_reads = [
-            prepared_product_request(owner.key),
-            prepared_product_request(projection.header.key),
-        ]
+        mut local_reads = [prepared_product_request(owner.key), prepared_product_request(projection.header.key)]
         if len(value.scope_names) == 0:
             local_reads.append(prepared_product_request(projection.census.key))
         else:
@@ -384,15 +380,14 @@ def stage_compiled_body_values(
         local_reads.extend(method_reads)
         mut independent = value.module in checked_namespaces and len(position.members) == 1 and len(method_reads) == 0
         mut environment: set[str] = set()
+        mut offered: list[RecordKey] = []
         for dependency in value.dependency_reads:
             if dependency.package is not None or dependency.identity not in declarations:
                 independent = false
             elif dependency.identity != value.identity and dependency.identity not in environment:
                 local_reads.append(prepared_product_request(declarations[dependency.identity]))
                 environment.add(dependency.identity)
-            match dependency_read_key(projections, unit, origin, dependency, editable_packages)?:
-                Some(key) => local_reads.append(prepared_product_request(key))
-                None => pass
+            offered.extend(dependency_read_keys(projections, unit, origin, dependency, editable_packages)?)
             if let Some(key) = dependency_call_shape_key(provider_shapes, origin, dependency)?:
                 local_reads.append(prepared_product_request(key))
             match dependency_span_key(projections, dependency, editable_packages)?:
@@ -403,6 +398,7 @@ def stage_compiled_body_values(
                     local_reads.append(prepared_product_request(key))
                     local_reads.append(prepared_product_request(signature_scope_key(key)))
                 None => pass
+        local_reads.extend([prepared_product_request(key) for key in offered])
         local_receipt = source.receipt(scope, local_key, local_reads, position.evidence)?
         local = prepare_evaluation(
             prepared,
@@ -434,6 +430,7 @@ def stage_compiled_body_values(
         body_ir_key = body_key("body-ir", origin, value.identity, "checked", final_key.context)
         body_frame = encode_body_frame(body_ir_key, scope.profile, value.body_ir)?
         mut frame_reads = [prepared_product_request(final_key), prepared_product_request(projection.placements[owner.key.facet].key)]
+        frame_reads.extend([prepared_product_request(key) for key in offered])
         if value.identity in executable.owners:
             frame_reads.extend([prepared_product_request(key) for key in executable.owners[value.identity]])
         if value.identity in scopes.owners:
@@ -657,7 +654,9 @@ def stage_compiled_body_sources(
     projections = projection_cache(unit, origin, outputs, lookup_modules, captured_sources)?
     rechecked = stage_compiled_projection_sources(prepared, source, projections, outputs, origin, unit)?
     editable_packages = [dependency[0] for dependency in dependency_source_roots(unit)]
-    stage_compiled_dependency_sources(prepared, source, projections, outputs.values, editable_packages, origin, unit)?
+    stage_compiled_dependency_sources(
+        prepared, source, projections, outputs.values, outputs.fallbacks, editable_packages, origin, unit,
+    )?
     for value in outputs.values:
         declaration_key = encode_record_key(
             body_key("declaration", origin, value.identity, value.name, root(value.declaration)?),
@@ -749,12 +748,14 @@ def stage_compiled_dependency_sources(
     mut source: PreparedBodyRecordSource,
     projections: Borrowed[Dict[str, SourceProjection]],
     values: list[CompiledBodyValue],
+    fallbacks: list[CompiledBodyFallback],
     editable_packages: list[str],
     origin: str,
     unit: UnitDescription,
 ) -> Result[None, str]:
     """
-    Stage the exact editable-package or same-project declaration records each compiled owner reports reading.
+    Stage the exact editable-package or same-project declaration records each compiled owner reports reading, and the
+    editable-package records a fallback owner's body names, which that owner's namespace reads.
 
     Overloads of one spelling are distinct checked declarations behind one project slot, so the slot binds every
     declaration this publication's readers claim through it, and a signature edit to any of them changes the binding.
@@ -765,32 +766,22 @@ def stage_compiled_dependency_sources(
             match dependency.package:
                 Some(package) =>
                     if package in editable_packages:
-                        owner = cached_editable_dependency_signature_record(
-                            projections,
-                            package,
-                            dependency.module,
-                            dependency.name,
+                        stage_editable_dependency(
+                            prepared, source, projections, package, dependency.module, dependency.name,
                             dependency.identity,
                         ).map_err(
                             (error) => dependency_projection_refusal(
-                                error,
-                                value.module,
-                                value.name,
-                                value.identity,
-                                dependency,
+                                error, value.module, value.name, value.identity, dependency,
                             ),
                         )?
-                        stage_source_record(prepared, source, owner)?
-                        # Its readers also read its span: checked bodies name it by its span.
-                        span = cached_editable_dependency_span_record(
-                            projections,
-                            package,
-                            dependency.module,
-                            dependency.name,
-                            dependency.identity,
-                        )?
-                        stage_source_record(prepared, source, span)?
                 None => stage_project_dependency_source(prepared, source, slots, projections, value, dependency, origin, unit)?
+    for fallback in fallbacks:
+        for dependency in fallback.dependency_reads:
+            if let Some(package) = dependency.package:
+                if package in editable_packages:
+                    stage_editable_dependency(
+                        prepared, source, projections, package, dependency.module, dependency.name, dependency.identity,
+                    )?
     return Ok(None)
 
 
@@ -845,19 +836,6 @@ def stage_project_dependency_source(
     if not source.holds(encode_record_key(binding)?):
         stage_source_record(prepared, source, scope_member(projection.census, projection.bindings, binding.facet))?
     return stage_source_record(prepared, source, signature)
-
-
-def stage_source_record(
-    mut prepared: Transaction,
-    mut source: PreparedBodyRecordSource,
-    record: SourceProjectionRecord,
-) -> Result[None, str]:
-    """Stage one source projection record and make the same bytes readable by prepared receipts."""
-    key = encode_record_key(record.key)?
-    value = record.encoded()?
-    stage_put(prepared, key, value)
-    source.add(key, value)
-    return Ok(None)
 
 
 def lowering_witnesses(
