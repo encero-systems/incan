@@ -5,12 +5,12 @@ use incan_mir_plan_native::{
     assign as plan_assign, place as plan_place, sized_plan_type,
 };
 use incan_semantics_core::body_ir::{
-    AggregateKind, BinOp, BodyIrModule, Constant as SourceConstant, Operand as SourceOperand, OwnershipFact,
-    Place as SourcePlace, PlaceElem, Rvalue,
+    AggregateKind, ArgumentElement, BinOp, BodyIrModule, Constant as SourceConstant, HelperOp,
+    Operand as SourceOperand, OwnershipFact, Place as SourcePlace, PlaceElem, Rvalue,
 };
 
 use crate::async_::is_future;
-use crate::builtin_calls::{lower_boolean_operator, lower_numeric_helper, validate_exact_float};
+use crate::builtin_calls::{lower_boolean_operator, lower_numeric_helper, lower_runtime_helper, validate_exact_float};
 use crate::builtins::list_call;
 use crate::callable_values::register_callable_item;
 use crate::carrier_operands::{bind_payload_in_place, boundary_plan_operand, element_operand, element_plan_operand};
@@ -109,9 +109,24 @@ pub fn lower_assignment(
     if let Rvalue::Match { scrutinee, arms } = value {
         return lower_enum_match(module, builder, target, scrutinee, arms, span);
     }
+    if let Rvalue::BinaryOp(BinOp::Add, left, right) = value
+        && let Some(helper) = concatenation_helper(&place_type(&builder.locals, &target))
+    {
+        let arguments = [ArgumentElement::One(left.clone()), ArgumentElement::One(right.clone())];
+        return lower_runtime_helper(builder, helper, &arguments, &Some(destination.clone()), span);
+    }
     lower_local_assignment(module, builder, target.clone(), value, span)?;
     inherit_borrowed_item(builder, &target, value);
     Ok(())
+}
+
+/// Close the addition of open operands using the exact result carrier retained by specialization.
+/// Concatenation uses the same helper ABI as an addition whose carrier was concrete during checking.
+fn concatenation_helper(ty: &PlanType) -> Option<HelperOp> {
+    if *ty == PlanType::String {
+        return Some(HelperOp::StrConcat);
+    }
+    is_owned_list(ty).then_some(HelperOp::ListConcat)
 }
 
 /// Replace a checked reference value's own slot; source receiver and projected writes still address their referents.

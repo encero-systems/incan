@@ -82,17 +82,24 @@ pub(super) fn builtin_collection_id(ty: &IncanType) -> Option<CollectionTypeId> 
     }
 }
 
-/// Collection and byte-buffer equality invoke shared `PartialEq` receivers in legacy emission; neither operand is
-/// cloned or consumed.
-pub(super) fn collection_equality_borrows(op: ast::BinaryOp, lhs_ty: &IncanType, rhs_ty: &IncanType) -> bool {
-    matches!(op, ast::BinaryOp::Eq | ast::BinaryOp::NotEq)
-        && shared_equality_operand(lhs_ty)
-        && shared_equality_operand(rhs_ty)
+/// Comparison of collections and byte buffers borrows both operands. Ordered collections use the same shared read
+/// as equality, even when their carrier becomes concrete only when closing a type parameter.
+pub(super) fn collection_comparison_borrows(op: ast::BinaryOp, lhs_ty: &IncanType, rhs_ty: &IncanType) -> bool {
+    matches!(
+        op,
+        ast::BinaryOp::Eq
+            | ast::BinaryOp::NotEq
+            | ast::BinaryOp::Lt
+            | ast::BinaryOp::LtEq
+            | ast::BinaryOp::Gt
+            | ast::BinaryOp::GtEq
+    ) && shared_comparison_operand(lhs_ty)
+        && shared_comparison_operand(rhs_ty)
 }
 
-/// Recognize checked equality operands with owned collection storage, including bytes' primitive spelling. A type
-/// parameter qualifies too: equality never consumes an operand, and the parameter's instantiation may be a collection.
-fn shared_equality_operand(ty: &IncanType) -> bool {
+/// Recognize checked comparison operands with owned collection storage, including bytes' primitive spelling.
+/// A type parameter qualifies because its instantiation may be a collection.
+fn shared_comparison_operand(ty: &IncanType) -> bool {
     builtin_collection_id(ty).is_some()
         || matches!(
             ty,

@@ -1,0 +1,29 @@
+# behavior: The checker refuses generic calls whose concrete arguments cannot supply the body's operator (#3979, #3980).
+# expect-diagnostic: INCAN-T0001
+
+def add[T](left: T, right: T) -> T:
+    return left + right
+
+
+def subtract[T](left: T, right: T) -> T:
+    return left - right
+
+
+def matches_order[T](left: T, right: T) -> bool:
+    return left < right
+
+
+def forwarded[T](left: T, right: T) -> T:
+    return subtract(left, right)
+
+
+def nested[T](left: T, right: T) -> T:
+    return (left + right) - left
+
+
+def main() -> None:
+    a = add(false, true)
+    b = forwarded("a", "b")
+    c = matches_order({1}, {2})
+    d = matches_order({1: "a"}, {2: "b"})
+    e = nested("a", "b")
