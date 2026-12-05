@@ -1,11 +1,42 @@
-# behavior: One build locks and links two compatibility classes of the same Loaf through distinct keys.
+# behavior: One lock and build carry and link two compatibility classes of getrandom through rand and tempfile.
 # cli-commands:
-#   oven build .
-# expect-stdout:
+#   oven lock .
+#   oven build --locked .
+#   oven run --locked .
 # expect-stderr:
 # expect-exit: 0
 
+from rust::rand import Rng, thread_rng
+from rust::tempfile import Builder
+from std.fs import Path
+from std.toml import TomlValue
 
-def main() -> None:
-    """Build a root whose dependency graph, rather than program behavior, is under test."""
-    pass
+
+def main() -> Result[None, str]:
+    """Exercise both linked Rust libraries and read their locked getrandom classes."""
+    mut rng = thread_rng()
+    assert rng.gen_range(7..8) == 7
+    match Builder.new().tempfile():
+        Ok(_) => pass
+        Err(_) => return Err("tempfile could not create a temporary file")
+    classes = locked_getrandom_classes()?
+    assert "0.2" in classes
+    assert "0.4" in classes
+    return Ok(None)
+
+
+def locked_getrandom_classes() -> Result[list[str], str]:
+    """Read the compatibility classes recorded for getrandom in the generated lock."""
+    text = Path("oven.lock").read_text(encoding="utf-8", errors="strict").map_err((error) => error.message())?
+    lock = TomlValue.parse(text).map_err((error) => error.message())?
+    entries = lock.get_value("loaf").and_then((entry) => entry.as_array()).map_err((error) => error.message())?
+    mut classes: list[str] = []
+    for entry in entries:
+        name = entry.get_value("name").and_then((value) => value.as_str()).map_err((error) => error.message())?
+        if name == "crates-io/getrandom":
+            version = entry.get_value("version").and_then((value) => value.as_str()).map_err(
+                (error) => error.message(),
+            )?
+            parts = version.split(".")
+            classes.append(parts[0] + "." + parts[1])
+    return Ok(classes)

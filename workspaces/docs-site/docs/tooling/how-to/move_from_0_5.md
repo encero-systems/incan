@@ -38,7 +38,7 @@ A dependency written as a bare version string is refused the same way:
 incan check: /path/to/app/loaf.toml: ["dependencies", "helper"]: invalid: dependency must name its Loaf; use helper = { loaf = "crates-io/helper", version = "1.0" }
 ```
 
-A Rust crate must be in the installed toolchain's compiled registry closure. A crate that is not there is refused when the project builds, for example `crates-io/hound is not published in the compiled registry closure`.
+A Rust dependency must match a package, version and feature set in the installed toolchain's declared registry supply. A build that requests an undeclared package reports that it `is outside the toolchain's declared registry supply`.
 
 ### A local Cargo crate becomes a Rust-facet Loaf
 
@@ -334,18 +334,24 @@ const NUMS: FrozenList[int] = [1, 2, 3]
 
 ### A Rust crate import names its version
 
-An import from a crate outside the standard library names the crate's version, and the features it needs, in the import itself.
+A Rust crate import in a standalone file names the crate's version when the installed standard packages supply no default. A project can supply its version and features through the dependency in `loaf.toml`.
 
 ```incan
-from rust::uuid import Uuid
+from rust::semver import Version
 ```
 
 ```text
-incan run: unknown Rust crate `uuid`: no version specified; add @ "VERSION" to its import
+incan run: unknown Rust crate `semver`: no version specified; add @ "VERSION" to its import
 ```
 
 ```incan
-from rust::uuid @ "1.0" with ["v4"] import Uuid
+from rust::semver @ "1.0.27" import Version
+```
+
+To request features in the import itself, add a `with` clause:
+
+```incan
+from rust::toml_edit @ "0.25" with ["parse", "serde"] import DocumentMut
 ```
 
 ### A `rusttype` conversion method cannot be named `parse`

@@ -231,7 +231,7 @@ type = "lib"
 edition = "2024"
 
 [dependencies]
-thiserror = { loaf = "crates-io/thiserror", version = "1" }
+thiserror = { loaf = "crates-io/thiserror", version = "2" }
 ```
 
 ### Typical CI Steps

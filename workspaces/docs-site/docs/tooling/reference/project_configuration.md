@@ -72,10 +72,10 @@ A registry dependency requires `loaf` and `version`. It also accepts `features` 
 ```toml
 [dependencies]
 regex = { loaf = "crates-io/regex", version = "1" }
-json = { loaf = "crates-io/serde_json", version = "1", features = ["preserve_order"] }
+serde = { loaf = "crates-io/serde", version = "1", features = ["derive"] }
 ```
 
-The dependency key is the code-facing alias. `package`, `crate`, bare string values and the `[rust-dependencies]` table are refused with the corresponding `loaf` form. A requirement must match an available toolchain registry unit. Declaration does not download a Loaf. `target` accepts an exact target triple or a supported `cfg(...)` predicate. A Cargo manifest is not a dependency source: a `Cargo.toml` beside `loaf.toml` is never read, and `run`, `build`, `test`, `lint` and `check` warn that it was ignored, naming it.
+The dependency key is the code-facing alias. `package`, `crate`, bare string values and the `[rust-dependencies]` table are refused with the corresponding `loaf` form. A registry request needs an installed declaration that names the package, offers a compatible version and covers the requested features. Declaration does not download a Loaf. `target` accepts an exact target triple or a supported `cfg(...)` predicate. A Cargo manifest is not a dependency source: a `Cargo.toml` beside `loaf.toml` is never read, and `run`, `build`, `test`, `lint` and `check` warn that it was ignored, naming it.
 
 A Git dependency names a Loaf that is not on a registry by its repository's URL, `git`, and exactly one revision: `rev`, a full commit id, `tag` or `branch`. `loaf` names the Loaf when the repository holds more than one, and `version` is a requirement the Loaf's version must satisfy. It also accepts `features` (default empty), `default-features` (default `true`) and `optional` (default `false`), and its alias is its `pub::ALIAS` namespace, as for a local edge. A Loaf whose library is its Rust crate, with a `[rust]` table or a conventional `src/lib.rs` and no Incan library, is linked as that crate, as `loaf` beside `path` links a local one. `oven dependency list` prints the entry as `KEY: git URL KIND REVISION`, followed by `, Loaf NAME` when it names one.
 
