@@ -23,11 +23,11 @@ from graph_dependencies import prepare_metadata_unit
 from graph_incan import finalize_checked_vocabulary
 from intake import ManifestReader, entry_source
 from registry_inspection import inspect_registry
-from rust_metadata_admission import place_admitted_facts
+from rust_metadata_admission import write_metadata_unit
 from toolchain import load_toolchain
 from error_text import json_result
 from unit import UnitDescription, describe
-from unit_compiler import crate_name, run_compiler, write_unit
+from unit_compiler import run_compiler
 from unit_freshness import fingerprint
 from unit_rust import toolchain_for
 from pub::incan_platform.error_text import io_result
@@ -242,10 +242,7 @@ def checked_source(path: Path, include_vocabulary: bool) -> Result[CheckedSource
     # 2. Keep the description, its admitted facts and its checked interface together until the metadata has been read.
     temporary = io_result(TemporaryDirectory.try_new())?
     directory = temporary.path()
-    description = write_unit(ready, crate_name(ready), Some(directory), typed=toolchain.typed_unit_descriptions())?
-    if len(prepared.admitted) > 0:
-        facts = directory.joinpath(f"{crate_name(ready)}.rust-facts")
-        place_admitted_facts(ready.project_root, prepared.admitted, facts)?
+    description = write_metadata_unit(ready, toolchain, directory, prepared.reads_rust_facts)?
     arguments = ["--source-interface", description.0, toolchain.sysroot, directory.0]
     mut check = arguments + ["--checked-metadata"]
     vocabulary = include_vocabulary and ready.vocab_entry is not None

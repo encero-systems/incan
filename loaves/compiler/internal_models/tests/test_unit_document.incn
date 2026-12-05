@@ -35,6 +35,9 @@ pub def test_unit_document() -> Result[None, str]:
         "project_root": "",
         "registry_id": "test",
         "rust_abi": [],
+        "rust_admission_refusals": [
+          {"changed": ["environment"], "crate": "bridge", "reason": "stale", "linked": ["middle", "leaf"]}
+        ],
         "rust_crates": [],
         "schema": "incan.unit/1",
         "search": [],

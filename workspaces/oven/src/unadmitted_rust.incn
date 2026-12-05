@@ -32,6 +32,8 @@ pub model UnadmittedRust:
     pub reason: UnadmittedReason
     # For a stale crate, each kind of input that no longer matches its build.
     pub changed: list[RustInputKind] = []
+    # From the imported crate's first dependency to the library whose proof is missing or stale.
+    pub linked: list[str] = []
 
     pub def to_json(self) -> JsonValue:
         """The description's entry for this crate."""
@@ -39,6 +41,7 @@ pub model UnadmittedRust:
             "crate": JsonValue.string(self.crate_name),
             "reason": JsonValue.string(self.reason.value()),
             "changed": JsonValue.array([JsonValue.string(kind.value()) for kind in self.changed]),
+            "linked": JsonValue.array([JsonValue.string(name) for name in self.linked]),
         })
 
 

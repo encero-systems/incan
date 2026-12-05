@@ -15,6 +15,9 @@ pub struct UnadmittedRustCrate {
     pub reason: UnadmittedRustReason,
     /// For a stale crate, each kind of input that no longer matches its build, in `RustInputKind` order.
     pub changed: Vec<RustInputKind>,
+    /// From the imported crate's first dependency to the library whose proof is missing or stale.
+    #[serde(default)]
+    pub linked: Vec<String>,
 }
 
 /// Why a crate's facts are not admitted.
@@ -63,6 +66,7 @@ impl UnadmittedRustCrate {
             crate_name: crate_name.to_string(),
             reason: UnadmittedRustReason::Missing,
             changed: Vec::new(),
+            linked: Vec::new(),
         }
     }
 
@@ -88,6 +92,7 @@ mod tests {
             crate_name: "leafy".to_string(),
             reason: UnadmittedRustReason::Stale,
             changed: vec![RustInputKind::Sources, RustInputKind::Environment],
+            linked: Vec::new(),
         };
         assert_eq!(stale.changed_inputs(), "the crate's sources and the build environment");
         assert_eq!(UnadmittedRustCrate::missing("leafy").changed_inputs(), "");
@@ -100,9 +105,13 @@ mod tests {
             crate_name: "leafy".to_string(),
             reason: UnadmittedRustReason::Stale,
             changed: vec![RustInputKind::Sources],
+            linked: vec!["middle".to_string(), "leaf".to_string()],
         };
         let text = serde_json::to_string(&stale)?;
-        assert_eq!(text, r#"{"crate":"leafy","reason":"stale","changed":["sources"]}"#);
+        assert_eq!(
+            text,
+            r#"{"crate":"leafy","reason":"stale","changed":["sources"],"linked":["middle","leaf"]}"#
+        );
         assert_eq!(serde_json::from_str::<UnadmittedRustCrate>(&text)?, stale);
         Ok(())
     }

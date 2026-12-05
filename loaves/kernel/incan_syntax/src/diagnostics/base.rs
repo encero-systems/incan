@@ -3,8 +3,11 @@
 //! This module defines [`CompileError`] — the single error type threaded through the lexer, parser, and typechecker —
 //! along with its severity ([`ErrorKind`]) and plain-text rendering helpers.
 
-use crate::ast::Span;
+use std::io::IsTerminal;
+
 use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin};
+
+use crate::ast::Span;
 
 /// A secondary source location that explains one compiler diagnostic.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -394,7 +397,7 @@ impl std::fmt::Display for ErrorKind {
 
 /// Format an error with source context and return as a `String`.
 ///
-/// Produces a rustc-style diagnostic with colored header, source line, underline caret, notes and hints. Useful for
+/// Produces a rustc-style diagnostic with a header, source line, underline caret, notes and hints. Useful for
 /// CLI error handling where errors are collected into a `Result` instead of printed immediately.
 pub fn format_error(file_name: &str, source: &str, error: &CompileError) -> String {
     format_error_with_related_sources(file_name, source, error, |_| None)
@@ -457,11 +460,12 @@ fn format_error_at_sources<'a>(
     mut source_for_origin: impl FnMut(&SymbolOrigin) -> Option<(&'a str, &'a str)>,
     excerpt: Option<SourceExcerpt<'_>>,
 ) -> String {
-    let red = "\x1b[31m";
-    let cyan = "\x1b[36m";
-    let yellow = "\x1b[33m";
-    let bold = "\x1b[1m";
-    let reset = "\x1b[0m";
+    let style = if std::env::var_os("NO_COLOR").is_none() && std::io::stderr().is_terminal() {
+        ["\x1b[31m", "\x1b[36m", "\x1b[33m", "\x1b[1m", "\x1b[0m"]
+    } else {
+        [""; 5]
+    };
+    let [red, cyan, yellow, bold, reset] = style;
     let kind_color = match error.kind {
         ErrorKind::Error | ErrorKind::Syntax | ErrorKind::Type => red,
         ErrorKind::Warning | ErrorKind::Lint => yellow,

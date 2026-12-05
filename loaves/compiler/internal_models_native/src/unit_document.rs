@@ -156,6 +156,14 @@ const UNIT_DESCRIPTOR_FIELDS: &[UnitField] = &[
         true,
         "omitted",
     ),
+    f(
+        "rust_admission_refusals",
+        b"f00039",
+        "unit_rust_refusal",
+        "option<list<record@756e69747266>>",
+        true,
+        "omitted",
+    ),
 ];
 
 /// The `unit_loaf` record's fields in selector order.
@@ -245,6 +253,14 @@ const UNIT_UNADMITTED_RUST_FIELDS: &[UnitField] = &[
     f("reason", b"f00002", "text", "string", false, "required"),
 ];
 
+/// One inspection refusal, including the link path to the causal Rust library.
+const UNIT_RUST_REFUSAL_FIELDS: &[UnitField] = &[
+    f("changed", b"f00000", "text", "list<string>", true, "required"),
+    f("crate", b"f00001", "text", "string", false, "required"),
+    f("reason", b"f00002", "text", "string", false, "required"),
+    f("linked", b"f00003", "text", "list<string>", true, "required"),
+];
+
 /// The `unit_access` record's fields in selector order.
 const UNIT_ACCESS_FIELDS: &[UnitField] = &[
     f(
@@ -278,11 +294,12 @@ fn fields(kind: &str) -> Result<&'static [UnitField], String> {
         "unit_capability" => UNIT_CAPABILITY_FIELDS,
         "unit_access" => UNIT_ACCESS_FIELDS,
         "unit_unadmitted_rust" => UNIT_UNADMITTED_RUST_FIELDS,
+        "unit_rust_refusal" => UNIT_RUST_REFUSAL_FIELDS,
         _ => return Err("unknown compiler unit record kind".into()),
     })
 }
 
-const KINDS: [(&[u8], &str); 9] = [
+const KINDS: [(&[u8], &str); 10] = [
     (b"unitdf\x00", "unit_descriptor"),
     (b"unitlf\x00", "unit_loaf"),
     (b"unitex\x00", "native_crate"),
@@ -292,6 +309,7 @@ const KINDS: [(&[u8], &str); 9] = [
     (b"unitcp\x00", "unit_capability"),
     (b"unitac\x00", "unit_access"),
     (b"unitur\x00", "unit_unadmitted_rust"),
+    (b"unitrf\x00", "unit_rust_refusal"),
 ];
 
 /// Declare one version 2 record description per unit record kind, in `KINDS` order.

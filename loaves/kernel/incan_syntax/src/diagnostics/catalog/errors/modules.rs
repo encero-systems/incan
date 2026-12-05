@@ -284,35 +284,48 @@ pub fn rust_item_not_in_crate(crate_name: &str, canonical_path: &str, span: Span
 
 /// A `rust::` import of a local crate checked metadata has no admitted facts for. Checked metadata starts no native
 /// work, so it reads only the facts a build of the project admitted. `changed` names what no longer matches the
-/// crate's build, in words; it is empty when no build admitted facts for the crate.
+/// crate's build, in words; it is empty when its library was never admitted. `linked` names the route to a
+/// dependency that prevented admission, with the causal library last.
 pub fn rust_item_without_admitted_facts(
     crate_name: &str,
     canonical_path: &str,
     changed: &str,
+    linked: &[String],
     span: Span,
 ) -> CompileError {
     let item = canonical_path
         .strip_prefix(crate_name)
         .and_then(|rest| rest.strip_prefix("::"))
         .unwrap_or(canonical_path);
-    let note = if changed.is_empty() {
-        format!(
-            "Checked metadata starts no native work: it reads the Rust facts a build of this project admitted, and no \
-             build admitted facts for crate `{crate_name}`"
-        )
+    let detail = if let Some((library, route)) = linked.split_last() {
+        let through = if route.is_empty() {
+            String::new()
+        } else {
+            format!(" through `{}`", route.join("` → `"))
+        };
+        let dependency = format!("library `{library}`, which crate `{crate_name}` links{through}");
+        if changed.is_empty() {
+            format!("no build admitted {dependency}")
+        } else {
+            format!("{dependency}, has changed since it was built ({changed})")
+        }
+    } else if changed.is_empty() {
+        format!("no build admitted facts for crate `{crate_name}`")
     } else {
-        format!(
-            "Checked metadata starts no native work: it reads the Rust facts a build of this project admitted, and \
-             {changed} changed since crate `{crate_name}` was built"
-        )
+        format!("{changed} changed since crate `{crate_name}` was built")
     };
-    CompileError::new(
-        format!("Rust item `{item}` of crate `{crate_name}` has no admitted facts"),
-        span,
-    )
-    .with_stable_code("INCAN-T0138")
-    .with_note(note)
-    .with_hint("Build the project once, then ask for its metadata again")
+    let message = if canonical_path == crate_name {
+        format!("Rust crate `{crate_name}` has no admitted facts")
+    } else {
+        format!("Rust item `{item}` of crate `{crate_name}` has no admitted facts")
+    };
+    CompileError::new(message, span)
+        .with_stable_code("INCAN-T0138")
+        .with_primary_label("this import needs checked Rust facts")
+        .with_note(format!(
+            "Checked metadata starts no native work: it reads the Rust facts a build of this project admitted, and {detail}"
+        ))
+        .with_hint("Build the project once, then ask for its metadata again")
 }
 
 /// Rust `core`/`alloc` imports are reserved for future no_std/target work.
