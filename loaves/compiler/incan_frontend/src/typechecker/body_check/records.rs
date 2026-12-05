@@ -430,6 +430,7 @@ impl Positions {
             .map(|(here, context)| Some((span(here)?, (target(&context.owner), context.binding_ordinal))))
             .collect::<Option<BTreeMap<_, _>>>()?;
         let nested = placement::nested_bindings(local, placement)?;
+        let constants = constant_witnesses(facts, local, placement);
         // The checked record codecs read persisted handles from complete cells. Type payloads also carry lexical
         // spellings, so bind their current checked aliases where present. The read sets are derived from the owner
         // records, independent of other declarations the checker happened to load in this activation.
@@ -493,6 +494,7 @@ impl Positions {
             writes,
             types,
             contexts,
+            constants,
         ))
         .ok()?;
         Some(Sha256::digest(bytes).into())
@@ -579,6 +581,35 @@ impl Positions {
     fn owner_path(&self) -> Result<String, NodeBindingError> {
         Ok(self.nodes.anchor(self.owner)?.path)
     }
+}
+
+/// The value witness of each const a body reads, keyed by the const's identity as the body's references are.
+///
+/// Body IR folds a const read into the const's value, so a checked body holds only while every const it reads keeps
+/// its value: an imported const by its module's const declarations, a local const by its evaluated value. The read's
+/// own identity cannot witness this: a same-length edit of another const it derives from leaves it unchanged (#3617).
+fn constant_witnesses(
+    facts: &crate::typechecker::TypeCheckInfo,
+    local: &BodyLocal,
+    placement: Option<&placement::Placement>,
+) -> BTreeMap<String, String> {
+    local
+        .references
+        .resolved_identities
+        .values()
+        .filter(|identity| identity.kind == SemanticSourceTargetKind::Const)
+        .map(|identity| {
+            let value = match facts.consts.dependency_const_witnesses.get(identity) {
+                Some(witness) => format!("{witness:?}"),
+                None => format!("{:?}", facts.const_value(&identity.declaration_name)),
+            };
+            let key = match placement {
+                Some(layout) => layout.prior_target(identity),
+                None => identity,
+            };
+            (format!("{key:?}"), value)
+        })
+        .collect()
 }
 
 /// Recover the lexical spelling and kind for a decoded binding. The caller verifies the complete stable identity

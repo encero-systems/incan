@@ -1,5 +1,7 @@
 //! The `LanguageServer` protocol implementation.
 
+use super::graph_actions;
+use super::graph_navigation::GraphRequest;
 use super::{
     ADD_TRUST_COMMAND, Arc, CallHierarchyIncomingCall, CallHierarchyIncomingCallsParams, CallHierarchyItem,
     CallHierarchyOutgoingCall, CallHierarchyOutgoingCallsParams, CallHierarchyPrepareParams,
@@ -8,23 +10,22 @@ use super::{
     ContractModelCommandFormat, DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
     DidSaveTextDocumentParams, DocumentSymbol, DocumentSymbolParams, DocumentSymbolResponse,
     EMIT_CONTRACT_MODEL_COMMAND, ExecuteCommandOptions, ExecuteCommandParams, GotoDefinitionParams,
-    GotoDefinitionResponse, HashSet, Hover, HoverParams, HoverProviderCapability, IncanLanguageServer,
-    InitializeParams, InitializeResult, InitializedParams, LanguageServer, Location, MessageType, OneOf, Program,
-    ReferenceParams, ResolvedValueHover, Result, SemanticTokens, SemanticTokensFullOptions, SemanticTokensOptions,
-    SemanticTokensParams, SemanticTokensResult, SemanticTokensServerCapabilities, ServerCapabilities, ServerInfo,
-    SignatureHelp, SignatureHelpOptions, SignatureHelpParams, TextDocumentSyncCapability, TextDocumentSyncKind,
-    TextDocumentSyncOptions, TextDocumentSyncSaveOptions, Type, Url, api_metadata_preview_at_offset,
-    c_binding_preview_at_offset, call_site_type_args, checked_identity_at_offset, checked_identity_hover,
-    collect_import_aliases, declaration_active_for_lsp, definition_location_for_identity, diagnostic_is_not_trusted,
+    GotoDefinitionResponse, HashSet, Hover, HoverContents, HoverParams, HoverProviderCapability, IncanLanguageServer,
+    InitializeParams, InitializeResult, InitializedParams, LanguageServer, Location, MessageType, OneOf, Position,
+    PreviewKind, Program, ReferenceParams, ResolvedValueHover, Result, SemanticTokens, SemanticTokensFullOptions,
+    SemanticTokensOptions, SemanticTokensParams, SemanticTokensResult, SemanticTokensServerCapabilities,
+    ServerCapabilities, ServerInfo, SignatureHelp, SignatureHelpOptions, SignatureHelpParams,
+    TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions, TextDocumentSyncSaveOptions, Type, Url,
+    call_site_type_args, checked_identity_at_offset, checked_identity_hover, collect_import_aliases,
+    declaration_active_for_lsp, definition_location_for_identity, diagnostic_is_not_trusted,
     embedded_dsl_ownership_at_offset, emit_contract_model_command_payload, engine_overlay,
-    find_pub_library_import_span, format_type, graph_navigation, identifier_at_offset,
-    inactive_declaration_note_at_offset, json, line_text_before_cursor, local_signature_help_at_offset,
-    lsp_document_symbol_name_and_detail, lsp_symbol_kind_for_decl, parse_emit_contract_model_command_args,
-    path_from_lsp_uri_or_path, position_to_offset, push_builtin_completions, push_completion,
-    push_contextual_completions, push_document_completions, push_rust_binding_completions, registry_preview_at_offset,
-    resolved_value_hover, scoped_symbol_at_offset, scoped_symbol_hover_markdown, semantic_tokens,
-    source_markdown_hover, source_security_code_actions, source_surface_hover, span_to_range,
-    specific_completion_items, trust_code_action,
+    find_pub_library_import_span, format_type, identifier_at_offset, inactive_declaration_note_at_offset, json,
+    line_text_before_cursor, local_signature_help_at_offset, lsp_document_symbol_name_and_detail,
+    lsp_symbol_kind_for_decl, parse_emit_contract_model_command_args, path_from_lsp_uri_or_path, position_to_offset,
+    preview_at, push_builtin_completions, push_completion, push_contextual_completions, push_document_completions,
+    push_rust_binding_completions, resolved_value_hover, scoped_symbol_at_offset, scoped_symbol_hover_markdown,
+    semantic_tokens, source_markdown_hover, source_security_code_actions, source_surface_hover, span_to_range,
+    specific_completion_items, trust_code_action, trust_entries_from_stop,
 };
 
 #[tower_lsp::async_trait]
@@ -141,16 +142,52 @@ impl LanguageServer for IncanLanguageServer {
         }
     }
 
-    /// Offer deterministic source-security edits and reviewed trust commands for compiler-owned diagnostics.
+    /// Offer deterministic source-security edits, reviewed trust commands and graph-backed imports for compiler-owned
+    /// diagnostics.
     async fn code_action(&self, params: CodeActionParams) -> Result<Option<CodeActionResponse>> {
+        let uri = &params.text_document.uri;
         let documents = self.documents.read().await;
-        let Some(document) = documents.get(&params.text_document.uri) else {
+        let Some(document) = documents.get(uri) else {
             return Ok(None);
         };
-        let mut actions =
-            source_security_code_actions(&params.text_document.uri, &document.source, &params.context.diagnostics);
-        if params.context.diagnostics.iter().any(diagnostic_is_not_trusted) {
-            actions.extend(document.trust_entries.iter().map(trust_code_action));
+        let mut actions = source_security_code_actions(uri, &document.source, &params.context.diagnostics);
+        // A trust stop names the exact entries Oven would accept in its message; the editor offers those and no others.
+        for diagnostic in params
+            .context
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic_is_not_trusted(diagnostic))
+        {
+            actions.extend(
+                trust_entries_from_stop(&diagnostic.message)
+                    .iter()
+                    .map(trust_code_action),
+            );
+        }
+        let source = document.source.clone();
+        let ast = document.ast.clone();
+        drop(documents);
+        // An unknown name that exactly one public declaration of a project module has can be imported from it.
+        for diagnostic in &params.context.diagnostics {
+            let Some(name) = graph_actions::unknown_symbol(diagnostic).map(str::to_string) else {
+                continue;
+            };
+            let (uri, diagnostic, source, ast) = (uri.clone(), diagnostic.clone(), source.clone(), ast.clone());
+            let ask = GraphRequest::named_ask(&name);
+            let offered = self
+                .graph_answer(
+                    &uri.clone(),
+                    false,
+                    |_| Some(ask),
+                    move |_, hits| {
+                        graph_actions::import_action(&uri, &diagnostic, &name, hits, |module| {
+                            graph_actions::import_edit(&source, ast.as_ref(), module, &name)
+                        })
+                    },
+                )
+                .await
+                .flatten();
+            actions.extend(offered);
         }
         if actions.is_empty() {
             Ok(None)
@@ -201,7 +238,6 @@ impl LanguageServer for IncanLanguageServer {
 
         // Remove document from cache
         let mut docs = self.documents.write().await;
-        graph_navigation::invalidate(&uri, &mut docs);
         docs.remove(&uri);
 
         // Clear diagnostics
@@ -236,7 +272,7 @@ impl LanguageServer for IncanLanguageServer {
                 return Ok(Some(hover));
             }
 
-            if let Some(hover) = resolved_value_hover(uri, doc, ast, offset, &aliases) {
+            if let Some(hover) = resolved_value_hover(doc, ast, offset, &aliases) {
                 let hover = match hover {
                     ResolvedValueHover::Ready(hover) => Some(hover),
                     ResolvedValueHover::PrivateFunction(occurrence) => {
@@ -255,6 +291,11 @@ impl LanguageServer for IncanLanguageServer {
                         self.private_function_hover(uri, ticket, version, source, occurrence)
                             .await
                     }
+                    ResolvedValueHover::Declaration(hover, occurrence) => {
+                        drop(docs);
+                        drop(tickets);
+                        Some(self.with_impact(uri, hover, &occurrence).await)
+                    }
                 };
                 return Ok(hover);
             }
@@ -263,7 +304,7 @@ impl LanguageServer for IncanLanguageServer {
                 return Ok(Some(hover));
             }
 
-            if let Some(preview) = api_metadata_preview_at_offset(&doc.api_metadata_previews, offset) {
+            if let Some(preview) = preview_at(&doc.previews, PreviewKind::Api, offset) {
                 return Ok(Some(source_markdown_hover(
                     &doc.source,
                     preview.markdown.clone(),
@@ -430,22 +471,21 @@ impl LanguageServer for IncanLanguageServer {
         if embedded_dsl_ownership_at_offset(ast, offset).is_some() {
             return Ok(None);
         }
-        if let Some(preview) = registry_preview_at_offset(&doc.registry_previews, offset) {
-            return Ok(Some(GotoDefinitionResponse::Scalar(Location {
-                uri: uri.clone(),
-                range: span_to_range(&doc.source, preview.subject_span.start, preview.subject_span.end),
-            })));
-        }
-        if let Some(preview) = c_binding_preview_at_offset(&doc.c_binding_previews, offset)
-            && preview.span != preview.declaration_span
+        if let Some(target) =
+            preview_at(&doc.previews, PreviewKind::Registry, offset).and_then(|preview| preview.target)
         {
             return Ok(Some(GotoDefinitionResponse::Scalar(Location {
                 uri: uri.clone(),
-                range: span_to_range(
-                    &doc.source,
-                    preview.declaration_span.start,
-                    preview.declaration_span.end,
-                ),
+                range: span_to_range(&doc.source, target.start, target.end),
+            })));
+        }
+        if let Some(preview) = preview_at(&doc.previews, PreviewKind::CBinding, offset)
+            && let Some(target) = preview.target
+            && preview.span != target
+        {
+            return Ok(Some(GotoDefinitionResponse::Scalar(Location {
+                uri: uri.clone(),
+                range: span_to_range(&doc.source, target.start, target.end),
             })));
         }
 
@@ -460,50 +500,32 @@ impl LanguageServer for IncanLanguageServer {
             })));
         }
 
-        if let Some(occurrence) = checked_identity_at_offset(uri, ast, &doc.source, &doc.checked_identities, offset) {
-            if doc
-                .graph_navigation
-                .as_ref()
-                .is_some_and(|graph| graph.is_current(&docs))
-                && let Some(location) = graph_navigation::definition(doc, &docs, &occurrence.identity)
-            {
-                return Ok(Some(GotoDefinitionResponse::Scalar(location)));
-            }
-            // Published dependencies without a live declaration record retain their checked manifest locations.
-            if let Some(location) =
-                definition_location_for_identity(&occurrence.identity, &doc.checked_identities.declaration_sources)
-            {
-                return Ok(Some(GotoDefinitionResponse::Scalar(location)));
-            }
-        }
-
-        Ok(None)
+        let Some(occurrence) = checked_identity_at_offset(&doc.source, &doc.checked_identities, offset) else {
+            return Ok(None);
+        };
+        // A Loaf without a declaration record in the export keeps its checked manifest location.
+        let fallback =
+            definition_location_for_identity(&occurrence.identity, &doc.checked_identities.declaration_sources, &docs);
+        drop(docs);
+        let ask = GraphRequest::identity_ask("definition", &occurrence.identity, false);
+        let found = self
+            .graph_answer(uri, true, |_| Some(ask), |request, hits| request.definition(hits))
+            .await
+            .flatten();
+        Ok(found.or(fallback).map(GotoDefinitionResponse::Scalar))
     }
 
-    /// Return references that share the exact compiler-owned canonical identity across open checked documents.
+    /// Return references that share the exact compiler-owned canonical identity, as the engine's export records them.
     async fn references(&self, params: ReferenceParams) -> Result<Option<Vec<Location>>> {
         let uri = &params.text_document_position.text_document.uri;
         let position = params.text_document_position.position;
-        let docs = self.documents.read().await;
-        let Some(doc) = docs.get(uri) else {
+        let Some(occurrence) = self.occurrence_at(uri, position).await else {
             return Ok(None);
         };
-        let Some(ast) = doc.ast.as_ref() else {
-            return Ok(None);
-        };
-        let Some(offset) = position_to_offset(&doc.source, position) else {
-            return Ok(None);
-        };
-        let Some(occurrence) = checked_identity_at_offset(uri, ast, &doc.source, &doc.checked_identities, offset)
-        else {
-            return Ok(None);
-        };
-        Ok(graph_navigation::references(
-            doc,
-            &docs,
-            &occurrence.identity,
-            params.context.include_declaration,
-        ))
+        let ask = GraphRequest::identity_ask("references", &occurrence.identity, params.context.include_declaration);
+        Ok(self
+            .graph_answer(uri, true, |_| Some(ask), |request, hits| request.references(hits))
+            .await)
     }
 
     /// Prepare a checked declaration for graph-backed incoming and outgoing call navigation.
@@ -511,30 +533,58 @@ impl LanguageServer for IncanLanguageServer {
         &self,
         params: CallHierarchyPrepareParams,
     ) -> Result<Option<Vec<CallHierarchyItem>>> {
-        let docs = self.documents.read().await;
-        Ok(graph_navigation::prepare(
-            &params.text_document_position_params.text_document.uri,
-            params.text_document_position_params.position,
-            &docs,
-        ))
+        let uri = &params.text_document_position_params.text_document.uri;
+        let position = params.text_document_position_params.position;
+        let Some(occurrence) = self.occurrence_at(uri, position).await else {
+            return Ok(None);
+        };
+        let ask = GraphRequest::identity_ask("prepare", &occurrence.identity, false);
+        Ok(self
+            .graph_answer(uri, true, |_| Some(ask), |request, hits| request.items(hits))
+            .await
+            .filter(|items| !items.is_empty()))
     }
 
-    /// Traverse only incoming calls recorded by the current shared graph export.
+    /// Traverse only incoming calls recorded by the engine's export, for an item of the document's current version.
     async fn incoming_calls(
         &self,
         params: CallHierarchyIncomingCallsParams,
     ) -> Result<Option<Vec<CallHierarchyIncomingCall>>> {
-        let docs = self.documents.read().await;
-        Ok(graph_navigation::incoming(&params.item, &docs))
+        let Some(uri) = item_document(&params.item) else {
+            return Ok(None);
+        };
+        if self.stale_item(&uri, &params.item).await {
+            return Ok(None);
+        }
+        Ok(self
+            .graph_answer(
+                &uri,
+                true,
+                |request| request.item_ask("incoming", &params.item),
+                |request, calls| request.incoming(calls),
+            )
+            .await)
     }
 
-    /// Traverse only outgoing calls recorded by the current shared graph export.
+    /// Traverse only outgoing calls recorded by the engine's export, for an item of the document's current version.
     async fn outgoing_calls(
         &self,
         params: CallHierarchyOutgoingCallsParams,
     ) -> Result<Option<Vec<CallHierarchyOutgoingCall>>> {
-        let docs = self.documents.read().await;
-        Ok(graph_navigation::outgoing(&params.item, &docs))
+        let Some(uri) = item_document(&params.item) else {
+            return Ok(None);
+        };
+        if self.stale_item(&uri, &params.item).await {
+            return Ok(None);
+        }
+        Ok(self
+            .graph_answer(
+                &uri,
+                true,
+                |request| request.item_ask("outgoing", &params.item),
+                |request, calls| request.outgoing(calls),
+            )
+            .await)
     }
 
     /// Provide context-aware completions for decorators, imports, type arguments, symbols, and receiver bindings.
@@ -597,7 +647,122 @@ fn call_site_type_hover(ast: &Program, source: &str, offset: usize) -> Option<Ho
     Some(source_markdown_hover(source, markdown, Some(ty_spanned.span)))
 }
 
+/// The document a call hierarchy item was prepared in.
+fn item_document(item: &CallHierarchyItem) -> Option<Url> {
+    Url::parse(item.data.as_ref()?.get("document")?.as_str()?).ok()
+}
+
 impl IncanLanguageServer {
+    /// The checked identity under a position of a document.
+    async fn occurrence_at(&self, uri: &Url, position: Position) -> Option<CheckedIdentityOccurrence> {
+        let documents = self.documents.read().await;
+        let document = documents.get(uri)?;
+        let offset = position_to_offset(&document.source, position)?;
+        if document
+            .ast
+            .as_ref()
+            .is_some_and(|ast| embedded_dsl_ownership_at_offset(ast, offset).is_some())
+        {
+            return None;
+        }
+        checked_identity_at_offset(&document.source, &document.checked_identities, offset)
+    }
+
+    /// Ask the engine one navigation question for a document, off the async workers, and answer only while the document
+    /// and every open buffer still have the text the answer's ranges describe. A stale answer is dropped; with `warn`,
+    /// the editor is told once for that document version.
+    async fn graph_answer<T: Send + 'static>(
+        &self,
+        uri: &Url,
+        warn: bool,
+        ask: impl FnOnce(&GraphRequest) -> Option<serde_json::Value>,
+        answer: impl FnOnce(&GraphRequest, &[serde_json::Value]) -> T + Send + 'static,
+    ) -> Option<T> {
+        let request = GraphRequest::for_document(uri, &*self.documents.read().await)?;
+        let ask = ask(&request)?;
+        let profile = Arc::clone(&self.profile);
+        let (request, answered) = tokio::task::spawn_blocking(move || {
+            let hits = engine_overlay::graph(
+                &request.path,
+                &request.source,
+                request.version,
+                &profile,
+                &request.open_sources,
+                ask,
+            )
+            .ok()?;
+            let answered = answer(&request, &hits);
+            Some((request, answered))
+        })
+        .await
+        .ok()??;
+        let current = GraphRequest::for_document(uri, &*self.documents.read().await)?;
+        if current.version == request.version
+            && current.source == request.source
+            && current.open_sources == request.open_sources
+        {
+            return Some(answered);
+        }
+        if warn {
+            self.warn_stale_graph(uri, current.version).await;
+        }
+        None
+    }
+
+    /// A declaration's hover with its impact from an export Oven already holds: its references, callers and the modules
+    /// they are in. A hover never starts an export, so without one it stays as it is.
+    async fn with_impact(&self, uri: &Url, mut hover: Hover, occurrence: &CheckedIdentityOccurrence) -> Hover {
+        let ask = GraphRequest::impact_ask(&occurrence.identity);
+        let counts = self
+            .graph_answer(uri, false, |_| Some(ask), |_, hits| hits.first().cloned())
+            .await
+            .flatten();
+        if let (Some(counts), HoverContents::Markup(markup)) = (counts, &mut hover.contents) {
+            let count = |name: &str| counts[name].as_u64().unwrap_or(0);
+            markup.value.push_str(&format!(
+                "\n\n**Impact:** {} references, {} callers in {} modules",
+                count("references"),
+                count("callers"),
+                count("modules")
+            ));
+        }
+        hover
+    }
+
+    /// Whether a call hierarchy item was prepared at another version of its document; the editor is told once.
+    async fn stale_item(&self, uri: &Url, item: &CallHierarchyItem) -> bool {
+        let prepared = item
+            .data
+            .as_ref()
+            .and_then(|data| data.get("documentVersion"))
+            .and_then(serde_json::Value::as_i64);
+        let current = self.documents.read().await.get(uri).map(|document| document.version);
+        let Some(current) = current else {
+            return false;
+        };
+        if prepared == Some(i64::from(current)) {
+            return false;
+        }
+        self.warn_stale_graph(uri, current).await;
+        true
+    }
+
+    /// Tell the editor, once per document version, that a navigation answer described older text and was dropped.
+    async fn warn_stale_graph(&self, uri: &Url, version: i32) {
+        let first = self
+            .stale_warnings
+            .lock()
+            .map(|mut warned| warned.insert((uri.clone(), version)))
+            .unwrap_or(false);
+        if first {
+            let message = format!(
+                "The code graph for {} describes an older buffer; navigation answers again after the document is checked.",
+                uri.path()
+            );
+            self.client.show_message(MessageType::WARNING, message).await;
+        }
+    }
+
     /// Adopt the authored signature only while the exact checked document remains current.
     async fn private_function_hover(
         &self,

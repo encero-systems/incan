@@ -16,7 +16,7 @@ from bakery import forget_verified, verification_entries
 from core_process import Process, executable
 from compiler_graph_records import ReceiptProjectionCache
 from engine_actions import ExecutionLease, Pending, Ready, finish_request
-from engine_channel import Channel
+from engine_channel import Channel, Envelope
 from engine_endpoint import transport
 from engine_epochs import prepare_admitted_submit
 from engine_messages import Event, Message, Submit
@@ -94,8 +94,11 @@ pub class Settlement:
 
     def serve(mut self) -> Result[None, Refusal]:
         """
-        Read one command at a time and reap every compiler worker that retires while this process is idle. A closed
-        stream ends the worker; any other refusal of a frame, such as a malformed header, is returned.
+        Read one command at a time and reap every compiler worker that retires while this process is idle.
+
+        A closed stream ends the worker normally, whether a read or a write finds it: a coordinator that closes the
+        stream as an activation completes is retiring this process, and the activation's end is the worker's own exit,
+        not a failure. Any other refusal, such as a malformed header or a command out of order, is returned.
         """
         while true:
             _ = reap_retained_children().map_err(transport)?
@@ -103,27 +106,30 @@ pub class Settlement:
                 sleep(Duration.from_millis(2))
                 continue
             match self.channel.receive():
-                Err(refusal) =>
-                    if closed_stream(refusal):
-                        return Ok(None)
-                    return Err(refusal)
+                Err(refusal) => return stream_end(refusal)
                 Ok(frame) =>
-                    self.channel.acknowledge(frame)?
-                    request = frame.header.request
-                    match frame.message:
-                        Message.Ack(_) => pass
-                        Message.Event(event) =>
-                            if event.status != "GraphOrigin" or self.origin != "":
-                                return Err(transport("settlement received an unexpected origin"))
-                            self.origin = event.trace_handle
-                            self.origin_request = request
-                        Message.Submit(submit) =>
-                            if self.origin == "" or self.origin_request != request:
-                                return Err(transport("settlement received work without a scheduled origin"))
-                            self.settle(request, submit)?
-                            self.origin = ""
-                        Message.Release(release) => self.release(request, release.lease_id)?
-                        _ => return Err(transport("unexpected command on the private settlement socket"))
+                    if let Err(refusal) = self.command(frame):
+                        return stream_end(refusal)
+
+    def command(mut self, frame: Envelope) -> Result[None, Refusal]:
+        """Acknowledge one command and carry it out; only the stream itself fails with a transport refusal."""
+        self.channel.acknowledge(frame)?
+        request = frame.header.request
+        match frame.message:
+            Message.Ack(_) => pass
+            Message.Event(event) =>
+                if event.status != "GraphOrigin" or self.origin != "":
+                    return Err(out_of_order("settlement received an unexpected origin"))
+                self.origin = event.trace_handle
+                self.origin_request = request
+            Message.Submit(submit) =>
+                if self.origin == "" or self.origin_request != request:
+                    return Err(out_of_order("settlement received work without a scheduled origin"))
+                self.settle(request, submit)?
+                self.origin = ""
+            Message.Release(release) => self.release(request, release.lease_id)?
+            _ => return Err(out_of_order("unexpected command on the private settlement socket"))
+        return Ok(None)
 
     def settle(mut self, request: bytes, submit: Submit) -> Result[None, Refusal]:
         """
@@ -202,9 +208,17 @@ pub class Settlement:
         return send(self.channel, request, Message.Event(Event(status="Released", trace_handle=token)))
 
 
-def closed_stream(refusal: Refusal) -> bool:
-    """Whether a refused frame is the coordinator closing the private stream, which reads as a short or failed read."""
+def stream_end(refusal: Refusal) -> Result[None, Refusal]:
+    """
+    How a refusal ends the worker: the coordinator closing the private stream, which reads as a short or failed read
+    and writes as a failed write, is a normal end; any other refusal is returned.
+    """
     match refusal.kind:
-        RefusalKind.ShortRead => return true
-        RefusalKind.Transport => return true
-        _ => return false
+        RefusalKind.ShortRead => return Ok(None)
+        RefusalKind.Transport => return Ok(None)
+        _ => return Err(refusal)
+
+
+def out_of_order(detail: str) -> Refusal:
+    """A command the settlement protocol does not allow at this point, which never reads as a closed stream."""
+    return Refusal(kind=RefusalKind.Schema, detail=detail)

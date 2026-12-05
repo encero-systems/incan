@@ -1,6 +1,6 @@
 [project]
 name = "internal_models"
-version = "0.6.0-dev.12"
+version = "0.6.0-dev.13"
 description = "The compiler's shared record contracts: canonical checker records, scoped record reads and the producer interface"
 
 [dependencies]

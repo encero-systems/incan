@@ -1,0 +1,122 @@
+"""
+A Loaf dependency's Git source as a manifest names it: the repository, exactly one revision, and the Loaf it selects
+when the repository holds several. Nothing here fetches; `git_store` does.
+"""
+
+# The length of a full commit id: a SHA-1 object name, or a SHA-256 one in a repository that uses that hash.
+const SHA1_COMMIT: int = 40
+const SHA256_COMMIT: int = 64
+const HEX_DIGITS: str = "0123456789abcdef"
+# The URL forms a repository may be named by (RFC 117): `https` and `ssh`. A mirror or a repository on this machine is
+# reached through Git's own `url.<base>.insteadOf` configuration, never named in `loaf.toml`.
+const SCHEMES: FrozenList[str] = ["https://", "ssh://"]
+# The characters a tag or branch name may not hold: Git refuses them in a reference name, and a space or a control
+# character would let the name read as more than one argument.
+const REFUSED_IN_REFERENCES: str = " ~^:?*[\\\t\n\r"
+
+
+pub enum GitRevisionKind(str):
+    """How an entry names its revision: a full commit id, a tag or a branch."""
+
+    Rev = "rev"
+    Tag = "tag"
+    Branch = "branch"
+
+    pub def reference(self, revision: str) -> str:
+        """The full reference a tag or branch is fetched by; a commit id is fetched by itself."""
+        match self:
+            GitRevisionKind.Tag => return f"refs/tags/{revision}"
+            GitRevisionKind.Branch => return f"refs/heads/{revision}"
+            GitRevisionKind.Rev => return revision
+
+
+# The entry keys that name a revision, one per `GitRevisionKind`.
+pub const REVISION_KEYS: FrozenList[str] = ["rev", "tag", "branch"]
+
+
+@derive(Clone, Eq)
+pub model GitRequest:
+    """One dependency's Git source: the canonical repository URL, its revision as written, and the Loaf it selects."""
+
+    pub repository: str
+    pub kind: GitRevisionKind
+    pub revision: str
+    # The project name of the Loaf the entry selects with `loaf`; without it the repository must hold one Loaf.
+    pub loaf: Option[str] = None
+    # The version requirement the selected Loaf must satisfy, when the entry gives `version`.
+    pub version: Option[str] = None
+
+    pub def key(self) -> str:
+        """The revision this request names, as the pins a lock records are keyed: one repository and one revision."""
+        return revision_key(self.repository, self.kind, self.revision)
+
+    pub def spelled(self) -> str:
+        """The request as a diagnostic names it, such as `https://github.com/acme/helper tag v1.2.0`."""
+        return f"{self.repository} {self.kind.value()} {self.revision}"
+
+
+pub def revision_key(repository: str, kind: GitRevisionKind, revision: str) -> str:
+    """Key one repository revision as written; a tag and the commit it points at are two keys."""
+    return f"{repository}\t{kind.value()}\t{revision}"
+
+
+pub def repository_url(text: str) -> Result[str, str]:
+    """
+    The canonical spelling of a repository URL, or why Oven does not fetch from it.
+
+    1. The URL uses `https` or `ssh` (also spelled `USER@HOST:PATH`).
+    2. It carries no credentials: no password, and for `https` no user name. Git's own credential helpers supply them.
+    3. Trailing slashes are not part of the repository's identity.
+    """
+    # 1. A scheme Oven fetches from, or the scp-like spelling of an ssh URL.
+    mut scheme = ""
+    for known in SCHEMES:
+        if text.startswith(known):
+            scheme = known
+    if scheme == "" and not scp_like(text):
+        return Err(f"`{text}` is not a repository URL: use https:// or ssh://")
+    for char in text:
+        if char in " \t\n\r":
+            return Err(f"`{text}`: a repository URL holds no whitespace")
+    # 2. Credentials never enter a manifest, a lock or a trust entry.
+    mut authority = text.clone()
+    if scheme != "":
+        authority = text[len(scheme):].split("/")[0]
+    if "@" in authority and (scheme == "https://" or ":" in authority.split("@")[0]):
+        return Err(f"`{text}` carries credentials; Git's credential helpers supply them, never loaf.toml")
+    # 3. `https://host/acme/helper/` and `https://host/acme/helper` are one repository.
+    mut canonical = text.clone()
+    while canonical.endswith("/") and len(canonical) > len(scheme) + 1:
+        canonical = canonical[:-1]
+    return Ok(canonical)
+
+
+def scp_like(text: str) -> bool:
+    """Whether `text` is Git's scp-like ssh spelling, `USER@HOST:PATH`, with no scheme and a nonempty path."""
+    if "://" in text or text.startswith("-") or "@" not in text:
+        return false
+    host = text.split("@")[-1]
+    parts = host.split(":")
+    return len(parts) >= 2 and parts[0] != "" and parts[-1] != ""
+
+
+pub def commit_id(text: str) -> Result[str, str]:
+    """A full commit id: 40 or 64 lowercase hexadecimal digits, so it names one commit and no other."""
+    if len(text) != SHA1_COMMIT and len(text) != SHA256_COMMIT:
+        return Err(f"`{text}` is not a full commit id: `rev` names a commit by its 40 or 64 hexadecimal digits")
+    for char in text:
+        if char not in HEX_DIGITS:
+            return Err(f"`{text}` is not a full commit id: write it in lowercase hexadecimal")
+    return Ok(text)
+
+
+pub def revision_text(kind: GitRevisionKind, text: str) -> Result[str, str]:
+    """A revision as written: a full commit id for `rev`, else a tag or branch name Git accepts in one argument."""
+    if kind == GitRevisionKind.Rev:
+        return commit_id(text)
+    if text == "" or text.startswith("-") or text.startswith("/") or text.endswith("/") or ".." in text:
+        return Err(f"`{text}` is not a {kind.value()} name")
+    for char in text:
+        if char in REFUSED_IN_REFERENCES:
+            return Err(f"`{text}` is not a {kind.value()} name")
+    return Ok(text)

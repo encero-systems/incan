@@ -30,40 +30,9 @@ use tower_lsp::lsp_types::{
 use tower_lsp::{Client, LanguageServer};
 
 use crate::call_site_type_args;
-use crate::diagnostics::{
-    RelatedDeclarationSource, RelatedDeclarationSources, compile_error_to_diagnostic_with_phase,
-    compile_error_to_diagnostic_with_phase_and_sources, position_to_offset, span_to_range,
-};
+use crate::diagnostics::{position_to_offset, span_to_range};
 use crate::semantic_tokens;
-use incan_driver::session::CompilationSession;
-use incan_frontend::api_metadata::{
-    ApiClass, ApiConst, ApiDeclaration, ApiEnum, ApiFunction, ApiMethod, ApiModel, ApiNewtype, ApiPartial, ApiStatic,
-    ApiTrait, ApiTypeAlias, CheckedApiMetadata, CheckedApiMetadataPackage, SourceAnchor,
-    checked_api_declaration_is_public_namespace_member, checked_api_modules_for_public_namespace,
-    checked_api_public_module_paths, collect_checked_api_metadata, validate_checked_api_docstrings,
-};
-use incan_frontend::ast::{
-    CallArg, Condition, Declaration, DictEntry, EmbeddedOwnership, Expr, ListEntry, MatchBody, MethodDecl, Param,
-    ParamKind, Program, RaceForBody, Span, Spanned, Statement, SurfaceExprPayload, Type, TypeParam,
-};
-use incan_frontend::contract_metadata::{
-    CanonicalModelBundle, read_model_bundles_from_json, read_project_model_bundles,
-};
-use incan_frontend::diagnostics::{CompileError, DiagnosticPhase, phase_for_typecheck_span};
-use incan_frontend::library_manifest::{
-    EnumValueExport, EnumValueTypeExport, FieldExport, MemberVisibilityExport, ParamExport, ParamKindExport,
-    ReceiverExport, TypeBoundExport, TypeParamExport, TypeRef,
-};
-use incan_frontend::loaf_index::LIBRARY_MANIFEST_EXTENSION;
-use incan_frontend::loaf_index::{LoafIndex, LoafNamespace};
-use incan_frontend::parsed_module::ParsedModule;
-use incan_frontend::symbols::{ResolvedType, SymbolKind as FrontendSymbolKind, TypeInfo};
-use incan_frontend::typechecker::{
-    CAbiInteropArtifacts, CBindingType, COutputMode, CResourceAccess, TypeCheckInfo, c_binding_descriptor_identity,
-};
-use incan_frontend::{ast_walk, lexer, parser, typechecker};
 use incan_lang::interop::{RustItemKind, RustModuleChildKind, RustTraitAssoc};
-use incan_lang::lang::c_abi::{link_capability_as_str, scalar_type_as_str};
 use incan_lang::lang::decorators;
 use incan_lang::lang::keywords;
 use incan_lang::lang::stdlib;
@@ -71,19 +40,25 @@ use incan_lang::lang::surface::collection_helpers::{self, BuiltinCollectionHelpe
 use incan_lang::lang::surface::constructors;
 use incan_lang::lang::types::collections;
 use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin};
+use incan_syntax::ast::{
+    CallArg, Condition, Declaration, DictEntry, EmbeddedOwnership, Expr, ListEntry, MatchBody, MethodDecl, Param,
+    ParamKind, Program, RaceForBody, Span, Spanned, Statement, SurfaceExprPayload, Type, TypeParam,
+};
+use incan_syntax::{ast_walk, lexer, parser};
 
 mod analysis;
-mod analysis_cache;
-mod api_markdown;
 mod completions;
 mod contract_model_command;
+#[cfg(test)]
+mod document_tests;
 mod engine_overlay;
+mod enum_details;
+mod graph_actions;
 mod graph_navigation;
 mod hover_context;
 mod hovers_and_symbols;
 mod language_server;
 mod loaves;
-mod metadata_previews;
 mod rust_hover;
 mod scoped_symbol_contexts;
 mod scoped_symbols;
@@ -91,14 +66,6 @@ mod signature_help;
 mod source_security_actions;
 mod trust_command;
 
-#[cfg(test)]
-use api_markdown::format_api_function_signature;
-use api_markdown::{
-    api_class_markdown, api_const_markdown, api_enum_markdown, api_enum_variant_markdown, api_field_markdown,
-    api_function_markdown, api_method_markdown, api_model_markdown, api_newtype_markdown, api_partial_markdown,
-    api_static_markdown, api_trait_markdown, api_type_alias_markdown, checked_api_markdown, enum_completion_detail,
-    enum_variant_completion_detail, enum_variant_completion_label,
-};
 use completions::{
     builtin_list_repeat_hover, find_decorator_at_position, line_text_before_cursor, push_builtin_completions,
     push_completion, push_contextual_completions, push_document_completions, push_rust_binding_completions,
@@ -107,20 +74,21 @@ use completions::{
 use contract_model_command::{
     emit_contract_model_command_payload, parse_emit_contract_model_command_args, path_from_lsp_uri_or_path,
 };
+use enum_details::{enum_completion_detail, enum_variant_completion_detail, enum_variant_completion_label};
 use hover_context::{
     checked_identity_at_offset, checked_identity_hover, classmethod_cls_detail, classmethod_context_at_offset,
-    collect_import_aliases, definition_location_for_identity, identifier_at_offset, is_private_function_binding,
-    resolve_decorator_path, unchecked_lookup_hover, value_type_kind,
+    collect_import_aliases, definition_location_for_identity, identifier_at_offset, resolve_decorator_path,
+    unchecked_lookup_hover,
 };
 use hovers_and_symbols::{
-    ResolvedValueHover, collect_rust_origin_symbols, compile_error_to_diagnostic_with_rust_context,
-    declaration_active_for_lsp, inactive_declaration_note_at_offset, lsp_document_symbol_name_and_detail,
-    lsp_symbol_kind_for_decl, resolved_value_hover, rust_item_kind_label, source_markdown_hover, source_surface_hover,
+    ResolvedValueHover, declaration_active_for_lsp, inactive_declaration_note_at_offset,
+    lsp_document_symbol_name_and_detail, lsp_symbol_kind_for_decl, resolved_value_hover, rust_item_kind_label,
+    source_markdown_hover, source_surface_hover,
 };
-use metadata_previews::{
-    api_metadata_preview_at_offset, api_metadata_previews, c_binding_preview_at_offset, c_binding_previews,
-    registry_preview_at_offset, registry_previews,
+use incan_syntax::editor_document::{
+    EditorDocument, Occurrence, ParseContext, Preview, PreviewKind, RustBinding, RustCall, RustSymbol,
 };
+use incan_syntax::editor_loaves::{EditorLoaves, MemberKind};
 use scoped_symbol_contexts::active_scoped_symbol_completions;
 use scoped_symbols::{
     embedded_dsl_ownership_at_offset, embedded_dsl_ownership_hover_markdown, find_pub_library_import_span,
@@ -136,6 +104,14 @@ use trust_command::{TrustEntry, diagnostic_is_not_trusted, trust_code_action, tr
 const EMIT_CONTRACT_MODEL_COMMAND: &str = "incan.metadata.model.emit";
 const ADD_TRUST_COMMAND: &str = "incan.trust.add";
 
+/// The most precise preview of one kind whose span contains `offset`.
+fn preview_at(previews: &[Preview], kind: PreviewKind, offset: usize) -> Option<&Preview> {
+    previews
+        .iter()
+        .filter(|preview| preview.kind == kind && preview.span.start <= offset && offset < preview.span.end)
+        .min_by_key(|preview| preview.span.end.saturating_sub(preview.span.start))
+}
+
 /// Document state stored by the LSP
 #[derive(Debug, Clone)]
 pub struct DocumentState {
@@ -144,9 +120,7 @@ pub struct DocumentState {
     pub version: i32,
     /// The analysis ticket under which these checked identities were published.
     analysis_ticket: Arc<()>,
-    /// Exporter-owned graph records for this live analysis; invalidated before dependent buffers change.
-    graph_navigation: Option<graph_navigation::GraphSnapshot>,
-    /// Canonical source identities produced by the same typecheck as this document state.
+    /// Canonical source identities from the engine's document of the same check as the published diagnostics.
     ///
     /// Navigation consumers fail closed when a reference has no recorded identity; they never recover a target from
     /// the identifier spelling.
@@ -159,65 +133,38 @@ pub struct DocumentState {
     /// Resolved local value/static types with declaration spans for context-sensitive hover affordances.
     value_types: Vec<ValueTypeFact>,
     /// Local symbols that originate from `rust::...` imports with canonical Rust path provenance.
-    rust_origin_symbols: Vec<RustOriginSymbol>,
+    rust_origin_symbols: Vec<RustSymbol>,
     /// For `rusttype` newtypes: maps the Incan type name to the canonical Rust path of the underlying type (e.g.
-    /// `"Name"` -> `"std::string::String"`).  Populated from the typechecker's resolved `NewtypeInfo.underlying`.
+    /// `"Name"` -> `"std::string::String"`).
     rusttype_info: HashMap<String, String>,
-    /// Checked public API metadata snippets that can be shown through hover after a successful typecheck.
-    api_metadata_previews: Vec<ApiMetadataPreview>,
-    /// Compiler-owned registry memberships used for hover and navigation without reinterpreting decorators.
-    registry_previews: Vec<RegistryPreview>,
-    /// Checked C binding declarations and raw-call links used for hover and navigation.
-    c_binding_previews: Vec<CBindingPreview>,
+    /// The checked API, registry and C binding previews of a module that checked cleanly; none after an error.
+    previews: Vec<Preview>,
+    /// What the parser activates for the document, from its last engine document.
+    parse_context: ParseContext,
     /// Imported DSL surfaces from loaded `pub::` library manifests, used for scoped symbol LSP affordances.
     library_imported_dsl_surfaces: parser::ImportedLibraryDslSurfaces,
-    /// The Loaves the document's compilation reaches, whose manifests drive module and member completion.
-    loaves: Arc<LoafIndex>,
+    /// The Loaves the document's compilation reaches, whose public modules drive module and member completion.
+    loaves: Option<Arc<EditorLoaves>>,
     /// Active root-package features used to keep completion aligned with the compiler's declaration projection.
     active_features: BTreeSet<String>,
-    /// User-configuration entries Oven offered for compile-time providers withheld from unattended analysis.
-    trust_entries: Vec<TrustEntry>,
 }
 
-/// Source-aware canonical identity facts retained from one completed document analysis.
+/// Source-aware canonical identity facts from one engine document.
 #[derive(Debug, Clone, Default)]
 struct CheckedIdentitySnapshot {
-    type_info: TypeCheckInfo,
-    declaration_sources: RelatedDeclarationSources,
-}
-
-#[derive(Debug, Clone)]
-struct RustOriginSymbol {
-    local_name: String,
-    span: Span,
-    info: incan_frontend::symbols::RustItemInfo,
+    /// Every token the checker bound, in span order.
+    occurrences: Vec<Occurrence>,
+    /// Every checked Rust call, in span order.
+    rust_calls: Vec<RustCall>,
+    /// The file each identity origin names, read only when a definition is asked for.
+    declaration_sources: BTreeMap<SymbolOrigin, PathBuf>,
+    /// The document's logical module path, which its own declarations name as their origin.
+    module_path: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
 struct ClassmethodContext {
     owner_type: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ApiMetadataPreview {
-    span: Span,
-    markdown: String,
-}
-
-/// One checked RFC 113 registry membership projected into LSP affordances.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RegistryPreview {
-    registration_span: Span,
-    subject_span: Span,
-    markdown: String,
-}
-
-/// One checked C declaration or source call projected into LSP affordances.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CBindingPreview {
-    span: Span,
-    declaration_span: Span,
-    markdown: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,10 +195,12 @@ pub struct IncanLanguageServer {
     documents: Arc<RwLock<HashMap<Url, DocumentState>>>,
     /// Only the most recently requested analysis may publish, including after a close and reopen.
     analysis_tickets: RwLock<HashMap<Url, Arc<()>>>,
-    /// Sessions hold compiled facts only; each analysis still asks Oven to prepare current dependency artifacts.
-    analysis_sessions: Arc<std::sync::Mutex<analysis_cache::Sessions>>,
     /// Latest text, including edits awaiting the debounce interval or a checking pass.
     pending_sources: RwLock<HashMap<Url, String>>,
+    /// The Loaf index of each Loaf closure a document named, by digest; asked of Oven once per digest.
+    loaf_indexes: Arc<std::sync::Mutex<HashMap<String, Arc<EditorLoaves>>>>,
+    /// The document versions the editor was already told have a stale code graph.
+    stale_warnings: std::sync::Mutex<HashSet<(Url, i32)>>,
 }
 
 impl IncanLanguageServer {
@@ -262,8 +211,9 @@ impl IncanLanguageServer {
             profile,
             documents: Arc::new(RwLock::new(HashMap::new())),
             analysis_tickets: RwLock::new(HashMap::new()),
-            analysis_sessions: Arc::new(std::sync::Mutex::new(analysis_cache::Sessions::default())),
             pending_sources: RwLock::new(HashMap::new()),
+            loaf_indexes: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            stale_warnings: std::sync::Mutex::new(HashSet::new()),
         }
     }
 
@@ -417,6 +367,8 @@ fn lsp_root_error_diagnostic(message: String) -> Diagnostic {
 struct CheckedIdentityOccurrence {
     identity: CanonicalSymbolId,
     span: Span,
+    /// Whether the token names a private top-level function of the document's own module.
+    private_function: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ScopedSymbolLspContext {
@@ -494,41 +446,4 @@ struct EmitContractModelCommandArgs {
     model: String,
     /// Output format: `incan` or `json`.
     format: Option<String>,
-}
-
-#[cfg(test)]
-mod ownership_signature_tests {
-    use super::format_api_function_signature;
-    use incan_frontend::api_metadata::{ApiDeclaration, collect_checked_api_metadata};
-    use incan_frontend::typechecker::TypeChecker;
-
-    /// Imported signatures render the renamed parameter slot and canonical stored fields, not stale source text.
-    #[test]
-    fn checked_source_signature_survives_parameter_rename() -> Result<(), Box<dyn std::error::Error>> {
-        let source = "model Page:\n    title: str\npub def view(page: Borrowed[Page]) -> Borrowed[str] from page.title:\n    return page.title\n";
-        let tokens = incan_frontend::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
-        let program = incan_frontend::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
-        let mut checker = TypeChecker::new();
-        checker.set_current_package_identity(Some("provider".into()));
-        checker
-            .check_program(&program)
-            .map_err(|errors| format!("{errors:?}"))?;
-        let api = collect_checked_api_metadata(&program, &checker, vec!["provider".into()]);
-        let mut function = api
-            .declarations
-            .into_iter()
-            .find_map(|declaration| match declaration {
-                ApiDeclaration::Function(function) => Some(function),
-                _ => None,
-            })
-            .ok_or("missing checked public function")?;
-        function.params.first_mut().ok_or("missing parameter")?.name = "document".into();
-        let signature = format_api_function_signature(&function);
-        assert!(signature.contains("document: Borrowed[Page]"), "{signature}");
-        assert!(
-            signature.ends_with("-> Borrowed[str] from document.title"),
-            "{signature}"
-        );
-        Ok(())
-    }
 }

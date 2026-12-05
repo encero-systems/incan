@@ -5,8 +5,18 @@ from std.json import JsonValue
 from c_interop import parse_c_targets
 from cli_help import refused_option
 from features import FeatureRequest
+from git_pins import GitSource
+from git_sources import GitRevisionKind
 from home_paths import TOOLCHAIN
-from intake import ManifestReader, read_digests, read_manifest_snapshot, read_project, remember_resolved_lock
+from intake import (
+    ManifestReader,
+    git_source_of,
+    read_digests,
+    read_manifest_snapshot,
+    read_project,
+    remember_resolved_lock,
+    restrict_git_pins,
+)
 from interop_lock import LockInterop, interop_difference, locked_interop
 from loaf_local_graph import LocalDemand, LocalFacet, local_facets, unique
 from lock_format import (
@@ -72,10 +82,12 @@ pub def locked_report(result: LockResult) -> list[str]:
 
 
 pub model LockCommand:
-    """The path and optional version mode accepted by `oven lock`."""
+    """The path and optional version mode accepted by `oven lock`, and the Git revisions `oven update` moves."""
 
     pub path: str
     pub mode: str = ""
+    # The Git revisions, keyed as `GitRequest.key` keys them, that resolve again instead of keeping their lock pins.
+    pub moving: list[str] = []
 
 
 pub def parse_lock_command(arguments: list[str]) -> Result[LockCommand, str]:
@@ -107,7 +119,9 @@ pub def lock_project(command: LockCommand) -> Result[LockResult, str]:
     match root_project(Path(command.path))?:
         None => return Err(f"{command.path}: no root loaf.toml")
         Some(root) =>
-            return reconcile(root, "debug", FeatureRequest(), {}, ManifestReader(), command.mode, false, true, admission)
+            reader = ManifestReader()
+            restrict_git_pins(reader, false, command.moving)
+            return reconcile(root, "debug", FeatureRequest(), {}, reader, command.mode, false, true, admission)
 
 
 pub def ensure_project_lock(
@@ -292,6 +306,8 @@ def reconcile(
     toolchain = load_toolchain()?
     identity = compiler_fingerprint(toolchain)?
     if locked:
+        # A locked command reads every Git revision at the commit the lock pins and resolves none.
+        restrict_git_pins(reader, true, [])
         if let Some(known) = existing:
             if known.toolchain.version != TOOLCHAIN or known.toolchain.identity != identity:
                 return Err(
@@ -315,7 +331,7 @@ def reconcile(
         if keeps_existing(known, requested_mode, mode):
             registry.recorded_bindings = retained_bindings(known, facets, registry.units)?
     selected = resolve_registry(registry, facets, profile, root.0)?
-    mut generated = resolved_lock(root, mode, identity, configuration.triple, facets, selected)?
+    mut generated = resolved_lock(root, mode, identity, configuration.triple, facets, selected, reader)?
     projects = [("", root.0)] + [(facet_package(facet), facet.project) for facet in facets]
     generated.interop = local_interop(root.0, projects, reader)?
     generated.graph = graph_identity(generated)?
@@ -489,11 +505,17 @@ def resolved_lock(
     target: str,
     facets: list[LocalFacet],
     registry: RegistryUnits,
+    reader: ManifestReader,
 ) -> Result[OvenLock, str]:
     """Project the selected local and compiled registry graph into format 1, then seal its semantic identity."""
     mut loaves: list[LockLoaf] = []
     for facet in facets:
-        loaves.append(local_entry(root, facet, facets, registry, target)?)
+        mut entry = local_entry(root, facet, facets, registry, target)?
+        if entry.origin == "path":
+            if let Some(source) = git_source_of(reader, facet.project):
+                entry = git_entry(entry, source)
+        loaves.append(entry)
+    refuse_two_commits(loaves)?
     for unit in registry.units:
         loaves.append(toolchain_entry(unit, registry.units, facets, registry.bindings, target)?)
     mut lock = OvenLock(
@@ -558,6 +580,55 @@ def local_entry(
             ],
         ),
     )
+
+
+def git_entry(local: LockLoaf, source: GitSource) -> LockLoaf:
+    """
+    Record a Loaf read from a Git tree by its repository, its place in the repository, the revision its entry names,
+    the commit that revision is pinned to and the tree's digest, never by the store's directory.
+    """
+    pin = source.pin.clone()
+    mut entry = local.clone()
+    entry.origin = "git"
+    entry.path = source.location
+    entry.source = pin.repository
+    entry.checksum = pin.digest
+    entry.commit = pin.commit
+    if pin.kind == GitRevisionKind.Rev:
+        entry.rev = pin.revision
+    elif pin.kind == GitRevisionKind.Tag:
+        entry.tag = pin.revision
+    else:
+        entry.branch = pin.revision
+    return entry
+
+
+def refuse_two_commits(loaves: list[LockLoaf]) -> Result[None, str]:
+    """
+    One Loaf of one repository has one commit in a graph (RFC 117): two requirements that select two commits of it are
+    refused, naming both.
+    """
+    mut chosen: Dict[str, LockLoaf] = {}
+    for entry in loaves:
+        if entry.origin != "git":
+            continue
+        key = f"{entry.source}\t{entry.name}"
+        if key in chosen and chosen[key].commit != entry.commit:
+            first = chosen[key].clone()
+            return Err(
+                f"{entry.name} from {entry.source} is required at two commits: {git_revision(first)} selects "
+                + f"{first.commit} and {git_revision(entry)} selects {entry.commit}; require one revision",
+            )
+        chosen[key] = entry
+    return Ok(None)
+
+
+def git_revision(entry: LockLoaf) -> str:
+    """A Git entry's revision as its dependency wrote it, such as `tag v1.2.0`."""
+    for name, value in entry.git_fields():
+        if value != "" and name != "commit":
+            return f"{name} {value}"
+    return f"rev {entry.commit}"
 
 
 pub def toolchain_entry(

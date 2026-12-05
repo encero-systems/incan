@@ -6,7 +6,7 @@ Create two ordinary Loaves: a producer exporting one function and a consumer cal
 <div><dt>Reader</dt><dd>Package author</dd></div>
 <div><dt>Prerequisites</dt><dd>Getting started and modules</dd></div>
 <div><dt>Time</dt><dd>15 minutes</dd></div>
-<div><dt>Verified</dt><dd>Incan <code>0.6.0-dev.12</code></dd></div>
+<div><dt>Verified</dt><dd>Incan <code>0.6.0-dev.13</code></dd></div>
 <div><dt>Status</dt><dd>Development-toolchain executable</dd></div>
 <div><dt>Outcome</dt><dd>A native library consumed by another project</dd></div>
 <div><dt>Artifacts</dt><dd>Two manifests, sources and compiled library sidecars</dd></div>

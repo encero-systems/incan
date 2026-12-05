@@ -1,9 +1,10 @@
 """
-Read a manifest's dependency tables: local edges, Rust-facet Loaf requests, entries inherited from a workspace root,
-and the Loaf form a retired Rust dependency table's refusal names.
+Read a manifest's dependency tables: local and Git edges, Rust-facet Loaf requests, entries inherited from a workspace
+root, and the Loaf form a retired Rust dependency table's refusal names.
 """
 
 from std.toml import TomlValue, TomlKind
+from git_sources import REVISION_KEYS, GitRequest, GitRevisionKind, repository_url, revision_text
 from manifest_errors import IntakeError, IntakeErrorKind
 from loaf_identity import crate_name, validate_loaf_identity
 from manifest_fields import (
@@ -40,6 +41,9 @@ pub def dependency_replacement(alias: str, value: TomlValue, manifest: str, fiel
             path = text(entry["path"], manifest, field + ["path"])?
             local = f"{alias} = {{ loaf = \"{package}\", path = \"{path}\" }}"
             return Ok(f"{local}, with a {path}/loaf.toml whose [rust] table declares the crate")
+        # A Rust crate from Git has no 0.6 source: its registry Loaf, or its repository made a Loaf.
+        if "git" in entry:
+            return Ok(git_crate_replacement(alias, package, entry, manifest, field)?)
         if "version" in entry:
             version = text(entry["version"], manifest, field + ["version"])?
         if "features" in entry:
@@ -47,6 +51,28 @@ pub def dependency_replacement(alias: str, value: TomlValue, manifest: str, fiel
             quoted = ", ".join([f"\"{name}\"" for name in names])
             return Ok(f"{alias} = {{ loaf = \"crates-io/{package}\", version = \"{version}\", features = [{quoted}] }}")
     return Ok(f"{alias} = {{ loaf = \"crates-io/{package}\", version = \"{version}\" }}")
+
+
+def git_crate_replacement(
+    alias: str, package: str, entry: Dict[str, TomlValue], manifest: str, field: list[str],
+) -> Result[str, IntakeError]:
+    """
+    The two ways forward for a Rust crate a 0.5.1 manifest named by Git: the Loaf a registry adopted from the crate,
+    or the crate's repository given a `loaf.toml` and named by `git` with the revision the entry wrote.
+    """
+    url = text(entry["git"], manifest, field + ["git"])?
+    mut revision = "rev = \"COMMIT\""
+    for key in REVISION_KEYS:
+        if key in entry:
+            revision = f"{key} = \"{text(entry[key], manifest, field + [key])?}\""
+    mut version = "*"
+    if "version" in entry:
+        version = text(entry["version"], manifest, field + ["version"])?
+    registry = f"{alias} = {{ loaf = \"crates-io/{package}\", version = \"{version}\" }}"
+    repository = f"{alias} = {{ git = \"{url}\", {revision} }}"
+    carried = "a Rust crate from Git is not carried over from 0.5.1"
+    converted = f"give its repository a loaf.toml whose [rust] table declares the crate and use {repository}"
+    return Ok(f"{registry}, the Loaf a registry adopted from the crate; {carried}, so otherwise {converted}")
 
 
 pub def moved_dependencies(
@@ -131,6 +157,8 @@ pub def parse_dependencies(
                         dependencies.append(local)
                     if let Some(request) = edge.facet:
                         rust_inputs.append(request)
+                elif "git" in entry:
+                    dependencies.append(git_dependency(alias, entry, manifest, [group, alias])?)
                 elif "path" in entry:
                     dependencies.append(local_dependency(alias, entry, manifest, [group, alias])?)
                     if "loaf" in entry:
@@ -147,22 +175,96 @@ pub def local_dependency(
     field: list[str],
     existing: Option[LocalDependency] = None,
 ) -> Result[LocalDependency, IntakeError]:
-    """Read an authored path edge or apply explicit environment fields to an existing local edge."""
+    """
+    Read an authored path edge or apply explicit environment fields to an existing local or Git edge; a path replaces
+    the base edge's source.
+    """
     allowed(
         entry,
         ["loaf", "path", "version", "optional", "default-features", "features", "target", "package", "crate"],
         manifest,
         field,
     )?
-    # An omitted path keeps the admitted base path; a new edge still requires a nonempty path.
+    # An omitted path keeps the admitted base source; a new edge still requires a nonempty path.
     mut edge = existing.unwrap_or(LocalDependency(alias=alias, path=""))
-    if "path" in entry or edge.path == "":
+    if "path" in entry or (edge.path == "" and edge.git is None):
         edge.path = required(entry, "path", manifest, field + ["path"])?
+        edge.git = None
     if "features" in entry:
         edge.features = edge.features + string_list(entry["features"], manifest, field + ["features"])?
     edge.optional = flag(entry, "optional", edge.optional, manifest, field)?
     edge.default_features = flag(entry, "default-features", edge.default_features, manifest, field)?
     edge.rust_facet = edge.rust_facet or "loaf" in entry
+    return Ok(edge)
+
+
+pub def git_dependency(
+    alias: str,
+    entry: Dict[str, TomlValue],
+    manifest: str,
+    field: list[str],
+) -> Result[LocalDependency, IntakeError]:
+    """
+    Read a Loaf dependency named by Git (RFC 117): `git` and exactly one of `rev`, `tag` or `branch`, with `loaf`
+    selecting one Loaf of a repository that holds several and `version` a requirement on the Loaf selected.
+
+    1. A Rust crate's keys are refused with the two ways a crate from Git is used in 0.6.
+    2. `git` excludes `path` and `registry`.
+    3. The repository URL and exactly one revision are valid.
+    4. Features and optionality are read as for a path edge; the directory is chosen when intake fetches the Loaf.
+    """
+    # 1. `crate` and `package` name a Cargo crate, which Git no longer supplies.
+    for retired in ["package", "crate"]:
+        if retired in entry:
+            package = required(entry, retired, manifest, field + [retired])?
+            replacement = git_crate_replacement(alias, package, entry, manifest, field)?
+            detail = f"`{retired} = \"{package}\"` names a Rust crate: use {replacement}"
+            return Err(refusal(manifest, field + [retired], IntakeErrorKind.Unsupported, detail))
+    # 2. One source per entry.
+    for other in ["path", "registry"]:
+        if other in entry:
+            detail = f"a Git dependency is fetched from its repository: remove `{other}` or `git`"
+            return Err(refusal(manifest, field + [other], IntakeErrorKind.Invalid, detail))
+    allowed(
+        entry,
+        ["git", "rev", "tag", "branch", "loaf", "version", "features", "default-features", "optional"],
+        manifest,
+        field,
+    )?
+    # 3. The repository and its one revision.
+    repository = repository_url(required(entry, "git", manifest, field + ["git"])?).map_err(
+        (error) => refusal(manifest, field + ["git"], IntakeErrorKind.Invalid, error),
+    )?
+    named = [key for key in REVISION_KEYS if key in entry]
+    if len(named) != 1:
+        mut detail = "a Git dependency names one revision: `rev` (a full commit id), `tag` or `branch`"
+        if len(named) > 1:
+            spelled = " and ".join(["`" + key + "`" for key in named])
+            detail = f"{detail}, not {spelled}"
+        return Err(refusal(manifest, field, IntakeErrorKind.Invalid, detail))
+    key = named[0].clone()
+    mut kind = GitRevisionKind.Rev
+    if let Some(found) = GitRevisionKind.from_value(key):
+        kind = found
+    revision = revision_text(kind, required(entry, key, manifest, field + [key])?).map_err(
+        (error) => refusal(manifest, field + [key], IntakeErrorKind.Invalid, error),
+    )?
+    mut request = GitRequest(repository=repository, kind=kind, revision=revision)
+    if "loaf" in entry:
+        selected = required(entry, "loaf", manifest, field + ["loaf"])?
+        validate_loaf_identity(selected).map_err(
+            (error) => refusal(manifest, field + ["loaf"], IntakeErrorKind.Invalid, error),
+        )?
+        request.loaf = Some(selected)
+    if "version" in entry:
+        version_requirement(entry["version"], manifest, field + ["version"])?
+        request.version = Some(required(entry, "version", manifest, field + ["version"])?)
+    # 4. The edge's own selections.
+    mut edge = LocalDependency(alias=alias, path="", git=Some(request))
+    if "features" in entry:
+        edge.features = string_list(entry["features"], manifest, field + ["features"])?
+    edge.optional = flag(entry, "optional", false, manifest, field)?
+    edge.default_features = flag(entry, "default-features", true, manifest, field)?
     return Ok(edge)
 
 
@@ -203,6 +305,12 @@ pub def inherited_edge(
     if "features" in entry:
         features = features + string_list(entry["features"], manifest, field + ["features"])?
     optional = flag(entry, "optional", false, manifest, field)? or flag(root, "optional", false, manifest, root_field)?
+    # A shared Git entry is read where the root declares it, with the member's features and optionality.
+    if "git" in root:
+        mut repository = git_dependency(alias, root, shared.root_manifest, root_field)?
+        repository.optional = optional
+        repository.features = features
+        return Ok(InheritedEdge(local=Some(repository)))
     match shared.path:
         Some(path) =>
             if "loaf" in root:
@@ -382,8 +490,8 @@ pub def parse_providers(root: Dict[str, TomlValue], manifest: str) -> Result[lis
         entry = table(value, manifest, field)?
         if "provider" not in entry:
             continue
-        # 2. A Loaf or a path would make the entry a Loaf dependency as well.
-        for source in ["loaf", "path"]:
+        # 2. A Loaf, a path or a repository would make the entry a Loaf dependency as well.
+        for source in ["loaf", "path", "git"]:
             if source in entry:
                 detail = f"a dependency names a provider or a Loaf, not both: remove `{source}` or `provider`"
                 return Err(refusal(manifest, field + [source], IntakeErrorKind.Invalid, detail))

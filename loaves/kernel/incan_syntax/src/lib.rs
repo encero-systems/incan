@@ -24,10 +24,17 @@
 //! - `incan_lang::lang` for registry-backed language vocabulary (keywords/operators/punctuation/etc.).
 
 pub mod ast;
+pub mod ast_walk;
+pub mod compiler_stack;
+pub mod decorator_paths;
 pub mod diagnostics;
+pub mod editor_document;
+pub mod editor_loaves;
 pub mod lexer;
 pub mod parser;
+pub mod rust_receivers;
 pub mod source_security;
+pub mod source_tokens;
 #[cfg(test)]
 mod test_rows;
 pub mod token_helpers;

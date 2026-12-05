@@ -1,14 +1,19 @@
 """The private channel and volatile work owned by one records settlement process."""
 
 from std.fs import Path
+from pub::incan_platform.children import ChildTerminal
 from pub::incan_platform.ipc import session_id
 from core_process import Process
 from engine_channel import Channel
 from engine_endpoint import transport
 from engine_messages import Event, Message, Release, Submit
 from engine_replies import send
+from engine_resources import WaitReason
 from engine_settlement import SettlementProgram
 from engine_wire import Refusal, zero_id
+
+# The distinct wait reasons one queued request keeps, in the order it met them.
+const WAITS_KEPT: int = 8
 
 
 pub model Queued:
@@ -19,6 +24,18 @@ pub model Queued:
     pub token: str
     pub origin: str
     pub submit: Submit
+    # When the coordinator admitted it, in milliseconds of its clock, and why it has waited since.
+    pub queued: int = 0
+    pub waits: list[WaitReason] = []
+
+    pub def wait_for(mut self, reason: WaitReason) -> bool:
+        """Record that this request waits for `reason`; whether that is new, so each change is reported once."""
+        if len(self.waits) > 0 and self.waits[-1] == reason:
+            return false
+        if len(self.waits) == WAITS_KEPT:
+            return false
+        self.waits.append(reason)
+        return true
 
 
 pub model Activation:
@@ -56,6 +73,10 @@ pub class Slot:
     pub active: Option[Activation] = None
     pub releasing: Option[LeaseRelease] = None
     pub closed: bool = false
+    # The reservation its active unit holds, returned when the unit or the process ends, whichever is first.
+    pub charge: Option[str] = None
+    # When a retiring process that has not exited on its own is ended, in milliseconds of the coordinator's clock.
+    pub retire_by: int = 0
 
     @staticmethod
     pub def start(program: SettlementProgram, store: Path, producer: str, records: str) -> Result[Slot, Refusal]:
@@ -81,6 +102,20 @@ pub class Slot:
         _ = self.channel.transport.close()
         self.closed = true
 
-    pub def reap(mut self) -> None:
-        """Reap the private child once its command stream has been closed."""
-        _ = self.process.wait()
+    pub def retire(mut self, deadline: int) -> None:
+        """Close the command stream so the child exits on its own, and end it at `deadline` if it has not."""
+        self.close()
+        self.retire_by = deadline
+
+    pub def retired(mut self, now: int) -> Result[Option[ChildTerminal], str]:
+        """
+        The retiring child's one terminal once it has ended; None while it may still exit on its own.
+
+        At its deadline the child is cancelled. A child that exits on its own as the cancellation arrives keeps its
+        own exit, so its end is settled once and never as both.
+        """
+        if let Some(terminal) = self.process.settle()?:
+            return Ok(Some(terminal))
+        if now < self.retire_by:
+            return Ok(None)
+        return self.process.cancel().map((terminal) => Some(terminal))

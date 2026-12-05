@@ -1,6 +1,6 @@
 [project]
 name = "incan_worker_host"
-version = "0.6.0-dev.12"
+version = "0.6.0-dev.13"
 description = "The compiler worker protocols for Incan callers: a binding over the Rust worker host"
 
 [dependencies]
