@@ -208,14 +208,11 @@ pub fn enum_comparison_functions(
                 if implementation.implementation == implementation.method {
                     continue;
                 }
-                symbols.push(enum_comparison_body(
-                    constructors,
-                    module,
-                    owner,
-                    "__eq__",
-                    true,
-                    intrinsics,
-                )?);
+                let Some(equality) = enum_comparison_body(constructors, module, owner, "__eq__", true, intrinsics)?
+                else {
+                    break;
+                };
+                symbols.push(equality);
                 let ordered = module.trait_implementations.iter().any(|slot| {
                     slot.owner == declaration.canonical
                         && standard_comparison_slot(&slot.method, "__lt__")
@@ -223,14 +220,9 @@ pub fn enum_comparison_functions(
                 });
                 if ordered {
                     for name in ORDERING {
-                        symbols.push(enum_comparison_body(
-                            constructors,
-                            module,
-                            owner,
-                            name,
-                            false,
-                            intrinsics,
-                        )?);
+                        let ordering = enum_comparison_body(constructors, module, owner, name, false, intrinsics)?
+                            .ok_or("unsupported Body IR unavailable native enum ordering ABI")?;
+                        symbols.push(ordering);
                     }
                 }
                 break;
@@ -264,6 +256,7 @@ pub fn attach_enum_comparisons(
 }
 
 /// Require the unique checked enum slot body and its exact two-input bool ABI before planning a native bridge.
+/// An equality implementation with the source-owned operand frame is available for dispatch without a native bridge.
 fn enum_comparison_body(
     constructors: &ConstructorIndex,
     module: &BodyIrModule,
@@ -271,7 +264,7 @@ fn enum_comparison_body(
     name: &str,
     borrowed: bool,
     intrinsics: &[EnumDeclaration],
-) -> Result<String, String> {
+) -> Result<Option<String>, String> {
     let nominals = &module.nominal_declarations;
     let enums = &module.enum_declarations;
     let declaration = &enums[owner];
@@ -300,20 +293,22 @@ fn enum_comparison_body(
             return Err("unsupported Body IR generic or nonboolean enum comparison body".into());
         }
         let reference = PlanType::EnumRef(plan_index(owner), declaration.name.clone());
-        let other = if borrowed {
-            reference.clone()
-        } else {
-            PlanType::Enum(plan_index(owner), declaration.name.clone())
-        };
+        let value = PlanType::Enum(plan_index(owner), declaration.name.clone());
         let first = &body.locals[parameter_local_index(body, 0)];
         let second = &body.locals[parameter_local_index(body, 1)];
-        if frame_type(constructors, nominals, enums, first, intrinsics, "")? != reference
-            || frame_type(constructors, nominals, enums, second, intrinsics, "")? != other
-        {
+        if frame_type(constructors, nominals, enums, first, intrinsics, "")? != reference {
+            continue;
+        }
+        let actual = frame_type(constructors, nominals, enums, second, intrinsics, "")?;
+        if borrowed && actual == value && matches!(body.params[1].default, CallableParamDefault::Required) {
+            return Ok(None);
+        }
+        let expected = if borrowed { reference } else { value };
+        if actual != expected {
             continue;
         }
         return match body.params[1].default {
-            CallableParamDefault::Required => Ok(function_name(module, body)),
+            CallableParamDefault::Required => Ok(Some(function_name(module, body))),
             _ => Err("unsupported Body IR defaulted enum comparison operand".into()),
         };
     }

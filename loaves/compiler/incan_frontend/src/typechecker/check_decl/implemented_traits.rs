@@ -2,7 +2,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use incan_semantics_core::body_ir::ImplementedTrait;
+use incan_lang::lang::magic_methods::{self, MagicMethodId};
+use incan_lang::lang::surface::methods::clone_methods::{self, CloneMethodId};
+use incan_lang::lang::traits::{self, TraitId};
+use incan_semantics_core::body_ir::{ImplementedTrait, TraitImplementation};
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind};
 
 use crate::ast::{Declaration, Program};
@@ -19,6 +22,10 @@ impl TypeChecker {
     /// adoptions and methods, before any key is frozen or any body is checked.
     pub(in crate::typechecker) fn record_implemented_traits(&mut self, program: &Program) {
         let mut implemented = BTreeMap::new();
+        let clone_method = clone_methods::as_str(CloneMethodId::Clone);
+        let eq_method = magic_methods::as_str(MagicMethodId::Eq);
+        let mut authored_clones = Vec::new();
+        let mut authored_equalities = Vec::new();
         for declaration in &program.declarations {
             let Some(name) = nominal_name(&declaration.node) else {
                 continue;
@@ -32,8 +39,74 @@ impl TypeChecker {
             if !adoptions.is_empty() {
                 self.implemented_by_overloads(adoptions, overloads, &mut implemented);
             }
+            if overloads.contains_key(clone_method) && self.owner_has_automatic_clone(name) {
+                authored_clones.push(name);
+            }
+            if overloads.contains_key(eq_method) {
+                authored_equalities.push(name);
+            }
         }
         self.type_info.declarations.implemented_traits = implemented;
+        self.record_authored_standard_overrides(&authored_clones, TraitId::Clone, clone_method);
+        self.record_authored_standard_overrides(&authored_equalities, TraitId::Eq, eq_method);
+    }
+
+    /// Retain the checked implementation of standard cloning and equality supplied by an authored method.
+    /// Generic dispatch needs the exact declaration even when the owner has no written trait adoption.
+    fn record_authored_standard_overrides(&mut self, owners: &[&str], trait_id: TraitId, method_name: &str) {
+        if owners.is_empty() {
+            return;
+        }
+        let trait_name = traits::as_str(trait_id);
+        let Some(slot) = self.standard_trait_method(trait_name, method_name) else {
+            return;
+        };
+        let Some(identity) = &slot.identity else {
+            return;
+        };
+        let mut implementations = Vec::new();
+        for &name in owners {
+            let Some(owner_id) = self.symbols.lookup(name) else {
+                continue;
+            };
+            let Some(owner) = self.symbols.identity_of(owner_id) else {
+                continue;
+            };
+            let Some(symbol) = self.symbols.get(owner_id) else {
+                continue;
+            };
+            let Some((_, overloads)) = adoptions_and_overloads(&symbol.kind) else {
+                continue;
+            };
+            let self_ty = self.trait_conformance_self_type(name);
+            let requirement = self.concretize_trait_method_requirement(&slot, &self_ty);
+            let mut matching = overloads.get(method_name).into_iter().flatten().filter(|method| {
+                method.owner.as_deref() == Some(name)
+                    && method.has_body
+                    && method.type_params.is_empty()
+                    && method.trait_target.is_none()
+                    && self.method_sigs_compatible(
+                        &requirement,
+                        &self.concretize_trait_method_requirement(method, &self_ty),
+                    )
+            });
+            let (Some(method), None) = (matching.next(), matching.next()) else {
+                continue;
+            };
+            if let Some(implementation) = &method.identity {
+                implementations.push(TraitImplementation {
+                    owner: owner.clone(),
+                    method: identity.clone(),
+                    implementation: implementation.clone(),
+                    slot_arguments: Vec::new(),
+                    type_arguments: Vec::new(),
+                });
+            }
+        }
+        self.type_info
+            .declarations
+            .authored_standard_implementations
+            .extend(implementations);
     }
 
     /// Pair the methods of one name with the trait methods the adoptions ask for, on each receiver surface. A trait

@@ -578,7 +578,7 @@ impl TypeChecker {
     }
 
     /// Check the same automatic Clone exposure that nominal method lookup uses for this owner.
-    fn owner_has_automatic_clone(&self, owner: &str) -> bool {
+    pub(super) fn owner_has_automatic_clone(&self, owner: &str) -> bool {
         match self.lookup_semantic_type_info(owner) {
             Some(TypeInfo::Model(_) | TypeInfo::Class(_) | TypeInfo::Enum(_)) => true,
             Some(TypeInfo::Newtype(info)) => self.newtype_has_automatic_clone(owner, info),
