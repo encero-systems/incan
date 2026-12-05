@@ -34,6 +34,12 @@ from home import StandardPackage, configured_stdlib, home, standard_library_dir,
 from manifest_intent import parse_document
 from loaf_local_graph import unique
 from loaf_sources import rust_source_tree
+from git_pins import GitPins
+from git_store import GitStore
+from git_sources import GitRequest, GitRevisionKind
+from lock_format import read_lock_text
+from manifest_models import LocalDependency
+from pub::incan_platform.error_text import io_result
 from observation import SETTLE_SECONDS, FileMetadata, SourceReading, children, file_metadata, source_reading
 from project_library import selects_shared_executable
 from pub::incan_platform.trace import Operation
@@ -45,6 +51,15 @@ from unit import manifest_candidates
 from unit_sources import SourceGraph, recorded_linked_reach
 from files import parse_json
 
+# The prefix that marks a declared Git dependency among the editable dependency roots a manifest declares.
+const GIT_ENTRY: str = "git\t"
+# The positions of a Git entry's fields after `GIT_ENTRY`, in the order `git_entry` writes them.
+const GIT_REPOSITORY: int = 0
+const GIT_REVISION_KIND: int = 1
+const GIT_REVISION: int = 2
+const GIT_LOAF: int = 3
+const GIT_VERSION: int = 4
+const GIT_FIELDS: int = 5
 const EPOCH_SCHEMA: str = "incan.engine.build-epoch/2"
 # How many times a file that changes while it is read is read before it is reported unstable.
 pub const READ_ATTEMPTS: int = 3
@@ -210,7 +225,8 @@ pub model Declarations:
     pub source_root: str = ""
     # The Rust source-facet root, project-relative; empty selects the conventional `src` directory when it exists.
     pub rust_source_root: str = ""
-    # Editable Incan dependency project roots, made absolute against this manifest.
+    # Editable Incan dependency project roots, made absolute against this manifest, and each Git dependency's request
+    # (`git_entry`), whose pinned tree capture walks.
     pub dependencies: list[str] = []
     # Distinct script paths when the manifest could select a shared executable provider.
     pub scripts: list[str] = []
@@ -480,6 +496,14 @@ model Capture:
     recorded_listings: Dict[str, CapturedListing] = {}
     recorded_declarations: Dict[str, Declarations] = {}
     recorded_witnesses: list[str] = []
+    # The Git pins of the capture's root lock, read once when a declared Git dependency is first walked.
+    git: GitPins = GitPins()
+    git_adopted: bool = false
+    # The root project: the first manifest this capture finds, whose lock pins every Git revision it reaches.
+    git_root: str = ""
+    # The Bakery's Git store, selected once when a dependency's directory is first asked whether it is pinned.
+    store: Option[GitStore] = None
+    store_selected: bool = false
 
     def remember(mut self, previous: Option[BuildEpoch]) -> None:
         """Index the previous epoch's records by path."""
@@ -601,16 +625,96 @@ model Capture:
             Admission.Read(content) => self.declared[path] = declarations_of(path, content)
             # 2. Declarations are derived from the manifest's bytes, so an unchanged manifest keeps them.
             Admission.Reused => self.declared[path] = self.recorded_declarations_of(path)
+        # The first manifest found is the root's, whose lock pins every revision this capture walks.
+        if self.git_root == "":
+            self.git_root = Path(path).parent().0
         # 3. The lock and the declared files are in reach whether or not they exist.
         declared_files = [item for item in self.declared[path].files]
         for item in declared_files:
             if not self.is_frozen(item.path):
                 _ = self.editable(item.path, item.role)?
-        for dependency in self.declared[path].dependencies:
-            if self.manifest(Path(dependency).joinpath("loaf.toml").0)?:
-                for source in self.source_memberships(dependency)?:
-                    self.members(source)?
+        self.walk_dependencies(path)?
         return Ok(true)
+
+    def walk_dependencies(mut self, manifest: str) -> Result[None, str]:
+        """Capture each dependency a manifest declares where the build reads it; a pinned tree is one input."""
+        for dependency in self.declared[manifest].dependencies:
+            if let Some(directory) = self.dependency_directory(manifest, dependency)?:
+                if self.pinned(directory)?:
+                    continue
+                if self.manifest(Path(directory).joinpath("loaf.toml").0)?:
+                    for source in self.source_memberships(directory)?:
+                        self.members(source)?
+        return Ok(None)
+
+    def pinned(mut self, directory: str) -> Result[bool, str]:
+        """
+        Take a dependency read from a pinned Git tree or an admitted copy as the home's installed sources are taken: as
+        one input, the store record that names the tree's digest. The tree's files are never checked, and its manifest
+        is read once per pin. A file altered inside the Bakery's copy is the store's to catch, not capture's to trust or
+        repair; body selection confirms the tree's projection by the same record (`SourceStaging.pinned`).
+        """
+        if not self.store_selected:
+            self.store_selected = true
+            self.store = GitStore.existing()?
+        mut found: Option[tuple[str, str]] = None
+        if let Some(store) = self.store:
+            found = store.pinned_root(directory)
+        match found:
+            None => return Ok(false)
+            Some(pin) =>
+                root, record = pin
+                match self.editable(record, InputRole.Lock)?:
+                    Admission.Missing => return Ok(false)
+                    Admission.Unstable => return Ok(true)
+                    _ => pass
+                if root not in self.frozen:
+                    self.frozen.append(root)
+                self.counters.frozen.inputs += 1
+                manifest = Path(directory).joinpath("loaf.toml").0
+                if manifest not in self.declared:
+                    self.declared[manifest] = self.pinned_declarations(manifest, record)?
+                    self.walk_dependencies(manifest)?
+                return Ok(true)
+
+    def pinned_declarations(mut self, manifest: str, record: str) -> Result[Declarations, str]:
+        """A pinned manifest's declarations: the previous epoch's while the record pinning it holds, else read once."""
+        if manifest in self.recorded_declarations and record in self.recorded:
+            if self.recorded[record].digest == self.found[record].digest:
+                return Ok(self.recorded_declarations[manifest])
+        read = self.reader
+        return Ok(declarations_of(manifest, read(Path(manifest))?))
+
+    def dependency_directory(mut self, manifest: str, entry: str) -> Result[Option[str], str]:
+        """
+        Where the build reads one declared dependency, as `GitPins.read_source` answers the build itself, so the text
+        a retained record is judged against is the text the build compiled. A Git dependency is read from its pinned
+        tree when the store holds it; capture never resolves or fetches a revision.
+        """
+        root = Path(manifest).parent()
+        mut dependency = LocalDependency(alias="", path=entry)
+        if let Some(request) = git_request_of(entry):
+            dependency = LocalDependency(alias="", path="", git=Some(request))
+            if not self.git_adopted:
+                self.adopt_root_lock()?
+        match self.git.read_source(root, dependency, resolve=false)?:
+            Some(found) => return Ok(Some(found.directory.0))
+            None => return Ok(None)
+
+    def adopt_root_lock(mut self) -> Result[None, str]:
+        """Pin the Git revisions the capture's root lock records, as a preparation pins them from the same lock."""
+        self.git_adopted = true
+        if self.git_root == "":
+            return Ok(None)
+        lock = Path(self.git_root).joinpath("oven.lock")
+        if not lock.is_file():
+            return Ok(None)
+        text = io_result(lock.read_text("utf-8", "strict"))?
+        match read_lock_text(text, lock.0):
+            Ok(found) => self.git.adopt(found, Path(self.git_root))
+            # A lock that does not decode pins nothing here; the root's lock reconciliation says why.
+            Err(_) => pass
+        return Ok(None)
 
     def source_root(mut self, project: str) -> Result[str, str]:
         """The declared source root, else `src` when it is a directory, else the project root (as intake decides)."""
@@ -926,11 +1030,15 @@ def declarations_of(manifest: str, content: bytes) -> Declarations:
             mut rust_source_root = ""
             if let Some(declared_root) = document.rust_source_root:
                 rust_source_root = declared_root
-            dependencies = [
+            mut dependencies = [
                 dependency_root(root, dependency.path)
                 for dependency in intent.dependencies
                 if not dependency.rust_facet and dependency.git is None
             ]
+            # A Git dependency is read from its pinned tree, which capture finds when it walks (`dependency_directory`).
+            for dependency in intent.dependencies:
+                if let Some(request) = dependency.git:
+                    dependencies.append(git_entry(request))
             mut scripts = sorted(unique([value for value in intent.scripts.values()]))
             if len(scripts) < 2:
                 scripts = []
@@ -955,6 +1063,40 @@ def absolute(path: str) -> str:
         Ok(found) => return found.0
         # Only an unreadable working directory fails here; the relative spelling is kept, and reading it reports that.
         Err(_) => return path
+
+
+
+
+def git_entry(request: GitRequest) -> str:
+    """Record one declared Git dependency's request among the manifest's dependency roots, walked from its pin."""
+    mut loaf = ""
+    if let Some(selected) = request.loaf:
+        loaf = selected
+    mut version = ""
+    if let Some(wanted) = request.version:
+        version = wanted
+    fields = [request.repository, request.kind.value(), request.revision, loaf, version]
+    return GIT_ENTRY + "\t".join(fields)
+
+
+def git_request_of(entry: str) -> Option[GitRequest]:
+    """The Git request a declared dependency root records, or `None` for a path dependency's directory."""
+    if not entry.startswith(GIT_ENTRY):
+        return None
+    fields = entry[len(GIT_ENTRY):].split("\t")
+    if len(fields) != GIT_FIELDS:
+        return None
+    mut kind = GitRevisionKind.Rev
+    if fields[GIT_REVISION_KIND] == GitRevisionKind.Tag.value():
+        kind = GitRevisionKind.Tag
+    elif fields[GIT_REVISION_KIND] == GitRevisionKind.Branch.value():
+        kind = GitRevisionKind.Branch
+    mut request = GitRequest(repository=fields[GIT_REPOSITORY], kind=kind, revision=fields[GIT_REVISION])
+    if fields[GIT_LOAF] != "":
+        request.loaf = Some(fields[GIT_LOAF])
+    if fields[GIT_VERSION] != "":
+        request.version = Some(fields[GIT_VERSION])
+    return Some(request)
 
 
 def dependency_root(manifest_root: Path, declared: str) -> str:

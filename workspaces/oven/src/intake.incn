@@ -187,13 +187,13 @@ model ManifestStore:
         """
         # 1. Every selected list is located.
         mut located = intent.clone()
-        production = self.located(intent.dependencies, [], evidence)?
+        production = self.located(root, intent.dependencies, [], evidence)?
         located.dependencies = production.edges
         located.rust_inputs = intent.rust_inputs + production.crates
         mut overlays: Dict[str, list[RustInputRequest]] = {}
         for environment in sorted([name for name in intent.environment_local_dependencies.keys()]):
             selected = intent.environment_local_dependencies[environment].clone()
-            overlay = self.located(selected, ["envs", environment], evidence)?
+            overlay = self.located(root, selected, ["envs", environment], evidence)?
             located.environment_local_dependencies[environment] = overlay.edges
             overlays[environment] = overlay.crates
         # 2. An environment without its own local list selects the production edges.
@@ -220,21 +220,26 @@ model ManifestStore:
                     Err(_) => pass
 
     def located(
-        mut self, dependencies: list[LocalDependency], environment: list[str], evidence: ManifestEvidence,
+        mut self, root: Path, dependencies: list[LocalDependency], environment: list[str], evidence: ManifestEvidence,
     ) -> Result[LocatedEdges, IntakeError]:
-        """One dependency list with each Git edge's directory chosen; a refusal names the edge's declaration."""
+        """
+        One dependency list with each Git edge led where the build reads it, as `GitPins.read_source` answers for the
+        build and capture alike; a refusal names the edge's declaration.
+        """
         mut located = LocatedEdges()
         for dependency in dependencies:
             mut edge = dependency.clone()
             if let Some(request) = dependency.git:
                 field = environment + ["dependencies", dependency.alias]
-                selected = self.git.selected(request).map_err(
+                source = self.git.read_source(root, dependency).map_err(
                     (reason) => edge_refusal(evidence, field, reason),
                 )?
-                edge.path = selected.root.0
-                if selected.rust_facet:
-                    edge.rust_facet = true
-                    located.crates.append(crate_request(edge, selected, request.version))
+                if let Some(found) = source:
+                    if let Some(selected) = found.git:
+                        edge.path = found.directory.0
+                        if selected.rust_facet:
+                            edge.rust_facet = true
+                            located.crates.append(crate_request(edge, selected, request.version))
             located.edges.append(edge)
         return Ok(located)
 

@@ -10,6 +10,7 @@ from files import read
 from git_sources import GitRequest, GitRevisionKind
 from git_store import GitPin, GitStore
 from lock_format import LockLoaf, OvenLock
+from manifest_models import LocalDependency
 from semver_req import parse_requirement, parse_version, requirement_matches
 from error_text import toml_result
 from pub::incan_platform.path_components import names_current_directory
@@ -35,6 +36,13 @@ pub model GitSource:
     pub pin: GitPin
     # The project's path within the repository, empty for the repository's root.
     pub location: str
+
+
+pub model DependencySource:
+    """Where a build reads the Loaf one dependency edge names: its directory, and the Loaf a Git edge selects there."""
+
+    pub directory: Path
+    pub git: Option[GitLoaf] = None
 
 
 pub class GitPins:
@@ -129,6 +137,47 @@ pub class GitPins:
             self.trees[tree.0] = key
         # 3. The Loaf and its version.
         return selected_loaf(tree, request)
+
+    pub def read_source(
+        mut self, root: Path, dependency: LocalDependency, resolve: bool = true,
+    ) -> Result[Option[DependencySource], str]:
+        """
+        Where a build reads the Loaf a dependency edge of the project at `root` names. The build and capture both ask
+        here, so the text a retained record is judged against is the text that was compiled.
+
+        1. A Git edge reads the Loaf it selects in its pinned commit's tree. With `resolve`, a revision no pin answers
+           is resolved and its tree extracted; without it, as capture asks, only a pinned revision, or a commit id the
+           edge names, whose tree the store already holds answers, and nothing is fetched.
+        2. A path edge reads the directory it names.
+        """
+        # 1. A tree is read where its commit was extracted, never from the repository.
+        if let Some(request) = dependency.git:
+            mut selected: Option[GitLoaf] = None
+            if resolve:
+                selected = Some(self.selected(request)?)
+            else:
+                if let Some(tree) = self.held_tree(request)?:
+                    selected = Some(selected_loaf(tree, request)?)
+            match selected:
+                Some(found) => return Ok(Some(DependencySource(directory=found.root, git=Some(found))))
+                None => return Ok(None)
+        # 2. A path edge's directory is read as the edge spells it, relative to the project that declares it.
+        return Ok(Some(DependencySource(directory=root.joinpath(dependency.path))))
+
+    def held_tree(self, request: GitRequest) -> Result[Option[Path], str]:
+        """The tree of a pinned revision, or of the commit id an edge names, that the store holds; none is fetched."""
+        mut commit = ""
+        mut digest = ""
+        if request.key() in self.pins:
+            commit = self.pins[request.key()].commit
+            digest = self.pins[request.key()].digest
+        elif request.kind == GitRevisionKind.Rev:
+            commit = request.revision
+        if commit == "":
+            return Ok(None)
+        match GitStore.existing()?:
+            Some(store) => return store.held(request.repository, commit, digest)
+            None => return Ok(None)
 
     pub def tree_of(self, project: str) -> Option[str]:
         """The extracted tree this preparation handed out that holds `project`, if one does."""
