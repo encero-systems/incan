@@ -1,0 +1,19 @@
+# behavior: a Loaf consumer reads the actual reference payload of a published generic native view (#2947)
+# expect-stdout:
+#   kept
+
+from rust::std::any import Any
+from rust::std::boxed import Box
+from pub::views import original
+
+
+model Original:
+    pub detail: str
+
+
+def main() -> None:
+    retained: Box[Any] = Box.new(Original(detail="kept"))
+    result = original[Original](retained.as_ref())
+    match result:
+        Some(value) => println(value.detail)
+        None => assert false

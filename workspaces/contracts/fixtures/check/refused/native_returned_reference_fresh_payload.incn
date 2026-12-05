@@ -1,0 +1,12 @@
+# behavior: a carried reference cannot be returned from storage created in the body (#2947)
+# expect-diagnostic: INCAN-T0124
+
+from rust::std::any import Any
+
+
+model Original:
+    pub detail: str
+
+
+def original(payload: Borrowed[Any]) -> Option[Borrowed[Original]] from payload:
+    return Some(Original(detail="fresh"))

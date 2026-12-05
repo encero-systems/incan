@@ -15,6 +15,8 @@ use incan_lang::lang::types::ownership;
 use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess, SemanticSourceTargetKind, SymbolOrigin};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+mod result_headers;
+
 struct Signature<'a> {
     parameters: &'a [Spanned<Param>],
     parameter_types: &'a [ResolvedType],
@@ -598,89 +600,11 @@ impl TypeChecker {
             }
         }
         if signature.source.is_some()
-            && let Some(contract) = self.type_info.declarations.ownership_contracts.get(&identity).cloned()
-            && let Err(error) = self.check_returned_view_header(&contract, &signature)
+            && let Some(contract) = self.type_info.declarations.ownership_contracts.get(&identity)
+            && let Err(error) = self.check_returned_view_header(contract, &signature)
         {
             self.errors.push(error);
         }
-    }
-
-    /// A returned view needs a source that grants its access and holds its value type. Owned and ordinary inputs
-    /// cannot back a view, and a shared source cannot supply exclusive access.
-    fn check_returned_view_header(
-        &self,
-        contract: &CheckedOwnershipContract,
-        signature: &Signature<'_>,
-    ) -> Result<(), CompileError> {
-        let Some(source) = signature.source else { return Ok(()) };
-        if let Some((_, dependency)) =
-            crate::ownership_metadata::owned_result_source(Some(contract)).map_err(|reason| {
-                CompileError::type_error(
-                    format!("Returned dependency cannot be proved: {reason}"),
-                    signature.result.span,
-                )
-                .with_stable_code("INCAN-T0123")
-            })?
-        {
-            let source_type =
-                Self::owned_result_source_type(contract, signature, &dependency.slot, source.node.binding.span)?;
-            self.resolve_ownership_source_fields(&source_type, source)?;
-            return Ok(());
-        }
-        let view = crate::ownership_metadata::returned_view(Some(contract))
-            .map_err(|reason| {
-                CompileError::type_error(
-                    format!("Returned access cannot be proved: {reason}"),
-                    signature.result.span,
-                )
-                .with_stable_code("INCAN-T0123")
-            })?
-            .ok_or_else(|| {
-                Self::ownership_source_error(
-                    "A result source requires a Borrowed[T] or Reference[T] result",
-                    source.span,
-                )
-            })?;
-        // A carried view is one payload of a `Result` result, the payload of an `Option` result or one element of a
-        // tuple result; no other type carries one.
-        if let Some(payload) = view.carried
-            && !(signature.result_type.is_result()
-                || (signature.result_type.is_option() && payload == 0)
-                || signature
-                    .result_type
-                    .tuple_elements()
-                    .is_some_and(|elements| payload < elements.len()))
-        {
-            return Err(Self::ownership_source_error(
-                "A view inside a result must be a payload of a Result, the payload of an Option or an element of a \
-                 tuple",
-                signature.result.span,
-            ));
-        }
-        let exclusive = view.access == IncanInputAccess::Exclusive;
-        let source_type = Self::view_source_type(
-            contract,
-            signature,
-            &view.source.slot,
-            exclusive,
-            source.node.binding.span,
-        )?;
-        let (_, held) = self.resolve_ownership_source_fields(&source_type, source)?;
-        let returned = match signature.receiver {
-            Some((_, receiver)) => self.substitute_self_in_resolved_type(view.mode.underlying.clone(), receiver),
-            None => view.mode.underlying.clone(),
-        };
-        if !self.types_compatible(&returned, &held) || !self.types_compatible(&held, &returned) {
-            return Err(Self::ownership_source_error(
-                &format!(
-                    "Returned view type '{}' differs from its source's type '{}'",
-                    self.diagnostic_type(&returned),
-                    self.diagnostic_type(&held),
-                ),
-                signature.result.span,
-            ));
-        }
-        Ok(())
     }
 
     /// The type an owned result's declared source holds: the receiver's, or a `Borrowed[T]` or `BorrowedMut[T]`
@@ -889,18 +813,21 @@ impl TypeChecker {
                     source.node.binding.span,
                 ));
             };
-            let (fields, _) = self.resolve_ownership_source_fields(ty, source)?;
+            let (fields, held) = self.resolve_ownership_source_fields(ty, source)?;
             let result_mode = contract.modes.iter().find(|mode| mode.component.parameter.is_none());
             let aggregate = result_mode.is_some_and(|mode| {
+                if crate::ownership_metadata::builtin_carrier_payload(signature.result_type, &mode.component.children)
+                    .is_some()
+                {
+                    return self.carrier_needs_reference_storage(signature, &contract, &slot, &held, &mode.underlying);
+                }
                 let [component] = mode.component.children.as_slice() else {
                     return !mode.component.children.is_empty();
                 };
-                !(signature.result_type.is_result()
-                    || (signature.result_type.is_option() && *component == 0)
-                    || signature
-                        .result_type
-                        .tuple_elements()
-                        .is_some_and(|elements| *component < elements.len()))
+                !signature
+                    .result_type
+                    .tuple_elements()
+                    .is_some_and(|elements| *component < elements.len())
             });
             contract.result_source = Some(ResultDependency {
                 slot,

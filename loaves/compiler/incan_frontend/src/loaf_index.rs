@@ -1115,7 +1115,8 @@ impl LoafIndex {
         project_item: impl Fn(&RustItemMetadata) -> T,
         read_cache: impl Fn(&RustAbiCache, &str) -> Result<Option<T>, RustAbiCacheError>,
     ) -> Option<T> {
-        let root = canonical_path.split("::").next().unwrap_or(canonical_path);
+        let owner = canonical_path.strip_prefix("dyn ").unwrap_or(canonical_path);
+        let root = owner.split("::").next().unwrap_or(owner);
         let declared = self.declared_rust_crates.contains(root);
         let shipping = || {
             self.entries

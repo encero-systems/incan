@@ -87,8 +87,8 @@ impl BodyBuilder<'_, '_> {
         })())
     }
 
-    /// A new unannotated local initialized by a returned view aliases the call's substituted place: the call runs
-    /// for its effects, and the local names existing storage rather than a reference-valued slot or a copy.
+    /// Bind an unannotated view local using the checked result storage. Direct aliases name the substituted
+    /// place, and carriers retain the aggregate or builtin payload returned by the call.
     fn lower_view_local(
         &mut self,
         assignment: &ast::AssignmentStmt,

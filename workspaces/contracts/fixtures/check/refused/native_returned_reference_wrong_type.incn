@@ -1,0 +1,8 @@
+# behavior: a declared carried reference must match the referent type the native call returns (#2947)
+# expect-diagnostic: INCAN-T0124
+
+from rust::std::any import Any
+
+
+def original[E](payload: Borrowed[Any]) -> Option[Borrowed[str]] from payload:
+    return payload.downcast_ref[E]()

@@ -249,6 +249,9 @@ impl Builder<'_> {
             .call_relation(&assignment.value)?
             .filter(|relation| !relation.component.is_empty() && relation.carried.is_none())
         {
+            if let Some(payload) = self.stored_carrier_payload(&assignment.value, &relation) {
+                return self.bind_carried_local(assignment, root, relation, payload, true, incoming);
+            }
             let (incoming, loans) = self.evaluate_aggregate_view_call(&assignment.value, relation, incoming)?;
             self.retain_dependent_local(assignment, root, loans, "aggregate view")?;
             return Ok((incoming, true));
@@ -261,6 +264,14 @@ impl Builder<'_> {
                 reason: "returned view has no result loan".into(),
             })?;
             self.retain_local_loan(assignment, root, loan, path)?;
+            return Ok((incoming, true));
+        }
+        if let Some((incoming, path)) = self.try_payload_reference(&assignment.value, &incoming)? {
+            let loan = path.through.ok_or(Unavailable {
+                span: assignment.value.span,
+                reason: "a returned payload reference has no retained loan".into(),
+            })?;
+            self.retain_dependent_local(assignment, root, vec![loan], "returned payload reference")?;
             return Ok((incoming, true));
         }
         // A native borrowed result keeps its physical Rust value while retaining every caller-owned input named by
@@ -297,17 +308,36 @@ impl Builder<'_> {
         let Some(payload) = relation.carried else {
             return Ok((incoming, false));
         };
-        let tuple = self.tuple_carrier(&assignment.value);
+        self.bind_carried_local(assignment, root, relation, payload, false, incoming)
+    }
+
+    /// Track a carrier until its payload is extracted. Its loan follows the source place regardless of whether
+    /// lowering aliases that place or loads a reference from the carrier.
+    fn bind_carried_local(
+        &mut self,
+        assignment: &AssignmentStmt,
+        root: &CanonicalSymbolId,
+        relation: super::ViewRelation,
+        payload: usize,
+        stores_reference: bool,
+        incoming: Vec<usize>,
+    ) -> Result<(Vec<usize>, bool), Unavailable> {
         let (incoming, path) = self.evaluate_view_call(&assignment.value, relation, incoming)?;
         let loan = path.through.ok_or(Unavailable {
             span: assignment.value.span,
             reason: "carried view has no result loan".into(),
         })?;
         self.retain_local_loan(assignment, root, loan, path)?;
-        if !tuple {
+        if !self.tuple_carrier(&assignment.value) {
             let loop_depth = self.loops.len();
-            self.carriers
-                .insert(root.clone(), matches::BoundCarrier { payload, loop_depth });
+            self.carriers.insert(
+                root.clone(),
+                matches::BoundCarrier {
+                    payload,
+                    loop_depth,
+                    stores_reference,
+                },
+            );
         }
         Ok((incoming, true))
     }
@@ -856,6 +886,9 @@ impl Builder<'_> {
         incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
         match (value, self.view.clone(), self.owned_source.clone()) {
+            (Some(value), Some((_, source)), None) if let Some(expected) = self.returned_payload_type.clone() => {
+                self.return_payload_reference(value, &expected, &source, incoming)?;
+            }
             (Some(value), Some((exclusive, source)), None)
                 if !self.view_component.is_empty() && self.view_carried.is_none() =>
             {

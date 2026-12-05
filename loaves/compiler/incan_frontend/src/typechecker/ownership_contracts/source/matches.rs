@@ -18,6 +18,7 @@ use crate::symbols::ResolvedType;
 pub(super) struct BoundCarrier {
     pub(super) payload: usize,
     pub(super) loop_depth: usize,
+    pub(super) stores_reference: bool,
 }
 
 /// The carrier bookkeeping at a branch point: the locals still holding a carried call, each with its alias, and the
@@ -146,9 +147,14 @@ impl Builder<'_> {
             let (evaluated, path) = self.evaluate_view_call(scrutinee, relation, incoming)?;
             aggregate = Some((path, payload));
             (evaluated, None)
-        } else if let Some((identity, payload)) = self.bound_carrier(scrutinee) {
+        } else if let Some((identity, carrier)) = self.bound_carrier(scrutinee) {
             let (evaluated, path) = self.take_bound_view(scrutinee, identity, incoming)?;
-            (evaluated, Some((path, payload)))
+            if carrier.stores_reference {
+                aggregate = Some((path, carrier.payload));
+                (evaluated, None)
+            } else {
+                (evaluated, Some((path, carrier.payload)))
+            }
         } else if self.is_taken_carrier(scrutinee) {
             return Err(super::taken_carrier(scrutinee.span));
         } else if let Some(relation) = self.native_result_relation(scrutinee)?
@@ -181,22 +187,11 @@ impl Builder<'_> {
                         independent && !self.loops.is_empty(),
                         arm_input,
                     )?;
-                    if let Some((path, payload)) = &aggregate
-                        && let Some((name, span)) =
-                            super::super::builtins::carried_view_binding(&arm.node.pattern, *payload)
-                    {
-                        let loan = path.through.ok_or(Unavailable {
-                            span,
-                            reason: "aggregate match payload has no retained source loan".into(),
-                        })?;
-                        self.native_arm_binding(name, span, &[loan])?;
-                    }
-                    if let Some((loans, payload)) = &native
-                        && let Some((name, span)) =
-                            super::super::builtins::carried_view_binding(&arm.node.pattern, *payload)
-                    {
-                        self.native_arm_binding(name, span, loans)?;
-                    }
+                    self.bind_match_payload_references(
+                        &arm.node.pattern,
+                        aggregate.as_ref(),
+                        native.as_ref().map(|(loans, payload)| (loans.as_slice(), *payload)),
+                    )?;
                 }
             }
             if let Some(payload) = assignment_payload {
@@ -234,6 +229,30 @@ impl Builder<'_> {
         }
         self.join_carrier_states(&entry, &ends);
         Ok(outgoing)
+    }
+
+    /// Bind physical reference payloads to their checked source loans while the corresponding arm is active.
+    fn bind_match_payload_references(
+        &mut self,
+        pattern: &Spanned<Pattern>,
+        aggregate: Option<&(Path, usize)>,
+        native: Option<(&[super::LoanId], usize)>,
+    ) -> Result<(), Unavailable> {
+        if let Some((path, payload)) = aggregate
+            && let Some((name, span)) = super::super::builtins::carried_view_binding(pattern, *payload)
+        {
+            let loan = path.through.ok_or(Unavailable {
+                span,
+                reason: "aggregate match payload has no retained source loan".into(),
+            })?;
+            self.native_arm_binding(name, span, &[loan])?;
+        }
+        if let Some((loans, payload)) = native
+            && let Some((name, span)) = super::super::builtins::carried_view_binding(pattern, payload)
+        {
+            self.native_arm_binding(name, span, loans)?;
+        }
+        Ok(())
     }
 
     /// A carried view's body returns the variant holding the view (`Ok` or `Some`, or `Err` for a view carried in the
@@ -513,13 +532,13 @@ impl Builder<'_> {
     }
 
     /// The identity of a local still holding a carried view, through parentheses, with the payload carrying it.
-    pub(super) fn bound_carrier(&self, expression: &Spanned<Expr>) -> Option<(CanonicalSymbolId, usize)> {
+    pub(super) fn bound_carrier(&self, expression: &Spanned<Expr>) -> Option<(CanonicalSymbolId, BoundCarrier)> {
         match &expression.node {
             Expr::Paren(inner) => self.bound_carrier(inner),
             Expr::Ident(_) => {
                 let identity = self.checker.type_info.resolved_identity(expression.span)?;
                 let carrier = self.carriers.get(identity)?;
-                Some((identity.clone(), carrier.payload))
+                Some((identity.clone(), *carrier))
             }
             _ => None,
         }
