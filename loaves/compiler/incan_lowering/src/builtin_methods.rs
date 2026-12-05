@@ -34,13 +34,15 @@ use crate::list_methods::{
 use crate::list_values::list_borrow;
 use crate::lists::require_list_shape;
 use crate::numerics::{integer_carrier, numeric_carrier};
-use crate::operand_borrows::{borrow_text_operand, lower_text_helper};
+use crate::operand_borrows::{borrow_str_operand, borrow_text_operand, lower_text_helper};
 use crate::options::{assign_carrier, carrier_layout, lower_option_as_mut, replace_owned_destination};
 use crate::plan_indices::table_position;
 use crate::resize::emit_resize;
 use crate::sequence_builtins::{argument_type, text_argument};
-use crate::strings::{emit_text_helper, text_method};
+use crate::strings::{emit_text_helper, emit_text_slice, text_method};
 use crate::text_ownership::drop_borrowed_text_temporaries;
+use crate::text_plan::owned_slice_text;
+use crate::text_positions;
 use crate::text_primitives::{copy_frozen_bytes, decode_utf8, encode_utf8};
 use crate::tuples::tuple_fields;
 
@@ -183,7 +185,7 @@ fn lower_collection_builtin_method(
     Err("unsupported Body IR builtin method operation".into())
 }
 
-/// Lower one checker-selected runtime or frozen string operation.
+/// Lower one checker-selected string operation, including an owned copy of a native borrowed string.
 fn lower_string_method(
     builder: &mut Builder,
     target: &MethodTarget,
@@ -203,6 +205,18 @@ fn lower_string_method(
         return lower_string_slice(builder, arguments, destination, span);
     }
     let receiver_type = argument_type(builder, arguments, 0, span)?;
+    if method == StringMethodId::ToString && receiver_type == PlanType::StrRef {
+        let [receiver] = arguments else {
+            return Err("invalid Body IR borrowed string conversion arity".into());
+        };
+        let Some(receiver) = receiver.as_one() else {
+            return Err("unsupported Body IR borrowed string conversion spread".into());
+        };
+        let borrowed = borrow_str_operand(builder, receiver, span)?;
+        let owned = owned_slice_text(builder, borrowed, span);
+        builder.owned.push(owned.local);
+        return assign_text_result(builder, owned, destination, span);
+    }
     match text_method(method, &receiver_type) {
         Some((name, result)) => lower_text_helper(builder, name, result, arguments, destination, span),
         None => refuse_remaining_builtin_method(target),
@@ -337,7 +351,7 @@ fn integer_helper_name(family: IntegerHelperFamily, operation: IntegerHelperOper
     format!("{prefix}_{suffix}")
 }
 
-/// Consume the checked primitive slice member with its borrowed receiver and two signed int endpoints.
+/// Consume the checked primitive slice member, using the loop's positions when the receiver is invariant.
 fn lower_string_slice(
     builder: &mut Builder,
     arguments: &[ArgumentElement],
@@ -363,14 +377,29 @@ fn lower_string_slice(
         }
         operands.push(operand);
     }
-    let text = emit_text_helper(
-        builder,
-        "slice_text_bounds",
-        PlanType::String,
-        vec![PlanType::StringRef, PlanType::Int, PlanType::Int],
-        operands,
-        span,
-    );
+    let text = if let Some(positions) = text_positions::borrow_source(builder, receiver, span) {
+        let [text, start, end] = operands
+            .try_into()
+            .map_err(|_| "invalid Body IR borrowed string slice operands")?;
+        let bounds = vec![
+            crate::frame::literal(incan_mir_plan_native::Constant::Bool(true), span),
+            start,
+            crate::frame::literal(incan_mir_plan_native::Constant::Bool(true), span),
+            end,
+            crate::frame::literal(incan_mir_plan_native::Constant::Bool(false), span),
+            crate::frame::literal(incan_mir_plan_native::Constant::Int(0), span),
+        ];
+        emit_text_slice(builder, text, bounds, Some(positions), span)
+    } else {
+        emit_text_helper(
+            builder,
+            "slice_text_bounds",
+            PlanType::String,
+            vec![PlanType::StringRef, PlanType::Int, PlanType::Int],
+            operands,
+            span,
+        )
+    };
     drop_borrowed_text_temporaries(builder, &incoming, text.local, span);
     assign_text_result(builder, text, destination, span)
 }

@@ -71,6 +71,8 @@ pub fn synthetic_builder(program: ProgramContext, frame: SyntheticFrame) -> Buil
         callable_identity: None,
         loops: Vec::new(),
         loop_owners: Vec::new(),
+        text_positions: Vec::new(),
+        in_unsafe_region: false,
         externals: Vec::new(),
         owned: frame.owned,
         cleanup_chains: Vec::new(),
