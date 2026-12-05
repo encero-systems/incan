@@ -57,7 +57,7 @@ pub(super) fn finish(
         .ok_or("entry module is missing")?;
     let publication = publication
         .ok_or("checked source metadata requires a library publication")?
-        .library_publication(modules, entry, unit, &session.contract_model_bundles)
+        .library_publication(modules, entry, unit, analysis, &session.contract_model_bundles)
         .map_err(|error| error.to_string())?;
     let vocabulary = publication
         .checked_vocabulary

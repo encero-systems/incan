@@ -59,7 +59,13 @@ pub(super) fn checked_attempt(
     let manifest = match observers.publication.take() {
         Some(publication) => Some(
             publication
-                .library_manifest(&modules, &modules[entry], unit, &session.contract_model_bundles)
+                .library_manifest(
+                    &modules,
+                    &modules[entry],
+                    unit,
+                    &analysis,
+                    &session.contract_model_bundles,
+                )
                 .map_err(|error| error.to_string())?,
         ),
         None => None,
