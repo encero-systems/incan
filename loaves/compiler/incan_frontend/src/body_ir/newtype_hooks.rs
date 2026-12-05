@@ -5,7 +5,8 @@ use super::{BodyBuilder, CanonicalSymbolId, CollectionTypeId, CompilerNodeId, Hi
 use crate::typechecker::FunctionBindingInfo;
 
 impl BodyBuilder<'_, '_> {
-    /// Replace outside-owner explicit construction with its checked hook; raw constructions stay aggregates.
+    /// Replace explicit construction with its checked hook. Generic calls already record the raw owner or hook
+    /// selected at the use. Missing facts cannot turn an installed hook into a raw construction.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn checked_newtype_construction(
         &mut self,
@@ -13,11 +14,48 @@ impl BodyBuilder<'_, '_> {
         canonical: Option<&CanonicalSymbolId>,
         operands: &[bir::Operand],
         ty: &IncanType,
+        call_span: super::ast::Span,
         scope: bir::ScopeId,
         span: HirSourceSpan,
         out: &mut Vec<bir::Statement>,
     ) -> Option<bir::Operand> {
         let identity = canonical.filter(|identity| identity.kind == super::SemanticSourceTargetKind::Newtype)?;
+        if matches!(ty, IncanType::Generic { .. }) {
+            let selected = self
+                .type_info
+                .calls
+                .body_ir_generic_newtype_constructors
+                .get(&call_span);
+            return match (selected, operands) {
+                (Some(selected), [_]) if selected == identity => None,
+                (Some(hook), [value])
+                    if self
+                        .type_info
+                        .declarations
+                        .newtype_construction
+                        .get(identity)
+                        .and_then(|facts| facts.checked_constructor_identity.as_ref())
+                        == Some(hook) =>
+                {
+                    Some(self.checked_newtype_hook(
+                        name,
+                        identity,
+                        hook.clone(),
+                        value.clone(),
+                        ty.clone(),
+                        scope,
+                        span,
+                        out,
+                    ))
+                }
+                _ => Some(self.unsupported_operand(
+                    "generic newtype without its checked construction".into(),
+                    scope,
+                    span,
+                    out,
+                )),
+            };
+        }
         if self.newtype_implementation.as_ref() == Some(identity) {
             return None;
         }
@@ -45,11 +83,11 @@ impl BodyBuilder<'_, '_> {
                 out,
             ));
         };
-        if operands.len() != 1 || !facts.type_params.is_empty() {
+        let [operand] = operands else {
             return Some(self.unsupported_operand("checked-newtype constructor profile".into(), scope, span, out));
-        }
+        };
         let hook = hook.clone();
-        Some(self.checked_newtype_hook(name, identity, hook, operands[0].clone(), ty.clone(), scope, span, out))
+        Some(self.checked_newtype_hook(name, identity, hook, operand.clone(), ty.clone(), scope, span, out))
     }
 
     /// Invoke exactly the hook selected by checking, then extract its Result with the admitted validation-failure
@@ -137,7 +175,7 @@ impl BodyBuilder<'_, '_> {
             }
             (
                 direct_call_id,
-                super::bodies::close_self_type(self.checked_type(&binding.return_type), ty),
+                self.checked_newtype_hook_result(&binding.return_type, ty),
             )
         } else if let Some(returned) = self.published_callable_return(&identity) {
             (None, returned.clone())
@@ -169,5 +207,29 @@ impl BodyBuilder<'_, '_> {
             false,
             out,
         )
+    }
+
+    /// Retain the checked Result channels, reusing the call's already applied owner for the canonical success slot.
+    fn checked_newtype_hook_result(&self, returned: &crate::symbols::ResolvedType, owner: &IncanType) -> IncanType {
+        let returned = super::bodies::close_self_type(self.checked_type(returned), owner);
+        if let IncanType::Generic { base, args } = owner
+            && let Some(
+                [
+                    IncanType::Generic {
+                        base: declared,
+                        args: parameters,
+                    },
+                    error,
+                ],
+            ) = returned.collection_arguments(CollectionTypeId::Result)
+            && declared == base
+            && parameters.len() == args.len()
+        {
+            return IncanType::Generic {
+                base: incan_lang::lang::types::collections::as_str(CollectionTypeId::Result).to_owned(),
+                args: vec![owner.clone(), error.clone()],
+            };
+        }
+        returned
     }
 }

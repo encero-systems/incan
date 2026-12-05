@@ -1,0 +1,13 @@
+# behavior: A path Loaf's newtype holds a closed generic newtype with its payload and source Debug name (#3909)
+# expect-stdout:
+#   constructed
+
+from pub::wrappers import Inner, Wrapper
+
+
+def main() -> None:
+    wrapped = Wrapper(Inner[int](7))
+    inner = wrapped.0
+    assert inner.0 == 7
+    assert f"{inner:?}" == "Inner(7)"
+    println("constructed")

@@ -161,9 +161,9 @@ impl CheckedUnit<'_> {
         // Checking freed its analysis and the session; return those pages before lowering allocates its contexts.
         incan_platform::release_free_heap();
         self.timing.mark("checked_heap_released");
-        let mut surface = prepare_native_executable_surface(program)?;
-        let linked_static_exports = surface.as_mut().map_or_else(Arc::default, |surface| {
-            Arc::new(std::mem::take(&mut surface.linked_statics))
+        let mut fragments = prepare_native_executable_surface(program)?;
+        let linked_static_exports = fragments.as_mut().map_or_else(Arc::default, |surface| {
+            Arc::new(std::mem::take(&mut surface.fragments.linked_statics))
         });
         let mut published_unions = Vec::new();
         let mut runtime_records = RuntimePlanRecords::read(self.dependencies.plan_products());
@@ -185,6 +185,17 @@ impl CheckedUnit<'_> {
             &mut runtime_records,
             &mut plan_admissions,
         )?;
+        let surface = fragments
+            .zip(program.manifest.as_ref())
+            .map(|(surface, manifest)| {
+                surface
+                    .encode(manifest, true, |identity| {
+                        let name = incan_semantics_core::encode_incan_symbol_identity(identity);
+                        plan.exports.iter().any(|export| export.name == name)
+                    })
+                    .map_err(|error| error.to_string())
+            })
+            .transpose()?;
         self.timing.mark("plan_lowered");
         let tests = crate::test_unit::report(&program.tests, &plan.tests)?;
         if let (Some(products), Some(report)) = (

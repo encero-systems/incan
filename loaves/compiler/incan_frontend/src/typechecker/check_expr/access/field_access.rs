@@ -92,7 +92,9 @@ impl TypeChecker {
                 return None;
             }
             TypeInfo::Newtype(nt) if field == conventions::NEWTYPE_TUPLE_FIELD => {
-                let underlying = nt.underlying.clone();
+                let arguments = type_args.unwrap_or_default();
+                let bindings = type_param_subst_map(&nt.type_params, arguments);
+                let underlying = substitute_resolved_type(&nt.underlying, &bindings);
                 // The wrapped slot belongs to the newtype's declaration, including one a library returned without
                 // the consumer importing it. A checked carrier key retains that same owner even though it is not a
                 // source symbol-table binding.
@@ -104,6 +106,7 @@ impl TypeChecker {
                     .cloned()
                     .or_else(|| self.checked_nominal_type_identities().get(type_name).cloned());
                 if let Some(owner) = owner {
+                    self.retain_declared_nominal_field(span, &nt.underlying.clone(), &bindings, Some(&owner));
                     self.type_info.record_resolved_identity(span, owner);
                 }
                 return Some(self.explicit_ownership_value_type(&underlying).unwrap_or(underlying));

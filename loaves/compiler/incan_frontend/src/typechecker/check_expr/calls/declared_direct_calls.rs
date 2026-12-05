@@ -78,7 +78,9 @@ impl TypeChecker {
             call.expected_return_ty,
         );
         let explicit_constructor_context = self.explicit_constructor_type_context(name, type_info, type_args, span);
-        if let Some((_, type_bindings)) = &explicit_constructor_context {
+        if !matches!(type_info, TypeInfo::Newtype(_))
+            && let Some((_, type_bindings)) = &explicit_constructor_context
+        {
             self.refuse_unsatisfied_nominal_type_arguments(
                 name,
                 type_bindings,
@@ -101,15 +103,14 @@ impl TypeChecker {
                 .push(errors::validate_derive_disallows_raw_construction(name, span));
             return ResolvedType::Unknown;
         }
-        if matches!(type_info, TypeInfo::Newtype(_)) {
+        if let TypeInfo::Newtype(newtype) = type_info {
             self.record_direct_callee_identity(name, callee.span);
             self.record_expr_type(callee.span, ResolvedType::Named(name.to_owned()));
             self.type_info
                 .expressions
                 .ident_kinds
                 .insert(callee.span, IdentKind::TypeName);
-            let constructor_ty = self.check_constructor(name, args, span);
-            return contextual_constructor_ty.unwrap_or(constructor_ty);
+            return self.check_newtype_constructor_call(name, name, newtype, call.selected(), constructor_context);
         }
         let ctor_fields = match type_info {
             TypeInfo::Model(info) => Some((info.fields.clone(), info.field_order.clone())),

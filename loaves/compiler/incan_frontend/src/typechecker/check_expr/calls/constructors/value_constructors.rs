@@ -1,10 +1,11 @@
 //! Value-enum calls, constructor result types and contexts, constructor checking, and type constructor hooks.
 
 use super::{
-    CallArg, CallableParam, ConstructorFieldBinding, Expr, FieldInfo, ParamKind, ResolvedType, Span, Spanned,
-    SurfaceTypeId, SymbolKind, TYPE_CONSTRUCTOR_HOOK, Type, TypeArgumentOrigin, TypeChecker, TypeInfo, ValueEnumInfo,
-    errors, option_ty, surface_types, type_param_subst_map_call_site,
+    CallArg, CallableParam, ConstructorFieldBinding, Expr, FieldInfo, ParamKind, ResolvedCallSite, ResolvedType, Span,
+    Spanned, SurfaceTypeId, SymbolKind, TYPE_CONSTRUCTOR_HOOK, Type, TypeArgumentOrigin, TypeChecker, TypeInfo,
+    ValueEnumInfo, errors, option_ty, substitute_resolved_type, surface_types, type_param_subst_map_call_site,
 };
+use std::collections::HashMap;
 
 impl TypeChecker {
     /// Return whether a call target names an enum type.
@@ -247,7 +248,19 @@ impl TypeChecker {
             Some(SymbolKind::Type(_)) => {
                 self.record_direct_callee_identity(name, span);
                 if let Some(TypeInfo::Newtype(newtype)) = self.lookup_type_info(name).cloned() {
-                    return self.check_newtype_constructor_call(name, name, &newtype, args, span);
+                    return self.check_newtype_constructor_call(
+                        name,
+                        name,
+                        &newtype,
+                        ResolvedCallSite {
+                            callee_span: None,
+                            type_args: &[],
+                            args,
+                            span,
+                            expected_return_ty: None,
+                        },
+                        None,
+                    );
                 }
                 let ctor_fields: Option<(std::collections::HashMap<String, FieldInfo>, Vec<String>)> =
                     self.lookup_type_info(name).and_then(|info| match info {
@@ -285,37 +298,81 @@ impl TypeChecker {
         display_name: &str,
         type_name: &str,
         newtype: &crate::symbols::NewtypeInfo,
-        args: &[CallArg],
-        span: Span,
+        call: ResolvedCallSite<'_>,
+        context: Option<(ResolvedType, HashMap<String, ResolvedType>)>,
     ) -> ResolvedType {
+        let ResolvedCallSite {
+            callee_span,
+            type_args,
+            args,
+            span,
+            ..
+        } = call;
         let [CallArg::Positional(value)] = args else {
             self.check_call_args(args);
             self.errors.push(errors::newtype_constructor_shape(display_name, span));
-            return self.constructor_result_type(type_name);
+            return ResolvedType::Unknown;
         };
-        let errors_before_payload = self.errors.len();
+        let mut bindings = context.map(|(_, bindings)| bindings).unwrap_or_default();
+        let parameters = &newtype.type_params;
         let expected = self
             .explicit_ownership_value_type(&newtype.underlying)
             .unwrap_or_else(|| newtype.underlying.clone());
-        let value_ty = self.check_expr_with_expected(value, Some(&expected));
-        if !self.types_compatible(&value_ty, &expected) {
+        let contextual = substitute_resolved_type(&expected, &bindings);
+        let first_error = self.errors.len();
+        let value_ty = self.check_expr_with_expected(value, Some(&contextual));
+        if self.errors.len() != first_error {
+            return ResolvedType::Unknown;
+        }
+        let actual = if parameters.is_empty() {
+            &value_ty
+        } else {
+            self.body_ir_checked_value_type(value.span).unwrap_or(&value_ty)
+        };
+        if parameters.iter().any(|name| !bindings.contains_key(name)) {
+            let template = self.rust_inference_type(&expected, parameters);
+            let argument = self.rust_inference_type(actual, &self.native_call_type_parameters());
+            if bindings.is_empty() {
+                self.infer_type_param_bindings(&template, &argument, &mut bindings);
+            } else {
+                let mut inferred = HashMap::new();
+                self.infer_type_param_bindings(&template, &argument, &mut inferred);
+                for (name, ty) in inferred {
+                    bindings.entry(name).or_insert(ty);
+                }
+            }
+        }
+        let closed_payload = substitute_resolved_type(&expected, &bindings);
+        if !self.types_compatible(actual, &closed_payload) {
             self.errors.push(errors::type_mismatch(
-                &self.diagnostic_type(&expected),
-                &self.diagnostic_type(&value_ty),
+                &self.diagnostic_type(&closed_payload),
+                &self.diagnostic_type(actual),
                 value.span,
             ));
+            return ResolvedType::Unknown;
         }
-        let mut type_bindings = std::collections::HashMap::new();
-        self.infer_type_param_bindings(&newtype.underlying, &value_ty, &mut type_bindings);
+        let mut arguments = Vec::with_capacity(parameters.len());
+        for parameter in parameters {
+            let Some(argument) = bindings.get(parameter).filter(|ty| self.factory_type_is_bound(ty)) else {
+                self.errors.push(errors::type_param_not_determined(
+                    display_name,
+                    parameter,
+                    "payload",
+                    span,
+                ));
+                return ResolvedType::Unknown;
+            };
+            arguments.push(argument.clone());
+        }
         self.refuse_unsatisfied_nominal_type_arguments(
             type_name,
-            &type_bindings,
-            TypeArgumentOrigin::Inferred,
-            &[],
+            &bindings,
+            Self::type_argument_origin(type_args),
+            type_args,
             span,
         );
-        if self.errors.len() == errors_before_payload {
-            self.retain_body_ir_newtype_payload(type_name, newtype, value, &type_bindings, span);
+        if self.errors.len() != first_error {
+            return ResolvedType::Unknown;
         }
         self.type_info.record_constructor_field_binding(
             span,
@@ -325,7 +382,45 @@ impl TypeChecker {
                 field_count: 1,
             },
         );
-        self.constructor_result_type(type_name)
+        if arguments.is_empty() {
+            return ResolvedType::Named(type_name.to_owned());
+        }
+        self.record_generic_newtype_constructor(span, callee_span, newtype);
+        let result = ResolvedType::Generic(type_name.to_owned(), arguments);
+        self.type_info
+            .calls
+            .body_ir_constructor_types
+            .insert(span, result.clone());
+        result
+    }
+
+    /// Record the raw owner or validation method at the accepting use, including raw construction inside methods.
+    fn record_generic_newtype_constructor(
+        &mut self,
+        span: Span,
+        callee_span: Option<Span>,
+        newtype: &crate::symbols::NewtypeInfo,
+    ) {
+        let Some(owner) = self
+            .type_info
+            .resolved_identity(span)
+            .or_else(|| self.type_info.resolved_identity(callee_span?))
+        else {
+            return;
+        };
+        let own_method = self
+            .current_method_owner
+            .as_deref()
+            .and_then(|name| self.symbols.module_type_identity(name))
+            == Some(owner);
+        let hook = (!own_method)
+            .then(|| self.validated_newtype_ctor(owner, newtype))
+            .flatten()
+            .and_then(|name| newtype.methods.get(&name)?.identity.as_ref());
+        self.type_info
+            .calls
+            .body_ir_generic_newtype_constructors
+            .insert(span, hook.unwrap_or(owner).clone());
     }
 
     /// Check ValidationError's single message and optional code without admitting unknown names or unpacking.

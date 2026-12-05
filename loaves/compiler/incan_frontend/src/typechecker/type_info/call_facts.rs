@@ -171,6 +171,8 @@ pub struct CallArtifacts {
     /// so it satisfies a `Display` bound. The value is the `message()` call the checker resolved on the type, which
     /// lowering makes the body of the Rust `Display` it gives the type.
     pub error_message_display_types: HashMap<String, ErrorMessageDisplay>,
+    /// The accepting generic newtype construction's raw owner or canonical validation method.
+    pub body_ir_generic_newtype_constructors: HashMap<crate::ast::Span, CanonicalSymbolId>,
 }
 
 /// The `message()` call one displayed `Error` adopter renders through (#1778).

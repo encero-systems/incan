@@ -63,7 +63,7 @@ const PROTOCOL_ARTIFACT_SCHEMA: &[ArtifactFieldSchema] = &[
     },
 ];
 
-const GENERATOR_SHA256: &str = "67535beca70148e80c84678fe61463022b10495f22a9794f19d7fb8e492664d8";
+const GENERATOR_SHA256: &str = "5d3272650ef85ee83df173aa9fd25614c00d0acc9c7eac908d301b59375c05fd";
 
 /// Project the span-keyed protocol-artifact collections into their `artifact-protocol` rows; legacy, derived and
 /// refused fields are not part of this codec.

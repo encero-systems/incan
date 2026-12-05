@@ -1,0 +1,18 @@
+# behavior: A static method infers both newtype owner arguments from one generic input (#3915)
+# expect-stdout:
+#   constructed
+
+model Pair[T, U]:
+    pub first: T
+    pub second: U
+
+
+type Wrapper[T, U] = newtype Pair[T, U]:
+    @staticmethod
+    pub def raw(value: Pair[T, U]) -> Self:
+        return Wrapper[T, U](value)
+
+
+def main() -> None:
+    _wrapped = Wrapper.raw(Pair[int, str](first=7, second="seven"))
+    println("constructed")

@@ -35,7 +35,6 @@ struct NativeBodyFacts {
     assignments: HashMap<crate::ast::Span, ResolvedType>,
     static_receivers: HashMap<crate::ast::Span, ResolvedType>,
     parameters: HashMap<crate::ast::Span, Vec<CallableParam>>,
-    field_owners: HashMap<crate::ast::Span, CanonicalSymbolId>,
     guards: Vec<NativeFactGuard>,
 }
 
@@ -136,13 +135,6 @@ impl NativeNewtypeFacts {
             .parameters
             .get(&span)
             .map(Vec::as_slice)
-    }
-
-    /// Authorize only tuple slot zero of the canonical raw newtype whose payload type was retained.
-    pub(crate) fn field_owner(&self, span: Span, info: &TypeCheckInfo) -> Option<&CanonicalSymbolId> {
-        self.valid_body(span, info, |body, key| body.field_owners.contains_key(&key))?
-            .field_owners
-            .get(&span)
     }
 
     /// A damaged supporting fact invalidates every refinement for the body, including its earlier reads.

@@ -272,6 +272,7 @@ pub(crate) struct CallSiteFacts {
     callable_params: Option<Vec<CallableParam>>,
     monomorph_type_args: Option<Vec<ResolvedType>>,
     body_ir_constructor_type: Option<ResolvedType>,
+    body_ir_generic_newtype_constructor: Option<CanonicalSymbolId>,
     body_ir_call_type_arguments: Option<Vec<ResolvedType>>,
     body_ir_call_result_type: Option<ResolvedType>,
     body_ir_factory_owner_type: Option<ResolvedType>,

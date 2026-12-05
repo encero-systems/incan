@@ -3,11 +3,13 @@
 
 use crate::ast_build::{
     RUST_CLONE_SYMBOL, RUST_FMT_DEBUG_SYMBOL, block, expression, expression_statement, global_path, ident, inherited,
-    path_ty, self_value, trait_bound,
+    local, path_ty, self_value, trait_bound,
 };
 use crate::declarations;
 use crate::plan::{GenericLayoutType, GenericModelDeclaration};
+use incan_lang::lang::conventions::NEWTYPE_TUPLE_FIELD;
 use incan_lang::lang::derives::{self, DeriveId};
+use incan_mir_plan_native::GenericLayoutField;
 use rustc_ast as ast;
 use rustc_middle::ty::{self, Ty, TyCtxt};
 use rustc_span::{Ident, Span, Symbol, kw, respan};
@@ -24,6 +26,11 @@ pub(crate) fn items(
     generator: &ast::attr::AttrIdGenerator,
     span: Span,
 ) -> Vec<Box<ast::Item>> {
+    if let [field] = model.fields.as_slice()
+        && field.name == NEWTYPE_TUPLE_FIELD
+    {
+        return tuple_items(model, field, generator, span);
+    }
     let mut fields: ThinVec<_> = model
         .fields
         .iter()
@@ -44,7 +51,7 @@ pub(crate) fn items(
         .derives
         .iter()
         .any(|derive| matches!(derive.as_str(), "serde::Serialize" | "serde::Deserialize"))
-        .then(|| generic_model_tokens(model, &marker, &marker_ty, span));
+        .then(|| generic_model_tokens(model, Some((&marker, &marker_ty)), span));
     fields.push(field_definition(&marker, marker_ty, false, span));
     let mut declaration = declarations::item(
         ast::ItemKind::Struct(
@@ -103,13 +110,81 @@ pub(crate) fn items(
     items
 }
 
+/// Inject the checked one-field tuple under the exact item path the native plan and linked consumers resolve.
+/// The tuple's Debug and serde keep the source name independently of that path.
+fn tuple_items(
+    model: &GenericModelDeclaration,
+    field: &GenericLayoutField,
+    generator: &ast::attr::AttrIdGenerator,
+    span: Span,
+) -> Vec<Box<ast::Item>> {
+    let mut field = field_definition(&field.name, layout_type(&field.ty, span), field.public, span);
+    field.ident = None;
+    let mut declaration = declarations::item(
+        ast::ItemKind::Struct(
+            ident(&model.name, span),
+            parameters_of(model, None, span),
+            ast::VariantData::Tuple(thin_vec![field], ast::DUMMY_NODE_ID),
+        ),
+        span,
+    );
+    if model
+        .derives
+        .iter()
+        .any(|derive| matches!(derive.as_str(), "serde::Serialize" | "serde::Deserialize"))
+    {
+        declaration.tokens = Some(generic_model_tokens(model, None, span));
+    }
+    let mut items = Vec::new();
+    for derive in &model.derives {
+        match derives::from_str(derive) {
+            Some(DeriveId::Debug) => items.push(tuple_debug(model, span)),
+            Some(DeriveId::Display) => items.push(crate::derived_display::implementation(
+                applied_type(&model.name, &model.parameters, span),
+                parameters_of(model, Some(&["core", "fmt", RUST_FMT_DEBUG_SYMBOL]), span),
+                span,
+            )),
+            _ => declaration
+                .attrs
+                .push(declarations::derive_attribute(generator, derive, span)),
+        }
+    }
+    std::iter::once(declaration).chain(items).collect()
+}
+
+/// Render the single payload with ordinary Rust tuple Debug punctuation and the checked source type name.
+fn tuple_debug(model: &GenericModelDeclaration, span: Span) -> Box<ast::Item> {
+    let payload = expression(
+        ast::ExprKind::Field(self_value(span), ident(NEWTYPE_TUPLE_FIELD, span)),
+        span,
+    );
+    let payload = expression(
+        ast::ExprKind::AddrOf(ast::BorrowKind::Ref, ast::Mutability::Not, payload),
+        span,
+    );
+    let tuple = method_call(
+        local("formatter", span),
+        "debug_tuple",
+        thin_vec![text(&model.source_name, span)],
+        span,
+    );
+    let field = method_call(tuple, "field", thin_vec![payload], span);
+    let result = method_call(field, "finish", ThinVec::new(), span);
+    let body = block(thin_vec![expression_statement(result, span)], span);
+    trait_impl(
+        model,
+        &["core", "fmt", RUST_FMT_DEBUG_SYMBOL],
+        trait_method("fmt", crate::union_debug::fmt_signature(span), body, span),
+        span,
+    )
+}
+
 /// Supply procedural derives with the same generic binders and field types as the injected ADT. Serde sees only
 /// authored fields: the compiler's zero-sized marker is skipped, and diagnostic struct names retain their source
 /// spelling.
 fn generic_model_tokens(
     model: &GenericModelDeclaration,
-    marker: &str,
-    marker_ty: &ast::Ty,
+    marker: Option<(&str, &ast::Ty)>,
     span: Span,
 ) -> ast::tokenstream::LazyAttrTokenStream {
     use ast::token::{Delimiter, Token, TokenKind};
@@ -120,16 +195,20 @@ fn generic_model_tokens(
         if field.public {
             fields.push(declarations::keyword_token("pub", span));
         }
-        fields.push(declarations::name_token(&field.name, span));
-        fields.push(punctuation(TokenKind::Colon));
+        if marker.is_some() {
+            fields.push(declarations::name_token(&field.name, span));
+            fields.push(punctuation(TokenKind::Colon));
+        }
         fields.extend(declarations::type_tokens(&layout_type(&field.ty, span)));
         fields.push(punctuation(TokenKind::Comma));
     }
-    fields.extend(serde_skip_tokens(span));
-    fields.push(declarations::name_token(marker, span));
-    fields.push(punctuation(TokenKind::Colon));
-    fields.extend(declarations::type_tokens(marker_ty));
-    fields.push(punctuation(TokenKind::Comma));
+    if let Some((name, ty)) = marker {
+        fields.extend(serde_skip_tokens(span));
+        fields.push(declarations::name_token(name, span));
+        fields.push(punctuation(TokenKind::Colon));
+        fields.extend(declarations::type_tokens(ty));
+        fields.push(punctuation(TokenKind::Comma));
+    }
     let mut tokens = Vec::new();
     if model.source_name != model.name {
         tokens.extend(declarations::serde_rename_tokens(&model.source_name, span));
@@ -146,9 +225,16 @@ fn generic_model_tokens(
     tokens.push(AttrTokenTree::Delimited(
         DelimSpan::from_single(span),
         DelimSpacing::new(Spacing::Alone, Spacing::Alone),
-        Delimiter::Brace,
+        if marker.is_some() {
+            Delimiter::Brace
+        } else {
+            Delimiter::Parenthesis
+        },
         AttrTokenStream::new(fields),
     ));
+    if marker.is_none() {
+        tokens.push(punctuation(TokenKind::Semi));
+    }
     LazyAttrTokenStream::new_direct(AttrTokenStream::new(tokens))
 }
 

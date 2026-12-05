@@ -30,7 +30,7 @@ pub fn build_surface(
 }
 
 /// The frontend normalization boundary that describes a declaration as the linked planner will see it.
-pub type LinkedLayoutProducer = fn(&mut ExecutableDeclaration) -> Option<(String, String)>;
+pub type LinkedLayoutProducer<'a> = &'a dyn Fn(&mut ExecutableDeclaration) -> Option<(String, String)>;
 
 /// The encoded executable surface and the native bindings the same Loaf must emit for its linked statics.
 pub struct PreparedSurface {
@@ -38,6 +38,38 @@ pub struct PreparedSurface {
     pub bytes: Vec<u8>,
     /// One native binding per selected static or decorated replacement, in canonical order.
     pub linked_statics: BTreeMap<CanonicalSymbolId, crate::body_ir::LinkedStaticAccessors>,
+}
+
+/// One checked executable surface before its producer's native plan has selected its compiled layouts.
+pub struct SurfaceFragments {
+    admitted: BTreeMap<CanonicalSymbolId, AdmittedDeclaration>,
+    declarations: BTreeMap<CanonicalSymbolId, DeclarationCoverage>,
+    /// The statics the plan must define before the fragments may be published.
+    pub linked_statics: BTreeMap<CanonicalSymbolId, crate::body_ir::LinkedStaticAccessors>,
+}
+
+impl SurfaceFragments {
+    /// Encode checked fragments once, attaching identities of layouts the native plan actually publishes.
+    pub fn encode(
+        self,
+        library: &str,
+        package_version: &str,
+        public: &BTreeSet<CanonicalSymbolId>,
+        linked_layout: Option<LinkedLayoutProducer<'_>>,
+    ) -> Result<PreparedSurface, ExecutableRepresentationError> {
+        let bytes = encode_surface(
+            library,
+            package_version,
+            public,
+            self.admitted,
+            self.declarations,
+            linked_layout,
+        )?;
+        Ok(PreparedSurface {
+            bytes,
+            linked_statics: self.linked_statics,
+        })
+    }
 }
 
 /// Prepare one producer surface. Source-only interfaces cannot promise native storage and keep the original
@@ -50,8 +82,24 @@ pub fn prepare_surface(
     public: &BTreeSet<CanonicalSymbolId>,
     unrepresentable: &BTreeSet<CanonicalSymbolId>,
     native_storage: bool,
-    linked_layout: Option<LinkedLayoutProducer>,
+    linked_layout: Option<LinkedLayoutProducer<'_>>,
 ) -> Result<PreparedSurface, ExecutableRepresentationError> {
+    prepare_surface_fragments(modules, library, public, unrepresentable, native_storage)?.encode(
+        library,
+        package_version,
+        public,
+        linked_layout,
+    )
+}
+
+/// Prepare the checked declaration closure and static contracts without assuming which layouts the plan will emit.
+pub fn prepare_surface_fragments(
+    modules: &[BodyIrModule],
+    library: &str,
+    public: &BTreeSet<CanonicalSymbolId>,
+    unrepresentable: &BTreeSet<CanonicalSymbolId>,
+    native_storage: bool,
+) -> Result<SurfaceFragments, ExecutableRepresentationError> {
     let candidates = checked_candidates(modules, library, public);
     let mut declarations = uncovered_owned_declarations(library, &candidates);
     let mut admitted = project_declarations(modules, library, &candidates, unrepresentable, &mut declarations)?;
@@ -78,8 +126,11 @@ pub fn prepare_surface(
             linked_statics.insert(identity.clone(), links);
         }
     }
-    let bytes = encode_surface(library, package_version, public, admitted, declarations, linked_layout)?;
-    Ok(PreparedSurface { bytes, linked_statics })
+    Ok(SurfaceFragments {
+        admitted,
+        declarations,
+        linked_statics,
+    })
 }
 
 /// Collect actual checked declarations and their members; eligibility never adds an importable export.
@@ -677,7 +728,7 @@ pub(super) fn encode_surface(
     public: &BTreeSet<CanonicalSymbolId>,
     admitted: BTreeMap<CanonicalSymbolId, AdmittedDeclaration>,
     mut declarations: BTreeMap<CanonicalSymbolId, DeclarationCoverage>,
-    linked_layout: Option<LinkedLayoutProducer>,
+    linked_layout: Option<LinkedLayoutProducer<'_>>,
 ) -> Result<Vec<u8>, ExecutableRepresentationError> {
     // ---- Payloads: encode in canonical order across public and implementation declarations ----
     let mut payload = Vec::new();
