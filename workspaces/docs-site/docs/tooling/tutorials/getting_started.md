@@ -7,7 +7,7 @@ Create a small project, run its program, execute a test, and build a native exec
     <div><dt>Reader</dt><dd>First-time Incan evaluator</dd></div>
     <div><dt>Prerequisites</dt><dd>A matching Incan executable and toolchain archive</dd></div>
     <div><dt>Time</dt><dd>10–15 minutes after installation</dd></div>
-    <div><dt>Verified</dt><dd>Incan <code>0.6.0-dev.13</code></dd></div>
+    <div><dt>Verified</dt><dd>Incan <code>0.6.0-dev.14</code></dd></div>
     <div><dt>Status</dt><dd>Development-toolchain executable</dd></div>
     <div><dt>Outcome</dt><dd>A runnable, tested native project</dd></div>
     <div><dt>Artifacts</dt><dd>Manifest, source, test and debug executable</dd></div>
