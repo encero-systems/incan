@@ -5,11 +5,14 @@ use super::borrowed_plans::lowered;
 use super::{IncanPrimitiveType, IncanType, bir, checked_seed};
 
 /// A trait `Tag` and a model `Boxed` that adopts it for `int` and for `str` with two methods `label` of one signature,
-/// and a generic function whose bound names the instantiation it calls.
+/// an unrelated overload with the same name, and a generic function whose bound names the instantiation it calls.
 const TAGGED: &str = r#"trait Tag[T]:
     def label(self) -> str: ...
 
 model Boxed with (Tag[int], Tag[str]):
+    def label(self, marker: bool) -> str:
+        return "ordinary"
+
     def label(self) -> str:
         return "int"
 

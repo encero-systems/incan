@@ -1,0 +1,30 @@
+# behavior: a trait default can match an optional value whose adopter selects an imported Rust payload (#3913)
+# expect-stdout:
+#   false
+
+from rust::std::sync import Mutex
+
+
+trait Source[T]:
+    """A value with an optional payload."""
+
+    def get(self) -> Option[T]: ...
+
+    def available(self) -> bool:
+        """Check whether the optional payload exists."""
+        match self.get():
+            Some(_) => return true
+            None => return false
+
+
+class Empty with Source[Mutex[int]]:
+    """A source that supplies no mutex."""
+
+    def get(self) -> Option[Mutex[int]]:
+        """Return the absent native payload."""
+        return None
+
+
+def main() -> None:
+    """Run the default with the checked native type argument."""
+    println(Empty().available())

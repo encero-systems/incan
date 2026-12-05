@@ -29,8 +29,8 @@ pub struct RustInteropArtifacts {
     /// Checked native argument adaptations, including dereference calls and owned payload storage constructors,
     /// keyed by argument expression span. Body IR emits these exact steps before the source call.
     pub argument_adjustments: HashMap<crate::ast::Span, Vec<RustCheckedCall>>,
-    /// Exact infallible rusttype edges selected from authored adapters and inspected native signatures.
-    /// Ordinary source boundaries select only a matching source/destination pair, never any edge on the owner.
+    /// Exact rusttype edges selected from authored adapters and inspected native signatures.
+    /// Only infallible edges participate in automatic source boundary conversion.
     pub(crate) declared_conversions: Vec<RustDeclaredConversion>,
     /// Authored rusttype edges whose complete adapter signatures passed declaration checking. Fallible edges remain
     /// declaration authority even though automatic native conversion currently consumes only infallible edges.
@@ -178,6 +178,10 @@ pub(crate) struct RustDeclaredConversion {
     pub(crate) destination: ResolvedType,
     /// The authored edge's span, used to admit only declarations whose complete native edges were checked.
     pub(crate) span: Span,
+    /// The authored method identity, when source calls can reach this adapter through the wrapper.
+    pub(crate) adapter: Option<CanonicalSymbolId>,
+    /// Whether this edge can be applied without an explicit method call.
+    pub(crate) infallible: bool,
     /// Inspected adapter signature and canonical callable identity.
     pub(crate) call: RustCheckedCall,
 }

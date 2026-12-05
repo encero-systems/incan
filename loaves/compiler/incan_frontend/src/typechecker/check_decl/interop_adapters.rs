@@ -57,6 +57,7 @@ impl TypeChecker {
             if let Some(method) = info.methods.get(name) {
                 candidates.push(InteropAdapterSig {
                     name: format!("{}.{}", nt.name, name),
+                    identity: method.identity.clone(),
                     receiver: method.receiver,
                     params: method.params.iter().map(|param| param.ty.clone()).collect(),
                     return_type: method.return_type.clone(),
@@ -86,6 +87,7 @@ impl TypeChecker {
                     let return_display = self.rust_display_for_owner_path(method.signature.return_type.as_str(), path);
                     candidates.push(InteropAdapterSig {
                         name: format!("rust::{}.{name}", path),
+                        identity: None,
                         receiver,
                         params,
                         return_type: self.resolved_type_from_rust_display(return_display.as_str()),
