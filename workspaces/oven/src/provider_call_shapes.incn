@@ -5,7 +5,6 @@ from std.fs import Path
 from std.hash import sha256
 from std.primitives.crumb.descriptions import Description
 from std.primitives.crumb.values import Value
-from pub::incan_platform.path_components import has_unnamed_component
 from pub::internal_models.checker_records import CHECKER_PROFILE, CheckedFamily, decode_owned_record
 from pub::internal_models.crumb_rows import ModelField, model_description, required_value
 from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, items, text, tuple_items
@@ -16,9 +15,8 @@ from publication import publish_binary
 from files import read_bytes
 
 pub const PROVIDER_CALL_SHAPES: str = "provider-call-shapes.crumb"
-pub const LIBRARY_CALL_SHAPES_PROFILE: str = "incan.library.checked-rust-call-shapes/2"
+pub const LIBRARY_CALL_SHAPES_PROFILE: str = "incan.library.checked-rust-call-shapes/3"
 const SHAPES_ROW: bytes = b"libcal\x00"
-const COVERED_MODULES: bytes = b"covers"
 # Where each part of one owner's call shapes sits in its encoded tuple.
 const OWNER_MODULE_PART: int = 0
 const OWNER_IDENTITY_PART: int = 1
@@ -34,16 +32,13 @@ pub def stage_provider_call_shapes(checked_output: Path, library: Path) -> Resul
     Stage the per-owner checked Rust calls and argument conversions for this library's Fact.
 
     The caller holds the Fact's claim and owns both directories. It supplies only the output of the compiler
-    invocation that completed the archive here. Modules with any unsupported owner may supply shape values,
-    but cannot authorize removing a shape. A checked module with no owners still certifies their absence.
+    invocation that completed the archive here. Each admitted owner must belong to a source that invocation checked.
     """
     sources = compiled_library_owner_sources(checked_output)?
     checked = read_compiled_body_outputs(checked_output)?
     if len(checked.namespaces) > 0:
         return Err("library call shapes cannot contain program namespaces")
 
-    incomplete = set([owner.module for owner in checked.fallbacks])
-    covered = sorted([module for module in sources if module not in incomplete])
     mut owners: list[Value] = []
     # The compiled row reader preserves canonical order by module and owner. The admitted Local fields are
     # already in canonical order; keeping the structural anchor retains which argument received the conversion.
@@ -63,7 +58,7 @@ pub def stage_provider_call_shapes(checked_output: Path, library: Path) -> Resul
                 ]))
         owners.append(owner_call_shape(owner.module, owner.identity, fields))
 
-    encoded = encode_call_shapes(owners, covered)?
+    encoded = encode_call_shapes(owners)?
     return publish_binary(library.joinpath(PROVIDER_CALL_SHAPES), encoded)
 
 
@@ -83,13 +78,6 @@ pub model OwnerCallShapes:
     pub fields: list[CallShapeField]
 
 
-pub model ProviderCallShapeMember:
-    """Checked shape values and project-relative modules whose complete census can retire old values."""
-
-    pub owners: list[OwnerCallShapes]
-    pub covered_modules: list[str]
-
-
 pub def provider_call_shapes_member(store: Path, fact: Fact) -> Result[Path, str]:
     """Name the call-shape member of a library whose exact selected Fact has already been verified."""
     if fact.kind == "library":
@@ -98,7 +86,7 @@ pub def provider_call_shapes_member(store: Path, fact: Fact) -> Result[Path, str
     return Err(f"selected provider Fact {fact.identity} has no checked call-shape member")
 
 
-pub def read_provider_call_shapes(path: Path, member: FactFile) -> Result[ProviderCallShapeMember, str]:
+pub def read_provider_call_shapes(path: Path, member: FactFile) -> Result[list[OwnerCallShapes], str]:
     """Decode one selected library member after its exact bytes match the admitted size and digest."""
     if member.path != PROVIDER_CALL_SHAPES:
         return Err("the selected library member is not a checked call-shape record")
@@ -108,12 +96,12 @@ pub def read_provider_call_shapes(path: Path, member: FactFile) -> Result[Provid
     return decode_provider_call_shapes(encoded)
 
 
-def decode_provider_call_shapes(encoded: bytes) -> Result[ProviderCallShapeMember, str]:
+def decode_provider_call_shapes(encoded: bytes) -> Result[list[OwnerCallShapes], str]:
     """Decode the checked shapes of a library member whose Fact has already been authenticated."""
-    row = decode_graph_row(encoded, SHAPES_ROW, call_shapes_description(), 2)?
+    row = decode_graph_row(encoded, SHAPES_ROW, call_shapes_description(), 1)?
     mut owners: list[OwnerCallShapes] = []
     mut previous_owner = ""
-    for value in items(row[1].value)?:
+    for value in items(row[0].value)?:
         columns = tuple_items(value, 3)?
         module = text(columns[OWNER_MODULE_PART])?
         identity = text(columns[OWNER_IDENTITY_PART])?
@@ -131,15 +119,7 @@ def decode_provider_call_shapes(encoded: bytes) -> Result[ProviderCallShapeMembe
             values = [text(item)? for item in items(parts[FIELD_VALUES_PART])?]
             fields.append(CallShapeField(node=node, selector=selector, values=values))
         owners.append(OwnerCallShapes(module=module, identity=identity, fields=fields))
-    mut covered: list[str] = []
-    mut previous_module = ""
-    for value in items(row[0].value)?:
-        module = text(value)?
-        if module <= previous_module or has_unnamed_component(module):
-            return Err("library call shape coverage is missing or out of canonical order")
-        previous_module = module
-        covered.append(module)
-    return Ok(ProviderCallShapeMember(owners=owners, covered_modules=covered))
+    return Ok(owners)
 
 
 pub def provider_call_shape_digest(owner: OwnerCallShapes) -> Result[bytes, str]:
@@ -149,7 +129,7 @@ pub def provider_call_shape_digest(owner: OwnerCallShapes) -> Result[bytes, str]
         for field in owner.fields
     ]
     value = owner_call_shape(owner.module, owner.identity, fields)
-    encoded = encode_call_shapes([value], [])?
+    encoded = encode_call_shapes([value])?
     return Ok(sha256.digest(encoded))
 
 
@@ -158,18 +138,16 @@ def owner_call_shape(module: str, identity: str, fields: list[Value]) -> Value:
     return Value.Tuple([Value.Text(module), Value.Text(identity), Value.List(fields)])
 
 
-def encode_call_shapes(owners: list[Value], covered_modules: list[str]) -> Result[bytes, str]:
-    """Seal the shape values and absence authority together under the selected library Fact."""
+def encode_call_shapes(owners: list[Value]) -> Result[bytes, str]:
+    """Seal the selected owners' checked shape values."""
     return encode_graph_row(SHAPES_ROW, call_shapes_description(), [
-        required_value(COVERED_MODULES, Value.List([Value.Text(module) for module in covered_modules])),
         required_value(b"owners", Value.List(owners)),
     ])
 
 
 def call_shapes_description() -> Description:
-    """Describe canonical owner values and the checked source paths that establish complete coverage."""
+    """Describe the canonical checked shape values for each owner."""
     return model_description(SHAPES_ROW, LIBRARY_CALL_SHAPES_PROFILE, [
-        ModelField(identity=COVERED_MODULES, name="covered_modules", storage="list<string>"),
         ModelField(
             identity=b"owners", name="owners", storage="list<tuple<string,string,list<tuple<string,string,list<string>>>>>",
         ),

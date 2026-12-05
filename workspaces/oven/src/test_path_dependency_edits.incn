@@ -10,16 +10,32 @@ from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
+from pub::incan_platform.store import keys_with_prefix
+from compiler_body_keys import IDENTITY_PROFILE
+from compiler_graph_records import decode_record_key
+from compiler_source_projection import SourceFamily
 from files import json_text, parse_json, read, read_bytes, write
 from lowering_record_fixtures import attempt_trace, command_proof, proof_count, stop_example_engine
 from scratch import scratch_directory
-from rust_argument_borrow_return_fixture import rechecked_application_owners, require_retained_dependency_reader
+from rust_argument_borrow_return_fixture import (
+    rechecked_application_owners, require_retained_dependency_reader, write_borrowing_provider,
+)
 from json_fields import required_text
-from pub::incan_platform.error_text import io_result
+from pub::incan_platform.error_text import io_result, store_result
+from store_path_conversion import snapshot
 
 const LIBRARY: str = "pub def greeting() -> str:\n    return \"from the library\"\n\n\npub def other() -> str:\n    return \"unchanged\"\n"
 # The program and its path dependency are members of one workspace, so the dependency's edits reach it.
 const WORKSPACE: str = "[workspace]\nmembers = [\"app\", \"lib\"]\n"
+# The Rust carrier in required_pin's signature leaves it without a portable source identity.
+const FALLBACK_IMPORT: str = "from rust::std::rc import Rc\n"
+const INCOMPLETE_CENSUS: str = """
+model Guard:
+    held: int
+
+def required_pin(pin: Option[Rc[Guard]]) -> Result[Rc[Guard], str]:
+    return Err("missing")
+"""
 
 
 model FixtureRun:
@@ -47,6 +63,76 @@ pub def test_a_moved_dependency_declaration_reaches_an_unchanged_program() -> Re
     text = json_text(edited.report)?
     assert proof_count(edited.report, "body_evaluations")? >= 1, text
     return stop_example_engine(binary, store)
+
+
+pub def test_a_provider_move_withdraws_the_old_call_shape_and_rechecks_its_reader() -> Result[None, str]:
+    """A moved Rust-backed owner leaves a captured module with a partial census and a live public re-export."""
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    warm = root.joinpath("warm-store")
+    fresh = root.joinpath("fresh-store")
+    mut result = verify_moved_provider_call_shape(binary, root, warm, fresh)
+    for store in [warm, fresh]:
+        if store.is_dir():
+            if let Err(reason) = stop_example_engine(binary, store):
+                if result.is_ok():
+                    result = Err(reason)
+    return result
+
+
+def verify_moved_provider_call_shape(binary: str, root: Path, warm: Path, fresh: Path) -> Result[None, str]:
+    """Check the old witness, the warm withdrawal and recheck, and the independently fresh result."""
+    provider = root.joinpath("provider")
+    app = root.joinpath("app")
+    write_borrowing_provider(provider)?
+    io_result(app.joinpath("src").mkdir(true, true))?
+    io_result(provider.joinpath("src/store").mkdir(true, true))?
+    write(root.joinpath("loaf.toml"), "[workspace]\nmembers = [\"app\", \"provider\"]\n")?
+    write(
+        app.joinpath("loaf.toml"),
+        "[project]\nname = \"shapeapp\"\nversion = \"0.1.0\"\n\n"
+        + "[project.scripts]\nmain = \"src/main.incn\"\n\n[dependencies]\nprovider = { path = \"../provider\" }\n",
+    )?
+    write(
+        app.joinpath("src/main.incn"),
+        "from pub::provider.store import value\n\ndef reader() -> int:\n    return value(\"hello\")\n\n"
+        + "def control() -> int:\n    return 7\n\ndef main() -> None:\n    println(f\"{reader()}; {control()}\")\n",
+    )?
+    lib = provider.joinpath("src/lib.incn")
+    owner = read(lib)?
+    store_module = provider.joinpath("src/store.incn")
+    write(lib, "pub from crate.store import value\n")?
+    write(store_module, FALLBACK_IMPORT + owner + INCOMPLETE_CENSUS)?
+
+    trace = attempt_trace(root, "provider-move")?
+    seeded = records_run(binary, app, warm, Some(trace))?
+    assert seeded.output == "8; 7\n", seeded.output
+    assert value_call_shape_modules(warm)? == ["store"], "the earlier provider did not publish the witness"
+
+    write(provider.joinpath("src/store/pending.incn"), owner.replace(" + 3", " + 4"))?
+    write(store_module, FALLBACK_IMPORT + "pub from crate.store.pending import value\n" + INCOMPLETE_CENSUS)?
+    edited = records_run(binary, app, warm, Some(trace))?
+    assert value_call_shape_modules(warm)? == ["store/pending"], "the moved owner's old witness stayed selected"
+    rechecked = rechecked_application_owners(
+        trace, edited.pid, "run", app, {"reader": "main", "control": "main", "main": "main"},
+    )?
+    assert "reader" in rechecked and "control" not in rechecked, f"moving the provider checked {rechecked}"
+    independent = records_run(binary, app, fresh)?
+    assert edited.output == independent.output and edited.output == "9; 7\n", edited.output
+    return Ok(None)
+
+
+def value_call_shape_modules(store: Path) -> Result[list[str], str]:
+    """Read the selected witness locations for the fixture's Rust-backed declaration."""
+    graph = store_result(snapshot(store))?
+    prefix = f"{SourceFamily.ProviderCallShape.value()}\t{IDENTITY_PROFILE}\tshapeapp\t"
+    mut modules: list[str] = []
+    for encoded in store_result(keys_with_prefix(graph, prefix))?:
+        key = decode_record_key(encoded)?
+        if key.facet == "provider" and "::value|" in key.identity:
+            modules.append(key.context)
+    return Ok(sorted(modules))
 
 
 pub def test_an_edit_after_a_dependency_declaration_leaves_its_reader_checked() -> Result[None, str]:
