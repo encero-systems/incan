@@ -269,6 +269,27 @@ fn assert_interfaces_replay_identically(first: &crate::ast::Program) -> Result<(
     Ok(())
 }
 
+/// An owned read of a static that cannot be copied produces a diagnostic at the read.
+#[test]
+fn static_value_copy_checks_the_read_boundary() -> Result<(), Box<dyn std::error::Error>> {
+    let source =
+        "static STREAM: Option[Generator[int]] = None\n\ndef stream() -> Option[Generator[int]]:\n    return STREAM\n";
+    let checked = program(source)?;
+    let mut checker = TypeChecker::default();
+    let errors = checker
+        .check_test_program(&checked)
+        .err()
+        .ok_or("accepted a static read without a copy")?;
+    let refusal = errors
+        .iter()
+        .find(|error| error.message.contains("cannot be copied"))
+        .ok_or_else(|| format!("{errors:?}"))?;
+    let start = source.rfind("STREAM").ok_or("the fixture must read its static")?;
+    assert_eq!(refusal.span, Span::new(start, start + "STREAM".len()));
+    assert!(refusal.message.contains("Generator"));
+    Ok(())
+}
+
 /// Prove that sealing an imported decorator receiver and its decorated declaration preserves the exact dependency
 /// layer needed by a downstream consumer.
 #[test]

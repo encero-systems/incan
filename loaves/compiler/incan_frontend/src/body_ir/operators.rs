@@ -207,8 +207,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             && matches!(string_helper_for_binop(op), Some(helper) if !matches!(helper, bir::HelperOp::StrConcat))
         {
             (
-                self.lower_text_comparison_operand(lhs, scope, out),
-                self.lower_text_comparison_operand(rhs, scope, out),
+                self.lower_text_comparison_operand(lhs, matches!(rhs.node, ast::Expr::Literal(_)), scope, out),
+                self.lower_text_comparison_operand(rhs, true, scope, out),
             )
         } else {
             (
@@ -230,19 +230,23 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         )
     }
 
-    /// Borrow local text for a non-consuming comparison while capturing global and projected values before later
-    /// effects. The read still decrements its ordinary countdown, but cannot mark the compared owner as transferred
-    /// along a short-circuit branch that falls through to another comparison.
+    /// Borrow local text and a static read with no later effect between the read and comparison. Other projected
+    /// values keep their evaluation-point snapshot. The comparison never transfers the compared owner.
     fn lower_text_comparison_operand(
         &mut self,
         expression: &ast::Spanned<ast::Expr>,
+        keep_static_place: bool,
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
         let mut value = self.lower_expr_to_operand(expression, scope, out);
         if let bir::Operand::Place(read) = &mut value
-            && read.place.global().is_none()
-            && read.place.projection.is_empty()
+            && (read.place.global().is_none() && read.place.projection.is_empty()
+                || keep_static_place
+                    && read
+                        .place
+                        .global()
+                        .is_some_and(|global| global.identity.kind == SemanticSourceTargetKind::Static))
         {
             self.retain_argument_borrow(read, false);
             return value;

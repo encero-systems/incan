@@ -1,0 +1,25 @@
+# behavior: Guarded static fields use the same ordering as their concrete carriers (#4006, #3980).
+# expect-stdout:
+#   true true false
+#   true true
+#   true true
+
+model State:
+    items: list[int] = [1, 2]
+    entry: tuple[int, str] = (1, "b")
+    option: Option[int] = Some(2)
+    title: str = "b"
+
+static STATE: State = State()
+
+def compare_list(values: list[int]) -> None:
+    """Compare the guarded vector in both operand positions against a lent slice."""
+    println(STATE.items < values, values > STATE.items, values <= STATE.items)
+
+def main() -> None:
+    """Compare fields directly with ordinary values of their checked carriers."""
+    compare_list([1, 3])
+    let entry = (1, "c")
+    println(STATE.entry < entry, entry > STATE.entry)
+    let option: Option[int] = Some(3)
+    println(STATE.option < option, STATE.title > "a")

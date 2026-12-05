@@ -2,7 +2,7 @@
 
 use incan_mir_plan_native::{
     Callee, CalleeKind, Function, Local, Operand, OperandKind, Parameter, Place, PlanType, Projection, RvalueKind,
-    SourceSpan, assign as plan_assign, place as plan_place,
+    SourceSpan, TerminatorKind, assign as plan_assign, place as plan_place,
 };
 use incan_semantics_core::IncanInputAccess;
 use incan_semantics_core::body_ir::{
@@ -454,10 +454,10 @@ fn lift_closure(
         let value = return_operand(&mut lifted, closure.result, span)?;
         finish_return(&mut lifted, value, span)?;
     }
-    // A generator expression's step lifted inside the closure, with its environment constructor, belongs to the
-    // enclosing plan too; any other function synthesized there keeps the nested-closure refusal.
+    // Guarded helpers operate on their receiver directly. They do not create or capture a nested closure environment.
+    let guard_methods = guarded_methods(&lifted);
     for function in std::mem::take(&mut lifted.synthesized) {
-        if !function.name.starts_with("__incan_generator_step_") {
+        if !function.name.starts_with("__incan_generator_step_") && !guard_methods.contains(&function.name) {
             return Err("unsupported Body IR closure nested in a closure".into());
         }
         synthesize(builder, function);
@@ -471,6 +471,24 @@ fn lift_closure(
         lifted.blocks,
         span.clone(),
     ))
+}
+
+/// Find the planned helpers selected as static operations by this closure or its synthesized functions.
+fn guarded_methods(lifted: &Builder) -> std::collections::BTreeSet<String> {
+    lifted
+        .blocks
+        .iter()
+        .chain(lifted.synthesized.iter().flat_map(|function| &function.blocks))
+        .filter_map(|block| {
+            let TerminatorKind::Call(callee, ..) = &block.terminator.kind else {
+                return None;
+            };
+            match &callee.kind {
+                CalleeKind::StaticMethod(_, method) | CalleeKind::LinkedStaticMethod(_, method) => Some(method.clone()),
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 /// Bind each closure parameter from its argument, after the captures; a defaulted one reads its supplied flag first.

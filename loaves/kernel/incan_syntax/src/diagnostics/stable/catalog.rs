@@ -953,6 +953,19 @@ pub(super) const EXPRESSION_WITHOUT_TYPE: DiagnosticCatalogEntry = DiagnosticCat
     docs_url: None,
 };
 
+pub(super) const STATIC_VALUE_CANNOT_BE_COPIED: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
+    code: "INCAN-T0140",
+    title: "Static read of a value that cannot be copied",
+    severity: "error",
+    phase: "typecheck",
+    summary: "An ordinary value read from a static needs an independent copy of the value.",
+    explanation: "Returning, binding or passing a static's field as an ordinary value needs a copy of that field. Checking refuses the read when its type cannot be copied.",
+    examples: &[],
+    common_causes: &["Returning a Rust value without Clone from a field of a static."],
+    fixes: &["Inspect the value in the static, or return, bind or pass a copyable part of it."],
+    docs_url: Some("https://encero-systems.github.io/incan/language/reference/static_storage/"),
+};
+
 pub(super) const CATALOG: &[DiagnosticCatalogEntry] = &[
     OWNERSHIP_BOUNDARY_UNPROVABLE,
     RESULT_SOURCE_INVALID,
@@ -969,6 +982,7 @@ pub(super) const CATALOG: &[DiagnosticCatalogEntry] = &[
     PRIVATE_CLASS_CONSTRUCTOR_FIELD,
     RUST_ITEM_WITHOUT_ADMITTED_FACTS,
     EXPRESSION_WITHOUT_TYPE,
+    STATIC_VALUE_CANNOT_BE_COPIED,
     PARSER_SYNTAX,
     BIDIRECTIONAL_CONTROL_IN_SOURCE,
     MALFORMED_UNICODE_SCALAR_ESCAPE,

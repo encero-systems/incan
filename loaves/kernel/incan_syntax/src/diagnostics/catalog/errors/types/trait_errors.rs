@@ -849,6 +849,17 @@ pub fn kept_dict_lookup_value_cannot_be_copied(value_type: &str, span: Span) -> 
     .with_note("`get` returns the stored value; a result that is returned, bound, passed on or changed is a copy of it")
 }
 
+/// Report a read that needs its own value from a static, when the stored type cannot be copied.
+pub fn static_value_cannot_be_copied(value_type: &str, span: Span) -> CompileError {
+    CompileError::type_error(
+        format!("This read needs its own `{value_type}`, and `{value_type}` cannot be copied"),
+        span,
+    )
+    .with_stable_code("INCAN-T0140")
+    .with_primary_label("this read needs an independent value")
+    .with_hint("Inspect the value in the static, or return, bind or pass a copyable part of it")
+}
+
 // -- Validate derive ---------------------------------------------------------
 
 /// Report a `@derive(Validate)` type that defines no `validate(self) -> Result[Self, E]` hook.
