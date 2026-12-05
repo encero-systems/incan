@@ -72,6 +72,19 @@ impl FormatWriter {
             .is_some_and(|output| output.contains('\n'))
     }
 
+    /// Return whether the text written since `checkpoint` ends the line `checkpoint` is in, holds no other line break,
+    /// and leaves that line within the configured target length.
+    pub fn output_since_is_one_fitting_line_end(&self, checkpoint: WriterCheckpoint) -> bool {
+        let Some(line_rest) = self
+            .output
+            .get(checkpoint.output_len..)
+            .and_then(|output| output.strip_suffix('\n'))
+        else {
+            return false;
+        };
+        !line_rest.contains('\n') && checkpoint.current_line_length + line_rest.len() <= self.config.line_length
+    }
+
     /// Return whether the current line is longer than the configured target length.
     pub fn line_length_exceeded(&self) -> bool {
         self.current_line_length > self.config.line_length

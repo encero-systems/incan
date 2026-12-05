@@ -103,13 +103,12 @@ impl<'a> Parser<'a> {
         )
     }
 
-    /// Parse one statement.
+    /// Parse one statement: a statement that opens a suite, or a simple statement.
     fn statement(&mut self) -> Result<Spanned<Statement>, CompileError> {
         let start = self.current_span().start;
 
-        let stmt = if self.check_keyword(KeywordId::Return) {
-            self.return_stmt()?
-        } else if self.check_keyword(KeywordId::If) {
+        // `return` and `assert` are read before vocab block keywords, so an imported vocab cannot claim them.
+        let stmt = if self.check_keyword(KeywordId::If) {
             self.if_stmt()?
         } else if self.check_keyword(KeywordId::Loop) {
             self.loop_stmt()?
@@ -119,31 +118,13 @@ impl<'a> Parser<'a> {
             self.for_stmt()?
         } else if self.starts_unsafe_block() {
             self.unsafe_stmt()?
-        } else if self.is_assert_statement_keyword() {
-            self.assert_stmt()?
-        } else if let Some(vocab_block) = self.try_vocab_block_statement()? {
+        } else if !self.check_keyword(KeywordId::Return)
+            && !self.is_assert_statement_keyword()
+            && let Some(vocab_block) = self.try_vocab_block_statement()?
+        {
             vocab_block
-        } else if let Some(surface_stmt) = self.try_surface_keyword_statement()? {
-            surface_stmt
-        } else if self.check_keyword(KeywordId::Break) {
-            self.break_stmt()?
-        } else if self.check_keyword(KeywordId::Continue) {
-            self.advance();
-            Statement::Continue
-        } else if self.check_keyword(KeywordId::Pass) {
-            self.advance();
-            Statement::Pass
-        } else if self.check_keyword(KeywordId::Static) {
-            return Err(errors::static_only_allowed_at_module_scope(self.current_span()));
-        } else if self.check(&TokenKind::Punctuation(PunctuationId::Ellipsis)) {
-            // ... is equivalent to pass (Python-style placeholder)
-            self.advance();
-            Statement::Pass
-        } else if self.check_keyword(KeywordId::Let) || self.check_keyword(KeywordId::Mut) {
-            self.assignment_stmt(TupleValueSpelling::BareOrParenthesized)?
         } else {
-            // Could be assignment or expression
-            self.assignment_or_expr_stmt()?
+            self.simple_statement()?
         };
 
         let end = self.tokens[self.pos.saturating_sub(1)].span.end;
@@ -151,39 +132,12 @@ impl<'a> Parser<'a> {
     }
 
     /// Parse a single inline statement (for use in inline case arms).
+    ///
+    /// An inline arm holds exactly the statements a block holds that do not open a suite: both read them through
+    /// [`Self::simple_statement`], so the set of inline statements has one definition.
     fn inline_statement(&mut self) -> Result<Spanned<Statement>, CompileError> {
         let start = self.current_span().start;
-
-        let stmt = if self.check_keyword(KeywordId::Return) {
-            self.advance();
-            let expr = if !self.check(&TokenKind::Newline)
-                && !self.check(&TokenKind::Keyword(KeywordId::Case))
-                && !self.check(&TokenKind::Dedent)
-            {
-                Some(self.expression()?)
-            } else {
-                None
-            };
-            Statement::Return(expr)
-        } else if self.check_keyword(KeywordId::Break) {
-            self.break_stmt()?
-        } else if self.check_keyword(KeywordId::Continue) {
-            self.advance();
-            Statement::Continue
-        } else if self.check_keyword(KeywordId::Pass) || self.check(&TokenKind::Punctuation(PunctuationId::Ellipsis)) {
-            self.advance();
-            Statement::Pass
-        } else if self.check_keyword(KeywordId::Static) {
-            return Err(errors::static_only_allowed_at_module_scope(self.current_span()));
-        } else if self.is_assert_statement_keyword() {
-            self.assert_stmt()?
-        } else if let Some(surface_stmt) = self.try_surface_keyword_statement()? {
-            surface_stmt
-        } else if self.check_keyword(KeywordId::Let) || self.check_keyword(KeywordId::Mut) {
-            self.assignment_stmt(TupleValueSpelling::BareOrParenthesized)?
-        } else {
-            self.assignment_or_expr_stmt()?
-        };
+        let stmt = self.simple_statement()?;
 
         let end = self.tokens[self.pos.saturating_sub(1)].span.end;
         Ok(Spanned::new(stmt, Span::new(start, end)))
