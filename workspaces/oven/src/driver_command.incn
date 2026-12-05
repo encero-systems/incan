@@ -8,12 +8,15 @@ from core_process import executable
 from c_interop_target import selected_abi_clang
 from codegen import DARWIN_UUID_SALT
 from request_directory import compiler_command
+from request_environment import rust_environment
 from toolchain import Toolchain
 
 
-pub def driver_command(toolchain: Toolchain) -> Result[Command, str]:
+pub def driver_command(toolchain: Toolchain, rust_request: bool = false) -> Result[Command, str]:
     """Bind the selected driver and SDK, removing shell-owned Rust bootstrap permissions."""
     mut command = compiler_command(toolchain.driver)?
+    if rust_request:
+        rust_environment(command)
     configure_sdk(command, toolchain.sysroot)?
     command.env("INCAN_GRAPH_PEER_READER", executable()?)
     command.env_remove("RUSTC_BOOTSTRAP")

@@ -1,0 +1,205 @@
+"""Decode the JSON captures saved before the build epoch moved to Crumb."""
+
+from std.json import JsonValue
+from files import parse_json
+from observation import FileMetadata
+from engine_capture import (
+    SELECTION_COMMAND_PART,
+    SELECTION_PROFILE_PART,
+    SELECTION_FEATURES_PART,
+    INPUT_PATH_PART,
+    INPUT_ROLE_PART,
+    INPUT_METADATA_PART,
+    INPUT_DIGEST_PART,
+    INPUT_SETTLED_PART,
+    LISTING_PATH_PART,
+    LISTING_METADATA_PART,
+    LISTING_SETTLED_PART,
+    LISTING_FILES_PART,
+    LISTING_DIRECTORIES_PART,
+    METADATA_DEVICE_PART,
+    METADATA_INODE_PART,
+    METADATA_SIZE_PART,
+    METADATA_MODE_PART,
+    METADATA_MODIFIED_PART,
+    METADATA_CHANGED_PART,
+    BuildEpoch,
+    CapturedInput,
+    CapturedListing,
+    Declarations,
+    InputPath,
+    InputSelection,
+    role_of,
+)
+
+const EPOCH_SCHEMA: str = "incan.engine.build-epoch/2"
+# Where each part of an epoch saved by earlier installations sits in its encoded array.
+const EPOCH_SCHEMA_PART: int = 0
+const EPOCH_ROOTS_PART: int = 1
+const EPOCH_SELECTION_PART: int = 2
+const EPOCH_INPUTS_PART: int = 3
+const EPOCH_ABSENT_PART: int = 4
+const EPOCH_LISTINGS_PART: int = 5
+const EPOCH_DECLARATIONS_PART: int = 6
+const EPOCH_ADMITTED_PART: int = 7
+# Where each part of what a manifest declares sits in the encoding of earlier installations.
+const DECLARED_MANIFEST_PART: int = 0
+const DECLARED_FILES_PART: int = 1
+const DECLARED_ROOTS_PART: int = 2
+const DECLARED_DEPENDENCIES_PART: int = 3
+
+
+pub def decoded_epoch(text: str) -> Result[BuildEpoch, str]:
+    """
+    An epoch from its encoding. Anything but a complete epoch of this schema is refused, so a damaged record is never
+    taken for an empty one.
+    """
+    parts = fields(parse_json(text)?, 8)?
+    if string_of(parts[EPOCH_SCHEMA_PART])? != EPOCH_SCHEMA:
+        return Err("not a build epoch of this schema")
+    selection = fields(parts[EPOCH_SELECTION_PART], 3)?
+    mut inputs: list[CapturedInput] = []
+    for value in elements(parts[EPOCH_INPUTS_PART])?:
+        inputs.append(decoded_input(value)?)
+    mut absent: list[InputPath] = []
+    for value in elements(parts[EPOCH_ABSENT_PART])?:
+        absent.append(decoded_path(value)?)
+    mut listings: list[CapturedListing] = []
+    for value in elements(parts[EPOCH_LISTINGS_PART])?:
+        listings.append(decoded_listing(value)?)
+    mut declarations: list[Declarations] = []
+    for value in elements(parts[EPOCH_DECLARATIONS_PART])?:
+        declarations.append(decoded_declarations(value)?)
+    return Ok(
+        BuildEpoch(
+            roots=strings_of(parts[EPOCH_ROOTS_PART])?,
+            selection=InputSelection(
+                command=string_of(selection[SELECTION_COMMAND_PART])?,
+                profile=string_of(selection[SELECTION_PROFILE_PART])?,
+                features=strings_of(selection[SELECTION_FEATURES_PART])?,
+            ),
+            inputs=inputs,
+            absent=absent,
+            listings=listings,
+            declarations=declarations,
+            admitted=strings_of(parts[EPOCH_ADMITTED_PART])?,
+        ),
+    )
+
+
+def decoded_input(value: JsonValue) -> Result[CapturedInput, str]:
+    """One captured input from its encoding."""
+    parts = fields(value, 5)?
+    return Ok(
+        CapturedInput(
+            path=string_of(parts[INPUT_PATH_PART])?,
+            role=role_of(string_of(parts[INPUT_ROLE_PART])?)?,
+            metadata=decoded_metadata(parts[INPUT_METADATA_PART])?,
+            digest=string_of(parts[INPUT_DIGEST_PART])?,
+            settled=bool_of(parts[INPUT_SETTLED_PART])?,
+        ),
+    )
+
+
+def decoded_declarations(value: JsonValue) -> Result[Declarations, str]:
+    """What one manifest declares, from its encoding."""
+    parts = fields(value, 4)?
+    mut files: list[InputPath] = []
+    for item in elements(parts[DECLARED_FILES_PART])?:
+        files.append(decoded_path(item)?)
+    mut source_root = ""
+    mut rust_source_root = ""
+    match parts[DECLARED_ROOTS_PART].as_str():
+        Some(legacy) => source_root = legacy
+        None =>
+            roots = fields(parts[DECLARED_ROOTS_PART], 2)?
+            source_root = string_of(roots[0])?
+            rust_source_root = string_of(roots[1])?
+    return Ok(
+        Declarations(
+            manifest=string_of(parts[DECLARED_MANIFEST_PART])?,
+            files=files,
+            source_root=source_root,
+            rust_source_root=rust_source_root,
+            dependencies=strings_of(parts[DECLARED_DEPENDENCIES_PART])?,
+        ),
+    )
+
+
+def decoded_listing(value: JsonValue) -> Result[CapturedListing, str]:
+    """One membership listing from its encoding."""
+    parts = fields(value, 5)?
+    return Ok(
+        CapturedListing(
+            path=string_of(parts[LISTING_PATH_PART])?,
+            metadata=decoded_metadata(parts[LISTING_METADATA_PART])?,
+            settled=bool_of(parts[LISTING_SETTLED_PART])?,
+            files=strings_of(parts[LISTING_FILES_PART])?,
+            directories=strings_of(parts[LISTING_DIRECTORIES_PART])?,
+        ),
+    )
+
+
+def decoded_path(value: JsonValue) -> Result[InputPath, str]:
+    """One path in reach from its encoding."""
+    parts = fields(value, 2)?
+    return Ok(InputPath(path=string_of(parts[0])?, role=role_of(string_of(parts[1])?)?))
+
+
+def decoded_metadata(value: JsonValue) -> Result[FileMetadata, str]:
+    """File metadata from their encoding."""
+    parts = fields(value, 6)?
+    return Ok(
+        FileMetadata(
+            device=int_of(parts[METADATA_DEVICE_PART])?,
+            inode=int_of(parts[METADATA_INODE_PART])?,
+            size=int_of(parts[METADATA_SIZE_PART])?,
+            mode=int_of(parts[METADATA_MODE_PART])?,
+            modified_ns=int_of(parts[METADATA_MODIFIED_PART])?,
+            changed_ns=int_of(parts[METADATA_CHANGED_PART])?,
+        ),
+    )
+
+
+def fields(value: JsonValue, count: int) -> Result[list[JsonValue], str]:
+    """An encoded record: an array of exactly `count` fields."""
+    found = elements(value)?
+    if len(found) != count:
+        return Err(f"expected {count} fields, found {len(found)}")
+    return Ok(found)
+
+
+def elements(value: JsonValue) -> Result[list[JsonValue], str]:
+    """An encoded list."""
+    match value.as_array():
+        Some(found) => return Ok(found)
+        None => return Err("expected an array")
+
+
+def string_of(value: JsonValue) -> Result[str, str]:
+    """An encoded string."""
+    match value.as_str():
+        Some(found) => return Ok(found)
+        None => return Err("expected a string")
+
+
+def strings_of(value: JsonValue) -> Result[list[str], str]:
+    """An encoded list of strings."""
+    mut found: list[str] = []
+    for item in elements(value)?:
+        found.append(string_of(item)?)
+    return Ok(found)
+
+
+def int_of(value: JsonValue) -> Result[int, str]:
+    """An encoded integer."""
+    match value.as_int():
+        Some(found) => return Ok(found)
+        None => return Err("expected an integer")
+
+
+def bool_of(value: JsonValue) -> Result[bool, str]:
+    """An encoded boolean."""
+    match value.as_bool():
+        Some(found) => return Ok(found)
+        None => return Err("expected a boolean")

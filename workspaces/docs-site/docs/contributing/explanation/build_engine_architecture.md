@@ -1079,7 +1079,7 @@ Each direction has eight outstanding data-frame credits. Control messages have a
 | Message | Contract |
 | --- | --- |
 | `Hello` / `Welcome` | Negotiate profile and exact service/store identity before any work. |
-| `Submit` | Command kind, home/project view, input-selection descriptor, requested roots, run/test options, observation policy. No closures. |
+| `Submit` | Command kind, home/project view, input-selection descriptor, requested roots, run/test options, observation policy, and transient invocation environment for Rust preparation. The input epoch retains witnesses only for names the compiler reports. |
 | `Accepted` | Request id, capture token, and interest token. Acceptance precedes capture and is not completion. |
 | `Captured` | Immutable input epoch and initial snapshot, after capture has succeeded. |
 | `Prepare` | Worker derives compiler-owned selectors/rank/demand descriptors for a stage. It does not run a second checker. |
