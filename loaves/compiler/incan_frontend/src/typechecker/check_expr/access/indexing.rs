@@ -1,5 +1,6 @@
 //! Tuple, type, JSON and collection indexing and slicing.
 
+use super::rust_deref::RustIndexing;
 use super::{
     CallArg, CollectionTypeId, ConstructorId, Expr, IdentKind, IntLiteral, Literal, ResolvedOperatorKind, ResolvedType,
     SLICE_HOOK, SliceExpr, Span, Spanned, Type, TypeChecker, TypeInfo, UnaryOp, collection_name, collection_type_id,
@@ -163,11 +164,24 @@ impl TypeChecker {
             ));
             return option_ty(ResolvedType::Named(stdlib::JSON_VALUE_TYPE_NAME.to_string()));
         }
-        // A native container that no source type names is indexed through its own `Index` impl (#2977).
-        if self.is_native_index_receiver(&base_ty)
-            && let Some(output) = self.retain_rust_index(base, &base_ty, &index_ty, span)
-        {
-            return output;
+        // A native container that no source type names is indexed through its own `Index` impl (#2977): typed by the
+        // impl's `Output`, refused where Rust declares none for this index, and left to the native build where the
+        // facts cannot say (#3905).
+        if self.is_native_index_receiver(&base_ty) {
+            if let Some(output) = self.retain_rust_index(base, &base_ty, &index_ty, span) {
+                return output;
+            }
+            return match self.rust_indexing_without_output(base, &base_ty, Some(&index_ty)) {
+                RustIndexing::Undeclared => {
+                    self.errors.push(rust_value_not_indexable(
+                        &self.diagnostic_source_type(&base_ty),
+                        &self.diagnostic_source_type(&index_ty),
+                        span,
+                    ));
+                    ResolvedType::Unknown
+                }
+                RustIndexing::Unanswered => ResolvedType::Unknown,
+            };
         }
 
         match base_ty {
@@ -329,6 +343,14 @@ impl TypeChecker {
             self.require_int_slice_component(step_ty.as_ref(), slice.step.as_deref());
             return ResolvedType::Bytes;
         }
+        // A Rust value is sliced through its range `Index` impl: refused where it declares none, and left to the
+        // native build otherwise, as the facts select no range `Output` for the program's bounds (#3905).
+        if self.is_native_index_receiver(&base_ty) {
+            return match self.rust_indexing_without_output(base, &base_ty, None) {
+                RustIndexing::Undeclared => self.refuse_unsliceable(base_ty, span),
+                RustIndexing::Unanswered => ResolvedType::Unknown,
+            };
+        }
 
         match base_ty {
             ty if self.is_user_operator_receiver(&ty) => {
@@ -437,6 +459,12 @@ impl TypeChecker {
             .record_resolved_operator_call(span, SLICE_HOOK, ResolvedOperatorKind::Slice);
         Some(ret)
     }
+}
+
+/// Refuse indexing a Rust value whose type declares no `Index` implementation that takes the index's type (#3905).
+fn rust_value_not_indexable(type_name: &str, index_type: &str, span: Span) -> crate::diagnostics::CompileError {
+    crate::diagnostics::CompileError::type_error(format!("Type '{type_name}' is not indexable by '{index_type}'"), span)
+        .with_hint("A Rust type is indexed only where Rust declares an `Index` implementation for the index's type")
 }
 
 #[cfg(test)]

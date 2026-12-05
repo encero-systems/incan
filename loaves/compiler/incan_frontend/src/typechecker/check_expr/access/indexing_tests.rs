@@ -83,3 +83,135 @@ fn an_untyped_indexed_value_is_refused_once() -> Result<(), Box<dyn std::error::
     }
     Ok(())
 }
+
+/// Rust facts for three native types and the functions that return them: `Table` declares `Index<usize>` with an `i64`
+/// `Output`, `Cell` declares no `Index` implementation and dereferences to nothing (its facts list a `Table` one, as
+/// the facts of a type list every implementation whose Self template may cover it), and `Rows[T]` declares an `Index`
+/// generic over its index, as `Vec[T]` does, whose `Output` the facts do not normalize.
+fn native_facts() -> crate::loaf_index::LoafIndex {
+    use incan_lang::interop::{
+        RustAssociatedTypeBinding, RustFunctionSig, RustImplementedTrait, RustItemKind, RustItemMetadata, RustTypeInfo,
+        RustVisibility,
+    };
+    let item = |path: &str, kind: RustItemKind| {
+        (
+            path.to_owned(),
+            RustItemMetadata {
+                canonical_path: path.into(),
+                definition_path: None,
+                visibility: RustVisibility::Public,
+                kind,
+            },
+        )
+    };
+    let returning = |path: &str| {
+        RustItemKind::Function(RustFunctionSig {
+            receiver_contract: None,
+            type_params: Vec::new(),
+            bounds: Vec::new(),
+            params: Vec::new(),
+            return_type: path.into(),
+            is_async: false,
+            is_unsafe: false,
+        })
+    };
+    let index = |self_type: &str, type_params: &[&str], argument: &str, output: &str| RustImplementedTrait {
+        path: "std::ops::Index".into(),
+        mutable_reference: false,
+        self_type: self_type.into(),
+        type_params: type_params.iter().map(|name| (*name).to_owned()).collect(),
+        type_arguments: vec![argument.into()],
+        bounds: Vec::new(),
+        associated_type_bindings: vec![RustAssociatedTypeBinding {
+            name: "Output".into(),
+            value_path: output.into(),
+        }],
+    };
+    let table = RustTypeInfo {
+        implemented_traits: vec![index("demo::Table", &[], "usize", "i64")],
+        ..Default::default()
+    };
+    let cell = RustTypeInfo {
+        implemented_traits: vec![index("demo::Table", &[], "usize", "i64")],
+        ..Default::default()
+    };
+    let rows = RustTypeInfo {
+        type_params: vec!["T".into()],
+        implemented_traits: vec![index(
+            "demo::Rows<T>",
+            &["T", "I"],
+            "I",
+            "<I as demo::Pick<[T]>>::Output",
+        )],
+        ..Default::default()
+    };
+    let mut loaves = crate::loaf_index::LoafIndex::default();
+    loaves.add_rust_facts(
+        &Default::default(),
+        std::collections::BTreeMap::from([
+            item("demo::Table", RustItemKind::Type(table)),
+            item("demo::Cell", RustItemKind::Type(cell)),
+            item("demo::Rows", RustItemKind::Type(rows)),
+            item("demo::table", returning("demo::Table")),
+            item("demo::cell", returning("demo::Cell")),
+            item("demo::rows", returning("demo::Rows<i64>")),
+        ]),
+    );
+    loaves
+}
+
+/// A function `main` that imports the three native functions and runs `line`.
+fn native_program(line: &str) -> String {
+    format!("from rust::demo import cell, rows, table\n\n\ndef main() -> None:\n    y = {line}\n    println(y)\n")
+}
+
+/// Check `source` against the native facts and return its errors.
+fn native_check(source: &str) -> Result<Vec<CompileError>, Box<dyn std::error::Error>> {
+    let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+    let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+    let mut checker = TypeChecker::new();
+    checker.set_loaves(std::sync::Arc::new(native_facts()));
+    Ok(checker.check_test_program(&program).err().unwrap_or_default())
+}
+
+#[test]
+fn a_rust_value_is_refused_an_index_rust_declares_no_implementation_for() -> Result<(), Box<dyn std::error::Error>> {
+    let cases = [
+        ("cell()[0]", "Cell", "int"),
+        ("cell()[\"a\"]", "Cell", "str"),
+        ("table()[\"a\"]", "Table", "str"),
+    ];
+    for (expression, type_name, index) in cases {
+        let source = native_program(expression);
+        let errors = native_check(&source)?;
+        assert_eq!(errors.len(), 1, "one refusal of `{expression}`: {errors:?}");
+        let error = &errors[0];
+        let start = source.find(expression).ok_or("the source has no such expression")?;
+        assert_eq!((error.span.start, error.span.end), (start, start + expression.len()));
+        assert!(
+            error.message.starts_with("Type '")
+                && error.message.contains(type_name)
+                && error.message.ends_with(&format!("' is not indexable by '{index}'")),
+            "`{expression}`: {}",
+            error.message
+        );
+    }
+    let source = native_program("cell()[0:1]");
+    let errors = native_check(&source)?;
+    assert_eq!(errors.len(), 1, "one refusal of the slice: {errors:?}");
+    assert!(
+        errors[0].message.ends_with("has no method '__getslice__(...)'"),
+        "{}",
+        errors[0].message
+    );
+    Ok(())
+}
+
+#[test]
+fn a_rust_index_the_facts_cannot_answer_is_admitted() -> Result<(), Box<dyn std::error::Error>> {
+    for expression in ["rows()[0]", "rows()[0:1]", "table()[0]", "table()[0usize]"] {
+        let errors = native_check(&native_program(expression))?;
+        assert!(errors.is_empty(), "`{expression}` is admitted: {errors:?}");
+    }
+    Ok(())
+}

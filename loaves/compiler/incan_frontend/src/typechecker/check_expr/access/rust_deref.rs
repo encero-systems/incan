@@ -16,6 +16,15 @@ const INDEX_TRAIT: &str = "std::ops::Index";
 /// The native helper that reads one element of a container through its `Index` impl as an owned copy (#2977).
 const INDEX_VALUE_PATH: &str = "incan_std_primitives::collections::index_value";
 
+/// What a Rust value's facts say about an index or a slice for which they select no `Output` (#3905).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RustIndexing {
+    /// Rust declares no `Index` implementation that takes this index: the program's index is refused.
+    Undeclared,
+    /// The facts cannot say: the form is admitted untyped, and the native build decides, as before #3885.
+    Unanswered,
+}
+
 impl TypeChecker {
     /// Select byte slicing from the inspected native carrier and its instantiated Deref targets. The checked call
     /// borrows the final slice directly, so only the selected bytes are copied. Body IR receives ordinary native
@@ -122,6 +131,101 @@ impl TypeChecker {
             },
         );
         Some(output)
+    }
+
+    /// Classify an index (`index` is `Some`) or a slice (`None`) of a Rust value whose `Index` implementation
+    /// `retain_rust_index` could not select (#3905). The caller asks only for a value that can only be native.
+    ///
+    /// The facts answer `Undeclared` when the complete facts of the type, and of every type it dereferences to,
+    /// declare no `Index` implementation, or when every implementation names a closed index type that is not the
+    /// program's. They cannot answer when the type has no retained or no complete facts, when an implementation is
+    /// generic over its index (`Vec[T]` is indexed through `I: SliceIndex<[T]>`, whose `Output` the facts do not
+    /// normalize for an `int`), when the program's integer index meets a declared integer index of another width, or
+    /// for a slice, whose range index the program does not spell as a Rust type.
+    pub(super) fn rust_indexing_without_output(
+        &self,
+        base: &Spanned<Expr>,
+        source: &ResolvedType,
+        index: Option<&ResolvedType>,
+    ) -> RustIndexing {
+        // A native value recorded as its source carrier (a `Vec[int]` local as `list[int]`) has no facts of its own;
+        // the checked Rust type answers for it.
+        let mut owner = self
+            .rust_native_value_type(base)
+            .filter(|native| self.rust_canonical_path_for_receiver_type(native).is_some())
+            .unwrap_or_else(|| source.clone());
+        for _ in 0..12 {
+            while let ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) = owner {
+                owner = *inner;
+            }
+            let Some(path) = self.rust_canonical_path_for_receiver_type(&owner) else {
+                return RustIndexing::Unanswered;
+            };
+            let Some(metadata) = self.rust_item_metadata_for_path(&path) else {
+                return RustIndexing::Unanswered;
+            };
+            let RustItemKind::Type(info) = &metadata.kind else {
+                return RustIndexing::Unanswered;
+            };
+            if !info.metadata_completeness.has_trait_impls() {
+                return RustIndexing::Unanswered;
+            }
+            // The facts list every implementation whose Self template may cover the type, blanket ones included;
+            // only those whose template takes this type say anything about it.
+            let closed = self.rust_closed_owner(&owner, info, &path);
+            let applying = |trait_path: &str| {
+                let identity = self.rust_trait_identity(trait_path);
+                info.implemented_traits
+                    .iter()
+                    .filter(|implementation| self.rust_trait_identity(&implementation.path) == identity)
+                    .filter(|implementation| self.rust_impl_self_bindings(implementation, &closed).is_some())
+                    .collect::<Vec<_>>()
+            };
+            let implementations = applying(INDEX_TRAIT);
+            if !implementations.is_empty() {
+                let answered = index.is_some_and(|index| {
+                    implementations
+                        .iter()
+                        .all(|implementation| self.rust_index_declaration_excludes(implementation, index))
+                });
+                return if answered {
+                    RustIndexing::Undeclared
+                } else {
+                    RustIndexing::Unanswered
+                };
+            }
+            if applying(DEREF_TRAIT).is_empty() {
+                return RustIndexing::Undeclared;
+            }
+            match self.rust_associated_type(&closed, DEREF_TRAIT, "Target") {
+                Some(target) if target != closed => owner = target,
+                _ => return RustIndexing::Unanswered,
+            }
+        }
+        RustIndexing::Unanswered
+    }
+
+    /// Whether one `Index` implementation's declared index type excludes the program's index: a closed type that is
+    /// not the index's, where an integer index meeting a declared integer of another width stays open.
+    fn rust_index_declaration_excludes(&self, implementation: &RustImplementedTrait, index: &ResolvedType) -> bool {
+        let [declared] = implementation.type_arguments.as_slice() else {
+            return false;
+        };
+        let template = self.native_rust_signature_type(declared, "");
+        let template = self.rust_inference_type(&template, &implementation.type_params);
+        let open = std::cell::Cell::new(false);
+        let _ = crate::resolved_type_subst::map_resolved_type_leaves(&template, &|leaf| {
+            if matches!(leaf, ResolvedType::TypeVar(_) | ResolvedType::Unknown) {
+                open.set(true);
+            }
+            None
+        });
+        let integer = |ty: &ResolvedType| match ty {
+            ResolvedType::Int => true,
+            ResolvedType::Numeric(id) => incan_lang::lang::types::numerics::is_integer(*id),
+            _ => false,
+        };
+        !open.get() && !(integer(&template) && integer(index)) && !self.rust_trait_carriers_match(&template, index)
     }
 
     /// Resolve a public field through metadata-selected shared Deref targets. Retain the same field identity and
