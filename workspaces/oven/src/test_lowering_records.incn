@@ -933,7 +933,8 @@ def list_source() -> str:
 pub def test_concurrent_identical_requests_bake_once() -> Result[None, str]:
     """
     Requests for one unit settle in order and share its evaluation and bake.
-    Requests for different units can settle at the same time on the same engine.
+    Requests for different units on the same engine never wait for each other's order. Whether they also settle at the
+    same time is for the engine's budget to decide: on a host with little memory it admits one activation at a time.
     """
     scratch = scratch_directory()?
     root = scratch.path()
@@ -946,7 +947,8 @@ pub def test_concurrent_identical_requests_bake_once() -> Result[None, str]:
     distinct = distinct_unit_runs(binary, root, store, trace)
     stop_example_engine(binary, store)?
     shared?
-    return distinct
+    # The engine has written every wait it traced once it has stopped.
+    return distinct_unit_waits(trace, distinct?)
 
 
 def shared_unit_runs(binary: str, source: Path, store: Path, trace: Path) -> Result[None, str]:
@@ -979,10 +981,14 @@ def shared_unit_runs(binary: str, source: Path, store: Path, trace: Path) -> Res
     return Ok(None)
 
 
-def distinct_unit_runs(binary: str, root: Path, store: Path, trace: Path) -> Result[None, str]:
-    """Prove different units share the engine's store while their settlements overlap."""
+def distinct_unit_runs(binary: str, root: Path, store: Path, trace: Path) -> Result[int, str]:
+    """
+    Settle two different units on the engine and store that settled the shared one, and return when the shared unit's
+    last settlement ended: any wait the engine traces after it belongs to their requests.
+    """
     first_source = concurrent_fixture(root, "first", "20 + 1")?
     second_source = concurrent_fixture(root, "second", "23 - 2")?
+    shared_end = max([0] + [span.end for span in unit_spans(trace)?])
     first = started_run(binary, first_source, store, trace)?
     second = started_run(binary, second_source, store, trace)?
     first_output = first.wait_with_output().map_err((error) => str(error))?
@@ -991,7 +997,34 @@ def distinct_unit_runs(binary: str, root: Path, store: Path, trace: Path) -> Res
     _ = finished_run(second_output.status.success(), second_output.stdout, second_output.stderr)?
     spans = unit_spans(trace)?
     assert len(spans) == 6, f"expected two additional unit spans, found {len(spans) - 4}"
-    assert spans[5].start < spans[4].end, "requests for different units did not overlap"
+    return Ok(shared_end)
+
+
+def distinct_unit_waits(trace: Path, after: int) -> Result[None, str]:
+    """
+    Prove neither request for a different unit waited for the other's order: each wait the engine traced after `after`
+    names a resource it lacked, never `ordering`. The shared unit's requests settle in order, so they waited for it
+    first; a trace without those waits shows none of the waits this reads, and the proof fails rather than pass on it.
+    """
+    mut shared: list[str] = []
+    mut ordered: list[str] = []
+    for entry in io_result(trace.iterdir())?:
+        if not entry.name().startswith("engine-oven-"):
+            continue
+        for line in io_result(entry.read_text("utf-8", "strict"))?.split("\n"):
+            if line == "":
+                continue
+            row = parse_json(line)?
+            if not json_text_is(row, "operation", "reason"):
+                continue
+            key = required_text(row, "key")?
+            if "engine waiting:" in key and "reason=ordering" in key:
+                if proof_count(row, "start_ns")? <= after:
+                    shared.append(key)
+                else:
+                    ordered.append(key)
+    assert len(shared) > 0, "the trace holds no wait of the shared unit's requests for each other's order"
+    assert len(ordered) == 0, f"requests for different units waited for each other's order: {ordered}"
     return Ok(None)
 
 
