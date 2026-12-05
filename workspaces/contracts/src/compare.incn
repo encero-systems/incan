@@ -3,6 +3,7 @@ The comparison: what a case's invocation showed against what its header declares
 failures, one entry per broken expectation; an empty list means the case holds.
 """
 
+from std.fs import Path
 from std.json import JsonValue, parse
 from header import Header, lines_of
 from run import Outcome
@@ -13,17 +14,49 @@ const DURATION: str = "<duration>"
 # What an expected output line writes for the release version a run prints, such as `0.6.0-dev.14`, so a case holds
 # for the seed of a release as well as for its candidate.
 const VERSION: str = "<version>"
+# What either stream shows for the case's own project directory.
+const PROJECT: str = "<project>"
 
 
-pub def compare(family: str, header: Header, outcome: Outcome) -> list[str]:
-    """Every expectation of `header` that `outcome` breaks."""
+pub def compare(family: str, header: Header, outcome: Outcome, project: Path) -> list[str]:
+    """Every expectation of `header` that `outcome` breaks, using the case's project placeholder in both streams."""
+    output = located(outcome, project)
     if family == "project":
-        return described(header, outcome)
+        return described(header, output)
     if len(header.diagnostics) > 0:
         return refused(header, outcome)
     if header.accepted:
         return accepted(outcome)
-    return ran(header, outcome)
+    return ran(header, output)
+
+
+pub def located(outcome: Outcome, project: Path) -> Outcome:
+    """
+    Show the case's directory as `<project>` in both streams, preserving the exit status.
+
+    1. Find the resolved and absolute spellings of the directory, longest first.
+    2. Substitute the same spellings in both streams.
+    """
+    # 1. Use every distinct spelling the filesystem can provide. The longer spelling may contain the shorter one.
+    mut spellings: list[str] = []
+    match project.resolve():
+        Ok(resolved) => spellings.append(resolved.0)
+        Err(_) => pass
+    match project.absolute():
+        Ok(absolute) =>
+            if absolute.0 not in spellings:
+                spellings.append(absolute.0)
+        Err(_) => pass
+    if len(spellings) == 2 and len(spellings[1]) > len(spellings[0]):
+        spellings = [spellings[1], spellings[0]]
+
+    # 2. Exact and substring expectations see the same substituted text.
+    mut stdout = outcome.stdout
+    mut stderr = outcome.stderr
+    for spelling in spellings:
+        stdout = stdout.replace(spelling, PROJECT)
+        stderr = stderr.replace(spelling, PROJECT)
+    return Outcome(stdout=stdout, stderr=stderr, code=outcome.code)
 
 
 def refused(header: Header, outcome: Outcome) -> list[str]:
@@ -82,12 +115,12 @@ def ran(header: Header, outcome: Outcome) -> list[str]:
 
 
 def stderr_and_exit(header: Header, outcome: Outcome) -> list[str]:
-    """The stderr substrings and the exit code every invocation is held to."""
+    """Failures of whole-stream or substring stderr expectations and of the expected exit code."""
     mut failures: list[str] = []
     if header.declares("expect-stderr"):
         expected = header.items("expect-stderr")
         actual = lines_of(outcome.stderr)
-        if actual != expected:
+        if not lines_match(expected, actual):
             failures.append(f"stderr differs\n{block("expected", expected)}\n{block("actual", actual)}")
     for item in header.items("expect-stderr-contains"):
         if item not in outcome.stderr:

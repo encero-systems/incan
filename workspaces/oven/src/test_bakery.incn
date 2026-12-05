@@ -6,6 +6,7 @@ from rust::std::process import Command
 from rust::std::thread import sleep, spawn
 from rust::std::mem import drop
 from rust::std::time import Duration
+from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
 from std.fs.locking import FileLock
@@ -26,7 +27,7 @@ from bakery import (
     repair_derived,
 )
 from bakery_records import Fact, claim_file, decode_fact, layout_fact_text, record_key, staging_root
-from bakery_views import layout_identity, read_view
+from bakery_views import VIEW_RECORD, layout_identity, read_view
 from view_lock import read_view_lock, write_view_lock
 from store_selection_records import read_binding
 from bakery_roots import collect, lease_unit, leased_units, register_root
@@ -35,6 +36,8 @@ from pub::incan_platform.store import Snapshot, begin, commit, delete, fork, get
 from store_path_conversion import payload_path, put_payload, readmit_payload, snapshot
 from files import json_text, make_directory, read, read_bytes, write as write_file
 from incan_units import compile_executable, obtain_executable
+from home import dependency_artifact_dir
+from lowering_record_fixtures import stop_example_engine
 from scratch import scratch_directory
 from trace_adapter import count_work, finish_counting
 from toolchain import Toolchain
@@ -532,6 +535,53 @@ pub def test_the_name_record_answers_the_latest_identity_of_a_name() -> Result[N
     verify_moved_library_bindings(scratch.path())?
     verify_equal_payload_identity_change(scratch.path())?
     return Ok(None)
+
+
+pub def test_a_graph_query_uses_source_when_its_bakery_has_no_view_unit() -> Result[None, str]:
+    """A foreign project view grants no compiled interface and remains reusable in its original Bakery."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    project = root.joinpath("app")
+    first = root.joinpath("bakery-a")
+    second = root.joinpath("bakery-b")
+    write_graph_project(project, root.name())?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    _ = graph_project_command(binary, project, first, ["build", "src/main.incn"])?
+    stop_example_engine(binary, first)?
+    directory = dependency_artifact_dir(project.0, "view_provider", "debug")
+    marker = directory.joinpath(VIEW_RECORD)
+    selected = read_bytes(marker)?
+    for query in ["defs", "refs"]:
+        arguments = ["inspect", "codegraph", "src/main.incn", "--query", query, "view_helper"]
+        expected = graph_project_command(binary, project, first, arguments)?
+        assert "view_helper" in expected
+        assert graph_project_command(binary, project, second, arguments)? == expected
+        assert read_bytes(marker)? == selected
+        assert graph_project_command(binary, project, first, arguments)? == expected
+    return Ok(None)
+
+
+def write_graph_project(project: Path, nonce: str) -> Result[None, str]:
+    """Write a consumer and a workspace-member provider whose source is new for every run."""
+    manifest = "[project]\nname = 'view_consumer'\nversion = '0.1.0'\n"
+    script = "[project.scripts]\nmain = 'src/main.incn'\n"
+    edges = "[dependencies]\nprovider = { path = 'deps/provider' }\n[workspace]\nmembers = ['deps/provider']\n"
+    write(project.joinpath("loaf.toml"), manifest + script + edges)?
+    provider = project.joinpath("deps/provider")
+    write(provider.joinpath("loaf.toml"), "[project]\nname = 'view_provider'\nversion = '0.1.0'\n")?
+    write(provider.joinpath("src/lib.incn"), f"# {nonce}\npub def view_helper() -> int:\n    return 17\n")?
+    source = "from pub::provider import view_helper\n\ndef main() -> None:\n    println(view_helper())\n"
+    return write(project.joinpath("src/main.incn"), source)
+
+
+def graph_project_command(binary: str, project: Path, store: Path, arguments: list[str]) -> Result[str, str]:
+    """Run the ordinary command with this Bakery and surface its diagnostics if refused."""
+    output = Command.new(binary).current_dir(project.0).env("INCAN_BAKERY", store.0).args(arguments).output()
+    finished = output.map_err((error) => str(error))?
+    if not finished.status.success():
+        diagnostic = finished.stderr.decode("utf-8", "replace").map_err((error) => str(error))?
+        return Err(f"{arguments[0]}: {diagnostic}")
+    return finished.stdout.decode("utf-8", "strict").map_err((error) => str(error))
 
 
 pub def test_view_writers_reuse_one_swap_and_wait_for_readers() -> Result[None, str]:

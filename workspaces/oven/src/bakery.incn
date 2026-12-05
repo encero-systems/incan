@@ -643,30 +643,17 @@ pub def reached(store: Path, directories: list[str]) -> Result[list[str], str]:
 
 
 pub def library_directory(store: Path, directory: Path) -> Result[Path, str]:
-    """Use the bound artifact directory for a consumer that needs only the library's filenames."""
-    bound, _ = library_binding(store, directory)?
-    return Ok(bound)
-
-
-pub def library_binding(store: Path, directory: Path) -> Result[tuple[Path, Option[Fact]], str]:
     """
-    Select a library's store-owned filenames and the exact admitted Fact that bound them.
-
-    Native libraries require their original filenames and sibling metadata. Each layout names the exact payload set,
-    so a later fact repair cannot retarget an existing native closure. Data bindings link canonical payloads;
-    executable workers are materialized inside the layout to preserve the compiler's artifact-root confinement.
-    Producer records describe these bindings' generations.
-    An unbaked or installed directory retains its existing location.
-
-    1. Read the view's exact unit identity and require its complete fact.
-    2. Under a layout claim, bind every member to its canonical payload and admit its producer records.
+    Bind the directory of a library a producer has already selected. Direct and installed outputs keep their paths.
+    A marked producer output must still be backed by the selected store when handed to a native consumer.
     """
-    # 1. A view selects an exact fact; the name index never substitutes another revision.
     marker = match selected_view(directory)?:
         Some(existing) => existing
-        None => return Ok((directory, None))
-
-    return bind_selected_library(store, marker)
+        None => return Ok(directory)
+    fact = match library_fact(store, marker)?:
+        Some(found) => found
+        None => return Err(f"{directory.0}: selected library publication disappeared: {marker.identity}")
+    return bind_selected_library(store, marker, fact)
 
 
 pub def selected_view(directory: Path) -> Result[Option[ViewSelection], str]:
@@ -681,20 +668,20 @@ pub def bind_library_fact(store: Path, fact: Fact) -> Result[Path, str]:
     return bind_library(canonical, fact, layout_identity(fact, false)?, false)
 
 
-pub def bind_selected_library(store: Path, marker: ViewSelection) -> Result[tuple[Path, Option[Fact]], str]:
-    """Bind an already selected library to its immutable artifact layout."""
+pub def bind_selected_library(store: Path, marker: ViewSelection, fact: Fact) -> Result[Path, str]:
+    """Bind a verified library fact to the immutable artifact layout selected by its marker."""
     canonical = store.resolve().map_err((error) => f"cannot {error.message()}")?
-    fact = library_fact(canonical, marker)?
     layout, legacy = match marker.recorded_layout():
         None => (layout_identity(fact, false)?, false)
         Some(recorded) => (recorded, marker.legacy)
-
-    bound = bind_library(canonical, fact, layout, legacy)?
-    return Ok((bound, Some(fact)))
+    return bind_library(canonical, fact, layout, legacy)
 
 
-def library_fact(store: Path, marker: ViewSelection) -> Result[Fact, str]:
-    """Read a layout's exact payload snapshot or a project's current unit, verifying its physical payloads."""
+pub def library_fact(store: Path, marker: ViewSelection) -> Result[Option[Fact], str]:
+    """
+    Verify a frozen layout's exact payload snapshot or find a project's current unit in the selected Bakery.
+    An absent project unit is a publication miss. Damaged facts and payloads are integrity errors.
+    """
     if marker.recorded_layout() is not None:
         match decode_fact(marker.snapshot):
             Err(reason) => return Err(f"invalid library layout fact {marker.layout}: {reason}")
@@ -707,11 +694,8 @@ def library_fact(store: Path, marker: ViewSelection) -> Result[Fact, str]:
                 for file in fact.files:
                     if not payload_current(store, file):
                         return Err(f"{file.path}: library payload is damaged")
-                return Ok(fact)
-    identity = marker.identity
-    match find(store, identity)?:
-        None => return Err(f"library's baked unit is absent: {identity}")
-        Some(fact) => return Ok(fact)
+                return Ok(Some(fact))
+    return find(store, marker.identity)
 
 
 def bind_library(store: Path, fact: Fact, layout: str, legacy: bool = false) -> Result[Path, str]:

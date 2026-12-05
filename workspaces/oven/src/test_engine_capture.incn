@@ -2,7 +2,7 @@
 
 from rust::std::fs import hard_link, remove_file
 from std.fs import Path
-from files import make_directory, parse_json, read, read_bytes, write
+from files import make_directory, parse_json, read, read_bytes, remove, write
 from home_paths import TOOLCHAIN
 from scratch import scratch_directory
 from engine_capture import (
@@ -488,8 +488,8 @@ pub def test_a_new_file_at_an_absent_lookup_is_picked_up_and_an_unrelated_siblin
 
 pub def test_a_whole_unit_with_a_recorded_graph_checks_its_paths_and_lists_nothing() -> Result[None, str]:
     """
-    A whole unit captured with its recorded source graph checks what the graph read and probed by name: a sibling
-    created or edited beside those files is never listed or read, and a file created at a probed path is picked up.
+    A recorded Incan graph checks what it read and probed by name. An unrelated Incan sibling stays outside reach,
+    a file created at a probed path is picked up, and a Rust facet still checks its source membership.
     """
     scratch = scratch_directory()?
     admitted = installed_home(scratch.path())?
@@ -519,6 +519,35 @@ pub def test_a_whole_unit_with_a_recorded_graph_checks_its_paths_and_lists_nothi
     assert found.outcome == CaptureOutcome.Changed
     assert epoch_of(found)?.input(probed.0) is not None
     assert found.counters.in_reach.reads == 1 and found.counters.in_reach.listings == 0
+    return verify_rust_membership(app, request, admitted)
+
+
+def verify_rust_membership(app: Path, request: CaptureRequest, admitted: AdmittedHome) -> Result[None, str]:
+    """Keep the Rust tree in a settled graph capture and observe edits, additions and removals independently."""
+    manifest = app.joinpath("loaf.toml")
+    write(manifest, read(manifest)? + "\n[rust]\ntype = \"lib\"\n[rust.source]\nroot = \"native\"\n")?
+    make_directory(app.joinpath("native/src"))?
+    library = app.joinpath("native/src/lib.rs")
+    write(library, "pub fn value() -> i64 { 1 }\n")?
+    first = epoch_of(capture(request, None, admitted, 0)?)?
+    assert first.input(library.0) is not None
+    warm = capture(request, Some(first), admitted, 0)?
+    assert warm.outcome == CaptureOutcome.Unchanged
+    assert warm.counters.in_reach.reads == 0 and warm.counters.in_reach.listings == 0
+    write(library, "pub fn value() -> i64 { 2 }\n")?
+    edited = capture(request, Some(first), admitted, 0)?
+    assert edited.outcome == CaptureOutcome.Changed
+    assert edited.counters.in_reach.reads == 1 and edited.counters.in_reach.listings == 0
+    added = app.joinpath("native/src/extra.rs")
+    write(added, "pub fn extra() -> i64 { 3 }\n")?
+    extended = capture(request, Some(epoch_of(edited)?), admitted, 0)?
+    extended_epoch = epoch_of(extended)?
+    assert extended.outcome == CaptureOutcome.Changed and extended_epoch.input(added.0) is not None
+    assert extended.counters.in_reach.reads == 1 and extended.counters.in_reach.listings == 1
+    remove(added)?
+    reduced = capture(request, Some(extended_epoch), admitted, 0)?
+    assert reduced.outcome == CaptureOutcome.Changed and epoch_of(reduced)?.input(added.0) is None
+    assert reduced.counters.in_reach.reads == 0 and reduced.counters.in_reach.listings == 1
     return Ok(None)
 
 

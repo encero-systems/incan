@@ -41,10 +41,9 @@ from rust_freshness import (
     dependency_arguments,
     graph_arguments,
     inputs_unchanged,
-    library_key,
     relocate_dependencies,
-    producer_arguments,
 )
+from rust_library_identity import COMPLETE_SYMBOLS, installed_complete_symbols, rust_library_producer_key
 from rust_portable import portable_reusable, record_portable
 from rust_publisher_inputs import observed_publisher_externs, publisher_arguments, publisher_paths
 from rust_bakery import baked_rust, claim_rust, rust_store, rust_unit_name, seal_rust, view_prior_evidence
@@ -75,8 +74,6 @@ from rust_build import (
     linking_with_profile,
     materialized_arguments,
     native_artifacts,
-    native_compiler_fingerprint,
-    native_library_compiler_fingerprint,
     ordered,
     prepared_build,
     rust_output,
@@ -695,7 +692,10 @@ def installed_rust_library(
         INSTALLED_SUPPORT_PROFILE,
     )?
     environment = package_environment(facet.project, declared, declared.crate_name)
-    key = rust_library_producer_key(facet, directory, arguments, environment, request, toolchain).map_err(
+    complete_symbols = installed_complete_symbols(directory)?
+    key = rust_library_producer_key(
+        facet, directory, arguments, environment, request, toolchain, complete_symbols,
+    ).map_err(
         (error) => f"installed native {declared.crate_name} has no current producer proof: {error}",
     )?
     graph = directory.joinpath(f"{declared.crate_name}.incngraph")
@@ -720,7 +720,9 @@ def installed_rust_library(
                 trace(f"unit {declared.crate_name} rust: rebuilding installed producer because {why}")
                 return Ok(None)
             return Err(f"installed native {declared.crate_name} is stale: {why}; rebuild its support generation")
-        current = rust_library_producer_key(facet, directory, arguments, environment, request, toolchain)?
+        current = rust_library_producer_key(
+            facet, directory, arguments, environment, request, toolchain, complete_symbols,
+        )?
         if current.digest != key.digest:
             return Err(f"installed native {declared.crate_name} inputs changed while verifying relocation")
         record(stamp, key, outputs)?
@@ -799,39 +801,6 @@ def selected_producer_profile(requested: str, producer: str) -> str:
     return requested
 
 
-pub def rust_library_producer_key(
-    facet: LocalFacet,
-    directory: Path,
-    arguments: list[str],
-    environment: Dict[str, str],
-    request: RustBuild,
-    toolchain: Toolchain,
-) -> Result[Key, str]:
-    """Reconcile a Rust producer with the actual compiler and exact inputs, independently of installed Incan Loaves."""
-    mut compiler = request.native_compiler
-    if compiler == "":
-        compiler = native_compiler_fingerprint(request.rustc)?
-    compiler = native_library_compiler_fingerprint(library_kind(arguments)?, request.rustc, compiler)?
-    return library_key(
-        Path(facet.project),
-        directory,
-        directory.joinpath("library.d"),
-        producer_arguments(arguments) + [f"domain={facet.domain.value()}"],
-        environment,
-        publisher_paths(extern_artifacts(arguments), request.publisher),
-        toolchain,
-        compiler,
-    )
-
-
-def library_kind(arguments: list[str]) -> Result[str, str]:
-    """Read the crate type from the compiler arguments framed by `library_compile_arguments`."""
-    for index in range(len(arguments) - 1):
-        if arguments[index] == "--crate-type":
-            return Ok(arguments[index + 1])
-    return Err("Rust library compiler arguments have no crate type")
-
-
 pub def rust_library_graph_key(native: Key, driver: str) -> Result[Key, str]:
     """
     Bind a checked graph to its unchanged native inputs and exact graph-generating driver.
@@ -891,7 +860,9 @@ def retain_rust_library_graph(
     )
     invoke_rustc(toolchain.driver, inspected, environment, false, declared.crate_name, Some(toolchain))?
     # 3. A new graph cannot vouch for stale source, a changed native artifact or another observer generation.
-    current = rust_library_producer_key(facet, directory, arguments, environment, request, toolchain)?
+    current = rust_library_producer_key(
+        facet, directory, arguments, environment, request, toolchain, COMPLETE_SYMBOLS in native.parts,
+    )?
     if (
         current.digest != native.digest
         or not inputs_unchanged(dependencies, observations, Some(Path(facet.project)), arguments)?

@@ -6,7 +6,7 @@ from rust::std::process import id
 from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import file_digest
-from bakery import bakery, bind_selected_library, find, payload_current
+from bakery import bakery, payload_current
 from bakery_records import Fact, FactFile
 from bakery_views import ViewSelection, observed_file_digest, read_view, remember_file_digest, write_view
 from files import make_directory, read_json
@@ -162,29 +162,6 @@ def all_same(store: Path, files: list[FactFile], view: Path, prefix: str) -> boo
     return true
 
 
-pub def viewed_fact(directory: Path) -> Result[Option[Path], str]:
-    """
-    Restore the library view selected under the caller's exclusive hold.
-
-    Only changed or missing view members are cloned again; intact members keep their file generations. A view whose unit is no longer baked, or is damaged, is
-    refused with a named integrity error; normal lookup never repairs frozen bytes.
-    """
-    marker = match read_view(directory)?:
-        Some(existing) => existing
-        None => return Ok(None)
-
-    store = bakery()?
-    if marker.recorded_layout() is not None:
-        bound, _ = bind_selected_library(store, marker)?
-        return Ok(Some(bound))
-    identity = marker.identity
-    match find(store, identity)?:
-        None => return Ok(None)
-        Some(fact) =>
-            repair_view(store, fact, directory)?
-            return Ok(Some(directory))
-
-
 pub def restore_recorded_view(artifact: Path) -> Result[bool, str]:
     """Restore one present, changed payload view from the Bakery digest named by its producer record."""
     record = record_path(artifact)
@@ -205,11 +182,11 @@ pub def restore_recorded_view(artifact: Path) -> Result[bool, str]:
     return Ok(true)
 
 
-def repair_view(store: Path, fact: Fact, directory: Path) -> Result[None, str]:
+pub def repair_view(store: Path, fact: Fact, directory: Path) -> Result[None, str]:
     """
     Repair members of a verified unit view independently, preserving every intact member's file generation.
 
-    Build publication still swaps a complete directory. Readers already selected this unit through its fact marker;
+    The caller holds the project's exclusive lock and has verified its marker against the selected Bakery;
     each damaged member is atomically replaced from its verified canonical payload instead of replacing its siblings.
     Producer records already bound to intact views stay bound to them. A linked directory is replaced without
     modifying its referent.

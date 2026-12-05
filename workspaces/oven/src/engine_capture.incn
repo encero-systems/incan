@@ -6,10 +6,10 @@ cheaply as its kind allows.
   verified once at admission and cannot change after it. Capture derives their roots once from what the home admitted
   and never stats, reads or hashes anything under them.
 - **Editable inputs in reach** are the request roots, the files their recorded lookups resolve to, the paths where a
-  recorded lookup found nothing, `loaf.toml`, the lock, the vocabulary and other files `loaf.toml` declares. `build`
-  and `bake` add the package's membership: its source root, listed with the compiler's rules. A whole program unit
-  adds the files its recorded source graphs read and the absent paths they probed, or, before it has a graph, its
-  listed membership.
+  recorded lookup found nothing, `loaf.toml`, the lock, the vocabulary and other files `loaf.toml` declares. Every
+  editable Rust facet in reach contributes its source membership. `build` and `bake` add the package's Incan source
+  root, listed with the compiler's rules. A whole program unit adds the files its recorded Incan source graphs read
+  and the absent paths they probed, or, before it has a graph, its listed Incan membership.
 - **Editable inputs out of reach**, such as unrelated sibling fixtures, are never listed, checked or read.
 
 Freshness builds on the metadata observation of `observation`. A file whose device, inode, size, nanosecond
@@ -227,7 +227,7 @@ pub model Declarations:
     pub source_root: str = ""
     # The Rust source-facet root, project-relative; empty selects the conventional `src` directory when it exists.
     pub rust_source_root: str = ""
-    # Editable Incan dependency paths as the manifest spells them, which capture leads where the build reads them
+    # Editable dependency paths as the manifest spells them, which capture leads where the build reads them
     # (`dependency_directory`), and each Git dependency's request (`git_entry`), whose pinned tree capture walks.
     pub dependencies: list[str] = []
     # Distinct script paths when the manifest could select a shared executable provider.
@@ -254,7 +254,7 @@ pub model BuildEpoch:
     pub inputs: list[CapturedInput]
     # The paths in reach where nothing was found, sorted by path.
     pub absent: list[InputPath]
-    # The membership directories of a `build` or `bake`, sorted by path.
+    # The directories whose source membership was captured, sorted by path.
     pub listings: list[CapturedListing] = []
     # What each manifest in reach declares, sorted by manifest.
     pub declarations: list[Declarations] = []
@@ -569,7 +569,7 @@ model Capture:
         manifest = Path(path).joinpath("loaf.toml").0
         if not self.manifest(manifest)?:
             return Err(f"{manifest}: no such manifest")
-        return self.source_memberships(path)
+        return Ok([self.incan_membership(path)?])
 
     def shared_executable(self, project: Path, source: str) -> bool:
         """Decide from this capture's admitted declaration of the executable's own project."""
@@ -593,12 +593,10 @@ model Capture:
     ) -> Result[list[SourceMembership], str]:
         """Capture the whole-unit producer's authored inventory, including an entry outside its source root."""
         if let Some(root) = project:
-            mut selected = self.source_memberships(root, project_library)?
-            for membership in selected:
-                if membership.extension == ".incn" and source.0.startswith(membership.root + "/"):
-                    return Ok(selected)
-            selected.append(SourceMembership(root=source.parent().0, extension=".incn"))
-            return Ok(selected)
+            membership = self.incan_membership(root, project_library)?
+            if source.0.startswith(membership.root + "/"):
+                return Ok([membership])
+            return Ok([membership, SourceMembership(root=source.parent().0, extension=".incn")])
         return Ok([SourceMembership(root=source.parent().0, extension=".incn")])
 
     def manifest_lookup(mut self, source: Path) -> Result[Option[str], str]:
@@ -614,7 +612,7 @@ model Capture:
 
         1. The manifest itself is checked metadata first.
         2. An unchanged manifest declares what it declared before; one read now is parsed from the admitted bytes.
-        3. Each declared file is checked; a missing one is recorded as absent.
+        3. Check each declared file and capture the Rust facet's membership before walking dependencies.
         """
         if path in self.declared:
             return Ok(true)
@@ -635,6 +633,9 @@ model Capture:
         for item in declared_files:
             if not self.is_frozen(item.path):
                 _ = self.editable(item.path, item.role)?
+        root = Path(path).parent()
+        if let Some(tree) = rust_source_tree(root, self.declared[path].rust_source_root):
+            self.members(SourceMembership(root=tree.0, extension=".rs"))?
         self.walk_dependencies(path)?
         return Ok(true)
 
@@ -642,11 +643,14 @@ model Capture:
         """Capture each dependency a manifest declares where the build reads it; a pinned tree is one input."""
         for dependency in self.declared[manifest].dependencies:
             if let Some(directory) = self.dependency_directory(manifest, dependency)?:
+                if self.is_frozen(directory):
+                    self.counters.frozen.inputs += 1
+                    continue
                 if self.pinned(directory)?:
                     continue
                 if self.manifest(Path(directory).joinpath("loaf.toml").0)?:
-                    for source in self.source_memberships(directory)?:
-                        self.members(source)?
+                    source = self.incan_membership(directory)?
+                    self.members(source)?
         return Ok(None)
 
     def pinned(mut self, directory: str) -> Result[bool, str]:
@@ -738,21 +742,12 @@ model Capture:
             None => pass
         return Ok(project)
 
-    def source_memberships(mut self, project: str, project_library: bool = false) -> Result[list[SourceMembership], str]:
-        """Resolve the Incan source root and any explicit or conventional Rust source tree for one project."""
-        root = Path(project)
-        manifest = root.joinpath("loaf.toml").0
-        mut incan_role = InputRole.Member
+    def incan_membership(mut self, project: str, project_library: bool = false) -> Result[SourceMembership, str]:
+        """Resolve the Incan source root and identify membership held by a shared provider."""
+        mut role = InputRole.Member
         if project_library:
-            incan_role = InputRole.ProjectMember
-        mut sources = [SourceMembership(root=self.source_root(project)?, extension=".incn", role=incan_role)]
-        mut declared = ""
-        if manifest in self.declared:
-            declared = self.declared[manifest].rust_source_root
-        # The Rust tree admission copies is the one capture watches.
-        if let Some(tree) = rust_source_tree(root, declared):
-            sources.append(SourceMembership(root=tree.0, extension=".rs"))
-        return Ok(sources)
+            role = InputRole.ProjectMember
+        return Ok(SourceMembership(root=self.source_root(project)?, extension=".incn", role=role))
 
     def members(mut self, source: SourceMembership) -> Result[None, str]:
         """
@@ -1013,9 +1008,9 @@ def toolchain_roots(toolchain: Toolchain) -> list[str]:
 def declarations_of(manifest: str, content: bytes) -> Declarations:
     """
     What a manifest's admitted bytes lead capture to: the lock, the vocabulary entry, the contract models and C headers
-    it declares, its source root and its path dependencies. A manifest that does not parse declares nothing; planning
-    reports why. A Git dependency declares no editable input: its tree is extracted once per pinned commit and checked
-    against the lock's digest, and the lock that pins it is captured.
+    it declares, its source roots and its path dependencies, including Rust facet edges. Planning reports why a
+    manifest does not parse. A Git dependency declares a pinned tree, extracted once per commit and checked against
+    the lock's digest.
     """
     root = Path(manifest).parent()
     match parse_document(content, manifest):
@@ -1041,7 +1036,7 @@ def declarations_of(manifest: str, content: bytes) -> Declarations:
             mut dependencies = [
                 dependency.path
                 for dependency in intent.dependencies
-                if not dependency.rust_facet and dependency.git is None
+                if dependency.git is None
             ]
             # A Git dependency is read from its pinned tree, which capture finds when it walks (`dependency_directory`).
             for dependency in intent.dependencies:

@@ -3,6 +3,7 @@
 from rust::incan_stdlib::testing import TestEnv
 from rust::std::fs import File, FileTimes
 from rust::std::process import Command
+from rust::std::process import id as process_id
 from std.environ import get_or
 from std.fs import Path
 from pub::incan_platform.store import Lookup, Snapshot, begin, commit, keys_with_prefix, lookup, owned, put
@@ -30,7 +31,7 @@ const EPOCH: str = "incan.engine.build-epoch\t"
 
 
 pub def test_first_named_project_capture_uses_the_baked_program_reach() -> Result[None, str]:
-    """Prove the cold publication, an unchanged launch, an import edit, and a refused pinned publication."""
+    """Prove the published reach, replay, Incan and Rust edits, and refusal after an interrupted publication."""
     scratch = scratch_directory()?
     root = io_result(scratch.path().resolve())?
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
@@ -49,7 +50,65 @@ pub def test_first_named_project_capture_uses_the_baked_program_reach() -> Resul
     channel.transport.close()?
     await_exit(child, true)?
     result?
-    return check_fault(binary, root)
+    check_fault(binary, root)?
+    verify_rust_program(binary, root.joinpath("own-rust"), false)?
+    return verify_rust_program(binary, root.joinpath("path-rust"), true)
+
+
+def verify_rust_program(binary: str, root: Path, dependency: bool) -> Result[None, str]:
+    """Run a program whose Rust facet is either its own library or an editable Rust-only workspace edge."""
+    app = root.joinpath("app")
+    source = app.joinpath("src/main.incn")
+    make_directory(source.parent())?
+    project = "[project]\nname = \"capture_app\"\nversion = \"1.0.0\"\n"
+    script = "[project.scripts]\nmain = \"src/main.incn\"\n"
+    facet = "[rust]\nname = \"capture_native\"\ntype = \"lib\"\nbuild-script = false\n"
+    mut library = app.joinpath("rust/src/lib.rs")
+    mut value = int(process_id()) * 100 + 10
+    if dependency:
+        value += 10
+        leaf = root.joinpath("leaf")
+        library = leaf.joinpath("src/lib.rs")
+        write(root.joinpath("loaf.toml"), "[workspace]\nmembers = [\"app\", \"leaf\"]\n")?
+        make_directory(library.parent())?
+        leaf_project = "[project]\nname = \"crates-io/capture_native\"\nversion = \"1.0.0\"\n"
+        write(leaf.joinpath("loaf.toml"), leaf_project + facet)?
+        edge = "capture_native = { loaf = \"crates-io/capture_native\", path = \"../leaf\" }"
+        write(app.joinpath("loaf.toml"), project + script + f"[dependencies]\n{edge}\n")?
+    else:
+        make_directory(library.parent())?
+        write(app.joinpath("loaf.toml"), project + script + facet + "[rust.source]\nroot = \"rust\"\n")?
+    write(source, "from rust::capture_native import value\n\ndef main() -> None:\n    println(value())\n")?
+    store = root.joinpath("bakery")
+    make_directory(store)?
+    mut identity = service_identity(store)?
+    identity.service_generation = service_generation(binary)?
+    mut child = launch_service(binary, store, identity, {})?
+    mut channel = await_service(store, identity)?
+    channel.transport.wait_at_most(600)
+    result = rust_requests(channel, store, source, library, value)
+    channel.transport.close()?
+    await_exit(child, true)?
+    return result
+
+
+def rust_requests(mut channel: Channel, store: Path, source: Path, library: Path, value: int) -> Result[None, str]:
+    """Verify that a settled replay notices Rust-only edits and selects the new executable exactly once."""
+    write(library, f"pub fn value() -> i64 {{ {value} }}\n")?
+    _ = completed_request(channel, store, source, 1, f"{value}\n".encode("utf-8"))?
+    warm, selected = completed_request(channel, store, source, 2, f"{value}\n".encode("utf-8"))?
+    assert warm.input(library.0) is not None
+    write(library, f"pub fn value() -> i64 {{ {value + 1} }}\n")?
+    edited, rebuilt = completed_request(channel, store, source, 3, f"{value + 1}\n".encode("utf-8"))?
+    assert edited.identity()? != warm.identity()? and rebuilt.digest != selected.digest
+    repeated, replayed = completed_request(channel, store, source, 4, f"{value + 1}\n".encode("utf-8"))?
+    assert repeated == edited and replayed.digest == rebuilt.digest
+    extra = library.parent().joinpath("extra.rs")
+    write(extra, f"pub fn next() -> i64 {{ {value + 2} }}\n")?
+    write(library, "mod extra;\npub fn value() -> i64 { extra::next() }\n")?
+    extended, _ = completed_request(channel, store, source, 5, f"{value + 2}\n".encode("utf-8"))?
+    assert extended.input(extra.0) is not None
+    return Ok(None)
 
 
 def write_project(project: Path) -> Result[Path, str]:

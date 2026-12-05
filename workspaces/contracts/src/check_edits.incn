@@ -40,7 +40,7 @@ pub def compare_check_edits(
     """
     # 1. The first check is the case's ordinary comparison.
     first = traced(incan, command, project)?
-    mut failures = compare("check", header, first.outcome)
+    mut failures = compare("check", header, first.outcome, project)
     # 2. An unchanged unit replays its stored report byte for byte.
     repeat = traced(incan, command, project)?
     failures = failures + differences("the unchanged repeat", first.outcome, repeat.outcome)
@@ -80,6 +80,8 @@ def relocated_check(incan: str, command: list[str], files: Dict[str, bytes]) -> 
     if not noted(fresh.notes, CHECKED):
         failures.append(f"the copy's check with its own bakery was not checked; Oven noted: {listing(fresh.notes)}")
     return Ok(failures)
+
+
 def edited_check(
     incan: str,
     command: list[str],
