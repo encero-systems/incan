@@ -292,6 +292,7 @@ impl TypeChecker {
             );
         }
         self.check_declaration_type_param_bounds(&alias.type_params);
+        self.enter_owner_bound_scope(&alias.type_params);
         self.refuse_unsupported_callable_markers(
             &alias.type_params,
             CallableMarkerOwner::Nominal {
@@ -300,6 +301,7 @@ impl TypeChecker {
             },
         );
         let _ = self.resolve_type_checked(&alias.target);
+        self.current_type_param_bound_details.pop();
         self.symbols.exit_scope();
     }
 

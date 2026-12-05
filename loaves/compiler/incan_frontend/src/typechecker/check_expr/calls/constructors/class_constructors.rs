@@ -33,7 +33,7 @@ impl TypeChecker {
         {
             return;
         }
-        self.refuse_unsatisfied_nominal_type_arguments(name, &bindings, TypeArgumentOrigin::Inferred, span);
+        self.refuse_unsatisfied_nominal_type_arguments(name, &bindings, TypeArgumentOrigin::Inferred, &[], span);
         let carrier = self.constructor_result_type_with_bindings(name, &bindings);
         self.type_info.calls.body_ir_constructor_types.insert(span, carrier);
     }
@@ -296,6 +296,7 @@ impl TypeChecker {
             type_name,
             &type_bindings,
             TypeArgumentOrigin::Inferred,
+            &[],
             call_span,
         );
 

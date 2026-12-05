@@ -307,7 +307,11 @@ impl TypeChecker {
                 .push(errors::rust_crate_root_used_as_type(name.as_str(), &info.path, ty.span));
             return ResolvedType::Unknown;
         }
-        let resolved = self.resolve_known_annotation(&ty.node);
+        let resolved = self.resolve_unexpanded_annotation(&ty.node);
+        if self.validate_source_type_names {
+            self.refuse_written_type_bounds(ty, &resolved);
+        }
+        let resolved = self.expand_type_aliases(resolved);
         // Only the checking pass sees every declaration's derives; collection may resolve a name declared further on.
         if self.validate_source_type_names {
             self.refuse_unhashable_collection_keys(ty, &resolved);
@@ -320,6 +324,11 @@ impl TypeChecker {
     /// Checking prepares the proofs and validates the annotation before calling this resolver. An API projection
     /// that has no retained composite type can use the same proofs without reopening source or checking again.
     pub(crate) fn resolve_known_annotation(&self, annotation: &Type) -> ResolvedType {
+        self.expand_type_aliases(self.resolve_unexpanded_annotation(annotation))
+    }
+
+    /// Resolve annotation names and canonical carriers while each written alias still has its own argument list.
+    pub(super) fn resolve_unexpanded_annotation(&self, annotation: &Type) -> ResolvedType {
         let resolved = resolve_type_with_rust_arg_renderer(
             annotation,
             &self.symbols,
@@ -328,8 +337,7 @@ impl TypeChecker {
             &|segments| self.qualified_type_annotation_resolved_type(segments),
         );
         let resolved = self.normalize_union_member_identity(resolved);
-        let resolved = self.retain_qualified_annotation_nominals(annotation, resolved);
-        self.expand_type_aliases(resolved)
+        self.retain_qualified_annotation_nominals(annotation, resolved)
     }
 
     /// Defer the first supported result mode at any aggregate depth while refusing every other ownership wrapper.
