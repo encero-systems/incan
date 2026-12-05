@@ -83,8 +83,8 @@ from unit_compiler import (
 )
 from unit_rust import compile_library_unit, prepare_native
 from unit_transport import CompilerSourceCapture
-from callable_products import desugared_by_a_dependency
-from unit_freshness import Key, fingerprint, unit_key, unit_key_and_reach
+from callable_products import desugared_by_a_dependency, select_graph_rust_facts
+from unit_freshness import Key, collect_program_reach, fingerprint, unit_key, unit_key_and_reach
 from unit_sources import SourceGraph
 from observation import FileMetadata, SourceReading, file_metadata, trace
 from shared_link import carriers_present, development_link, linkage_key, library_witness
@@ -173,7 +173,7 @@ pub def check_program(
     toolchain.console = console
     asked = requested_unit(Path(epoch.roots[0]), epoch.selection.profile, unit_options, toolchain, home.standard)?
     verify_scheduled_origin(asked, scheduled_origin)?
-    ready = prepared_for(view, asked, toolchain)?
+    mut ready = prepared_for(view, asked, toolchain)?
     if ready.trust_stop != "":
         if not is_editor_view(view) or format != "json":
             return Err(ready.trust_stop)
@@ -188,6 +188,9 @@ pub def check_program(
         trace(f"unit {ready.package} {ready.kind}: whole-unit check ({whole})")
         whole_check = check_prepared(ready, toolchain, format, None, is_editor_view(view))?
         return Ok(CheckOutcome(code=whole_check.code, console=console))
+    if len(ready.rust_fact_facades) > 0 or ready.rust_fact_imported_abi != "":
+        graph = collect_program_reach(ready, toolchain)?
+        ready = select_graph_rust_facts(ready, graph)?
     # Only the owners this request's edit reaches change between keystrokes; the view's pages are kept for the rest.
     reading = body_reading(admission, view, ready, epoch.inputs, record_writer)?
     invalidating = begin_work()
@@ -814,7 +817,7 @@ pub def prepare_program(
         true => Some(ProviderBodyWork(supported=toolchain.supports_provider_body_count))
         false => None
     described, _ = prepare_project_library(planned, toolchain, work)?
-    ready = prepared_for(view, described, toolchain, work)?
+    mut ready = prepared_for(view, described, toolchain, work)?
     provider_bodies = match work:
         Some(providers) => providers.total()
         None => ProviderBodyTotal()
@@ -829,6 +832,7 @@ pub def prepare_program(
     mut reach: Option[SourceGraph] = None
     if whole == "":
         keyed, graph = unit_key_and_reach(ready, toolchain)?
+        ready = select_graph_rust_facts(ready, graph)?
         key = Some(keyed)
         reach = graph
     record_work(Operation.EnginePrepare, epoch.roots[0], preparing)

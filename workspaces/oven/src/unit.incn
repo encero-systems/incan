@@ -140,6 +140,12 @@ pub model UnitDescription:
     pub checked_products: Option[str] = None
     # Lowering also validates each body and its checked feature witnesses. External compiler inputs stay in this key.
     pub lowering_context: Option[str] = None
+    # Native artifact and ABI identities for graph receipts. The compiler descriptor does not carry this digest.
+    pub rust_facts_context: str = ""
+    # Provider ABI behind ordinary Incan interfaces, selected only when the source graph can read it through Rust.
+    pub rust_fact_imported_abi: str = ""
+    # An Incan facade can also be imported as Rust. Its artifact is selected after module collection.
+    pub rust_fact_facades: list[NativeCrate] = []
     # Oven retains the selected graph in memory; it is not part of the compiler's unit description.
     pub facets: list[LocalFacet] = []
     # The active features only `incan test --feature NAME` adds: testing features that `std.testing.feature(NAME)`

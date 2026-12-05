@@ -3,18 +3,20 @@ Publish a request's records in the shared graph view when another request moved 
 The move is only the trigger to look: each evaluation this request made is published when every record it read outside
 this request still holds in the current view, and the readers the current view holds of the records this request
 changes are retired there, as they were in the view it selected. An evaluation whose read no longer holds is a
-conflict: the evaluations that hold on their own are published, and the request runs again on the new view.
+conflict. The engine publishes the evaluations that still hold and the captured inputs they read, then runs the
+request on the new view.
 """
 
-from pub::incan_platform.store import Snapshot, Transaction, begin_compared, get, stage_put
+from pub::incan_platform.store import Lookup, Snapshot, Transaction, begin_compared, get, lookup
 from pub::incan_platform.store.codec import KIND_VALUE, Write
 from pub::internal_models import decode_read_receipt
 from pub::internal_models.checker_records import CHECKER_PROFILE
+from pub::internal_models.namespace_order import checking_basis_key
 from pub::internal_models.records import ReadReceipt, ReadWitness, RecordKey, RecordRequest, encode_record_key
 from pub::internal_models.source_value_records import SOURCE_PROFILE
 from compiler_graph_records import (
-    DirectReader, InputReaders, evaluation_keys, evaluation_record_key, output_index_key, select_edit_readers,
-    supersede_outputs, witness_request, witnesses_validate,
+    DirectReader, InputReaders, evaluation_keys, evaluation_record_key, namespace_order_key, output_index_key,
+    select_edit_readers, supersede_outputs, witness_request, witnesses_validate,
 )
 from compiler_graph_rows import read_pointer
 from compiler_owner_retirement import OWNER_FAMILIES, retire_stale_readers
@@ -85,32 +87,81 @@ pub def settle_on_moved_view(
 
 pub def holding_evaluations(current: Snapshot, transaction: Borrowed[Transaction]) -> Result[Option[Transaction], str]:
     """
-    The evaluations of `transaction` that hold in `current` on their own, staged against `current`: each read holds
-    there or is another of these evaluations' output, and an owner's evaluations go together or not at all.
+    Stage the evaluations that still hold and the captured inputs they read.
+
+    1. Find captured inputs with no current binding.
+    2. Keep evaluations whose reads hold in `current`, come from another retained evaluation, or use those inputs.
+       An owner's evaluations go together.
+    3. Publish those evaluations and only the captured inputs they read.
     """
-    mut values: Dict[str, bytes] = {}
-    for write in transaction.writes:
-        if write.kind == KIND_VALUE:
-            values[write.key] = write.value
+    # 1. Resolve exact staged keys without copying their payloads.
+    positions = {transaction.writes[index].key: index for index in range(len(transaction.writes))}
     mut held = fresh_evaluations(transaction)?
+    captured = missing_captured_inputs(current, transaction.writes, positions, held)?
+
+    # 2. A discarded output can invalidate another owner.
     mut changing = true
     while changing:
-        produced = set([evaluation.value_key for evaluation in held])
+        supplied = set([evaluation.value_key for evaluation in held] + [key for key in captured])
         mut failed: set[str] = set()
         for evaluation in held:
-            if not holds(current, evaluation, produced)?:
+            if not holds(current, evaluation, supplied)?:
                 failed.add(evaluation.owner)
         changing = len(failed) > 0
         held = [evaluation for evaluation in held if evaluation.owner not in failed]
     if len(held) == 0:
         return Ok(None)
+
+    # 3. Carry each required input once, using the same staged write as full publication.
     mut staged = begin_compared(current)
+    mut staged_keys: set[str] = set()
     for evaluation in held:
-        for key in evaluation.keys:
-            if key in values:
-                stage_put(staged, key, values[key])
+        for key in holding_keys(evaluation, captured)?:
+            if key in positions and key not in staged_keys:
+                staged.writes.append(transaction.writes[positions[key]])
+                staged_keys.add(key)
     supersede_outputs(current, staged)?
     return Ok(Some(staged))
+
+
+def missing_captured_inputs(
+    current: Snapshot, writes: Borrowed[list[Write]], positions: Borrowed[Dict[str, int]],
+    evaluations: Borrowed[list[FreshEvaluation]],
+) -> Result[set[str], str]:
+    """
+    Find staged values that supply a positive read and are absent from the current view. An evaluation's output
+    can only be supplied by that evaluation. A live record in the view is validated by the ordinary witness check.
+    """
+    produced = set([evaluation.value_key for evaluation in evaluations])
+    mut checked: set[str] = set()
+    mut captured: set[str] = set()
+    for evaluation in evaluations:
+        for witness in evaluation.receipt.witnesses:
+            if let ReadWitness.Found(found, _) = witness:
+                key = encode_record_key(found.request.key)?
+                if key in checked or key in produced or key not in positions:
+                    continue
+                checked.add(key)
+                if writes[positions[key]].kind != KIND_VALUE:
+                    continue
+                if let Lookup.Absent = store_result(lookup(current, key))?:
+                    captured.add(key)
+    return Ok(captured)
+
+
+def holding_keys(evaluation: Borrowed[FreshEvaluation], captured: Borrowed[set[str]]) -> Result[list[str], str]:
+    """Keep the evaluation's captured reads and its authorities for reuse and subsequent ranked checking."""
+    preparation = evaluation.receipt.preparation
+    mut keys = [key for key in evaluation.keys]
+    keys.append(namespace_order_key(preparation.rank_certificate))
+    if evaluation.receipt.scope.profile == CHECKER_PROFILE and preparation.output.family in ["local", "final"]:
+        keys.append(checking_basis_key(preparation.output)?)
+    for witness in evaluation.receipt.witnesses:
+        if let ReadWitness.Found(found, _) = witness:
+            key = encode_record_key(found.request.key)?
+            if key in captured:
+                keys.append(key)
+    return Ok(keys)
 
 
 def fresh_evaluations(transaction: Borrowed[Transaction]) -> Result[list[FreshEvaluation], str]:
