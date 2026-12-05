@@ -9,6 +9,7 @@ from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
 from files import make_directory, write
+from lowering_record_fixtures import lowering_example_run, proof_count, stop_example_engine
 from scratch import scratch_directory
 from test_whole_unit_records import metadata_native_starts
 from pub::incan_platform.error_text import io_result
@@ -50,6 +51,43 @@ pub def test_metadata_names_the_inputs_that_changed_since_the_crate_was_built() 
     assert "the crate's sources changed since crate `leafy` was built" in stale.errors, stale.errors
     assert len(stale.native) == 0, f"metadata prepared native code for a stale crate: {stale.native}"
     return Ok(None)
+
+
+pub def test_a_rust_layout_edit_rechecks_the_module_that_reads_it() -> Result[None, str]:
+    """A Rust layout change reaches the checker and plan on normal builds (#3793)."""
+    scratch = scratch_directory()?
+    project = scratch.path().joinpath("layout")
+    store = scratch.path().joinpath("bakery")
+    source = layout_project(project)?
+    native = project.joinpath("rust/src/lib.rs")
+    original = "pub struct Reading { pub value: i64 }\npub fn reading() -> Reading { Reading { value: 71 } }\n"
+    write(native, original)?
+    cold = lowering_example_run(binary(), source, store, "71")?
+    assert proof_count(cold, "body_evaluations")? == 1
+    fields = "pub struct Reading { pub value: i64, pub quality: i64 }\n"
+    write(native, fields + "pub fn reading() -> Reading { Reading { value: 71, quality: 4 } }\n")?
+    edited = lowering_example_run(binary(), source, store, "71")?
+    assert proof_count(edited, "body_evaluations")? == 1
+    assert proof_count(edited, "body_ir_evaluations")? == 1
+    assert proof_count(edited, "native_bakes")? == 1
+    unchanged = lowering_example_run(binary(), source, store, "71")?
+    assert proof_count(unchanged, "body_evaluations")? == 0
+    assert proof_count(unchanged, "native_bakes")? == 0
+    return stop_example_engine(binary(), store)
+
+
+def layout_project(root: Path) -> Result[Path, str]:
+    """A one-module project that reads and prints a field of an imported Rust struct."""
+    make_directory(root.joinpath("src"))?
+    make_directory(root.joinpath("rust/src"))?
+    manifest = "[project]\nname = 'checked_rust_layout'\nversion = '0.1.0'\n"
+    scripts = "[project.scripts]\nmain = 'src/main.incn'\n"
+    facet = "[rust]\nname = 'checked_rust_layout_native'\ntype = 'lib'\nbuild-script = false\n[rust.source]\nroot = 'rust'\n"
+    write(root.joinpath("loaf.toml"), manifest + scripts + facet)?
+    source = root.joinpath("src/main.incn")
+    imports = "from rust::checked_rust_layout_native import Reading, reading\n\n\n"
+    write(source, imports + "def main() -> None:\n    let value: Reading = reading()\n    println(value.value)\n")?
+    return Ok(source)
 
 
 def workspace(root: Path) -> Result[Path, str]:
