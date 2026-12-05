@@ -17,9 +17,10 @@ from graph_incan import (
     publish_prepared_graph,
 )
 from graph_queries import nested, text
-from bakery import bakery, bind_selected_library, find, reached
-from view_directory import restore_recorded_view, viewed_fact
-from bakery_views import read_view
+from bakery import bakery, bind_selected_library, find, library_fact, reached
+from bakery_records import Fact
+from view_directory import repair_view, restore_recorded_view
+from bakery_views import ViewSelection, read_view
 from view_lock import write_project_view_lock
 from home import dependency_artifact_dir
 from intake import ManifestReader, library_source, read_project
@@ -528,15 +529,25 @@ def compiled_candidate(
 ) -> Result[Option[CompiledDirectory], str]:
     """Repair and select a candidate during one hold, retaining the generation for later graph reads."""
     held = write_project_view_lock(candidate)?
+    manifest = f"{artifact_stem(package)}.incnlib"
     mut directory = candidate
-    if let Some(fact) = viewed_fact(candidate)?:
-        directory = fact
-    if not directory.joinpath(f"{artifact_stem(package)}.incnlib").is_file():
+    mut project_binding: Option[tuple[Path, ViewSelection, Fact]] = None
+    if let Some(marker) = read_view(candidate)?:
+        store = bakery()?
+        fact = match library_fact(store, marker)?:
+            Some(found) => found
+            None => return Ok(None)
+        if marker.recorded_layout() is None:
+            repair_view(store, fact, candidate)?
+            project_binding = Some((store, marker, fact))
+        else:
+            directory = bind_selected_library(store, marker, fact)?
+    if not directory.joinpath(manifest).is_file():
         return Ok(None)
     verify_compiled_loaf(directory, package, version, features)?
-    mut interface = directory
-    if let Some(marker) = read_view(directory)?:
-        interface, _ = bind_selected_library(bakery()?, marker)?
+    interface = match project_binding:
+        Some((store, marker, fact)) => bind_selected_library(store, marker, fact)?
+        None => directory
     graph = directory.joinpath(f"{artifact_stem(package)}.incngraph")
     if not graph.is_file():
         return Ok(Some(CompiledDirectory(directory=directory, interface=interface)))

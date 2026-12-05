@@ -1,8 +1,10 @@
 # behavior: A scoped path Loaf builds and exports its graph by Rust crate name, with absent and false build-script declarations (#2707).
+# fresh-project:
 # cli-commands:
 #   oven build .
 # expect-stdout:
 # expect-stderr:
+#   oven build: admitted the local Loaf crates-io/leafy from <project>/leafy by copy (2 files, 253 bytes, sha256:e47a37dfa41f2e6d6466469fb7d3fb6aeb92850514c08cdf0e5e9ae1f5c0532a); later edits to it reach consumers after `oven update crates-io/leafy`, while a workspace member builds from its sources
 # expect-exit: 0
 
 from rust::leafy import value

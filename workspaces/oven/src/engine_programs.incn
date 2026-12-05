@@ -604,8 +604,7 @@ def settle_record_program(
     for input in epoch.inputs:
         if frozen_path(input.path, installed, request.toolchain.sysroot):
             continue
-        if not captured_file_current(Path(input.path), input.metadata):
-            return Err("captured inputs changed before native selection; submit a new request")
+        require_captured_file(Path(input.path), input.metadata)?
     record_work(Operation.EngineInputVerification, epoch.roots[0], verifying_inputs)
     shared_graph = graph.view == HOME_VIEW
     mut request_transaction = projected.transaction
@@ -1169,11 +1168,18 @@ def executable_payload(fact: Fact, name: str) -> Result[str, str]:
             return Ok(file.digest)
     return Err("unit record does not contain the selected executable")
 
-def captured_file_current(path: Path, recorded: FileMetadata) -> bool:
-    """Refuse a file replaced while compilation ran; this observation never enters compilation identity."""
+def require_captured_file(path: Path, recorded: FileMetadata) -> Result[None, str]:
+    """Refuse a file replaced while compilation ran and report the two observations."""
+    mut current = "missing"
     match file_metadata(path):
-        Ok(Some(found)) => return found == recorded
-        _ => return false
+        Ok(Some(found)) =>
+            if found == recorded:
+                return Ok(None)
+            current = found.stamp()
+        Ok(None) => pass
+        Err(reason) => current = f"unreadable ({reason})"
+    observed = f"captured {recorded.stamp()}, found {current}"
+    return Err(f"captured inputs changed before native selection at {path.0} ({observed}); submit a new request")
 
 
 def frozen_path(path: str, installed: str, sysroot: str) -> bool:

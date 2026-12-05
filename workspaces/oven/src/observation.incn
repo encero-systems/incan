@@ -643,6 +643,6 @@ pub def note_variable(name: str, observed: str) -> None:
     WATCHED.note_variable(name, observed)
 
 
-def reasoning_traced() -> bool:
+pub def reasoning_traced() -> bool:
     """Whether this command records Oven's reasoning: the channel is on, or `OVEN_TRACE` for one more release."""
     return get_or("INCAN_ENGINE_TRACE", "") != "" or get_or("OVEN_TRACE", "") != ""

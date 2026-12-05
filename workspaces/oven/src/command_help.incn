@@ -315,6 +315,7 @@ def unit_help(surface: str, command: str) -> str:
             "  --program-entry PATH   Add a program entry to a program build; repeatable.",
             "  --engine-report        Retain and print unit counters.",
             "  --locked               Refuse a missing or stale oven.lock.",
+            "  --source-identity      Print the resolved source identity as JSON without compiling.",
             "  --report json          Print a JSON build report: version, artifacts, outcome and time.",
             "  --report-output PATH   Write the build report to PATH instead of stdout.",
         ],

@@ -16,7 +16,8 @@ from home_paths import bakery
 from rust_build import BuiltUnit, RustBuild, artifact_context, facet_search, facet_slot, prepared_build, rust_output
 from rust_facts import refresh as refresh_rust_facts
 from rust_manifest import RustFacet, package_environment, rust_facet
-from rust_units import library_artifact, library_compile_arguments, rust_library_graph_key, rust_library_producer_key
+from rust_units import library_artifact, library_compile_arguments, rust_library_graph_key
+from rust_library_identity import rust_library_producer_key
 from unadmitted_rust import RustInputKind, UnadmittedReason, UnadmittedRust, input_kind
 from json_fields import required_items, required_text
 from unit_transport import read_unit_document

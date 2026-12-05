@@ -1,0 +1,44 @@
+"""Read each selected Loaf archive once and preserve the rule that produced its digest."""
+
+from std.fs import Path
+from std.json import JsonValue
+from error_text import intake_result
+from intake import ManifestReader, admitted_digest, read_manifest_snapshot
+from local_admission import loaf_entries_from_snapshot
+from source_archive_codec import archive_digest
+
+pub const ARCHIVE_RULE: str = "incan.loaf.source-archive/1"
+pub const REGISTRY_RULE: str = "incan.registry.package-checksum/1"
+pub const LIBRARY_SOURCES: str = "library_source_identities"
+pub const SOURCE_OPTION: str = "--source-identity"
+pub const SOURCE_UNAVAILABLE: i32 = 3
+
+
+pub class SourceReads:
+    """Canonical source archives shared by all facets that reached the same directory in this question."""
+
+    identities: Dict[str, str] = {}
+    pub files: int = 0
+    pub size: int = 0
+
+    pub def digest(mut self, directory: str, reader: ManifestReader) -> Result[str, str]:
+        """Use an already admitted archive or read the same archive from its live directory once."""
+        if let Some(found) = self.identities.get(directory):
+            return Ok(found)
+        if let Some(admitted) = admitted_digest(reader, directory):
+            self.identities[directory] = admitted
+            return Ok(admitted)
+        root = Path(directory)
+        snapshot = intake_result(read_manifest_snapshot(root, reader))?
+        entries = loaf_entries_from_snapshot(root, snapshot)?
+        self.files += len(entries)
+        for entry in entries:
+            self.size += len(entry.data)
+        digest = archive_digest(entries)?
+        self.identities[directory] = digest
+        return Ok(digest)
+
+
+pub def identity_record(rule: str, digest: str) -> JsonValue:
+    """The rule and digest, portable together as one identity."""
+    return JsonValue.object({"rule": JsonValue.string(rule), "digest": JsonValue.string(digest)})
