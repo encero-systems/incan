@@ -83,9 +83,9 @@ fn imported_newtype_diagnostics_name_the_declaration() -> Result<(), Box<dyn std
     Ok(())
 }
 
-/// Reading a local newtype's method as a field names its source declaration.
+/// Reading a local newtype's method without a call names both the method and its source declaration.
 #[test]
-fn local_newtype_field_diagnostic_names_the_declaration() -> Result<(), Box<dyn std::error::Error>> {
+fn local_newtype_method_diagnostic_names_the_declaration() -> Result<(), Box<dyn std::error::Error>> {
     let source = r#"type Meters = newtype int:
     pub def doubled(self) -> int:
         return self.0 * 2
@@ -94,7 +94,11 @@ def main() -> None:
     println(Meters(3).doubled)
 "#;
     let error = one_type_error(source, &[])?;
-    assert_eq!(error.message, "Type 'Meters' has no field 'doubled'");
+    assert_eq!(
+        error.message,
+        "The method 'doubled' of 'Meters' cannot be read as a value without a call"
+    );
+    assert!(error.hints().iter().any(|hint| hint.contains("() => value.doubled()")));
     assert_eq!(code_for_error(&error, DiagnosticPhase::Typecheck), "INCAN-T0001");
     Ok(())
 }

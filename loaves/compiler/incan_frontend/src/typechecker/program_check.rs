@@ -477,6 +477,7 @@ impl TypeChecker {
             self.errors
                 .push(CompileError::type_error(error.to_string(), Span::default()));
         }
+        self.refuse_untyped_values();
         // Split fatal errors from non-fatal diagnostics.
         let all = std::mem::take(&mut self.errors);
         let (fatal, non_fatal): (Vec<_>, Vec<_>) = all

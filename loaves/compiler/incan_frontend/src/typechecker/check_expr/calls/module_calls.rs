@@ -21,7 +21,7 @@ impl TypeChecker {
         let (module_name, module_path) = self.imported_module_for_expr(base)?;
         self.record_module_namespace_reference(base.span, &module_path);
         if let Some((head, head_span)) = Self::dotted_namespace_head(base) {
-            let _ = self.check_ident(head, head_span);
+            self.check_namespace_head(head, head_span);
         }
         let resolved = match self.resolve_module_namespace_member(&module_path, member) {
             Ok(resolved) => resolved,

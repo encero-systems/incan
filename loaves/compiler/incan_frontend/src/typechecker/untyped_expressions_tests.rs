@@ -1,0 +1,120 @@
+//! An expression of an accepted module left without a type is refused once, at the expression, and never on top of
+//! another diagnostic (#3918).
+
+use crate::ast::{Program, Span};
+use crate::diagnostics::CompileError;
+use crate::symbols::ResolvedType;
+use crate::typechecker::TypeChecker;
+
+/// Parse a fixture without losing lexer or parser errors.
+fn parse(source: &str) -> Result<Program, Box<dyn std::error::Error>> {
+    let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+    Ok(crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?)
+}
+
+/// A checker whose module recorded one typed and one untyped expression, the latter at 10..14.
+fn checker_with_an_untyped_expression() -> TypeChecker {
+    let mut checker = TypeChecker::new();
+    let expressions = &mut checker.type_info.expressions.expr_types;
+    expressions.insert(Span::new(10, 14), ResolvedType::Unknown);
+    expressions.insert(Span::new(20, 21), ResolvedType::Int);
+    checker
+}
+
+/// The check reports a missing expression type once with its stable diagnostic.
+#[test]
+fn an_untyped_expression_of_an_accepted_module_is_refused_once() {
+    let mut checker = checker_with_an_untyped_expression();
+    checker.refuse_untyped_values();
+    assert_eq!(
+        checker.errors.len(),
+        1,
+        "one refusal, at the untyped expression: {:?}",
+        checker.errors
+    );
+    let error = &checker.errors[0];
+    assert_eq!((error.span.start, error.span.end), (10, 14));
+    assert_eq!(
+        error.message,
+        "the compiler could not determine the type of this expression"
+    );
+    assert_eq!(error.stable_code(), Some("INCAN-T0139"));
+    assert_eq!(
+        error.hints(),
+        ["this is a gap in the compiler, not an error in your program: please report it with this expression"]
+    );
+    assert!(
+        crate::diagnostics::explain("INCAN-T0139").is_some(),
+        "the code has a catalog explanation"
+    );
+}
+
+/// An existing error accounts for types left unknown during diagnostic recovery.
+#[test]
+fn an_untyped_expression_after_another_diagnostic_is_not_refused_again() {
+    let mut checker = checker_with_an_untyped_expression();
+    checker
+        .errors
+        .push(CompileError::type_error("earlier".to_string(), Span::new(0, 1)));
+    checker.refuse_untyped_values();
+    assert_eq!(
+        checker.errors.len(),
+        1,
+        "the earlier diagnostic explains it: {:?}",
+        checker.errors
+    );
+}
+
+/// An ordinary source error suppresses the final unresolved-value refusal.
+#[test]
+fn an_ordinary_type_error_reports_only_its_own_error() -> Result<(), Box<dyn std::error::Error>> {
+    let program = parse(
+        "def main() -> None:\n    predicate = (item) => item == 7\n    value: int = \"text\"\n    println(value + missing())\n",
+    )?;
+    let mut checker = TypeChecker::new();
+    let errors = checker
+        .check_test_program_with_imports(&program, &[])
+        .err()
+        .unwrap_or_default();
+    assert!(!errors.is_empty(), "the program is refused");
+    assert!(
+        errors.iter().all(|error| error.stable_code() != Some("INCAN-T0139")),
+        "no gap refusal on top of the program's own errors: {errors:?}"
+    );
+    Ok(())
+}
+
+/// A closure with no expected signature refuses the parameter, even when its body ignores it.
+#[test]
+fn an_untyped_binding_is_refused_at_the_parameter() -> Result<(), Box<dyn std::error::Error>> {
+    for (body, parameter) in [("true", "unused"), ("item == item", "item")] {
+        let source = format!("def main() -> None:\n    predicate = ({parameter}) => {body}\n");
+        let mut checker = TypeChecker::new();
+        let errors = checker
+            .check_test_program_with_imports(&parse(&source)?, &[])
+            .err()
+            .unwrap_or_default();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let error = &errors[0];
+        assert_eq!(error.stable_code(), Some("INCAN-T0139"));
+        assert_eq!(source.get(error.span.start..error.span.end), Some(parameter));
+        assert!(error.message.contains(parameter));
+        assert!(error.hints().iter().any(|hint| hint.contains("function type")));
+    }
+    Ok(())
+}
+
+/// Two writes in an OR-pattern introduce one binding and share its refusal.
+#[test]
+fn an_untyped_or_pattern_binding_is_refused_once() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "def main() -> None:\n    value = None\n    match value:\n        case Some(item) | Some(item):\n            println(item)\n        case None:\n            pass\n";
+    let errors = TypeChecker::new()
+        .check_test_program_with_imports(&parse(source)?, &[])
+        .err()
+        .unwrap_or_default();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let error = &errors[0];
+    assert_eq!(error.stable_code(), Some("INCAN-T0139"));
+    assert_eq!(source.find("item"), Some(error.span.start));
+    Ok(())
+}

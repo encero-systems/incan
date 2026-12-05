@@ -248,7 +248,7 @@ The profile must be `debug` or `release`. A unit the engine keeps no declaration
 
 ## `oven check`
 
-Checks the source at `PATH` without producing an executable. A directory, or no `PATH`, selects the Loaf at or above it and checks the entry [`oven build`](#oven-build) selects for it; a Loaf without an Incan entry is refused. `--format` accepts `text` (default) or `json`. Successful checks exit zero; errors exit nonzero.
+Checks the source at `PATH` without producing an executable. A directory, or no `PATH`, selects the Loaf at or above it and checks the entry [`oven build`](#oven-build) selects for it; a Loaf without an Incan entry is refused. `--format` accepts `text` (default) or `json`. Successful checks exit zero; errors exit nonzero. A successful check determines the type of every value expression and binding. If the check has no other error, it refuses an unresolved value where the missing type originates (`INCAN-T0139`). An unexpanded vocabulary block and an embedded fragment are exempt, as the [vocabulary fragment contract](../../RFCs/160_vocabulary_in_incan_and_native_desugarers.md#embedded-fragments-rfc-081) assigns their handling to the vocabulary and leaves refusal of a fragment without a lowering hook to emission.
 
 The JSON report has `schema_version: 2`, Boolean `ok`, and a `diagnostics` array. Diagnostic entries carry `code`, `severity`, `phase`, `origin`, `message`, `primary_span`, `notes`, `hints` and `explain`, with additional related or comparison fields when applicable. `explain` is always the string `incan explain CODE`, with the diagnostic's code. Message wording is not stable. A span carries its source file and positions, including byte offsets.
 

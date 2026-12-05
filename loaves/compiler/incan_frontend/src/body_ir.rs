@@ -358,10 +358,18 @@ const fn hir_span(span: ast::Span) -> HirSourceSpan {
 struct CompoundIndexTarget {
     /// The span of the element read the parser repeated into the assigned value.
     read: ast::Span,
-    /// The element: the indexed value's place projected by the evaluated index.
-    place: bir::Place,
+    /// The evaluated receiver and index in the form required by the selected element read.
+    target: CompoundIndexRead,
     /// Each local's reads in the repeated text that the reuse does not lower, consumed when the read takes the place.
     unlowered_reads: Vec<(bir::LocalId, usize)>,
+}
+
+/// Invocation-local inputs shared by the read and write of a compound index assignment.
+enum CompoundIndexRead {
+    /// A builtin index projects the evaluated place.
+    Projection(bir::Place),
+    /// A checked index hook receives the evaluated receiver and index as arguments.
+    Hook(bir::Operand, bir::Operand),
 }
 
 /// Source reads still available for one local, including whether projections shortened the legacy countdown.
@@ -516,8 +524,8 @@ struct BodyBuilder<'type_info, 'source> {
     /// Nested evaluation cannot move one of these owners out from under the pending outer operand.
     pending_argument_reads: Vec<bir::LocalId>,
     /// The element an augmented index assignment (`items[i] += value`) writes, already evaluated, keyed by the span of
-    /// the element read its value repeats, with the reads of that repeated text the reuse leaves unlowered. The read
-    /// reuses the place, so the indexed value and the index are evaluated once, in written order (#3886).
+    /// the element read its value repeats, with the reads of that repeated text the reuse leaves unlowered. Both
+    /// builtin and user-defined indexes reuse their inputs in written order (#3886, #3897).
     compound_index_target: Option<CompoundIndexTarget>,
     /// Active normalized loop scopes. Reads of enclosing owners must survive the next iteration even at their last
     /// textual use.

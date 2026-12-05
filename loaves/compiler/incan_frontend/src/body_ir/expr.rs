@@ -443,7 +443,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             ast::Expr::Paren(inner) | ast::Expr::BracketCallee(inner) => self.lower_expr_to_operand(inner, scope, out),
             ast::Expr::Field(base, name) => self.lower_field_value(expr, base, name, scope, span, out),
             ast::Expr::Index(base, index) => {
-                if let Some(place) = self.reevaluated_index_target(expr.span) {
+                if let Some(super::CompoundIndexRead::Projection(place)) = self.take_compound_index_read(expr.span) {
                     let ty = self.resolve_ty(expr.span);
                     return self.source_place_operand(place, &ty);
                 }
@@ -772,7 +772,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             }
             // A `__getitem__` hook returns a value; it is not a projection of its receiver.
             ast::Expr::Index(base, index) if self.type_info.resolved_operator_call(expr.span).is_none() => {
-                if let Some(place) = self.reevaluated_index_target(expr.span) {
+                if let Some(super::CompoundIndexRead::Projection(place)) = self.take_compound_index_read(expr.span) {
                     return place;
                 }
                 // Written order: the indexed value, then the index (#3886).

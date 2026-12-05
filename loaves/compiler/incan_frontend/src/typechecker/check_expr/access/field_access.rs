@@ -430,7 +430,7 @@ impl TypeChecker {
             self.record_module_namespace_reference(base.span, &module_path);
         }
         if let Some((head, head_span)) = Self::dotted_namespace_head(base) {
-            let _ = self.check_ident(head, head_span);
+            self.check_namespace_head(head, head_span);
         }
         let resolved = match resolved {
             Ok(resolved) => resolved,
@@ -495,6 +495,11 @@ impl TypeChecker {
             }
             ResolvedNamespaceMemberKind::Symbol(SymbolKind::Module(_)) => {
                 self.type_info.expressions.ident_kinds.insert(span, IdentKind::Module);
+                if !self.is_namespace_position_span(span) {
+                    self.errors.push(errors::module_used_as_value(&callable, span));
+                } else {
+                    self.namespace_name_spans.insert(span);
+                }
                 Some(ResolvedType::Unknown)
             }
             ResolvedNamespaceMemberKind::Method(info) => {
@@ -864,6 +869,17 @@ impl TypeChecker {
                 if let Some(property_ty) = checker.resolve_nominal_property_type(type_name, None, field, span) {
                     return property_ty;
                 }
+                if let Some(inputs) = checker.nominal_method_inputs(type_name, field) {
+                    let receiver = match &base.node {
+                        Expr::Ident(name) => name.as_str(),
+                        _ => "value",
+                    };
+                    let read = MethodRead { receiver, method: field, inputs: &inputs };
+                    checker
+                        .errors
+                        .push(read.refusal(checker.diagnostic_nominal_name(type_name), span));
+                    return ResolvedType::Unknown;
+                }
                 checker.errors.push(errors::missing_field(
                     checker.diagnostic_nominal_name(type_name),
                     field,
@@ -909,5 +925,43 @@ impl TypeChecker {
                 ResolvedType::Unknown
             }
         }
+    }
+}
+
+impl TypeChecker {
+    /// The input names of the method `name` the nominal type `type_name` declares, so that `value.name` read without a
+    /// call names it; `None` where the type declares no such method.
+    fn nominal_method_inputs(&self, type_name: &str, name: &str) -> Option<Vec<String>> {
+        let method = match self.lookup_semantic_type_info(type_name)? {
+            TypeInfo::Model(info) => info.methods.get(name),
+            TypeInfo::Class(info) => info.methods.get(name),
+            TypeInfo::Newtype(info) => info.methods.get(name),
+            TypeInfo::Enum(info) => info.methods.get(name),
+            _ => None,
+        }?;
+        Some(method.params.iter().map(|param| param.name.clone().unwrap_or_else(|| "_".into())).collect())
+    }
+}
+
+/// A method read without a call, `reader.accepts`: the check gives it no type, so it is refused at the read as what it
+/// is, not as a missing field (#3904).
+struct MethodRead<'a> {
+    receiver: &'a str,
+    method: &'a str,
+    inputs: &'a [String],
+}
+
+impl MethodRead<'_> {
+    /// The refusal, with a closure that calls the method spelled from the program's receiver and the method's inputs.
+    fn refusal(&self, type_name: &str, span: Span) -> CompileError {
+        let (receiver, method) = (self.receiver, self.method);
+        let inputs = self.inputs.join(", ");
+        CompileError::type_error(
+            format!("The method '{method}' of '{type_name}' cannot be read as a value without a call"),
+            span,
+        )
+        .with_hint(format!(
+            "Call the method, or pass a closure that calls it, such as `({inputs}) => {receiver}.{method}({inputs})`"
+        ))
     }
 }
