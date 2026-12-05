@@ -102,7 +102,7 @@ impl TypeChecker {
                 SemanticSourceTargetKind::GenericBinder,
             );
         }
-        self.validate_type_param_bound_type_names(&tr.type_params);
+        self.check_declaration_type_param_bounds(&tr.type_params);
         self.refuse_unsupported_callable_markers(
             &tr.type_params,
             CallableMarkerOwner::Nominal {

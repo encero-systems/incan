@@ -126,3 +126,76 @@ def main() -> None:
     );
     Ok(())
 }
+
+/// Compare a bound argument's diagnostic to the ordinary annotation diagnostic for the same spelling.
+fn assert_unknown_bound_argument(declaration: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let paths = parse("pub type Path = newtype str\n")?;
+    let dependencies = [("paths", &paths)];
+    for spelling in ["paths.DefinitelyMissing", "DefinitelyMissing"] {
+        let control = format!("import paths\n\ndef accept(value: {spelling}) -> None:\n    pass\n");
+        let expected = one_type_error(&control, &dependencies)?;
+        let tail = declaration.replace("MISSING", spelling);
+        let source = format!("import paths\n\ntrait Payload[T]:\n    def item(self) -> T\n\n{tail}");
+        let error = one_type_error(&source, &dependencies)?;
+        assert_eq!(error.message, expected.message);
+        assert_eq!(source.get(error.span.start..error.span.end), Some(spelling));
+    }
+    Ok(())
+}
+
+/// Require a generic bound head to name its unknown spelling and point to it, including a module qualifier.
+fn assert_unknown_bound_name(declaration: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let paths = parse("pub type Path = newtype str\n")?;
+    for spelling in ["paths.DefinitelyMissing", "DefinitelyMissing"] {
+        let tail = declaration.replace("MISSING", spelling);
+        let source = format!("import paths\n\n{tail}");
+        let error = one_type_error(&source, &[("paths", &paths)])?;
+        assert_eq!(error.message, format!("Unknown symbol '{spelling}'"));
+        assert_eq!(source.get(error.span.start..error.span.end), Some(spelling));
+    }
+    Ok(())
+}
+
+/// A model's plain bound is checked even when it has no methods.
+#[test]
+fn model_bound_names_are_checked() -> Result<(), Box<dyn std::error::Error>> {
+    assert_unknown_bound_name("model Holder[T with MISSING]:\n    value: T\n")
+}
+
+/// A model's applied bound checks its argument in the declaration's scope.
+#[test]
+fn model_bound_arguments_are_checked() -> Result<(), Box<dyn std::error::Error>> {
+    assert_unknown_bound_argument("model Holder[T with Payload[MISSING]]:\n    value: T\n")
+}
+
+/// Checking an applied bound reaches a type nested inside more than one generic argument.
+#[test]
+fn nested_bound_arguments_are_checked() -> Result<(), Box<dyn std::error::Error>> {
+    assert_unknown_bound_argument("model Holder[T with Payload[list[list[MISSING]]]]:\n    value: T\n")
+}
+
+/// A class's applied bound is checked with its type parameters in scope.
+#[test]
+fn class_bound_arguments_are_checked() -> Result<(), Box<dyn std::error::Error>> {
+    assert_unknown_bound_argument("class Holder[T with Payload[MISSING]]:\n    value: T\n")
+}
+
+/// An enum's applied bound is checked with its type parameters in scope.
+#[test]
+fn enum_bound_arguments_are_checked() -> Result<(), Box<dyn std::error::Error>> {
+    assert_unknown_bound_argument("enum Holder[T with Payload[MISSING]]:\n    Value(T)\n")
+}
+
+/// A concrete method checks its own bound even when the body does not use it.
+#[test]
+fn method_bound_names_are_checked() -> Result<(), Box<dyn std::error::Error>> {
+    assert_unknown_bound_name(
+        "model Holder:\n    value: int\n\n    def item[T with MISSING](self, value: T) -> None:\n        pass\n",
+    )
+}
+
+/// An abstract trait method checks the bounds written in its signature.
+#[test]
+fn abstract_method_bound_names_are_checked() -> Result<(), Box<dyn std::error::Error>> {
+    assert_unknown_bound_name("trait Holder:\n    def item[T with MISSING](self, value: T) -> None\n")
+}

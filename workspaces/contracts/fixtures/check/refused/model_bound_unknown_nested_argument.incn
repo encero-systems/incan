@@ -1,0 +1,10 @@
+# behavior: A model refuses an unknown type nested inside an applied bound (#3866)
+# expect-diagnostic: INCAN-T0001
+
+import std.fs as fs
+
+pub trait Payload[T]:
+    def item(self) -> T
+
+pub model Holder[T with Payload[list[list[fs.DefinitelyMissing]]]]:
+    pub value: T

@@ -1,0 +1,18 @@
+# behavior: A checked API names an imported type written only in an applied bound (#3866)
+# cli-commands:
+#   tools metadata api src/main.incn --format json
+# expect-stdout-contains:
+#   {
+#                     "type_args": [
+#                           "name": "Path",
+#                               "declaration_name": "Path",
+# expect-stderr:
+# expect-exit: 0
+
+import std.fs as fs
+
+pub trait Payload[T]:
+    def item(self) -> T
+
+pub model Holder[T with Payload[fs.Path]]:
+    pub value: T

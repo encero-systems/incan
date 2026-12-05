@@ -87,12 +87,14 @@ impl<'a> Parser<'a> {
 
     /// Parse a single trait bound: `Eq`, `From[U]`, or a module-qualified bound like `json.Serialize`.
     fn trait_bound(&mut self) -> Result<TraitBound, CompileError> {
+        let start = self.current_span().start;
         let mut name = self.identifier_or_from_keyword()?;
         while self.match_token(&TokenKind::Punctuation(PunctuationId::Dot)) {
             let segment = self.identifier_or_from_keyword()?;
             name.push('.');
             name.push_str(&segment);
         }
+        let name_span = Span::new(start, self.tokens[self.pos - 1].span.end);
         let type_args = if self.match_token(&TokenKind::Punctuation(PunctuationId::LBracket)) {
             let args = self.type_list()?;
             self.expect(
@@ -103,7 +105,11 @@ impl<'a> Parser<'a> {
         } else {
             Vec::new()
         };
-        Ok(TraitBound { name, type_args })
+        Ok(TraitBound {
+            name,
+            name_span,
+            type_args,
+        })
     }
 
     /// Parse one trait bound and attach a span covering the full bound (RFC 042: supertraits on `trait` decls).

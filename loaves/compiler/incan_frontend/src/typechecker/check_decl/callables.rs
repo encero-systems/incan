@@ -7,9 +7,9 @@ use super::{
     SemanticRegistrySubjectKind, SemanticSourceTargetKind, Span, Spanned, Statement, SurfaceModifier,
     SurfaceModifierTypeCheck, Symbol, SymbolKind, TestingFixtureMarkerArgs, TestingMarkerSemantics, Type,
     TypeBoundInfo, TypeChecker, TypeInfo, TypeParam, VariableInfo, YieldContext, any_expr_in_body,
-    body_has_return_value, builtin_traits, declarations_may_contain_testing_fixture, decorators, errors,
-    fixture_function_span, is_possible_testing_fixture_decorator, local_type_for_param,
-    resolve_testing_fixture_marker_args, validate_async_fixture_yield_shape,
+    body_has_return_value, declarations_may_contain_testing_fixture, decorators, errors, fixture_function_span,
+    is_possible_testing_fixture_decorator, local_type_for_param, resolve_testing_fixture_marker_args,
+    validate_async_fixture_yield_shape,
 };
 
 impl TypeChecker {
@@ -377,7 +377,6 @@ impl TypeChecker {
             );
         }
         self.refuse_unsupported_callable_markers(&func.type_params, CallableMarkerOwner::Callable);
-        self.validate_type_param_bound_type_names(&func.type_params);
         let active_bounds = self.type_param_bound_details_from_type_params(&func.type_params);
         self.current_type_param_bound_details.push(active_bounds);
         self.enter_annotation_owner(&func.name, &func.type_params)
@@ -737,55 +736,8 @@ impl TypeChecker {
     ) -> HashMap<String, Vec<TypeBoundInfo>> {
         type_params
             .iter()
-            .map(|tp| {
-                (
-                    tp.name.clone(),
-                    tp.bounds
-                        .iter()
-                        .map(|bound| {
-                            let name = self.resolve_generic_bound_name(&bound.name, Span::default());
-                            let module_path = self.trait_bound_module_path(&bound.name);
-                            TypeBoundInfo {
-                                name,
-                                source_name: self.trait_bound_source_name(&bound.name),
-                                type_args: bound
-                                    .type_args
-                                    .iter()
-                                    .map(|type_arg| self.resolve_type_checked(type_arg))
-                                    .collect(),
-                                module_path,
-                                implementation_type_params: Vec::new(),
-                                inferred: false,
-                            }
-                        })
-                        .collect(),
-                )
-            })
+            .map(|param| (param.name.clone(), self.resolve_written_type_param_bounds(param)))
             .collect()
-    }
-
-    /// Validate bound names and type arguments for declarations whose collected signatures otherwise have no semantic
-    /// body pass.
-    ///
-    /// A bound name resolves as a builtin trait (`Eq`, `Ord`, `Awaitable`, ...), a builtin derive bound (`Copy`
-    /// included, which names no builtin trait of its own; see [`Self::builtin_derive_bound`]) or a builtin type in
-    /// either spelling (`int` or `Int`, #1033), none of which appears in the symbol table under every spelling, or as
-    /// a trait or type the program declares or imports.
-    pub(super) fn validate_type_param_bound_type_names(&mut self, type_params: &[TypeParam]) {
-        for type_param in type_params {
-            for bound in &type_param.bounds {
-                let resolved_name = self.resolve_trait_bound_name(&bound.name, type_param.span);
-                let is_builtin = builtin_traits::from_str(&resolved_name).is_some()
-                    || self.builtin_derive_bound(&resolved_name).is_some()
-                    || ResolvedType::builtin_simple(&resolved_name).is_some();
-                if !is_builtin && self.lookup_symbol(&resolved_name).is_none() {
-                    self.errors.push(errors::unknown_symbol(&bound.name, type_param.span));
-                }
-                for type_arg in &bound.type_args {
-                    let _ = self.resolve_type_checked(type_arg);
-                }
-            }
-        }
     }
 
     /// Return the first trait leaf stored inside a field annotation, including nested collection positions.
