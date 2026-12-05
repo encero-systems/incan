@@ -239,10 +239,9 @@ pub(super) fn lower_literal(lit: &ast::Literal) -> bir::Constant {
 
 /// Lower a literal with the numeric or frozen storage identity selected by the typechecker.
 ///
-/// Ordinary `int` and `float` keep their compact compatibility variants, and an integer literal the checker typed as
-/// a `float` (which `f64` is, RFC 009) becomes the float constant of the same value. Explicit sized numerics and
-/// decimals use [`bir::Constant::TypedNumeric`] so wide integer magnitude, `f32` rounding, and decimal scale cannot be
-/// lost before a replacement backend sees them.
+/// Ordinary `int` and `float` keep their compact compatibility variants. Explicit sized numerics and decimals use
+/// [`bir::Constant::TypedNumeric`] to retain their checked magnitude, IEEE bits or decimal scale. The `f64` suffix
+/// still denotes the ordinary `float` carrier under RFC 009.
 /// Checked frozen literals retain their static Copy storage rather than becoming ordinary owned text.
 pub(super) fn lower_checked_literal(lit: &ast::Literal, ty: &IncanType) -> bir::Constant {
     use incan_lang::lang::types::numerics::{NumericFamily, NumericTypeId, info_for};
@@ -251,9 +250,21 @@ pub(super) fn lower_checked_literal(lit: &ast::Literal, ty: &IncanType) -> bir::
         return bir::Constant::FrozenStr(value.clone());
     }
     if let (ast::Literal::Int(value), IncanType::Primitive(IncanPrimitiveType::Float)) = (lit, ty) {
-        return bir::Constant::Float(nearest_f64(value.magnitude).to_string());
+        let number = nearest_f64(value.magnitude);
+        return if value.suffix == Some(NumericTypeId::F64) {
+            bir::Constant::TypedNumeric(bir::TypedNumericConstant::F64 { bits: number.to_bits() })
+        } else {
+            bir::Constant::Float(number.to_string())
+        };
     }
     let typed = match (lit, ty) {
+        (ast::Literal::Float(value), IncanType::Primitive(IncanPrimitiveType::Float))
+            if value.suffix == Some(NumericTypeId::F64) =>
+        {
+            Some(bir::TypedNumericConstant::F64 {
+                bits: value.value.to_bits(),
+            })
+        }
         (ast::Literal::Int(value), IncanType::Primitive(IncanPrimitiveType::Numeric(kind))) => {
             match info_for(*kind).family {
                 NumericFamily::SignedInteger => i128::try_from(value.magnitude)
@@ -311,16 +322,28 @@ pub(super) fn lower_checked_negative_literal(lit: &ast::Literal, ty: &IncanType)
     use incan_lang::lang::types::numerics::{NumericFamily, NumericTypeId, info_for};
 
     if let (ast::Literal::Int(value), IncanType::Primitive(IncanPrimitiveType::Float)) = (lit, ty) {
-        return Some(bir::Constant::Float((-nearest_f64(value.magnitude)).to_string()));
+        let number = -nearest_f64(value.magnitude);
+        return Some(if value.suffix == Some(NumericTypeId::F64) {
+            bir::Constant::TypedNumeric(bir::TypedNumericConstant::F64 { bits: number.to_bits() })
+        } else {
+            bir::Constant::Float(number.to_string())
+        });
     }
     // Admit the signed literal before narrowing: the minimum has no representable positive `int` intermediate.
     if let (ast::Literal::Int(value), IncanType::Primitive(IncanPrimitiveType::Int)) = (lit, ty)
-        && value.suffix.is_none()
+        && matches!(value.suffix, None | Some(NumericTypeId::I64))
         && value.signed_value(true) == Some(i128::from(i64::MIN))
     {
         return Some(bir::Constant::Int(i64::MIN));
     }
     let value = match (lit, ty) {
+        (ast::Literal::Float(value), IncanType::Primitive(IncanPrimitiveType::Float))
+            if value.suffix == Some(NumericTypeId::F64) =>
+        {
+            bir::TypedNumericConstant::F64 {
+                bits: (-value.value).to_bits(),
+            }
+        }
         (ast::Literal::Int(value), IncanType::Primitive(IncanPrimitiveType::Numeric(kind)))
             if info_for(*kind).family == NumericFamily::SignedInteger =>
         {
@@ -336,7 +359,7 @@ pub(super) fn lower_checked_negative_literal(lit: &ast::Literal, ty: &IncanType)
                 .then_some(bir::TypedNumericConstant::F32 { bits: value.to_bits() })?
         }
         (ast::Literal::Float(value), IncanType::Primitive(IncanPrimitiveType::Numeric(NumericTypeId::F32))) => {
-            let normalized = value.repr.replace('_', "");
+            let normalized = value.numeric_repr().replace('_', "");
             let value = -normalized.parse::<f32>().ok()?;
             value
                 .is_finite()
