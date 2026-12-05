@@ -1,0 +1,7 @@
+pub type Label = newtype str:
+    pub def text(self) -> str:
+        return self.0
+
+
+pub def label() -> Label:
+    return Label("a")

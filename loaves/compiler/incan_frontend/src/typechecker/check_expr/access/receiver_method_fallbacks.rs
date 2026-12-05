@@ -9,35 +9,47 @@ use super::{
 };
 
 impl TypeChecker {
-    /// Resolve generic and nongeneric source receivers through the same declaration method tables.
+    /// Resolve the receiver's declared methods and carry the selected declaration into missing-method checking.
     ///
-    /// Named receivers without a visible type remain permissive when their registry surface is open; generic receivers
-    /// without a declaration continue to their bound/external fallback. Only a nongeneric enum receives the existing
-    /// generated message member here.
-    pub(super) fn resolve_nominal_receiver_method(
+    /// Local bindings and imported layout keys reach the same semantic declaration lookup. An unresolved, open runtime
+    /// surface remains permissive.
+    pub(super) fn check_nominal_receiver_method(
         &mut self,
         call: &MethodCallSite<'_>,
         base_ty: &ResolvedType,
         surface: MemberBindingSurface,
         arg_types: &[ResolvedType],
-    ) -> Option<ResolvedType> {
-        let (name, generic) = match base_ty {
-            ResolvedType::Generic(name, _) => (name, true),
-            ResolvedType::Named(name) => (name, false),
-            _ => return None,
+    ) -> ResolvedType {
+        let name = match base_ty {
+            ResolvedType::Generic(name, _) | ResolvedType::Named(name) => name,
+            _ => return self.check_method_fallback(call, base_ty, arg_types, None),
         };
         let Some(info) = self.lookup_semantic_type_info(name).cloned() else {
-            let open_surface = surface_types::from_str(name).is_some_and(surface_accepts_unknown_methods);
-            return if generic || !open_surface {
-                None
-            } else {
-                Some(ResolvedType::Unknown)
-            };
+            if matches!(base_ty, ResolvedType::Named(_))
+                && surface_types::from_str(name).is_some_and(surface_accepts_unknown_methods)
+            {
+                return ResolvedType::Unknown;
+            }
+            return self.check_method_fallback(call, base_ty, arg_types, None);
         };
-        if let TypeInfo::Newtype(newtype) = &info {
+        self.resolve_declared_receiver_method(call, base_ty, name, &info, surface, arg_types)
+            .unwrap_or_else(|| self.check_method_fallback(call, base_ty, arg_types, Some(&info)))
+    }
+
+    /// Select a member from the checked declaration, including newtype aliases and the generated enum message member.
+    fn resolve_declared_receiver_method(
+        &mut self,
+        call: &MethodCallSite<'_>,
+        base_ty: &ResolvedType,
+        name: &str,
+        info: &TypeInfo,
+        surface: MemberBindingSurface,
+        arg_types: &[ResolvedType],
+    ) -> Option<ResolvedType> {
+        if let TypeInfo::Newtype(newtype) = info {
             return self.resolve_nominal_newtype_method(call, base_ty, name, newtype, surface, arg_types);
         }
-        if !generic
+        if matches!(base_ty, ResolvedType::Named(_))
             && matches!(info, TypeInfo::Enum(_))
             && let Some(id @ enum_helpers::EnumHelperId::Message) = enum_helpers::from_str(call.method)
         {
@@ -49,7 +61,7 @@ impl TypeChecker {
             );
             return Some(ResolvedType::Str);
         }
-        let (methods, overloads, adoptions) = match &info {
+        let (methods, overloads, adoptions) = match info {
             TypeInfo::Model(model) => (
                 &model.methods,
                 &model.method_overloads,
@@ -163,12 +175,13 @@ impl TypeChecker {
         }
     }
 
-    /// Apply the remaining bound, backend-magic, external and missing-method rules in their established order.
-    pub(super) fn check_method_fallback(
+    /// Apply bound, backend-magic and missing-method rules using the declaration already consulted for this call.
+    fn check_method_fallback(
         &mut self,
         call: &MethodCallSite<'_>,
         base_ty: &ResolvedType,
         arg_types: &[ResolvedType],
+        declaration: Option<&TypeInfo>,
     ) -> ResolvedType {
         if let Some(result) = self.resolve_bound_placeholder_method(call, base_ty, arg_types) {
             return result;
@@ -184,15 +197,13 @@ impl TypeChecker {
         {
             return ResolvedType::Unknown;
         }
-        if let ResolvedType::Generic(name, _) = base_ty
-            && self.lookup_semantic_type_info(name).is_none()
-        {
+        if matches!(base_ty, ResolvedType::Generic(..)) && declaration.is_none() {
             return ResolvedType::Unknown;
         }
         if let Some(result) = self.check_unresolved_type_parameter_method(call, base_ty) {
             return result;
         }
-        self.check_missing_method(call, base_ty, arg_types)
+        self.check_missing_method(call, base_ty, arg_types, declaration)
     }
 
     /// Resolve a generic placeholder's declared bound before permissive fallback can erase its result type.

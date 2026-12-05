@@ -145,7 +145,7 @@ pub(super) fn checked_newtype_constant(
     if owners.next().is_some() {
         return None;
     }
-    let ingress = type_info.declarations.newtype_construction.get(&owner.name)?;
+    let ingress = type_info.declarations.newtype_construction.get(&owner.canonical)?;
     if ingress.checked_constructor.is_some() || !ingress.constraints.is_empty() {
         return None;
     }

@@ -329,11 +329,7 @@ impl TypeChecker {
                 self.type_info.record_resolved_identity(callee_span, identity);
             }
         }
-        self.record_expr_type(callee_span, result.clone());
-        self.type_info
-            .expressions
-            .ident_kinds
-            .insert(callee_span, IdentKind::TypeName);
+        self.record_module_constructor_callee(span, callee_span, &result);
         result
     }
 

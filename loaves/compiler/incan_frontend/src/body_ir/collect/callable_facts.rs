@@ -32,8 +32,12 @@ pub(in crate::body_ir) fn collect_function_default_sources(
             ast::Declaration::Class(class) => Some((class.name.clone(), field_default_sources(&class.fields))),
             ast::Declaration::Newtype(newtype)
                 if newtype.type_params.is_empty()
-                    && is_direct_replacement_checked_newtype(newtype, type_info)
-                    && super::partials::plain_newtype_partial(&newtype.name, type_info) =>
+                    && is_direct_replacement_checked_newtype(decl.span, newtype, type_info)
+                    && type_info
+                        .declarations
+                        .declaration_identities
+                        .get(&decl.span)
+                        .is_some_and(|identity| super::partials::plain_newtype_partial(identity, type_info)) =>
             {
                 Some((
                     newtype.name.clone(),

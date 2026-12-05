@@ -19,6 +19,7 @@ mod comparison;
 mod construction_order;
 mod equality;
 mod metadata;
+mod module_path_newtypes;
 mod native_defaults;
 mod native_payloads;
 mod never_defaults;

@@ -1,0 +1,9 @@
+"""A newtype whose name a consumer also declares."""
+
+
+pub type Label = newtype str:
+    """A label."""
+
+    pub def text(self) -> str:
+        """Its text."""
+        return self.0

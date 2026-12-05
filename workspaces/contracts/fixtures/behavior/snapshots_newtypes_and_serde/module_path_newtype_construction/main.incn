@@ -1,0 +1,16 @@
+# behavior: a newtype constructed through its module path is built from its one field, as through the imported name, so its methods and its field read the constructed value (#3852)
+# expect-stdout:
+#   a
+#   b
+#   6
+#   3
+
+import labels
+
+
+def main() -> None:
+    println(labels.Label("a").text())
+    label = labels.Label("b")
+    println(label.text())
+    println(labels.Count(3).doubled())
+    println(labels.Count(3).0)

@@ -25,25 +25,15 @@ impl BodyBuilder<'_, '_> {
         let IncanType::Named(owner) = &args[0] else {
             return None;
         };
-        let source_owner = self.newtype_sum_source_owner(owner)?;
-        let construction = &self.type_info.declarations.newtype_construction;
-        let facts = construction.get(source_owner)?.clone();
-        let source_span = super::hir_span(span);
-        let target = args[0].clone();
         let identity = if self.retain_nominal_carriers {
             parameter_types::retained_nominal_identity(owner, self.type_info)
         } else {
             self.type_info.declarations.named_type_identities.get(owner)
-        };
-        let Some(identity) = identity else {
-            return Some(self.unsupported_typed_operand(
-                "numeric-newtype sum without canonical owner binding".into(),
-                target,
-                scope,
-                source_span,
-                out,
-            ));
-        };
+        }?;
+        // Construction facts are keyed by the owner's declaration; an owner without them is not a source newtype.
+        let facts = self.type_info.declarations.newtype_construction.get(identity)?.clone();
+        let source_span = super::hir_span(span);
+        let target = args[0].clone();
         let Some(declaration) = self
             .local_nominal_declarations
             .values()
@@ -151,31 +141,6 @@ impl BodyBuilder<'_, '_> {
             })
     }
 
-    /// Select the checked source binding for construction metadata without interpreting a projected carrier key.
-    /// Project mode first authenticates the canonical owner and retained declaration, then requires the declaration's
-    /// checked source binding to name that same owner. Local mode keeps its original metadata lookup. Missing or
-    /// conflicting bindings cannot authorize a bridge from a matching field layout alone.
-    fn newtype_sum_source_owner<'owner>(&'owner self, owner: &'owner str) -> Option<&'owner str> {
-        let source_owner = if self.retain_nominal_carriers {
-            match parameter_types::retained_nominal_identity(owner, self.type_info) {
-                Some(identity) => {
-                    let declaration = self
-                        .local_nominal_declarations
-                        .values()
-                        .find(|declaration| &declaration.canonical == identity)?;
-                    if self.type_info.declarations.named_type_identities.get(&declaration.name) != Some(identity) {
-                        return None;
-                    }
-                    declaration.name.as_str()
-                }
-                None => owner,
-            }
-        } else {
-            owner
-        };
-        Some(source_owner)
-    }
-
     /// Reconstruct once after exhaustion, using the selected hook or legacy's raw constrained/plain tuple form.
     #[allow(clippy::too_many_arguments)]
     fn finish_newtype_sum(
@@ -195,8 +160,16 @@ impl BodyBuilder<'_, '_> {
                 "validated newtype construction failed: {}::{}",
                 declaration.canonical.declaration_name, hook.declaration_name
             );
-            let checked =
-                self.checked_newtype_hook_call(&declaration.name, hook, total, &target, scope, source_span, out);
+            let checked = self.checked_newtype_hook_call(
+                &declaration.name,
+                &declaration.canonical,
+                hook,
+                total,
+                &target,
+                scope,
+                source_span,
+                out,
+            );
             return self.push_call_temp(
                 bir::Callee::Helper(bir::HelperOp::NewtypeSumExtract),
                 fixed_elements(vec![checked, bir::Operand::Constant(bir::Constant::Str(failure))]),

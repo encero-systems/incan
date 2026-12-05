@@ -1,0 +1,9 @@
+# behavior: a method declared once is selected on a value built through its type's module path, and the call has the method's declared result type (#3843)
+# expect-accepted:
+
+import single
+
+
+def main() -> None:
+    name: str = single.Single().name()
+    println(name)
