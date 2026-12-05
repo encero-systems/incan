@@ -198,7 +198,7 @@ pub model UnitDescription:
         if let Some(target) = self.c_abi_target:
             fields["c_abi_target"] = target.to_json()
         if len(self.unadmitted_rust) > 0:
-            fields["unadmitted_rust"] = JsonValue.array([item.to_json() for item in self.unadmitted_rust])
+            fields["rust_admission_refusals"] = JsonValue.array([item.to_json() for item in self.unadmitted_rust])
         if len(self.test_batch) > 0:
             fields["test_batch"] = texts(self.test_batch)
         if let Some(library) = self.project_library:

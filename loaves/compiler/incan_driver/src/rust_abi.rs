@@ -3,6 +3,7 @@
 //! The unit's shipped ABI cache identifies its installed toolchain. That toolchain's driver extracts the declared
 //! Rust externs once; subsequent sessions read the resulting cache without a fallback extractor in the client.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -18,7 +19,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{CliError, CliResult};
 use crate::session::{RustFacts, RustFactsSetup};
-use crate::unit::UnitDescription;
+use crate::unit::{UnitDescription, UnitNativeCrate};
 
 /// The directory under `<toolchain>/rust-abi` that holds each distinct extracted cache once, named by its SHA-256.
 const CONTENT_STORE: &str = "objects";
@@ -86,7 +87,7 @@ pub fn cached_rust_facts(unit: &UnitDescription) -> CliResult<RustFactsSetup> {
     }
     // ---- Generation cache ----
     let (directory, toolchain) = installed_toolchain(unit)?;
-    let identity = generation_identity(unit, &toolchain, &externs, &directory)?;
+    let identity = generation_identity(unit, &toolchain, &externs, &unit.search, &directory)?;
     let store = directory.join("rust-abi").join(CONTENT_STORE);
     let directory = directory.join("rust-abi").join("units");
     fs::create_dir_all(&directory).map_err(failure)?;
@@ -170,13 +171,52 @@ fn stored_cache(bytes: Vec<u8>) -> Option<RustAbiCache> {
     RustAbiCache::decode_owned(bytes).ok()
 }
 
-/// The extraction a build admitted for `paths`, read from the unit's facts index under the identity the same request
-/// would have, or `None`. Nothing is extracted, staged or recorded, so checked metadata starts no native work.
-pub fn admitted_path_facts(unit: &UnitDescription, paths: &BTreeSet<String>) -> Option<RustAbiCache> {
+/// One compatible build's index and the exact older inputs that identify it. Oven matches the current bindings
+/// before writing this projection. An unavailable crate remains unavailable even if the build's cache described it.
+#[derive(Deserialize)]
+struct InspectionFactsIndex {
+    externs: Vec<UnitNativeCrate>,
+    search: Vec<PathBuf>,
+    index: String,
+}
+
+/// One verified extraction and the build-only crate aliases whose facts the reader must withhold.
+pub(crate) struct AdmittedPathFacts {
+    /// The matching checked Rust ABI cache.
+    pub(crate) cache: RustAbiCache,
+    /// Exact aliases that helped identify the build but have no current inspection binding.
+    pub(crate) withheld: Vec<String>,
+}
+
+/// Read a build's exact extraction for the requested paths. Old bindings identify an existing payload and cannot
+/// grant authority to an unavailable crate. Nothing is extracted, staged or recorded.
+pub(crate) fn admitted_path_facts(unit: &UnitDescription, paths: &BTreeSet<String>) -> Option<AdmittedPathFacts> {
     let directory = unit.rust_facts.as_ref()?;
-    let identity = path_identity(unit, paths).ok()?;
-    let payload = indexed_extraction(&directory.join("index"), &identity)?;
-    stored_cache(fs::read(payload).ok()?)
+    let record = fs::read(directory.join("inspection-index.json")).ok()?;
+    let indexes: Vec<InspectionFactsIndex> = serde_json::from_slice(&record).ok()?;
+    let mut current_identity = None;
+    for entry in indexes {
+        let retained_identity;
+        let identity = if entry.externs.is_empty() && entry.search.is_empty() {
+            if current_identity.is_none() {
+                current_identity = Some(path_identity(unit, paths).ok()?);
+            }
+            current_identity.as_deref()?
+        } else {
+            retained_identity = match path_identity_with(unit, paths, &entry.externs, &entry.search) {
+                Ok(identity) => identity,
+                Err(_) => continue,
+            };
+            &retained_identity
+        };
+        if let Some(payload) = extraction_path(&entry.index, identity) {
+            return Some(AdmittedPathFacts {
+                cache: stored_cache(fs::read(payload).ok()?)?,
+                withheld: entry.externs.into_iter().map(|native| native.name).collect(),
+            });
+        }
+    }
+    None
 }
 
 /// The installed artifact a path's root crate is, when the toolchain holds it: `None` for a unit's own crate, and the
@@ -358,9 +398,33 @@ fn unit_path_facts<E: Into<String>>(
 
 /// The request identity of a bounded extraction: the native generation, the extracting executable and the paths.
 fn path_identity(unit: &UnitDescription, paths: &BTreeSet<String>) -> CliResult<String> {
+    path_identity_with(unit, paths, &[], &[])
+}
+
+/// Reconstruct the ordinary producer's identity with any old bindings retained solely for verifying an extraction.
+fn path_identity_with(
+    unit: &UnitDescription,
+    paths: &BTreeSet<String>,
+    extra_externs: &[UnitNativeCrate],
+    extra_search: &[PathBuf],
+) -> CliResult<String> {
     let (directory, toolchain) = installed_toolchain(unit)?;
-    let externs = unit.externs.iter().map(|native| (&native.name, &native.path)).collect();
-    let mut identity = generation_identity(unit, &toolchain, &externs, &directory)?;
+    let externs = unit
+        .externs
+        .iter()
+        .chain(extra_externs)
+        .map(|native| (&native.name, &native.path))
+        .collect();
+    let search = if extra_search.is_empty() {
+        Cow::Borrowed(unit.search.as_slice())
+    } else {
+        let mut paths = unit.search.clone();
+        paths.extend_from_slice(extra_search);
+        paths.sort();
+        paths.dedup();
+        Cow::Owned(paths)
+    };
+    let mut identity = generation_identity(unit, &toolchain, &externs, &search, &directory)?;
     identity.update(b"incan.rust-facts.paths/1\0");
     hash_file(
         &mut identity,
@@ -373,7 +437,11 @@ fn path_identity(unit: &UnitDescription, paths: &BTreeSet<String>) -> CliResult<
 
 /// The bakery payload Oven's index names for `identity`, when the index has one.
 fn indexed_extraction(index: &Path, identity: &str) -> Option<PathBuf> {
-    let text = fs::read_to_string(index).ok()?;
+    extraction_path(&fs::read_to_string(index).ok()?, identity)
+}
+
+/// Find the immutable payload named by the exact key of an extraction in this index.
+fn extraction_path(text: &str, identity: &str) -> Option<PathBuf> {
     text.lines().find_map(|line| {
         let (named, payload) = line.split_once('\t')?;
         (named == identity).then(|| PathBuf::from(payload))
@@ -442,6 +510,7 @@ fn generation_identity(
     unit: &UnitDescription,
     toolchain: &Toolchain,
     externs: &BTreeMap<&String, &PathBuf>,
+    search: &[PathBuf],
     directory: &Path,
 ) -> CliResult<Sha256> {
     let observations = directory.join("rust-abi").join("observations");
@@ -457,7 +526,7 @@ fn generation_identity(
         identity.update(name.as_bytes());
         hash_file(&mut identity, artifact, &observations)?;
     }
-    identity.update(serde_json::to_vec(&unit.search).map_err(failure)?);
+    identity.update(serde_json::to_vec(search).map_err(failure)?);
     Ok(identity)
 }
 

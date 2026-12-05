@@ -18,6 +18,7 @@ from files import json_text, make_directory, parse_json, read, read_bytes, remov
 from graph_cache import content_facts, interface_inputs, is_unchecked, publish_unchecked
 from graph_exports import claim_export, exported, pending_export, publish_export as admit_export
 from publication import publish, publish_binary
+from rust_metadata_admission import RustMetadataInputs, write_metadata_unit
 from unit_freshness import (
     artifact_files,
     compiler_fingerprint,
@@ -93,7 +94,7 @@ pub def inspect_incan_with_unit(
     registry: Option[RegistryUnits] = None,
     reader: ManifestReader = ManifestReader(),
     facets: list[LocalFacet] = [],
-    metadata_only: bool = false,
+    metadata: Option[RustMetadataInputs] = None,
 ) -> Result[Tuple[Path, UnitDescription], str]:
     """
     Export one unit, checked or not, once per digest; dependency interfaces stay in the inspection cache and never
@@ -120,12 +121,16 @@ pub def inspect_incan_with_unit(
     )?
     if source.name() == "lib.incn":
         unit.kind = "library"
+    metadata_only = metadata is not None
     mut checked_loaves = source_loaves
-    if metadata_only:
+    mut reads_rust_facts = false
+    if let Some(inputs) = metadata:
         checked_loaves = [loaf for loaf in unit.loaves if loaf.is_dependency() and loaf.name in interfaces]
+        unit = inputs.bind(unit)
+        reads_rust_facts = inputs.reads_facts
     ready = prepared_unit(unit, toolchain, built, interfaces, checked_loaves, registry, metadata_only)?
     # 2. Export the prepared unit through the same cache used by explicit native-library publication.
-    path = inspect_prepared(ready, toolchain, owner, metadata_only)?
+    path = inspect_prepared(ready, toolchain, owner, metadata_only, reads_rust_facts)?
     return Ok((path, ready))
 
 
@@ -134,6 +139,7 @@ pub def inspect_prepared(
     toolchain: Toolchain,
     owner: Option[Path] = None,
     metadata_only: bool = false,
+    reads_rust_facts: bool = false,
 ) -> Result[Path, str]:
     """Retain one prepared unit's checked graph without selecting dependencies or compiling native code."""
     project = Path(ready.project_root)
@@ -153,7 +159,7 @@ pub def inspect_prepared(
     directory = interface_directory(pending_entry)
     interface = directory.joinpath(f"{artifact_stem(ready.package)}.incnlib")
     if metadata_only:
-        export_metadata(ready, toolchain, pending_entry, interface, digest)?
+        export_metadata(ready, toolchain, pending_entry, interface, digest, reads_rust_facts)?
     else:
         # 3. The compiler writes its output beside the entry's name, so a failed export leaves nothing at the entry.
         description = write_unit(ready, crate_name(ready), Some(cache_root), typed=toolchain.typed_unit_descriptions())?
@@ -184,6 +190,7 @@ def export_metadata(
     pending_entry: Path,
     interface: Path,
     digest: str,
+    reads_rust_facts: bool,
 ) -> Result[None, str]:
     """
     Publish one dependency's strict checked interface and the grammar admitted with it.
@@ -194,7 +201,7 @@ def export_metadata(
     # 1. A vocabulary report is private to this description and export claim.
     temporary = io_result(TemporaryDirectory.try_new())?
     directory = temporary.path()
-    description = write_unit(ready, crate_name(ready), Some(directory), typed=toolchain.typed_unit_descriptions())?
+    description = write_metadata_unit(ready, toolchain, directory, reads_rust_facts)?
     arguments = ["--source-interface", description.0, toolchain.sysroot, directory.0]
     has_vocabulary = ready.vocab_entry is not None
     mut check = arguments + ["--checked-metadata"]
@@ -370,6 +377,8 @@ def export_digest(
     mut head = [EXPORT_DOMAIN, compiler_fingerprint(toolchain)?, description_digest(ready)?]
     if metadata_only:
         head.append("checked-metadata")
+        if len(ready.unadmitted_rust) > 0:
+            head.append(json_text(JsonValue.array([refusal.to_json() for refusal in ready.unadmitted_rust]))?)
     entry = relative_name(ready.source, project)
     mut inputs = head + ["entry", entry] + native_identities(linked_natives(ready))? + toolchain_cache_identities(
         toolchain,
