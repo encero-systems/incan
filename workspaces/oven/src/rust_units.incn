@@ -12,13 +12,13 @@ uses those bindings instead of inferring a dependency's identity from an artifac
 from rust::incan_loaf_names import artifact_stem, native_crate_name
 from rust::std::cell import RefCell
 from rust::std::env import current_exe
-from rust::std::fs import File
 from rust::std::process import Child, Command, Stdio, id
 from rust::std::rc import Rc
 from rust::std::thread import sleep
 from rust::std::time import Duration
 from std.environ import get_or
 from std.fs import Path
+from std.tempfile import TemporaryDirectory
 from view_lock import read_view_lock
 from std.json import JsonValue
 from codegen import macro_link_arguments, remap_arguments, rust_incremental_arguments, rust_metadata
@@ -31,6 +31,7 @@ from native_references import closure_reference, native_anchors, rust_native_doc
 from loaf_local_graph import LocalDemand, LocalFacet, local_facets, root_purpose
 from observation import trace
 from publication import place, publish
+from request_environment import rust_environment
 from rust_activation import DependencyDomain
 from rust_target import target_configuration
 from toml_fields import read_manifest, required_string
@@ -48,6 +49,7 @@ from rust_portable import portable_reusable, record_portable
 from rust_publisher_inputs import observed_publisher_externs, publisher_arguments, publisher_paths
 from rust_bakery import baked_rust, claim_rust, rust_store, rust_unit_name, seal_rust, view_prior_evidence
 from compiler_observations import select_compiler_observations
+from compiler_worker import collect_console
 from installed_sources import differing_crates, mismatch
 from source_security import validate_native_sources
 from compile_time_trust import combine as combine_trust, decide, decide_registry
@@ -83,6 +85,7 @@ from rust_build import (
 from rust_binaries import compile_binary
 from rust_scheduler import RustUnitSchedule, unit_reservation
 from rust_unit_receipts import read_receipt, receipt_document
+from rust_worker_reply import RustWorkerReply, completed_scheduled_unit
 from pub::incan_platform.error_text import io_result
 
 # Installed native support is produced once in release mode and is link-compatible with every consumer profile.
@@ -90,12 +93,16 @@ const INSTALLED_SUPPORT_PROFILE: str = "release"
 
 
 model RunningUnit:
-    """One active scheduled unit process and its private result and diagnostic paths."""
+    """One active scheduled unit process and its private reply path."""
 
-    position: int
     child: Rc[RefCell[Child]]
     result: Path
-    log: Path
+
+
+model ActiveRustUnits:
+    """Keep live workers reachable until the scheduler has reaped them."""
+
+    workers: Dict[int, RunningUnit] = {}
 
 
 pub def build_rust(request: RustBuild) -> Result[list[str], str]:
@@ -140,14 +147,15 @@ def build_prepared_rust(request: RustBuild) -> Result[list[str], str]:
     if len(trust.missing) > 0:
         return Err(trust.stop())
     output = rust_output(root, request.profile)
-    # 2. The outer Rust-project route prebuilds ready dependency roots concurrently. Each child uses the same bakery,
-    #    disables nested scheduling and leaves this serial integration to verify exact producer identities.
+    # 2. The outer Rust-project route prepares ready dependencies concurrently. The final pass verifies the exact
+    #    producer identities it will link and reports the work done on behalf of this command.
+    mut scheduled: Dict[str, bool] = {}
     if (
         request.rust_facet_dependencies
         and get_or("INCAN_RUST_SCHEDULER", "") != "serial"
         and request.schedule_rust_units
     ):
-        schedule_rust_dependencies(facets, request, root, output)?
+        scheduled = schedule_rust_dependencies(facets, request, root, output)?
     mut built: Dict[str, BuiltUnit] = {}
     mut failed: Dict[str, str] = {}
     mut reports: list[str] = []
@@ -159,7 +167,7 @@ def build_prepared_rust(request: RustBuild) -> Result[list[str], str]:
             failed[facet.key()] = blocker
             reports.append(f"{facet.project}: blocked by {blocker}")
             continue
-        match unit_outputs(facet, root, output, request, built, search):
+        match unit_outputs(facet, root, output, request, built, search, scheduled.get(facet.key(), true)):
             Err(reason) =>
                 failed[facet.key()] = facet.project
                 reports.append(reason)
@@ -194,24 +202,38 @@ def schedule_rust_dependencies(
     request: RustBuild,
     root: Path,
     output: Path,
-) -> Result[None, str]:
+) -> Result[Dict[str, bool], str]:
     """
     Compile graph-ready dependencies in isolated one-facet workers, then return for serial identity integration.
 
     1. Exclude the target root, whose library and binaries remain the final serial unit.
     2. Admit ready facets under CPU and memory reservations and give each the completed dependency receipt.
-    3. Integrate terminal receipts in the parent; failures block only their dependents and retain per-unit logs.
+    3. Consume one terminal reply per process and release the private exchange after the workers have stopped.
     """
     dependencies = [facet for facet in facets if not (
         facet.project == root.0
         and facet.domain == DependencyDomain.Target
     )]
     if len(dependencies) < 2:
-        return Ok(None)
-    directory = output.joinpath(f"scheduler-{id()}")
-    directory.mkdir(true, true).map_err((error) => f"scheduler evidence: cannot {error.message()}")?
+        return Ok({})
+    io_result(output.mkdir(true, true))?
+    exchange = io_result(TemporaryDirectory.try_new_with("oven-rust-units-", "", Some(output)))?
+    mut active = ActiveRustUnits()
+    result = settle_rust_dependencies(dependencies, request, exchange.path(), active)
+    for item in active.workers.values():
+        # An operational error can return before the other children are reaped. The exchange still belongs to them.
+        _ = item.child.borrow_mut().wait()
+    return result
+
+
+def settle_rust_dependencies(
+    dependencies: list[LocalFacet],
+    request: RustBuild,
+    directory: Path,
+    mut active: BorrowedMut[ActiveRustUnits],
+) -> Result[Dict[str, bool], str]:
+    """Settle the admitted graph and return completed units' reuse status in graph order."""
     mut schedule = RustUnitSchedule.start(dependencies)
-    mut active: Dict[int, RunningUnit] = {}
     mut built: Dict[str, BuiltUnit] = {}
     mut failed: Dict[str, str] = {}
     mut reasons: Dict[str, str] = {}
@@ -227,33 +249,30 @@ def schedule_rust_dependencies(
                 reasons[facet.key()] = f"{facet.project}: blocked by {blocker}"
                 schedule.finish(position)?
                 continue
-            active[position] = start_scheduled_unit(position, facet, request, built, directory)?
+            active.workers[position] = start_scheduled_unit(position, facet, request, built, directory)?
         if schedule.done():
             break
         if schedule.stalled():
             return Err("the local Rust units depend on each other in a cycle")
         mut retained: Dict[int, RunningUnit] = {}
         mut progressed = false
-        for position in sorted([position for position in active.keys()]):
-            item = active[position]
+        for position in sorted([position for position in active.workers.keys()]):
+            item = active.workers[position]
             match item.child.borrow_mut().try_wait().map_err((error) => f"cannot wait for Rust unit: {error}")?:
                 None => retained[position] = item
                 Some(status) =>
                     progressed = true
                     facet = dependencies[position]
-                    trace(f"Rust scheduler completed {facet.key()} success={status.success()}")
-                    if not status.success():
-                        failed[facet.key()] = facet.project
-                        reasons[facet.key()] = f"{facet.project}: scheduled build failed\n{log_tail(item.log, 40)}"
-                    else:
-                        completed = read_receipt(item.result, true)?
-                        if facet.key() not in completed:
+                    outcome = completed_scheduled_unit(item.result, facet.key(), status)
+                    trace(f"Rust scheduler completed {facet.key()} success={outcome.is_ok()}")
+                    match outcome:
+                        Err(reason) =>
                             failed[facet.key()] = facet.project
-                            reasons[facet.key()] = f"{facet.project}: scheduled build published no keyed unit receipt"
-                        else:
-                            built[facet.key()] = completed[facet.key()]
+                            unit = f"{facet.package}@{facet.version} ({facet.domain.value()})"
+                            reasons[facet.key()] = f"{unit}:\n{reason}"
+                        Ok(unit) => built[facet.key()] = unit
                     schedule.finish(position)?
-        active = retained
+        active.workers = retained
         if not progressed and schedule.active_count() > 0:
             sleep(Duration.from_millis(20))
     mut reports: list[str] = []
@@ -263,7 +282,7 @@ def schedule_rust_dependencies(
     if len(reports) > 0:
         body = "\n\n".join(reports)
         return Err(f"{len(reports)} of {len(dependencies)} scheduled Rust units did not compile:\n\n{body}")
-    return Ok(None)
+    return Ok({key: built[key].reused for key in built.keys()})
 
 
 def start_scheduled_unit(
@@ -276,10 +295,7 @@ def start_scheduled_unit(
     """Start one internal worker with an atomic receipt of exactly the dependencies already completed."""
     inputs = directory.joinpath(f"{position}.inputs.json")
     result = directory.joinpath(f"{position}.result.json")
-    log = directory.joinpath(f"{position}.log")
     publish(inputs, json_text(receipt_document(built, true))?)?
-    output = File.create(log.0).map_err((error) => f"{log.0}: {error}")?
-    errors = output.try_clone().map_err((error) => str(error))?
     executable = scheduler_executable()?
 
     mut command = Command.new(executable)
@@ -293,10 +309,10 @@ def start_scheduled_unit(
         command.arg("--features").arg(",".join(request.features))
     for name in sorted([name for name in request.substitutes.keys()]):
         command.arg("--substitute").arg(f"{name}={request.substitutes[name]}")
-    command.env("INCAN_NO_BANNER", "1")
-    command.stdin(Stdio.null()).stdout(output).stderr(errors)
+    rust_environment(command)
+    command.stdin(Stdio.null()).stdout(Stdio.null()).stderr(Stdio.null())
     child = command.spawn().map_err((error) => f"cannot start scheduled build for {facet.project}: {error}")?
-    return Ok(RunningUnit(position=position, child=Rc.new(RefCell.new(child)), result=result, log=log))
+    return Ok(RunningUnit(child=Rc.new(RefCell.new(child)), result=result))
 
 
 def scheduler_executable() -> Result[str, str]:
@@ -311,7 +327,7 @@ def scheduler_executable() -> Result[str, str]:
     return Ok(str(found.to_string_lossy().into_owned()))
 
 
-pub def scheduled_unit(request: RustBuild, facet_key: str, inputs: Path, result: Path) -> Result[i32, str]:
+pub def scheduled_unit(request: RustBuild, facet_key: str, inputs: Path, reply: Path) -> Result[RustWorkerReply, str]:
     """Compile exactly one parent-admitted facet against its completed dependency receipt."""
     mut request = prepared_build(request)?
     root = Path(request.project).resolve().map_err((error) => f"cannot {error.message()}")?
@@ -335,11 +351,16 @@ pub def scheduled_unit(request: RustBuild, facet_key: str, inputs: Path, result:
     built = read_receipt(inputs, true)?
     search = ordered_search_before(facets, facet_key, built)
     declared = rust_facet(facet.project, true, request.manifests)?
-    if declared.kind == "":
-        return Err(f"{facet.project} declares no Rust library")
-    unit = compile_library(facet, declared, rust_output(root, request.profile), request, built, search)?
-    publish(result, json_text(receipt_document({facet.key(): unit}, true))?)?
-    return Ok(0)
+    output = rust_output(root, request.profile)
+    if declared.library.endswith(".rs"):
+        return Ok(RustWorkerReply(outcome=prepare_unit_library(facet, declared, output, request, built, search)))
+    # Incan providers use the compiler's existing console sinks. Their text travels in the same terminal reply.
+    mut toolchain = selected_toolchain(request)?
+    toolchain.console = reply.0
+    request.toolchain = Some(toolchain)
+    outcome = prepare_unit_library(facet, declared, output, request, built, search)
+    streams = collect_console(reply.0)?
+    return Ok(RustWorkerReply(outcome=outcome, output=streams[0], errors=streams[1]))
 
 
 def ordered_search_before(facets: list[LocalFacet], selected: str, built: Dict[str, BuiltUnit]) -> list[str]:
@@ -352,18 +373,6 @@ def ordered_search_before(facets: list[LocalFacet], selected: str, built: Dict[s
             unit = built[facet.key()]
             search = search + [unit.directory] + unit.search
     return search
-
-
-def log_tail(path: Path, limit: int) -> str:
-    """Return the final diagnostic lines of one scheduler child without discarding its complete file."""
-    match path.read_text("utf-8", "replace"):
-        Err(error) => return f"cannot {error.message()}"
-        Ok(text) =>
-            lines = text.split("\n")
-            mut start = 0
-            if len(lines) > limit:
-                start = len(lines) - limit
-            return "\n".join(lines[start:])
 
 
 def admitted_generation(facets: list[LocalFacet], request: RustBuild) -> Result[RustBuild, str]:
@@ -539,13 +548,15 @@ def unit_outputs(
     request: RustBuild,
     built: Dict[str, BuiltUnit],
     search: list[str],
+    worker_reused: bool,
 ) -> Result[Tuple[Option[BuiltUnit], list[str]], str]:
     """Compile one facet's library, and the root facet's binaries."""
     declared = rust_facet(facet.project, true, request.manifests)?
     mut library: Option[BuiltUnit] = None
     mut local_built = built
     if declared.kind != "":
-        unit = covered_unit(compile_library(facet, declared, output, request, built, search)?, facet, request)
+        mut unit = prepare_unit_library(facet, declared, output, request, built, search)?
+        unit.reused = unit.reused and worker_reused
         if unit.loaf != "":
             println(f"prepared {unit.crate_name} ({facet.domain.value()})")
         elif unit.reused:
@@ -560,6 +571,20 @@ def unit_outputs(
         for binary in declared.binaries:
             programs.append(compile_binary(binary, facet, declared, output, request, local_built, search)?)
     return Ok((library, programs))
+
+
+def prepare_unit_library(
+    facet: LocalFacet,
+    declared: RustFacet,
+    output: Path,
+    request: RustBuild,
+    built: Dict[str, BuiltUnit],
+    search: list[str],
+) -> Result[BuiltUnit, str]:
+    """Prepare one library and its compiler-reported inputs for either process route."""
+    if declared.kind == "":
+        return Err(f"{facet.project} declares no Rust library")
+    return Ok(covered_unit(compile_library(facet, declared, output, request, built, search)?, facet, request))
 
 
 pub def publish_native_inputs(

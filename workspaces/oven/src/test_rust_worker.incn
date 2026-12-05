@@ -1,0 +1,184 @@
+"""Scheduled Rust dependencies behave like the same dependencies built in the caller's process."""
+
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.environ import get_or
+from std.fs import Path
+from files import make_directory, read, write
+from scratch import scratch_directory
+from pub::incan_platform.error_text import io_result
+
+
+pub def test_a_scheduled_incan_dependency_keeps_its_compiler_diagnostic() -> Result[None, str]:
+    """Keep Incan compiler text when a Rust-only root prepares an Incan dependency in a worker."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    project = workspace(root, first_incan=true)?
+    source = root.joinpath("first").joinpath("src").joinpath("lib.incn")
+    write(source, "pub def value() -> int:\n    return scheduled_worker_unknown_symbol\n")?
+    serial, _serial_output, serial_error = build(project, root, "serial", "serial", "same")?
+    worker, _worker_output, worker_error = build(project, root, "worker", "scheduled", "same")?
+    assert serial == 1 and worker == 1, worker_error
+    diagnostic = "Unknown symbol 'scheduled_worker_unknown_symbol'"
+    assert diagnostic in serial_error and diagnostic in worker_error, worker_error
+    assert "lib.incn:2:" in worker_error, worker_error
+    return require_no_exchange(root, project)
+
+
+pub def test_a_scheduled_rust_refusal_keeps_the_whole_diagnostic() -> Result[None, str]:
+    """Compare the complete compiler diagnostic with the in-place build of the same unit."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    project = workspace(root)?
+    write(rust_source(root, "first"), rejected_rust("first"))?
+    serial, _serial_output, serial_error = build(project, root, "serial", "serial", "same")?
+    worker, _worker_output, worker_error = build(project, root, "worker", "scheduled", "same")?
+    assert serial == 1 and worker == 1, worker_error
+    expected = compiler_text(serial_error, "scheduled_first")
+    assert len(expected.split("\n")) > 40, expected
+    assert 'fn first_0() -> i32 { "wrong" }' in expected, expected
+    assert "src/lib.rs:2:" in expected, expected
+    assert "rustc --explain E0308" in expected, expected
+    assert expected in worker_error, worker_error
+    trace = read(root.joinpath("worker.trace"))?
+    assert "Rust compile failed: unit=scheduled_first" in trace, trace
+    assert "success=false" in trace, trace
+    return require_no_exchange(root, project)
+
+
+pub def test_two_scheduled_rust_refusals_keep_both_units_in_order() -> Result[None, str]:
+    """Require each complete error under its own unit heading when both admitted units fail."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    project = workspace(root)?
+    for member in ["first", "second"]:
+        write(rust_source(root, member), rejected_rust(member))?
+    serial, _serial_output, serial_error = build(project, root, "serial", "serial", "same")?
+    worker, _worker_output, worker_error = build(project, root, "worker", "scheduled", "same")?
+    assert serial == 1 and worker == 1, worker_error
+    expected_first = "scheduled_first@1.0.0 (target):\n" + compiler_text(serial_error, "scheduled_first")
+    expected_second = "scheduled_second@1.0.0 (target):\n" + compiler_text(serial_error, "scheduled_second")
+    assert expected_first in worker_error, worker_error
+    assert expected_second in worker_error.split(expected_first)[1], worker_error
+    return require_no_exchange(root, project)
+
+
+pub def test_a_scheduled_rust_worker_compiles_with_the_callers_environment() -> Result[None, str]:
+    """Changing even a variable used by Oven itself reaches rustc without a second compile in the parent."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    project = workspace(root)?
+    write(
+        rust_source(root, "first"),
+        "pub fn value() -> &'static str { env!(\"INCAN_NO_BANNER\") }\n",
+    )?
+    for value in ["caller-one", "caller-two"]:
+        status, output, errors = build(project, root, value, "scheduled", value)?
+        assert status == 0, errors
+        assert "compiled scheduled_first (target)" in output, output
+        assert program_output(output)? == f"{value} stable\n"
+        trace = read(root.joinpath(f"{value}.trace"))?
+        assert len(trace.split("unit scheduled_first rust: compiled identity=")) == 2, trace
+    return require_no_exchange(root, project)
+
+
+pub def test_editing_a_scheduled_rust_workers_reported_input_rebuilds_its_unit() -> Result[None, str]:
+    """Update an unlisted input rustc discovered and keep the independent dependency reusable."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    project = workspace(root)?
+    extra = root.joinpath("first").joinpath("extra")
+    make_directory(extra)?
+    input = extra.joinpath("reading.txt")
+    write(rust_source(root, "first"), "pub fn value() -> &'static str { include_str!(\"../extra/reading.txt\") }\n")?
+    for value in ["old", "new"]:
+        write(input, value)?
+        status, output, errors = build(project, root, value, "scheduled", "same")?
+        assert status == 0, errors
+        assert program_output(output)? == f"{value} stable\n"
+    edited = read(root.joinpath("new.trace"))?
+    assert "unit scheduled_first rust: compiled identity=" in edited, edited
+    assert "unit scheduled_second rust: compiled identity=" not in edited, edited
+    assert "unit scheduled_second rust: reused identity=" in edited, edited
+    return require_no_exchange(root, project)
+
+
+def workspace(root: Path, first_incan: bool = false) -> Result[Path, str]:
+    """Write two independent native dependencies and a Rust-only binary that uses both."""
+    write(root.joinpath("loaf.toml"), "[workspace]\nmembers=['app','first','second']\n")?
+    for member in ["first", "second"]:
+        directory = root.joinpath(member)
+        make_directory(directory.joinpath("src"))?
+        manifest = f"[project]\nname='scheduled_{member}'\nversion='1.0.0'\n"
+        if member == "first" and first_incan:
+            write(directory.joinpath("loaf.toml"), manifest)?
+        else:
+            write(directory.joinpath("loaf.toml"), manifest + "[rust]\ntype='lib'\n")?
+            write(rust_source(root, member), "pub fn value() -> &'static str { \"stable\" }\n")?
+    app = root.joinpath("app")
+    make_directory(app.joinpath("src"))?
+    manifest = "[project]\nname='scheduled_app'\nversion='1.0.0'\n"
+    binary = "[rust]\n[[rust.bin]]\nname='scheduled_app'\npath='src/main.rs'\n"
+    edges = "[dependencies]\nscheduled_first={path='../first'}\nscheduled_second={path='../second'}\n"
+    write(app.joinpath("loaf.toml"), manifest + binary + edges)?
+    write(
+        app.joinpath("src").joinpath("main.rs"),
+        'fn main() { println!("{} {}", scheduled_first::value(), scheduled_second::value()); }\n',
+    )?
+    make_directory(root.joinpath("tmp"))?
+    return Ok(app)
+
+
+def rust_source(root: Path, member: str) -> Path:
+    """Locate a workspace member's only Rust compilation root."""
+    return root.joinpath(member).joinpath("src").joinpath("lib.rs")
+
+
+def rejected_rust(name: str) -> str:
+    """Make a single unit emit more than forty lines, with distinct source lines for each member."""
+    valid = "pub fn value() -> &'static str { \"unused\" }\n"
+    return valid + "".join([f'fn {name}_{i}() -> i32 {{ "wrong" }}\n' for i in range(7)])
+
+
+def build(project: Path, root: Path, label: str, mode: str, marker: str) -> Result[Tuple[int, str, str], str]:
+    """Exercise the public Rust-only build with a private Bakery, temporary root and requested trace."""
+    oven = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    trace = root.joinpath(f"{label}.trace")
+    store = f"bakery-{mode}"
+    result = Command.new(oven).args(["build", ".", "--profile", "debug"]).current_dir(project.0)
+        .env("INCAN_BAKERY", root.joinpath(store).0).env("INCAN_RUST_SCHEDULER", mode).env("OVEN_TRACE", trace.0)
+        .env("INCAN_NO_BANNER", marker).env("NO_COLOR", "1").env("LC_ALL", "C")
+        .env("TMPDIR", root.joinpath("tmp").0).output().map_err((error) => str(error))?
+    output = from_utf8(result.stdout).map_err((error) => str(error))?
+    errors = from_utf8(result.stderr).map_err((error) => str(error))?
+    return Ok((int(result.status.code().unwrap_or(-1)), output, errors))
+
+
+def compiler_text(errors: str, name: str) -> str:
+    """Cut out one compiler's complete diagnostic without the surrounding CLI error or the next unit."""
+    header = f"rustc failed for {name}:\n"
+    closing = "Rust analysis failed; no graph was published"
+    assert header in errors and closing in errors, errors
+    return header + errors.split(header)[1].split(closing)[0] + closing
+
+
+def program_output(build_output: str) -> Result[str, str]:
+    """Execute the binary selected by the command's ordinary output."""
+    for line in build_output.split("\n"):
+        if line.startswith("binary: "):
+            output = Command.new(line[len("binary: "):]).output().map_err((error) => str(error))?
+            assert output.status.success(), build_output
+            return from_utf8(output.stdout).map_err((error) => str(error))
+    return Err(f"build published no binary: {build_output}")
+
+
+def require_no_exchange(root: Path, project: Path) -> Result[None, str]:
+    """Require the worker's private exchange to be gone when the caller regains control."""
+    for path in io_result(root.joinpath("tmp").iterdir())?:
+        assert not path.name().startswith("oven-rust-units-"), path.0
+    output = project.joinpath("target").joinpath("incan").joinpath("rust").joinpath("debug")
+    if output.is_dir():
+        for path in io_result(output.iterdir())?:
+            assert not path.name().startswith("scheduler-"), path.0
+            assert not path.name().startswith("oven-rust-units-"), path.0
+    return Ok(None)

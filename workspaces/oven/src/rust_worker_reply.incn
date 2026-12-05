@@ -1,0 +1,85 @@
+"""Carry exactly one finished Rust unit's receipt or complete refusal back to its scheduler."""
+
+from std.fs import Path
+from std.json import JsonValue
+from rust::std::io import Write, stderr, stdout
+from rust::std::process import ExitStatus
+from rust::std::string import String as RustString
+from files import json_text, read_json
+from json_fields import field, required_flag, required_text
+from publication import publish
+from rust_build import BuiltUnit
+from rust_unit_receipts import receipt_document, receipt_units
+
+
+const REPLY_SCHEMA: str = "incan.rust-unit-reply/1"
+
+
+pub model RustWorkerReply:
+    """The terminal result of a worker that successfully delivered its reply."""
+
+    pub outcome: Result[BuiltUnit, str]
+    pub output: str = ""
+    pub errors: str = ""
+
+
+pub def publish_worker_reply(path: Path, key: str, completion: Result[RustWorkerReply, str]) -> Result[None, str]:
+    """Publish one reply atomically, preserving the refusal text without rendering it a second time."""
+    reply = match completion:
+        Ok(completed) => completed
+        Err(reason) => RustWorkerReply(outcome=Err(reason))
+    mut fields = {
+        "schema": JsonValue.string(REPLY_SCHEMA),
+        "key": JsonValue.string(key),
+        "output": JsonValue.string(reply.output),
+        "errors": JsonValue.string(reply.errors),
+    }
+    match reply.outcome:
+        Ok(unit) =>
+            fields["receipt"] = receipt_document({key: unit}, true)
+            fields["reused"] = JsonValue.bool(unit.reused)
+        Err(reason) => fields["refusal"] = JsonValue.string(reason)
+    return publish(path, json_text(JsonValue.object(fields))?)
+
+
+pub def completed_scheduled_unit(path: Path, key: str, status: ExitStatus) -> Result[BuiltUnit, str]:
+    """Consume one keyed reply, preserving refusal order and successful compiler streams."""
+    if not status.success():
+        return Err(f"Rust worker exited with {status} before delivering a reply")
+    reply = read_worker_reply(path, key)?
+    match reply.outcome:
+        Err(reason) => return Err(reply.output + reply.errors + reason)
+        Ok(unit) =>
+            if reply.output != "":
+                mut out = stdout()
+                out.write_all(RustString.from(reply.output).into_bytes()).map_err((error) => str(error))?
+            if reply.errors != "":
+                mut err = stderr()
+                err.write_all(RustString.from(reply.errors).into_bytes()).map_err((error) => str(error))?
+            return Ok(unit)
+
+
+def read_worker_reply(path: Path, key: str) -> Result[RustWorkerReply, str]:
+    """Require the admitted unit's result and distinguish an invalid reply from a compiler refusal."""
+    reply = read_json(path)?
+    if required_text(reply, "schema")? != REPLY_SCHEMA or required_text(reply, "key")? != key:
+        return Err("the Rust worker replied for a different unit or protocol")
+    output = required_text(reply, "output")?
+    errors = required_text(reply, "errors")?
+    outcome = worker_outcome(reply, path, key)?
+    return Ok(RustWorkerReply(outcome=outcome, output=output, errors=errors))
+
+
+def worker_outcome(reply: JsonValue, path: Path, key: str) -> Result[Result[BuiltUnit, str], str]:
+    """Separate the unit's own failure from a missing or invalid reply."""
+    if reply.contains_key("refusal"):
+        if reply.contains_key("receipt") or reply.contains_key("reused"):
+            return Err("the Rust worker replied with both a refusal and a receipt")
+        return Ok(Err(required_text(reply, "refusal")?))
+    receipt = field(reply, "receipt", []).map_err((_) => "the Rust worker published no receipt")?
+    units = receipt_units(receipt, path, true)?
+    if len(units) != 1 or key not in units:
+        return Err("the Rust worker published no usable receipt for its admitted unit")
+    mut unit = units[key]
+    unit.reused = required_flag(reply, "reused")?
+    return Ok(Ok(unit))

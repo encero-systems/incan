@@ -45,7 +45,11 @@ pub def read_receipt(path: Path, keyed: bool = false) -> Result[Dict[str, BuiltU
     """
     if not path.is_file():
         return Ok({})
-    receipt = parse_json(read(path)?)?
+    return receipt_units(parse_json(read(path)?)?, path, keyed)
+
+
+pub def receipt_units(receipt: JsonValue, path: Path, keyed: bool) -> Result[Dict[str, BuiltUnit], str]:
+    """Validate a receipt embedded in a worker reply with the same rules as a standalone receipt."""
     if required_text(receipt, "schema")? != RECEIPT_SCHEMA:
         return Err(f"{path.0}: unsupported native unit receipt")
     mut result: Dict[str, BuiltUnit] = {}

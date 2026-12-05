@@ -547,6 +547,8 @@ Claims are physical-store locks keyed by full computation or native identity:
 
 A producer holds at most one claim and never waits on an unfinished prerequisite while holding it. One caller's cancellation, refusal or superseded head never fails another caller's selection.
 
+A Rust-only Loaf build can prepare graph-ready dependencies in separate Oven processes. The worker runs the same library preparation as an in-process build, with the caller's environment. It returns a keyed receipt or the complete refusal through a private exchange whose lifetime ends with the build. The parent presents refusals in graph order and verifies the artifacts it selects for linking.
+
 ## Memory and disk discipline
 
 Workers follow `open snapshot → begin read scope → keyed reads → produce → drop views and decoded values → end scope`. After each activation the worker asserts zero live borrows, mapped windows, open scopes and retained decoded semantic bytes, and is retired if its footprint stays more than 16 MiB above baseline for two activations. Mapping the same canonical files lets processes share clean pages; reports show virtual, resident, private and proportional memory, never sums of maxima.
