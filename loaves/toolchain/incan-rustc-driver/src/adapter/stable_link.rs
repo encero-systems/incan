@@ -274,6 +274,12 @@ fn current_object(object: &CompletedObject) -> bool {
 /// A selected stable object must still authenticate under its exact ordinary content name.
 pub(crate) fn content_object_digest<'a>(store: &Path, object: &'a Path) -> Option<&'a str> {
     let digest = object.file_stem()?.to_str()?;
+    let expected = content_object_path(store, digest)?;
+    (object == expected).then_some(digest)
+}
+
+/// Resolve a canonical regular object name in the current Bakery.
+pub(crate) fn content_object_path(store: &Path, digest: &str) -> Option<PathBuf> {
     if digest.len() != 64
         || !digest
             .bytes()
@@ -281,11 +287,12 @@ pub(crate) fn content_object_digest<'a>(store: &Path, object: &'a Path) -> Optio
     {
         return None;
     }
-    let expected = store
-        .join("link-inputs/sha256")
-        .join(&digest[..2])
-        .join(format!("{digest}.o"));
-    (object == expected).then_some(digest)
+    Some(
+        store
+            .join("link-inputs/sha256")
+            .join(&digest[..2])
+            .join(format!("{digest}.o")),
+    )
 }
 
 /// Verify the predecessor's content name against its current sealed object.
@@ -569,6 +576,21 @@ fn identity_record(store: &Path, metadata: &fs::Metadata) -> PathBuf {
     store
         .join("link-inputs/identities")
         .join(format!("{}-{}", metadata.dev(), metadata.ino()))
+}
+
+/// Use the same digest memo for a finalized rustc slot after the output holder removes its hard links.
+pub(crate) fn remember_regular_digest(store: &Path, metadata: &fs::Metadata, digest: &str) {
+    if settled_change(newest_change(metadata), stamp_clock()) {
+        record_identity(
+            &identity_record(store, metadata),
+            &format!("{} {digest}\n", file_identity(metadata)),
+        );
+    }
+}
+
+/// Check a finalized slot's current generation without opening or hashing its object bytes.
+pub(crate) fn recalls_regular_digest(store: &Path, metadata: &fs::Metadata, digest: &str) -> bool {
+    recorded_digest(&identity_record(store, metadata), &file_identity(metadata)).as_deref() == Some(digest)
 }
 
 /// Read a receipt only when it names the exact generation now in use.

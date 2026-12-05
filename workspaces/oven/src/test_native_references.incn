@@ -1,6 +1,6 @@
 """Anchored native-closure references resolve in every home that shares a bakery."""
 
-from files import json_text
+from files import json_text, make_directory
 from json_fields import required_text
 from native_references import (
     RUST_NATIVE_SCHEMA,
@@ -8,10 +8,13 @@ from native_references import (
     anchor_arguments,
     anchored_reference,
     closure_reference,
+    linked_trees,
     rust_native_document,
 )
+from scratch import scratch_directory
 from toolchain_types import NativeCrate
 from std.fs import Path
+from pub::incan_platform.error_text import io_result
 
 
 pub def test_reference_published_in_one_home_resolves_in_another() -> Result[None, str]:
@@ -83,4 +86,40 @@ pub def test_only_an_advertising_driver_receives_anchor_options() -> Result[None
     assert anchor_arguments(false)? == []
     arguments = anchor_arguments(true)?
     assert len(arguments) == 4 and arguments[0] == "--toolchain-root" and arguments[2] == "--bakery-root", f"{arguments}"
+    return Ok(None)
+
+
+pub def test_a_compiler_home_anchors_the_installed_trees_it_links() -> Result[None, str]:
+    """
+    A compiler home links its toolchain directory's trees to the installation it builds with. A search directory under
+    such a tree is inside the selected toolchain and is anchored there, so the record names no generation (#3966).
+
+    1. A path under the linked `native` tree, in the installation's physical spelling, is written `toolchain:`.
+    2. It resolves through the compiler home's link to the installed directory.
+    3. A link to a directory that is no toolchain's tree, such as the runtime sysroot in the home's cache, anchors
+       nothing.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    installed = root.joinpath("home/toolchains/.generation-a")
+    make_directory(installed.joinpath("native/d"))?
+    io_result(installed.joinpath("toolchain.json").write_bytes(b"{}"))?
+    runtime = root.joinpath("home/cache/installed-rust/r/sysroot")
+    make_directory(runtime.joinpath("lib"))?
+    toolchain = root.joinpath("home/compiler-build/toolchains/t")
+    make_directory(toolchain)?
+    _ = io_result(toolchain.joinpath("native").symlink_to(installed.joinpath("native")))?
+    _ = io_result(toolchain.joinpath("sysroot").symlink_to(runtime))?
+    linked = linked_trees(toolchain)?
+    assert len(linked) == 1 and linked[0][0] == "native", f"{linked}"
+    anchors = NativeAnchors(toolchain=toolchain.0, bakery=root.joinpath("bakery").0, linked=linked)
+    # 1. The installation's spelling of a linked tree is anchored in the toolchain.
+    search = anchored_reference(installed.joinpath("native/d").0, anchors)
+    assert search == "toolchain:native/d", search
+    # 2. A reader finds it through its own toolchain directory.
+    resolved = closure_reference(root, search, anchors)?
+    assert Path(resolved).resolve().map_err((error) => error.message())?.0 == installed.joinpath("native/d").0
+    # 3. The cache's runtime is no toolchain tree.
+    outside = anchored_reference(runtime.joinpath("lib").0, anchors)
+    assert outside == f"absolute:{runtime.0}/lib", outside
     return Ok(None)
