@@ -4,6 +4,7 @@ use super::{
     BodyBuilder, HirSourceSpan, IncanPrimitiveType, IncanType, ReadCountdown, ResolvedOperatorKind,
     SemanticSourceTargetKind, ast, bir, count_reads_in_expr, hir_span,
 };
+use crate::body_ir::CompoundIndexTarget;
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Lower an assignment statement while preserving its checked lexical binding decision.
@@ -421,11 +422,10 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
 
     /// Lower `obj[index] = value` (including the compound `obj[index] <op>= value` form, pre-desugared into
     /// `value` by the parser -- see [`Self::lower_field_assignment`]'s docs for the same note on
-    /// `IndexAssignmentStmt::compound_op`). The object place is lowered before the index operand, preserving the
-    /// established assignment evaluation order in the Rust-emission backend: object, index, then assigned value.
-    /// A write checking resolved to a user-defined `__setitem__` is that method's call, in the same order. Static
-    /// storage is the exception: legacy computes the assigned value before it locks the storage to write the entry, so
-    /// the value is lowered before the index there, and the index is the last read of what it names.
+    /// `IndexAssignmentStmt::compound_op`). Evaluation follows the written order: object, index, then assigned value,
+    /// static storage included (#3886). A write checking resolved to a user-defined `__setitem__` is that method's
+    /// call, in the same order. The compound form's value repeats the element read: that read reuses the element
+    /// already evaluated for the write, so the object and the index are evaluated once.
     /// A deferred index read reserves its owner until the value has been evaluated, as an earlier call argument does.
     pub(in crate::body_ir) fn lower_index_assignment(
         &mut self,
@@ -446,10 +446,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             return;
         }
         let mut place = self.lower_expr_to_place(&index_assignment.object, scope, out);
-        let early_value = place
-            .global()
-            .is_some()
-            .then(|| self.lower_boundary_value(&index_assignment.value, None, scope, out));
         let index_operand = self.lower_expr_to_operand(&index_assignment.index, scope, out);
         let pending_start = self.pending_argument_reads.len();
         self.retain_pending_operand_read(&index_operand);
@@ -463,10 +459,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             self.push_unsupported_stmt(format!("assignment target `{target}` is not writable"), span, out);
             return;
         }
-        let value = match early_value {
-            Some(value) => value,
-            None => self.lower_boundary_value(&index_assignment.value, None, scope, out),
-        };
+        self.compound_index_target = self.evaluated_compound_index_target(index_assignment, &place);
+        let value = self.lower_boundary_value(&index_assignment.value, None, scope, out);
+        self.compound_index_target = None;
         self.pending_argument_reads.truncate(pending_start);
         out.push(bir::Statement {
             kind: bir::StatementKind::Assign {
@@ -475,5 +470,65 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             },
             span,
         });
+    }
+
+    /// For an augmented index assignment, the evaluated element `place` that the element read the parser repeated into
+    /// its value reuses, so `items[i()] += v()` evaluates `items` and `i()` once, before `v()`.
+    fn evaluated_compound_index_target(
+        &self,
+        index_assignment: &ast::IndexAssignmentStmt,
+        place: &bir::Place,
+    ) -> Option<CompoundIndexTarget> {
+        index_assignment.compound_op.as_ref()?;
+        let ast::Expr::Binary(read, _, _) = &index_assignment.value.node else {
+            return None;
+        };
+        let ast::Expr::Index(object, index) = &read.node else {
+            return None;
+        };
+        // The reused read consumes its root's read as any element read does; no other read of the repeated text is
+        // lowered, so each is consumed when the read takes the place.
+        let root = place.local_id();
+        let unlowered_reads = self
+            .bindings
+            .iter()
+            .filter_map(|(name, local)| {
+                let reads = count_reads_in_expr(name, &object.node) + count_reads_in_expr(name, &index.node);
+                let reads = if Some(*local) == root {
+                    reads.saturating_sub(1)
+                } else {
+                    reads
+                };
+                (reads > 0).then_some((*local, reads))
+            })
+            .collect();
+        // The write after the read takes the index; the read keeps it, so an index it would move is cloned instead.
+        let mut read_place = place.clone();
+        if let Some(bir::PlaceElem::Index(index)) = read_place.projection.last_mut()
+            && let bir::Operand::Place(operand) = index.as_mut()
+            && operand.fact == bir::OwnershipFact::Move
+        {
+            operand.fact = bir::OwnershipFact::Clone;
+            operand.last_use = false;
+        }
+        Some(CompoundIndexTarget {
+            read: read.span,
+            place: read_place,
+            unlowered_reads,
+        })
+    }
+
+    /// The element an augmented index assignment already evaluated, when `span` is the element read its value repeats.
+    pub(in crate::body_ir) fn reevaluated_index_target(&mut self, span: ast::Span) -> Option<bir::Place> {
+        if self.compound_index_target.as_ref()?.read != span {
+            return None;
+        }
+        let target = self.compound_index_target.take()?;
+        for (local, reads) in target.unlowered_reads {
+            for _ in 0..reads {
+                self.consume_place_read(&bir::Place::from_local(local));
+            }
+        }
+        Some(target.place)
     }
 }

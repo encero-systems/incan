@@ -1,0 +1,11 @@
+# behavior: indexing a function value is refused at the index; a check that passes leaves no index untyped (#3885)
+# expect-diagnostic: INCAN-T0001
+
+def make() -> int:
+    return 1
+
+
+def main() -> None:
+    x = make
+    value = x[0]
+    println("after")

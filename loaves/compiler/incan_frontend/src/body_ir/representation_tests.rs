@@ -18,6 +18,7 @@ mod carriers;
 mod comparison;
 mod construction_order;
 mod equality;
+mod index_order;
 mod metadata;
 mod module_path_newtypes;
 mod native_defaults;

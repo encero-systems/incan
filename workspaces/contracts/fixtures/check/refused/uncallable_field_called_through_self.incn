@@ -1,0 +1,15 @@
+# behavior: a call of a field read through `self` whose type cannot be called is refused by the check at the call, "'self.limit' has type 'int', which cannot be called", for a method-call spelling and a parenthesized field alike (#3847)
+# expect-diagnostic: INCAN-T0001
+
+model Settings:
+    limit: int
+
+    def read(self) -> int:
+        return self.limit()
+
+    def read_again(self) -> int:
+        return (self.limit)()
+
+
+def main() -> None:
+    println(Settings(limit=3).read())

@@ -500,8 +500,9 @@ impl TypeChecker {
                     _ => ResolvedType::Unknown,
                 }
             }
-            _ => {
+            callee_ty => {
                 self.check_call_args(args);
+                self.refuse_uncallable_callee(callee, &callee_ty, span);
                 ResolvedType::Unknown
             }
         }

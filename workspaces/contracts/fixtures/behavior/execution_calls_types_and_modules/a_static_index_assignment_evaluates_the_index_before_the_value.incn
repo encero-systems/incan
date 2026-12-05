@@ -1,0 +1,43 @@
+# behavior: an index assignment into static storage evaluates the index before the value (#3886)
+# expect-stdout:
+#   index
+#   value
+#   9
+
+
+static TOTALS: dict[str, int] = {}
+
+
+def key(label: str) -> str:
+    """
+    Print `label` and return it.
+
+    Args:
+        label: The text to print.
+
+    Returns:
+        The label.
+    """
+    println(label)
+    return label
+
+
+def note(label: str, value: int) -> int:
+    """
+    Print `label` and return `value`.
+
+    Args:
+        label: The text to print.
+        value: The value to return.
+
+    Returns:
+        The value.
+    """
+    println(label)
+    return value
+
+
+def main() -> None:
+    """Write a static entry with a computed key and value."""
+    TOTALS[key("index")] = note("value", 9)
+    println(TOTALS["index"])

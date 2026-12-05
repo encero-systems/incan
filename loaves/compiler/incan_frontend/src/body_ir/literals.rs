@@ -423,8 +423,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
 
     /// Lower `base[start:end:step]` through its checked native call or a builtin [`bir::PlaceElem::Slice`] projection.
     /// Native targets and dereference steps come only from the checker. Both routes retain independently optional
-    /// parts and the builtin start-then-end-then-step-then-base evaluation order, extending `Expr::Index`'s
-    /// index-before-base order in [`Self::lower_expr_to_operand`].
+    /// parts and evaluate in written order: the sliced value, then the start, end and step, as `Expr::Index` evaluates
+    /// the indexed value before the index in [`Self::lower_expr_to_operand`] (#3886).
     pub(super) fn lower_slice(
         &mut self,
         base: &ast::Spanned<ast::Expr>,
@@ -436,6 +436,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         if let Some(call) = self.type_info.rust.checked_calls.get(&span).cloned() {
             return self.lower_checked_slice(base, slice, &call, span, scope, out);
         }
+        let mut place = self.lower_expr_to_place(base, scope, out);
         let start = slice.start.as_ref().map(|e| {
             let value = self.lower_expr_to_operand(e, scope, out);
             Box::new(self.retain_evaluated_value_read(e, value, scope, out))
@@ -448,15 +449,14 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             let value = self.lower_expr_to_operand(e, scope, out);
             Box::new(self.retain_evaluated_value_read(e, value, scope, out))
         });
-        let mut place = self.lower_expr_to_place(base, scope, out);
         place.projection.push(bir::PlaceElem::Slice { start, end, step });
         let ty = self.resolve_ty(span);
         let (fact, last_use) = self.ownership_fact_for_place(&place, &ty);
         bir::Operand::place(place, fact, last_use)
     }
 
-    /// Materialize a checked native slice as its already selected call. Parts retain builtin start/end/step-before-base
-    /// evaluation order and typed absent endpoints; the borrowed receiver follows only checked adjustment calls.
+    /// Materialize a checked native slice as its already selected call. The borrowed receiver, which follows only
+    /// checked adjustment calls, is evaluated first, then the parts in written order with typed absent endpoints.
     fn lower_checked_slice(
         &mut self,
         base: &ast::Spanned<ast::Expr>,
@@ -466,6 +466,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
+        let mut receiver = match self.lower_native_adjustment_value(base, &call.receiver_adjustments, scope, out) {
+            Ok(value) => value,
+            Err(reason) => return self.unsupported_operand(reason, scope, hir_span(span), out),
+        };
+        if let bir::Operand::Place(read) = &mut receiver {
+            self.retain_argument_borrow(read, false);
+        }
         let option_int = IncanType::builtin_collection(
             CollectionTypeId::Option,
             vec![IncanType::Primitive(IncanPrimitiveType::Int)],
@@ -481,13 +488,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 None => bir::Rvalue::Use(bir::Operand::Constant(bir::Constant::None)),
             };
             parts.push(self.push_assign_temp(value, option_int.clone(), scope, hir_span(span), out));
-        }
-        let mut receiver = match self.lower_native_adjustment_value(base, &call.receiver_adjustments, scope, out) {
-            Ok(value) => value,
-            Err(reason) => return self.unsupported_operand(reason, scope, hir_span(span), out),
-        };
-        if let bir::Operand::Place(read) = &mut receiver {
-            self.retain_argument_borrow(read, false);
         }
         let mut arguments = vec![bir::ArgumentElement::One(receiver)];
         arguments.extend(parts.into_iter().map(bir::ArgumentElement::One));
@@ -510,8 +510,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     }
 
     /// Materialize a checked native index, `container[index]` on a Rust container, as its already selected call to
-    /// the container's `Index` impl (#2977). The index is evaluated before the borrowed container, as a built-in index
-    /// is; the call returns the element as a copy the container keeps.
+    /// the container's `Index` impl (#2977). The borrowed container is evaluated before the index, as a built-in index
+    /// is (#3886); the call returns the element as a copy the container keeps.
     pub(super) fn lower_checked_native_index(
         &mut self,
         base: &ast::Spanned<ast::Expr>,
@@ -521,8 +521,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
-        let selected = self.lower_expr_to_operand(index, scope, out);
-        let selected = self.retain_evaluated_value_read(index, selected, scope, out);
         let mut receiver = match self.lower_native_adjustment_value(base, &call.receiver_adjustments, scope, out) {
             Ok(value) => value,
             Err(reason) => return self.unsupported_operand(reason, scope, hir_span(span), out),
@@ -530,6 +528,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         if let bir::Operand::Place(read) = &mut receiver {
             self.retain_argument_borrow(read, false);
         }
+        let selected = self.lower_expr_to_operand(index, scope, out);
+        let selected = self.retain_evaluated_value_read(index, selected, scope, out);
         let arguments = vec![bir::ArgumentElement::One(receiver), bir::ArgumentElement::One(selected)];
         self.emit_checked_rust_call(
             call,

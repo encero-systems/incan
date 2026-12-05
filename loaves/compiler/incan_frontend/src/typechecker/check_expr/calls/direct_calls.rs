@@ -408,7 +408,7 @@ impl TypeChecker {
                 Some(result) => result,
                 None => ResolvedType::Unknown,
             },
-            _ => ResolvedType::Unknown,
+            (member, _) => self.check_module_member_value_call(callable, &member, args, span),
         }
     }
 

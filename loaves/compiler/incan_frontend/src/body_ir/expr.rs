@@ -439,11 +439,16 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             ast::Expr::Paren(inner) => self.lower_expr_to_operand(inner, scope, out),
             ast::Expr::Field(base, name) => self.lower_field_value(expr, base, name, scope, span, out),
             ast::Expr::Index(base, index) => {
+                if let Some(place) = self.reevaluated_index_target(expr.span) {
+                    let ty = self.resolve_ty(expr.span);
+                    return self.source_place_operand(place, &ty);
+                }
                 if let Some(call) = self.type_info.rust.checked_calls.get(&expr.span).cloned() {
                     return self.lower_checked_native_index(base, index, &call, expr.span, scope, out);
                 }
-                let index_operand = self.lower_checked_index_operand(base, index, scope, out);
+                // Written order: the indexed value, then the index (#3886).
                 let mut place = self.lower_expr_to_place(base, scope, out);
+                let index_operand = self.lower_checked_index_operand(base, index, scope, out);
                 place.projection.push(bir::PlaceElem::Index(Box::new(index_operand)));
                 let ty = self.resolve_ty(expr.span);
                 self.source_place_operand(place, &ty)
@@ -763,8 +768,12 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             }
             // A `__getitem__` hook returns a value; it is not a projection of its receiver.
             ast::Expr::Index(base, index) if self.type_info.resolved_operator_call(expr.span).is_none() => {
-                let index_operand = self.lower_checked_index_operand(base, index, scope, out);
+                if let Some(place) = self.reevaluated_index_target(expr.span) {
+                    return place;
+                }
+                // Written order: the indexed value, then the index (#3886).
                 let mut place = self.lower_expr_to_place(base, scope, out);
+                let index_operand = self.lower_checked_index_operand(base, index, scope, out);
                 self.project_through_reference(&mut place);
                 place.projection.push(bir::PlaceElem::Index(Box::new(index_operand)));
                 place

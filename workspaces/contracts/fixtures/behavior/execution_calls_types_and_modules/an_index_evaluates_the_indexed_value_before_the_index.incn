@@ -1,0 +1,26 @@
+# behavior: an index expression evaluates the indexed value before the index (#3886)
+# expect-stdout:
+#   items
+#   index
+#   1
+
+
+def note(label: str, value: int) -> int:
+    """
+    Print `label` and return `value`.
+
+    Args:
+        label: The text to print.
+        value: The value to return.
+
+    Returns:
+        The value.
+    """
+    println(label)
+    return value
+
+
+def main() -> None:
+    """Index a computed list with a computed index."""
+    value = [note("items", 1)][note("index", 0)]
+    println(value)
