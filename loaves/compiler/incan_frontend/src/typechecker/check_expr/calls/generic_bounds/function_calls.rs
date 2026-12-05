@@ -33,6 +33,10 @@ impl TypeChecker {
         }
         let first_error = self.errors.len();
         self.refuse_inaccessible_method(method, &method_info, receiver_ty, call_site_span);
+        let declaring_receiver = match (&identity, receiver) {
+            (Some(member), None) => self.inherited_associated_receiver(receiver_ty, member),
+            _ => None,
+        };
         let result = self.check_generic_method_call(
             method,
             method_info,
@@ -40,7 +44,7 @@ impl TypeChecker {
             args,
             arg_types,
             call_site_span,
-            receiver_ty,
+            declaring_receiver.as_ref().unwrap_or(receiver_ty),
             expected_return_ty,
         );
         let site = call_site_span;
@@ -81,7 +85,7 @@ impl TypeChecker {
         } else if let ResolvedType::Named(owner) | ResolvedType::Generic(owner, _) = receiver {
             self.record_nominal_member_identity(owner, span, identity);
         } else {
-            self.type_info.record_resolved_identity(span, identity);
+            self.record_inherited_class_member(receiver, span, identity);
         }
     }
 

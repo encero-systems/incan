@@ -1,19 +1,19 @@
 // Settle runtime dependencies against preserved ordinary frames. Included by `lowering.rs`.
 
-/// Resume preserved ordinary frames against the exact runtime declaration closure the frontend resolved.
+/// Resume preserved ordinary frames against the exact runtime declaration closure the frontend resolved. The shared
+/// completion validates the introduced declarations after it narrows both invocation paths to their new facts.
 pub fn resume_unit_plan(
     continuation: UnitContinuation,
     modules: &[BodyIrModule],
     inputs: &UnitInputs<'_>,
     published: &mut Vec<NativeUnionDeclaration>,
 ) -> Result<UnitPlanning, crate::LoweringError> {
-    let entry = validate_plan_inputs(
-        modules,
-        inputs.sources,
-        inputs.files,
-        inputs.entry,
-        &continuation.context,
-    )?;
+    let entry = checked_entry(modules, inputs.entry)?;
+    if inputs.sources.len() != modules.len() || inputs.files.len() != modules.len() {
+        return Err("invalid Body IR project source provenance".into());
+    }
+    validate_program_entry_selection(modules, entry, &continuation.context)?;
+    validate_conversion_placement(modules, entry)?;
     let modules: Vec<_> = modules
         .iter()
         .zip(inputs.sources.iter().zip(inputs.files))

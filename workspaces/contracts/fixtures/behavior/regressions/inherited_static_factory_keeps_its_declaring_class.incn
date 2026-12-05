@@ -1,0 +1,12 @@
+# behavior: An inherited receiverless factory uses the declaring class for Self, including an installed parent (#4021)
+# expect-stdout:
+#   KEY
+
+from std.environ import EnvironError
+
+class Child extends EnvironError:
+    pub tag: int
+
+def main() -> None:
+    error: EnvironError = Child.missing("KEY")
+    println(error.key)
