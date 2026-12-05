@@ -3,7 +3,8 @@
 from rust::std::fs import OpenOptions, Permissions, metadata, remove_dir_all, rename, set_permissions
 from rust::std::os::unix::fs import PermissionsExt
 from rust::std::process import Command
-from rust::std::thread import sleep
+from rust::std::thread import sleep, spawn
+from rust::std::mem import drop
 from rust::std::time import Duration
 from std.fs import Path
 from std.json import JsonValue
@@ -26,6 +27,7 @@ from bakery import (
 )
 from bakery_records import Fact, claim_file, decode_fact, layout_fact_text, record_key, staging_root
 from bakery_views import layout_identity, read_view
+from view_lock import read_view_lock, write_view_lock
 from store_selection_records import read_binding
 from bakery_roots import collect, lease_unit, leased_units, register_root
 from pub::incan_platform.process_lease import ProcessLease
@@ -530,6 +532,75 @@ pub def test_the_name_record_answers_the_latest_identity_of_a_name() -> Result[N
     verify_moved_library_bindings(scratch.path())?
     verify_equal_payload_identity_change(scratch.path())?
     return Ok(None)
+
+
+pub def test_view_writers_reuse_one_swap_and_wait_for_readers() -> Result[None, str]:
+    """Two makers settle one generation, and a different generation waits for the current reader."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("bakery")
+    target = root.joinpath("target/incan/loaves/example/release")
+    first = digest_of("a")
+    second = digest_of("b")
+    assert bake(store, first, "first")?
+    assert bake(store, second, "second")?
+    # Both makers cross the same gate before either can select the view.
+    exclusive = write_view_lock(target)?
+    first_started = root.joinpath("first-started")
+    second_started = root.joinpath("second-started")
+    one = spawn(() => competing_view(store, first, target, first_started))
+    two = spawn(() => competing_view(store, first, target, second_started))
+    both_started = await_view_attempt(first_started) and await_view_attempt(second_started)
+    drop(exclusive)
+    first_swapped = match one.join():
+        Ok(outcome) => outcome?
+        Err(_) => return Err("first view writer panicked")
+
+    second_swapped = match two.join():
+        Ok(outcome) => outcome?
+        Err(_) => return Err("second view writer panicked")
+
+    assert both_started, "both makers must reach the held view"
+    assert first_swapped != second_swapped, "exactly one maker must replace the directory"
+    verify_reader_blocks_view_writer(store, target, second, root)?
+    return Ok(None)
+
+
+def verify_reader_blocks_view_writer(store: Path, target: Path, identity: str, root: Path) -> Result[None, str]:
+    """Keep the original payload readable until the reader releases the same lock a writer needs."""
+    reader = read_view_lock(target)?
+    other_reader = io_result(target.try_lock_shared())?
+    exclusive = io_result(target.try_lock_exclusive())?
+    started = root.joinpath("replacement-started")
+    maker = spawn(() => competing_view(store, identity, target, started))
+    attempted = await_view_attempt(started)
+    before = read(target.joinpath("payload"))
+    drop(other_reader)
+    drop(reader)
+    swapped = match maker.join():
+        Ok(outcome) => outcome?
+        Err(_) => return Err("replacement writer panicked")
+
+    assert attempted and not locked(exclusive)
+    assert before? == "first"
+    assert swapped and read(target.joinpath("payload"))? == "second"
+    return Ok(None)
+
+
+def competing_view(store: Path, identity: str, target: Path, started: Path) -> Result[bool, str]:
+    """Signal a selected maker before it enters the same production view sequence as another command."""
+    fact = baked(store, identity)?
+    write(started, "ready")?
+    return view_directory(store, fact, target)
+
+
+def await_view_attempt(started: Path) -> bool:
+    """Wait at most ten seconds for a competing test writer to reach its acquisition."""
+    for attempt in range(1000):
+        if started.is_file():
+            return true
+        sleep(Duration.from_millis(10))
+    return false
 
 
 def verify_equal_payload_identity_change(root: Path) -> Result[None, str]:
