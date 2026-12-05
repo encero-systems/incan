@@ -10746,7 +10746,7 @@
 <h2 id="toolchain-table">Toolchain table<a class="headerlink" href="#toolchain-table" title="Permanent link">&para;</a></h2>
 <p><code>toolchain.version</code> is required. <code>toolchain.identity</code> records the content identity of the compiler, Rust fact caches, linked native units, target and selected SDK facts. <code>--locked</code> refuses a different version or identity. An ordinary lock refresh under a different toolchain keeps the recorded mode and retains every exact producer selection that still satisfies the graph.</p>
 <h2 id="loaf-entries">Loaf entries<a class="headerlink" href="#loaf-entries" title="Permanent link">&para;</a></h2>
-<p>Every <code>[[loaf]]</code> requires <code>name</code>, <code>version</code>, <code>origin</code> and <code>dependencies</code>. <code>origin</code> is one of <code>root</code>, <code>path</code>, <code>registry</code> or <code>toolchain</code>.</p>
+<p>Every <code>[[loaf]]</code> requires <code>name</code>, <code>version</code>, <code>origin</code> and <code>dependencies</code>. <code>origin</code> is one of <code>root</code>, <code>path</code>, <code>registry</code>, <code>toolchain</code> or <code>git</code>.</p>
 <table>
 <thead>
 <tr>
@@ -10759,7 +10759,7 @@
 <tr>
 <td><code>path</code></td>
 <td>String</td>
-<td>A path-origin Loaf's path relative to the lock directory. Generated paths are never absolute.</td>
+<td>A path-origin Loaf's path relative to the lock directory. A git-origin Loaf's directory within its repository, omitted for the repository's root. Generated paths are never absolute.</td>
 </tr>
 <tr>
 <td><code>registry</code></td>
@@ -10802,12 +10802,23 @@
 <td>Exact compiled producer identity for a toolchain-origin Loaf.</td>
 </tr>
 <tr>
+<td><code>rev</code>, <code>tag</code>, <code>branch</code></td>
+<td>String</td>
+<td>A git-origin Loaf's revision as its dependency names it. Exactly one is present.</td>
+</tr>
+<tr>
+<td><code>commit</code></td>
+<td>String</td>
+<td>The commit a git-origin Loaf's revision resolved to when it was locked.</td>
+</tr>
+<tr>
 <td><code>dependencies</code></td>
 <td>Array of inline tables</td>
 <td>Exact outgoing edges. Empty when the entry has no dependencies.</td>
 </tr>
 </tbody>
 </table>
+<p>A git-origin Loaf also records its repository's URL as <code>source</code> and, as <code>checksum</code>, <code>sha256:</code> followed by the digest of the commit's tree in the canonical source-archive encoding. It requires <code>source</code>, <code>commit</code>, <code>checksum</code> and one revision field; a Loaf of another origin records no revision field and no <code>commit</code>. The commit moves only when <code>oven update</code> moves it or the dependency's revision is edited: a tag or branch that moves upstream changes nothing, and every command reads the recorded commit's tree without asking the repository. A command run with <code>--locked</code> resolves no revision: one the lock does not record is refused. A tree fetched again whose digest differs from <code>checksum</code> is refused. Two commits of one Loaf from one repository are refused, naming both revisions, and a Loaf whose lock reaches a git-origin Loaf cannot be published.</p>
 <p>An edge requires <code>key</code>, <code>loaf</code> and <code>version</code>. <code>domain</code> defaults to <code>target</code>; <code>target</code> records a target predicate or triple; <code>entry</code> disambiguates a compiled producer. Two entries may have the same Loaf name when their exact versions differ. A refresh keeps each recorded producer that still satisfies its requirement. A requirement that no recorded version of its Loaf satisfies is resolved as a fresh lock would resolve it, and its version is locked beside the recorded ones; another producer of a recorded version is refused. A <code>name</code> or edge <code>loaf</code> with a capital letter is refused, never folded. An edge must resolve to exactly one entry in its domain.</p>
 <p>Each <code>[[loaf.features]]</code> table requires <code>target</code> and <code>domain</code>. <code>requested</code>, <code>enabled</code> and <code>predicates</code> are arrays of strings and default to empty. Host and target feature closures are separate entries.</p>
 <h2 id="c-interop-entries">C interop entries<a class="headerlink" href="#c-interop-entries" title="Permanent link">&para;</a></h2>
@@ -10887,7 +10898,7 @@
 </table>
 <p>A digest of a header or artifact file, as of every other interop fact, is part of <code>graph</code>. With <code>--locked</code>, a changed contract is refused, naming <code>the C interop contract of `TARGET`</code> or, for an artifact, <code>KIND artifact `NAME` of `TARGET`</code>, followed by <code>in `PACKAGE`</code> for a path dependency's target. Unknown fields in <code>[[interop]]</code>, <code>[[interop.artifact]]</code> and <code>origin</code> are refused.</p>
 <h2 id="graph-identity">Graph identity<a class="headerlink" href="#graph-identity" title="Permanent link">&para;</a></h2>
-<p>Each Loaf digest covers length-prefixed values for its origin, name, version, origin fields, feature closures and toolchain identity when applicable. Its dependency edges are ordered by key, domain, target, Loaf, version and compiled entry. Each edge is followed by the digest of the entry it reaches. Without <code>[[interop]]</code> entries, <code>graph</code> is the root entry's digest. With them, <code>graph</code> is the digest of the root entry's digest and the interop entries' facts, each length-prefixed.</p>
+<p>Each Loaf digest covers length-prefixed values for its origin, name, version, origin fields, feature closures, and the toolchain identity or the Git revision and commit when applicable. Its dependency edges are ordered by key, domain, target, Loaf, version and compiled entry. Each edge is followed by the digest of the entry it reaches. Without <code>[[interop]]</code> entries, <code>graph</code> is the root entry's digest. With them, <code>graph</code> is the digest of the root entry's digest and the interop entries' facts, each length-prefixed.</p>
 <p>Reordering <code>[[loaf]]</code> tables, dependency edges or feature names does not change <code>graph</code>. Changing a semantic field, an exact edge or any reached entry changes <code>graph</code>. Cycles, unresolved or ambiguous edges, multiple roots and entries outside the root closure are refused.</p>
 <h2 id="published-loaf-lock">Published Loaf lock<a class="headerlink" href="#published-loaf-lock" title="Permanent link">&para;</a></h2>
 <p>A source-Loaf archive carries <code>oven.lock</code> inside its archive digest: the slice of the publishing project's lock that its published Loaf reaches, with that Loaf as the slice's only root. The slice keeps every reached entry's identity, version, digests, feature selections and exact edges, and omits the root's workspace-relative location. An adopted source Loaf carries no lock. A project's own <code>oven.lock</code> among the selected files is refused, since the archive's lock is generated, and a lock that names the published Loaf at its version other than once is refused. A consumer reads the published lock as checked data and never resolves from it; compile-time trust that covers the published Loaf extends to the Loaves its lock pins, as <a href="../cli_reference/#oven-describe-unit"><code>oven describe-unit</code></a> reports under <code>covered_by</code>.</p>

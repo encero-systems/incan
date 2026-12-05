@@ -10695,7 +10695,7 @@
 </tr>
 <tr>
 <td><code>textDocument/references</code></td>
-<td>The locations of the checked declaration under the cursor across the open documents, matched by canonical identity; the declaration itself is included when the request asks for it.</td>
+<td>The locations of the checked declaration under the cursor across the document's unit, matched by canonical identity; the declaration itself is included when the request asks for it.</td>
 </tr>
 <tr>
 <td><code>textDocument/documentSymbol</code></td>
@@ -10707,7 +10707,7 @@
 </tr>
 <tr>
 <td><code>textDocument/codeAction</code></td>
-<td>For an <code>INCAN-T0134</code> diagnostic, returns one quick fix per exact publisher, Loaf, or project trust entry offered by Oven. No action is returned when the unattended stop offered no entry. For an <code>INCAN-P0101</code> diagnostic whose range covers exactly one bidirectional control, returns two quick fixes over that range: <code>Replace with \u{XXXX}</code>, the preferred fix, which writes the control as its escape, and <code>Remove bidirectional control</code>.</td>
+<td>For an <code>INCAN-T0134</code> diagnostic, returns one quick fix per exact publisher, Loaf, project, repository or commit trust entry offered by Oven. No action is returned when the unattended stop offered no entry. For an <code>INCAN-P0101</code> diagnostic whose range covers exactly one bidirectional control, returns two quick fixes over that range: <code>Replace with \u{XXXX}</code>, the preferred fix, which writes the control as its escape, and <code>Remove bidirectional control</code>. For an unknown-symbol diagnostic, when the document's unit graph has exactly one public declaration of that name in another project module, returns <code>Import NAME from MODULE</code>, the preferred fix, which adds <code>from MODULE import NAME</code> after the last top-level import.</td>
 </tr>
 <tr>
 <td><code>textDocument/semanticTokens/full</code></td>
@@ -10719,15 +10719,15 @@
 </tr>
 <tr>
 <td><code>workspace/executeCommand</code></td>
-<td>Supports <code>incan.metadata.model.emit</code>, whose arguments are in <a href="../contract_metadata/#lsp-command">Checked contract metadata</a>, and <code>incan.trust.add</code> with string arguments <code>[kind, value]</code>. The trust command accepts <code>publisher</code>, <code>loaf</code>, or <code>project</code>, asks the client to confirm, then runs the sibling compiler as <code>oven trust add KIND VALUE</code>; it returns an object with <code>applied</code> or <code>error</code>. Any other command returns an object with an <code>error</code>.</td>
+<td>Supports <code>incan.metadata.model.emit</code>, whose arguments are in <a href="../contract_metadata/#lsp-command">Checked contract metadata</a>, and <code>incan.trust.add</code> with string arguments <code>[kind, value]</code>, or <code>[commit, url, commit]</code> for a commit entry. The trust command accepts <code>publisher</code>, <code>loaf</code>, <code>project</code>, <code>repository</code> or <code>commit</code>, asks the client to confirm, then runs the sibling compiler as <code>oven trust add KIND OPERANDS</code>; it returns an object with <code>applied</code> or <code>error</code>. Any other command returns an object with an <code>error</code>.</td>
 </tr>
 </tbody>
 </table>
 <p>No other method is advertised: <code>textDocument/semanticTokens/range</code> is advertised as unsupported, and semantic-token deltas, <code>textDocument/rename</code> and <code>textDocument/formatting</code> are not advertised.</p>
 <h2 id="trust-diagnostics">Trust diagnostics<a class="headerlink" href="#trust-diagnostics" title="Permanent link">&para;</a></h2>
-<p>The server obtains every unit with <code>oven describe-unit --unattended</code>. Dependencies that cannot be prepared without untrusted compile-time execution contribute <code>INCAN-T0134</code> informational diagnostics rather than ordinary compiler errors. Each unexpanded vocabulary block receives one diagnostic and remains an opaque placeholder, so it produces no follow-on type error. Imports from an unavailable dependency receive the same informational diagnostic. A trust action changes only user configuration and does not select or widen an execution mode.</p>
+<p>Oven prepares the editor's checks unattended. Dependencies that cannot be prepared without untrusted compile-time execution contribute <code>INCAN-T0134</code> informational diagnostics rather than ordinary compiler errors. Each unexpanded vocabulary block receives one diagnostic and remains an opaque placeholder, so it produces no follow-on type error. Imports from an unavailable dependency receive the same informational diagnostic. A trust action changes only user configuration and does not select or widen an execution mode.</p>
 <h2 id="graph-navigation">Graph navigation<a class="headerlink" href="#graph-navigation" title="Permanent link">&para;</a></h2>
-<p>Definition, references and incoming/outgoing call hierarchy project the portable graph records of <a href="../agent_context_cli/">codegraph inspection</a> from the open documents. Source ranges use the document text's UTF-16 positions. The consumer's declared Loaves must have compiled interfaces. A changed or closed document invalidates dependent results. Call hierarchy items carry a document version; an item from an earlier version returns null. Without a current analysis, navigation returns no result.</p>
+<p>Definition, references and incoming/outgoing call hierarchy ask Oven, which answers from the editor view's export of the document: the portable graph records of <a href="../agent_context_cli/">codegraph inspection</a>, with the open buffers in place of their files. Source ranges use the document text's UTF-16 positions. The consumer's declared Loaves must have compiled interfaces. Call hierarchy items carry a document version; an item from an earlier version returns null. An answer that describes older text than the documents now hold, or an item from an earlier version, returns null, and the server shows one warning (<code>window/showMessage</code>) per document version that the code graph describes an older buffer. Without a checked document, navigation returns no result.</p>
 <h2 id="hover">Hover<a class="headerlink" href="#hover" title="Permanent link">&para;</a></h2>
 <p>After a document type-checks, hover shows:</p>
 <ul>
@@ -10739,6 +10739,7 @@
 <li>for a value enum and its variants, in hover and completion: the backing type and raw values where available.</li>
 <li>for a canonical or supported-alias <code>@describe</code> decorator: the checked registry, key, descriptor and described subject.</li>
 <li>for a checked C binding declaration: its header, logical system-library capability, resources and release operations, symbols with their checked C signatures, enum carriers and plain structures; for a direct raw C call: its checked declaration and its <code>unsafe:</code> acknowledgment.</li>
+<li>for a declaration's name, once Oven holds the export of the document's current text: its impact, <code>**Impact:** N references, M callers in K modules</code>. A hover never starts an export.</li>
 </ul>
 <p>A document with parse or type errors keeps its diagnostics, and hover shows syntax-level details instead of checked metadata. No LSP command returns the checked API metadata package.</p>
 <h2 id="semantic-tokens">Semantic tokens<a class="headerlink" href="#semantic-tokens" title="Permanent link">&para;</a></h2>

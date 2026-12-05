@@ -10569,32 +10569,17 @@
 <h1 id="lsp-architecture">LSP architecture<a class="headerlink" href="#lsp-architecture" title="Permanent link">&para;</a></h1>
 <p>This page explains how the Incan Language Server works internally.</p>
 <h2 id="high-level-design">High-level design<a class="headerlink" href="#high-level-design" title="Permanent link">&para;</a></h2>
-<p>The LSP is built with <a href="https://github.com/ebkalderon/tower-lsp">tower-lsp</a> and reuses Incan's compiler frontend.</p>
-<pre class="inc-diagram"><code>flowchart LR
-  editor["Editor&lt;br/&gt;(VS Code)"]
-
-  subgraph lsp["incan-lsp"]
-    direction TB
-    lexer["Lexer"]
-    parser["Parser"]
-    tc["TypeChecker"]
-    lexer --&gt; parser --&gt; tc
-  end
-
-  editor &lt;--&gt; |stdio| lexer</code></pre>
-<p>On each file change, the LSP runs the compiler pipeline and reports:</p>
+<p>The LSP is built with <a href="https://github.com/ebkalderon/tower-lsp">tower-lsp</a>. It holds the editor's buffers and presents answers; it does not check source itself. Every check, navigation question and model command goes to the <code>incan</code> installed beside it, which the server starts once as <code>incan check --overlay-serve</code> and sends one request line at a time.</p>
 <ul>
-<li>lexer errors (tokenization failures)</li>
-<li>parser errors (syntax errors)</li>
-<li>type errors (type mismatches, unknown symbols, etc.)</li>
-<li>checked public API metadata hover previews when typechecking succeeds</li>
-<li>checked <code>std.registry</code> membership hover and decorator navigation when typechecking succeeds</li>
-<li>checked C binding and raw-call hover/navigation facts when typechecking succeeds</li>
-<li>Contract-backed model emit through <code>workspace/executeCommand</code> command <code>incan.metadata.model.emit</code></li>
+<li><strong>Diagnostics and the checked document.</strong> On each change the server sends the buffer, its version and the other open buffers. Oven mirrors them into the program's editor view, checks the document through the records engine, and answers its diagnostics together with the editor document of that same check: the identity the checker bound to each token, values, constants, Rust facts, and the checked API, registry and C binding previews. The server installs a document only when it describes the bytes it sent. After a type error the document is the authored one: what the failing checker established stays, and the checked previews are withheld.</li>
+<li><strong>Navigation.</strong> Definitions, references and call hierarchy send the checked identity under the cursor, or a call hierarchy item, and Oven answers from the editor view's export of the overlay, the same records <code>incan graph</code> and the MCP server read. A call hierarchy item answers only at the document version it was prepared in.</li>
+<li><strong>Loaf imports.</strong> Completion and hover in <code>from pub::…</code> and <code>from std.…</code> imports read the program's Loaf index, which the server asks for once for each Loaf closure a checked document names.</li>
+<li><strong>Model commands.</strong> The <code>workspace/executeCommand</code> command <code>incan.metadata.model.emit</code> asks Oven to select the model as <code>incan tools metadata model</code> does.</li>
 </ul>
-<p>Before opening the compiler session, the server asks Oven for an unattended unit description. Oven may fetch and verify dependencies, but it does not compile procedural macros, run vocabulary registration, or admit vocabulary workers unless user or organization trust covers the providing Loaf. The session omits dependencies that could not be prepared safely and reports their imports as not yet checked. A vocabulary block whose provider is withheld remains an opaque syntax node: the editor publishes one informational <code>INCAN-T0134</code> diagnostic for that block and does not type-check through an invented expansion.</p>
-<p>This trust decision is separate from compilation mode and from the editor buffer. A trusted provider may expand an unsaved buffer through the ordinary in-memory analysis path; an untrusted provider never starts merely because its block is present in that buffer. The quick fix carries the exact publisher, Loaf, or project entry Oven offered, asks the user to confirm, and delegates the user-configuration change back to <code>oven trust add</code>.</p>
-<p>The LSP keeps checked API metadata, registry-description facts, and checked C binding descriptors in memory for hover and definition navigation. It projects the same successful typecheck artifact rather than reparsing <code>@describe</code> syntax, reconstructing a C declaration from generated Rust, or querying linker state, so editor details cannot silently diverge from compiler validation. Full checked API metadata package retrieval remains a CLI surface through <code>incan tools metadata api</code>. Contract model emit can inspect project bundle metadata, bundle JSON files, or <code>.incnlib</code> artifacts through the explicit <code>incan.metadata.model.emit</code> command.</p>
+<p>The server parses each buffer itself, with the vocabulary and DSL surfaces its checked document names, for its outline, semantic tokens and syntax-level hover and completion; vocabulary blocks stay as written there.</p>
+<p>Oven prepares the editor's checks unattended. It may fetch and verify dependencies, but it does not compile procedural macros, run vocabulary registration, or admit vocabulary workers unless user or organization trust covers the providing Loaf. A dependency that could not be prepared safely is reported as not yet checked. A vocabulary block whose provider is withheld remains an opaque syntax node: the check publishes one informational <code>INCAN-T0134</code> diagnostic for that block and does not type-check through an invented expansion.</p>
+<p>This trust decision is separate from compilation mode and from the editor buffer. A trusted provider may expand an unsaved buffer in the editor's check; an untrusted provider never starts merely because its block is present in that buffer. The quick fix carries the exact publisher, Loaf, project, repository or commit entry Oven offered, asks the user to confirm, and delegates the user-configuration change back to <code>oven trust add</code>.</p>
+<p>The checked API, registry and C binding previews come from the compiler's checked document, never from reparsing <code>@describe</code> syntax, reconstructing a C declaration from generated Rust, or querying linker state, so editor details cannot silently diverge from compiler validation. Full checked API metadata package retrieval remains a CLI surface through <code>incan tools metadata api</code>.</p>
 <h2 id="semantic-tokens">Semantic tokens<a class="headerlink" href="#semantic-tokens" title="Permanent link">&para;</a></h2>
 <p>The protocol has the server classify a whole document: the server publishes a legend of token types and modifiers, and answers <code>textDocument/semanticTokens/full</code> with one entry per token that indexes into it. There is no way to classify part of a file and leave the rest to the editor's own grammar, so the server classifies every token.</p>
 <p>The legend uses only standard LSP token types and modifiers. An editor renders a custom type it does not know with no color at all, which would make the regions a library vocabulary owns less visible rather than more. Because each token refers to its type by index, the legend's order is part of the wire contract: appending an entry is safe, while reordering would recolor every document.</p>

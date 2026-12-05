@@ -10612,7 +10612,7 @@
 
 <h1 id="checked-contract-metadata">Checked contract metadata<a class="headerlink" href="#checked-contract-metadata" title="Permanent link">&para;</a></h1>
 <h2 id="project-input">Project input<a class="headerlink" href="#project-input" title="Permanent link">&para;</a></h2>
-<p><code>[tool.incan.metadata] model-bundles</code> accepts an array of model-bundle JSON paths. Relative paths are resolved against the project root.</p>
+<p><code>[tool.incan.metadata] model-bundles</code> accepts an array of model-bundle JSON paths. Relative paths are resolved against the project root. Each declared file is validated as written, a package's <code>schema_version</code> included, and the declared bundles are validated as one set.</p>
 <h2 id="bundle-schema">Bundle schema<a class="headerlink" href="#bundle-schema" title="Permanent link">&para;</a></h2>
 <p>A single model has <code>schema_version: 1</code>, <code>stable_model_id</code>, <code>logical_type_name</code>, <code>publishable</code> and an ordered <code>fields</code> array. A package object has <code>schema_version: 1</code> and a <code>model_bundles</code> array of model objects.</p>
 <table>
@@ -10704,7 +10704,7 @@
 </tr>
 </tbody>
 </table>
-<p>The result is an object with <code>format</code>, <code>model</code>, <code>stableModelId</code> and either <code>source</code> for <code>incan</code> or <code>bundle</code> for <code>json</code>. Invalid arguments, an unknown format or model, and an <code>.incnlib</code> without model bundles return an object with an <code>error</code> string.</p>
+<p>The command selects the model as <code>incan tools metadata model</code> does, through the installed Oven and under the editor's profile. The result is an object with <code>format</code>, <code>model</code>, <code>stableModelId</code> and either <code>source</code> for <code>incan</code> or <code>bundle</code> for <code>json</code>. Invalid arguments, an unknown format or model, and an <code>.incnlib</code> without model bundles return an object with an <code>error</code> string.</p>
 
 
 

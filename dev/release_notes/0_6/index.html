@@ -9153,6 +9153,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#dev13" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        dev.13
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#dev12" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -10728,6 +10739,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#dev13" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        dev.13
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#dev12" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -10936,6 +10958,12 @@
 <p><a href="../../tooling/how-to/move_from_0_5/">Move a project from 0.5 to 0.6</a> converts <code>incan.toml</code> to <code>loaf.toml</code> table by table and lists each source change with the error 0.6 reports for the 0.5 spelling. (<a href="https://github.com/encero-systems/incan/issues/3147">#3147</a>)</p>
 <p>A Rust crate import from outside the standard library names the crate's version, and the features it needs, in the import: <code>from rust::uuid @ "1.0" with ["v4"] import Uuid</code>. The 0.5 spelling <code>from rust::uuid import Uuid</code> is refused with "unknown Rust crate <code>uuid</code>: no version specified; add @ "VERSION" to its import". (<a href="https://github.com/encero-systems/incan/issues/3147">#3147</a>)</p>
 <h2 id="features-and-enhancements-in-development">Features and enhancements — in development<a class="headerlink" href="#features-and-enhancements-in-development" title="Permanent link">&para;</a></h2>
+<h3 id="dev13">dev.13<a class="headerlink" href="#dev13" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Tooling:</strong> A dependency can name a Loaf in a Git repository: <code>git</code> with its URL and exactly one <code>rev</code>, <code>tag</code> or <code>branch</code>, plus <code>loaf</code> when the repository holds several. Oven fetches it with the system <code>git</code>, <code>oven.lock</code> records the commit and its tree's checksum, and <code>oven update NAME</code> moves the pin of a tag or branch. Its compile-time code runs unattended only under a <code>repository</code> or <code>commit</code> trust entry, which <code>oven trust add</code> writes. A 0.5 Git entry in <code>[rust-dependencies]</code> is refused with the registry and Git forms that replace it, and a <code>Cargo.toml</code> beside <code>loaf.toml</code> is ignored with a warning. See <a href="../../tooling/reference/project_configuration/#dependencies">Project configuration</a>. (<a href="https://github.com/encero-systems/incan/issues/3527">#3527</a>)</li>
+<li><strong>Editor:</strong> <code>incan-lsp</code> answers from the build's own records. It starts its sibling <code>incan</code> as <code>incan check --overlay-serve</code>, and diagnostics, hover, definition, references, call hierarchy, the Loaf index and <code>incan.metadata.model.emit</code> come from Oven's checks of the open buffers, so the server no longer carries a compiler of its own. Hover on a declaration shows its impact once Oven holds the document's export, an answer about older text says so, and an unknown name that one project module declares offers <code>Import NAME from MODULE</code>. See <a href="../../tooling/explanation/lsp_architecture/">LSP architecture</a>. (<a href="https://github.com/encero-systems/incan/issues/3493">#3493</a>)</li>
+<li><strong>Tooling:</strong> The records engine sizes the builds it runs at once from the host: the CPUs the operating system allows it, lowered by <code>INCAN_JOBS</code>, and three quarters of the host's usable memory or of a Linux cgroup's memory limit, lowered by the new <code>INCAN_WORKING_MEMORY_BYTES</code>. Each build reserves one CPU token and up to 4 GiB, and on macOS memory pressure lowers what new builds may take. With <code>INCAN_ENGINE_TRACE</code> set, the engine records why each build waited and each build's reservation beside the peak memory and CPU time its processes used. A settlement process that exits as the engine retires it ends normally instead of failing, and an engine waits at most two seconds for a retiring process before ending it. See <a href="../../tooling/reference/cli_reference/#engine-resources">Engine resources</a>. (<a href="https://github.com/encero-systems/incan/issues/3526">#3526</a>)</li>
+</ul>
 <h3 id="dev12">dev.12<a class="headerlink" href="#dev12" title="Permanent link">&para;</a></h3>
 <ul>
 <li><strong>Tooling:</strong> <code>--target TRIPLE</code> on <code>build</code>, <code>check</code>, <code>oven lock</code> and <code>oven compile-closure</code> compiles on this host for another platform, with that target's support installed beside the release. Procedural macros run on the build host while a unit compiles, and the unit records the target's builds of them. <code>incan toolchain pack</code> with <code>INCAN_TARGET</code> set packs a target's support as that target's own installation; the target host installs it, rebuilds its support and standard Loaves with its own compiler driver, and packs it again. See <a href="../../tooling/reference/cli_reference/#targets">Targets</a>. (<a href="https://github.com/encero-systems/incan/issues/3525">#3525</a>)</li>
@@ -11523,6 +11551,9 @@
 <h2 id="bugfixes">Bugfixes<a class="headerlink" href="#bugfixes" title="Permanent link">&para;</a></h2>
 <p>Fixes to surfaces that dev.8 removed, such as bakes, the SDK route and Cargo compatibility, record dev.1 through dev.7; the note under <a href="#the-compiler-owns-source-meaning-end-to-end">The compiler owns source meaning end to end</a> lists those surfaces.</p>
 <ul>
+<li><strong>Tooling:</strong> A cold build into an empty <code>INCAN_BAKERY</code> no longer copies the store's merged index entries once for each index page it writes: publishing the records of a cold Oven build takes about 17 s instead of 1,156 s. (<a href="https://github.com/encero-systems/incan/issues/3613">#3613</a>, <a href="https://github.com/encero-systems/incan/issues/3614">#3614</a>)</li>
+<li><strong>Compiler:</strong> An edit to a constant that keeps its file's length, such as <code>VERSION = "1"</code> to <code>VERSION = "2"</code>, reaches the constants derived from it and the functions that read them, in its own module and in others, instead of a warm build keeping the old value. (<a href="https://github.com/encero-systems/incan/issues/3617">#3617</a>)</li>
+<li><strong>Tooling:</strong> A warm build builds as a fresh Bakery does after an edit to one module of a dependency Loaf, which refused unchanged modules because two spellings of one of the Loaf's types no longer compared; after an edit that moves a method or a generic function other modules call; and after a module is restored to a text built before, which is now compiled again instead of being paired with the records of the edited text. (<a href="https://github.com/encero-systems/incan/issues/3581">#3581</a>)</li>
 <li><strong>Compiler:</strong> An imported Rust constant passed where its <code>&amp;'static</code> reference is expected, such as <code>ar_archive_writer</code>'s <code>DEFAULT_OBJECT_READER</code> given to <code>NewArchiveMember.new</code>, compiles as <code>&amp;CONST</code> does in Rust, instead of failing with rustc's E0716, temporary value dropped while borrowed. A local bound to the constant, and a constant whose type has interior mutability, are still refused. (<a href="https://github.com/encero-systems/incan/issues/3523">#3523</a>)</li>
 <li><strong>Compiler:</strong> An import of a source module that no file defines is refused by <code>incan check</code> with <code>INCAN-I0001</code> at the import, with a hint naming the file that would define the module, or the <code>std.*</code> module a bare path most likely meant. It previously passed the check and failed later in compilation on both engines.</li>
 <li><strong>Tooling:</strong> A test module outside the source root, such as <code>tests/test_main.incn</code>, is named after its own file rather than <code>main</code>, so a test that imports the project's <code>main</code> module (<code>from main import greeting</code>, as the starter test of 0.5's <code>incan new</code> does) runs instead of failing with "duplicate Body IR source provenance for module main".</li>
