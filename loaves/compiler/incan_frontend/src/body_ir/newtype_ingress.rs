@@ -91,7 +91,16 @@ impl BodyBuilder<'_, '_> {
                         out,
                     );
                 };
-                value = self.checked_newtype_hook(&declaration.name, identity.clone(), value, ty, scope, span, out);
+                value = self.checked_newtype_hook(
+                    &declaration.name,
+                    &declaration.canonical,
+                    identity.clone(),
+                    value,
+                    ty,
+                    scope,
+                    span,
+                    out,
+                );
             } else {
                 if !step.constraints.is_empty() {
                     value =

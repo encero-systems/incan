@@ -745,12 +745,14 @@ impl TypeChecker {
         }
     }
 
-    /// Try a final native numeric member and diagnose missing methods only after external/generic fallback declined.
+    /// Try the remaining numeric and stored-callable members, then diagnose a missing method on a closed receiver.
+    /// A checked nominal declaration closes its surface even when its layout key has no source symbol binding.
     fn check_missing_method(
         &mut self,
         call: &MethodCallSite<'_>,
         base_ty: &ResolvedType,
         arg_types: &[ResolvedType],
+        declaration: Option<&TypeInfo>,
     ) -> ResolvedType {
         if let Some(numeric) = super::super::numeric_type_id_for_compat(base_ty) {
             let errors_before = self.errors.len();
@@ -774,20 +776,26 @@ impl TypeChecker {
         if let Some(result) = self.check_stored_callable_call(call, base_ty, arg_types) {
             return result;
         }
-        let display = base_ty.to_string();
-        let surface = surface_types::from_str(display.as_str());
-        let open_runtime = surface.is_some_and(surface_accepts_unknown_methods);
-        let unresolved_external = matches!(
-            base_ty,
-            ResolvedType::Named(name) if self.symbols.lookup(name).is_none() && surface.is_none()
-        );
-        if !(unresolved_external || open_runtime) {
-            self.errors.push(errors::missing_method(
-                &self.diagnostic_type(base_ty),
-                call.method,
-                call.span,
-            ));
+        if !matches!(
+            declaration,
+            Some(TypeInfo::Model(_) | TypeInfo::Class(_) | TypeInfo::Enum(_) | TypeInfo::Newtype(_))
+        ) {
+            let display = base_ty.to_string();
+            let surface = surface_types::from_str(display.as_str());
+            let open_runtime = surface.is_some_and(surface_accepts_unknown_methods);
+            let unresolved_external = matches!(
+                base_ty,
+                ResolvedType::Named(name) if self.symbols.lookup(name).is_none() && surface.is_none()
+            );
+            if unresolved_external || open_runtime {
+                return ResolvedType::Unknown;
+            }
         }
+        self.errors.push(errors::missing_method(
+            &self.diagnostic_method_receiver_type(base_ty),
+            call.method,
+            call.span,
+        ));
         ResolvedType::Unknown
     }
 }

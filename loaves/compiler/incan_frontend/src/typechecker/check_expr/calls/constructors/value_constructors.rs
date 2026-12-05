@@ -247,43 +247,7 @@ impl TypeChecker {
             Some(SymbolKind::Type(_)) => {
                 self.record_direct_callee_identity(name, span);
                 if let Some(TypeInfo::Newtype(newtype)) = self.lookup_type_info(name).cloned() {
-                    let [CallArg::Positional(value)] = args else {
-                        self.errors.push(errors::newtype_constructor_shape(name, span));
-                        return self.constructor_result_type(name);
-                    };
-                    let errors_before_payload = self.errors.len();
-                    let expected = self
-                        .explicit_ownership_value_type(&newtype.underlying)
-                        .unwrap_or_else(|| newtype.underlying.clone());
-                    let value_ty = self.check_expr_with_expected(value, Some(&expected));
-                    if !self.types_compatible(&value_ty, &expected) {
-                        self.errors.push(errors::type_mismatch(
-                            &self.diagnostic_type(&expected),
-                            &self.diagnostic_type(&value_ty),
-                            value.span,
-                        ));
-                    }
-                    // The type arguments a generic newtype's value implies must satisfy its declared bounds (#1867).
-                    let mut type_bindings = std::collections::HashMap::new();
-                    self.infer_type_param_bindings(&newtype.underlying, &value_ty, &mut type_bindings);
-                    self.refuse_unsatisfied_nominal_type_arguments(
-                        name,
-                        &type_bindings,
-                        TypeArgumentOrigin::Inferred,
-                        span,
-                    );
-                    if self.errors.len() == errors_before_payload {
-                        self.retain_body_ir_newtype_payload(name, &newtype, value, &type_bindings, span);
-                    }
-                    self.type_info.record_constructor_field_binding(
-                        span,
-                        ConstructorFieldBinding {
-                            argument_slots: vec![0],
-                            defaulted_slots: Vec::new(),
-                            field_count: 1,
-                        },
-                    );
-                    return self.constructor_result_type(name);
+                    return self.check_newtype_constructor_call(name, name, &newtype, args, span);
                 }
                 let ctor_fields: Option<(std::collections::HashMap<String, FieldInfo>, Vec<String>)> =
                     self.lookup_type_info(name).and_then(|info| match info {
@@ -309,6 +273,53 @@ impl TypeChecker {
                 ResolvedType::Unknown
             }
         }
+    }
+
+    /// Check a newtype construction `Name(value)` against its declaration, however the program names the newtype:
+    /// by an imported or local name, or through its module path (#3852). The payload is checked against the
+    /// underlying type, the type arguments it implies must satisfy the declared bounds (#1867), and the call's one
+    /// field slot and payload carrier are recorded for lowering. `display_name` is the call as written; `type_name`
+    /// the name the declaration's facts are kept under.
+    pub(in crate::typechecker::check_expr::calls) fn check_newtype_constructor_call(
+        &mut self,
+        display_name: &str,
+        type_name: &str,
+        newtype: &crate::symbols::NewtypeInfo,
+        args: &[CallArg],
+        span: Span,
+    ) -> ResolvedType {
+        let [CallArg::Positional(value)] = args else {
+            self.check_call_args(args);
+            self.errors.push(errors::newtype_constructor_shape(display_name, span));
+            return self.constructor_result_type(type_name);
+        };
+        let errors_before_payload = self.errors.len();
+        let expected = self
+            .explicit_ownership_value_type(&newtype.underlying)
+            .unwrap_or_else(|| newtype.underlying.clone());
+        let value_ty = self.check_expr_with_expected(value, Some(&expected));
+        if !self.types_compatible(&value_ty, &expected) {
+            self.errors.push(errors::type_mismatch(
+                &self.diagnostic_type(&expected),
+                &self.diagnostic_type(&value_ty),
+                value.span,
+            ));
+        }
+        let mut type_bindings = std::collections::HashMap::new();
+        self.infer_type_param_bindings(&newtype.underlying, &value_ty, &mut type_bindings);
+        self.refuse_unsatisfied_nominal_type_arguments(type_name, &type_bindings, TypeArgumentOrigin::Inferred, span);
+        if self.errors.len() == errors_before_payload {
+            self.retain_body_ir_newtype_payload(type_name, newtype, value, &type_bindings, span);
+        }
+        self.type_info.record_constructor_field_binding(
+            span,
+            ConstructorFieldBinding {
+                argument_slots: vec![0],
+                defaulted_slots: Vec::new(),
+                field_count: 1,
+            },
+        );
+        self.constructor_result_type(type_name)
     }
 
     /// Check ValidationError's single message and optional code without admitting unknown names or unpacking.
