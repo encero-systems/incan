@@ -203,6 +203,7 @@ impl TypeChecker {
             call.span,
             base_ty,
             call.expected_return_ty,
+            false,
         )
     }
 

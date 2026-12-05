@@ -1,0 +1,16 @@
+# behavior: A generic Eq refusal names the enum whose floating-point payload lacks Eq (#2763, #3921)
+# expect-diagnostic: INCAN-T0001
+
+enum Fraction:
+    Exact(float)
+
+    def __eq__(self, other: Self) -> bool:
+        return true
+
+
+def same[T with Eq](left: T, right: T) -> bool:
+    return left == right
+
+
+def main() -> None:
+    println(same(Fraction.Exact(1.0), Fraction.Exact(2.0)))

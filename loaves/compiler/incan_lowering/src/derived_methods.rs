@@ -324,10 +324,23 @@ pub fn lower_comparison_dunder(
     {
         return Err("unsupported Body IR comparison dunder on a type with its own comparison methods".into());
     }
+    let left = shared_comparison_read(left);
+    let right = shared_comparison_read(right);
     match destination {
         Some(place) => lower_assignment(module, builder, place, &Rvalue::BinaryOp(operator, left, right), span),
         None => Err("unsupported Body IR discarded comparison dunder".into()),
     }
+}
+
+/// Use shared reads for the native comparison after dispatch has ruled out a source implementation.
+///
+/// The generic slot's ordinary argument is by value. The primitive and structural operations observe their inputs
+/// through shared reads, including collections whose elements might have an observable clone.
+fn shared_comparison_read(mut operand: SourceOperand) -> SourceOperand {
+    if let SourceOperand::Place(read) = &mut operand {
+        read.fact = incan_semantics_core::body_ir::OwnershipFact::Borrow;
+    }
+    operand
 }
 
 /// Require the already validated native comparison frame before an explicit standard default forwards to an operator.

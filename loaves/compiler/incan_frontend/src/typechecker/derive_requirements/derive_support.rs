@@ -316,12 +316,10 @@ impl TypeChecker {
                     .map(|derived| derived || Self::dunder_provides(&class.methods, derive))
             }
             TypeInfo::Enum(en) => {
-                let automatic = Self::enum_automatic_derives(en).contains(&derive);
-                if automatic {
+                if Self::enum_supports_equality(en, derive) {
                     Some(true)
                 } else {
                     self.automatic_nominal_derive(name, &en.derives, &en.traits, derive, false)
-                        .map(|derived| derived || Self::dunder_provides(&en.methods, derive))
                 }
             }
             TypeInfo::Newtype(newtype) if newtype.is_rusttype => None,
@@ -351,7 +349,7 @@ impl TypeChecker {
     /// Whether a nominal implements `derive` through the base automatic `Clone` and `Debug` set, or through a declared
     /// or implied derive.
     ///
-    /// Enum-specific automatic equality is added by [`Self::enum_automatic_derives`] before this fallback is queried.
+    /// Enum equality is checked from its payload shapes and its own method before this fallback is queried.
     pub(super) fn automatic_nominal_derive(
         &self,
         name: &str,
@@ -373,32 +371,35 @@ impl TypeChecker {
         derive == DeriveId::PartialEq && methods.contains_key(magic_methods::as_str(MagicMethodId::Eq))
     }
 
-    /// Return the derives lowering adds to an enum automatically.
+    /// Decide enum equality conformance from the automatic payload shapes and the authored partial equality hook.
+    ///
+    /// An authored hook fills the equality slot. It does not change whether the payload shape qualifies for total
+    /// equality. An authored hook independently gives an enum partial equality, regardless of its payload shape.
+    fn enum_supports_equality(info: &EnumInfo, derive: DeriveId) -> bool {
+        matches!(derive, DeriveId::Eq | DeriveId::PartialEq)
+            && (Self::dunder_provides(&info.methods, derive)
+                || info
+                    .variant_fields
+                    .values()
+                    .flatten()
+                    .all(|payload| payload_defaults_equality(payload, derive)))
+    }
+
+    /// Return the structural derives lowering adds to an enum automatically.
     ///
     /// Every enum has `Debug` and `Clone`. Without an authored `__eq__`, payloads that support structural equality add
-    /// `PartialEq`, and those that also exclude floating point add `Eq`. This set is the single authority used by
-    /// native derive selection, operator checking and derive-member validation.
+    /// `PartialEq`, and those that also exclude floating point add `Eq`. A source hook supplies the implementation
+    /// itself, so this native list never requests a second, structural implementation for that slot.
     pub(in crate::typechecker) fn enum_automatic_derives(info: &EnumInfo) -> Vec<DeriveId> {
         let mut automatic = vec![DeriveId::Debug, DeriveId::Clone];
         if info.methods.contains_key(magic_methods::as_str(MagicMethodId::Eq)) {
             return automatic;
         }
-        if info
-            .variant_fields
-            .values()
-            .flatten()
-            .all(|payload| payload_defaults_equality(payload, DeriveId::PartialEq))
-        {
-            automatic.push(DeriveId::PartialEq);
-        }
-        if info
-            .variant_fields
-            .values()
-            .flatten()
-            .all(|payload| payload_defaults_equality(payload, DeriveId::Eq))
-        {
-            automatic.push(DeriveId::Eq);
-        }
+        automatic.extend(
+            [DeriveId::PartialEq, DeriveId::Eq]
+                .into_iter()
+                .filter(|derive| Self::enum_supports_equality(info, *derive)),
+        );
         automatic
     }
 

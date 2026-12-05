@@ -2,7 +2,7 @@
 
 use incan_mir_plan_native::{CalleeKind, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign};
 use incan_semantics_core::body_ir::{
-    ArgumentElement, BodyIrModule, LoafCallable, MethodTarget, Operand as SourceOperand, Place as SourcePlace,
+    ArgumentElement, BinOp, BodyIrModule, LoafCallable, MethodTarget, Operand as SourceOperand, Place as SourcePlace,
 };
 use incan_semantics_core::{IncanType, generic};
 
@@ -24,7 +24,7 @@ use crate::frame::{Builder, place_type, read_place, temporary};
 use crate::json_builtins::lower_model_json_builtin;
 use crate::layout_types::{native_source_type, shared_receiver_type};
 use crate::list_methods::{call_destination, materialized_receiver};
-use crate::method_calls::{receiver_fills_slot, receiver_method_identity};
+use crate::method_calls::{lower_authored_enum_inequality, receiver_fills_slot, receiver_method_identity};
 use crate::model_values::is_json_serialize_method;
 use crate::models::model_place;
 use crate::nominal_instances::{instance_arguments, template_base};
@@ -346,8 +346,8 @@ fn library_receiver(
 
 /// Lower a standard-library slot through the behavior a derive or a held callable gives the receiver.
 ///
-/// A slot the receiver's own method fills is left to ordinary dispatch, because that method is what legacy calls. A
-/// receiver type that declares a method of the slot's name without such a record also uses ordinary dispatch. A
+/// A checked implementation takes precedence over a derive. For other standard slots, a receiver declaration of
+/// the slot name can still select ordinary dispatch. A
 /// checked Serialize default that still names the protocol itself keeps the canonical JSON implementation; retaining
 /// that default is not an override.
 pub fn lower_standard_slot(
@@ -372,8 +372,12 @@ pub fn lower_standard_slot(
         json_default = true;
     }
     let comparison = comparison_dunder(target);
-    let standard_slot = json || is_derived_clone(target) || is_derived_display(target) || comparison.is_some();
+    let clone = is_derived_clone(target);
+    let standard_slot = json || clone || is_derived_display(target) || comparison.is_some();
+    let checked_authored_slot =
+        target.trait_arguments.is_some() && (clone || matches!(comparison, Some(BinOp::Eq | BinOp::Ne)));
     if standard_slot
+        && !checked_authored_slot
         && !json_default
         && receiver_declares_method(module, builder, &arguments[0], &slot_name(target), span)?
     {
@@ -383,11 +387,16 @@ pub fn lower_standard_slot(
         lower_model_json_builtin(builder, arguments, destination, span)?;
         return Ok(true);
     }
-    if is_derived_clone(target) {
+    if clone {
         lower_derived_clone(builder, arguments, destination, span)?;
         return Ok(true);
     }
     if let Some(operator) = comparison {
+        if operator == BinOp::Ne
+            && lower_authored_enum_inequality(module, builder, target, arguments, destination, span)?
+        {
+            return Ok(true);
+        }
         lower_comparison_dunder(module, builder, operator, arguments, destination, span)?;
         return Ok(true);
     }

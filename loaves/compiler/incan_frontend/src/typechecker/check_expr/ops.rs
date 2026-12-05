@@ -174,7 +174,7 @@ fn numeric_only_operator_dunder(op: BinaryOp) -> Option<&'static str> {
 }
 
 /// Return the dunder hook for a binary operator that can participate in RFC 028 dispatch.
-fn binary_operator_dunder(op: BinaryOp) -> Option<&'static str> {
+pub(in crate::typechecker) fn binary_operator_dunder(op: BinaryOp) -> Option<&'static str> {
     match op {
         BinaryOp::Add => Some("__add__"),
         BinaryOp::Sub => Some("__sub__"),
