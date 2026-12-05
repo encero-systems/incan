@@ -178,6 +178,16 @@ pub fn tuple_debug_formatted(ty: &PlanType) -> bool {
     }
 }
 
+/// Whether every element uses the existing scalar Debug formatter, without borrowing the entire tuple.
+pub fn flat_tuple_display(ty: &PlanType) -> bool {
+    matches!(ty, PlanType::Tuple(elements) if elements.iter().all(|element| {
+        matches!(
+            element,
+            TupleElement::Int | TupleElement::Float | TupleElement::Bool | TupleElement::Unit | TupleElement::String
+        )
+    }))
+}
+
 /// Whether a tuple element carries a list, nominal value or nested tuple requiring its retained layout.
 pub fn carrier_element(element: &TupleElement) -> bool {
     matches!(
