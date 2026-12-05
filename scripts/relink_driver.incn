@@ -26,16 +26,33 @@ from native_build import (
     publish_support,
     readmit_build_home,
     require_unique_runtime_root,
+    share_seed_generations,
+    share_seed_tree,
     standard_profiles,
 )
 from oven_tests import default_jobs, host_memory, shared_memory
 from release_helpers import SEED_GENERATION_SOURCES, command_text, require_commit
 from release_support import TOOLCHAIN_DIRECTORY, digest
-from relink_home import build_conductor, install_release_home, place_tool, require_one_generation, stopped_after_driver
+from relink_home import (
+    build_conductor,
+    commit_candidate,
+    install_release_archive,
+    pack_release_home,
+    place_tool,
+    require_one_generation,
+    stopped_before_commit,
+)
+from relink_source import (
+    OvenSourceDecision, ask_oven_sources, oven_source_decision, record_oven_source, require_oven_sources,
+)
 
 const DRIVER_LOAF: str = "loaves/toolchain/incan-rustc-driver"
 const LOCAL_RUNTIME_CACHE: str = "cache/installed-rust"
 const RUST_SYSROOT: str = "sysroot"
+# Where a home relink builds its next generation, inside the home and beside its installation.
+pub const CANDIDATE_HOME: str = "relink-candidate"
+# The candidate's packed toolchain, which its own home installs first and the commit installs into the home.
+const CANDIDATE_ARCHIVE: str = "toolchain.tar.zst"
 
 
 pub model Relink:
@@ -63,7 +80,7 @@ pub model Relink:
     # as a release with `--seed-source` does; the driver and the standard Loaves still build the candidate's sources.
     pub seed_source: str = ""
     # Leave the home what a release install holds, its Oven and compiler of one generation: the home is installed from
-    # the release's own archive of it, and when the unit schema moves the home's own pair first builds this tree's Oven.
+    # the release's own archive of it. A changed or unavailable source identity requires this tree's Oven first.
     # A release installs its bundle itself, so only a standalone standard relink asks.
     pub install: bool = false
 
@@ -84,6 +101,12 @@ pub model Relink:
             seed_source=self.seed_source,
             install=self.install,
         )
+
+    pub def in_candidate(self, candidate: Path) -> Relink:
+        """This relink building in the candidate home `candidate`, with every later step run by its own Oven."""
+        mut building = self.built_by(candidate.joinpath("bin/incan"))
+        building.toolchain_home = candidate
+        return building
 
 
 pub model DriverBuild:
@@ -163,19 +186,28 @@ pub def run(relink: Relink) -> Result[DriverBuild, str]:
     Build and install one selected driver and linker pair, then return both producer views.
 
     A home relink (`install`) leaves the home holding what a release install holds, its Oven and compiler of one
-    generation:
+    generation, and writes nothing the home's installation holds before its commit:
 
-    1. Build the driver with the home's own Oven, as every relink does.
-    2. When the driver reads a unit schema the home's manifest does not name, the home's Oven cannot drive it. While
-       the home's Oven and compiler still agree, they build this tree's Oven, as a release's seed builds its first one.
-    3. Install the driver, and that Oven as the home's at once. A relink that moves no schema keeps the home's Oven.
-    4. Rebuild the support crates and the standard Loaves with the relinked compiler.
-    5. Pack the home's toolchain with the release's own pack and install the archive into the home with its own
-       install, then build and run one program through the home's Oven and compiler.
+    1. Ask for this tree's Oven source identity, then build the driver with the home's own Oven.
+    2. When the home's Oven has a different or unavailable source identity, build this tree's Oven with the still
+       installed Oven and compiler, as a release's seed builds its first one.
+    3. Start a candidate home beside the installation, as a release starts its candidate home from its seed, with that
+       Oven or the home's own, and install the driver there.
+    4. Rebuild the support crates and the standard Loaves there with the relinked compiler.
+    5. Pack the candidate's toolchain with the release's own pack, install the archive into the candidate with its
+       own install, and build and run one program through the candidate's Oven and compiler.
+    6. Commit as a release install does: the candidate's Oven becomes the home's and installs the archive into the
+       home. The candidate is removed, and the program runs again through the home's Oven and compiler.
     """
     started = Instant.now()
     toolchain = relink.toolchain_home.joinpath(TOOLCHAIN_DIRECTORY)
-    sysroot = absolute(manifest_text(read_manifest(toolchain)?, "sysroot")?, toolchain.0)
+    manifest = read_manifest(toolchain)?
+    sysroot = absolute(manifest_text(manifest, "sysroot")?, toolchain.0)
+    mut source: Option[OvenSourceDecision] = None
+    if relink.install and get_or("INCAN_DRIVER_INSTALL", "1") != "0":
+        context = standard_context(relink)?
+        answer = ask_oven_sources(context, relink.toolchain_home.joinpath("bin/incan"))?
+        source = Some(oven_source_decision(manifest, answer))
     mut tools: Option[NativeContext] = None
     mut helper: Option[Path] = None
     if relink.standard:
@@ -194,25 +226,39 @@ pub def run(relink: Relink) -> Result[DriverBuild, str]:
     if get_or("INCAN_DRIVER_INSTALL", "1") == "0":
         return Ok(built)
     schema = driver_unit_schema(built.executable)?
-    # 2. This tree's Oven, only when the schema moves.
-    mut conductor: Option[Path] = None
-    if relink.install and schema != installed_unit_schema(read_manifest(toolchain)?):
-        context = match tools:
-            Some(selected) => selected
-            None => helper_context(relink)?
-        conductor = Some(build_conductor(context, schema)?)
-    # 3. The driver, and the Oven that reads its schema.
-    driver = install_driver(toolchain, built.executable, built.companion, sysroot, standard_abi, schema)?
-    println(f"{relink.profile} driver installed: {driver.0}")
-    if not relink.install:
-        finish_relink(relink, helper, compiler_home, None)?
+    if relink.install:
+        decision: OvenSourceDecision = match source:
+            Some(found) => found
+            None => return Err("the home relink did not ask for its Oven source identity")
+        # 2. A legacy Oven that cannot answer the question is replaced, then the new one supplies the record.
+        mut conductor: Option[Path] = None
+        if decision.keep:
+            println("kept the home's Oven: its source identity matches this tree")
+        else:
+            println("building this tree's Oven: the home's source identity differs or is unavailable")
+            context = match tools:
+                Some(selected) => selected
+                None => helper_context(relink)?
+            conductor = Some(build_conductor(context)?)
+        identity: JsonValue = match (decision.identity, conductor):
+            (Some(found), _) => found
+            (None, Some(oven)) => require_oven_sources(standard_context(relink)?, oven)?
+            (None, None) => return Err("the candidate Oven has no source identity")
+        relinked = InstalledRelink(
+            built=built,
+            sysroot=sysroot,
+            schema=schema,
+            conductor=conductor,
+            helper=helper,
+            compiler_home=compiler_home,
+            source_identity=identity,
+        )
+        relink_installed_home(relink, relinked)?
     else:
-        mut finishing = relink.built_by(Path(relink.builder))
-        if let Some(oven) = conductor:
-            place_tool(oven, relink.toolchain_home.joinpath("bin/incan"))?
-            finishing = relink.built_by(oven)
-        finished = finish_relink(finishing, helper, compiler_home, conductor)
-        finished.map_err((reason) => stopped_after_driver(reason, conductor))?
+        # A release relinks into its own candidate home, which it finishes itself.
+        driver = install_driver(toolchain, built.executable, built.companion, sysroot, standard_abi, schema)?
+        println(f"{relink.profile} driver installed: {driver.0}")
+        finish_relink(relink, helper, compiler_home)?
     ended = started.elapsed().as_secs_f64()
     report_relink_timing(
         relink.trace_directory,
@@ -221,22 +267,8 @@ pub def run(relink: Relink) -> Result[DriverBuild, str]:
     return Ok(built)
 
 
-def installed_unit_schema(manifest: JsonValue) -> str:
-    """The unit schema an installed manifest names; a compiler from before schemas were named names none."""
-    match manifest.get("unit_descriptor_schema"):
-        Some(value) => return value.as_str().unwrap_or("")
-        None => return ""
-
-
-def finish_relink(
-    relink: Relink, helper: Option[Path], compiler_home: Path, conductor: Option[Path],
-) -> Result[None, str]:
-    """
-    Readmit the homes for the installed driver, rebuild the standard providers with it, and for a home relink install
-    the home from the release's own archive of it and require one round trip through its Oven and compiler; the
-    `conductor`, when the schema moved, is the Oven this relink built for the home.
-    """
-    toolchain = relink.toolchain_home.joinpath(TOOLCHAIN_DIRECTORY)
+def finish_relink(relink: Relink, helper: Option[Path], compiler_home: Path) -> Result[None, str]:
+    """Readmit the homes for the driver installed into the relinked home and rebuild the standard providers with it."""
     if relink.readmit:
         # The refreshed homes select the new generation. A retained reader can still use the prior pair.
         readmit(relink.builder, relink.toolchain_home, [])?
@@ -252,20 +284,113 @@ def finish_relink(
         # compiler home to that final manifest too, so a copied relink never keeps the seed home's externs and search
         # roots after the installed home has moved to the relinked providers.
         refresh_compiler_home(relink.builder, relink.toolchain_home, compiler_home, [], relink.readmit)?
-    if not relink.install:
-        return Ok(None)
-    # 5. The home's toolchain, as a release installs it, then the round trip.
-    context = standard_context(relink)?
-    install_release_home(context)?
-    oven = relink.toolchain_home.joinpath("bin/incan").0
-    # The installation names its natives inside the toolchain now; the compiler home follows it.
-    refresh_compiler_home(oven, relink.toolchain_home, compiler_home, [], relink.readmit)?
-    commit = command_text("git", ["-C", relink.repo.0, "rev-parse", "--verify", "HEAD^{commit}"])?.strip()
+    return Ok(None)
+
+
+pub model InstalledRelink:
+    """What a home relink has built before it starts its candidate: the driver, its unit schema and the tools."""
+
+    pub built: DriverBuild
+    # The Rust runtime the home's manifest selects, which the driver's standard ABI is extracted from.
+    pub sysroot: str
+    pub schema: str
+    # This tree's Oven, built when the installed Oven could not be kept.
+    pub conductor: Option[Path]
+    pub helper: Option[Path]
+    pub compiler_home: Path
+    # The source rule and digest that identify the Oven selected for the candidate.
+    pub source_identity: JsonValue
+
+
+def relink_installed_home(relink: Relink, relinked: InstalledRelink) -> Result[None, str]:
+    """
+    Build the home's next generation in a candidate home and commit it (steps 3 to 6 of `run`). A stop before the
+    commit leaves the home's installation as it was, and the candidate stays until the next relink removes it.
+    """
+    oven = relinked.conductor.unwrap_or(relink.toolchain_home.joinpath("bin/incan"))
+    candidate = open_candidate(relink.toolchain_home, oven)?
+    building = relink.in_candidate(candidate)
+    archive = build_candidate(building, relinked).map_err((reason) => stopped_before_commit(reason, candidate))?
+    # 6. The commit, then the compiler home follows the installation, which names its natives inside it now.
+    home = standard_context(relink)?
+    commit_candidate(standard_context(building)?, home, archive)?
+    installed = relink.toolchain_home.joinpath("bin/incan")
+    refresh_compiler_home(installed.0, relink.toolchain_home, relinked.compiler_home, [], relink.readmit)?
+    require_relinked_generation(home, relink.repo, relinked.conductor)?
+    return io_result(candidate.remove_tree())
+
+
+def build_candidate(building: Relink, relinked: InstalledRelink) -> Result[Path, str]:
+    """
+    Install the driver into the candidate home, rebuild its providers with it, and install and run the candidate's own
+    archive (steps 3 to 5 of `run`); return the archive.
+    """
+    toolchain = building.toolchain_home.joinpath(TOOLCHAIN_DIRECTORY)
+    driver = install_driver(
+        toolchain, relinked.built.executable, relinked.built.companion, relinked.sysroot, standard_abi, relinked.schema,
+    )?
+    println(f"{building.profile} driver installed in the candidate: {driver.0}")
+    if building.readmit:
+        readmit(building.builder, building.toolchain_home, [])?
+    if let Some(helper) = relinked.helper:
+        # 4. The support crates and the standard Loaves, with the relinked compiler.
+        rebuild_standard(standard_context(building)?, helper)?
+        # The support helper admitted the providers using its own installation-page format. The consumer may
+        # still select its earlier page until it observes the completed provider generation with its own reader.
+        if building.readmit:
+            readmit(building.builder, building.toolchain_home, [])?
+    # 5. The candidate's archive, installed and run in the candidate before anything reaches the home.
+    context = standard_context(building)?
+    record_oven_source(context, relinked.source_identity)?
+    archive = building.toolchain_home.joinpath(CANDIDATE_ARCHIVE)
+    pack_release_home(context, archive)?
+    install_release_archive(context, archive, "relink-candidate-install")?
+    require_relinked_generation(context, building.repo, relinked.conductor)?
+    return Ok(archive)
+
+
+def require_relinked_generation(context: NativeContext, repo: Path, conductor: Option[Path]) -> Result[None, str]:
+    """One program built and run through the Oven and compiler of `context`'s home, named by the commit of both."""
+    toolchain = context.home.joinpath(TOOLCHAIN_DIRECTORY)
+    commit = command_text("git", ["-C", repo.0, "rev-parse", "--verify", "HEAD^{commit}"])?.strip()
     driver = absolute(manifest_text(read_manifest(toolchain)?, "driver")?, toolchain.0)
-    mut origin = "kept from before this relink, which moved no unit schema"
+    mut origin = "kept from before this relink, with the same project source identity"
     if conductor is not None:
         origin = f"built by this relink from {commit} before the driver changed"
     return require_one_generation(context, commit, driver, origin)
+
+
+pub def open_candidate(home: Path, oven: Path) -> Result[Path, str]:
+    """
+    Start a home relink's candidate home beside the installation, from it, as a release starts its candidate home from
+    its seed, with `oven` as the candidate's Oven. A candidate an earlier relink left when it stopped is removed first,
+    so a home never holds two.
+    """
+    candidate = home.joinpath(CANDIDATE_HOME)
+    if candidate.is_symlink():
+        io_result(candidate.unlink())?
+    elif candidate.exists():
+        io_result(candidate.remove_tree())?
+    seed_candidate_toolchain(home.joinpath(TOOLCHAIN_DIRECTORY), candidate.joinpath(TOOLCHAIN_DIRECTORY))?
+    make_directory(candidate.joinpath("bin"))?
+    place_tool(oven, candidate.joinpath("bin/incan"))?
+    io_result(candidate.joinpath("bin/oven").symlink_to(Path("incan")))?
+    return Ok(candidate)
+
+
+pub def seed_candidate_toolchain(seed: Path, candidate: Path) -> Result[None, str]:
+    """
+    Start a candidate toolchain directory from a seed toolchain, as a release's candidate home and a home relink's
+    candidate both start: its manifest selects the seed's artifacts by absolute identity, without the seed's compiler
+    records, which describe the seed's Loaves; its standard Loaves and native generations are the seed's, linked. The
+    candidate builds its own beside them, and nothing it writes reaches the seed.
+    """
+    make_directory(candidate)?
+    mut manifest = read_manifest(seed)?
+    _ = json_result(manifest.remove("compiler_records"))?
+    replace_text(candidate.joinpath("toolchain.json"), release_seed_manifest(manifest, seed, candidate)?)?
+    share_seed_tree(seed, candidate, "loaves")?
+    return share_seed_generations(seed, candidate, "native")
 
 
 pub def standard_context(relink: Relink) -> Result[NativeContext, str]:
@@ -328,29 +453,26 @@ def rebuild_standard(context: NativeContext, helper: Path) -> Result[None, str]:
     The support crates are built again too: a standard Loaf's Rust facet whose source changed would otherwise be built
     alone, while the installed crates that depend on it still name the installed one (E0460).
     """
-    withdraw_installed_providers(context.home)?
+    withdraw_seed_providers(context.home)?
     readmit_build_home(context, helper, "relink-driver-readmit")?
     publish_support(context, helper)?
     require_unique_runtime_root(context)?
     return build_standard_packages(context, helper, "relink-", standard_profiles(StandardGeneration.Candidate))
 
 
-pub def withdraw_installed_providers(home: Path) -> Result[None, str]:
+pub def withdraw_seed_providers(home: Path) -> Result[None, str]:
     """
-    Withdraw an installed home's support, runtime and standard providers, as a release's candidate home starts: the
-    manifest names no extern and no search directory, and the standard Loaves and any earlier support generation are
-    removed. Every other manifest field stays. The installed `native/` trees stay on disk, named by nothing the
-    relink builds, because the compiler home links them.
+    Withdraw the seed's support, runtime and standard providers from a candidate home before it publishes its own, as
+    a release's candidate and a home relink's both do: the link to the seed's standard Loaves goes, and the manifest
+    names no extern and no search directory. Every other manifest field stays. A candidate's standard Loaves are only
+    ever the seed's, linked, so anything else there is refused, never removed. The seed's `native/` generations stay
+    linked, named by nothing the candidate builds.
     """
     toolchain = home.joinpath(TOOLCHAIN_DIRECTORY)
     loaves = toolchain.joinpath("loaves")
-    if loaves.is_symlink():
-        io_result(loaves.unlink())?
-    elif loaves.exists():
-        io_result(loaves.remove_tree())?
-    support = home.joinpath("native-support")
-    if support.exists():
-        io_result(support.remove_tree())?
+    if not loaves.is_symlink():
+        return Err(f"expected the disposable seed Loaf link: {loaves.0}")
+    io_result(loaves.unlink())?
     mut fields = json_result(read_manifest(toolchain)?.expect_object())?
     fields["externs"] = JsonValue.array([])
     fields["search"] = JsonValue.array([])

@@ -420,6 +420,14 @@ pub def runtime_library(home: Path) -> Result[Path, str]:
     return Err("the toolchain manifest binds no incan_native_runtime crate")
 
 
+pub def share_seed_tree(seed: Path, destination: Path, name: str) -> Result[None, str]:
+    """Link one immutable seed tree into the candidate home when the seed publishes it."""
+    source = seed.joinpath(name)
+    if source.exists():
+        io_result(destination.joinpath(name).symlink_to(source))?
+    return Ok(None)
+
+
 pub def share_seed_generations(seed: Path, destination: Path, name: str) -> Result[None, str]:
     """
     Link each generation directory of one immutable seed tree into a directory the candidate home owns, when the seed
