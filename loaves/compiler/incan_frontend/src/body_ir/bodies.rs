@@ -913,6 +913,16 @@ pub(super) fn close_self_type(ty: IncanType, receiver_ty: &IncanType) -> IncanTy
             base,
             args: args.into_iter().map(|arg| close_self_type(arg, receiver_ty)).collect(),
         },
+        IncanType::Function { params, return_type } => IncanType::Function {
+            params: params
+                .into_iter()
+                .map(|parameter| incan_semantics_core::IncanCallableParam {
+                    ty: close_self_type(parameter.ty, receiver_ty),
+                    ..parameter
+                })
+                .collect(),
+            return_type: Box::new(close_self_type(*return_type, receiver_ty)),
+        },
         IncanType::Tuple(elements) => IncanType::Tuple(
             elements
                 .into_iter()
@@ -921,6 +931,15 @@ pub(super) fn close_self_type(ty: IncanType, receiver_ty: &IncanType) -> IncanTy
         ),
         IncanType::Ref(inner) => IncanType::Ref(Box::new(close_self_type(*inner, receiver_ty))),
         IncanType::RefMut(inner) => IncanType::RefMut(Box::new(close_self_type(*inner, receiver_ty))),
+        IncanType::TypeToken(inner) => IncanType::TypeToken(Box::new(close_self_type(*inner, receiver_ty))),
+        IncanType::NativeArray { element, length } => IncanType::NativeArray {
+            element: Box::new(close_self_type(*element, receiver_ty)),
+            length,
+        },
+        IncanType::NativePointer { mutable, pointee } => IncanType::NativePointer {
+            mutable,
+            pointee: Box::new(close_self_type(*pointee, receiver_ty)),
+        },
         other => other,
     }
 }

@@ -97,7 +97,7 @@ fn owner_implementation(
             adoption: Some(implementation.type_arguments.clone()),
         }),
         None => {
-            let declared = if method_belongs_to_owner(&canonical, &identity) {
+            let declared = if trait_arguments.is_some() || method_belongs_to_owner(&canonical, &identity) {
                 None
             } else {
                 declared_owner_method(module, &identity, name)?
@@ -110,7 +110,7 @@ fn owner_implementation(
     }
 }
 
-/// Select one retained method body declared directly by the concrete receiver when no trait record names it.
+/// Select a retained receiver declaration for a target without checked trait dispatch.
 fn declared_owner_method(
     module: &BodyIrModule,
     owner: &CanonicalSymbolId,
