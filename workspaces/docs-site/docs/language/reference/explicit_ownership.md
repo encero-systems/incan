@@ -42,7 +42,9 @@ Each call takes its declared access for the invocation, whether the callee reads
 
 The function type carries the mode through bindings, stored values, and Loaf interfaces. A lambda checked against the type receives each input with that mode. A named function with a matching input frame is used directly. An owned input may supply a shared parameter for the invocation. A shared input can supply a plain parameter that keeps its value when the referent is Copy or supports cloning. If the function needs its own value and the referent cannot be copied or cloned, the check refuses the conversion at the named function expression. An explicitly owned parameter is refused in a shared input slot.
 
-A parameter, local, or field that holds a function value can supply a slot with the same input modes without adding an adapter or clone. A change between plain, owned, and shared inputs on a held function value is refused.
+A function value read from a parameter, local, or field keeps its inputs when used at a matching function type. An owned input slot can use a held function with a shared input. The forwarding call lends the value for the invocation without cloning it. A plain input can satisfy an owned input slot directly when both take the value the same way.
+
+A held function with a plain input can satisfy a shared input slot if that input can read the borrow directly or can receive a copy or clone. The check refuses a conversion that needs an independent value when the referent cannot be copied or cloned. A held function with an owned input cannot satisfy a shared slot, and a slot with a plain input refuses a held function with an explicit input mode. A conversion that retains the original callable as a capture requires a slot that accepts capturing callables.
 
 ### Trait implementations
 
