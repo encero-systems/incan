@@ -243,6 +243,9 @@ pub struct CheckedOwnerRecordFallback {
     pub reason: String,
     /// Every unsupported checked artifact grouped by its canonical family and native field.
     pub artifact_refusals: Vec<String>,
+    /// The declarations the owner's checked body names, when they were resolved before it fell back: its module's
+    /// namespace record carries that body, so the namespace reads them.
+    pub dependency_reads: Vec<CheckedOwnerDependencyRead>,
 }
 
 /// Complete publication decision for one checked top-level free function.

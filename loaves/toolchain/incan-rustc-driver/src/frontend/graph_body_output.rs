@@ -81,6 +81,8 @@ struct PendingBodyFallback {
     identity: Option<String>,
     reason: String,
     artifact_refusals: Vec<String>,
+    /// The declarations the owner's body names, when they were resolved: its namespace record reads them.
+    dependency_reads: Vec<internal_models::CompiledBodyDependencyRead>,
 }
 
 /// Why one compiler-produced owner could not be encoded, with the artifact fields whose rows the codec refused.
@@ -372,6 +374,7 @@ impl GraphBodyOutput {
                     identity: None,
                     reason: PARTIAL_FALLBACK.into(),
                     artifact_refusals: Vec::new(),
+                    dependency_reads: Vec::new(),
                 });
             }
         }
@@ -470,6 +473,7 @@ impl GraphBodyOutput {
                             identity: fallback_identity(Some(fields.identity)),
                             reason: refusal.reason,
                             artifact_refusals: refusal.artifact_refusals,
+                            dependency_reads: compiled_dependency_reads(&fields.dependency_reads),
                         }),
                     }
                 }
@@ -480,6 +484,7 @@ impl GraphBodyOutput {
                         identity: fallback_identity(fallback.identity),
                         reason: fallback.reason,
                         artifact_refusals: fallback.artifact_refusals,
+                        dependency_reads: compiled_dependency_reads(&fallback.dependency_reads),
                     });
                 }
             }
@@ -505,6 +510,7 @@ impl GraphBodyOutput {
                 identity: fallback_identity(Some(value.identity)),
                 reason: ROWLESS_METHOD_FALLBACK.into(),
                 artifact_refusals: Vec::new(),
+                dependency_reads: value.dependency_reads,
             });
         }
     }
@@ -526,17 +532,23 @@ impl GraphBodyOutput {
         };
         let (retired, values): (Vec<_>, Vec<_>) = std::mem::take(&mut self.values).into_iter().partition(shared);
         self.values = values;
-        let mut published = std::collections::BTreeSet::new();
+        // One fallback reads what every overload of its spelling names.
+        let mut published = std::collections::BTreeMap::<(String, String), PendingBodyFallback>::new();
         for value in retired {
-            if published.insert((value.module.clone(), value.identity.clone())) {
-                self.fallbacks.push(PendingBodyFallback {
-                    module: value.module,
-                    name: value.name,
-                    identity: fallback_identity(Some(value.identity)),
-                    reason: SHARED_IDENTITY_FALLBACK.into(),
-                    artifact_refusals: Vec::new(),
-                });
-            }
+            let key = (value.module.clone(), value.identity.clone());
+            let fallback = published.entry(key).or_insert_with(|| PendingBodyFallback {
+                module: value.module,
+                name: value.name,
+                identity: fallback_identity(Some(value.identity)),
+                reason: SHARED_IDENTITY_FALLBACK.into(),
+                artifact_refusals: Vec::new(),
+                dependency_reads: Vec::new(),
+            });
+            fallback.dependency_reads.extend(value.dependency_reads);
+        }
+        for mut fallback in published.into_values() {
+            canonical_dependency_reads(&mut fallback.dependency_reads);
+            self.fallbacks.push(fallback);
         }
     }
 
@@ -693,6 +705,7 @@ impl GraphBodyOutput {
                 name: fallback.name,
                 identity: fallback.identity,
                 reason: fallback.reason,
+                dependency_reads: fallback.dependency_reads,
             })
             .collect();
         let framed = self.published_namespaces;
@@ -824,8 +837,30 @@ pub(super) fn encoded_body_value(
     let final_value = internal_models::from_native_final_fields(&fields.final_value)
         .and_then(|record| internal_models::encode_record(&record))
         .map_err(|error| record_refusal("final", &fields.final_value, error))?;
-    let mut dependency_reads = fields
-        .dependency_reads
+    let dependency_reads = compiled_dependency_reads(&fields.dependency_reads);
+    Ok(PendingBodyValue {
+        module: module.to_owned(),
+        name: fields.name.clone(),
+        span: fields.span,
+        identity: fields.identity.clone(),
+        declaration,
+        local,
+        final_value,
+        body_ir: Vec::new(),
+        dependency_reads,
+        scope_names: Vec::new(),
+        restored: false,
+        restored_body_ir: false,
+        physical_inputs: None,
+        coordinates: Vec::new(),
+    })
+}
+
+/// The checked dependency reads of one owner in the compiled-output spelling, in canonical order.
+fn compiled_dependency_reads(
+    reads: &[incan_frontend::checker_records::CheckedOwnerDependencyRead],
+) -> Vec<internal_models::CompiledBodyDependencyRead> {
+    let mut dependency_reads = reads
         .iter()
         .map(|read| internal_models::CompiledBodyDependencyRead {
             package: read.package.clone(),
@@ -835,6 +870,12 @@ pub(super) fn encoded_body_value(
             reference_subject: read.reference_subject.clone(),
         })
         .collect::<Vec<_>>();
+    canonical_dependency_reads(&mut dependency_reads);
+    dependency_reads
+}
+
+/// Sort compiled dependency reads and drop repeats, the order their row codec admits.
+fn canonical_dependency_reads(dependency_reads: &mut Vec<internal_models::CompiledBodyDependencyRead>) {
     dependency_reads.sort_by(|left, right| {
         (
             &left.package,
@@ -858,22 +899,6 @@ pub(super) fn encoded_body_value(
             && left.identity == right.identity
             && left.reference_subject == right.reference_subject
     });
-    Ok(PendingBodyValue {
-        module: module.to_owned(),
-        name: fields.name.clone(),
-        span: fields.span,
-        identity: fields.identity.clone(),
-        declaration,
-        local,
-        final_value,
-        body_ir: Vec::new(),
-        dependency_reads,
-        scope_names: Vec::new(),
-        restored: false,
-        restored_body_ir: false,
-        physical_inputs: None,
-        coordinates: Vec::new(),
-    })
 }
 
 /// Explain one record codec refusal. An unsupported row names its artifact field, so the checker reuse report groups

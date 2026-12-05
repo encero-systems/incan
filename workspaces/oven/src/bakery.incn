@@ -124,6 +124,21 @@ pub def find(store: Path, identity: str) -> Result[Option[Fact], str]:
     return found
 
 
+pub def find_sole(store: Path, identity: str) -> Result[Option[Fact], str]:
+    """
+    The baked unit of `identity` while it is the only variant, or nothing. A build that pins no payload and meets
+    several variants under its identity selects none of them: it builds its own, which the seal keeps as one more
+    variant or finds equal to one, and pins that payload (RFC 124).
+    """
+    clock = begin_work()
+    variants = read_unit(store, identity)?
+    mut found: Option[Fact] = None
+    if len(variants) == 1:
+        found = Some(checked_fact(store, variants[0].fact)?)
+    record_work(Operation.BakeryFind, identity, clock)
+    return Ok(found)
+
+
 def find_unit(store: Path, identity: str) -> Result[Option[Fact], str]:
     """Find an intact unit; damage names its object and requires an explicit owner repair."""
     variants = read_unit(store, identity)?

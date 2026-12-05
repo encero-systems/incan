@@ -13,7 +13,7 @@ from std.json import JsonValue
 from files import json_text, parse_json, read, read_bytes, write
 from lowering_record_fixtures import attempt_trace, command_proof, proof_count, stop_example_engine
 from scratch import scratch_directory
-from rust_argument_borrow_return_fixture import require_retained_dependency_reader
+from rust_argument_borrow_return_fixture import rechecked_application_owners, require_retained_dependency_reader
 from json_fields import required_text
 from pub::incan_platform.error_text import io_result
 
@@ -115,6 +115,63 @@ pub def test_an_admitted_dependency_class_edit_reaches_the_program_after_readmis
     assert proof_count(admitted.report, "body_evaluations")? >= 1, json_text(admitted.report)?
     again = records_run(binary, app, store)?
     assert again.output == admitted.output and proof_count(again.report, "body_evaluations")? == 0, again.output
+    return stop_example_engine(binary, store)
+
+
+pub def test_a_changed_dependency_signature_rechecks_only_the_body_that_names_it() -> Result[None, str]:
+    """
+    Two program bodies each name a different declaration of the path dependency. A defaulted parameter added to one
+    declaration rechecks the body that names it and leaves the other body's checked record in place. A second tree
+    under the same names, whose dependency differs from the first's in that one declaration, rechecks that body too.
+    """
+    scratch = scratch_directory()?
+    main = (
+        "from pub::pathlib import greeting, other\n\n\ndef first() -> str:\n    return greeting()\n\n\n"
+        + "def second() -> str:\n    return other()\n\n\ndef main() -> None:\n    println(f\"{first()}; {second()}\")\n"
+    )
+    owners = {"first": "main", "second": "main", "main": "main"}
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    store = scratch.path().joinpath("store")
+    trace = attempt_trace(scratch.path(), "signature")?
+    tree = scratch.path().joinpath("first-tree")
+    app = io_result(write_path_dependency(tree, LIBRARY, main)?.resolve())?
+    cold = records_run(binary, app, store, Some(trace))?
+    assert cold.output == "from the library; unchanged\n", cold.output
+    edit_library(tree, "pub def other() -> str:", "pub def other(suffix: str = \"\") -> str:")?
+    edited = records_run(binary, app, store, Some(trace))?
+    assert edited.output == cold.output, edited.output
+    rechecked = rechecked_application_owners(trace, edited.pid, "run", app, owners)?
+    assert rechecked == ["second"], f"a changed signature rechecked {rechecked}"
+    second = io_result(write_path_dependency(scratch.path().joinpath("second-tree"), LIBRARY, main)?.resolve())?
+    other_tree = records_run(binary, second, store, Some(trace))?
+    assert other_tree.output == cold.output, other_tree.output
+    across = rechecked_application_owners(trace, other_tree.pid, "run", second, owners)?
+    assert across == ["second"], f"a second tree's other declaration rechecked {across}"
+    return stop_example_engine(binary, store)
+
+
+pub def test_an_edit_that_moves_what_a_fallback_body_names_reaches_the_program() -> Result[None, str]:
+    """
+    `main` reads the wrapped value of a dependency newtype it does not import, so the checker keeps no record of its
+    body and its module's namespace holds that body alone. A longer body in the dependency moves the model `main`
+    names: the program runs the edited body, as a fresh Bakery does, and the run after that checks nothing again.
+    """
+    scratch = scratch_directory()?
+    library = (
+        "pub type Label = newtype str\n\npub model Reader:\n    pub text: str\n\n"
+        + "    pub def label(self) -> Label:\n        return Label(self.text)\n"
+    )
+    main = "from pub::pathlib import Reader\n\n\ndef main() -> None:\n    println(Reader(text=\"example\").label().0)\n"
+    app = write_path_dependency(scratch.path(), library, main)?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    store = scratch.path().joinpath("store")
+    cold = records_run(binary, app, store)?
+    assert cold.output == "example\n", cold.output
+    edit_library(scratch.path(), "Label(self.text)", "Label(self.text + \"!\")")?
+    edited = records_run(binary, app, store)?
+    assert edited.output == "example!\n", edited.output
+    again = records_run(binary, app, store)?
+    assert again.output == edited.output and proof_count(again.report, "body_evaluations")? == 0, again.output
     return stop_example_engine(binary, store)
 
 
