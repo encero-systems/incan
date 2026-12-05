@@ -52,7 +52,7 @@ members = ["consumer"]
 
 [workspace.dependencies]
 pricing = { path = "." }
-json = { loaf = "crates-io/serde_json", version = "1" }
+serde = { loaf = "crates-io/serde", version = "1" }
 ```
 
 A member inherits an entry by name:
@@ -60,7 +60,7 @@ A member inherits an entry by name:
 ```toml
 [dependencies]
 pricing = { workspace = true }
-json = { workspace = true, features = ["preserve_order"] }
+serde = { workspace = true, features = ["derive"] }
 ```
 
 The root's `path = "."` reaches the member as `path = ".."`: a local path is spelled from the root and rebased onto each member. See [`[workspace]`](../../tooling/reference/project_configuration.md#workspace).
