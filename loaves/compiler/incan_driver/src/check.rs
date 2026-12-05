@@ -261,22 +261,38 @@ fn check_report_observed(
         .then(|| modules.iter().position(|module| module.file_path == unit.source))
         .flatten();
     let mut captured = None;
-    let typecheck = session.typecheck_unit(
-        &modules,
-        None,
-        &imports,
-        &mut |module, checker, _| {
-            bodies.observe(&roots, module, checker);
-            observe(module, checker);
-            if observed.is_some_and(|index| std::ptr::eq(module, &modules[index])) {
-                captured = Some(checked_document::editor_document(module, checker));
+    let mut callable_errors = Vec::new();
+    let typecheck = session
+        .typecheck_unit(
+            &modules,
+            None,
+            &imports,
+            &mut |module, checker, interface| {
+                bodies.observe(&roots, module, checker);
+                observe(module, checker);
+                if interface.is_some() {
+                    callable_errors.extend(callable_clone_diagnostics(unit, module, checker));
+                }
+                if observed.is_some_and(|index| std::ptr::eq(module, &modules[index])) {
+                    captured = Some(checked_document::editor_document(module, checker));
+                }
+            },
+            crate::typecheck::TypecheckOutput::Diagnostics {
+                retained: retained.as_deref_mut(),
+                observed,
+            },
+        )
+        .and_then(|checked| {
+            if callable_errors.is_empty() {
+                Ok(checked)
+            } else {
+                Err(CliDiagnosticFailure {
+                    diagnostics: callable_errors,
+                    related_sources: Default::default(),
+                    warnings: checked.warnings,
+                })
             }
-        },
-        crate::typecheck::TypecheckOutput::Diagnostics {
-            retained: retained.as_deref_mut(),
-            observed,
-        },
-    );
+        });
     if let Some(cache) = retained {
         cache.settle(typecheck.is_ok());
     }
@@ -305,6 +321,28 @@ fn check_report_observed(
     report.bodies = bodies;
     report.editor_document = editor_document;
     Ok(report)
+}
+
+/// Attribute a settled named function's input refusal to its source conversion expression.
+fn callable_clone_diagnostics<'a>(
+    unit: &UnitDescription,
+    module: &'a ParsedModule,
+    checker: &TypeChecker,
+) -> impl Iterator<Item = CliDiagnostic> + 'a {
+    checker
+        .check_callable_clone_requirements(
+            module,
+            &unit.package,
+            (unit.kind == UnitKind::Library).then_some(unit.package.as_str()),
+            unit.kind == UnitKind::Test,
+        )
+        .into_iter()
+        .map(|error| CliDiagnostic {
+            file_path: module.file_path.to_string_lossy().into_owned(),
+            source: module.source.clone(),
+            phase: diagnostics::DiagnosticPhase::Typecheck,
+            error,
+        })
 }
 
 /// Evaluate one ranked reader with the unit's real imported interfaces, Rust facts and source-level checker.

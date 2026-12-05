@@ -1,10 +1,12 @@
-# behavior: A function with an explicit shared input is called from another module of the same Loaf with an owned local, as a call in its own module would be (RFC 164).
+# behavior: A function with an explicit shared input can be called directly or through a shared callable parameter from another module of the same Loaf (#2947).
 # expect-stdout:
 #   3
+#   3
 
-from sizes import text_size
+from sizes import apply, text_size
 
 
 def main() -> None:
     text = "abc"
     println(text_size(text))
+    println(apply(text_size, text))

@@ -483,58 +483,13 @@ fn retain_body_calls(
     let mut visited = 0;
     let mut ended = Vec::new();
     walk_calls_mut(&mut body.block.stmts, &mut |statement| {
-        retain_function_item_adapter(statement, signatures, candidates);
+        closure_reads::retain_function_item_adapter(statement, locals, signatures, candidates);
         for local in retain_call_loans(statement, locals, signatures, field_types, candidates) {
             ended.push((visited, local));
         }
         visited += 1;
     });
     ended_loans::drop_after_last_loans(body, signatures, candidates, &ended);
-}
-
-/// Keep a named function's declared by-value callable shape by lowering its forwarding closure as an adapter when
-/// the selected body acquired inferred shared access. Direct function-item lowering is valid only when both input
-/// contracts agree; the adapter owns its callable argument and lends it only for the internal call.
-fn retain_function_item_adapter(
-    statement: &mut bir::Statement,
-    signatures: &Signatures,
-    candidates: &HashSet<Candidate>,
-) {
-    let bir::StatementKind::Assign {
-        rvalue: bir::Rvalue::Closure { params, body, .. },
-        ..
-    } = &mut statement.kind
-    else {
-        return;
-    };
-    if !body.function_item {
-        return;
-    }
-    let [
-        bir::Statement {
-            kind: bir::StatementKind::Call { callee, args, .. },
-            ..
-        },
-    ] = body.stmts.as_slice()
-    else {
-        return;
-    };
-    let adapts_inferred_shared = args.iter().enumerate().any(|(index, _)| {
-        call_parameter(callee, index, signatures, candidates).is_some_and(|parameter| {
-            let settled_access = parameter.access(candidates);
-            settled_access == incan_semantics_core::IncanInputAccess::InferredShared
-                && params
-                    .get(index)
-                    .is_some_and(|adapter| adapter.input_access != settled_access)
-        })
-    });
-    if adapts_inferred_shared {
-        body.function_item = false;
-        // The adapter takes the whole callable signature and forwards every input, so no input is left to a default.
-        for parameter in params.iter_mut() {
-            parameter.default = bir::CallableParamDefault::Required;
-        }
-    }
 }
 
 /// Combine linked, previously settled module and current-body signatures without deriving a callable from its name.

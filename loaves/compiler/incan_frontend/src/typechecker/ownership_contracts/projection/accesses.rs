@@ -372,20 +372,7 @@ impl SourceAccesses<'_, '_> {
             return self.classified_value_use(expression);
         }
         match &expression.node {
-            Expr::Ident(_) | Expr::Field(_, _)
-                if self
-                    .proof
-                    .facts
-                    .resolved_identity(expression.span)
-                    .is_some_and(|identity| identity.kind == SemanticSourceTargetKind::Const) => {}
-            Expr::Field(_, _)
-                if self
-                    .proof
-                    .facts
-                    .resolved_identity(expression.span)
-                    .is_some_and(|identity| {
-                        identity.kind == incan_semantics_core::SemanticSourceTargetKind::Variant
-                    }) => {}
+            _ if self.proof.facts.immutable_ownership_value(expression) => {}
             Expr::Ident(_) | Expr::SelfExpr | Expr::Field(_, _) | Expr::Index(_, _) => {
                 self.stored_place_access(expression, consume)?
             }
@@ -619,6 +606,9 @@ impl SourceAccesses<'_, '_> {
             return self.invocation_arguments(expression.span, Some(receiver), invocation, arguments);
         }
         if invocation.receiver.is_none() {
+            if self.proof.facts.held_function_call_target(expression.span).is_some() {
+                self.expression(receiver, false)?;
+            }
             return self.invocation_arguments(expression.span, Some(receiver), invocation, arguments);
         }
         self.fresh_method_receiver(receiver, invocation)?;
@@ -710,6 +700,23 @@ impl SourceAccesses<'_, '_> {
         callee: &Spanned<Expr>,
         arguments: &[CallArg],
     ) -> Result<(), &'static str> {
+        if self.proof.facts.held_function_call_target(expression.span).is_some() {
+            if !matches!(callee.node, Expr::Ident(_)) {
+                self.expression(callee, false)?;
+            }
+            let invocation = self
+                .proof
+                .graph
+                .invocations
+                .get(&expression.span)
+                .ok_or("source callable has no checked invocation")?;
+            self.invocation_arguments(expression.span, None, invocation, arguments)?;
+            if let Some(closure) = self.closure_callee(callee) {
+                let loans: Vec<_> = closure.loans.iter().map(|(_, id)| *id).collect();
+                self.closure_capture_accesses(expression.span, &loans)?;
+            }
+            return Ok(());
+        }
         if self.closure_callee(callee).is_some() {
             let loans: Vec<_> = self
                 .closure_callee(callee)
@@ -1073,6 +1080,7 @@ impl SourceAccesses<'_, '_> {
         self.expression(scrutinee, consumes_stored_value)?;
         let mut reaches = false;
         for arm in arms {
+            self.match_pattern_initializers(&arm.node.pattern)?;
             if let Some(guard) = &arm.node.guard {
                 self.expression(guard, false)?;
             }
@@ -1088,6 +1096,43 @@ impl SourceAccesses<'_, '_> {
             return Ok(false);
         }
         Ok(true)
+    }
+
+    /// Account for whole-owner initialization on reentry to a match arm inside a loop. The event must name
+    /// this exact pattern's local and occur before its guard and body.
+    fn match_pattern_initializers(&mut self, pattern: &Spanned<crate::ast::Pattern>) -> Result<(), &'static str> {
+        use crate::ast::{Pattern, PatternArg};
+        match &pattern.node {
+            Pattern::Binding(name) | Pattern::MutBinding(name) if self.by_span.contains_key(&pattern.span) => {
+                let identity = self
+                    .proof
+                    .facts
+                    .resolved_write_identity(pattern.span, name)
+                    .filter(|identity| identity.kind == SemanticSourceTargetKind::Local)
+                    .ok_or("match initializer has no canonical local")?;
+                let place = flow::Place {
+                    root: flow::Root::Binding(identity.clone()),
+                    projection: Vec::new(),
+                };
+                self.known.insert(place.root.clone());
+                self.access(pattern.span, &place, None, flow::Access::Replace)?;
+            }
+            Pattern::Tuple(elements) => {
+                for element in elements {
+                    self.match_pattern_initializers(element)?;
+                }
+            }
+            Pattern::Constructor(_, arguments) => {
+                for argument in arguments {
+                    if let PatternArg::Positional(element) = argument {
+                        self.match_pattern_initializers(element)?;
+                    }
+                }
+            }
+            Pattern::Group(inner) => self.match_pattern_initializers(inner)?,
+            _ => {}
+        }
+        Ok(())
     }
 
     /// Traverse a return: a returned view borrows its source, a carried view returns its payload, and any other

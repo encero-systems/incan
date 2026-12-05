@@ -204,7 +204,7 @@ impl TypeChecker {
             if let Some(callee_span) = call.callee_span {
                 self.record_expr_type(callee_span, ResolvedType::Function(params.clone(), result.clone()));
             }
-            return self.check_function_value_call(callable, params, result, call);
+            return self.check_function_value_call(callable, params, result, None, call);
         }
         self.check_call_args(call.args);
         if matches!(kind, SymbolKind::Module(_)) {

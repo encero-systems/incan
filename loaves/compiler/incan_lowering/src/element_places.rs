@@ -18,9 +18,9 @@ use crate::slice_inputs::{slice_element, slice_list_type};
 /// Whether a local place selects a collection element or text slice rather than storage a native place can name.
 ///
 /// Such a place is rooted at a list, dictionary or text value, or indexes a sequence after a structural field, payload
-/// or tuple element prefix. A global place keeps its static read path and is never an element place here.
+/// or tuple element prefix. A lone dereference reborrows the whole referent. A global place keeps its static path.
 pub fn is_element_place(builder: &Builder, source: &SourcePlace) -> Result<bool, String> {
-    if source.projection.is_empty() {
+    if matches!(source.projection.as_slice(), [] | [PlaceElem::Deref]) {
         return Ok(false);
     }
     let Some(local) = source.local_id() else {

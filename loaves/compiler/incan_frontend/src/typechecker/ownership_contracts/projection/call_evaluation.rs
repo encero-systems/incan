@@ -72,8 +72,11 @@ pub(super) fn validate_invocation_events(
         }
         previous_slot = Some(argument.slot);
         let parameter = parameters.get(argument.slot).ok_or("input slot is absent")?;
+        let value_type = facts
+            .checked_function_input(&parameter.ty)
+            .map_or(&parameter.ty, |(_, value)| value);
         let expected = if argument.access == IncanInputAccess::Owned
-            && !facts.checked_input_copy_value(&graph.owner, &parameter.ty)?
+            && !facts.checked_input_copy_value(&graph.owner, value_type)?
         {
             flow::Access::Move
         } else {
@@ -284,15 +287,10 @@ impl CheckedInputBody<'_> {
         &self,
         expression: &Spanned<Expr>,
     ) -> Result<Option<(flow::Place, Option<flow::LoanId>)>, &'static str> {
+        if self.facts.immutable_ownership_value(expression) {
+            return Ok(None);
+        }
         match &expression.node {
-            Expr::Ident(_) | Expr::Field(_, _)
-                if self
-                    .facts
-                    .resolved_identity(expression.span)
-                    .is_some_and(|identity| identity.kind == SemanticSourceTargetKind::Const) =>
-            {
-                Ok(None)
-            }
             Expr::Ident(_) | Expr::SelfExpr => {
                 let identity = self
                     .facts
@@ -314,14 +312,6 @@ impl CheckedInputBody<'_> {
                 )))
             }
             Expr::Paren(inner) => self.call_place(inner),
-            Expr::Field(_, _)
-                if self
-                    .facts
-                    .resolved_identity(expression.span)
-                    .is_some_and(|identity| identity.kind == SemanticSourceTargetKind::Variant) =>
-            {
-                Ok(None)
-            }
             Expr::Field(_, _)
                 if self.graph.value_uses.get(&expression.span).is_some_and(|value_use| {
                     value_use.kind == flow::ValueUseKind::CallResult

@@ -1,5 +1,6 @@
 # behavior: A result whose tuple holds more than one borrowed element is refused for execution; the one `from` clause names the source of a single view (#2500). A borrow is one type (RFC 164), so a decorator that replaces a callable with a borrowed parameter receives a callable of that type and is checked as any other.
 # expect-diagnostic: INCAN-T0123
+# expect-diagnostic: INCAN-T0126
 
 def inspect(value: Borrowed[str]) -> tuple[Borrowed[str], Borrowed[str]] from value:
     return (value, value)
@@ -11,4 +12,9 @@ def preserve[F]() -> (F) -> F:
 
 @preserve()
 def decorated(value: Borrowed[int]) -> int:
+    return value
+
+
+def use_after_callback(callback: (Owned[str]) -> None, value: str) -> str:
+    callback(value)
     return value

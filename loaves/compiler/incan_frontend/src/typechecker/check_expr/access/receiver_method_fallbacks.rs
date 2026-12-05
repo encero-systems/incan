@@ -581,15 +581,24 @@ impl TypeChecker {
             return None;
         };
         let mut type_bindings = std::collections::HashMap::new();
+        let value_params = self.function_value_parameters(&params);
+        let first_error = self.errors.len();
         self.validate_callable_arg_bindings(
             "<callable>",
-            &params,
+            &value_params,
             call.args,
             arg_types,
             &mut type_bindings,
             call.span,
         );
         let final_params = Self::substitute_callable_params(&params, &type_bindings);
+        if self.errors.len() == first_error
+            && final_params
+                .iter()
+                .any(|slot| self.function_input_mode(&slot.ty).is_some())
+        {
+            self.record_indirect_input_call(None, call.span, &final_params, call.span);
+        }
         self.type_info
             .record_call_site_callable_params_for_dispatch(call.span, &final_params);
         Some(substitute_resolved_type(&result, &type_bindings))

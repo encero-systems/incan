@@ -466,7 +466,7 @@ impl TypeChecker {
                     .self_method_params
                     .insert(call.span, info.params.clone());
             }
-            return Some(self.check_generic_method_call(
+            return Some(self.check_resolved_generic_method_call(
                 call.method,
                 info,
                 call.type_args,

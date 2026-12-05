@@ -167,6 +167,16 @@ impl Builder<'_> {
             }
             incoming = self.expression(value, incoming, false)?;
         }
+        Ok(self.use_closure_captures(closure, span, incoming))
+    }
+
+    /// Keep a closure's captured loans live until the call has used them, regardless of how inputs are passed.
+    pub(super) fn use_closure_captures(
+        &mut self,
+        closure: &CanonicalSymbolId,
+        span: Span,
+        mut incoming: Vec<usize>,
+    ) -> Vec<usize> {
         let borrowed = self.closures.get(closure).cloned().unwrap_or_default();
         for path in borrowed {
             incoming = {
@@ -178,7 +188,7 @@ impl Builder<'_> {
                 self.event(incoming, use_of_borrow, span)
             };
         }
-        Ok(incoming)
+        incoming
     }
 
     /// Pass a closure local to a parameter its callee only calls: use the borrow it holds, then read the closure local
