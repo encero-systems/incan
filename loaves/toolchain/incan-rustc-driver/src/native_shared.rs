@@ -5,7 +5,7 @@
 //! native metadata it loaded, including earlier shared libraries and the pinned standard library.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,8 +13,9 @@ use std::sync::{LazyLock, Mutex};
 
 use rustc_ast as ast;
 use rustc_interface::interface;
+use rustc_middle::middle::dependency_format::Linkage;
 use rustc_middle::ty::TyCtxt;
-use rustc_session::config::Input;
+use rustc_session::config::{CrateType, Input};
 use rustc_span::{FileName, Ident, sym};
 use sha2::{Digest, Sha256};
 
@@ -152,36 +153,80 @@ fn native_library<'a>(
     Ok(candidates.pop().map(Cow::Owned))
 }
 
-/// Retain the exact generations of dynamic native inputs while rustc still owns its current crate graph.
-pub(crate) fn loaded(tcx: TyCtxt<'_>) -> Result<Vec<(PathBuf, String)>, DriverError> {
-    let mut paths = BTreeSet::new();
-    for number in tcx.crates(()) {
-        if let Some(path) = &tcx.used_crate_source(*number).dylib {
-            paths.insert(path.clone());
-        }
-    }
-    paths.iter().map(|path| observed(path)).collect()
+/// Observe only the dylibs selected by the same executable dependency formats that rustc's linker consumes.
+pub(crate) fn loaded(tcx: TyCtxt<'_>) -> Result<Inputs, DriverError> {
+    let formats = tcx
+        .dependency_formats(())
+        .get(&CrateType::Executable)
+        .ok_or_else(|| refusal("rustc did not select executable dependency formats"))?;
+    formats
+        .iter_enumerated()
+        .filter(|(_, linkage)| **linkage == Linkage::Dynamic)
+        .map(|(number, _)| {
+            let path = tcx
+                .used_crate_source(number)
+                .dylib
+                .as_deref()
+                .ok_or_else(|| refusal("rustc selected a dynamic dependency without a file"))?;
+            observed(path)
+        })
+        .collect()
 }
 
-/// Publish an executable's loader witnesses only after its dynamic inputs survived the entire native compilation.
-/// Oven validates these generations on unchanged runs as well as edits, before it can execute the stored program.
-pub(crate) fn write_witness(output: &Path, inputs: &[(PathBuf, String)]) -> Result<(), DriverError> {
-    if inputs.is_empty()
-        || !inputs
-            .iter()
-            .all(|(path, stamp)| crate::native_search::file_identity(path).as_ref() == Some(stamp))
-    {
+/// Publish loader names, embedded locations and content after the selected files survive codegen and linking.
+/// Filesystem observations stay private. Oven checks only the recorded paths when restoring a program.
+pub(crate) fn write_witness(
+    output: &Path,
+    inputs: &Inputs,
+    carriers: &[(String, PathBuf)],
+    store: &Path,
+    darwin: bool,
+) -> Result<(), DriverError> {
+    if !unchanged(inputs) {
         return Err(refusal(
             "dynamic native inputs are missing or changed during compilation",
         ));
     }
-    let libraries = inputs
-        .iter()
-        .map(|(path, stamp)| serde_json::json!({"path": path, "identity": stamp}))
-        .collect::<Vec<_>>();
-    let bytes = serde_json::to_vec(&serde_json::json!({"schema": "incan.native-shared/1", "libraries": libraries}))
+    let libraries = witness_libraries(inputs, carriers, store, darwin)?;
+    let bytes = serde_json::to_vec(&serde_json::json!({"schema": "incan.native-shared/2", "libraries": libraries}))
         .map_err(|error| refusal(&error.to_string()))?;
     fs::write(format!("{}.native-shared.json", output.display()), bytes).map_err(io_error)
+}
+
+/// The carrier publisher names its already verified bytes by digest. Other dylibs use the generation digest memo.
+fn witness_libraries(
+    inputs: &Inputs,
+    carriers: &[(String, PathBuf)],
+    store: &Path,
+    darwin: bool,
+) -> Result<Vec<serde_json::Value>, DriverError> {
+    let mut libraries = BTreeMap::new();
+    for input in inputs {
+        let path = &input.0;
+        let filename = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| refusal("selected dynamic library has no filename"))?;
+        let name = if darwin {
+            format!("@rpath/{filename}")
+        } else {
+            filename.to_owned()
+        };
+        let digest = if carriers.iter().any(|(_, carrier)| carrier == path) {
+            path.parent()
+                .and_then(Path::file_name)
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| refusal("selected carrier has no content name"))?
+                .to_owned()
+        } else {
+            content_identity(store, input)?
+        };
+        let library = serde_json::json!({"name": name, "path": path, "sha256": digest});
+        if libraries.insert(name, library).is_some() {
+            return Err(refusal("duplicate selected dynamic library loader name"));
+        }
+    }
+    Ok(libraries.into_values().collect())
 }
 
 /// Serialize preparation for one exact root and earlier shared dependencies. A stale or corrupt witness causes a

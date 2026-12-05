@@ -7,12 +7,13 @@ from apple_sdk import configure_sdk
 from core_process import executable
 from c_interop_target import selected_abi_clang
 from codegen import DARWIN_UUID_SALT
+from request_directory import compiler_command
 from toolchain import Toolchain
 
 
 pub def driver_command(toolchain: Toolchain) -> Result[Command, str]:
     """Bind the selected driver and SDK, removing shell-owned Rust bootstrap permissions."""
-    mut command = Command.new(toolchain.driver)
+    mut command = compiler_command(toolchain.driver)?
     configure_sdk(command, toolchain.sysroot)?
     command.env("INCAN_GRAPH_PEER_READER", executable()?)
     command.env_remove("RUSTC_BOOTSTRAP")
