@@ -1,0 +1,78 @@
+# behavior: Newtype method partials compose with aliases, trait adoption, validation, and constraints (#3901).
+# expect-stdout:
+#   5
+#   newtype members passed
+
+type Value = newtype int:
+    short = partial add(amount=2)
+
+    def add(self, amount: int) -> int:
+        return self.0 + amount
+
+
+trait Measure:
+    def measure(self) -> int
+
+
+def read_measure[T with Measure](value: T) -> int:
+    return value.measure()
+
+
+type Measured = newtype int with Measure:
+    def measure(self) -> int:
+        return self.0
+
+
+type Checked = newtype int:
+    @staticmethod
+    def from_underlying(value: int) -> Result[Checked, ValidationError]:
+        return Ok(Checked(value + 1))
+
+
+type Positive = newtype int[gt=0]
+type Ratio = newtype float[ge=0, le=1]
+
+
+type Count = newtype int[gt=0] with Measure:
+    increment = add
+    short = partial increment(amount=2)
+
+    def add(self, amount: int) -> int:
+        return self.0 + amount
+
+    def measure(self) -> int:
+        return self.0
+
+    @staticmethod
+    def from_underlying(value: int) -> Result[Count, ValidationError]:
+        return Ok(Count(value + 1))
+
+
+type GenericValue[T] = newtype T:
+    short = partial take(skip=false)
+
+    def take(self, skip: bool) -> T:
+        return self.0
+
+
+type Preset = newtype int:
+    short = partial keep(amount=2)
+
+    def keep[T](self, value: T, amount: int) -> T:
+        assert self.0 + amount > 0
+        return value
+
+
+def main() -> None:
+    println(Value(3).short())
+    assert read_measure(Measured(3)) == 3
+    assert Checked(3).0 == 4
+    assert Positive(3).0 == 3
+    assert Ratio(0.5).0 == 0.5
+    count = Count(3)
+    assert count.short() == 6
+    assert count.short(amount=4) == 8
+    assert read_measure(count) == 4
+    assert GenericValue[int](3).short() == 3
+    assert Preset(3).short[str]("kept") == "kept"
+    println("newtype members passed")

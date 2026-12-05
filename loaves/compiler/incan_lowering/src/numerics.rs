@@ -46,7 +46,8 @@ pub fn numeric_type(kind: NumericTypeId) -> Result<PlanType, String> {
     })
 }
 
-/// Retain exact integer digits and IEEE bits without a host-width conversion.
+/// Retain exact integer digits and IEEE bits without a host-width conversion. The language's `f64` alias uses
+/// the same native carrier as `float`.
 pub fn numeric_constant(value: &TypedNumericConstant) -> Result<Constant, String> {
     match value {
         TypedNumericConstant::Signed { kind, value } => Ok(Constant::Numeric(value.to_string(), numeric_type(*kind)?)),
@@ -54,7 +55,7 @@ pub fn numeric_constant(value: &TypedNumericConstant) -> Result<Constant, String
             Ok(Constant::Numeric(value.to_string(), numeric_type(*kind)?))
         }
         TypedNumericConstant::F32 { bits } => Ok(Constant::Numeric(bits.to_string(), PlanType::F32)),
-        TypedNumericConstant::F64 { bits } => Ok(Constant::Numeric(bits.to_string(), PlanType::F64)),
+        TypedNumericConstant::F64 { bits } => Ok(Constant::Float(f64::from_bits(*bits))),
         _ => Err("unsupported Body IR decimal constant".into()),
     }
 }

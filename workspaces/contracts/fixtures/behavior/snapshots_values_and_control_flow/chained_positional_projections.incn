@@ -1,0 +1,28 @@
+# behavior: Chained positions reach fields or methods without changing ordinary float literals (#3981).
+# expect-stdout:
+#   7
+#   projections passed
+
+model Item:
+    value: int
+
+
+type Pair = newtype tuple[int, int]
+
+
+def main() -> None:
+    pair = ((7, 8), 9)
+    println(pair.0.0)
+    deep = (0, ((7, 8), 9))
+    assert deep.1.0.0 == 7
+    value = Pair((7, 8))
+    assert value.0.1 == 8
+    items = ((Item(value=7), 8), 9)
+    assert items.0.0.value == 7
+    names = (("abc", 8), 9)
+    assert names.0.0.upper() == "ABC"
+    floats = (0.25, 1_0.5e-1, 7.0f64)
+    assert floats.0 == 0.25
+    assert floats.1 == 1.05
+    assert floats.2 == 7.0
+    println("projections passed")

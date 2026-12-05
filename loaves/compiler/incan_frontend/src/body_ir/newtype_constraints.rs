@@ -8,11 +8,12 @@ use crate::symbols::NewtypePrimitiveConstraint;
 impl BodyBuilder<'_, '_> {
     /// Evaluate the checker's ordered predicates over one saved input and retain legacy's aggregate constraint label.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn validate_newtype_constraints(
+    fn validate_newtype_constraints(
         &mut self,
         name: &str,
         constraints: &[NewtypePrimitiveConstraint],
         value: &bir::Operand,
+        float: bool,
         scope: bir::ScopeId,
         span: HirSourceSpan,
         out: &mut Vec<bir::Statement>,
@@ -26,7 +27,17 @@ impl BodyBuilder<'_, '_> {
                 TypeConstraintKey::Lt => (bir::BinOp::Lt, "lt"),
                 TypeConstraintKey::Le => (bir::BinOp::Le, "le"),
             };
-            let limit = bir::Constant::Int(constraint.value);
+            let limit = if float {
+                let magnitude = crate::numeric_conversions::nearest_f64(u128::from(constraint.value.unsigned_abs()));
+                let number = if constraint.value.is_negative() {
+                    -magnitude
+                } else {
+                    magnitude
+                };
+                bir::Constant::TypedNumeric(bir::TypedNumericConstant::F64 { bits: number.to_bits() })
+            } else {
+                bir::Constant::Int(constraint.value)
+            };
             let comparison = self.push_assign_temp(
                 bir::Rvalue::BinaryOp(operation, value.clone(), bir::Operand::Constant(limit)),
                 IncanType::Primitive(IncanPrimitiveType::Bool),
@@ -58,25 +69,27 @@ impl BodyBuilder<'_, '_> {
         );
     }
 
-    /// Save a constrained input once and validate only the retained integer profile before returning its copy read.
+    /// Save a constrained input once and compare it with limits in its checked integer or float carrier.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn constrained_newtype_input(
         &mut self,
         name: &str,
         value: bir::Operand,
         constraints: &[NewtypePrimitiveConstraint],
+        underlying: IncanType,
         scope: bir::ScopeId,
         span: HirSourceSpan,
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
-        let underlying = IncanType::Primitive(IncanPrimitiveType::Int);
+        let float = underlying == IncanType::Primitive(IncanPrimitiveType::Float);
         let saved = self.push_assign_temp(bir::Rvalue::Use(value), underlying, scope, span, out);
-        self.validate_newtype_constraints(name, constraints, &saved, scope, span, out);
+        self.validate_newtype_constraints(name, constraints, &saved, float, scope, span, out);
         saved
     }
 
-    /// Validate explicit integer-newtype constructions outside the owning implementation; other nominal calls retain
-    /// their original operands. Canonical owner equality, not a matching spelling, authorizes the raw bypass.
+    /// Validate explicit constrained-newtype constructions outside the owning implementation; other nominal calls
+    /// retain their original operands. Canonical owner equality, not a matching spelling, authorizes the raw
+    /// bypass.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn constrain_nominal_arguments(
         &mut self,
@@ -101,14 +114,12 @@ impl BodyBuilder<'_, '_> {
         if facts.constraints.is_empty() || facts.checked_constructor.is_some() || operands.len() != 1 {
             return operands;
         }
-        if super::parameter_types::checked_semantic_type(&facts.underlying, type_info)
-            != IncanType::Primitive(IncanPrimitiveType::Int)
-        {
-            return operands;
-        }
+        let underlying = super::parameter_types::checked_semantic_type(&facts.underlying, type_info);
         operands
             .into_iter()
-            .map(|value| self.constrained_newtype_input(name, value, &facts.constraints, scope, span, out))
+            .map(|value| {
+                self.constrained_newtype_input(name, value, &facts.constraints, underlying.clone(), scope, span, out)
+            })
             .collect()
     }
 

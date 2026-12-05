@@ -1,0 +1,25 @@
+# behavior: A suffixed literal keeps its numeric carrier, including signed minima, finite f32, and f64 infinity (#3978).
+# expect-stdout:
+#   7.0
+#   inf
+#   exact literals passed
+
+def main() -> None:
+    println(7.0f64)
+    println(1e309f64)
+    assert 7f64 == 7.0
+    assert 0.0 - -7.25f64 == 7.25
+    assert -7.25f32 == 0f32 - 7.25f32
+    assert -128i8 < 127i8
+    assert -32768i16 < 32767i16
+    assert -2147483648i32 < 2147483647i32
+    assert -9223372036854775808i64 == -9223372036854775808
+    assert -170141183460469231731687303715884105728i128 < 170141183460469231731687303715884105727i128
+    assert 0isize < 1isize
+    assert 0u8 < 255u8
+    assert 0u16 < 65535u16
+    assert 0u32 < 4294967295u32
+    assert 0u64 < 18446744073709551615u64
+    assert 0u128 < 340282366920938463463374607431768211455u128
+    assert 0usize < 1usize
+    println("exact literals passed")
