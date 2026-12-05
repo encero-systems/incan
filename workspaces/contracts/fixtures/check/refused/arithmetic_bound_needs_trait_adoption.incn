@@ -1,0 +1,17 @@
+# behavior: An authored arithmetic dunder alone does not satisfy a declared Add bound (#3967)
+# expect-diagnostic: INCAN-T0001
+
+
+model Money:
+    value: int
+
+    def __add__(self, other: Money) -> Money:
+        return Money(value=self.value + other.value)
+
+
+def need[T with Add[T, T]](value: T) -> T:
+    return value + value
+
+
+def main() -> None:
+    println(need(Money(value=7)).value)

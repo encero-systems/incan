@@ -1,0 +1,112 @@
+# behavior: Declared arithmetic bounds retain the results of unbounded operations on built-in numeric carriers (#3967)
+# expect-stdout:
+
+from std.traits.ops import Add as Addition
+
+
+def add[T](value: T) -> T:
+    return value + value
+
+
+def subtract[T](value: T) -> T:
+    return value - value
+
+
+def multiply[T](value: T) -> T:
+    return value * value
+
+
+def declared_add[T with Addition[T, T]](value: T) -> T:
+    return value + value
+
+
+def declared_subtract[T with Sub[T, T]](value: T) -> T:
+    return value - value
+
+
+def declared_multiply[T with Mul[T, T]](value: T) -> T:
+    return value * value
+
+
+def unbounded_equal[T](left: T, right: T) -> bool:
+    return left == right
+
+
+def unbounded_order[T](left: T, right: T) -> bool:
+    return left < right
+
+
+def declared_equal[T with PartialEq](left: T, right: T) -> bool:
+    return left == right
+
+
+def declared_order[T with PartialOrd](left: T, right: T) -> bool:
+    return left < right
+
+
+def numeric_ops[T with (Addition[T, T], Sub[T, T], Mul[T, T], PartialEq, PartialOrd)](
+    value: T, sum: T, difference: T, product: T,
+) -> None:
+    """Check the result and parity of arithmetic and comparison on this carrier."""
+    assert unbounded_equal(add(value), sum)
+    assert declared_equal(declared_add(value), sum)
+    assert unbounded_equal(subtract(value), difference)
+    assert declared_equal(declared_subtract(value), difference)
+    assert unbounded_equal(multiply(value), product)
+    assert declared_equal(declared_multiply(value), product)
+    assert unbounded_order(value, sum)
+    assert declared_order(value, sum)
+
+
+model Money with Addition[Money, Money]:
+    value: int
+
+    def __add__(self, other: Money) -> Money:
+        return Money(value=self.value + other.value)
+
+
+def main() -> None:
+    numeric_ops(7, 14, 0, 49)
+    numeric_ops(7i8, 14i8, 0i8, 49i8)
+    numeric_ops(7i16, 14i16, 0i16, 49i16)
+    numeric_ops(7i32, 14i32, 0i32, 49i32)
+    numeric_ops(7i64, 14i64, 0i64, 49i64)
+    numeric_ops(7i128, 14i128, 0i128, 49i128)
+    numeric_ops(7isize, 14isize, 0isize, 49isize)
+    numeric_ops(7u8, 14u8, 0u8, 49u8)
+    numeric_ops(7u16, 14u16, 0u16, 49u16)
+    numeric_ops(7u32, 14u32, 0u32, 49u32)
+    numeric_ops(7u64, 14u64, 0u64, 49u64)
+    numeric_ops(7u128, 14u128, 0u128, 49u128)
+    numeric_ops(7usize, 14usize, 0usize, 49usize)
+    numeric_ops(7.0, 14.0, 0.0, 49.0)
+    numeric_ops(7.0f32, 14.0f32, 0.0f32, 49.0f32)
+    wide: f64 = 7.0
+    numeric_ops(wide, 14.0, 0.0, 49.0)
+    assert unbounded_equal(false, false)
+    assert declared_equal(false, false)
+    assert unbounded_equal("a", "a")
+    assert declared_equal("a", "a")
+    assert unbounded_order("a", "b")
+    assert declared_order("a", "b")
+    assert unbounded_equal(b"a", b"a")
+    assert declared_equal(b"a", b"a")
+    assert unbounded_equal([1, 2], [1, 2])
+    assert declared_equal([1, 2], [1, 2])
+    assert unbounded_equal({1, 2}, {2, 1})
+    assert declared_equal({1, 2}, {2, 1})
+    assert unbounded_equal({1: 2}, {1: 2})
+    assert declared_equal({1: 2}, {1: 2})
+    assert unbounded_equal(Some(1), Some(1))
+    assert declared_equal(Some(1), Some(1))
+    assert unbounded_equal((1, 2), (1, 2))
+    assert declared_equal((1, 2), (1, 2))
+    assert unbounded_order((1, 2), (2, 1))
+    assert declared_order((1, 2), (2, 1))
+    low: decimal[5, 2] = 1.25d
+    high: decimal[5, 2] = 2.50d
+    assert unbounded_equal(low, low)
+    assert declared_equal(low, low)
+    assert unbounded_order(low, high)
+    assert declared_order(low, high)
+    assert declared_add(Money(value=7)).value == 14

@@ -1,0 +1,9 @@
+# behavior: An int satisfies the declared standard Add bound (#3967)
+# expect-stdout:
+#   14
+
+def need[T with Add[T, T]](value: T) -> T:
+    return value + value
+
+def main() -> None:
+    println(need(7))

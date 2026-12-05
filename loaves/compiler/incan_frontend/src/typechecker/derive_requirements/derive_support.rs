@@ -120,8 +120,9 @@ impl TypeChecker {
             }
             ResolvedType::Generic(name, args) => {
                 if numerics::decimal_constructor_from_str(name).is_some() {
+                    // Fixed-precision decimals compare by value, including the language's partial ordering.
                     return match derive {
-                        DeriveId::PartialOrd | DeriveId::Ord | DeriveId::Default => DeriveSupport::Unknown,
+                        DeriveId::Ord | DeriveId::Default => DeriveSupport::Unknown,
                         _ => DeriveSupport::Supported,
                     };
                 }

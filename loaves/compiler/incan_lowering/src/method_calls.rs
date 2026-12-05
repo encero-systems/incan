@@ -35,6 +35,7 @@ use crate::list_methods::materialized_receiver;
 use crate::method_refusals::owner_method_refusal;
 use crate::model_values::is_json_serialize_method;
 use crate::models::model_place;
+use crate::operators::lower_numeric_operator_slot;
 use crate::owner_implementations::owner_method_implementation;
 use crate::plan_indices::table_position;
 use crate::reflection::lower_reflection;
@@ -143,6 +144,9 @@ fn special_method_route(
     if (standard_slot(target) || is_std_primitives_method(target, "traits", "callable", "__call__"))
         && lower_standard_slot(module, builder, target, arguments, destination, span)?
     {
+        return Ok(MethodRoute::Lowered);
+    }
+    if lower_numeric_operator_slot(module, builder, target, arguments, destination, span)? {
         return Ok(MethodRoute::Lowered);
     }
     let mut implementation = target.canonical.clone();
