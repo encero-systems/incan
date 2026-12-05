@@ -1,0 +1,49 @@
+# behavior: on a parameter of type `BorrowedMut[I]`, the methods that `I`'s bounds declare, with a `self` or a `mut self` receiver and from a bound with or without type arguments, are typed by the bounds (#3892)
+# expect-stdout:
+#   4
+#   4
+#   3
+#   4
+
+trait Source[T]:
+    def __next__(mut self) -> Option[T]: ...
+    def peek(self) -> Option[T]: ...
+
+
+trait Gauge:
+    def level(self) -> int: ...
+    def bump(mut self) -> int: ...
+
+
+model Countdown with Source[int], Gauge:
+    left: int
+
+    def __next__(mut self) -> Option[int]:
+        self.left -= 1
+        return Some(self.left)
+
+    def peek(self) -> Option[int]:
+        return Some(self.left)
+
+    def level(self) -> int:
+        return self.left
+
+    def bump(mut self) -> int:
+        self.left += 1
+        return self.left
+
+
+def drive[I with (Source[int], Gauge)](counter: BorrowedMut[I]) -> None:
+    println(counter.bump())
+    println(counter.level())
+    match counter.__next__():
+        Some(item) => println(item)
+        None => println("none")
+    match counter.peek():
+        Some(item) => println(item + 1)
+        None => println("none")
+
+
+def main() -> None:
+    mut counter = Countdown(left=3)
+    drive(counter)

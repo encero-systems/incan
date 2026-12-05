@@ -1,8 +1,8 @@
 //! Builtin list repetition, selected string helpers, membership probes, dict defaults, and text codecs.
 
 use super::{
-    BuiltinCollectionHelperId, CallArg, CollectionTypeId, DecodeErrorsPolicy, Expr, Literal, ResolvedType,
-    SelectedStringMethodArgumentKind, Span, Spanned, StringMethodId, SymbolKind, TypeChecker, TypeInfo,
+    BuiltinCollectionHelperId, CallArg, CollectionTypeId, DecodeErrorsPolicy, Expr, Literal, MethodCallSite,
+    ResolvedType, SelectedStringMethodArgumentKind, Span, Spanned, StringMethodId, SymbolKind, TypeChecker, TypeInfo,
     collection_helpers, collection_type_id, errors, is_str_like, list_ty, string_methods, text_codecs,
 };
 
@@ -153,6 +153,46 @@ impl TypeChecker {
             && self
                 .lookup_symbol(name)
                 .is_some_and(|sym| matches!(sym.kind, SymbolKind::Type(TypeInfo::Builtin)))
+    }
+
+    /// Type `text.__slice__(start, end)` on a `str` as `text[start:end]` is typed: two positional `int` bounds and a
+    /// `str` result (#3893).
+    ///
+    /// The call selects the primitive text slice as its builtin member when the receiver is checked, as every other
+    /// `str` method selects its own, so lowering reads the call's member and type from the check.
+    pub(super) fn check_string_slice_method_call(
+        &mut self,
+        call: &MethodCallSite<'_>,
+        arg_types: &[ResolvedType],
+    ) -> ResolvedType {
+        let callee = format!("str.{}", string_methods::as_str(StringMethodId::Slice));
+        if !call.type_args.is_empty() {
+            self.errors.push(errors::explicit_type_arg_arity(
+                callee.as_str(),
+                &[],
+                &Self::written_type_args(call.type_args),
+                Self::explicit_type_argument_span(call.type_args, call.span),
+            ));
+        }
+        self.refuse_non_positional_builtin_args(callee.as_str(), call.args);
+        if call.args.len() != 2 {
+            self.errors
+                .push(errors::builtin_arity(callee.as_str(), 2, call.args.len(), call.span));
+        }
+        for (arg, actual) in call.args.iter().zip(arg_types) {
+            if let CallArg::Positional(expr) = arg
+                && !self.types_compatible(actual, &ResolvedType::Int)
+            {
+                self.errors.push(errors::call_argument_type_mismatch(
+                    callee.as_str(),
+                    None,
+                    &self.diagnostic_type(&ResolvedType::Int),
+                    &self.diagnostic_type(actual),
+                    expr.span,
+                ));
+            }
+        }
+        ResolvedType::Str
     }
 
     /// Validate an ordinary positional call before retaining a selected string-helper identity.

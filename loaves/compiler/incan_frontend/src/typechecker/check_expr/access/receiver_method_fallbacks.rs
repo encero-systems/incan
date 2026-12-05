@@ -149,7 +149,10 @@ impl TypeChecker {
         None
     }
 
-    /// Apply bound, backend-magic and missing-method rules using the declaration already consulted for this call.
+    /// Apply bound and missing-method rules using the declaration already consulted for this call.
+    ///
+    /// A magic method name is a method name like any other: a call of one that the receiver's type does not have is
+    /// refused as a missing method (#3893).
     fn check_method_fallback(
         &mut self,
         call: &MethodCallSite<'_>,
@@ -159,17 +162,6 @@ impl TypeChecker {
     ) -> ResolvedType {
         if let Some(result) = self.resolve_bound_placeholder_method(call, base_ty, arg_types) {
             return result;
-        }
-        if let Some(id) = magic_methods::from_str(call.method)
-            && !matches!(
-                id,
-                magic_methods::MagicMethodId::ClassName
-                    | magic_methods::MagicMethodId::Fields
-                    | magic_methods::MagicMethodId::FieldValue
-                    | magic_methods::MagicMethodId::FieldItems
-            )
-        {
-            return ResolvedType::Unknown;
         }
         if matches!(base_ty, ResolvedType::Generic(..)) && declaration.is_none() {
             return ResolvedType::Unknown;
@@ -182,17 +174,19 @@ impl TypeChecker {
 
     /// Resolve a generic placeholder's declared bound before permissive fallback can erase its result type.
     ///
-    /// A borrowed placeholder retains protocol payloads such as `Iterator[T].__next__() -> Option[T]` downstream.
+    /// What a bound declares is available on every form of the receiver: the parameter itself and any shared or
+    /// mutable borrow of it, however many borrows deep, reach the bound through one rule that looks through the
+    /// borrows (#3892). The borrowed receiver is still the call's receiver, so access rules see the borrow.
     pub(super) fn resolve_bound_placeholder_method(
         &mut self,
         call: &MethodCallSite<'_>,
         base_ty: &ResolvedType,
         arg_types: &[ResolvedType],
     ) -> Option<ResolvedType> {
-        let receiver = match base_ty {
-            ResolvedType::Ref(inner) => inner.as_ref(),
-            _ => base_ty,
-        };
+        let mut receiver = base_ty;
+        while let ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) = receiver {
+            receiver = inner.as_ref();
+        }
         if !self.is_generic_placeholder_type(receiver) {
             return None;
         }
@@ -600,3 +594,7 @@ impl TypeChecker {
         Some(substitute_resolved_type(&result, &type_bindings))
     }
 }
+
+#[cfg(test)]
+#[path = "receiver_method_fallbacks_tests.rs"]
+mod tests;
