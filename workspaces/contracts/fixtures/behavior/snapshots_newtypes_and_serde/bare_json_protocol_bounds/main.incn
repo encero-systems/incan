@@ -76,6 +76,7 @@ def main() -> None:
     bare_json_protocol_bounds.main()
     json_protocol_supertraits.main()
     newtype_generic.main()
+    newtype_generic.read_projections()
     newtype_json_validation.main()
     partial_alias_derive.main()
     qualified_json_derives.main()

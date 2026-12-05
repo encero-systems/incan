@@ -4,8 +4,9 @@ use super::primitives::{lower_checked_literal, lower_checked_negative_literal};
 use super::refusals::{tuple_type_elements, unsupported_expr_label};
 use super::{
     BodyBuilder, CanonicalSymbolId, HirSourceSpan, IncanPrimitiveType, IncanType, SemanticSourceTargetKind, ast, bir,
-    checked_json, collect, hir_span, lower_unary_op, parameter_types, registry_effects,
+    collect, hir_span, lower_unary_op, parameter_types, registry_effects,
 };
+use incan_lang::lang::conventions::NEWTYPE_TUPLE_FIELD;
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_semantics_core::SymbolNamespace;
 
@@ -114,15 +115,22 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// conflict refusal, before selecting the canonical layout. They never parse a key or use later name bindings.
     /// A provider method's checked nongeneric newtype return can supply that authority without a consumer import,
     /// but its own return binding and retained layout must agree; conflicting copies or bindings deny the projection.
-    /// A checked nongeneric newtype identity also authenticates its wrapped slot before its declaring module's body
-    /// is built. Final layout validation still requires that exact owner; module ordering supplies no second identity.
-    /// A checked wrapped-slot reference carries the newtype owner's identity directly, including after a method call.
+    /// The checker's wrapped-slot selection carries the newtype declaration identity for every instantiation.
+    /// Native layout validation requires that exact owner, including when its declaration comes from another module.
     pub(super) fn lower_checked_field_projection(
         &self,
         base: &ast::Spanned<ast::Expr>,
         name: &str,
         span: ast::Span,
     ) -> bir::PlaceElem {
+        if name == NEWTYPE_TUPLE_FIELD
+            && let Some(identity) = self.type_info.resolved_identity(span).filter(|identity| {
+                identity.namespace == SymbolNamespace::OrdinaryLexical
+                    && identity.kind == SemanticSourceTargetKind::Newtype
+            })
+        {
+            return bir::PlaceElem::field(name, Some(identity.clone()));
+        }
         let ty = self
             .published_expression_type(base)
             .unwrap_or_else(|| self.resolve_ty(base.span));
@@ -137,36 +145,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         } else {
             ty
         };
-        if name == "0"
-            && matches!(ty, IncanType::Named(_))
-            && let Some(identity) = self.type_info.resolved_identity(span).filter(|identity| {
-                identity.namespace == SymbolNamespace::OrdinaryLexical
-                    && identity.kind == SemanticSourceTargetKind::Newtype
-            })
-        {
-            return bir::PlaceElem::field(name, Some(identity.clone()));
-        }
-        if name == "0"
-            && let IncanType::Generic { base: owner, args } = &ty
-            && let Some(identity) = parameter_types::retained_nominal_identity(owner, self.type_info)
-                .filter(|identity| identity.kind == SemanticSourceTargetKind::Newtype)
-        {
-            if let Some(declaration) = self.local_nominal_declarations.values().find(|declaration| {
-                declaration.canonical == *identity
-                    && declaration.template_carrier_name() == *owner
-                    && declaration.type_parameters.len() == args.len()
-                    && declaration.fields == ["0"]
-            }) && (self.type_info.body_ir_newtypes.field_owner(span, self.type_info) == Some(identity)
-                || self.newtype_implementation.as_ref() == Some(identity)
-                    && self.type_info.resolved_identity(span) == Some(identity)
-                || checked_json::has_checked_string_payload(declaration, args, self.type_info, self.module_identity))
-            {
-                return bir::PlaceElem::field(name, Some(declaration.canonical.clone()));
-            }
-            // A shared reference identity cannot replace the atomic generic payload proof.
-            return bir::PlaceElem::field(name, None);
-        }
-        if name == "0"
+        if name == NEWTYPE_TUPLE_FIELD
             && let IncanType::Named(owner) = &ty
             && let ast::Expr::MethodCall(_, _, _, _) = &base.node
             && let Some(returned) = self
@@ -177,7 +156,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             let identity = self.published_newtype_field_owner(owner, returned.as_ref()).cloned();
             return bir::PlaceElem::field(name, identity);
         }
-        if name == "0"
+        if name == NEWTYPE_TUPLE_FIELD
             && let IncanType::Named(owner) = &ty
             && let Some(identity) = parameter_types::retained_nominal_identity(owner, self.type_info)
                 .filter(|identity| identity.kind == SemanticSourceTargetKind::Newtype)
@@ -192,7 +171,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             if let Some(identity) = self.retained_native_field_identity(&ty, name) {
                 return bir::PlaceElem::field(name, Some(identity));
             }
-            if name == "0" && matches!(ty, IncanType::Generic { .. }) {
+            if name == NEWTYPE_TUPLE_FIELD && matches!(ty, IncanType::Generic { .. }) {
                 return bir::PlaceElem::field(name, None);
             }
             if let Some(identity) = self.type_info.resolved_identity(span)

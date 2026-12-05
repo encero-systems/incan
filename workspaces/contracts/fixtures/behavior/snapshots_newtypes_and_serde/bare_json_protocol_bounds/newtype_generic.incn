@@ -1,4 +1,4 @@
-# Former case newtype_generic: a generic newtype wraps any value, answers an instance method, builds through a static wrap and duplicates its payload into a tuple
+# Former case newtype_generic: a generic newtype reads the wrapped value from a construction, local, parameter, model field, list element, and its own method (#3882)
 
 """Test generic newtype without external dependencies"""
 
@@ -14,6 +14,25 @@ type Box[T] = newtype T:
 
     def duplicate(self) -> Tuple[T, T]:
         return (self.0, self.0)
+
+
+model BoxedRow:
+    pub wrapped: Box[int]
+
+
+def payload_of(wrapped: Box[int]) -> int:
+    return wrapped.0
+
+
+pub def read_projections() -> None:
+    """Read the same wrapped integer in each checked field position."""
+    b = Box[int](42)
+    assert Box[int](7).0 == 7
+    assert b.0 == 42
+    assert payload_of(b) == 42
+    assert BoxedRow(wrapped=Box[int](8)).wrapped.0 == 8
+    boxes = [Box[int](9)]
+    assert boxes[0].0 == 9
 
 
 pub def main() -> None:

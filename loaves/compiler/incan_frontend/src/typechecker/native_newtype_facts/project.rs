@@ -347,7 +347,7 @@ impl BodyFactsBuilder<'_> {
             ast::Expr::Paren(inner) => self.expression(inner)?,
             ast::Expr::Tuple(elements) => self.tuple_value(elements)?,
             ast::Expr::Index(base, index) => self.index_value(base, index)?,
-            ast::Expr::Field(base, name) if name == "0" => self.payload_value(base, span)?,
+            ast::Expr::Field(base, name) if name == "0" => self.payload_value(base)?,
             ast::Expr::Call(callee, type_args, args) => {
                 let values = self.argument_values(args)?;
                 match self.constructor_value(callee.span, span, args, &values)? {
@@ -457,8 +457,8 @@ impl BodyFactsBuilder<'_> {
         })
     }
 
-    /// Slot zero is authorized by the propagated canonical raw owner, with the same payload substitution.
-    fn payload_value(&mut self, base: &Spanned<ast::Expr>, span: Span) -> Option<NativeValue> {
+    /// Refine the checked wrapped value from the propagated raw owner's concrete storage type.
+    fn payload_value(&mut self, base: &Spanned<ast::Expr>) -> Option<NativeValue> {
         let receiver = self.expression(base)?;
         let identity = receiver.owner.as_ref()?;
         let owner = self.owners.iter().find(|owner| owner.identity == identity)?;
@@ -471,7 +471,6 @@ impl BodyFactsBuilder<'_> {
         if *name != owner.source.name {
             return None;
         }
-        self.facts.field_owners.insert(span, identity.clone());
         Some(NativeValue {
             ty: payload.clone(),
             owner: None,

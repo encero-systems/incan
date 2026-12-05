@@ -96,6 +96,14 @@ def main() -> None:
     let error = one_type_error(source, &[])?;
     assert_eq!(error.message, "Type 'Meters' has no field 'doubled'");
     assert_eq!(code_for_error(&error, DiagnosticPhase::Typecheck), "INCAN-T0001");
+
+    let source = r#"type Box[T] = newtype T
+
+def main() -> None:
+    value: str = Box[int](7).0
+"#;
+    let error = one_type_error(source, &[])?;
+    assert!(error.message.contains("expected 'str', found 'int'"), "{error:?}");
     Ok(())
 }
 

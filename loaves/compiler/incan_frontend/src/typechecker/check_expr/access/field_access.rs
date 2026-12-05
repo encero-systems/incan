@@ -92,7 +92,12 @@ impl TypeChecker {
                 return None;
             }
             TypeInfo::Newtype(nt) if field == conventions::NEWTYPE_TUPLE_FIELD => {
-                let underlying = nt.underlying.clone();
+                let underlying = match type_args {
+                    Some(arguments) => {
+                        substitute_resolved_type(&nt.underlying, &type_param_subst_map(&nt.type_params, arguments))
+                    }
+                    None => nt.underlying.clone(),
+                };
                 // The wrapped slot belongs to the newtype's declaration, including one a library returned without
                 // the consumer importing it. A checked carrier key retains that same owner even though it is not a
                 // source symbol-table binding.
