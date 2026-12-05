@@ -15,80 +15,11 @@ impl<'a> Parser<'a> {
                 let span = Span::new(expr.span.start, self.tokens[self.pos - 1].span.end);
                 expr = Spanned::new(Expr::Try(Box::new(expr)), span);
             } else if self.match_token(&TokenKind::Punctuation(PunctuationId::Dot)) {
-                // Check for tuple index access (.0, .1, etc) vs field/method access
-                if let TokenKind::Int(il) = &self.peek().kind {
-                    // Tuple index access: expr.0, expr.1
-                    let idx = il.value;
-                    self.advance();
-                    let span = Span::new(expr.span.start, self.tokens[self.pos - 1].span.end);
-                    // Use the index as a string field name
-                    expr = Spanned::new(Expr::Field(Box::new(expr), idx.to_string()), span);
-                } else {
-                    // Allow keywords like "None" as field/variant names
-                    let name = self.identifier_or_any_keyword()?;
-                    let type_args = self.call_site_type_args()?;
-                    if !type_args.is_empty() && !self.match_token(&TokenKind::Punctuation(PunctuationId::LParen)) {
-                        return Err(errors::expected_token_message(
-                            "Expected '(' after explicit method type arguments",
-                            &format!("{:?}", self.peek().kind),
-                            self.peek().span,
-                        ));
-                    }
-                    if (type_args.is_empty() && self.match_token(&TokenKind::Punctuation(PunctuationId::LParen)))
-                        || !type_args.is_empty()
-                    {
-                        let args = self.call_args_for(Some(name.clone()))?;
-                        self.expect(
-                            &TokenKind::Punctuation(PunctuationId::RParen),
-                            "Expected ')' after arguments",
-                        )?;
-                        let span = Span::new(expr.span.start, self.tokens[self.pos - 1].span.end);
-                        expr = Spanned::new(Expr::MethodCall(Box::new(expr), name, type_args, args), span);
-                    } else {
-                        let span = Span::new(expr.span.start, self.tokens[self.pos - 1].span.end);
-                        expr = Spanned::new(Expr::Field(Box::new(expr), name), span);
-                    }
-                }
-            } else if self.check(&TokenKind::Punctuation(PunctuationId::LBracket)) {
-                if matches!(expr.node, Expr::Ident(_) | Expr::Field(_, _)) {
-                    let type_args = self.call_site_type_args()?;
-                    if !type_args.is_empty() {
-                        self.expect(
-                            &TokenKind::Punctuation(PunctuationId::LParen),
-                            "Expected '(' after explicit function type arguments",
-                        )?;
-                        let args = self.call_args_for(self.call_argument_target(&expr))?;
-                        self.expect(
-                            &TokenKind::Punctuation(PunctuationId::RParen),
-                            "Expected ')' after arguments",
-                        )?;
-                        let span = Span::new(expr.span.start, self.tokens[self.pos - 1].span.end);
-                        expr = Spanned::new(Expr::Call(Box::new(expr), type_args, args), span);
-                        continue;
-                    }
-                }
-
-                self.expect(
-                    &TokenKind::Punctuation(PunctuationId::LBracket),
-                    "Expected '[' before index/slice",
-                )?;
-                // Check for slice syntax: [start:end] or [start:end:step]
-                let result = self.index_or_slice()?;
-                self.expect(
-                    &TokenKind::Punctuation(PunctuationId::RBracket),
-                    "Expected ']' after index/slice",
-                )?;
-                let span = Span::new(expr.span.start, self.tokens[self.pos - 1].span.end);
-                expr = match result {
-                    IndexOrSlice::Index(index) => Spanned::new(Expr::Index(Box::new(expr), Box::new(index)), span),
-                    IndexOrSlice::Slice(slice) => Spanned::new(Expr::Slice(Box::new(expr), slice), span),
-                };
+                expr = self.postfix_member(expr)?;
+            } else if self.check_punct(PunctuationId::LBracket) {
+                expr = self.postfix_brackets(expr)?;
             } else if self.match_token(&TokenKind::Punctuation(PunctuationId::LParen)) {
-                let args = self.call_args_for(self.call_argument_target(&expr))?;
-                self.expect(
-                    &TokenKind::Punctuation(PunctuationId::RParen),
-                    "Expected ')' after arguments",
-                )?;
+                let args = self.postfix_arguments(self.call_argument_target(&expr))?;
                 let span = Span::new(expr.span.start, self.tokens[self.pos - 1].span.end);
                 expr = if let Expr::Ident(name) = &expr.node {
                     if let Some(active) = self.active_scoped_symbol_descriptor(name, span)? {
@@ -120,6 +51,116 @@ impl<'a> Parser<'a> {
         }
 
         Ok(expr)
+    }
+
+    /// Parse a written member and its optional ordinary argument list. A following bracket belongs to postfix parsing.
+    fn postfix_member(&mut self, receiver: Spanned<Expr>) -> Result<Spanned<Expr>, CompileError> {
+        if let TokenKind::Int(index) = &self.peek().kind {
+            let field = index.value.to_string();
+            self.advance();
+            let span = Span::new(receiver.span.start, self.tokens[self.pos - 1].span.end);
+            return Ok(Spanned::new(Expr::Field(Box::new(receiver), field), span));
+        }
+        let name = self.identifier_or_any_keyword()?;
+        let args = if self.match_punct(PunctuationId::LParen) {
+            Some(self.postfix_arguments(Some(name.clone()))?)
+        } else {
+            None
+        };
+        let span = Span::new(receiver.span.start, self.tokens[self.pos - 1].span.end);
+        let node = match args {
+            Some(args) => Expr::MethodCall(Box::new(receiver), name, Vec::new(), args),
+            None => Expr::Field(Box::new(receiver), name),
+        };
+        Ok(Spanned::new(node, span))
+    }
+
+    /// Parse the arguments and closing parenthesis of a postfix call after consuming its opening parenthesis.
+    fn postfix_arguments(&mut self, target: Option<String>) -> Result<Vec<CallArg>, CompileError> {
+        let args = self.call_args_for(target)?;
+        self.expect(
+            &TokenKind::Punctuation(PunctuationId::RParen),
+            "Expected ')' after arguments",
+        )?;
+        Ok(args)
+    }
+
+    /// Keep both complete readings of brackets before a declaration-shaped call head. Other subscripts retain their
+    /// ordinary expression form, including subscripts on computed values and the first subscript of a chain.
+    fn postfix_brackets(&mut self, base: Spanned<Expr>) -> Result<Spanned<Expr>, CompileError> {
+        if !matches!(base.node, Expr::Ident(_) | Expr::Field(_, _)) {
+            return self.postfix_subscript(base);
+        }
+        let Some(close) = self.call_site_bracket_end() else {
+            return self.postfix_subscript(base);
+        };
+        let opening = self.pos;
+        let types = self.parse_call_site_type_args();
+        self.pos = opening;
+        let errors = self.errors.len();
+        let warnings = self.warnings.len();
+        let claims = self.claimed_embedded_fragment_spans.len();
+        let blank_lines = self.pending_dedent_blank_lines;
+        let value = self.parse_subscript();
+        let subscript = match value {
+            Ok(value) if self.pos == close + 1 => Some(value),
+            _ => {
+                self.errors.truncate(errors);
+                self.warnings.truncate(warnings);
+                self.claimed_embedded_fragment_spans.truncate(claims);
+                self.pending_dedent_blank_lines = blank_lines;
+                self.pos = close + 1;
+                None
+            }
+        };
+        let type_args = match types {
+            Ok(types) => types,
+            Err(error) if subscript.is_none() => return Err(error),
+            Err(_) => Vec::new(),
+        };
+        self.advance(); // the opening parenthesis already established by the bracket lookahead
+        let args = self.postfix_arguments(self.call_argument_target(&base))?;
+        let span = Span::new(base.span.start, self.tokens[self.pos - 1].span.end);
+        let node = if let Some((subscript, end)) = subscript {
+            let subscript = Self::spanned_subscript(base, subscript, end);
+            let callee_span = subscript.span;
+            let callee = Spanned::new(Expr::BracketCallee(Box::new(subscript)), callee_span);
+            Expr::Call(Box::new(callee), type_args, args)
+        } else {
+            match base.node {
+                Expr::Field(receiver, name) => Expr::MethodCall(receiver, name, type_args, args),
+                _ if type_args.is_empty() => return Err(errors::empty_index_not_allowed(self.tokens[opening].span)),
+                _ => Expr::Call(Box::new(base), type_args, args),
+            }
+        };
+        Ok(Spanned::new(node, span))
+    }
+
+    /// Parse an ordinary index or slice and give it the span from the base through the closing bracket.
+    fn postfix_subscript(&mut self, base: Spanned<Expr>) -> Result<Spanned<Expr>, CompileError> {
+        let (subscript, end) = self.parse_subscript()?;
+        Ok(Self::spanned_subscript(base, subscript, end))
+    }
+
+    /// Parse a subscript body with its bracket delimiters, leaving the following postfix token untouched.
+    fn parse_subscript(&mut self) -> Result<(IndexOrSlice, usize), CompileError> {
+        self.advance(); // opening bracket
+        let subscript = self.index_or_slice()?;
+        self.expect(
+            &TokenKind::Punctuation(PunctuationId::RBracket),
+            "Expected ']' after index/slice",
+        )?;
+        Ok((subscript, self.tokens[self.pos - 1].span.end))
+    }
+
+    /// Build the same subscript node for a standalone read and a potential indexed callee.
+    fn spanned_subscript(base: Spanned<Expr>, subscript: IndexOrSlice, end: usize) -> Spanned<Expr> {
+        let span = Span::new(base.span.start, end);
+        let node = match subscript {
+            IndexOrSlice::Index(index) => Expr::Index(Box::new(base), Box::new(index)),
+            IndexOrSlice::Slice(slice) => Expr::Slice(Box::new(base), slice),
+        };
+        Spanned::new(node, span)
     }
 
     /// Consume the layout prefix for an indented fluent method/field continuation.
@@ -204,39 +245,40 @@ impl<'a> Parser<'a> {
     /// This is intentionally conservative: we only treat brackets as call-site type args when the matching `]` is
     /// followed immediately by `(`.
     pub(super) fn call_site_type_args(&mut self) -> Result<Vec<Spanned<Type>>, CompileError> {
-        if !self.check(&TokenKind::Punctuation(PunctuationId::LBracket)) {
+        if self.call_site_bracket_end().is_none() {
             return Ok(Vec::new());
         }
+        self.parse_call_site_type_args()
+    }
 
-        // Cheap lookahead: only attempt type parsing when the matching `]` is followed by `(`.
-        // This prevents speculative type parsing from consuming ordinary index expressions like `arr[0]`.
-        let mut depth: isize = 0;
-        let mut i = self.pos;
-        let mut closing: Option<usize> = None;
-        while i < self.tokens.len() {
-            match self.tokens[i].kind {
+    /// Find the matching bracket only when the next token starts a call.
+    fn call_site_bracket_end(&self) -> Option<usize> {
+        if !self.check_punct(PunctuationId::LBracket) {
+            return None;
+        }
+        let mut depth = 0usize;
+        for (index, token) in self.tokens.iter().enumerate().skip(self.pos) {
+            match token.kind {
                 TokenKind::Punctuation(PunctuationId::LBracket) => depth += 1,
                 TokenKind::Punctuation(PunctuationId::RBracket) => {
                     depth -= 1;
                     if depth == 0 {
-                        closing = Some(i);
-                        break;
+                        return self
+                            .tokens
+                            .get(index + 1)
+                            .filter(|next| next.kind == TokenKind::Punctuation(PunctuationId::LParen))
+                            .map(|_| index);
                     }
                 }
                 TokenKind::Eof => break,
                 _ => {}
             }
-            i += 1;
         }
-        let Some(close_idx) = closing else {
-            return Ok(Vec::new());
-        };
-        let next_idx = close_idx + 1;
-        if next_idx >= self.tokens.len() || self.tokens[next_idx].kind != TokenKind::Punctuation(PunctuationId::LParen)
-        {
-            return Ok(Vec::new());
-        }
+        None
+    }
 
+    /// Read one explicit type-argument list after lookahead has established its bracket bounds.
+    fn parse_call_site_type_args(&mut self) -> Result<Vec<Spanned<Type>>, CompileError> {
         self.advance(); // consume `[`
         let mut args = Vec::new();
         if !self.check(&TokenKind::Punctuation(PunctuationId::RBracket)) {
@@ -250,8 +292,8 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        self.expect(
-            &TokenKind::Punctuation(PunctuationId::RBracket),
+        self.expect_punct(
+            PunctuationId::RBracket,
             "Expected ']' after explicit call type arguments",
         )?;
         Ok(args)

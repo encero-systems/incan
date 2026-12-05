@@ -385,7 +385,7 @@ impl<'analysis> CodegraphBuilder<'analysis> {
                 self.collect_expr(module, module_id, owner_id, left, degraded);
                 self.collect_expr(module, module_id, owner_id, right, degraded);
             }
-            Expr::Unary(_, value) | Expr::Try(value) | Expr::Paren(value) => {
+            Expr::Unary(_, value) | Expr::Try(value) | Expr::Paren(value) | Expr::BracketCallee(value) => {
                 self.collect_expr(module, module_id, owner_id, value, degraded);
             }
             Expr::Call(..) | Expr::MethodCall(..) | Expr::Constructor(..) => {
@@ -491,6 +491,28 @@ impl<'analysis> CodegraphBuilder<'analysis> {
         } = context;
         match &expr.node {
             Expr::Call(callee, type_args, args) => {
+                let (callee, type_count) = if let Some((subscript, head)) = callee.bracket_callee() {
+                    match self.checked_bracket_read(module, subscript.span) {
+                        Some(true) => (subscript, 0),
+                        Some(false) if !type_args.is_empty() => {
+                            if let Expr::Field(receiver, method) = &head.node {
+                                self.collect_method_expression(
+                                    context,
+                                    receiver,
+                                    method,
+                                    type_args.len(),
+                                    args,
+                                    expr.span,
+                                );
+                                return;
+                            }
+                            (head, type_args.len())
+                        }
+                        _ => (callee.as_ref(), 0),
+                    }
+                } else {
+                    (callee.as_ref(), type_args.len())
+                };
                 self.push_call(
                     module,
                     module_id,
@@ -498,7 +520,7 @@ impl<'analysis> CodegraphBuilder<'analysis> {
                     &expr_label(&callee.node),
                     "function",
                     args.len(),
-                    type_args.len(),
+                    type_count,
                     expr.span,
                     codegraph_callee_identity_span(callee),
                     degraded,
@@ -509,33 +531,7 @@ impl<'analysis> CodegraphBuilder<'analysis> {
                 }
             }
             Expr::MethodCall(receiver, method, type_args, args) => {
-                // Imported module and declared type calls retain their qualified label rather than collapsing
-                // onto an unrelated same-name local method.
-                let qualified;
-                let callee_label = if Self::receiver_names_an_imported_module(module, receiver)
-                    || Self::receiver_names_a_declared_type(module, receiver)
-                {
-                    qualified = format!("{}.{method}", expr_label(&receiver.node));
-                    qualified.as_str()
-                } else {
-                    method.as_str()
-                };
-                self.push_call(
-                    module,
-                    module_id,
-                    owner_id,
-                    callee_label,
-                    "method",
-                    args.len(),
-                    type_args.len(),
-                    expr.span,
-                    expr.span,
-                    degraded,
-                );
-                self.collect_expr(module, module_id, owner_id, receiver, degraded);
-                for arg in args {
-                    self.collect_call_arg(module, module_id, owner_id, arg, degraded);
-                }
+                self.collect_method_expression(context, receiver, method, type_args.len(), args, expr.span);
             }
             Expr::Constructor(name, args) => {
                 self.push_call(
@@ -555,6 +551,57 @@ impl<'analysis> CodegraphBuilder<'analysis> {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Read the ordinary checked subscript fact without assuming that authored brackets are runtime operands.
+    fn checked_bracket_read(&self, module: &ParsedModule, span: Span) -> Option<bool> {
+        let checked = self.semantic_snapshots_by_path.get(&module.file_path)?;
+        let owner = incan_semantics_core::module_identity_for_path(&module.path_segments);
+        let subject = incan_semantics_core::CompilerNodeId::expression_at(&owner, span);
+        Some(checked.facts.type_facts_for(&subject).next().is_some())
+    }
+
+    /// Record a member invocation with the receiver and arguments selected by the checked call.
+    fn collect_method_expression(
+        &mut self,
+        context: ExpressionRecordContext<'_>,
+        receiver: &Spanned<Expr>,
+        method: &str,
+        type_count: usize,
+        args: &[CallArg],
+        span: Span,
+    ) {
+        let ExpressionRecordContext {
+            module,
+            module_id,
+            owner_id,
+            degraded,
+        } = context;
+        let qualified;
+        let callee_label = if Self::receiver_names_an_imported_module(module, receiver)
+            || Self::receiver_names_a_declared_type(module, receiver)
+        {
+            qualified = format!("{}.{method}", expr_label(&receiver.node));
+            qualified.as_str()
+        } else {
+            method
+        };
+        self.push_call(
+            module,
+            module_id,
+            owner_id,
+            callee_label,
+            "method",
+            args.len(),
+            type_count,
+            span,
+            span,
+            degraded,
+        );
+        self.collect_expr(module, module_id, owner_id, receiver, degraded);
+        for arg in args {
+            self.collect_call_arg(module, module_id, owner_id, arg, degraded);
         }
     }
 

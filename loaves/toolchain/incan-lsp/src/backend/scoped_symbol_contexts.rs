@@ -352,6 +352,7 @@ pub(super) fn scoped_symbol_context_in_expr(expr: &Spanned<Expr>, offset: usize,
         | Expr::Slice(inner, _)
         | Expr::Try(inner)
         | Expr::Paren(inner)
+        | Expr::BracketCallee(inner)
         | Expr::Yield(Some(inner)) => scoped_symbol_context_in_expr(inner, offset, context),
         Expr::Match(scrutinee, arms) => {
             scoped_symbol_context_in_expr(scrutinee, offset, context);

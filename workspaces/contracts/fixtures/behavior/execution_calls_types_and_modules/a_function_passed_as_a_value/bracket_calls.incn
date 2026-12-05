@@ -1,0 +1,66 @@
+"""Call indexed values and declarations that share the same bracket spelling."""
+
+import held_function_provider as provider
+
+type slot_type = int
+
+
+def three() -> int:
+    return 3
+
+
+def add_one(value: int) -> int:
+    return value + 1
+
+
+def slot() -> int:
+    println("slot")
+    return 0
+
+
+def argument() -> int:
+    println("argument")
+    return 3
+
+
+def table() -> list[(int) -> int]:
+    println("table")
+    return [add_one]
+
+
+model Operations:
+    handlers: list[(int) -> int]
+
+    def pick[T](self, value: T) -> T:
+        return value
+
+    def apply(self, value: int) -> int:
+        return self.handlers[0](value) + self.pick[int](value)
+
+
+def operations() -> Operations:
+    println("operations")
+    return Operations(handlers=[add_one])
+
+
+pub def main() -> None:
+    fs: list[() -> int] = [three]
+    position = 0
+    println(fs[0]())
+    println(fs[position]())
+    println(fs[1 - 1]())
+    println(fs[:1][0]())
+    println((fs[0])())
+    println(table()[slot()](argument()))
+    by_name: dict[str, () -> int] = {"first": three}
+    println(by_name["first"]())
+    pair = (three, three)
+    println(pair[0]())
+    nested: list[list[() -> int]] = [fs]
+    println(nested[0][0]())
+    println(operations().handlers[slot()](argument()))
+    println(Operations(handlers=[add_one]).apply(3))
+    println(provider.HANDLERS[0]())
+    println(provider.select[slot_type](3))
+    let three: list[() -> int] = [provider.three]
+    println(three[0]())

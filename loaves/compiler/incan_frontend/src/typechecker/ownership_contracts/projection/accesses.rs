@@ -12,6 +12,7 @@ use crate::ast::{
     MatchBody, Spanned, Statement, TupleUnpackStmt,
 };
 use crate::typechecker::ownership_contracts::CallableSource;
+use crate::typechecker::type_info::CheckedCallTarget;
 
 impl CheckedInputBody<'_> {
     /// Every stored source read and write must exist with its canonical place, access kind and loan route. The
@@ -442,7 +443,14 @@ impl SourceAccesses<'_, '_> {
             Expr::MethodCall(receiver, _, _, arguments) => {
                 self.method_access(expression, receiver, arguments, consume)?
             }
-            Expr::Call(callee, _, arguments) => self.call_access(expression, callee, arguments)?,
+            Expr::Call(callee, _, arguments) => match self.proof.facts.checked_call_target(callee) {
+                CheckedCallTarget::Direct(callee) | CheckedCallTarget::Indexed(callee) => {
+                    self.call_access(expression, callee, arguments)?
+                }
+                CheckedCallTarget::Method(receiver, _) => {
+                    self.method_access(expression, receiver, arguments, consume)?
+                }
+            },
             // `await` suspends on its call, which is evaluated as written.
             Expr::Surface(surface) if super::super::builtins::awaited(surface).is_some() => {
                 if let Some(awaited) = super::super::builtins::awaited(surface) {
@@ -975,7 +983,7 @@ impl SourceAccesses<'_, '_> {
         if closure.local != *root {
             return Err("source closure binding differs from its checked local");
         }
-        let free = crate::body_ir::free_vars::free_vars_in_closure_body(params, body);
+        let free = crate::body_ir::free_vars::free_vars_in_closure_body(params, body, Some(self.proof.facts));
         if closure
             .captures
             .iter()

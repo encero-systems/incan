@@ -117,7 +117,7 @@ impl<'a> Parser<'a> {
                 self.shift_spanned_expr(left, offset);
                 self.shift_spanned_expr(right, offset);
             }
-            Expr::Unary(_, operand) | Expr::Try(operand) | Expr::Paren(operand) => {
+            Expr::Unary(_, operand) | Expr::Try(operand) | Expr::Paren(operand) | Expr::BracketCallee(operand) => {
                 self.shift_spanned_expr(operand, offset);
             }
             Expr::Call(callee, _type_args, args) => {

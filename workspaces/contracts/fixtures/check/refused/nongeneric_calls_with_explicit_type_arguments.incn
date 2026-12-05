@@ -1,4 +1,4 @@
-# behavior: builtin and source methods and free functions that declare no type parameters refuse an explicit type-argument list (#2716)
+# behavior: builtin and source methods and free functions that declare no type parameters refuse an explicit type-argument list (#2716, #3880)
 # expect-diagnostic: INCAN-T0129
 
 class Label:
@@ -14,3 +14,4 @@ def main() -> None:
     println("hello".upper[int]())
     println(Label().text[str]())
     println(plain[bool]())
+    println(plain[1 + 1]())

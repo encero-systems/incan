@@ -33,6 +33,9 @@ pub enum Expr {
     Unary(UnaryOp, Box<Spanned<Expr>>),
     /// Function/method call: `f(a, b)` or `f[T](a, b)`
     Call(Box<Spanned<Expr>>, Vec<Spanned<Type>>, Vec<CallArg>),
+    /// The callee of an authored bracket call. The payload is the written index or slice expression.
+    /// The containing `Call` also carries the type arguments when the brackets admit that reading.
+    BracketCallee(Box<Spanned<Expr>>),
     /// Index: `x[i]`
     Index(Box<Spanned<Expr>>, Box<Spanned<Expr>>),
     /// Slice: `x[start:end]` or `x[start:end:step]`
@@ -95,6 +98,17 @@ pub enum Expr {
 }
 
 impl Spanned<Expr> {
+    /// Borrow the authored subscript and its base for a call whose brackets can denote type arguments.
+    pub fn bracket_callee(&self) -> Option<(&Spanned<Expr>, &Spanned<Expr>)> {
+        let Expr::BracketCallee(subscript) = &self.node else {
+            return None;
+        };
+        match &subscript.node {
+            Expr::Index(base, _) | Expr::Slice(base, _) => Some((subscript, base)),
+            _ => None,
+        }
+    }
+
     /// Return whether this expression is built only from literals, parentheses, prefix operators and empty builtin
     /// collection constructors, such as `None`, `-1`, `[]`, `[None]`, `{}`, `(None)` or `list()`.
     ///
