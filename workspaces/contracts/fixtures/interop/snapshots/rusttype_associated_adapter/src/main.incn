@@ -1,0 +1,27 @@
+# behavior: an explicit rusttype adapter call reaches its checked Rust associated function and retains both Result branches (#3965)
+# expect-stdout:
+#   parsed
+#   invalid
+
+from rust::semver import Error as SemverError, Version
+
+
+type ParsedVersion = rusttype Version:
+    interop:
+        from str try ParsedVersion.parse
+
+    def parse(raw: str) -> Result[ParsedVersion, SemverError]:
+        pass
+
+
+def show_parse(raw: str) -> None:
+    """Report the selected native parser's result."""
+    match ParsedVersion.parse(raw):
+        Ok(_) => println("parsed")
+        Err(_) => println("invalid")
+
+
+def main() -> None:
+    """Call the associated adapter with valid and invalid input."""
+    show_parse("1.2.3")
+    show_parse("invalid")

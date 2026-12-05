@@ -1,0 +1,9 @@
+[project]
+name = "rusttype_associated_adapter"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+semver = { loaf = "crates-io/semver", version = "1.0.27" }
