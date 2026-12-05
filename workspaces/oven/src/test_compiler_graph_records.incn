@@ -669,6 +669,18 @@ pub def test_editable_dependency_signatures_use_the_captured_projection() -> Res
     )?
     assert value.key.origin == "provider" and value.key.facet == "value"
     assert fault.key.origin == "provider" and fault.key.facet == "enum:CodecFault"
+    original = (
+        "pub class Parent:\n    pub value: int = 7\n"
+        + "    pub def read(self) -> str:\n        return \"(\"\n"
+        + "    pub property number -> int:\n        return self.value\n"
+    )
+    before = project_source("provider", "lib", original)?
+    body_edit = original.replace("return \"(\"", "return \")\"").replace("return self.value", "return 1234567")
+    after = project_source("provider", "lib", body_edit)?
+    changed = project_source("provider", "lib", original.replace("property number -> int", "property number -> str"))?
+    assert signature_record(before.owners[0]).digest() == signature_record(after.owners[0]).digest()
+    assert signature_record(before.owners[0]).digest() != signature_record(changed.owners[0]).digest()
+    assert before.owners[0].digest() != after.owners[0].digest()
     return Ok(None)
 
 
