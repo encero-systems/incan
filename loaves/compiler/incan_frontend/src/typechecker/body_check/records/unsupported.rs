@@ -92,6 +92,7 @@ pub(super) fn call_artifacts(value: &CallArtifacts) -> Result<(), NodeBindingErr
         body_ir_factory_result_conflicts: _,
         body_ir_factory_owner_types: _,
         body_ir_constructor_types: _,
+        body_ir_generic_newtype_constructors: _,
         body_ir_call_result_types: _,
         body_ir_native_codec_members: _,
         inferred_constructor_types: _,

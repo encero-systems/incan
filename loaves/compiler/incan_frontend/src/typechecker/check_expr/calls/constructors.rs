@@ -1,6 +1,6 @@
 //! Constructor-style call validation for models, classes, enums, and surface constructors.
 
-use super::{TypeChecker, generic_bounds};
+use super::{ResolvedCallSite, TypeChecker, generic_bounds};
 use crate::ast::{CallArg, Expr, Literal, ParamKind, Span, Spanned, Type};
 use crate::diagnostics::errors::{self, TypeArgumentOrigin};
 use crate::resolved_type_subst::{substitute_resolved_type, type_param_subst_map_call_site};

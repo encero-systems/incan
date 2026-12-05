@@ -7,37 +7,6 @@ use super::{
 };
 
 impl TypeChecker {
-    /// Retain a checked newtype payload's nominal arguments, permitting only parameters owned by the active frame.
-    /// Concrete calls become closed carriers; a declaration's own parameter remains explicit for later specialization.
-    pub(super) fn retain_body_ir_newtype_payload(
-        &mut self,
-        name: &str,
-        declaration: &crate::symbols::NewtypeInfo,
-        value: &Spanned<Expr>,
-        bindings: &std::collections::HashMap<String, ResolvedType>,
-        span: Span,
-    ) {
-        let parameters = &declaration.type_params;
-        let mut bindings = bindings.clone();
-        if let Some(actual) = self.body_ir_checked_value_type(value.span) {
-            let expected = self.rust_inference_type(&declaration.underlying, parameters);
-            let actual = self.rust_inference_type(actual, &self.native_call_type_parameters());
-            self.infer_type_param_bindings(&expected, &actual, &mut bindings);
-        }
-        if parameters.is_empty()
-            || parameters.iter().any(|parameter| {
-                bindings
-                    .get(parameter)
-                    .is_none_or(|ty| !Self::is_settled_type_argument(ty) && self.active_type_param_name(ty).is_none())
-            })
-        {
-            return;
-        }
-        self.refuse_unsatisfied_nominal_type_arguments(name, &bindings, TypeArgumentOrigin::Inferred, &[], span);
-        let carrier = self.constructor_result_type_with_bindings(name, &bindings);
-        self.type_info.calls.body_ir_constructor_types.insert(span, carrier);
-    }
-
     /// Retain an executable constructor binding without changing contextual types or legacy call facts.
     ///
     /// The constructor's original fields identify its own binders, whereas contextual checking can replace them

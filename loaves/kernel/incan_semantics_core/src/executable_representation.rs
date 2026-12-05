@@ -31,7 +31,9 @@ pub use namespace_codec::{
     decode_namespace_module, encode_namespace_module, executable_owner_scopes, executable_scope_directory,
 };
 use surface_build::malformed;
-pub use surface_build::{LinkedLayoutProducer, PreparedSurface, build_surface, prepare_surface};
+pub use surface_build::{
+    LinkedLayoutProducer, PreparedSurface, SurfaceFragments, build_surface, prepare_surface, prepare_surface_fragments,
+};
 
 use crate::CanonicalSymbolId;
 use crate::CompilerNodeId;

@@ -1,0 +1,9 @@
+# behavior: Reading a generic newtype's wrapped value yields its instantiated payload (#3882)
+# expect-stdout:
+#   1
+
+type Box[T] = newtype T
+
+
+def main() -> None:
+    println(Box[int](1).0)

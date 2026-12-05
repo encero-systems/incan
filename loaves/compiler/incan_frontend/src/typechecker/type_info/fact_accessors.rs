@@ -559,6 +559,7 @@ impl TypeCheckInfo {
             callable_params: self.calls.call_site_callable_params.remove(&key),
             monomorph_type_args: self.calls.call_site_monomorph_type_args.remove(&key),
             body_ir_constructor_type: self.calls.body_ir_constructor_types.remove(&key),
+            body_ir_generic_newtype_constructor: self.calls.body_ir_generic_newtype_constructors.remove(&key),
             body_ir_call_type_arguments: self.calls.body_ir_call_type_arguments.remove(&key),
             body_ir_call_result_type: self.calls.body_ir_call_result_types.remove(&key),
             body_ir_factory_owner_type: self.calls.body_ir_factory_owner_types.remove(&key),
@@ -580,6 +581,7 @@ impl TypeCheckInfo {
         self.calls.body_ir_reexport_calls.remove(&key);
         self.calls.body_ir_string_slice_members.remove(&key);
         self.calls.body_ir_constructor_types.remove(&key);
+        self.calls.body_ir_generic_newtype_constructors.remove(&key);
         self.calls.body_ir_call_type_arguments.remove(&key);
         self.calls.body_ir_call_result_types.remove(&key);
         self.calls.body_ir_factory_owner_types.remove(&key);
@@ -654,6 +656,11 @@ impl TypeCheckInfo {
             &mut self.calls.body_ir_constructor_types,
             key,
             facts.body_ir_constructor_type,
+        );
+        put(
+            &mut self.calls.body_ir_generic_newtype_constructors,
+            key,
+            facts.body_ir_generic_newtype_constructor,
         );
         put(
             &mut self.calls.body_ir_call_type_arguments,

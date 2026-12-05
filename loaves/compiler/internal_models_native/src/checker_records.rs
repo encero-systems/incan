@@ -23,7 +23,7 @@ use internal_models_bindings::{
 use sha2::{Digest, Sha256};
 
 pub const CHECKER_SCHEMA: &str = "incan.checker-fields/11";
-pub const CHECKER_PROFILE: &str = "incan.checker-free-functions/21";
+pub const CHECKER_PROFILE: &str = "incan.checker-free-functions/22";
 pub(crate) const MAX_FIELDS: usize = 4096;
 const CHECKER_SELECTOR: &[u8] = b"checkr\x00";
 const GRAPH_BODY_SELECTOR: &[u8] = b"grbody\x00";
