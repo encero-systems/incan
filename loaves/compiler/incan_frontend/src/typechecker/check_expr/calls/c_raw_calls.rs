@@ -484,18 +484,7 @@ impl TypeChecker {
                 slot.constructor_span.start,
                 slot.constructor_span.end,
             );
-            self.record_expr_type(slot.constructor_span, ResolvedType::Named(slot_identity.clone()));
-            self.type_info
-                .expressions
-                .body_ir_expr_types
-                .insert(slot.constructor_span, ResolvedType::Named(slot_identity.clone()));
-            self.record_expr_type(expr.span, ResolvedType::Named(slot_identity.clone()));
-            if let Some(symbol_id) = self.symbols.lookup(local_name)
-                && let Some(symbol) = self.symbols.get_mut(symbol_id)
-                && let SymbolKind::Variable(variable) = &mut symbol.kind
-            {
-                variable.ty = ResolvedType::Named(slot_identity.clone());
-            }
+            self.record_checked_c_output_slot_type(local_name, slot.constructor_span, expr.span, &slot_identity);
             if let Some(pending) = self.pending_c_abi_output_slots.get_mut(local_name) {
                 pending.bound = true;
             }
@@ -521,6 +510,26 @@ impl TypeChecker {
             slots_by_parameter.insert(parameter.name.clone(), slot_identity);
         }
         slots_by_parameter
+    }
+
+    /// Publish the raw call's checked slot type on the constructor, this read, and the original local declaration.
+    /// The final check and checked-body consumers read the same declaration fact after the lexical scope closes.
+    fn record_checked_c_output_slot_type(&mut self, local_name: &str, constructor: Span, read: Span, identity: &str) {
+        let ty = ResolvedType::Named(identity.to_owned());
+        self.record_expr_type(constructor, ty.clone());
+        self.type_info
+            .expressions
+            .body_ir_expr_types
+            .insert(constructor, ty.clone());
+        self.record_expr_type(read, ty.clone());
+        if let Some(symbol_id) = self.symbols.lookup(local_name)
+            && let Some(symbol) = self.symbols.get_mut(symbol_id)
+            && let SymbolKind::Variable(variable) = &mut symbol.kind
+        {
+            let binding_span = symbol.span;
+            variable.ty = ty;
+            self.record_write_target_identity(binding_span, local_name);
+        }
     }
 
     /// Require an unbound local slot with the parameter's mode before duplicate and value-contract checks.

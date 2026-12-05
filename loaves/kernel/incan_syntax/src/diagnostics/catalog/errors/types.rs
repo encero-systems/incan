@@ -59,6 +59,7 @@ pub use fields_and_aliases::{
     rusttype_foreign_trait_impl_orphan, rusttype_forwarding_generic_trait_blocked,
     rusttype_forwarding_requires_metadata, rusttype_forwarding_trait_not_implemented, rusttype_requires_rust_backing,
 };
+pub use mismatches_and_functions::module_used_as_value;
 pub use mismatches_and_functions::{
     assignment_type_mismatch, async_call_without_await, async_fixture_invalid_yield_shape,
     async_fixture_requires_yield, async_fixture_yield_requires_value, await_outside_async,
@@ -73,6 +74,7 @@ pub use mismatches_and_functions::{
     type_mismatch, type_name_used_as_value, type_token_operation_not_supported, unknown_derive, value_not_callable,
     yield_outside_generator,
 };
+pub use mismatches_and_functions::{binding_without_type, expression_without_type};
 pub use mutability::{
     MutArgumentPlace, MutParameterChange, MutParameterCopy, MutParameterLabel, ReadOnlyScrutinee, SelfMutation,
     caller_visible_mut_parameter_held, caller_visible_mut_parameter_rebinding, capturing_callable_in_function_slot,

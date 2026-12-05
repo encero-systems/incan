@@ -937,6 +937,22 @@ pub(super) const RUST_ITEM_WITHOUT_ADMITTED_FACTS: DiagnosticCatalogEntry = Diag
     docs_url: Some("https://encero-systems.github.io/incan/tooling/reference/checked_api_metadata/"),
 };
 
+pub(super) const EXPRESSION_WITHOUT_TYPE: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
+    code: "INCAN-T0139",
+    title: "Expression or binding without a type",
+    severity: "error",
+    phase: "typecheck",
+    summary: "The compiler could not determine the type of an expression or a binding.",
+    explanation: "A successful check gives every value expression and binding a type. If a body has no other error, the check refuses an unresolved value where the missing type originates. A binding can lack both a type annotation and a use that fixes its type.",
+    examples: &[],
+    common_causes: &["An unconstrained closure parameter or a form of expression the checker cannot type."],
+    fixes: &[
+        "Write a type annotation that determines the binding's type.",
+        "Report an unresolved expression and the program it appears in.",
+    ],
+    docs_url: None,
+};
+
 pub(super) const CATALOG: &[DiagnosticCatalogEntry] = &[
     OWNERSHIP_BOUNDARY_UNPROVABLE,
     RESULT_SOURCE_INVALID,
@@ -952,6 +968,7 @@ pub(super) const CATALOG: &[DiagnosticCatalogEntry] = &[
     COMPILE_TIME_CODE_NOT_TRUSTED,
     PRIVATE_CLASS_CONSTRUCTOR_FIELD,
     RUST_ITEM_WITHOUT_ADMITTED_FACTS,
+    EXPRESSION_WITHOUT_TYPE,
     PARSER_SYNTAX,
     BIDIRECTIONAL_CONTROL_IN_SOURCE,
     MALFORMED_UNICODE_SCALAR_ESCAPE,

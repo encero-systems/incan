@@ -8,8 +8,8 @@ use super::primitives::{
     collection_equality_borrows, collection_helper_for_binop, is_string_like, lower_binary_op, string_helper_for_binop,
 };
 use super::{
-    AbiV0RuntimeRequirement, BodyBuilder, CollectionTypeId, HirSourceSpan, IncanPrimitiveType, IncanType,
-    ResolvedOperatorKind, SemanticSourceTargetKind, ast, bir, hir_span, numeric_destinations,
+    AbiV0RuntimeRequirement, BodyBuilder, CollectionTypeId, CompoundIndexRead, HirSourceSpan, IncanPrimitiveType,
+    IncanType, ResolvedOperatorKind, SemanticSourceTargetKind, ast, bir, hir_span, numeric_destinations,
 };
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
@@ -358,27 +358,51 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     ) -> bir::Operand {
         // Source evaluation observes the receiver before the arguments, exactly as for a written method call.
         let receiver_place = self.lower_expr_to_place(receiver, scope, out);
-        let mut elements = vec![bir::ArgumentElement::One(bir::Operand::place(
-            receiver_place,
-            bir::OwnershipFact::Borrow,
-            false,
-        ))];
+        let receiver = bir::Operand::place(receiver_place, bir::OwnershipFact::Borrow, false);
+        let mut elements = Vec::with_capacity(arguments.len() + 1);
+        elements.push(bir::ArgumentElement::One(receiver));
         for (index, argument) in arguments.iter().enumerate() {
-            let by_value = self
-                .type_info
-                .body_ir_newtypes
-                .callable_params(operator_span, self.type_info)
-                .or_else(|| self.type_info.body_ir_call_site_callable_params(operator_span))
-                .and_then(|parameters| parameters.get(index))
-                .is_some_and(|parameter| !parameter.is_mut);
-            let mut operand = self.lower_expr_to_operand(argument, scope, out);
-            if by_value {
-                operand = self.owned_parameter_operand(argument, operand);
-                operand = self.retain_evaluated_value_read(argument, operand, scope, out);
-            }
+            let operand = self.lower_operator_argument(argument, operator_span, index, scope, out);
             elements.push(bir::ArgumentElement::One(operand));
         }
-        let target = self.checked_operator_target(method, arguments.len(), operator_span);
+        self.emit_operator_dispatch(method, elements, result_ty, operator_span, scope, out)
+    }
+
+    /// Evaluate a positional operator argument using the ownership of the checked method's parameter slot.
+    pub(super) fn lower_operator_argument(
+        &mut self,
+        argument: &ast::Spanned<ast::Expr>,
+        operator_span: ast::Span,
+        index: usize,
+        scope: bir::ScopeId,
+        out: &mut Vec<bir::Statement>,
+    ) -> bir::Operand {
+        let by_value = self
+            .type_info
+            .body_ir_newtypes
+            .callable_params(operator_span, self.type_info)
+            .or_else(|| self.type_info.body_ir_call_site_callable_params(operator_span))
+            .and_then(|parameters| parameters.get(index))
+            .is_some_and(|parameter| !parameter.is_mut);
+        let operand = self.lower_expr_to_operand(argument, scope, out);
+        if by_value {
+            let operand = self.owned_parameter_operand(argument, operand);
+            return self.retain_evaluated_value_read(argument, operand, scope, out);
+        }
+        operand
+    }
+
+    /// Emit the selected operator call with its already evaluated receiver and arguments, in positional order.
+    pub(super) fn emit_operator_dispatch(
+        &mut self,
+        method: &str,
+        elements: Vec<bir::ArgumentElement>,
+        result_ty: IncanType,
+        operator_span: ast::Span,
+        scope: bir::ScopeId,
+        out: &mut Vec<bir::Statement>,
+    ) -> bir::Operand {
+        let target = self.checked_operator_target(method, elements.len() - 1, operator_span);
         self.push_call_temp(
             bir::Callee::Method(target),
             elements,
@@ -511,6 +535,10 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 Some(self.lower_operator_dispatch(&method, operand, &[], ty, expr.span, scope, out))
             }
             (ast::Expr::Index(base, index), ResolvedOperatorKind::Index) => {
+                if let Some(CompoundIndexRead::Hook(receiver, index)) = self.take_compound_index_read(expr.span) {
+                    let elements = vec![bir::ArgumentElement::One(receiver), bir::ArgumentElement::One(index)];
+                    return Some(self.emit_operator_dispatch(&method, elements, ty, expr.span, scope, out));
+                }
                 Some(self.lower_operator_dispatch(&method, base, &[&**index], ty, expr.span, scope, out))
             }
             (ast::Expr::Slice(base, slice), ResolvedOperatorKind::Slice) => {

@@ -1,0 +1,12 @@
+# behavior: a module passed as an argument, `show(math)`, is refused at the module name, as a module is a namespace and not a value (#3918)
+# expect-diagnostic: INCAN-T0001
+
+import std.math as math
+
+
+def show(value: int) -> None:
+    println(value)
+
+
+def main() -> None:
+    show(math)

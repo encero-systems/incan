@@ -1,0 +1,14 @@
+# behavior: a method read without a call, `reader.accepts`, is refused at the read as a method read as a value, not as a missing field, with a closure that calls it as the hint (#3904)
+# expect-diagnostic: INCAN-T0001
+
+model Reader:
+    enabled: bool
+
+    def accepts(self, value: int) -> bool:
+        return self.enabled and value == 7
+
+
+def main() -> None:
+    reader = Reader(enabled=true)
+    predicate: (int) -> bool = reader.accepts
+    println(predicate(7))

@@ -1,0 +1,29 @@
+# behavior: an `int` position indexes a Rust `Vec`, `VecDeque` and slice through the `Index` implementation Rust selects, typed by its `Output` (a `Vec`'s through `usize`'s own `SliceIndex<[T]>`), and each read is a value of its own (#3905, #3918)
+# expect-stdout:
+#   8
+#   9
+#   ada
+#   11
+#   9
+
+from rust::std::collections import VecDeque
+from rust::std::vec import Vec
+
+
+def main() -> None:
+    mut values: Vec[int] = Vec.new()
+    values.push(7)
+    values.push(9)
+    first = values[0]
+    println(first + 1)
+    println(values[1])
+    mut names: Vec[str] = Vec.new()
+    names.push("ada")
+    name = names[0]
+    println(name)
+    mut queue: VecDeque[int] = VecDeque.new()
+    queue.push_back(4)
+    queue.push_back(11)
+    println(queue[1])
+    view = values.as_slice()
+    println(view[1])

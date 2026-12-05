@@ -1,0 +1,9 @@
+# behavior: a module bound to a name, `m = math`, is refused at the module name, as a module is a namespace and not a value (#3860, #3918)
+# expect-diagnostic: INCAN-T0001
+
+import std.math as math
+
+
+def main() -> None:
+    m = math
+    println("after")
