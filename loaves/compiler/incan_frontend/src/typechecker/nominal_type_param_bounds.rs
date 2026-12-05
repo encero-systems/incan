@@ -20,17 +20,20 @@
 //! Records and lookups compute that key from the same identity: the binding in the module being checked
 //! ([`TypeChecker::nominal_declaration_key`]), or the provider identity that binding carries.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
+use crate::api_metadata::ApiDeclaration;
 use crate::ast::{ClassDecl, Declaration, EnumDecl, FieldDecl, ModelDecl, NewtypeDecl, Span, Spanned, TypeParam};
 use crate::diagnostics::errors::{self, TypeArgumentOrigin};
-use crate::library_manifest::TypeParamExport;
+use crate::library_manifest::{TypeParamExport, resolved_type_from_manifest_type_ref};
 use crate::symbols::{ResolvedType, TypeBoundInfo, TypeInfo, resolve_type};
 use incan_lang::lang::derives::{self, DeriveId};
 use incan_lang::lang::traits::{self as builtin_traits, TraitId};
 use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin};
 
 use super::TypeChecker;
+use super::collect::decl_helpers::{shadow_declared_type_params, type_param_name_set};
 
 /// The declared bounds of one nominal's type parameters, in declaration order: `(parameter, bounds)`.
 pub(in crate::typechecker) type NominalTypeParamBounds = Vec<(String, Vec<TypeBoundInfo>)>;
@@ -45,32 +48,60 @@ pub(in crate::typechecker) enum NominalDeclarationKey {
 }
 
 /// The declared bounds of every bounded nominal visible to the checked module, by declaration.
-pub(in crate::typechecker) type NominalBoundTable = HashMap<NominalDeclarationKey, NominalTypeParamBounds>;
+pub(in crate::typechecker) type NominalBoundTable = HashMap<NominalDeclarationKey, Arc<NominalTypeParamBounds>>;
 
 /// Return the declaration key of one canonical identity.
 fn declaration_key(identity: &CanonicalSymbolId) -> NominalDeclarationKey {
     NominalDeclarationKey::Declared(identity.origin.clone(), identity.declaration_name.clone())
 }
 
-/// Retain exported plain bounds with their declaring package paths. Consumer aliases must not erase the provenance
+/// Read the nominal parameter contracts already published by a checked namespace.
+fn api_nominal_type_params(declaration: &ApiDeclaration) -> &[TypeParamExport] {
+    match declaration {
+        ApiDeclaration::Class(class) => &class.type_params,
+        ApiDeclaration::Model(model) => &model.type_params,
+        ApiDeclaration::Enum(en) => &en.type_params,
+        ApiDeclaration::Newtype(newtype) => &newtype.type_params,
+        ApiDeclaration::Trait(trait_decl) => &trait_decl.type_params,
+        ApiDeclaration::TypeAlias(alias) => &alias.type_alias.type_params,
+        _ => &[],
+    }
+}
+
+/// Normalize an owned bound argument while the declaration's binder names are still available.
+fn bind_nominal_bound_arguments(mut bound: TypeBoundInfo, parameters: &HashSet<String>) -> TypeBoundInfo {
+    bound.type_args = bound
+        .type_args
+        .into_iter()
+        .map(|argument| shadow_declared_type_params(argument, parameters))
+        .collect();
+    bound
+}
+
+/// Retain exported bounds with their declaring package paths. Consumer aliases must not erase the provenance
 /// used by capability and nominal conformance checks; builtin bounds retain their unqualified declaration names.
 fn exported_type_param_bounds(
     type_params: &[TypeParamExport],
     owner: &NominalDeclarationKey,
 ) -> NominalTypeParamBounds {
+    let binders = type_params.iter().map(|param| param.name.clone()).collect();
     type_params
         .iter()
         .map(|param| {
             let bounds = param
                 .bounds
                 .iter()
-                .filter(|bound| bound.type_args.is_empty())
                 .map(|bound| {
                     let declaration = bound
                         .source_name
                         .clone()
                         .unwrap_or_else(|| bound.name.rsplit('.').next().unwrap_or(&bound.name).to_string());
                     let mut retained = builtin_bound(&declaration);
+                    retained.type_args = bound
+                        .type_args
+                        .iter()
+                        .map(resolved_type_from_manifest_type_ref)
+                        .collect();
                     retained.source_name = bound.source_name.clone();
                     retained.module_path = bound.module_path.as_ref().map(|path| {
                         if let NominalDeclarationKey::Declared(SymbolOrigin::Package { library, .. }, _) = owner
@@ -84,7 +115,7 @@ fn exported_type_param_bounds(
                         path.clone()
                     });
                     retained.inferred = bound.inferred;
-                    retained
+                    bind_nominal_bound_arguments(retained, &binders)
                 })
                 .collect();
             (param.name.clone(), bounds)
@@ -120,6 +151,8 @@ fn bounded_declaration(declaration: &Declaration) -> Option<(&str, &[TypeParam])
         Declaration::Class(class) => Some((class.name.as_str(), class.type_params.as_slice())),
         Declaration::Enum(en) => Some((en.name.as_str(), en.type_params.as_slice())),
         Declaration::Newtype(nt) => Some((nt.name.as_str(), nt.type_params.as_slice())),
+        Declaration::Trait(tr) => Some((tr.name.as_str(), tr.type_params.as_slice())),
+        Declaration::TypeAlias(alias) => Some((alias.name.as_str(), alias.type_params.as_slice())),
         _ => None,
     }
 }
@@ -158,7 +191,6 @@ impl TypeChecker {
     }
 
     /// Keep a type declaration's checked bounds for its methods and checked API export within this module check.
-    /// This does not add applied bounds to the separate table of enforced nominal obligations.
     pub(super) fn check_declaration_type_param_bounds(&mut self, params: &[TypeParam]) {
         for param in params.iter().filter(|param| !param.bounds.is_empty()) {
             let bounds = self.resolve_written_type_param_bounds(param);
@@ -194,8 +226,7 @@ impl TypeChecker {
 
     /// Record the declared type-parameter bounds of the nominals `declarations` defines (#1280).
     ///
-    /// Call after collection, so a bound naming a trait declared further down the module resolves. Only plain trait
-    /// bounds are recorded here. Applied bounds are checked in the owner's scope for its methods and API.
+    /// Call after collection, so bound names and their arguments can reach declarations further down the module.
     ///
     /// Skip a declaration whose name collides with another binding. A declaration without bounds clears its old
     /// entry so later checks use only the requirements it still declares.
@@ -217,12 +248,13 @@ impl TypeChecker {
             let bounds = self.declared_nominal_type_param_bounds(type_params);
             self.record_nominal_type_param_bounds(key, bounds);
         }
+        self.record_callable_signature_bounds(declarations);
     }
 
     /// Store one declaration's bounds, or clear its entry when none of its type parameters declares a bound.
     fn record_nominal_type_param_bounds(&mut self, key: NominalDeclarationKey, bounds: NominalTypeParamBounds) {
         if bounds.iter().any(|(_, bounds)| !bounds.is_empty()) {
-            self.nominal_type_param_bounds.insert(key, bounds);
+            self.nominal_type_param_bounds.insert(key, Arc::new(bounds));
         } else {
             self.nominal_type_param_bounds.remove(&key);
         }
@@ -236,6 +268,7 @@ impl TypeChecker {
     fn nominal_declaration_key(&self, spelling: &str) -> NominalDeclarationKey {
         self.symbols
             .module_type_identity(spelling)
+            .or_else(|| self.type_info.declarations.named_type_identities.get(spelling))
             .or_else(|| {
                 self.public_library_type_identities
                     .get(spelling)
@@ -250,7 +283,7 @@ impl TypeChecker {
             )
     }
 
-    /// Record the plain trait bounds a compiled library's model or class declares, under the declaration the import
+    /// Record the bounds a compiled library declares, under the declaration the import
     /// just bound `local_name` to.
     pub(in crate::typechecker) fn record_manifest_type_param_bounds(
         &mut self,
@@ -265,7 +298,7 @@ impl TypeChecker {
         self.record_nominal_type_param_bounds(key, bounds);
     }
 
-    /// Record the plain trait bounds a compiled provider publishes for one of its models or classes, `type_params`,
+    /// Record the bounds a compiled provider publishes for one of its declarations, `type_params`,
     /// under the canonical identity its identity graph gives the declaration.
     ///
     /// An import from a module such a provider serves binds the provider's member with that identity, so the check
@@ -276,33 +309,66 @@ impl TypeChecker {
         type_params: &[TypeParamExport],
         identity: impl FnOnce() -> Option<CanonicalSymbolId>,
     ) {
-        if !type_params.is_empty()
+        if type_params.iter().any(|param| !param.bounds.is_empty())
             && let Some(identity) = identity()
         {
             let key = declaration_key(&identity);
-            let bounds = exported_type_param_bounds(type_params, &key);
-            self.record_nominal_type_param_bounds(key, bounds);
+            self.nominal_type_param_bounds
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(exported_type_param_bounds(type_params, &key)));
         }
     }
 
-    /// Resolve a nominal's declared plain trait bounds the way a generic callable's active bounds are resolved, so the
-    /// two compare by the same trait identity.
+    /// Restore the same nominal contracts for a source-module interface reopened from its checked API.
+    pub(in crate::typechecker) fn record_api_nominal_type_param_bounds(
+        &mut self,
+        declaration: &ApiDeclaration,
+        identity: &CanonicalSymbolId,
+    ) {
+        self.record_declared_type_param_bounds(api_nominal_type_params(declaration), || Some(identity.clone()));
+    }
+
+    /// Share a provider's checked nominal contracts by its exact declaration identities.
+    pub(in crate::typechecker) fn provider_nominal_type_param_bounds<'a>(
+        &self,
+        declared: impl IntoIterator<Item = &'a CanonicalSymbolId>,
+    ) -> NominalBoundTable {
+        declared
+            .into_iter()
+            .filter_map(|identity| {
+                let key = declaration_key(identity);
+                let bounds = self.nominal_type_param_bounds.get(&key)?;
+                Some((key, Arc::clone(bounds)))
+            })
+            .collect()
+    }
+
+    /// Resolve obligations for use sites, including forward uses of the nominal during checking. The declaration's
+    /// checked pass still owns diagnostics for invalid written names.
     fn declared_nominal_type_param_bounds(&mut self, type_params: &[TypeParam]) -> NominalTypeParamBounds {
+        let binders = type_param_name_set(type_params, &[]);
         type_params
             .iter()
             .map(|param| {
                 let bounds = param
                     .bounds
                     .iter()
-                    .filter(|bound| bound.type_args.is_empty())
                     .map(|bound| TypeBoundInfo {
-                        name: self.resolve_trait_bound_name(&bound.name, Span::default()),
+                        name: self.resolve_generic_bound_name(&bound.name, bound.name_span),
                         source_name: self.trait_bound_source_name(&bound.name),
-                        type_args: Vec::new(),
+                        type_args: bound
+                            .type_args
+                            .iter()
+                            .map(|arg| {
+                                self.resolve_qualified_type_annotations(arg);
+                                self.resolve_known_annotation(&arg.node)
+                            })
+                            .collect(),
                         module_path: self.trait_bound_module_path(&bound.name),
                         implementation_type_params: Vec::new(),
                         inferred: false,
                     })
+                    .map(|bound| bind_nominal_bound_arguments(bound, &binders))
                     .collect();
                 (param.name.clone(), bounds)
             })
@@ -610,6 +676,7 @@ impl TypeChecker {
     pub(in crate::typechecker) fn declared_nominal_bounds(&self, type_name: &str) -> Option<&NominalTypeParamBounds> {
         self.nominal_type_param_bounds
             .get(&self.nominal_declaration_key(type_name))
+            .map(Arc::as_ref)
     }
 
     /// Whether an active type parameter declares a bound on the required trait's declaration name, or `Copy` where

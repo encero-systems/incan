@@ -329,7 +329,9 @@ impl TypeChecker {
                     }
                     self.indexed_rust_reexport_symbol(library, target)?
                 } else {
-                    self.symbol_kind_from_api_declaration(None, declaration)?
+                    let kind = self.symbol_kind_from_api_declaration(None, declaration)?;
+                    self.record_api_nominal_type_param_bounds(declaration, &canonical);
+                    kind
                 };
                 (kind, Some(canonical))
             }

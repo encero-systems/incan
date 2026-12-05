@@ -1,0 +1,17 @@
+# behavior: A generic argument in the explicit model position must satisfy the applied trait bound (#3884)
+# expect-diagnostic: INCAN-T0001
+
+import std.fs as fs
+
+trait Payload[T]:
+    def item(self) -> T
+
+model Holder[T with Payload[fs.Path]]:
+    value: T
+
+model DoesNotAdopt:
+    value: int
+
+def main() -> None:
+    result = Holder[DoesNotAdopt](value=DoesNotAdopt(value=1))
+    println(1)

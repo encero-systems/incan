@@ -3,6 +3,7 @@
 //! Each source module is collected once into a sealed interface. Downstream checkers install those immutable
 //! interfaces directly; the deterministic snapshot remains the comparison oracle for the retained legacy fallback.
 
+use super::nominal_type_param_bounds::NominalBoundTable;
 use super::{
     Arc, CanonicalSymbolId, Declaration, DeclarationCallableTypes, DependencyMemberReexport,
     DependencyRegistryDefinitions, ExportedSymbol, FieldInfo, FunctionOverloadInfo, HashMap, ImportPath, MethodInfo,
@@ -199,6 +200,8 @@ pub struct ModuleDependencyInterface {
     direct_member_type_aliases: Arc<HashMap<String, TypeAliasTarget>>,
     /// Direct provider canonical identities before facade projection.
     direct_member_identities: Arc<HashMap<String, CanonicalSymbolId>>,
+    /// Bounds of exact nominal declarations, shared from a fresh check or projected from the existing checked API.
+    nominal_type_param_bounds: NominalBoundTable,
     /// Provider-owned declaration scopes used to interpret nominal signatures.
     declaration_nominal_scopes:
         Arc<HashMap<CanonicalSymbolId, Arc<std::collections::BTreeMap<String, CanonicalSymbolId>>>>,
@@ -523,6 +526,7 @@ impl TypeChecker {
             .insert(module_name.to_string(), Arc::clone(&exports));
         let module_path = self.prepare_provider_seal(module_name, module_ast, public_only, rebuild_provider_cache);
         let direct_member_identities = cached_entry(self.dependency_direct_member_identities.get(module_name));
+        let nominal_type_param_bounds = self.provider_nominal_type_param_bounds(direct_member_identities.values());
         let direct_member_symbols = cached_entry(self.dependency_direct_member_symbols.get(module_name));
         let (transitive_public_types, transitive_public_traits) =
             provider_transitive_semantics(&direct_member_symbols, &direct_member_identities);
@@ -570,6 +574,7 @@ impl TypeChecker {
             direct_member_symbols,
             direct_member_type_aliases: cached_entry(self.dependency_direct_member_type_aliases.get(module_name)),
             direct_member_identities,
+            nominal_type_param_bounds,
             declaration_nominal_scopes: Arc::new(selected_entries(&self.declaration_nominal_scopes, owned_identity)),
             retained_nominal_carriers: Arc::new(selected_entries(&self.retained_nominal_carriers, owned_identity)),
             declaration_callables: Arc::new(selected_entries(&self.declaration_callables, owned_identity)),
@@ -787,6 +792,12 @@ impl TypeChecker {
             .insert(name.clone(), Arc::clone(&interface.direct_member_type_aliases));
         self.dependency_direct_member_identities
             .insert(name.clone(), Arc::clone(&interface.direct_member_identities));
+        self.nominal_type_param_bounds.extend(
+            interface
+                .nominal_type_param_bounds
+                .iter()
+                .map(|(key, bounds)| (key.clone(), Arc::clone(bounds))),
+        );
         self.declaration_nominal_scopes.extend(
             interface
                 .declaration_nominal_scopes
@@ -849,6 +860,11 @@ impl TypeChecker {
                 .iter()
                 .map(|(key, value)| (key.clone(), value.clone())),
         );
+        self.install_transitive_provider_facts(interface);
+    }
+
+    /// Restore the published layouts and declaration identities that the selected provider reexports.
+    fn install_transitive_provider_facts(&mut self, interface: &ModuleDependencyInterface) {
         for (name, values) in interface.transitive_public_types.iter() {
             self.transitive_pub_types
                 .entry(name.clone())
