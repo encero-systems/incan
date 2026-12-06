@@ -120,7 +120,6 @@ model EdgeFact:
     """One compiler witness normalized once for the receipt and both graph directions."""
 
     kind: str
-    target: str
     request: RecordRequest
     evidence: str
 
@@ -186,7 +185,7 @@ pub def prepare_evaluation(
     incoming = incoming_keys(forward)?
     slot = record_slot(value_key)?
     for index in range(len(forward)):
-        reverse = IncomingEdge(reader=slot, profile=receipt.scope.profile, target=edges[index].target)
+        reverse = IncomingEdge(reader=slot, profile=receipt.scope.profile, context=edges[index].request.key.context)
         stage_put(transaction, incoming[index], encode_incoming(reverse)?)
     return Ok(
         PreparedEvaluation(
@@ -877,26 +876,27 @@ model ReaderRanges:
             if exact in self.visited:
                 continue
             self.visited.add(exact)
-            prefix = "incan.engine.edge-in/3\t" + record_slot(exact)? + "\t"
-            if prefix not in self.incoming:
-                self.incoming[prefix] = read_incoming_range(selected, prefix)?
-            if exact not in self.incoming[prefix]:
+            slot = record_slot(exact)?
+            if slot not in self.incoming:
+                self.incoming[slot] = read_incoming_range(selected, slot)?
+            if target.context not in self.incoming[slot]:
                 continue
-            readers = select_input_readers(selected, self.incoming[prefix][exact], self.outputs, profiles)?
+            readers = select_input_readers(selected, self.incoming[slot][target.context], self.outputs, profiles)?
             if len(readers) > 0:
                 result.append(InputReaders(input=target, readers=readers))
         return Ok(result)
 
 
-def read_incoming_range(selected: Snapshot, prefix: str) -> Result[Dict[str, list[IncomingEdge]], str]:
-    """Read every incoming frame in one selected slot, refusing damaged graph evidence."""
+def read_incoming_range(selected: Snapshot, slot: str) -> Result[Dict[str, list[IncomingEdge]], str]:
+    """Read one reverse range, grouping its authenticated readers by exact target context."""
     mut edges: Dict[str, list[IncomingEdge]] = {}
+    prefix = "incan.engine.edge-in/3\t" + slot + "\t"
     for indexed in store_result(keys_with_prefix(selected, prefix))?:
         note_graph_demand("reverse-edge", selected, indexed)
-        edge = read_incoming(required_value(selected, indexed)?)?
-        if edge.target not in edges:
-            edges[edge.target] = []
-        edges[edge.target].append(edge)
+        edge = read_incoming(required_value(selected, indexed)?, slot)?
+        if edge.context not in edges:
+            edges[edge.context] = []
+        edges[edge.context].append(edge)
     return Ok(edges)
 
 
@@ -1216,10 +1216,10 @@ def normalized_edges(witnesses: list[ReadWitness]) -> Result[list[EdgeFact], str
 
 
 def edge(kind: str, request: RecordRequest, evidence: str) -> Result[EdgeFact, str]:
-    """Bind one typed witness to the exact canonical target key and nonempty evidence."""
+    """Bind one typed witness to its request and nonempty evidence."""
     if evidence == "":
         return Err("a graph edge requires witness evidence")
-    return Ok(EdgeFact(kind=kind, target=encode_record_key(request.key)?, request=request, evidence=evidence))
+    return Ok(EdgeFact(kind=kind, request=request, evidence=evidence))
 
 
 def current_reader(selected: Snapshot, profile: str, reader: str) -> Result[Option[str], str]:
