@@ -245,7 +245,7 @@ fn frozen_dictionary_key(
     Ok((key, storage.clone(), false))
 }
 
-/// Preserve linear frozen-key membership without reading or cloning values.
+/// Probe the frozen dictionary's baked key index without reading or cloning values.
 pub fn frozen_dictionary_contains(
     builder: &mut Builder,
     arguments: &[ArgumentElement],

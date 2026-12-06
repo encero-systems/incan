@@ -2,6 +2,7 @@
 
 use std::borrow::Borrow;
 use std::fmt::{Debug, Display};
+use std::hash::Hash;
 
 use incan_std_primitives::collections::list_get;
 use incan_std_primitives::errors::raise_key_error;
@@ -45,13 +46,17 @@ pub fn frozen_set_length_ref<T: 'static>(value: &FrozenSet<T>) -> i64 {
 }
 
 /// Test an exact-type probe through the frozen set's borrowed membership operation.
-pub fn frozen_set_contains<T: PartialEq + 'static>(value: &FrozenSet<T>, probe: &T) -> bool {
+pub fn frozen_set_contains<T: Eq + Hash + 'static>(value: &FrozenSet<T>, probe: &T) -> bool {
     value.contains(probe)
 }
 
 /// Test a probe whose native representation differs from the set's baked element layout.
-pub fn frozen_set_contains_by<T: 'static, Q>(value: &FrozenSet<T>, probe: &Q, matches: fn(&T, &Q) -> bool) -> bool {
-    value.iter().any(|stored| matches(stored, probe))
+pub fn frozen_set_contains_by<T: 'static, Q: Eq + Hash>(
+    value: &FrozenSet<T>,
+    probe: &Q,
+    matches: fn(&T, &Q) -> bool,
+) -> bool {
+    value.contains_by(probe, matches)
 }
 
 /// Measure borrowed static dictionary storage, duplicate keys included.
@@ -125,7 +130,7 @@ pub fn frozen_dict_text_get<K: Borrow<str> + 'static, V: Clone + 'static>(value:
 }
 
 /// Copy the first value matching the exact stored key, including a key with a structural Debug representation.
-pub fn frozen_dict_get<K: PartialEq + Debug + 'static, V: Clone + 'static>(value: FrozenDict<K, V>, key: K) -> V {
+pub fn frozen_dict_get<K: Eq + Hash + Debug + 'static, V: Clone + 'static>(value: FrozenDict<K, V>, key: K) -> V {
     match value.get(&key) {
         Some(item) => item.clone(),
         None => raise_key_error(&format!("'{key:?}' not found in dict")),
@@ -136,7 +141,7 @@ pub fn frozen_dict_get<K: PartialEq + Debug + 'static, V: Clone + 'static>(value
 pub fn borrow_frozen_dict<K, Q, V>(value: &FrozenDict<K, V>, key: &Q) -> &'static V
 where
     K: Borrow<Q> + 'static,
-    Q: PartialEq + Display + ?Sized,
+    Q: Eq + Hash + Display + ?Sized,
     V: 'static,
 {
     match value.get(key) {
@@ -146,24 +151,24 @@ where
 }
 
 /// Lend the first matching value when baked and observed key carriers need a field-wise comparison.
-pub fn borrow_frozen_dict_by<K: 'static, Q: Debug, V: 'static>(
+pub fn borrow_frozen_dict_by<K: 'static, Q: Eq + Hash + Debug, V: 'static>(
     value: &FrozenDict<K, V>,
     key: &Q,
     matches: fn(&K, &Q) -> bool,
 ) -> &'static V {
-    match value.iter().find(|(stored, _)| matches(stored, key)) {
-        Some((_, value)) => value,
+    match value.get_by(key, matches) {
+        Some(value) => value,
         None => raise_key_error(&format!("'{key:?}' not found in dict")),
     }
 }
 
 /// Test a key with the same borrowed field comparisons as a value lookup.
-pub fn frozen_dict_contains_by<K: 'static, Q, V: 'static>(
+pub fn frozen_dict_contains_by<K: 'static, Q: Eq + Hash, V: 'static>(
     value: &FrozenDict<K, V>,
     key: &Q,
     matches: fn(&K, &Q) -> bool,
 ) -> bool {
-    value.iter().any(|(stored, _)| matches(stored, key))
+    value.get_by(key, matches).is_some()
 }
 
 /// Compare baked text against an ordinary borrowed string without allocating.
@@ -181,7 +186,7 @@ pub fn frozen_dict_text_contains<K: Borrow<str> + 'static, V: 'static>(value: Fr
     value.contains_key::<str>(key.as_str())
 }
 
-/// Test a scalar key, stopping at the first equal key.
-pub fn frozen_dict_contains<K: PartialEq + 'static, V: 'static>(value: FrozenDict<K, V>, key: K) -> bool {
-    value.as_slice().iter().any(|(stored, _)| *stored == key)
+/// Test an exact-type key using the dictionary's baked index.
+pub fn frozen_dict_contains<K: Eq + Hash + 'static, V: 'static>(value: FrozenDict<K, V>, key: K) -> bool {
+    value.contains_key(&key)
 }

@@ -48,6 +48,7 @@ mod field_metadata;
 mod foreign;
 mod formatting;
 mod frontend;
+mod frozen_key_index;
 mod frozen_values;
 mod futures;
 mod generic_enums;

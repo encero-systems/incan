@@ -1,4 +1,4 @@
-# behavior: Frozen membership compares borrowed text, bytes, and tuple keys in place
+# behavior: Frozen key lookup works on const and local collections and returns the first matching dict value (#4051)
 # expect-stdout:
 #   true
 #   true
@@ -6,10 +6,27 @@
 #   true
 #   true
 #   true
+#   true
+#   5
+#   true
+#   true
+#   true
+#   true
+
+from std.derives.comparison import Eq, Hash
 
 const LIST: FrozenList[tuple[str, int]] = [("a", 1), ("b", 2)]
 const SET: FrozenSet[bytes] = {b"abc", b"xyz"}
-const DICT: FrozenDict[tuple[str, int], int] = {("b", 2): 5}
+const DICT: FrozenDict[tuple[str, int], int] = {("b", 2): 5, ("b", 2): 9}
+const EMPTY: FrozenDict[str, int] = {}
+const NESTED: FrozenList[FrozenDict[tuple[str, int], int]] = [DICT]
+
+@derive(Eq, Hash)
+model Key:
+    code: i16
+    active: bool
+
+const RECORD_KEYS: FrozenSet[Key] = {Key(code=-2i16, active=True), Key(code=5i16, active=False)}
 
 def test_list(values: FrozenList[tuple[str, int]], key: tuple[str, int]) -> bool:
     """Test a borrowed tuple against the stored elements."""
@@ -25,3 +42,12 @@ def main() -> None:
     println(SET.contains(data))
     println(key in DICT)
     println(not DICT.contains_key(miss))
+    local_set = SET
+    local_dict = DICT
+    println(b"absent" not in local_set)
+    println(local_dict[key])
+    println(local_dict.contains_key(key))
+    println("absent" not in EMPTY)
+    println(Key(code=-2i16, active=True) in RECORD_KEYS)
+    nested_dict = NESTED[0]
+    println(key in nested_dict)

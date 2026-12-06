@@ -581,15 +581,19 @@ impl TypeChecker {
         }
     }
 
-    /// Add the type parameters a type hashes: every one mentioned by the key of a `dict` (or `HashMap`) or the element
-    /// of a `set` anywhere inside it. A frozen collection is a static slice that hashes nothing, but it may hold a
-    /// type that does.
+    /// Add the type parameters a type hashes: every one mentioned by a dictionary key or set element anywhere
+    /// inside it, including frozen dictionaries and sets.
     fn collect_hashed_key_type_params(ty: &ResolvedType, type_params: &[String], hashed: &mut Vec<String>) {
         match ty {
             ResolvedType::Generic(name, args) => {
                 let hashes_first = matches!(
                     collection_type_id(name),
-                    Some(CollectionTypeId::Set | CollectionTypeId::Dict)
+                    Some(
+                        CollectionTypeId::Set
+                            | CollectionTypeId::Dict
+                            | CollectionTypeId::FrozenSet
+                            | CollectionTypeId::FrozenDict
+                    )
                 ) || surface_types::from_str(name) == Some(SurfaceTypeId::HashMap);
                 if hashes_first && let Some(key) = args.first() {
                     Self::collect_named_type_params(key, type_params, hashed);
@@ -599,18 +603,20 @@ impl TypeChecker {
                 }
             }
             ResolvedType::FrozenDict(key, value) => {
+                Self::collect_named_type_params(key, type_params, hashed);
                 Self::collect_hashed_key_type_params(key, type_params, hashed);
                 Self::collect_hashed_key_type_params(value, type_params, hashed);
+            }
+            ResolvedType::FrozenSet(element) => {
+                Self::collect_named_type_params(element, type_params, hashed);
+                Self::collect_hashed_key_type_params(element, type_params, hashed);
             }
             ResolvedType::Tuple(items) => {
                 for item in items {
                     Self::collect_hashed_key_type_params(item, type_params, hashed);
                 }
             }
-            ResolvedType::FrozenList(inner)
-            | ResolvedType::FrozenSet(inner)
-            | ResolvedType::Ref(inner)
-            | ResolvedType::RefMut(inner) => {
+            ResolvedType::FrozenList(inner) | ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) => {
                 Self::collect_hashed_key_type_params(inner, type_params, hashed);
             }
             ResolvedType::Function(params, ret) => {

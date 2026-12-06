@@ -50,7 +50,7 @@ A comparison operator is available on a type through a derive below, an adopted 
 
 - The element type `T` of a `set[T]`, and the key type `K` of a `dict[K, V]` or `HashMap[K, V]`, implement `Eq` and `Hash`. A set or dict whose element or key type does not is refused (`INCAN-T0114`), whether it is written as a type or built by a literal, a comprehension or `set(source)`.
 - A generic function or method that uses a value of its type parameter as a set element or dict key requires `Eq` and `Hash` of that type parameter's type argument; a type argument without them is refused (`INCAN-T0114`). See [Operations on a type parameter](../derives_and_traits.md#operations-on-a-type-parameter).
-- A `FrozenSet` element and a `FrozenDict` key carry no requirement.
+- The element type `T` of a `FrozenSet[T]` and the key type `K` of a `FrozenDict[K, V]` also implement `Eq` and `Hash`. An unhashable element or key is refused with `INCAN-T0114`. Membership and dictionary value lookup use the baked key index. If a frozen dictionary stores duplicate keys, a lookup returns the first matching value.
 
 | Type | `Eq` | `Hash` |
 | --- | --- | --- |

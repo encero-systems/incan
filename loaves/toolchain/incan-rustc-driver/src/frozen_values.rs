@@ -1,8 +1,10 @@
 //! Static literal storage for dependency-owned frozen collection carriers.
 
 use crate::error::PlanError;
+use crate::frozen_key_index;
 use crate::plan::{Constant, FrozenValue, PlanType};
 use crate::types::native_type;
+use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use rustc_abi::{FieldIdx, Size, TagEncoding, VariantIdx, Variants};
 use rustc_index::IndexVec;
 use rustc_middle::mir::{
@@ -19,20 +21,25 @@ fn invalid(reason: impl Into<String>) -> PlanError {
     }
 }
 
-/// Build the actual dependency-owned wrapper over a fully initialized immutable static slice.
+/// Build the dependency-owned wrapper over static rows and, for keyed collections, their baked lookup index.
 pub fn construct<'tcx>(
     tcx: TyCtxt<'tcx>,
     ty: &PlanType,
     values: &[FrozenValue],
 ) -> Result<mir::Rvalue<'tcx>, PlanError> {
     let carrier = native_type(tcx, ty)?;
-    let (definition, args, field, element) = storage(tcx, carrier)?;
-    let (alloc_id, meta) = allocate(tcx, element, collection_width(ty)?, values)?;
-    let literal = mir::Operand::Constant(Box::new(mir::ConstOperand {
-        span: rustc_span::DUMMY_SP,
-        user_ty: None,
-        const_: mir::Const::Val(mir::ConstValue::Slice { alloc_id, meta }, field),
-    }));
+    let (definition, args) = static_carrier(carrier)?;
+    let storage = bake_collection(tcx, carrier, ty, values)?;
+    let fields = storage
+        .into_iter()
+        .map(|BakedSlice { field, alloc_id, count }| {
+            mir::Operand::Constant(Box::new(mir::ConstOperand {
+                span: rustc_span::DUMMY_SP,
+                user_ty: None,
+                const_: mir::Const::Val(mir::ConstValue::Slice { alloc_id, meta: count }, field),
+            }))
+        })
+        .collect();
     Ok(mir::Rvalue::Aggregate(
         Box::new(mir::AggregateKind::Adt(
             definition.did(),
@@ -41,23 +48,37 @@ pub fn construct<'tcx>(
             None,
             None,
         )),
-        IndexVec::from_raw(vec![literal]),
+        IndexVec::from_raw(fields),
     ))
 }
 
-/// Validate that linked metadata still describes a single static slice field; its element layout is authoritative.
-fn storage<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    carrier: Ty<'tcx>,
-) -> Result<(ty::AdtDef<'tcx>, ty::GenericArgsRef<'tcx>, Ty<'tcx>, Ty<'tcx>), PlanError> {
+/// A typed slice backed by compiler-owned immutable memory.
+struct BakedSlice<'tcx> {
+    field: Ty<'tcx>,
+    alloc_id: AllocId,
+    count: u64,
+}
+
+/// Resolve the dependency-owned struct that will borrow the baked slices.
+fn static_carrier<'tcx>(carrier: Ty<'tcx>) -> Result<(ty::AdtDef<'tcx>, ty::GenericArgsRef<'tcx>), PlanError> {
     let ty::Adt(definition, args) = carrier.kind() else {
         return Err(invalid("carrier is not an ADT"));
     };
-    if !definition.is_struct() || definition.non_enum_variant().fields.len() != 1 {
-        return Err(invalid("carrier does not have one field"));
+    if !definition.is_struct() {
+        return Err(invalid("carrier is not a struct"));
     }
-    let field = definition.non_enum_variant().fields[FieldIdx::from_usize(0)]
-        .ty(tcx, *args)
+    Ok((*definition, *args))
+}
+
+/// Read a static slice's type and its authoritative element layout from linked metadata.
+fn slice_field<'tcx>(tcx: TyCtxt<'tcx>, carrier: Ty<'tcx>, slot: usize) -> Result<(Ty<'tcx>, Ty<'tcx>), PlanError> {
+    let (definition, args) = static_carrier(carrier)?;
+    let field = definition
+        .non_enum_variant()
+        .fields
+        .get(FieldIdx::from_usize(slot))
+        .ok_or_else(|| invalid("carrier slice field is missing"))?
+        .ty(tcx, args)
         .skip_normalization();
     let ty::Ref(region, pointee, rustc_hir::Mutability::Not) = field.kind() else {
         return Err(invalid("field is not shared storage"));
@@ -68,15 +89,68 @@ fn storage<'tcx>(
     if !region.is_static() {
         return Err(invalid("slice lifetime is not static"));
     }
-    Ok((*definition, *args, field, *element))
+    Ok((field, *element))
 }
 
-/// A dictionary row has two logical storage arguments. A list item or set item is one value, even if it is a pair.
-fn collection_width(ty: &PlanType) -> Result<usize, PlanError> {
-    match ty {
-        PlanType::FrozenCollection(_, elements) if matches!(elements.len(), 1 | 2) => Ok(elements.len()),
-        _ => Err(invalid("unexpected collection arity")),
+/// Bake all backing slices in the linked carrier's field order, including for collections nested in literals.
+fn bake_collection<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    carrier: Ty<'tcx>,
+    ty: &PlanType,
+    values: &[FrozenValue],
+) -> Result<Vec<BakedSlice<'tcx>>, PlanError> {
+    let PlanType::FrozenCollection(name, elements) = ty else {
+        return Err(invalid("expected a collection carrier"));
+    };
+    let (width, field_count) = match collections::from_str(name) {
+        Some(CollectionTypeId::FrozenList) => (1, 1),
+        Some(CollectionTypeId::FrozenSet) => (1, 2),
+        Some(CollectionTypeId::FrozenDict) => (2, 2),
+        _ => return Err(invalid("unknown collection carrier")),
+    };
+    let (definition, _) = static_carrier(carrier)?;
+    if elements.len() != width || definition.non_enum_variant().fields.len() != field_count {
+        return Err(invalid("unexpected collection arity or backing field count"));
     }
+    let (field, element) = slice_field(tcx, carrier, 0)?;
+    let (alloc_id, count) = allocate(tcx, element, width, values)?;
+    let mut slices = Vec::with_capacity(field_count);
+    slices.push(BakedSlice { field, alloc_id, count });
+    if field_count == 2 {
+        let (field, element) = slice_field(tcx, carrier, 1)?;
+        if element != tcx.types.u64 {
+            return Err(invalid("lookup index is not a static u64 slice"));
+        }
+        let index = frozen_key_index::bake(tcx, values, width)?;
+        let (alloc_id, count) = allocate_index(tcx, &index)?;
+        slices.push(BakedSlice { field, alloc_id, count });
+    }
+    Ok(slices)
+}
+
+/// Allocate the index at the target's u64 alignment and write its one-based row positions.
+fn allocate_index(tcx: TyCtxt<'_>, slots: &[u64]) -> Result<(AllocId, u64), PlanError> {
+    let layout = tcx
+        .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(tcx.types.u64))
+        .map_err(|error| invalid(format!("index layout: {error:?}")))?;
+    let count = u64::try_from(slots.len()).map_err(|_| invalid("index length"))?;
+    let size = layout
+        .size
+        .checked_mul(count, &tcx.data_layout)
+        .ok_or_else(|| invalid("index exceeds target limits"))?;
+    let mut allocation = Allocation::new(size, layout.align.abi, AllocInit::Uninit, ());
+    for (offset, row) in (0..count).zip(slots) {
+        put(
+            tcx,
+            &mut allocation,
+            layout.size * offset,
+            layout.size,
+            Scalar::from_u64(*row),
+        )?;
+    }
+    allocation.mutability = rustc_hir::Mutability::Not;
+    let id = tcx.reserve_and_set_memory_dedup(tcx.mk_const_alloc(allocation), mir::interpret::CTFE_ALLOC_SALT);
+    Ok((id, count))
 }
 
 /// Allocate source-ordered rows at their target-derived stride and alignment.
@@ -212,7 +286,7 @@ fn write<'tcx>(
             )
         }
         (ty::Adt(..), FrozenValue::Bytes(_)) if native_type(tcx, &PlanType::FrozenBytes)? == ty => {
-            let (_, _, field, element) = storage(tcx, ty)?;
+            let (field, element) = slice_field(tcx, ty, 0)?;
             if element != tcx.types.u8 {
                 return Err(invalid("frozen byte wrapper element"));
             }
@@ -236,9 +310,16 @@ fn write<'tcx>(
             )
         }
         (ty::Adt(..), FrozenValue::Collection(carrier, values)) if native_type(tcx, carrier)? == ty => {
-            let (_, _, _, element) = storage(tcx, ty)?;
-            let (id, count) = allocate(tcx, element, collection_width(carrier)?, values)?;
-            fat_pointer(tcx, allocation, offset + layout.fields.offset(0), id, count)
+            for (slot, slice) in bake_collection(tcx, ty, carrier, values)?.into_iter().enumerate() {
+                fat_pointer(
+                    tcx,
+                    allocation,
+                    offset + layout.fields.offset(slot),
+                    slice.alloc_id,
+                    slice.count,
+                )?;
+            }
+            Ok(())
         }
         _ => Err(invalid("literal does not match its checked storage type")),
     }

@@ -18,6 +18,7 @@
 
 use core::borrow::Borrow;
 use core::fmt;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 /// Represent an immutable string baked into the binary.
 ///
@@ -299,8 +300,8 @@ mod tests {
     /// `FrozenStr`, and a stored-key probe still works (#1757).
     #[test]
     fn frozen_dict_lookups_accept_borrowed_text_probes() {
-        const NAMES: FrozenDict<&'static str, i64> = FrozenDict::new(&[("alpha", 1), ("beta", 2)]);
-        const CODES: FrozenDict<FrozenStr, i64> = FrozenDict::new(&[(FrozenStr::new("a"), 10)]);
+        const NAMES: FrozenDict<&'static str, i64> = FrozenDict::new(&[("alpha", 1), ("beta", 2)], &[2, 0, 1, 0]);
+        const CODES: FrozenDict<FrozenStr, i64> = FrozenDict::new(&[(FrozenStr::new("a"), 10)], &[0, 1]);
         let runtime_probe = String::from("beta");
 
         assert_eq!(NAMES.get(runtime_probe.as_str()), Some(&2));
@@ -311,37 +312,32 @@ mod tests {
         assert!(CODES.contains_key(&FrozenStr::new("a")));
     }
 
+    /// Frozen slices and indexed collections retain the display of their mutable counterparts.
     #[test]
     fn frozen_values_match_mutable_display_shapes_issue1838() {
         assert_eq!(format!("{:?}", FrozenStr::new("x")), "\"x\"");
         assert_eq!(format!("{:?}", Some(FrozenStr::new("x"))), "Some(\"x\")");
         assert_eq!(format!("{}", FrozenList::new(&NAMES)), "[\"a\", \"b\"]");
         assert_eq!(format!("{}", FrozenList::new(&FLOATS)), "[100.0]");
-        assert_eq!(format!("{}", FrozenSet::new(&NAMES)), "{\"a\", \"b\"}");
-        assert_eq!(format!("{}", FrozenDict::new(&ENTRIES)), "{\"n\": 100.0}");
+        assert_eq!(format!("{}", FrozenSet::new(&NAMES, &[0, 0, 2, 1])), "{\"a\", \"b\"}");
+        assert_eq!(format!("{}", FrozenDict::new(&ENTRIES, &[0, 1])), "{\"n\": 100.0}");
     }
 }
 
-/// Represent an immutable set backed by a baked `'static` slice.
+/// Represent immutable, source-ordered elements with a baked membership index.
 ///
-/// ## Notes
-/// - Membership checks are **linear-time** (`O(n)`) by design (no hashing at runtime).
-/// - This is intended for small, baked sets.
-///
-/// ## Examples
 /// ```rust
 /// use incan_std_primitives::frozen::FrozenSet;
 ///
-/// static DATA: [i64; 2] = [1, 3];
-/// const S: FrozenSet<i64> = FrozenSet::new(&DATA);
-/// assert!(S.contains(&3));
+/// const SET: FrozenSet<i64> = FrozenSet::new(&[3, 1], &[0, 2, 1, 0]);
+/// assert!(SET.contains(&3));
 /// ```
-#[derive(PartialEq, Eq)]
 pub struct FrozenSet<T: 'static> {
     data: &'static [T],
+    index: &'static [u64],
 }
 
-// Copying a frozen handle copies only the reference to its immutable slice.
+// Copying a frozen handle copies the references to its immutable elements and index.
 impl<T: 'static> Copy for FrozenSet<T> {}
 
 impl<T: 'static> Clone for FrozenSet<T> {
@@ -352,9 +348,16 @@ impl<T: 'static> Clone for FrozenSet<T> {
 }
 
 impl<T: 'static> FrozenSet<T> {
-    /// Construct a frozen set from a baked `'static` slice.
-    pub const fn new(data: &'static [T]) -> Self {
-        Self { data }
+    /// Construct a frozen set from static elements and the lookup index produced by the Incan compiler.
+    ///
+    /// The index is empty for an empty set. Otherwise it is a power-of-two table of one-based element positions,
+    /// with zero marking a vacant slot. The compiler hashes each key with the pinned Rust toolchain's
+    /// `DefaultHasher` and inserts positions in source order, advancing through occupied slots.
+    pub const fn new(data: &'static [T], index: &'static [u64]) -> Self
+    where
+        T: Eq + Hash,
+    {
+        Self { data, index }
     }
 
     /// Return the number of elements.
@@ -372,12 +375,18 @@ impl<T: 'static> FrozenSet<T> {
         self.data.iter()
     }
 
-    /// Return true if the set contains `item` (linear scan).
+    /// Test membership using the baked index and the element's equality.
     pub fn contains(&self, item: &T) -> bool
     where
-        T: PartialEq,
+        T: Eq + Hash,
     {
-        self.data.contains(item)
+        self.contains_by(item, T::eq)
+    }
+
+    /// Test membership when a borrowed probe hashes like the stored element and has a different native layout.
+    #[doc(hidden)]
+    pub fn contains_by<Q: Eq + Hash + ?Sized>(&self, probe: &Q, matches: fn(&T, &Q) -> bool) -> bool {
+        find_indexed(self.data, self.index, probe, matches).is_some()
     }
 
     /// Return the underlying slice.
@@ -385,6 +394,15 @@ impl<T: 'static> FrozenSet<T> {
         self.data
     }
 }
+
+impl<T: PartialEq> PartialEq for FrozenSet<T> {
+    /// Compare the stored elements in their original order.
+    fn eq(&self, other: &Self) -> bool {
+        self.data == other.data
+    }
+}
+
+impl<T: Eq> Eq for FrozenSet<T> {}
 
 impl<T: fmt::Debug> fmt::Debug for FrozenSet<T> {
     /// Format the items as a set, like the `set` a frozen set was baked from.
@@ -400,23 +418,20 @@ impl<T: fmt::Debug> fmt::Display for FrozenSet<T> {
     }
 }
 
-/// Represent an immutable dictionary backed by baked `'static` key-value pairs.
+/// Represent immutable, source-ordered key-value pairs with a baked key index.
 ///
-/// ## Notes
-/// - Lookups are **linear-time** (`O(n)`) by design (no hashing at runtime).
-/// - This is intended for small, baked dictionaries.
-///
-/// ## Examples
 /// ```rust
 /// use incan_std_primitives::frozen::{FrozenDict, FrozenStr};
 ///
-/// static DATA: [(FrozenStr, i64); 2] = [(FrozenStr::new("a"), 1), (FrozenStr::new("b"), 2)];
-/// const D: FrozenDict<FrozenStr, i64> = FrozenDict::new(&DATA);
-/// assert_eq!(D.get(&FrozenStr::new("b")), Some(&2));
+/// const DICT: FrozenDict<FrozenStr, i64> = FrozenDict::new(
+///     &[(FrozenStr::new("a"), 1), (FrozenStr::new("b"), 2)],
+///     &[0, 0, 2, 1],
+/// );
+/// assert_eq!(DICT.get("b"), Some(&2));
 /// ```
-#[derive(PartialEq, Eq)]
 pub struct FrozenDict<K: 'static, V: 'static> {
     data: &'static [(K, V)],
+    index: &'static [u64],
 }
 
 // A frozen dictionary never copies an entry unless an owned read requests it.
@@ -430,9 +445,16 @@ impl<K: 'static, V: 'static> Clone for FrozenDict<K, V> {
 }
 
 impl<K: 'static, V: 'static> FrozenDict<K, V> {
-    /// Construct a frozen dict from baked key-value pairs.
-    pub const fn new(data: &'static [(K, V)]) -> Self {
-        Self { data }
+    /// Construct a frozen dict from static entries and the lookup index produced by the Incan compiler.
+    ///
+    /// The index is empty for an empty dict. Otherwise it is a power-of-two table of one-based entry positions,
+    /// with zero marking a vacant slot. The compiler hashes each key with the pinned Rust toolchain's
+    /// `DefaultHasher` and inserts positions in source order, advancing through occupied slots.
+    pub const fn new(data: &'static [(K, V)], index: &'static [u64]) -> Self
+    where
+        K: Eq + Hash,
+    {
+        Self { data, index }
     }
 
     /// Return the number of entries.
@@ -450,27 +472,31 @@ impl<K: 'static, V: 'static> FrozenDict<K, V> {
         self.data.iter()
     }
 
-    /// Return the value for `key`, if present (linear scan).
+    /// Return the first stored value for `key` using the baked index.
     ///
     /// Like `HashMap::get`, the probe may be any form the stored key type borrows as, so a `&'static str`- or
     /// `FrozenStr`-keyed dict answers a borrowed `str` probe that is not itself `'static`.
     pub fn get<Q>(&self, key: &Q) -> Option<&'static V>
     where
         K: Borrow<Q>,
-        Q: PartialEq + ?Sized,
+        Q: Eq + Hash + ?Sized,
     {
-        self.data
-            .iter()
-            .find_map(|(k, v)| if k.borrow() == key { Some(v) } else { None })
+        self.get_by(key, |stored, probe| stored.borrow() == probe)
     }
 
     /// Return true if `key` exists; the probe follows the same borrowing rule as [`Self::get`].
     pub fn contains_key<Q>(&self, key: &Q) -> bool
     where
         K: Borrow<Q>,
-        Q: PartialEq + ?Sized,
+        Q: Eq + Hash + ?Sized,
     {
         self.get(key).is_some()
+    }
+
+    /// Lend the first matching value when the probe hashes like the stored key and has a different native layout.
+    #[doc(hidden)]
+    pub fn get_by<Q: Eq + Hash + ?Sized>(&self, probe: &Q, matches: fn(&K, &Q) -> bool) -> Option<&'static V> {
+        find_indexed(self.data, self.index, probe, |(key, _), probe| matches(key, probe)).map(|(_, value)| value)
     }
 
     /// Return the underlying slice of entries.
@@ -478,6 +504,15 @@ impl<K: 'static, V: 'static> FrozenDict<K, V> {
         self.data
     }
 }
+
+impl<K: PartialEq, V: PartialEq> PartialEq for FrozenDict<K, V> {
+    /// Compare the stored entries in their original order.
+    fn eq(&self, other: &Self) -> bool {
+        self.data == other.data
+    }
+}
+
+impl<K: Eq, V: Eq> Eq for FrozenDict<K, V> {}
 
 impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for FrozenDict<K, V> {
     /// Format the entries as a map, like the `dict` a frozen dict was baked from.
@@ -505,9 +540,32 @@ pub fn frozen_list_contains_text<T: Borrow<str> + 'static>(value: FrozenList<T>,
     value.as_slice().iter().any(|item| item.borrow() == needle.as_str())
 }
 
-/// Return whether any element of a frozen set has `needle`'s text, scanning its baked slice in place (#2944).
+/// Test a borrowed string against the frozen set's baked index.
 #[must_use]
 #[allow(clippy::ptr_arg)]
 pub fn frozen_set_contains_text<T: Borrow<str> + 'static>(value: FrozenSet<T>, needle: &String) -> bool {
-    value.as_slice().iter().any(|item| item.borrow() == needle.as_str())
+    value.contains_by(needle.as_str(), |stored, probe| stored.borrow() == probe)
+}
+
+/// Check only the occupied slots on the key's probe path, preserving the first matching position.
+fn find_indexed<T, Q: Hash + ?Sized>(
+    data: &'static [T],
+    index: &[u64],
+    probe: &Q,
+    matches: impl Fn(&T, &Q) -> bool,
+) -> Option<&'static T> {
+    if index.is_empty() {
+        return None;
+    }
+    let mut hasher = DefaultHasher::new();
+    probe.hash(&mut hasher);
+    let start = (hasher.finish() as usize) & (index.len() - 1);
+    for slot in (start..index.len()).chain(0..start) {
+        let row = index[slot].checked_sub(1)?;
+        let entry = data.get(usize::try_from(row).ok()?)?;
+        if matches(entry, probe) {
+            return Some(entry);
+        }
+    }
+    None
 }

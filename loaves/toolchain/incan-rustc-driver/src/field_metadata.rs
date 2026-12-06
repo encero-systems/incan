@@ -207,14 +207,7 @@ fn entry(field: &FieldMetadata, carrier: &str, lifecycle: &str, span: Span) -> B
                     collections::as_str(CollectionTypeId::FrozenDict),
                     "new",
                 ],
-                thin_vec![expression(
-                    ast::ExprKind::AddrOf(
-                        ast::BorrowKind::Ref,
-                        ast::Mutability::Not,
-                        expression(ast::ExprKind::Array(ThinVec::new()), span)
-                    ),
-                    span
-                )],
+                thin_vec![static_slice(ThinVec::new(), span), static_slice(ThinVec::new(), span)],
                 span,
             ),
         ),
@@ -342,11 +335,6 @@ fn frozen_bytes(bytes: &[i64], span: Span) -> Box<ast::Expr> {
 /// Construct an immutable list of frozen earlier-name strings from static storage.
 fn frozen_text_list(values: &[String], span: Span) -> Box<ast::Expr> {
     let entries = values.iter().map(|value| frozen_text(value, span)).collect();
-    let array = expression(ast::ExprKind::Array(entries), span);
-    let slice = expression(
-        ast::ExprKind::AddrOf(ast::BorrowKind::Ref, ast::Mutability::Not, array),
-        span,
-    );
     call(
         &[
             "incan_std_primitives",
@@ -354,7 +342,16 @@ fn frozen_text_list(values: &[String], span: Span) -> Box<ast::Expr> {
             collections::as_str(CollectionTypeId::FrozenList),
             "new",
         ],
-        thin_vec![slice],
+        thin_vec![static_slice(entries, span)],
+        span,
+    )
+}
+
+/// Borrow an array literal as static frozen storage, including an empty index for empty metadata dictionaries.
+fn static_slice(entries: ThinVec<Box<ast::Expr>>, span: Span) -> Box<ast::Expr> {
+    let array = expression(ast::ExprKind::Array(entries), span);
+    expression(
+        ast::ExprKind::AddrOf(ast::BorrowKind::Ref, ast::Mutability::Not, array),
         span,
     )
 }

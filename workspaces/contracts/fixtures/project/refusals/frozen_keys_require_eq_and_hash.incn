@@ -1,0 +1,21 @@
+# behavior: Frozen set elements and frozen dictionary keys require Eq and Hash in annotations and const literals (#4051)
+# cli-commands:
+#   check src/main.incn --profile release
+# expect-stdout:
+# expect-stderr-contains:
+#   error[INCAN-T0114]: 'Float' cannot be a set element: it does not implement Eq and Hash
+#   error[INCAN-T0114]: 'Float' cannot be a dict key: it does not implement Eq and Hash
+#   --> <project>/src/main.incn:14:20
+#   --> <project>/src/main.incn:15:21
+#   --> <project>/src/main.incn:17:38
+#   --> <project>/src/main.incn:20:40
+# expect-exit: 1
+
+const FLOAT_SET = {1.5}
+const FLOAT_DICT = {2.5: 1}
+
+def unhashable_set(values: FrozenSet[float]) -> None:
+    pass
+
+def unhashable_dict(values: FrozenDict[float, int]) -> None:
+    pass

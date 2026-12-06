@@ -94,24 +94,6 @@ impl TypeChecker {
         resolved: Option<&ResolvedType>,
     ) {
         match (&annotation.node, resolved) {
-            (
-                Type::Generic(_, args),
-                Some(
-                    ResolvedType::FrozenList(element)
-                    | ResolvedType::FrozenSet(element)
-                    | ResolvedType::TypeToken(element),
-                ),
-            ) => {
-                if let [arg] = args.as_slice() {
-                    self.refuse_unhashable_collection_keys(arg, Some(element));
-                }
-            }
-            (Type::Generic(_, args), Some(ResolvedType::FrozenDict(key, value))) => {
-                if let [key_arg, value_arg] = args.as_slice() {
-                    self.refuse_unhashable_collection_keys(key_arg, Some(key));
-                    self.refuse_unhashable_collection_keys(value_arg, Some(value));
-                }
-            }
             (Type::Generic(_, args) | Type::DottedGeneric(_, args), _) => {
                 self.refuse_unhashable_generic_arguments(&annotation.node, args, resolved);
             }
@@ -166,16 +148,29 @@ impl TypeChecker {
             }
             _ => &[],
         };
-        let aligned = (args.len() == resolved_args.len()).then_some(resolved).flatten();
+        let wrapper_args = match (resolved, args.len()) {
+            (
+                Some(ResolvedType::FrozenList(inner) | ResolvedType::FrozenSet(inner) | ResolvedType::TypeToken(inner)),
+                1,
+            ) => [Some(inner.as_ref()), None],
+            (Some(ResolvedType::FrozenDict(key, value)), 2) => [Some(key.as_ref()), Some(value.as_ref())],
+            _ => [None, None],
+        };
+        let resolved_argument = |index| {
+            resolved_args
+                .get(index)
+                .or_else(|| wrapper_args.get(index).copied().flatten())
+        };
+        let aligned = resolved_argument(0).and(resolved);
         if let (Some(key), Some(role)) = (args.first(), self.written_hashed_collection_role(name, aligned)) {
-            let key_type = match resolved_args.first() {
+            let key_type = match resolved_argument(0) {
                 Some(key_type) => Cow::Borrowed(key_type),
                 None => Cow::Owned(self.resolve_known_annotation(&key.node)),
             };
             self.refuse_unhashable_collection_member(role, &key_type, key.span);
         }
         for (index, arg) in args.iter().enumerate() {
-            self.refuse_unhashable_collection_keys(arg, resolved_args.get(index));
+            self.refuse_unhashable_collection_keys(arg, resolved_argument(index));
         }
     }
 
@@ -195,11 +190,13 @@ impl TypeChecker {
         }
         let name = match resolved {
             Some(ResolvedType::Generic(name, _)) => name,
+            Some(ResolvedType::FrozenSet(_)) => return Some(HashedCollectionRole::SetElement),
+            Some(ResolvedType::FrozenDict(..)) => return Some(HashedCollectionRole::DictKey),
             _ => written?,
         };
         match collection_type_id(name) {
-            Some(CollectionTypeId::Set) => Some(HashedCollectionRole::SetElement),
-            Some(CollectionTypeId::Dict) => Some(HashedCollectionRole::DictKey),
+            Some(CollectionTypeId::Set | CollectionTypeId::FrozenSet) => Some(HashedCollectionRole::SetElement),
+            Some(CollectionTypeId::Dict | CollectionTypeId::FrozenDict) => Some(HashedCollectionRole::DictKey),
             _ if self.surface_type_named(name) == Some(SurfaceTypeId::HashMap) => Some(HashedCollectionRole::DictKey),
             _ => None,
         }

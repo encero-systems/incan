@@ -917,7 +917,8 @@ mod frozen {
             incan_std_primitives::frozen::FrozenList::new(&[b"ab", b"c"]);
         assert_eq!(frozen_list_byte_items(bytes), vec![b"ab".to_vec(), b"c".to_vec()]);
         assert_eq!(own_static_bytes::<&'static [u8]>(b"xy"), b"xy".to_vec());
-        let set = incan_std_primitives::frozen::FrozenSet::new(&[3_i64, 1]);
+        let set = incan_std_primitives::frozen::FrozenSet::new(&[3_i64, 1], &[0, 2, 1, 0]);
+        assert!(set.contains(&3) && !set.contains(&2));
         assert_eq!(frozen_set_length(set), 2);
         assert_eq!(frozen_set_length_ref(&set), 2);
         assert_eq!(frozen_set_items(set), vec![3, 1]);
@@ -928,14 +929,18 @@ mod frozen {
     /// missing key raises the quoted KeyError.
     #[test]
     fn frozen_dicts_find_first_matching_keys() {
-        let dict = incan_std_primitives::frozen::FrozenDict::new(&[("a", 1_i64), ("b", 2), ("a", 3)]);
+        let dict = incan_std_primitives::frozen::FrozenDict::new(
+            &[("a", 1_i64), ("b", 2), ("a", 3)],
+            &[0, 0, 2, 1, 3, 0, 0, 0],
+        );
         assert_eq!(frozen_dict_length(dict), 3);
         assert_eq!(frozen_dict_length_ref(&dict), 3);
         assert_eq!(frozen_dict_keys(dict), vec!["a", "b", "a"]);
         assert_eq!(frozen_dict_text_keys(dict), vec![text("a"), text("b"), text("a")]);
         assert_eq!(frozen_dict_text_get(dict, &text("b")), 2);
+        assert_eq!(frozen_dict_text_get(dict, &text("a")), 1);
         assert!(frozen_dict_text_contains(dict, &text("a")) && !frozen_dict_text_contains(dict, &text("z")));
-        let numbers = incan_std_primitives::frozen::FrozenDict::new(&NUMBERS);
+        let numbers = incan_std_primitives::frozen::FrozenDict::new(&NUMBERS, &[0, 1, 2, 0]);
         assert_eq!(frozen_dict_get(numbers, 2), "two");
         assert!(frozen_dict_contains(numbers, 1) && !frozen_dict_contains(numbers, 3));
         assert_eq!(
@@ -947,12 +952,12 @@ mod frozen {
             Some("KeyError: 'zz' not found in dict")
         );
         static PAIRS: [((u8, bool), &str); 2] = [((3, true), "first"), ((3, true), "second")];
-        let pairs = incan_std_primitives::frozen::FrozenDict::new(&PAIRS);
+        let pairs = incan_std_primitives::frozen::FrozenDict::new(&PAIRS, &[0, 1, 2, 0]);
         assert_eq!(frozen_dict_get(pairs, (3, true)), "first");
         assert!(frozen_dict_contains(pairs, (3, true)));
 
         static TEXT_KEYS: [((&str, u8), i64); 2] = [(("first", 3), 10), (("first", 3), 20)];
-        let keys = incan_std_primitives::frozen::FrozenDict::new(&TEXT_KEYS);
+        let keys = incan_std_primitives::frozen::FrozenDict::new(&TEXT_KEYS, &[1, 2, 0, 0]);
         let probe = (text("first"), 3);
         let same = |stored: &(&'static str, u8), probe: &(String, u8)| {
             super::super::frozen_key_text_equal(stored.0, &probe.0) && stored.1 == probe.1

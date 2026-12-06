@@ -76,8 +76,8 @@ pub(crate) fn borrow_frozen_receiver(
     borrow_observed_place(builder, place, span)
 }
 
-/// Test membership against the frozen wrapper's stored elements. Cross-layout probes compare borrowed components,
-/// while same-layout and whole-text probes call their native equality operations directly.
+/// Test membership without copying the collection. Frozen lists compare stored elements, while frozen sets probe the
+/// baked index. Cross-layout probes compare borrowed components when testing a candidate.
 pub(crate) fn frozen_sequence_contains(
     builder: &mut Builder,
     negated: bool,
@@ -90,7 +90,8 @@ pub(crate) fn frozen_sequence_contains(
     else {
         return Ok(false);
     };
-    let (text, exact, different) = match collections::from_str(&name) {
+    let collection = collections::from_str(&name);
+    let (text, exact, different) = match collection {
         Some(CollectionTypeId::FrozenList) => (
             "incan_std_primitives::frozen::frozen_list_contains_text",
             "incan_native_runtime::frozen_list_contains",
@@ -134,7 +135,9 @@ pub(crate) fn frozen_sequence_contains(
         if needs_key_predicate(storage) {
             run_probe(builder, different, receiver, &fields, probe, output.clone(), span)?;
         } else {
-            admit_membership_equality(builder, &collection_leaf(storage)?)?;
+            if collection == Some(CollectionTypeId::FrozenList) {
+                admit_membership_equality(builder, &collection_leaf(storage)?)?;
+            }
             let parameters = vec![value_type(builder, &receiver)?, value_type(builder, &probe)?];
             instantiated_external_call(
                 builder,
