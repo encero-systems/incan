@@ -44,15 +44,3 @@ pub def body_identity_profile(family: str) -> str:
     if family == "body-ir":
         return EXECUTABLE_BODY_PROFILE
     return IDENTITY_PROFILE
-
-
-pub def eligibility_key(origin: str, identity: str, name: str) -> RecordKey:
-    """Name the explicit record-fast-path decision for one successfully checked owner."""
-    return RecordKey(
-        family="eligibility",
-        identity_profile=IDENTITY_PROFILE,
-        origin=origin,
-        identity=identity,
-        facet=name,
-        context="checker-record",
-    )

@@ -11,6 +11,7 @@ from pub::incan_platform.store import (
     delete,
     finish_frame_reads,
     get,
+    keys_with_prefix,
     measure_frame_reads,
     put,
     read_counts,
@@ -40,7 +41,6 @@ from compiler_namespace_products import contract_key, interface_key, member_key
 from compiler_graph_records import reusable_evaluation
 from compiler_prepared_records import PreparedBodyRecordSource, member_plan_inputs
 from compiler_body_keys import namespace_header_key, namespace_key, project_declaration_slot
-from compiler_owner_records import read_eligibility
 from compiler_body_values import (
     invalid_namespace_modules,
     encode_body_inventory,
@@ -190,6 +190,7 @@ pub def test_successful_compile_outputs_publish_reusable_body_pairs() -> Result[
     published = publish_compiled_bodies(before, unit, output)?
     assert published.bodies == 1 and published.fallbacks == 1
     assert published.checking_evaluations == 2 and published.body_ir_evaluations == 2
+    assert store_result(keys_with_prefix(published.snapshot, "eligibility\t"))? == []
     assert published.snapshot.generation == before.generation + 1, "one compiled body publication used more than one generation"
     assert not output.is_file()
     check_dependency_refusals(scratch.path(), unit, published.snapshot, identity, declaration, local, final)?
@@ -357,15 +358,6 @@ def check_fallback_lowering(
     scratch: Path, unit: UnitDescription, graph: Snapshot, fallback_identity: str,
 ) -> Result[None, str]:
     """Check the published fallback and the authority required for its lowering products."""
-    fallback_key = RecordKey(
-        family="eligibility",
-        identity_profile="incan.stable-declaration/1",
-        origin="app",
-        identity=fallback_identity,
-        facet="other",
-        context="checker-record",
-    )
-    assert read_eligibility(fallback_key, required(graph, encode_record_key(fallback_key)?)?)? == Some("local record output refused: Unsupported(\"fixture\")")
     assert fallback_reasons(
         [CompiledBodyFallback(module="src/main.incn", name="other", identity=None, reason="exact producer refusal")],
     ) == ["src/main.incn::other: exact producer refusal"]

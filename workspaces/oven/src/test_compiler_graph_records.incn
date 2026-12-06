@@ -72,6 +72,7 @@ from compiler_graph_records import (
     reusable_family_records,
 )
 from compiler_prepared_records import PreparedBodyRecordSource
+from compiler_source_staging import stage_editable_dependency
 from compiler_ranked_build import RankedBuildInputs, contextual_ranked_pages
 from compiler_body_keys import body_key, namespace_header_key, namespace_key
 from compiler_plan_values import LOWERING_PROFILE, select_plan_modules, stage_plan_selection
@@ -649,7 +650,7 @@ pub def test_persisted_evaluations_reuse_only_while_every_witness_validates() ->
 
 
 pub def test_editable_dependency_signatures_use_the_captured_projection() -> Result[None, str]:
-    """Multiple reads from one editable module select signatures from its one publication-scoped projection."""
+    """Multiple reads from one editable module share its staged header and retain their distinct signatures."""
     source = "pub def value() -> int:\n    return 1\n\npub enum CodecFault:\n    Invalid\n"
     mut projections: Dict[str, compiler_source_projection.SourceProjection] = {}
     projections[editable_dependency_projection_key("provider", "lib")] = project_source("provider", "lib", source)?
@@ -669,6 +670,25 @@ pub def test_editable_dependency_signatures_use_the_captured_projection() -> Res
     )?
     assert value.key.origin == "provider" and value.key.facet == "value"
     assert fault.key.origin == "provider" and fault.key.facet == "enum:CodecFault"
+    empty = store_result(store_snapshot(memory_root()))?
+    mut transaction = begin(empty)
+    scope = ReadScope(snapshot=transaction.id, profile=CHECKER_PROFILE)
+    mut prepared = PreparedBodyRecordSource.open(scope)
+    stage_editable_dependency(
+        transaction, prepared, projections, "provider", "lib", "value",
+        "provider|module:lib|value|function|module|0|() -> int",
+    )?
+    stage_editable_dependency(
+        transaction, prepared, projections, "provider", "lib", "CodecFault",
+        "provider|module:lib|CodecFault|enum|module|0|CodecFault",
+    )?
+    header = projections[editable_dependency_projection_key("provider", "lib")].header
+    header_key = encode_record_key(header.key)?
+    assert [write.as_ref().key for write in transaction.writes if write.as_ref().key == header_key] == [header_key]
+    published = store_result(commit(transaction))?
+    assert required(published, header_key)? == header.encoded()?
+    for signature in [value, fault]:
+        assert required(published, encode_record_key(signature.key)?)? == signature.encoded()?
     original = (
         "pub class Parent:\n    pub value: int = 7\n"
         + "    pub def read(self) -> str:\n        return \"(\"\n"
