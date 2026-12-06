@@ -197,7 +197,7 @@ impl CheckedUnit<'_> {
                     plan.exports.iter().any(|export| export.name == name)
                 };
                 let surface = surface
-                    .encode(manifest, true, native_export, &sources)
+                    .encode(manifest, true, native_export, &sources, &program.modules[program.own..])
                     .map_err(|error| error.to_string())?;
                 report_uncovered_declarations(manifest, &surface, &sources);
                 Ok::<_, String>(surface)

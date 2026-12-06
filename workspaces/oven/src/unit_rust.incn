@@ -58,7 +58,7 @@ from provider_call_shapes import (
     stage_provider_call_shapes,
 )
 from scratch import scratch_directory
-from unit_freshness import Key, artifact_files, unit_key
+from unit_freshness import Key, published_artifact_files, unit_key
 from unit_publication import record_payload
 from compiler_facts import admit_fact
 from compiler_refusals import ordinary_compilation, replay_checked_warnings, retain_checked_warnings, warning_identity
@@ -269,13 +269,14 @@ def select_library(
         return Ok(compiled)
     # 4. Publication can add an indexed Rust ABI cache, and the new manifest decides whether a vocabulary worker
     #    belongs to the completed set; a partial set is never sealed.
-    for artifact in artifact_files(staged, library.package)?:
+    artifacts = published_artifact_files(staged, library.package)?
+    for artifact in artifacts:
         if not artifact.is_file():
             _ = staged.remove_tree()
             return Err(f"compiler did not publish {directory.joinpath(artifact.name()).0}")
     # 5. Each owned payload carries its producer identity into the fact; a borrowed worker keeps its own.
     borrowed = [worker.0 for worker in published_workers(library, staged)?]
-    for artifact in artifact_files(staged, library.package)?:
+    for artifact in artifacts:
         if artifact.0 not in borrowed:
             record_payload(artifact, key.digest, key.provenance)?
     if let Some(output_rows) = rows:
@@ -327,7 +328,7 @@ def compile_unbaked(
     if compiled.code != 0:
         return Ok(compiled)
     borrowed = [worker.0 for worker in published_workers(library, staged)?]
-    for artifact in artifact_files(staged, library.package)?:
+    for artifact in published_artifact_files(staged, library.package)?:
         if not artifact.is_file():
             return Err(f"compiler did not publish {artifact.0}")
         if artifact.0 not in borrowed:

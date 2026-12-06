@@ -1,0 +1,12 @@
+pub model Label:
+    value: int
+
+
+pub class Parent:
+    pub value: int
+
+    pub def score(self) -> int:
+        return self.value
+
+    pub def describe(self) -> str:
+        return f"{Label.__class_name__()}: {self.score()}"

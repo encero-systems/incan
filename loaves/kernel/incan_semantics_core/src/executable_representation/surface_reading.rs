@@ -163,23 +163,32 @@ impl SurfaceIndex {
         if u64::try_from(bytes.len()).ok() != Some(*length) {
             return Err(malformed("selected fragment length differs from its index"));
         }
-        let (mut declaration, remainder): (ExecutableDeclaration, _) =
-            postcard::take_from_bytes(bytes).map_err(|error| malformed(error.to_string()))?;
-        let (source, remainder) = PublishedSource::read(remainder)?;
-        if source.is_some() && declaration.portable_body().is_none() {
-            return Err(malformed("source coordinates have no executable body"));
-        }
-        let remainder = linked_layout_codec::restore(&mut declaration, remainder, admitted)?;
-        match declaration.nominal_mut() {
-            Some(nominal) => restore_trait_fields(std::slice::from_mut(nominal), remainder)?,
-            None if !remainder.is_empty() => return Err(malformed("unexpected declaration trailer")),
-            None => {}
-        }
-        if declaration.identity() != Some(identity) {
-            return Err(malformed("fragment identity differs from its index"));
-        }
-        Ok(PublishedDeclaration { declaration, source })
+        decode_selected_declaration(identity, bytes, admitted)
     }
+}
+
+/// Restore the selected wire fragment and validate its producer identity independently of how the range was addressed.
+pub(super) fn decode_selected_declaration(
+    identity: &CanonicalSymbolId,
+    bytes: &[u8],
+    admitted: Option<&crate::body_ir::LinkedLayoutWitness>,
+) -> Result<PublishedDeclaration, ExecutableRepresentationError> {
+    let (mut declaration, remainder): (ExecutableDeclaration, _) =
+        postcard::take_from_bytes(bytes).map_err(|error| malformed(error.to_string()))?;
+    let (source, remainder) = PublishedSource::read(remainder)?;
+    if source.is_some() && declaration.portable_body().is_none() {
+        return Err(malformed("source coordinates have no executable body"));
+    }
+    let remainder = linked_layout_codec::restore(&mut declaration, remainder, admitted)?;
+    match declaration.nominal_mut() {
+        Some(nominal) => restore_trait_fields(std::slice::from_mut(nominal), remainder)?,
+        None if !remainder.is_empty() => return Err(malformed("unexpected declaration trailer")),
+        None => {}
+    }
+    if declaration.identity() != Some(identity) {
+        return Err(malformed("fragment identity differs from its index"));
+    }
+    Ok(PublishedDeclaration { declaration, source })
 }
 
 /// Recognize the canonical address shared by a checked Validate constructor and its model.

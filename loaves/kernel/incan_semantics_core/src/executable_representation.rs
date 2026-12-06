@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+mod checked_bodies;
 mod class_callable_frames;
 mod class_receivers;
 mod linked_layout_codec;
@@ -24,7 +25,8 @@ mod source_locations;
 mod surface_build;
 mod surface_reading;
 
-pub use class_receivers::ClassReceiverBodies;
+pub use checked_bodies::PublishedBodyRange;
+pub use class_receivers::{ClassReceiverBodies, ClassReceiverMembers};
 pub use linked_layout_codec::{LINKED_LAYOUT_DIGEST_BYTES, LINKED_LAYOUT_WITNESS_BYTES};
 pub use module_codec::{
     MAX_OWNER_COORDINATES, append_owner_coordinates, decode_module, decode_owner, encode_graph_owner, encode_module,
@@ -117,7 +119,8 @@ use crate::body_ir::{
 /// Version 61 adds producer source coordinates to portable callable fragments. Version 60 has no source trailer.
 /// Version 62 distinguishes compiler-provided declarations from refused executable coverage in the surface index.
 /// Version 63 admits a separately authenticated section of caller-instantiable class receiver bodies.
-pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 63;
+/// Version 64 publishes every owned checked callable in the implementation section with authenticated references.
+pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 64;
 
 /// Only the binding-aware combined layout is admitted. Missing input authority cannot be reconstructed from a
 /// native ABI, and a prior layout cannot silently omit initializer transfers, explicit local obligations, returned
@@ -330,6 +333,10 @@ pub enum ExecutableDeclaration {
     EnumWithTraits(EnumDeclaration, Vec<crate::body_ir::TraitImplementation>),
     /// Governed receiver frames reachable only by the checked inheritance edge to the public class.
     ClassReceiverBodies(ClassReceiverBodies),
+    /// A declaration that the consumer must instantiate from the checked implementation section.
+    CheckedCallable(CanonicalSymbolId, PublishedBodyRange),
+    /// Exact member bodies authorized by a checked inheritance edge to this class.
+    ClassReceiverMembers(ClassReceiverMembers),
 }
 
 /// One selected executable declaration and its independently carried diagnostic coordinates.
@@ -441,6 +448,8 @@ impl ExecutableDeclaration {
             Self::Constant(value) => Some(&value.canonical),
             Self::TypeAlias(value) => Some(&value.canonical),
             Self::ClassReceiverBodies(bodies) => bodies.identity(),
+            Self::CheckedCallable(identity, _) => Some(identity),
+            Self::ClassReceiverMembers(members) => members.identity(),
             Self::Static(value) => {
                 if let crate::body_ir::StaticInitializer::Linked(accessors) = &value.initial
                     && (!matches!(

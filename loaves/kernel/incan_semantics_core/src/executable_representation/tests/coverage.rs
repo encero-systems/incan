@@ -196,10 +196,22 @@ fn only_reached_statics_expose_native_accessors() -> Result<(), Box<dyn std::err
     )?;
     let old_reader = SurfaceReader::open(&legacy)?;
     let new_reader = SurfaceReader::open(&prepared.bytes)?;
+    let ExecutableDeclaration::CheckedCallable(_, range) = new_reader.fragment(&entry)? else {
+        return Err("caller-instantiated body has no checked range".into());
+    };
+    let start = usize::try_from(range.offset)?;
+    let end = start + usize::try_from(range.length)?;
+    let selected = prepared
+        .checked_bodies
+        .get(start..end)
+        .ok_or("body range outside the artifact")?;
     assert_eq!(
         postcard::to_allocvec(&old_reader.fragment(&entry)?)?,
-        postcard::to_allocvec(&new_reader.fragment(&entry)?)?
+        postcard::to_allocvec(&range.decode(&entry, selected)?.declaration)?
     );
+    let mut damaged = selected.to_vec();
+    damaged[0] ^= 1;
+    assert!(range.decode(&entry, &damaged).is_err());
     let links = prepared
         .linked_statics
         .get(&counter)
@@ -220,6 +232,45 @@ fn only_reached_statics_expose_native_accessors() -> Result<(), Box<dyn std::err
         return Err("the fragment does not contain a static".into());
     };
     assert_eq!(storage.initial, StaticInitializer::Linked(Box::new(links.clone())));
+    Ok(())
+}
+
+/// An implementation catalog includes private and ordinary compiled callables with their actual frames.
+#[test]
+fn publishes_every_owned_body() -> Result<(), Box<dyn std::error::Error>> {
+    let mut compiled = body("compiled", 1);
+    compiled.type_parameters.clear();
+    let private = body("private", 2);
+    let module = module(vec![compiled, private]);
+    let public = std::collections::BTreeSet::from([identity("compiled", 1)]);
+    let prepared = super::super::prepare_surface(
+        std::slice::from_ref(&module),
+        "probe",
+        "1.2.3",
+        &public,
+        &std::collections::BTreeSet::new(),
+        true,
+        None,
+    )?;
+    let contents = &prepared.checked_bodies;
+    let catalog_end = contents.len();
+    let catalog_footer: [u8; 8] = contents[catalog_end - 8..catalog_end].try_into()?;
+    let catalog_start = catalog_end - 8 - usize::try_from(u64::from_le_bytes(catalog_footer))?;
+    let (version, catalog): (
+        u32,
+        std::collections::BTreeMap<CanonicalSymbolId, (super::super::PublishedBodyRange, bool)>,
+    ) = postcard::from_bytes(&contents[catalog_start..catalog_end - 8])?;
+    assert_eq!(version, EXECUTABLE_REPRESENTATION_VERSION);
+    assert_eq!(catalog.len(), module.bodies.len());
+    for expected in &module.bodies {
+        let identity = expected.canonical.as_ref().ok_or("test body has no checked identity")?;
+        let (range, projected) = catalog.get(identity).ok_or("checked body missing")?;
+        assert!(!projected);
+        let start = usize::try_from(range.offset)?;
+        let end = start + usize::try_from(range.length)?;
+        let actual: Body = postcard::from_bytes(&contents[start..end])?;
+        assert_eq!(&actual, expected);
+    }
     Ok(())
 }
 
@@ -770,17 +821,26 @@ fn portable_body_coordinates_round_trip_in_its_selected_range() -> Result<(), Bo
         },
     )]);
     let public = BTreeSet::from([public_id.clone()]);
-    let prepared = prepare_surface_fragments(&[module], "probe", &public, &BTreeSet::new(), true)?
-        .encode("probe", "1.2.3", &public, None, &sources)?;
+    let modules = [module];
+    let prepared = prepare_surface_fragments(&modules, "probe", &public, &BTreeSet::new(), true)?.encode(
+        "probe",
+        "1.2.3",
+        &public,
+        None,
+        &sources,
+        Some(&modules),
+    )?;
     let reader = SurfaceReader::open(&prepared.bytes)?;
-    let DeclarationCoverage::Covered { offset, length, .. } = reader.index().coverage(&public_id)? else {
-        return Err("portable template should be covered".into());
+    let ExecutableDeclaration::CheckedCallable(_, range) = reader.fragment(&public_id)? else {
+        return Err("portable template has no checked range".into());
     };
-    let start = usize::try_from(*offset)?;
-    let end = start + usize::try_from(*length)?;
-    let selected = reader
-        .index()
-        .decode_published_declaration(&public_id, &reader.payload()[start..end])?;
+    let start = usize::try_from(range.offset)?;
+    let end = start + usize::try_from(range.length)?;
+    let bytes = prepared
+        .checked_bodies
+        .get(start..end)
+        .ok_or("body range outside the archive")?;
+    let selected = range.decode(&public_id, bytes)?;
     let source = selected.source.ok_or("missing producer positions")?;
     assert_eq!(source.file, "src/lib.incn");
     assert_eq!(source.location(114), Some((3, 5)));

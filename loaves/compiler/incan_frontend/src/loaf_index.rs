@@ -30,6 +30,7 @@ mod native_reference;
 mod retained;
 
 use lazy_entry::IndexedLoaf;
+pub use lazy_entry::{CHECKED_BODY_ARCHIVE_EXTENSION, EXECUTABLE_REPRESENTATION_EXTENSION};
 pub use native_reference::{NATIVE_CLOSURE_SCHEMA, NativeAnchors, NonUtf8NativePath, PublishedNativeClosure};
 
 /// What this process keeps of the Loaves it read: each store, how many readings it holds and their files' bytes.
@@ -90,9 +91,6 @@ use crate::library_manifest::{ExportIdentity, LibraryManifest};
 
 /// The extension of a Loaf's library manifest, `<name>.incnlib`.
 pub const LIBRARY_MANIFEST_EXTENSION: &str = "incnlib";
-
-/// The extension of a Loaf's executable representation, `<name>.incnbody`.
-pub const EXECUTABLE_REPRESENTATION_EXTENSION: &str = "incnbody";
 
 /// The identity of one compiled Loaf: its package, version, manifest digest and public feature projection.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

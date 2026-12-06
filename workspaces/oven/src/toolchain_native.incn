@@ -33,7 +33,7 @@ from unit_rust import add_extern, add_rust_root, prepare_linked
 from vocabulary import published_workers, stage_vocabulary
 from unit_reading import read_unit
 from unit_transport import read_unit_document
-from unit_freshness import artifact_files, record, unit_key
+from unit_freshness import published_artifact_files, record, unit_key
 from codegen import compiled_arguments
 from native_driver_facts import retain_release_driver_facts
 from error_text import json_result
@@ -145,7 +145,7 @@ def publish_prepared(arguments: list[str]) -> Result[None, str]:
             return Err("native publication changed while exporting its graph")
         return Ok(None)
     # Checking-only interfaces have no native library; their emission mode already distinguishes their identity.
-    outputs = [artifact for artifact in artifact_files(directory, unit.package)? if artifact.is_file()]
+    outputs = [artifact for artifact in published_artifact_files(directory, unit.package)? if artifact.is_file()]
     if len(outputs) == 0:
         return Err("native compilation published no unit payloads")
     return record(directory.joinpath(".oven-inputs.sha256"), key, outputs, published_workers(unit, directory)?)
