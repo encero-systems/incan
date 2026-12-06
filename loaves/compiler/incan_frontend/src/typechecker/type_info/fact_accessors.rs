@@ -589,7 +589,7 @@ impl TypeCheckInfo {
         }
     }
 
-    /// Clear only direct-route hook facts between two synthetic resolutions, leaving legacy's probe state unchanged.
+    /// Clear the hook's reference and direct call facts before the next synthetic resolution uses the same span.
     pub(crate) fn clear_body_ir_call_site_facts(&mut self, span: Span) {
         let key = span;
         self.protocols.explicit_input_calls.remove(&key);
@@ -604,6 +604,8 @@ impl TypeCheckInfo {
         self.calls.body_ir_factory_owner_types.remove(&key);
         self.calls.body_ir_async_call_targets.remove(&key);
         self.calls.body_ir_self_result_methods.remove(&key);
+        self.references.resolved_identities.remove(&key);
+        self.references.stable_declaration_contexts.remove(&key);
         self.traits.self_method_identities.remove(&key);
         self.traits.self_method_result_types.remove(&key);
         self.traits.self_method_params.remove(&key);

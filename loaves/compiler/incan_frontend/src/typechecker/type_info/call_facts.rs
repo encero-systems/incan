@@ -1,9 +1,9 @@
 //! Call, protocol, operator and method dispatch facts, and identifier kinds.
 
 use super::{
-    BTreeMap, BTreeSet, BodyIrReexportCallInfo, BuiltinFnId, BuiltinMethodId, CallableParam, CanonicalSymbolId,
-    CollectionTypeId, ConstructorFieldBinding, HashMap, HashSet, ImplementationTypeParamInfo, ResolvedType,
-    RustFunctionSig, Span,
+    BTreeMap, BTreeSet, BodyIrReexportCallInfo, BuiltinFnId, BuiltinMethodId, CallableParam,
+    CanonicalStableDeclarationContext, CanonicalSymbolId, CollectionTypeId, ConstructorFieldBinding, HashMap, HashSet,
+    ImplementationTypeParamInfo, ResolvedType, RustFunctionSig, Span,
 };
 
 /// Call-site semantic decisions selected by the typechecker.
@@ -349,7 +349,7 @@ pub enum ResolvedMethodDispatch {
     },
 }
 
-/// Exact checker-selected calls behind one structural or fallible iteration; only Body IR consumes this record.
+/// Exact checker-selected calls behind one structural or fallible iteration, used by dependency reads and Body IR.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BodyIrIterationHooksInfo {
     /// Call that materializes the iterator before the first poll. None transfers a checked owned source iterator
@@ -364,6 +364,8 @@ pub struct BodyIrIterationHooksInfo {
 pub struct BodyIrProtocolCallInfo {
     /// Exact source or active SDK declaration; absent remains a named refusal.
     pub canonical: Option<CanonicalSymbolId>,
+    /// Checked enclosing declaration held with the member while the written call's reference is restored.
+    pub declaration_context: Option<CanonicalStableDeclarationContext>,
     /// Exact checked trait instantiation for this Body IR-only hook snapshot; the written call's facts stay intact.
     pub dispatch: Option<ResolvedMethodDispatch>,
     /// Checked ordinary parameters, excluding the receiver, including their default-presence contract.
