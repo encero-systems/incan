@@ -1,0 +1,84 @@
+"""Use the result of a generic function or method to determine its type arguments."""
+
+
+model Failure:
+    reason: str
+
+    pub def one[T](self) -> Result[T, str]:
+        """Return the reason with a context-selected success type."""
+        return Err(self.reason)
+
+    pub def two[T, U](self) -> Result[tuple[T, U], str]:
+        """Return the reason with both success types selected by context."""
+        return Err(self.reason)
+
+
+def refuse[T](reason: str) -> Result[T, str]:
+    """Return a failure for the success type selected by the caller."""
+    return Err(reason)
+
+
+def refuse_pair[T, U](reason: str) -> Result[tuple[T, U], str]:
+    """Return a failure for the pair selected by the caller."""
+    return Err(reason)
+
+
+def finish[T](outcome: Result[T, str]) -> Result[T, str]:
+    """Use the success arm's type for the failure call."""
+    result = match outcome:
+        Ok(value) => Ok(value)
+        Err(reason) => refuse(reason)
+    return result
+
+
+def finish_pair[T, U](outcome: Result[tuple[T, U], str]) -> Result[tuple[T, U], str]:
+    """Use a later success arm to determine both method arguments."""
+    result = match outcome:
+        Err(reason) => Failure(reason=reason).two()
+        Ok(value) => Ok(value)
+    return result
+
+
+def finish_function_pair[T, U](outcome: Result[tuple[T, U], str]) -> Result[tuple[T, U], str]:
+    """Keep the success arm's tuple annotation when inferring the failure call."""
+    result = match outcome:
+        Ok(value) => Ok(value)
+        Err(reason) => refuse_pair(reason)
+    return result
+
+
+def from_return() -> tuple[Result[int, str], Result[tuple[int, bool], str]]:
+    """Pass the return's expected types through a tuple to each call."""
+    return (Failure(reason="method return").one(), refuse_pair("function return"))
+
+
+def show_one(result: Result[int, str]) -> None:
+    """Print the outcome of the single-parameter call."""
+    match result:
+        Ok(value) => println(value)
+        Err(reason) => println(reason)
+
+
+def show_pair(result: Result[tuple[int, bool], str]) -> None:
+    """Print the outcome of the two-parameter call."""
+    match result:
+        Ok(value) => println(value[0], value[1])
+        Err(reason) => println(reason)
+
+
+pub def main() -> None:
+    """Exercise annotations, returns, argument types, later uses, and branch joins."""
+    first: Result[int, str] = refuse("function binding")
+    second: Result[tuple[int, bool], str] = Failure(reason="method binding").two()
+    show_one(first)
+    show_pair(second)
+    method_return, function_return = from_return()
+    show_one(method_return)
+    show_pair(function_return)
+    show_one(Failure(reason="method argument").one())
+    show_pair(refuse_pair("function argument"))
+    later = Failure(reason="method later use").one()
+    show_one(later)
+    show_one(finish(Err("function match")))
+    show_pair(finish_pair(Err("method match")))
+    show_pair(finish_function_pair(Err("function pair match")))

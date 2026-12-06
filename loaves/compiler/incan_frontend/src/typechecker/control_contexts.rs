@@ -91,14 +91,25 @@ impl TypeChecker {
     /// `Option` payload in that branch itself, and its type is recorded with the open parts the result fills, so the
     /// `None` or `Err(...)` of one branch is built with the payload or side another branch gives. The branches of the
     /// generated construct then share one type, as Rust requires of the arms of a `match` and the values of a `loop`.
+    /// A checked open call contributes its known result parts and can take its remaining binders from the common type.
     pub(in crate::typechecker) fn unify_branch_value_types(
         &mut self,
         values: &[(ResolvedType, Span)],
         expected: Option<&ResolvedType>,
     ) -> Option<ResolvedType> {
-        let mut participating = values
-            .iter()
-            .filter(|(ty, _)| !matches!(ty, ResolvedType::Unknown | ResolvedType::Never));
+        let open = (!self.type_info.expressions.body_ir_open_values.is_empty()).then(|| {
+            values
+                .iter()
+                .map(|(_, span)| self.open_branch_value_type(*span))
+                .collect::<Vec<_>>()
+        });
+        let branches = || {
+            values.iter().enumerate().map(|(index, (ty, span))| {
+                let open = open.as_ref().and_then(|types| types[index].as_ref());
+                (open.unwrap_or(ty), span)
+            })
+        };
+        let mut participating = branches().filter(|(ty, _)| !matches!(ty, ResolvedType::Unknown | ResolvedType::Never));
         let result_ty = match expected {
             Some(expected) => {
                 if let Some((ty, span)) = participating.find(|(ty, _)| !self.types_compatible(ty, expected)) {
@@ -135,7 +146,10 @@ impl TypeChecker {
                 result_ty
             }
         };
-        for (ty, span) in values {
+        for (ty, span) in branches() {
+            if open.is_some() {
+                self.constrain_open_value_destination(*span, &result_ty);
+            }
             if *ty != result_ty {
                 self.record_value_destination_if_compatible(*span, ty, &result_ty);
                 let mut filled = ty.clone();

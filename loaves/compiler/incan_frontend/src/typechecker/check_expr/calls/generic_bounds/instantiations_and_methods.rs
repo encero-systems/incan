@@ -499,6 +499,9 @@ impl TypeChecker {
                     &method_info.type_param_bound_details,
                 );
             }
+            if explicit_type_args.is_empty() {
+                self.retain_open_source_method(&method_info, &return_type, &type_bindings, call_site_span);
+            }
         }
 
         if self.errors.len() == errors_before_call {

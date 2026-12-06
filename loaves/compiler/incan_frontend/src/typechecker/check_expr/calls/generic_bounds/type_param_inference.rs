@@ -255,7 +255,8 @@ impl TypeChecker {
     /// `helpers`, against the caller's `Box[int]`) share that structure even when their names differ.
     /// Native re-exports compare by their shared identity; a source collection expands only when the native template
     /// needs its metadata-defaulted owner slots. Whole type parameters still bind the source argument unchanged, and
-    /// a provisional unresolved seed can be closed by later structural evidence.
+    /// a provisional unresolved seed can be closed by later structural evidence. A tuple template binds against
+    /// either source spelling of the same tuple slots.
     pub(in crate::typechecker) fn infer_type_param_bindings(
         &self,
         expected: &ResolvedType,
@@ -313,7 +314,7 @@ impl TypeChecker {
                 }
             }
             ResolvedType::Tuple(expected_items) => {
-                if let ResolvedType::Tuple(actual_items) = actual {
+                if let Some(actual_items) = actual.tuple_elements() {
                     for (e, a) in expected_items.iter().zip(actual_items.iter()) {
                         self.infer_type_param_bindings(e, a, bindings);
                     }

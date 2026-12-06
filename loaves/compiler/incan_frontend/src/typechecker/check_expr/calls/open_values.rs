@@ -4,10 +4,11 @@ use std::collections::HashMap;
 
 use super::TypeChecker;
 use super::body_ir_generics::{concrete, normalized};
+use super::generic_bounds::first_open_type_param;
 use crate::ast::{Expr, Span, Spanned};
 use crate::diagnostics::errors;
-use crate::resolved_type_subst::{substitute_resolved_type, type_param_subst_map};
-use crate::symbols::{FunctionInfo, ResolvedType, TypeInfo};
+use crate::resolved_type_subst::{map_resolved_type_leaves, substitute_resolved_type, type_param_subst_map};
+use crate::symbols::{CallableParam, FunctionInfo, MethodInfo, ResolvedType, TypeInfo};
 use crate::typechecker::type_info::{BodyIrOpenCall, BodyIrOpenValue};
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind};
 
@@ -18,32 +19,111 @@ impl TypeChecker {
         &mut self,
         info: &FunctionInfo,
         names: &[String],
-        bindings: &HashMap<String, ResolvedType>,
+        bindings: HashMap<String, ResolvedType>,
         span: Span,
         identity: Option<&CanonicalSymbolId>,
     ) {
+        let Some(identity) = identity.filter(|identity| identity.kind == SemanticSourceTargetKind::Function) else {
+            return;
+        };
         if info.is_async
             || names.len() != info.type_params.len()
             || info.type_param_bound_details.values().any(|bounds| !bounds.is_empty())
-            || identity.is_none_or(|identity| identity.kind != SemanticSourceTargetKind::Function)
-            || self.type_info.expressions.body_ir_open_values.contains_key(&span)
         {
             return;
         }
         let result = normalized(&info.return_type, names, self);
+        self.retain_open_call(span, identity, names, &info.params, result, bindings);
+    }
+
+    /// Give an undetermined result-only method binder the same lexical inference scope as a function's binder.
+    /// Owner arguments are already substituted in the result. A complete checked method choice needs no scope.
+    pub(in crate::typechecker::check_expr) fn retain_open_source_method(
+        &mut self,
+        info: &MethodInfo,
+        result: &ResolvedType,
+        bindings: &HashMap<String, ResolvedType>,
+        span: Span,
+    ) {
+        let Some(identity) = info
+            .identity
+            .as_ref()
+            .filter(|identity| identity.kind == SemanticSourceTargetKind::Method)
+        else {
+            return;
+        };
+        if info.is_async
+            || info.type_params.is_empty()
+            || info.type_param_bound_details.values().any(|bounds| !bounds.is_empty())
+            || self.has_settled_call_arguments(span, info.type_params.len())
+        {
+            return;
+        }
+        let result = normalized(result, &info.type_params, self);
+        let known = info.type_params.iter().filter_map(|parameter| {
+            let ty = bindings.get(parameter).filter(|ty| concrete(ty))?;
+            Some((parameter.clone(), ty.clone()))
+        });
+        self.retain_open_call(span, identity, &info.type_params, &info.params, result, known.collect());
+    }
+
+    /// Keep a private binder template and retain the declaration only when a result-only parameter may need a refusal.
+    fn retain_open_call(
+        &mut self,
+        span: Span,
+        identity: &CanonicalSymbolId,
+        names: &[String],
+        inputs: &[CallableParam],
+        result: ResolvedType,
+        bindings: HashMap<String, ResolvedType>,
+    ) {
+        if self.type_info.expressions.body_ir_open_values.contains_key(&span) {
+            return;
+        }
+        let return_only = self.return_only_parameters(span, identity, names, inputs, &result);
+        if identity.kind == SemanticSourceTargetKind::Method && return_only.is_none() {
+            return;
+        }
         let group = self.type_info.expressions.body_ir_open_calls.len();
         self.type_info.expressions.body_ir_open_calls.push(BodyIrOpenCall {
             span,
             parameters: names.to_vec(),
             result: result.clone(),
-            bindings: bindings.clone(),
+            bindings,
+            return_only,
             invalidated: false,
-            settled: false,
         });
         self.type_info
             .expressions
             .body_ir_open_values
             .insert(span, BodyIrOpenValue { group, ty: result });
+    }
+
+    /// Locate result-only binders within the selected signature. A decorator's application settles its own factory.
+    fn return_only_parameters(
+        &self,
+        span: Span,
+        identity: &CanonicalSymbolId,
+        names: &[String],
+        inputs: &[CallableParam],
+        result: &ResolvedType,
+    ) -> Option<(CanonicalSymbolId, Vec<usize>)> {
+        if self.body_ir_decorator_factory_span == Some(span) {
+            return None;
+        }
+        let positions = names
+            .iter()
+            .enumerate()
+            .filter_map(|(position, name)| {
+                let name = std::slice::from_ref(name);
+                (first_open_type_param(result, name).is_some()
+                    && inputs
+                        .iter()
+                        .all(|input| first_open_type_param(&input.ty, name).is_none()))
+                .then_some(position)
+            })
+            .collect::<Vec<_>>();
+        (!positions.is_empty()).then(|| (identity.clone(), positions))
     }
 
     /// Tie one assignment to the initializer's existing binder scope, invalidating a reused lexical storage slot.
@@ -179,28 +259,91 @@ impl TypeChecker {
         }
     }
 
+    /// Supply the known parts of an open branch value to a join. Only the exact call group's placeholders are
+    /// replaced. An enclosing declaration's own type parameters remain valid types in its body.
+    pub(in crate::typechecker) fn open_branch_value_type(&self, span: Span) -> Option<ResolvedType> {
+        let value = self.type_info.expressions.body_ir_open_values.get(&span)?;
+        let call = &self.type_info.expressions.body_ir_open_calls[value.group];
+        let (_, positions) = call.return_only.as_ref()?;
+        Some(map_resolved_type_leaves(&value.ty, &|leaf| {
+            let ResolvedType::TypeVar(name) = leaf else {
+                return None;
+            };
+            call.bindings.get(name).cloned().or_else(|| {
+                positions
+                    .iter()
+                    .any(|&position| call.parameters[position] == *name)
+                    .then_some(ResolvedType::Unknown)
+            })
+        }))
+    }
+
     /// Apply retained adaptation destinations and publish each complete lexical inference group.
     pub(in crate::typechecker) fn settle_open_value_destinations(&mut self) {
         self.check_work.open_value_settlements += 1;
         self.settle_body_open_values();
     }
 
-    /// Settle one complete lexical owner from its checked destinations; no other body's state is consulted.
+    /// Settle one complete lexical owner from its checked destinations. Only the published facts and diagnostics cross
+    /// the body boundary; the temporary binder scopes belong to this check.
     pub(in crate::typechecker) fn settle_body_open_values(&mut self) {
-        let destinations = self.type_info.expressions.value_destination_types.clone();
+        let expressions = &self.type_info.expressions;
+        if expressions.body_ir_open_calls.is_empty() {
+            return;
+        }
+        let destinations = expressions
+            .body_ir_open_values
+            .keys()
+            .filter_map(|span| {
+                expressions
+                    .value_destination_types
+                    .get(span)
+                    .map(|actual| (*span, actual.clone()))
+            })
+            .collect::<Vec<_>>();
         for (span, actual) in destinations {
-            if let Some(value) = self.type_info.expressions.body_ir_open_values.get(&span).cloned()
-                && !self.type_info.expressions.body_ir_open_calls[value.group].settled
-            {
-                self.constrain_open_value(value.group, &value.ty, &actual, span);
-            }
+            self.constrain_open_value_destination(span, &actual);
         }
         for group in 0..self.type_info.expressions.body_ir_open_calls.len() {
-            if !self.type_info.expressions.body_ir_open_calls[group].settled {
-                self.publish_open_value_group(group);
-                self.type_info.expressions.body_ir_open_calls[group].settled = true;
-            }
+            self.publish_open_value_group(group);
+            self.refuse_unsettled_result_only_call(group);
         }
+        let expressions = &mut self.type_info.expressions;
+        expressions.body_ir_open_calls.clear();
+        expressions.body_ir_open_values.clear();
+        expressions.body_ir_open_bindings.clear();
+    }
+
+    /// Confirm that the checked call facts supply every selected binder, in declaration order.
+    fn has_settled_call_arguments(&self, span: Span, count: usize) -> bool {
+        self.type_info
+            .calls
+            .body_ir_call_type_arguments
+            .get(&span)
+            .or_else(|| self.type_info.calls.call_site_monomorph_type_args.get(&span))
+            .is_some_and(|args| args.len() == count && args.iter().all(concrete))
+    }
+
+    /// Diagnose the first missing result-only type argument after all checked uses of the call have settled.
+    fn refuse_unsettled_result_only_call(&mut self, group: usize) {
+        let call = &self.type_info.expressions.body_ir_open_calls[group];
+        let Some((identity, positions)) = &call.return_only else {
+            return;
+        };
+        if self.has_settled_call_arguments(call.span, call.parameters.len()) {
+            return;
+        }
+        let Some(parameter) = positions
+            .iter()
+            .map(|&position| &call.parameters[position])
+            .find(|parameter| call.invalidated || !call.bindings.get(*parameter).is_some_and(concrete))
+        else {
+            return;
+        };
+        let error = errors::type_param_not_determined(&identity.declaration_name, parameter, "argument", call.span)
+            .with_hint("Write the call's type arguments or give its result a type annotation".to_owned());
+        let error = self.with_declared_type_param(error, Some(identity), parameter);
+        self.errors.push(error);
     }
 
     /// Apply the shared checker unifier to one group's holes, refusing contradictory concrete constraints.

@@ -1,4 +1,4 @@
-# behavior: run and build print source refusals exactly as check does, as rendered diagnostics rather than quoted and escaped debug strings; a transparent alias remains the displayed parameter spelling for ordinary and type-token mismatches while compatibility uses its normalized target (#1033), and an enum constructed through its plain name keeps that source name instead of an internal carrier (#2763)
+# behavior: Check, run, and build report source refusals with the source spellings of aliases and enum types (#1033, #2763) and identify undetermined result-only type arguments at their calls (#NNNN).
 # cli-commands:
 #   check src/main.incn
 #   run src/main.incn
@@ -11,6 +11,8 @@
 #   Argument 'text' of 'accept_text' has type mismatch: expected 'Str', found 'Color'
 #   Pass a value of type 'Str' to 'accept_text', or change parameter 'text' to accept 'Color'
 #   count: int = "seven"
+#   error[INCAN-T0001]: Type parameter 'T' of 'refuse_pair' is not determined
+#   error[INCAN-T0001]: Type parameter 'T' of 'refuse' is not determined
 # expect-exit: 1
 
 type Count = int
@@ -33,6 +35,19 @@ def accept_text(text: str) -> None:
     pass
 
 
+model Failure:
+    reason: str
+
+    pub def refuse[T](self) -> Result[T, str]:
+        """Return a failure for any success type."""
+        return Err(self.reason)
+
+
+def refuse_pair[T, U](reason: str) -> Result[tuple[T, U], str]:
+    """Return a failure for any pair of success types."""
+    return Err(reason)
+
+
 def main() -> None:
     count: int = "seven"
     accept_count("seven")
@@ -40,3 +55,5 @@ def main() -> None:
     color = Color.Red(1)
     accept_text(color)
     println(count)
+    _ = refuse_pair("missing result type")
+    _ = Failure(reason="missing result type").refuse()

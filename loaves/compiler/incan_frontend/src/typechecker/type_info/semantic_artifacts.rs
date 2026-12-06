@@ -220,8 +220,8 @@ pub(crate) struct BodyIrOpenCall {
     pub parameters: Vec<String>,
     pub result: ResolvedType,
     pub bindings: HashMap<String, ResolvedType>,
-    /// This complete lexical group has passed explicit destination settlement.
-    pub settled: bool,
+    /// The selected declaration and its parameters that only the result can determine.
+    pub return_only: Option<(CanonicalSymbolId, Vec<usize>)>,
     pub invalidated: bool,
 }
 

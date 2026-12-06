@@ -1,4 +1,4 @@
-# behavior: 15 former emit calls and builtins cases run in order, each program from its own module: abs_and_sum_are_overflow_checked, isinstance_str_over_const_union_and_option, minimum_integer_constants, static_method_with_str_argument, std_testing_assert_helpers, arguments_binding_one_type_parameter_widen_to_one_type, await_through_a_module_binding, bounded_type_arguments_the_call_settles_or_expects, closure_parameters_from_their_context, closures_returning_constructors_have_their_own_result, collection_literals_of_constructors_share_one_result_type, compiled_stdlib_module_function_call, constructor_arguments_take_the_type_arguments_the_call_infers, dev7_numeric_instantiation_concrete_model_fields, dev7_numeric_instantiation_generic_equality
+# behavior: The former emit calls and builtins cases run in order, each from its own module: abs_and_sum_are_overflow_checked, isinstance_str_over_const_union_and_option, minimum_integer_constants, static_method_with_str_argument, std_testing_assert_helpers, arguments_binding_one_type_parameter_widen_to_one_type, await_through_a_module_binding, bounded_type_arguments_the_call_settles_or_expects, closure_parameters_from_their_context, closures_returning_constructors_have_their_own_result, collection_literals_of_constructors_share_one_result_type, compiled_stdlib_module_function_call, constructor_arguments_take_the_type_arguments_the_call_infers, dev7_numeric_instantiation_concrete_model_fields, dev7_numeric_instantiation_generic_equality. Return-only function and method arguments are inferred from the result's binding, return, typed consumer, or match arm (#NNNN).
 # expect-stdout:
 #  5
 #  7
@@ -119,6 +119,16 @@
 #  true
 #  猫
 #  2
+#  function binding
+#  method binding
+#  method return
+#  function return
+#  method argument
+#  function argument
+#  method later use
+#  function match
+#  method match
+#  function pair match
 
 """Run the program of each former case in order."""
 
@@ -137,6 +147,7 @@ import compiled_stdlib_module_function_call
 import constructor_arguments_take_the_type_arguments_the_call_infers
 import dev7_numeric_instantiation_concrete_model_fields
 import dev7_numeric_instantiation_generic_equality
+import return_only_call_arguments
 
 
 async def main() -> None:
@@ -156,3 +167,4 @@ async def main() -> None:
     constructor_arguments_take_the_type_arguments_the_call_infers.main()
     dev7_numeric_instantiation_concrete_model_fields.main()
     dev7_numeric_instantiation_generic_equality.main()
+    return_only_call_arguments.main()

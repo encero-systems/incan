@@ -216,7 +216,7 @@ impl TypeChecker {
                 self.type_info.calls.inferred_call_result_types.insert(span, result);
             }
         } else {
-            self.retain_open_source_call(info, &names, &bindings, span, identity);
+            self.retain_open_source_call(info, &names, bindings, span, identity);
         }
     }
 

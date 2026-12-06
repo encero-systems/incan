@@ -638,7 +638,8 @@ fn has_open_part(ty: &ResolvedType) -> bool {
 ///
 /// The branches of a value-producing construct share one type the same way (see
 /// [`TypeChecker::unify_branch_value_types`]): `None` and `Some("a")` as two `match` arms are one `Option[str]`,
-/// whichever arm comes first.
+/// whichever arm comes first. The two checked encodings of a tuple expose the same slots when a result gets its type
+/// from a branch.
 pub(in crate::typechecker) fn fill_open_result_parts(
     member: &mut ResolvedType,
     observed: &ResolvedType,
@@ -662,9 +663,15 @@ pub(in crate::typechecker) fn fill_open_result_parts(
                 fill_open_result_parts(arg, observed_arg, within_result);
             }
         }
-        (ResolvedType::Tuple(items), ResolvedType::Tuple(observed_items)) if items.len() == observed_items.len() => {
-            for (item, observed_item) in items.iter_mut().zip(observed_items) {
-                fill_open_result_parts(item, observed_item, within_result);
+        (member, observed) if member.tuple_elements().is_some() => {
+            let items = match member {
+                ResolvedType::Tuple(items) | ResolvedType::Generic(_, items) => items,
+                _ => return,
+            };
+            if let Some(observed_items) = observed.tuple_elements().filter(|parts| parts.len() == items.len()) {
+                for (item, observed_item) in items.iter_mut().zip(observed_items) {
+                    fill_open_result_parts(item, observed_item, within_result);
+                }
             }
         }
         _ => {}
