@@ -187,39 +187,8 @@ pub fn list_text(names: &[String]) -> String {
 
 /// Close structural types and references with declared arguments; names never infer new type bindings.
 pub fn substitute(ty: &IncanType, names: &[String], arguments: &[IncanType]) -> Result<IncanType, String> {
-    let close = |inner: &IncanType| substitute(inner, names, arguments);
-    match ty {
-        IncanType::TypeVar(name) => {
-            for (index, candidate) in names.iter().enumerate() {
-                if candidate == name {
-                    return Ok(arguments[index].clone());
-                }
-            }
-            Err(format!(
-                "{UNBOUND_TYPE_PARAMETER} {name} in binding scope {}",
-                list_text(names)
-            ))
-        }
-        IncanType::Named(_) => Ok(ty.clone()),
-        IncanType::Ref(inner) => Ok(IncanType::Ref(Box::new(close(inner)?))),
-        IncanType::RefMut(inner) => Ok(IncanType::RefMut(Box::new(close(inner)?))),
-        IncanType::NativeArray { element, length } => Ok(native_array_type(close(element)?, *length)),
-        IncanType::Generic { base, args } => {
-            let concrete = args.iter().map(close).collect::<Result<Vec<_>, _>>()?;
-            Ok(generic(base.clone(), concrete))
-        }
-        IncanType::Tuple(elements) => Ok(IncanType::Tuple(elements.iter().map(close).collect::<Result<_, _>>()?)),
-        IncanType::Function { params, return_type } => {
-            let mut closed = Vec::with_capacity(params.len());
-            for parameter in params {
-                let mut parameter = parameter.clone();
-                parameter.ty = close(&parameter.ty)?;
-                closed.push(parameter);
-            }
-            Ok(function_type(closed, close(return_type)?))
-        }
-        _ => Ok(ty.clone()),
-    }
+    incan_semantics_core::substitute_type_parameters(ty, names, arguments)
+        .map_err(|name| format!("{UNBOUND_TYPE_PARAMETER} {name} in binding scope {}", list_text(names)))
 }
 
 /// Close a derived default scope with the same owner or method instance as its frame.

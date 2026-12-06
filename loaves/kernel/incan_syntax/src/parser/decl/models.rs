@@ -84,10 +84,15 @@ impl<'a> Parser<'a> {
         let name = self.identifier()?;
         let type_params = self.type_params()?;
 
-        let extends = if self.match_keyword(KeywordId::Extends) {
-            Some(self.identifier()?)
+        let extends_start = self.current_span().start;
+        let (extends, extends_span) = if self.match_keyword(KeywordId::Extends) {
+            let parent = self.identifier()?;
+            (
+                Some(parent),
+                Some(Span::new(extends_start, self.tokens[self.pos - 1].span.end)),
+            )
         } else {
-            None
+            (None, None)
         };
 
         let traits = if self.match_keyword(KeywordId::With) {
@@ -112,6 +117,7 @@ impl<'a> Parser<'a> {
             name,
             type_params,
             extends,
+            extends_span,
             traits,
             docstring,
             fields,

@@ -172,7 +172,11 @@ pub struct DiagnosticRelatedSpan {
 /// One declaration related to a diagnostic, retaining its canonical source origin and provider-local byte span.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DiagnosticRelatedDeclaration {
+    /// The real canonical declaration whose origin owns the associated source coordinates.
     pub identity: CanonicalSymbolId,
+    /// A specific checked use inside that declaration's source, when applicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub site_span: Option<Span>,
     pub label: String,
 }
 
@@ -291,6 +295,7 @@ pub fn stable_diagnostic(
             .iter()
             .map(|related| DiagnosticRelatedDeclaration {
                 identity: related.identity.clone(),
+                site_span: related.site_span,
                 label: visible_diagnostic_text(&related.label),
             })
             .collect(),

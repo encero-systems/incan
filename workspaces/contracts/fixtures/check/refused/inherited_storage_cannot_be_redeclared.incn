@@ -1,0 +1,8 @@
+# behavior: Declaring an inherited stored field again is a type error (#4023)
+# expect-diagnostic: INCAN-T0001
+
+class Parent:
+    pub value: int
+
+class Child extends Parent:
+    pub value: int

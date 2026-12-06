@@ -69,6 +69,7 @@ pub(super) fn public_declaration_to_internal_with_spans(
                 name: class.name.clone(),
                 type_params: Vec::new(),
                 extends: class.extends.clone(),
+                extends_span: None,
                 traits: Vec::new(),
                 docstring: None,
                 fields: Vec::new(),

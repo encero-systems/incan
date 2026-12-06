@@ -188,4 +188,5 @@ pub use types::{
     value_has_no_printed_form, value_not_callable, writable_binding_of_copied_element,
     writable_binding_of_read_only_place, yield_outside_generator,
 };
+pub use types::{bare_generic_parent_arity, inherited_field_redeclaration, inherited_receiver_requires_parent};
 pub use types::{binding_without_type, expression_without_type};

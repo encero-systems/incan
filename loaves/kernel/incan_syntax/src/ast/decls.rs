@@ -139,6 +139,9 @@ pub struct ClassDecl {
     pub name: Ident,
     pub type_params: Vec<TypeParam>,
     pub extends: Option<Ident>,
+    /// Full written inheritance clause, for diagnostics about the checked parent edge.
+    #[serde(skip)]
+    pub extends_span: Option<Span>,
     pub traits: Vec<Spanned<TraitBound>>,
     /// Docstring at the start of the class body (surface `"""..."""`), when present.
     pub docstring: Option<String>,

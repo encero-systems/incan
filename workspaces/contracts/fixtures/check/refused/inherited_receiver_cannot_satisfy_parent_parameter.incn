@@ -1,0 +1,14 @@
+# behavior: Inheriting a method that passes its receiver to a parent-typed parameter is a type error (#4024)
+# expect-diagnostic: INCAN-T0001
+
+class Parent:
+    pub value: int
+
+    pub def read(self) -> int:
+        return original(self)
+
+def original(value: Parent) -> int:
+    return value.value
+
+class Child extends Parent:
+    pub tag: int

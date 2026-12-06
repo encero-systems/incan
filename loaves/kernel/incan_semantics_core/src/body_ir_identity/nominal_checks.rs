@@ -7,6 +7,23 @@ use super::{
 };
 use crate::body_ir::{Body, ClassMethodImplementation, LocalOrigin};
 
+/// Authenticate inherited field types after the positional substitution of the parent's binders.
+fn class_inherits_field_types(child: &NominalDeclaration, parent: &NominalDeclaration) -> bool {
+    if parent.type_parameters.is_empty() || parent.type_parameters == child.type_parameters {
+        return child.field_types.starts_with(&parent.field_types);
+    }
+    let arguments: Vec<_> = child.type_parameters.iter().cloned().map(IncanType::TypeVar).collect();
+    child.field_types.len() >= parent.field_types.len()
+        && parent
+            .field_types
+            .iter()
+            .zip(&child.field_types)
+            .all(|(original, inherited)| {
+                crate::substitute_type_parameters(original, &parent.type_parameters, &arguments)
+                    .is_ok_and(|ty| &ty == inherited)
+            })
+}
+
 /// A checked instance body participates in receiver dispatch. An associated callable keeps its declaration owner.
 fn class_receiver_member(body: &Body) -> Option<&CanonicalSymbolId> {
     let identity = body.canonical.as_ref()?;
@@ -362,7 +379,7 @@ impl BodyIrModule {
         let (_, parent) = *chain.get(1)?;
         if !declaration.fields.starts_with(&parent.fields)
             || !declaration.field_identities.starts_with(&parent.field_identities)
-            || !declaration.field_types.starts_with(&parent.field_types)
+            || !class_inherits_field_types(declaration, parent)
             || !declaration.field_public.starts_with(&parent.field_public)
         {
             return None;
@@ -405,7 +422,7 @@ impl BodyIrModule {
             .then_some(parent)
     }
 
-    /// Resolve the checked parent chain across selected modules, rejecting cycles and open or unretained layouts.
+    /// Resolve the checked parent chain across selected modules, rejecting cycles and unretained layouts.
     fn class_owner_chain<'a>(
         &'a self,
         declaration: &'a NominalDeclaration,
@@ -423,7 +440,7 @@ impl BodyIrModule {
                 .find(|owner| owner.canonical == inheritance.parent)?;
             if !seen.insert(&parent.canonical)
                 || parent.canonical.kind != SemanticSourceTargetKind::Class
-                || parent.type_parameter_count != 0
+                || (parent.type_parameter_count != 0 && parent.type_parameter_count != current.type_parameter_count)
                 || module.declaration_id_for_canonical(
                     &parent.canonical,
                     SymbolNamespace::OrdinaryLexical,

@@ -27,6 +27,7 @@ pub use editor_document::editor_loaves;
 #[cfg(test)]
 mod editor_document_tests;
 mod retained_modules;
+pub(crate) use retained_modules::RetainedModule;
 pub use retained_modules::RetainedModuleChecks;
 
 /// Schema of the check's body report, the sidecar an engine reads to count a check's body work.
@@ -282,8 +283,14 @@ fn check_report_observed(
                 observed,
             },
         )
-        .and_then(|checked| {
+        .and_then(|mut checked| {
             if callable_errors.is_empty() {
+                session
+                    .check_receiver_inheritance(&modules, &checked)
+                    .map_err(|mut failure| {
+                        failure.warnings = std::mem::take(&mut checked.warnings);
+                        failure
+                    })?;
                 Ok(checked)
             } else {
                 Err(CliDiagnosticFailure {

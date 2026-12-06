@@ -213,6 +213,42 @@ pub fn function_type(params: Vec<IncanCallableParam>, return_type: IncanType) ->
     }
 }
 
+/// Substitute structural type variables with their checked arguments. Returns the first variable the supplied
+/// binders cannot close.
+pub fn substitute_type_parameters<'a>(
+    ty: &'a IncanType,
+    names: &[String],
+    arguments: &[IncanType],
+) -> Result<IncanType, &'a str> {
+    let close = |inner: &'a IncanType| substitute_type_parameters(inner, names, arguments);
+    match ty {
+        IncanType::TypeVar(name) => names
+            .iter()
+            .position(|candidate| candidate == name)
+            .and_then(|index| arguments.get(index))
+            .cloned()
+            .ok_or(name.as_str()),
+        IncanType::Ref(inner) => Ok(IncanType::Ref(Box::new(close(inner)?))),
+        IncanType::RefMut(inner) => Ok(IncanType::RefMut(Box::new(close(inner)?))),
+        IncanType::NativeArray { element, length } => Ok(native_array_type(close(element)?, *length)),
+        IncanType::Generic { base, args } => {
+            Ok(generic(base.clone(), args.iter().map(close).collect::<Result<_, _>>()?))
+        }
+        IncanType::Tuple(elements) => Ok(IncanType::Tuple(elements.iter().map(close).collect::<Result<_, _>>()?)),
+        IncanType::Function { params, return_type } => {
+            let mut closed = Vec::with_capacity(params.len());
+            for parameter in params {
+                let ty = close(&parameter.ty)?;
+                let mut parameter = parameter.clone();
+                parameter.ty = ty;
+                closed.push(parameter);
+            }
+            Ok(function_type(closed, close(return_type)?))
+        }
+        _ => Ok(ty.clone()),
+    }
+}
+
 impl IncanType {
     /// Return unstable ABI v0 metadata scaffolding for this type.
     ///

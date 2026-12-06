@@ -63,7 +63,10 @@ pub(crate) fn field_default_frame<'a>(
     while let Some(inheritance) = &owner.class_inheritance {
         let parent = declarations
             .iter()
-            .find(|parent| parent.canonical == inheritance.parent)
+            .find(|parent| {
+                parent.canonical == inheritance.parent
+                    && (parent.type_parameter_count == 0 || parent.native_type_arguments == owner.native_type_arguments)
+            })
             .ok_or("invalid Body IR parent field default owner")?;
         if parent.field_identities.get(slot) != Some(field) {
             break;

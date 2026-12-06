@@ -15,6 +15,8 @@ use incan_lang::lang::stdlib;
 use crate::diagnostics::CliDiagnosticFailure;
 use crate::error::{CliError, CliResult};
 use crate::modules::SourceModuleImports;
+pub use crate::typecheck::receiver_inheritance::ReceiverSelection;
+use crate::typecheck::receiver_inheritance::{SourceReceivers, has_extension};
 use crate::typecheck::{TypecheckedModules, typecheck_modules};
 use crate::unit::UnitDescription;
 use incan_frontend::ast::{Program, Span};
@@ -37,6 +39,7 @@ mod static_storage_tests;
 #[derive(Debug, Clone)]
 pub struct CompilationAnalysis {
     pub(crate) imports: Arc<SourceModuleImports>,
+    source_receivers: Vec<Option<Arc<SourceReceivers>>>,
     type_info_by_path: BTreeMap<PathBuf, Arc<TypeCheckInfo>>,
     type_info_by_module_path: BTreeMap<Vec<String>, Arc<TypeCheckInfo>>,
     semantic_snapshots_by_path: BTreeMap<PathBuf, incan_semantics_core::SemanticModuleSnapshot>,
@@ -67,6 +70,37 @@ impl CompilationAnalysis {
     /// Return a whole-module Body IR record admitted with this source namespace.
     pub fn namespace_body_for_path(&self, path: &Path) -> Option<&incan_semantics_core::body_ir::BodyIrModule> {
         self.namespace_body_by_path.get(path).map(Arc::as_ref)
+    }
+
+    /// Project the inheritance demands the native request adds to its ordinary Loaf declaration roots.
+    pub fn receiver_selection(
+        &self,
+        modules: &[ParsedModule],
+        package: &str,
+    ) -> Result<ReceiverSelection, CliDiagnosticFailure> {
+        ReceiverSelection::collect(
+            modules,
+            &self.source_receivers,
+            |index| Ok(self.namespace_body_for_path(&modules[index].file_path)),
+            package,
+        )
+    }
+
+    /// Validate inherited receiver arguments in the same authenticated selection the request passes to lowering.
+    pub fn validate_receiver_inheritance(
+        &self,
+        selection: &ReceiverSelection,
+        modules: &[ParsedModule],
+        published: &[incan_semantics_core::body_ir::BodyIrModule],
+        package: Option<&str>,
+    ) -> Result<(), CliDiagnosticFailure> {
+        selection.validate(
+            modules,
+            &self.source_receivers,
+            |index| Ok(self.namespace_body_for_path(&modules[index].file_path)),
+            published,
+            package,
+        )
     }
 
     /// Return lowering witnesses carried by complete namespaces admitted in this analysis pass.
@@ -470,6 +504,7 @@ impl CompilationSession {
         }
         Ok(CompilationAnalysis {
             imports,
+            source_receivers: checked.source_receivers,
             type_info_by_path,
             type_info_by_module_path,
             semantic_snapshots_by_path,
@@ -498,42 +533,85 @@ impl CompilationSession {
             modules = header_admitted.iter().filter(|admitted| **admitted).count(),
         )
         .entered();
-        let refused = |message: String| {
-            CliDiagnosticFailure::single(
-                "",
-                "",
-                diagnostics::CompileError::new(message, Span::default()),
-                diagnostics::DiagnosticPhase::Typecheck,
-            )
-        };
         for ((module, admitted), body) in modules.iter().zip(header_admitted).zip(bodies.iter_mut()) {
             if !admitted {
                 continue;
             }
-            let source = module
-                .file_path
-                .strip_prefix(&self.unit.project_root)
-                .map(|path| path.to_string_lossy().into_owned())
-                .map_err(|_| {
-                    refused(format!(
-                        "admitted namespace {} is outside the project",
-                        module.file_path.display()
-                    ))
-                })?;
-            let record = self
-                .graph_body_records
-                .namespace(&source)
-                .map_err(|error| refused(format!("graph namespace `{source}` refused: {error:?}")))?
-                .ok_or_else(|| {
-                    refused(format!(
-                        "graph namespace `{source}` was admitted by its header but has no frame"
-                    ))
-                })?;
+            let record = self.admitted_namespace_body(module)?;
             lowering_namespaces.push(Arc::clone(&record.header));
             package_roots.extend(record.header.package_roots.iter().cloned());
             *body = Some(record.body_ir);
         }
         Ok(())
+    }
+
+    /// Open exactly the graph frame authorized by an already admitted namespace header.
+    fn admitted_namespace_body(
+        &self,
+        module: &ParsedModule,
+    ) -> Result<incan_frontend::checker_records::GraphNamespaceRecord, CliDiagnosticFailure> {
+        let refused = |message: String| {
+            CliDiagnosticFailure::single(
+                "",
+                "",
+                diagnostics::CompileError::new(message, Span::default()),
+                diagnostics::DiagnosticPhase::Tooling,
+            )
+        };
+        let source = module
+            .file_path
+            .strip_prefix(&self.unit.project_root)
+            .map_err(|_| {
+                refused(format!(
+                    "admitted namespace {} is outside the project",
+                    module.file_path.display()
+                ))
+            })?
+            .to_string_lossy();
+        self.graph_body_records
+            .namespace(&source)
+            .map_err(|error| refused(format!("graph namespace `{source}` refused: {error:?}")))?
+            .ok_or_else(|| {
+                refused(format!(
+                    "graph namespace `{source}` was admitted by its header but has no frame"
+                ))
+            })
+    }
+
+    /// Validate the same receiver selection as a native request, without demanding the ordinary callable roots of
+    /// a check-only request. Replayed source namespaces are opened only when they own a selected fact.
+    pub(crate) fn check_receiver_inheritance(
+        &self,
+        modules: &[ParsedModule],
+        checked: &TypecheckedModules,
+    ) -> Result<(), CliDiagnosticFailure> {
+        if !modules.iter().any(has_extension) {
+            return Ok(());
+        }
+        let retained = (0..modules.len())
+            .map(|_| std::cell::OnceCell::new())
+            .collect::<Vec<_>>();
+        let namespace = |index: usize| {
+            if checked.header_admitted[index] {
+                retained[index]
+                    .get_or_init(|| self.admitted_namespace_body(&modules[index]))
+                    .as_ref()
+                    .map(|record| Some(&record.body_ir))
+                    .map_err(Clone::clone)
+            } else {
+                Ok(checked.namespace_bodies[index].as_ref())
+            }
+        };
+        let selection = ReceiverSelection::collect(modules, &checked.source_receivers, namespace, &self.unit.package)?;
+        let admitted = incan_frontend::executable_resolution::resolve_loaf_declarations_for_inheritance(
+            self.loaves(),
+            &BTreeSet::new(),
+            selection.parents(),
+            &BTreeSet::new(),
+            &Default::default(),
+        )
+        .map_err(|error| selection.unavailable(modules, error.to_string()))?;
+        selection.validate(modules, &checked.source_receivers, namespace, &admitted.modules, None)
     }
 
     /// Check the unit once and combine retained expansion errors with ordinary diagnostics and warnings.
