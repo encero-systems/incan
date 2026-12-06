@@ -38,6 +38,7 @@ from rust::std::process import id
 from rust::std::rc import Rc
 from rust::std::str import from_utf8
 from rust::std::mem import drop, take
+from rust::std::vec import Vec
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from std.primitives.locking import LockGuard
@@ -159,14 +160,14 @@ pub model Snapshot:
 
 
 pub model Transaction:
-    """Unpublished writes and their payload preparation leases; publication makes the records own their content."""
+    """Unpublished writes shared by reconciliation and publication, with leases over any prepared payloads."""
 
     pub root: Path
     pub base: int
     pub view: str
     pub fork: str
     pub id: str
-    pub writes: list[Write]
+    pub writes: list[Rc[Write]]
     pub payloads: list[PreparedPayload] = []
     # The view revision a compared publication read; it publishes only while the view still has that revision.
     pub compared: Option[str] = None
@@ -817,12 +818,12 @@ pub def delete(transaction: Transaction, key: str) -> Transaction:
     return next
 
 pub def stage_put(mut transaction: Transaction, key: str, value: bytes, expect: int = EXPECT_ANY) -> None:
-    """Stage one value directly in a caller-owned transaction without copying its accumulated writes."""
-    transaction.writes.append(Write(key=key, kind=KIND_VALUE, value=value, expect=expect))
+    """Give the transaction a shared handle to one newly staged value."""
+    Vec.push(transaction.writes, Rc.new(Write(key=key, kind=KIND_VALUE, value=value, expect=expect)))
 
 pub def stage_delete(mut transaction: Transaction, key: str) -> None:
-    """Stage one tombstone directly in a caller-owned transaction without copying its accumulated writes."""
-    transaction.writes.append(Write(key=key, kind=KIND_TOMBSTONE, value=b"", expect=EXPECT_ANY))
+    """Give the transaction a shared handle to one newly staged tombstone."""
+    Vec.push(transaction.writes, Rc.new(Write(key=key, kind=KIND_TOMBSTONE, value=b"", expect=EXPECT_ANY)))
 
 pub def fork(view: Snapshot, name: str) -> Result[Snapshot, StoreError]:
     """
@@ -925,7 +926,7 @@ pub class PublicationOrder:
                 return Err(failure("format", "transaction", "a fork does not select an execution view"))
             return publish_fork(root, latest, transactions[0], staged).map((view) => Publication(snapshot=view))
         # 1. Duplicate views are combined before their preconditions are checked.
-        mut writes: Dict[str, list[Write]] = {}
+        mut writes: Dict[str, list[Rc[Write]]] = {}
         mut compared: Dict[str, str] = {}
         for transaction in transactions:
             if (
@@ -940,7 +941,7 @@ pub class PublicationOrder:
             writes[transaction.view].extend(transaction.writes)
             if let Some(revision) = transaction.compared:
                 compared[transaction.view] = revision
-        mut changed: Dict[str, tuple[Snapshot, list[Write]]] = {}
+        mut changed: Dict[str, tuple[Snapshot, list[Rc[Write]]]] = {}
         for view in sorted([name for name in writes.keys()]):
             current = match view == selected_view:
                 true => latest
@@ -1011,7 +1012,7 @@ pub def durable_commits() -> int:
 def stage_view(
     root: Path,
     latest: Snapshot,
-    writes: list[Write],
+    writes: list[Rc[Write]],
     staged: Path,
     writer: PageWriter,
 ) -> Result[str, StoreError]:

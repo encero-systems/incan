@@ -1,6 +1,8 @@
 """Export and admit portable, canonical record sets without selecting or activating their namespaces."""
 
+from rust::std::rc import Rc
 from rust::std::string import String as RustString
+from rust::std::vec import Vec
 from std.encoding.hex import hexlify
 from std.fs import MappedView, Path
 from std.hash import file_digest, sha256
@@ -23,7 +25,7 @@ from pub::incan_platform.store import (
     put,
 )
 from pub::incan_platform.store.files import StoreError
-from pub::incan_platform.store.codec import Write, encode_segment
+from pub::incan_platform.store.codec import KIND_VALUE, Write, encode_segment
 from pub::incan_platform.store.repair import quarantine_record
 from store_path_conversion import payload_path, pin_payload, put_payloads, readmit_payload, snapshot
 
@@ -460,10 +462,11 @@ def envelope_bytes(spec: SetSpec, entry: Entry) -> Result[bytes, StoreError]:
 
 def index_bytes(spec: SetSpec, entries: list[Entry]) -> Result[bytes, StoreError]:
     """The store's canonical indexed base encoding of the selected record envelopes."""
-    mut writes: list[Write] = []
+    mut writes: list[Rc[Write]] = []
     for entry in entries:
         key = record_key(spec, entry.record)?
-        writes.append(Write(key=key, kind=0, value=envelope_bytes(spec, entry)?, expect=EXPECT_ABSENT))
+        value = envelope_bytes(spec, entry)?
+        Vec.push(writes, Rc.new(Write(key=key, kind=KIND_VALUE, value=value, expect=EXPECT_ABSENT)))
     return encode_segment(writes)
 
 

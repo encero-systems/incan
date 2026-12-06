@@ -6,7 +6,7 @@ from std.fs import Path
 from pub::internal_models.source_value_records import source_value
 from std.primitives.hash import sha256
 from pub::incan_platform.store import Snapshot, Transaction, begin, commit, get, stage_put
-from pub::incan_platform.store.codec import KIND_VALUE
+from pub::incan_platform.store.codec import KIND_VALUE, Write
 from pub::incan_worker_host import completed_checker_key
 from pub::incan_worker_host.record_protocol import Evaluate, Prepare, RecordMessage
 from pub::incan_worker_host.record_snapshot import SNAPSHOT_FORMAT_PROFILE, staged_key, valid_digest
@@ -339,7 +339,8 @@ pub def ranked_build_pages(store: Path, inputs: Borrowed[RankedBuildInputs], too
     graph = inputs.graph
     origin = inputs.origin
     mut captured: Dict[str, bytes] = {}
-    for write in inputs.projected.writes:
+    for staged in inputs.projected.writes:
+        let write: Borrowed[Write] = staged.as_ref()
         if write.kind == KIND_VALUE:
             captured[write.key] = write.value
     slots = OutputSlots(origin=origin, identity_profile=IDENTITY_PROFILE, included=Some(inputs.invalid))

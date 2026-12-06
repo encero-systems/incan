@@ -1,5 +1,6 @@
 """Atomic ranked-graph publication for compiler values, completed receipts and their forward and reverse edges."""
 
+from rust::std::rc import Rc
 from cfg_predicate import identifier
 from compiler_body_keys import EXECUTABLE_BODY_PROFILE
 from pub::internal_models.executable_scope import EXECUTABLE_SCOPE_FAMILY
@@ -966,13 +967,14 @@ pub def supersede_outputs(selected: Snapshot, mut transaction: Transaction) -> R
     return Ok(None)
 
 
-pub def output_replacements(writes: Borrowed[list[Write]]) -> tuple[Dict[str, int], set[str], set[str]]:
+pub def output_replacements(writes: Borrowed[list[Rc[Write]]]) -> tuple[Dict[str, int], set[str], set[str]]:
     """Collect replacement write positions, output slots, and source scopes renewed by this transaction."""
     mut writing: Dict[str, int] = {}
     mut slots: set[str] = set()
     mut renewed_scopes: set[str] = set()
     mut position = -1
-    for write in writes:
+    for staged in writes:
+        let write: Borrowed[Write] = staged.as_ref()
         position += 1
         key = write.key
         if key.startswith("incan.engine.output/2\t") and len(key.split("\t")) == 7:

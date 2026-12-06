@@ -1,6 +1,8 @@
 """Content-preserving compaction of a store: one canonical base segment and canonical indexes for every view."""
 
 from rust::std::process import id
+from rust::std::rc import Rc
+from rust::std::vec import Vec
 from std.primitives.hex import hexlify
 from crate.store import EXPECT_ANY, Lookup, Snapshot, ViewRoot, install_segment, owned, read_frame, snapshot, switch
 from crate.store import sync_pages
@@ -28,15 +30,15 @@ pub def compact(root: Path) -> Result[Snapshot, StoreError]:
         .store_lock_exclusive()
         .map_err((error) => io_failure(root, error))?
     latest = snapshot(root)?
-    mut writes: list[Write] = []
-    mut per_view: Dict[str, list[Write]] = {}
+    mut writes: list[Rc[Write]] = []
+    mut per_view: Dict[str, list[Rc[Write]]] = {}
     for entry in latest.views.as_ref():
-        mut held_writes: list[Write] = []
+        mut held_writes: list[Rc[Write]] = []
         seen = snapshot(root, entry.view)?
         for leaf in index_entries(root, seen.index).map_err(index_failure)?:
-            write = leaf_write(root, leaf)?
-            held_writes.append(write)
-            writes.append(write)
+            write = Rc.new(leaf_write(root, leaf)?)
+            Vec.push(held_writes, write.clone())
+            Vec.push(writes, write)
         per_view[entry.view] = held_writes
     staged = root.joinpath("staging").joinpath(f"compact-{id()}")
     encoded = encoded_frames(writes)?
