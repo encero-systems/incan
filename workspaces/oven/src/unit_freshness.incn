@@ -77,6 +77,15 @@ pub def artifact_available(path: Path) -> bool:
     return frozen_observation(path).is_some() or path.is_file()
 
 
+pub def published_artifact_files(directory: Path, package: str) -> Result[list[Path], str]:
+    """Include the checked body archive when recording a completed producer's output."""
+    mut files = artifact_files(directory, package)?
+    checked = directory.joinpath(f"{artifact_stem(package)}.incnchecked")
+    if checked.is_file():
+        files.append(checked)
+    return Ok(files)
+
+
 pub def artifact_identity(path: Path) -> Result[str, str]:
     """
     Use an admitted registry entry or frozen generation before observing a local artifact.

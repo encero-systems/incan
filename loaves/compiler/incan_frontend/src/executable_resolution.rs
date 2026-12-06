@@ -32,6 +32,8 @@ use crate::loaf_index::{LoafIdentity, LoafIndex, LoafIndexError};
 
 mod inheritance;
 
+use incan_semantics_core::executable_representation::PublishedBodyRange;
+
 /// Bound temporary storage while verifying the selected executable artifact's content digest.
 const CONTENT_DIGEST_BUFFER_BYTES: usize = 64 * 1024;
 /// Bound the layout buffers retained across the resolution passes of a single compiler request.
@@ -672,7 +674,9 @@ fn retain_declaration(module: &mut BodyIrModule, declaration: ExecutableDeclarat
             module.trait_implementations.extend(implementations);
             retain_native_callables(module, callables);
         }
-        ExecutableDeclaration::ClassReceiverBodies(_) => {}
+        ExecutableDeclaration::ClassReceiverBodies(_)
+        | ExecutableDeclaration::ClassReceiverMembers(_)
+        | ExecutableDeclaration::CheckedCallable(..) => {}
     }
 }
 /// Merge authenticated native call selections without duplicating an already-retained ABI declaration.
@@ -687,6 +691,7 @@ fn retain_native_callables(module: &mut BodyIrModule, callables: Vec<LoafCallabl
 /// File handle and already-decoded metadata; executable payloads remain on disk until their identity is selected.
 struct OpenSurface {
     file: File,
+    checked: Option<CheckedArchive>,
     path: PathBuf,
     payload_offset: u64,
     index: SurfaceIndex,
@@ -704,7 +709,7 @@ impl OpenSurface {
         earlier: Option<&LinkedLayoutAdmissions>,
         resolved: &mut ResolvedExecutableModules,
     ) -> Result<ExecutableDeclaration, ExecutableResolutionError> {
-        let (PublishedDeclaration { declaration, source }, range_read) = self.read(
+        let (mut fragment, range_read) = self.read(
             package,
             identity,
             offset,
@@ -712,7 +717,16 @@ impl OpenSurface {
             earlier,
             &mut resolved.layout_admissions,
         )?;
-        if matches!(&declaration, ExecutableDeclaration::ClassReceiverBodies(_)) {
+        if let ExecutableDeclaration::CheckedCallable(_, range) = fragment.declaration {
+            fragment = read_callable(&mut self.checked, package, identity, range)?;
+            resolved.payload_bytes_read += range.length;
+            resolved.content_bytes_verified += range.length;
+        }
+        let PublishedDeclaration { declaration, source } = fragment;
+        if matches!(
+            &declaration,
+            ExecutableDeclaration::ClassReceiverBodies(_) | ExecutableDeclaration::ClassReceiverMembers(_)
+        ) {
             return Err(package.unusable(malformed("receiver body selected as an ordinary declaration")));
         }
         package.require_producer_storage(&declaration)?;
@@ -833,6 +847,7 @@ impl OpenSurface {
         );
         Ok(Self {
             file,
+            checked: None,
             path,
             payload_offset,
             index,
@@ -865,6 +880,7 @@ impl OpenSurface {
         );
         Ok(Self {
             file,
+            checked: None,
             path,
             payload_offset: head.payload_offset,
             index: SurfaceIndex {
@@ -1038,6 +1054,67 @@ impl OpenSurface {
         }
         Ok((declaration, true))
     }
+}
+
+/// The immutable archive handle for the checked bodies demanded from one provider generation.
+struct CheckedArchive {
+    file: File,
+    path: PathBuf,
+    length: u64,
+}
+
+impl CheckedArchive {
+    /// Pin the archive once when a consumer first selects a checked implementation.
+    fn open(artifact: &PackageArtifact) -> Result<Self, ExecutableResolutionError> {
+        let path = artifact
+            .bodies
+            .with_extension(crate::loaf_index::CHECKED_BODY_ARCHIVE_EXTENSION);
+        let file = File::open(&path).map_err(|error| artifact.unreadable(path.clone(), error))?;
+        let length = file
+            .metadata()
+            .map_err(|error| artifact.unreadable(path.clone(), error))?
+            .len();
+        Ok(Self { file, path, length })
+    }
+
+    /// Verify the selected bytes before making their checked body available to the consumer.
+    fn read(
+        &mut self,
+        artifact: &PackageArtifact,
+        member: &CanonicalSymbolId,
+        range: PublishedBodyRange,
+    ) -> Result<PublishedDeclaration, ExecutableResolutionError> {
+        if range
+            .offset
+            .checked_add(range.length)
+            .is_none_or(|end| end > self.length)
+        {
+            return Err(artifact.unusable(malformed("checked body range exceeds its archive")));
+        }
+        let length = usize::try_from(range.length).map_err(|error| artifact.unusable(malformed(error.to_string())))?;
+        self.file
+            .seek(SeekFrom::Start(range.offset))
+            .map_err(|error| artifact.unreadable(self.path.clone(), error))?;
+        let mut bytes = vec![0; length];
+        self.file
+            .read_exact(&mut bytes)
+            .map_err(|error| artifact.unreadable(self.path.clone(), error))?;
+        range.decode(member, &bytes).map_err(|error| artifact.unusable(error))
+    }
+}
+
+/// Open the archive only on the first authorized body request, then reuse the same handle for later requests.
+fn read_callable(
+    checked: &mut Option<CheckedArchive>,
+    artifact: &PackageArtifact,
+    member: &CanonicalSymbolId,
+    range: PublishedBodyRange,
+) -> Result<PublishedDeclaration, ExecutableResolutionError> {
+    let archive = match checked {
+        Some(archive) => archive,
+        None => checked.insert(CheckedArchive::open(artifact)?),
+    };
+    archive.read(artifact, member, range)
 }
 
 /// A sealed membership must describe this package's exact immutable surface and the selected canonical identity.

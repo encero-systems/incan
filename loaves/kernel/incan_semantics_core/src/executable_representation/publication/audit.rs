@@ -40,26 +40,45 @@ impl<'a> PublicationAudit<'a> {
         Ok(true)
     }
 
-    /// Admit the generated class name or field table of a binder of the owning generic frame (`T.__class_name__()`).
-    /// The consumer closes the receiver with the instance's type arguments and reads the closed nominal's own
-    /// layout, so the operation needs no declaration of this package; metadata of a named type stays refused.
-    pub(super) fn binder_type_metadata(
+    /// Retain the checked owner of generated metadata. A generic binder is scoped to its frame, while a named
+    /// receiver requires the exact nominal declaration whose retained layout supplies the metadata.
+    pub(super) fn type_metadata(
         &mut self,
         target: &mut crate::body_ir::TypeMetadataTarget,
     ) -> Result<(), CoverageReason> {
+        use crate::body_ir::TypeMetadataOperation;
+        use incan_lang::lang::magic_methods::{MagicMethodId, as_str};
+
+        let name = match target.operation {
+            TypeMetadataOperation::ClassName => as_str(MagicMethodId::ClassName),
+            TypeMetadataOperation::FieldCount | TypeMetadataOperation::Fields => as_str(MagicMethodId::Fields),
+        };
+        if target.member != target.owner.generated_member(name, SemanticSourceTargetKind::Method) {
+            return Err(CoverageReason::UnresolvedReference);
+        }
+        if target.owner.kind != SemanticSourceTargetKind::GenericBinder {
+            let receiver = match &target.receiver_type {
+                IncanType::Named(name) | IncanType::Generic { base: name, .. } => name,
+                _ => return Err(CoverageReason::UnresolvedReference),
+            };
+            self.ty(&target.receiver_type)?;
+            self.rebase(&mut target.owner);
+            if self.used_nominal_types.get(receiver) != Some(&target.owner) {
+                return Err(CoverageReason::UnresolvedReference);
+            }
+            target.member.origin = target.owner.origin.clone();
+            return Ok(());
+        }
         let callable = self
             .current_callable
             .as_ref()
             .ok_or(CoverageReason::UnresolvedReference)?;
-        if target.owner.kind != SemanticSourceTargetKind::GenericBinder
-            || target.member.kind != SemanticSourceTargetKind::Method
-            || !binder_belongs_to(
-                &target.owner,
-                callable,
-                &self.type_parameters,
-                self.nominal_declarations,
-            )
-        {
+        if !binder_belongs_to(
+            &target.owner,
+            callable,
+            &self.type_parameters,
+            self.nominal_declarations,
+        ) {
             return Err(CoverageReason::UnsupportedConstruct);
         }
         self.ty(&target.receiver_type)?;
@@ -709,9 +728,8 @@ impl<'a> PublicationAudit<'a> {
     /// Audit the checked callee and retain exact native selections without exporting producer-session activation.
     ///
     /// Package calls keep canonical dispatch even within their own fragment. Generated generic field metadata
-    /// and type metadata of the frame's own binder retain only that authenticated binder; provider, foreign and bridge
-    /// targets, and type metadata of a named type, remain refused until their portable execution requirements have a
-    /// represented contract.
+    /// retain authenticated binder or nominal provenance; provider, foreign and bridge targets still require a
+    /// represented execution contract.
     pub(super) fn callee(&mut self, callee: &mut Callee) -> Result<(), CoverageReason> {
         match callee {
             Callee::Function(CallableTarget::Named(target)) => {
@@ -752,7 +770,7 @@ impl<'a> PublicationAudit<'a> {
                 }
             }
             Callee::Helper(_) => {}
-            Callee::TypeMetadata(target) => self.binder_type_metadata(target)?,
+            Callee::TypeMetadata(target) => self.type_metadata(target)?,
             Callee::ProviderOperation(_) | Callee::CheckedForeign(_) | Callee::CheckedBridge(_) => {
                 return Err(CoverageReason::UnsupportedConstruct);
             }

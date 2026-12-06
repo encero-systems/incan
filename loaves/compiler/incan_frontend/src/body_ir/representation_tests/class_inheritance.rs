@@ -139,12 +139,26 @@ fn class_receiver_publication_preserves_the_compiled_declaration() -> Result<(),
         ExecutableDeclaration::CompiledCallableFrame { .. }
     ));
     assert_eq!(initial.bytes, edited.bytes);
-    assert_ne!(initial.receiver_bytes, edited.receiver_bytes);
+    assert_ne!(initial.checked_bodies, edited.checked_bodies);
     let receivers = SurfaceReader::open(&initial.receiver_bytes)?;
-    let ExecutableDeclaration::ClassReceiverBodies(bundle) = receivers.fragment(&parent)? else {
+    let ExecutableDeclaration::ClassReceiverMembers(bundle) = receivers.fragment(&parent)? else {
         return Err("missing governed receiver section".into());
     };
-    assert!(bundle.bodies.iter().any(|body| body.name == "adjusted"));
+    let (member, range) = bundle
+        .members
+        .iter()
+        .find(|(member, _)| member.declaration_name == "adjusted")
+        .ok_or("missing private receiver body")?;
+    let start = usize::try_from(range.offset)?;
+    let end = start + usize::try_from(range.length)?;
+    let bytes = initial
+        .checked_bodies
+        .get(start..end)
+        .ok_or("receiver range outside the artifact")?;
+    let ExecutableDeclaration::Body(body) = range.decode(member, bytes)?.declaration else {
+        return Err("wrong receiver body kind".into());
+    };
+    assert!(bundle.admits(&body));
     assert!(
         receivers
             .index()

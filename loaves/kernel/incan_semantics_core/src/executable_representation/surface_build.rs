@@ -1,10 +1,10 @@
 //! Surface index construction: checked candidates, reachability, coverage and declaration projection.
 
 use super::{
-    AdmittedDeclaration, BTreeMap, BTreeSet, Body, BodyIrModule, CanonicalSymbolId, CompilerNodeId, CoverageReason,
-    DeclarationCoverage, EXECUTABLE_REPRESENTATION_VERSION, ExecutableDeclaration, ExecutableRepresentationError,
-    PublicationSource, PublishedSource, SurfaceIndex, append_trait_fields, linked_layout_codec, publication,
-    source_locations,
+    AdmittedDeclaration, BTreeMap, BTreeSet, Body, BodyIrModule, CanonicalSymbolId, ClassReceiverMembers,
+    CompilerNodeId, CoverageReason, DeclarationCoverage, EXECUTABLE_REPRESENTATION_VERSION, ExecutableDeclaration,
+    ExecutableRepresentationError, PublicationSource, PublishedSource, SurfaceIndex, append_trait_fields,
+    checked_bodies::CheckedBodies, linked_layout_codec, publication, source_locations,
 };
 use crate::{HirSourceSpan, canonical_module_identity};
 
@@ -40,6 +40,8 @@ pub struct PreparedSurface {
     pub bytes: Vec<u8>,
     /// Independent checked receiver section. Ordinary declaration reads never open this section.
     pub receiver_bytes: Vec<u8>,
+    /// Checked bodies that travel with the Loaf as an independently addressed archive.
+    pub checked_bodies: Vec<u8>,
     /// One native binding per selected static or decorated replacement, in canonical order.
     pub linked_statics: BTreeMap<CanonicalSymbolId, crate::body_ir::LinkedStaticAccessors>,
     /// Public declarations the publisher could not cover, with the original failing form when known.
@@ -72,13 +74,20 @@ pub struct SurfaceFragments {
 impl SurfaceFragments {
     /// Encode checked fragments once, attaching identities of layouts the native plan actually publishes.
     pub fn encode(
-        self,
+        mut self,
         library: &str,
         package_version: &str,
         public: &BTreeSet<CanonicalSymbolId>,
         linked_layout: Option<LinkedLayoutProducer<'_>>,
         sources: &BTreeMap<&str, PublicationSource<'_>>,
+        compiled_modules: Option<&[BodyIrModule]>,
     ) -> Result<PreparedSurface, ExecutableRepresentationError> {
+        let mut bodies = compiled_modules
+            .map(|modules| CheckedBodies::collect(modules, library))
+            .transpose()?;
+        if let Some(bodies) = &mut bodies {
+            address_implementations(bodies, &mut self.admitted, &mut self.receivers, sources)?;
+        }
         let (bytes, uncovered) = encode_surface(
             library,
             package_version,
@@ -110,9 +119,11 @@ impl SurfaceFragments {
             )?
             .0
         };
+        let checked_bodies = bodies.map(CheckedBodies::finish).transpose()?.unwrap_or_default();
         Ok(PreparedSurface {
             bytes,
             receiver_bytes,
+            checked_bodies,
             linked_statics: self.linked_statics,
             uncovered,
         })
@@ -137,6 +148,7 @@ pub fn prepare_surface(
         public,
         linked_layout,
         &BTreeMap::new(),
+        native_storage.then_some(modules),
     )
 }
 
@@ -807,7 +819,9 @@ pub(super) fn record_type_context_members(
             | ExecutableDeclaration::Constant(_) => Vec::new(),
             ExecutableDeclaration::TypeAlias(_)
             | ExecutableDeclaration::Static(_)
-            | ExecutableDeclaration::ClassReceiverBodies(_) => Vec::new(),
+            | ExecutableDeclaration::ClassReceiverBodies(_)
+            | ExecutableDeclaration::ClassReceiverMembers(_)
+            | ExecutableDeclaration::CheckedCallable(..) => Vec::new(),
         };
         for member in members {
             declarations.insert(
@@ -884,16 +898,7 @@ fn encode_surface(
     let mut line_indexes = BTreeMap::new();
     for (identity, mut entry) in admitted {
         let witness = linked_layout.and_then(|produce| produce(&mut entry.declaration));
-        let mut encoded = postcard::to_allocvec(&entry.declaration).map_err(|error| malformed(error.to_string()))?;
-        if let Some(body) = entry.declaration.portable_body()
-            && let Some(owner) = canonical_module_identity(&identity)
-            && let Some((owner, source)) = sources.get_key_value(owner.as_str())
-        {
-            let starts = line_indexes
-                .entry(*owner)
-                .or_insert_with(|| source_locations::line_starts(source.text));
-            PublishedSource::from_index(source.file, starts, body.span).append(&mut encoded)?;
-        }
+        let mut encoded = encode_declaration(&identity, &entry.declaration, sources, &mut line_indexes)?;
         if let Some((specialization, version)) = witness {
             linked_layout_codec::append(&mut encoded, &specialization, &version)?;
         }
@@ -948,6 +953,72 @@ fn encode_surface(
     bytes.extend(encoded_index);
     bytes.extend(payload);
     Ok((bytes, uncovered))
+}
+
+/// Place executable frames in the common callable inventory. Declaration and inheritance records carry addresses
+/// and checked requirements, leaving already compiled calls on their small declaration-only frames.
+fn address_implementations(
+    bodies: &mut CheckedBodies<'_>,
+    ordinary: &mut BTreeMap<CanonicalSymbolId, AdmittedDeclaration>,
+    receivers: &mut BTreeMap<CanonicalSymbolId, AdmittedDeclaration>,
+    sources: &BTreeMap<&str, PublicationSource<'_>>,
+) -> Result<(), ExecutableRepresentationError> {
+    let mut line_indexes = BTreeMap::new();
+    for (identity, entry) in ordinary.iter_mut().chain(receivers.iter_mut()) {
+        if entry.declaration.portable_body().is_some() {
+            let range = bodies.project(identity, || {
+                encode_declaration(identity, &entry.declaration, sources, &mut line_indexes)
+            })?;
+            entry.declaration = ExecutableDeclaration::CheckedCallable(identity.clone(), range);
+        }
+    }
+    for entry in receivers.values_mut() {
+        let ExecutableDeclaration::ClassReceiverBodies(bundle) = &mut entry.declaration else {
+            continue;
+        };
+        let mut members = BTreeMap::new();
+        for body in std::mem::take(&mut bundle.bodies) {
+            let identity = body
+                .canonical
+                .clone()
+                .ok_or_else(|| malformed("receiver body has no checked identity"))?;
+            let range = bodies.project(&identity, || {
+                encode_declaration(
+                    &identity,
+                    &ExecutableDeclaration::Body(Box::new(body)),
+                    sources,
+                    &mut line_indexes,
+                )
+            })?;
+            members.insert(identity, range);
+        }
+        entry.declaration = ExecutableDeclaration::ClassReceiverMembers(ClassReceiverMembers {
+            owner: bundle.owner.clone(),
+            members,
+            callables: std::mem::take(&mut bundle.callables),
+        });
+    }
+    Ok(())
+}
+
+/// Encode a checked declaration and its producer coordinates when it supplies an instantiable body.
+fn encode_declaration<'source>(
+    identity: &CanonicalSymbolId,
+    declaration: &ExecutableDeclaration,
+    sources: &BTreeMap<&'source str, PublicationSource<'_>>,
+    line_indexes: &mut BTreeMap<&'source str, Vec<usize>>,
+) -> Result<Vec<u8>, ExecutableRepresentationError> {
+    let mut encoded = postcard::to_allocvec(declaration).map_err(|error| malformed(error.to_string()))?;
+    if let Some(body) = declaration.portable_body()
+        && let Some(owner) = canonical_module_identity(identity)
+        && let Some((owner, source)) = sources.get_key_value(owner.as_str())
+    {
+        let starts = line_indexes
+            .entry(*owner)
+            .or_insert_with(|| source_locations::line_starts(source.text));
+        PublishedSource::from_index(source.file, starts, body.span).append(&mut encoded)?;
+    }
+    Ok(encoded)
 }
 
 /// Normalize codec and contract errors without coupling this layer to package filesystem diagnostics.

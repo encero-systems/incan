@@ -20,7 +20,7 @@ from graph_exports import claim_export, exported, pending_export, publish_export
 from publication import publish, publish_binary
 from rust_metadata_admission import RustMetadataInputs, write_metadata_unit
 from unit_freshness import (
-    artifact_files,
+    published_artifact_files,
     compiler_fingerprint,
     description_digest,
     fingerprint,
@@ -302,7 +302,7 @@ pub def publish_prepared_graph(
         Some(selection) => current_native = selection.identity == key.digest
         None =>
             if release.is_file():
-                current_native = staleness(artifact_files(directory, package)?, release, key)? == ""
+                current_native = staleness(published_artifact_files(directory, package)?, release, key)? == ""
     if not current_native:
         return Ok(None)
     graph = directory.joinpath(f"{artifact_stem(package)}.incngraph")

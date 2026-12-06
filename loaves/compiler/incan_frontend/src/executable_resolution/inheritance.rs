@@ -6,6 +6,7 @@ use super::{
     Sha256, SymbolOrigin, canonical_module_identity, demand_package, malformed, retain_declaration,
     retain_native_callables,
 };
+use super::{CheckedArchive, read_callable};
 use incan_semantics_core::executable_representation::{SurfaceIndex, SurfaceReader, representation_version};
 use sha2::Digest;
 use std::collections::btree_map::Entry;
@@ -89,13 +90,13 @@ pub(super) fn load(
             });
         };
         let artifact = demand_package(loaves, catalog, packages, library, owner, &BTreeMap::new())?;
-        let section = match sections.entry(library.as_str()) {
+        let (section, archive) = match sections.entry(library.as_str()) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let section = ReceiverSection::open(artifact, owner)?;
                 selected.verified_bytes += u64::try_from(section.bytes.len())
                     .map_err(|error| artifact.unusable(malformed(error.to_string())))?;
-                entry.insert(section)
+                entry.insert((section, None))
             }
         };
         let coverage = section
@@ -111,8 +112,27 @@ pub(super) fn load(
             return Err(unavailable(artifact, owner));
         };
         let publication = section.fragment(artifact, owner, *offset, *length)?;
-        let ExecutableDeclaration::ClassReceiverBodies(mut publication) = publication else {
-            return Err(artifact.unusable(malformed("inherited receiver fragment has the wrong kind")));
+        let (mut bodies, callables) = match publication {
+            ExecutableDeclaration::ClassReceiverBodies(bundle) => (bundle.bodies, bundle.callables),
+            ExecutableDeclaration::ClassReceiverMembers(bundle) => {
+                let mut bodies = Vec::with_capacity(bundle.members.len());
+                for (member, range) in &bundle.members {
+                    let fragment = read_callable(archive, artifact, member, *range)?;
+                    let (ExecutableDeclaration::Body(body) | ExecutableDeclaration::NativeBody { body, .. }) =
+                        fragment.declaration
+                    else {
+                        return Err(artifact.unusable(malformed("receiver range has the wrong callable kind")));
+                    };
+                    if !bundle.admits(&body) {
+                        return Err(artifact.unusable(malformed("receiver range belongs to another class")));
+                    }
+                    bodies.push(*body);
+                    selected.decoded_bytes += range.length;
+                    selected.verified_bytes += range.length;
+                }
+                (bodies, bundle.callables)
+            }
+            _ => return Err(artifact.unusable(malformed("inherited receiver fragment has the wrong kind"))),
         };
         let module = canonical_module_identity(owner)
             .ok_or_else(|| artifact.unusable(malformed("class has no declaring module")))?;
@@ -120,15 +140,15 @@ pub(super) fn load(
             .modules
             .entry(module.clone())
             .or_insert_with(|| BodyIrModule::declarations_only(module));
-        for body in &mut publication.bodies {
+        for body in &mut bodies {
             crate::body_ir::retain_published_frame(body);
         }
         module
             .inherited_receiver_bodies
-            .extend(publication.bodies.into_iter().map(std::sync::Arc::new));
-        retain_native_callables(module, publication.callables);
+            .extend(bodies.into_iter().map(std::sync::Arc::new));
+        retain_native_callables(module, callables);
         selected.decoded_bytes += *length;
-        section.resolve_requirements(artifact, requirements, inherited, &mut admitted, &mut selected)?;
+        section.resolve_requirements(archive, artifact, requirements, inherited, &mut admitted, &mut selected)?;
     }
     Ok(selected)
 }
@@ -145,6 +165,7 @@ impl ReceiverSection {
     /// resolver. The authenticated fragment authorizes every outgoing dependency, including private type context.
     fn resolve_requirements(
         &self,
+        archive: &mut Option<CheckedArchive>,
         artifact: &PackageArtifact,
         requirements: &[CanonicalSymbolId],
         inherited: &BTreeSet<CanonicalSymbolId>,
@@ -170,7 +191,12 @@ impl ReceiverSection {
                     length,
                     requirements,
                 } => {
-                    let fragment = self.fragment(artifact, identity, *offset, *length)?;
+                    let mut fragment = self.fragment(artifact, identity, *offset, *length)?;
+                    if let ExecutableDeclaration::CheckedCallable(_, range) = fragment {
+                        fragment = read_callable(archive, artifact, identity, range)?.declaration;
+                        selected.decoded_bytes += range.length;
+                        selected.verified_bytes += range.length;
+                    }
                     let module = canonical_module_identity(identity)
                         .ok_or_else(|| artifact.unusable(malformed("receiver dependency has no declaring module")))?;
                     selected.decoded_bytes += *length;
