@@ -1,8 +1,8 @@
 //! Const declaration checking, numeric expectations, and const names, expressions, identifiers and tuples.
 
 use super::{
-    Arc, BakedConst, CompileError, ConstDecl, ConstEvalResult, ConstEvalState, ConstKind, Expr, IntegerBounds,
-    NumericTypeId, ResolvedType, Span, Spanned, SymbolKind, Type, TypeChecker, const_float, const_int, errors,
+    Arc, BakedConst, CompileError, ConstDecl, ConstEvalResult, ConstEvalState, ConstKind, Expr, IntegerBounds, Literal,
+    NumericTypeId, ResolvedType, Span, Spanned, SymbolKind, Type, TypeChecker, UnaryOp, const_float, const_int, errors,
     freeze_const_type, integer_bounds, is_mutable_collection_const_annotation,
 };
 use crate::typechecker::ResolvedNamespaceMemberKind;
@@ -60,7 +60,7 @@ impl TypeChecker {
 
         // If an annotation exists, require compatibility.
         if let Some(expected) = annotation {
-            match self.const_numeric_value_checked_against_numeric_expected(&result, &expected, konst.value.span) {
+            match self.const_numeric_value_checked_against_numeric_expected(&result, &expected, &konst.value) {
                 Some(true) => result.ty = expected,
                 Some(false) => {}
                 None if self.types_compatible(&result.ty, &expected) => result.ty = expected,
@@ -94,13 +94,25 @@ impl TypeChecker {
         }
     }
 
-    /// Validate a numeric const literal against an exact-width annotation without widening its declared type.
+    /// Validate a contextual numeric constant. Suffixed tokens and existing exact-width values follow ordinary
+    /// assignment compatibility instead of being retyped by their destination.
     pub(super) fn const_numeric_value_checked_against_numeric_expected(
         &mut self,
         result: &ConstEvalResult,
         expected: &ResolvedType,
-        span: Span,
+        expression: &Spanned<Expr>,
     ) -> Option<bool> {
+        let literal = match &expression.node {
+            Expr::Unary(UnaryOp::Neg, inner) => &inner.node,
+            other => other,
+        };
+        if matches!(result.ty, ResolvedType::Numeric(_))
+            || matches!(literal, Expr::Literal(Literal::Int(value)) if value.suffix.is_some())
+            || matches!(literal, Expr::Literal(Literal::Float(value)) if value.suffix.is_some())
+        {
+            return None;
+        }
+        let span = expression.span;
         let target = super::numeric_type_id_for_compat(expected)?;
         if let Some(value) = result.value.as_ref().and_then(const_int) {
             if matches!(target, NumericTypeId::F32 | NumericTypeId::F64) {
@@ -216,7 +228,7 @@ impl TypeChecker {
         decl_span: Span,
     ) -> Option<ConstEvalResult> {
         match &expr.node {
-            Expr::Literal(lit) => Some(self.eval_const_literal(lit, expected, expr.span, decl_span)),
+            Expr::Literal(lit) => self.eval_const_literal(lit, expected, expr.span),
             Expr::Ident(name) => self.eval_const_ident(name, expected, stack, expr.span),
             Expr::Field(_, _) => self.eval_const_qualified_name(expr, expected),
             Expr::Tuple(items) => self.eval_const_tuple(items, stack, decl_span),

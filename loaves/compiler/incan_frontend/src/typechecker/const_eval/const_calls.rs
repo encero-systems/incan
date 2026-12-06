@@ -219,13 +219,10 @@ impl TypeChecker {
             }
 
             if field_result.ty != field_info.ty {
-                match self.const_numeric_value_checked_against_numeric_expected(
-                    &field_result,
-                    &field_info.ty,
-                    value.span,
-                ) {
+                match self.const_numeric_value_checked_against_numeric_expected(&field_result, &field_info.ty, value) {
                     Some(true) => {}
                     Some(false) => had_error = true,
+                    None if self.types_compatible(&field_result.ty, &field_info.ty) => {}
                     None => {
                         self.errors.push(errors::field_type_mismatch(
                             &field_name.node,
@@ -297,40 +294,37 @@ impl TypeChecker {
             })
     }
 
-    /// Retain an integer literal only when its exact signed magnitude fits the default constant carrier. An
-    /// unretained value keeps its declared numeric carrier and proceeds through ordinary expected-type checking,
-    /// which validates the full magnitude instead of publishing a saturated integer to Body IR.
+    /// Validate the literal's suffix before storing its value. The evaluator's signed 64-bit payload is independent
+    /// of the source type, and wide literals keep their exact magnitude for aggregate storage.
     pub(super) fn eval_const_integer_literal(
+        &mut self,
         literal: &IntLiteral,
         negative: bool,
         expected: Option<&ResolvedType>,
-    ) -> ConstEvalResult {
+        span: Span,
+    ) -> Option<ConstEvalResult> {
+        let errors = self.errors.len();
         let value = literal
             .signed_value(negative)
             .and_then(|value| i64::try_from(value).ok())
             .map(ConstValue::Int);
-        let ty = if value.is_some() {
-            ResolvedType::Int
-        } else {
-            literal
-                .suffix
-                .map(ResolvedType::from_numeric_id)
-                .or_else(|| {
-                    expected
-                        .filter(|ty| super::numeric_type_id_for_compat(ty).is_some())
-                        .cloned()
-                })
-                .unwrap_or(ResolvedType::Int)
+        let ty = match literal.suffix {
+            Some(_) => self.check_suffixed_int_literal(literal, negative, span),
+            None if value.is_some() => ResolvedType::Int,
+            None => expected
+                .filter(|ty| super::numeric_type_id_for_compat(ty).is_some())
+                .cloned()
+                .unwrap_or(ResolvedType::Int),
         };
         let baked = value
             .is_none()
             .then(|| Arc::new(BakedConst::WideInteger(literal.magnitude, negative)));
-        ConstEvalResult {
+        (self.errors.len() == errors).then_some(ConstEvalResult {
             ty,
             kind: ConstKind::RustNative,
             value,
             baked,
-        }
+        })
     }
 
     /// Evaluate a literal in a const context, optionally checking it against an expected type.
@@ -339,16 +333,24 @@ impl TypeChecker {
         lit: &Literal,
         expected: Option<&ResolvedType>,
         span: Span,
-        _decl_span: Span,
-    ) -> ConstEvalResult {
-        match lit {
-            Literal::Int(il) => Self::eval_const_integer_literal(il, false, expected),
-            Literal::Float(f) => ConstEvalResult {
-                ty: ResolvedType::Float,
-                kind: ConstKind::RustNative,
-                value: Some(ConstValue::Float(f.value)),
-                baked: None,
-            },
+    ) -> Option<ConstEvalResult> {
+        let errors = self.errors.len();
+        let result = match lit {
+            Literal::Int(il) => return self.eval_const_integer_literal(il, false, expected, span),
+            Literal::Float(f) => {
+                let ty = self.check_suffixed_float_literal(f, span);
+                let value = if ty == ResolvedType::Numeric(incan_lang::lang::types::numerics::NumericTypeId::F32) {
+                    f64::from(f.value as f32)
+                } else {
+                    f.value
+                };
+                ConstEvalResult {
+                    ty,
+                    kind: ConstKind::RustNative,
+                    value: Some(ConstValue::Float(value)),
+                    baked: None,
+                }
+            }
             Literal::Decimal(_) => ConstEvalResult {
                 ty: ResolvedType::Unknown,
                 kind: ConstKind::RustNative,
@@ -386,6 +388,7 @@ impl TypeChecker {
                     baked: Some(Arc::new(BakedConst::None)),
                 }
             }
-        }
+        };
+        (self.errors.len() == errors).then_some(result)
     }
 }

@@ -9,7 +9,7 @@ use crate::numeric_conversions::{nearest_f32, nearest_f64};
 
 impl TypeChecker {
     /// Typecheck an explicitly suffixed integer token, preserving its named type and validating its signed value.
-    pub(in crate::typechecker::check_expr) fn check_suffixed_int_literal(
+    pub(in crate::typechecker) fn check_suffixed_int_literal(
         &mut self,
         value: &IntLiteral,
         negative: bool,
@@ -54,7 +54,11 @@ impl TypeChecker {
     ///
     /// An `f32` literal must be finite in `f32`. An `f64` literal is a `float`, which holds IEEE infinity, so it takes
     /// every value an unsuffixed float literal takes.
-    pub(super) fn check_suffixed_float_literal(&mut self, value: &FloatLiteral, span: Span) -> ResolvedType {
+    pub(in crate::typechecker) fn check_suffixed_float_literal(
+        &mut self,
+        value: &FloatLiteral,
+        span: Span,
+    ) -> ResolvedType {
         let Some(target) = value.suffix else {
             return ResolvedType::Float;
         };

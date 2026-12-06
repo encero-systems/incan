@@ -4,6 +4,7 @@ use incan_lang::lang::types::numerics::{NumericFamily, NumericTypeId, info_for};
 
 use crate::numeric_conversions::{nearest_f32, nearest_f64};
 
+use super::baked_constants::evaluated_float;
 use super::{
     BodyIrLoweringFacts, CanonicalSymbolId, CollectionTypeId, ContextModules, HashMap, IncanPrimitiveType, IncanType,
     LocalReceiverMethod, ResolvedType, TypeCheckInfo, ast, baked_constants, bir, lower_constant_initializer_body,
@@ -150,18 +151,6 @@ fn evaluated_integer(value: i64, ty: Option<&ResolvedType>) -> Option<bir::Const
             Some(evaluated_float(if value < 0 { -rounded } else { rounded }, ty))
         }
         NumericFamily::Bool => None,
-    }
-}
-
-/// Keep an evaluated float in the checked IEEE carrier; ordinary Incan floats retain their existing representation.
-fn evaluated_float(value: f64, ty: Option<&ResolvedType>) -> bir::Constant {
-    match ty {
-        Some(ResolvedType::Numeric(NumericTypeId::F32)) => {
-            bir::Constant::TypedNumeric(bir::TypedNumericConstant::F32 {
-                bits: (value as f32).to_bits(),
-            })
-        }
-        _ => bir::Constant::Float(value.to_string()),
     }
 }
 
