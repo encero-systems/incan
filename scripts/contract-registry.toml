@@ -1,0 +1,27 @@
+[project]
+name = "contract_registry"
+version = "0.1.0"
+
+[dependencies]
+blake2 = { loaf = "crates-io/blake2", version = "0.10" }
+blake3 = { loaf = "crates-io/blake3", version = "1" }
+byteorder = { loaf = "crates-io/byteorder", version = "1" }
+crc-fast = { loaf = "crates-io/crc-fast", version = "1" }
+crc32fast = { loaf = "crates-io/crc32fast", version = "1" }
+encoding_rs = { loaf = "crates-io/encoding_rs", version = "0.8" }
+libc = { loaf = "crates-io/libc", version = "0.2" }
+libm = { loaf = "crates-io/libm", version = "0.2" }
+rand = { loaf = "crates-io/rand", version = "0.8" }
+regex = { loaf = "crates-io/regex", version = "1" }
+rustix = { loaf = "crates-io/rustix", version = "1.1", features = ["fs"] }
+semver = { loaf = "crates-io/semver", version = "1.0.27" }
+serde = { loaf = "crates-io/serde", version = "1", features = ["derive"] }
+serde_json = { loaf = "crates-io/serde_json", version = "1" }
+sha2 = { loaf = "crates-io/sha2", version = "0.10" }
+sha3 = { loaf = "crates-io/sha3", version = "0.10" }
+tar = { loaf = "crates-io/tar", version = "0.4" }
+tempfile = { loaf = "crates-io/tempfile", version = "3" }
+tokio = { loaf = "crates-io/tokio", version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+toml = { loaf = "crates-io/toml", version = "0.9" }
+toml_edit = { loaf = "crates-io/toml_edit", version = "0.25" }
+xxhash_rust = { loaf = "crates-io/xxhash-rust", version = "0.8", features = ["xxh3", "xxh32", "xxh64"] }
