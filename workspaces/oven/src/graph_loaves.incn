@@ -13,7 +13,7 @@ from intake import ManifestReader, library_source
 from loaf_local_graph import LocalDemand, LocalFacet, local_facets
 from rust_activation import DependencyDomain
 from rust_build import RustBuild
-from rust_registry import project_registry, registry_selection, selected_registry
+from rust_registry import project_registry, registry_selection, selected_source_registry
 from registry_units import RegistryUnits
 from rust_target import target_configuration
 from toolchain import Toolchain, rust_compiler
@@ -112,11 +112,12 @@ def standard_graph(
     rustc = rust_compiler(toolchain)
     demand = LocalDemand(project=source_root, domain=DependencyDomain.Target, features=[], defaults=true)
     facets = local_facets(demand, target_configuration(rustc)?, reader=reader)?
+    selected = project_registry(registry, source_root, reader)?
     request = RustBuild(
         project=owner.0,
         profile=profile,
         rustc=rustc,
-        registry=selected_registry(project_registry(registry, source_root, reader)?, facets, profile)?,
+        registry=selected_source_registry(selected, Path(source_root), facets, profile, toolchain.native_closures)?,
         toolchain_search=toolchain.search,
         toolchain=Some(toolchain),
     )
@@ -135,7 +136,7 @@ def standard_graph(
             false,
             [],
             Some(owner),
-            Some(registry),
+            Some(request.registry),
             reader,
             facets,
         )?

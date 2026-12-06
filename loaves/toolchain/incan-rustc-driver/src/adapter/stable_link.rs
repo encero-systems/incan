@@ -642,6 +642,23 @@ fn stamp_clock() -> Option<(i64, i64)> {
     (unsafe { libc::clock_gettime(STAMP_CLOCK, &mut now) } == 0).then_some((now.tv_sec, now.tv_nsec))
 }
 
+/// Wait for the production clock to admit each test input's last change before testing a memo hit.
+#[cfg(test)]
+pub(super) fn settle_test_inputs(paths: &[&Path]) -> io::Result<()> {
+    for path in paths {
+        let newest = newest_change(&fs::metadata(path)?);
+        let mut waited = 0;
+        while !settled_change(newest, stamp_clock()) {
+            if waited == 2_000 {
+                return Err(io::Error::other("the file clock never left a change's tick"));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            waited += 1;
+        }
+    }
+    Ok(())
+}
+
 /// Replace one identity record atomically; a record that cannot be written only costs the next link a hash.
 fn record_identity(record: &Path, text: &str) {
     let Some(directory) = record.parent() else {
@@ -691,7 +708,7 @@ fn digest_bytes(_path: &Path, file: &mut File) -> io::Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{LAUNCHER, linker, newest_change, settled_change, stable_input, stamp_clock, verified_content_object};
+    use super::{LAUNCHER, linker, settle_test_inputs, settled_change, stable_input, verified_content_object};
     use std::cell::Cell;
     use std::ffi::OsStr;
     use std::fs;
@@ -848,7 +865,7 @@ mod tests {
         let publication = take_link_work();
         // A receipt is recorded only once the file clock has left the change's tick (at most one kernel tick on Linux),
         // so the first use after that may hash; the reuse after it answers from the receipts.
-        settle(&[&object, &published])?;
+        settle_test_inputs(&[&object, &published])?;
         assert!(verified_content_object(&store, &published));
         assert_eq!(stable_input(&store, &object, "o")?, published);
         let first_settled = take_link_work();
@@ -873,7 +890,7 @@ mod tests {
         assert_eq!(repaired, published);
         assert_ne!(fs::metadata(&repaired)?.ino(), stale.ino());
         assert_eq!(fs::read(&repaired)?, bytes);
-        settle(&[&repaired])?;
+        settle_test_inputs(&[&repaired])?;
         assert!(verified_content_object(&store, &repaired));
         let _ = take_link_work();
         assert!(verified_content_object(&store, &repaired));
@@ -904,23 +921,6 @@ mod tests {
         assert!(!settled_change((10, 0), Some((10, 999_999_999))));
         assert!(settled_change((10, 0), Some((11, 0))));
         assert!(!settled_change((10, 5), None));
-    }
-
-    /// Wait until the file clock has left the tick of each path's last change, so a receipt for it can be recorded:
-    /// at most one kernel tick on Linux, no wait where file times are fine.
-    fn settle(paths: &[&Path]) -> io::Result<()> {
-        for path in paths {
-            let newest = newest_change(&fs::metadata(path)?);
-            let mut waited = 0;
-            while !settled_change(newest, stamp_clock()) {
-                if waited == 2_000 {
-                    return Err(io::Error::other("the file clock never left a change's tick"));
-                }
-                std::thread::sleep(Duration::from_millis(1));
-                waited += 1;
-            }
-        }
-        Ok(())
     }
 
     /// Change bytes in place while preserving the input's length, modification time and read-only mode.

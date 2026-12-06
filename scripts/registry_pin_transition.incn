@@ -1,0 +1,115 @@
+"""Find exactly the admitted registry bindings that a release pin change invalidates."""
+
+from std.fs import Path
+from std.json import JsonValue
+from check_support import json_result, required_items, required_text
+from registry_checksums import PreparedRegistrySupply, moved_registry_source, prepare_seed_registry
+
+
+pub model RegistryPinTransition:
+    """The invalidated compiled entries and the source requests that replace them."""
+
+    pub entries: Dict[str, JsonValue]
+    pub roots: list[JsonValue]
+
+    pub def needed(self) -> bool:
+        """Whether the candidate needs a new registry generation before compiling."""
+        return len(self.entries) != 0
+
+    pub def replacements(self, published: list[JsonValue]) -> Result[Dict[str, str], str]:
+        """Map every retired entry to its unique issued replacement with the same compilation demand."""
+        mut bindings: Dict[str, list[str]] = {}
+        for row in published:
+            if required_text(row, "registry")? != "":
+                key = binding(row)?
+                if key not in bindings:
+                    bindings[key] = []
+                bindings[key].append(required_text(row, "entry")?)
+        mut replacements: Dict[str, str] = {}
+        for entry in sorted(list(self.entries.keys())):
+            row = self.entries[entry]
+            matches = bindings.get(binding(row)?, [])
+            if len(matches) != 1:
+                loaf = required_text(row, "loaf")?
+                version = required_text(row, "version")?
+                profile = required_text(row, "profile")?
+                return Err(f"expected one replacement for {loaf} {version} ({profile}, {entry}), found {len(matches)}")
+            replacements[entry] = matches[0]
+        return Ok(replacements)
+
+
+pub def prepare_registry_transition(
+    toolchain: Path, stage_pins: Option[JsonValue], candidate: PreparedRegistrySupply, target: str,
+) -> Result[RegistryPinTransition, str]:
+    """Admit the stage with its own policy before planning any replacement from the candidate's policy."""
+    stage = prepare_seed_registry(toolchain, stage_pins.unwrap_or(candidate.pins), candidate.offers, target)?
+    if stage_pins is None:
+        return Ok(RegistryPinTransition(entries={}, roots=[]))
+    return registry_pin_transition(stage, candidate.pins)
+
+
+pub def registry_pin_transition(closure: JsonValue, pins: JsonValue) -> Result[RegistryPinTransition, str]:
+    """
+    Plan a transition from the already admitted stage closure to the candidate source policy.
+
+    1. Find source bindings that moved in their own checksum domain.
+    2. Follow their exact reverse dependency edges once, keeping the roots that can request the replacement graph.
+    """
+    # 1. Legacy rows compare upstream packages. Issued rows compare their publisher, revision and archive.
+    checksums = json_result(pins.require("checksums"))?
+    units = required_items(closure, "units")?
+    mut pending: list[str] = []
+    for row in units:
+        if moved_registry_source(row, pins, checksums)?:
+            pending.append(required_text(row, "entry")?)
+    if len(pending) == 0:
+        return Ok(RegistryPinTransition(entries={}, roots=[]))
+
+    # 2. A compiled parent needs replacing even if its own archive is unchanged.
+    by_entry = {required_text(row, "entry")?: row for row in units}
+    if len(by_entry) != len(units):
+        return Err("the admitted stage registry repeats a compiled entry")
+    parents = reverse_edges(by_entry)?
+    mut affected: Dict[str, JsonValue] = {}
+    while len(pending) != 0:
+        entry = pending.pop()
+        if entry in affected:
+            continue
+        affected[entry] = by_entry[entry]
+        pending.extend(parents.get(entry, []))
+    mut roots: list[JsonValue] = []
+    for entry in sorted(list(affected.keys())):
+        row = affected[entry]
+        if required_text(row, "domain")? == "target" or not reached_in_profile(row, parents.get(entry, []), affected)?:
+            roots.append(row)
+    return Ok(RegistryPinTransition(entries=affected, roots=roots))
+
+
+def reverse_edges(units: Dict[str, JsonValue]) -> Result[Dict[str, list[str]], str]:
+    """Index the recorded compiled links and refuse dangling stage entries."""
+    mut parents: Dict[str, list[str]] = {}
+    for entry in units.keys():
+        for link in required_items(units[entry], "dependencies")?:
+            child = required_text(link, "entry")?
+            if child not in units:
+                return Err(f"installed registry producer {entry} names absent entry {child}")
+            if child not in parents:
+                parents[child] = []
+            parents[child].append(entry)
+    return Ok(parents)
+
+
+def reached_in_profile(row: JsonValue, parents: list[str], affected: Dict[str, JsonValue]) -> Result[bool, str]:
+    """Host units reached through an affected parent keep the domain selected by ordinary activation."""
+    profile = required_text(row, "profile")?
+    for parent in parents:
+        if parent in affected and required_text(affected[parent], "profile")? == profile:
+            return Ok(true)
+    return Ok(false)
+
+
+def binding(row: JsonValue) -> Result[str, str]:
+    """Key the demand independently of the artifact and old source identities."""
+    fields = [required_text(row, field)? for field in ["loaf", "version", "domain", "target", "profile"]]
+    features = sorted([json_result(item.expect_str())? for item in required_items(row, "features")?])
+    return Ok("|".join(fields + features))

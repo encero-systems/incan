@@ -1,4 +1,4 @@
-"""Resolve declared registry graphs and publish missing native producers before packing."""
+"""Publish the registry graphs required during release compilation and qualification."""
 
 from std.fs import Path
 from std.json import JsonValue
@@ -7,12 +7,13 @@ from pub::incan_registry_contract.declared_supply import RegistryOffer
 from archive_registry_generation import (
     RegistryProducerSelection, prepare_registry_generation, select_registry_generation, selected_document,
 )
-from check_support import io_result, json_result, read, required_items, write
+from check_support import io_result, json_result, read, required_items, required_text, write
 from native_build import (
     NativeContext, StandardGeneration, common_environment, readmit_build_home, require_native_step, standard_profiles,
     step,
 )
 from registry_checksums import PreparedRegistrySupply, checked_offer_document
+from registry_pin_transition import RegistryPinTransition
 from registry_supply import qualify_registry_modes
 from registry_resolution_screen import screen_registry
 from release_archive_writer import ArchiveUnit, oven_surface, registry_source_inputs, stage_sources
@@ -21,10 +22,12 @@ from release_registry_index import RegistryIndex, enroll_index, prepare_index, q
 from release_support import digest, write_json
 
 const GENERATION: str = "registry-release-supply"
+const REFRESH: str = "registry-pin-refresh"
 
 
 pub def complete_registry_supply(
     context: NativeContext, helper: Path, target: str, supply: PreparedRegistrySupply,
+    staged_index: Option[RegistryIndex] = None,
 ) -> Result[None, str]:
     """
     Admit the candidate's declared registry offer before packaging.
@@ -39,7 +42,11 @@ pub def complete_registry_supply(
     closure = read_json(selected)?
     root = context.lane.joinpath(GENERATION)
     io_result(root.mkdir(true, false))?
-    publication = resolve_and_publish(context, io_result(root.resolve())?, target, supply, closure)?
+    physical = io_result(root.resolve())?
+    index = match staged_index:
+        Some(prepared) => prepared
+        None => prepare_index(context, physical, supply.pins)?
+    publication = resolve_and_publish(context, physical, target, supply, closure, index)?
     if len(publication.producers) == 0:
         qualified = qualify_registry_modes(closure, supply.offers, publication.modes, target)?
         complete = checked_offer_document(qualified, supply.offers, target)?
@@ -59,6 +66,97 @@ pub def complete_registry_supply(
             "issued_entries": JsonValue.array(prepared.issued_entries),
         }))?
     return readmit_build_home(context, helper, "registry-supply-readmit")
+
+
+pub def refresh_registry_pins(
+    context: NativeContext, target: str, supply: PreparedRegistrySupply, transition: RegistryPinTransition,
+) -> Result[RegistryIndex, str]:
+    """
+    Replace stale registry bindings before the candidate's first source provider builds.
+
+    1. Lock the affected source demands with the conductor and publish them in their original profiles.
+    2. Require their replacements and select one checked registry generation for candidate compilation.
+    """
+    # 1. The ordinary publisher borrows unchanged inputs from the still-admitted stage graph.
+    index_root = context.lane.joinpath(GENERATION)
+    io_result(index_root.mkdir(true, false))?
+    index = prepare_index(context, io_result(index_root.resolve())?, supply.pins)?
+    root = context.lane.joinpath(REFRESH)
+    io_result(root.mkdir(false, false))?
+    physical = io_result(root.resolve())?
+    oven = oven_surface(physical, Path(context.builder))?
+    environment = publisher_environment(context, index.root.parent())
+    rustc = command_text("rustup", ["run", "1.98.0", "rustc", "--version"])?.strip()
+    mut by_profile: Dict[str, list[RegistryLock]] = {}
+    mut locks: list[RegistryLock] = []
+    profiles = [profile.value() for profile in standard_profiles(StandardGeneration.Candidate)]
+    for profile in profiles:
+        requested = refresh_locks(context, physical, oven, environment, transition.roots, profile)?
+        if len(requested) != 0:
+            by_profile[profile] = requested
+            locks.extend(requested)
+    stage_locked_archives(context, index, locks, REFRESH)?
+    mut producers: list[RegistryProducerSelection] = []
+    for profile in [profile for profile in profiles if profile in by_profile]:
+        producers.append(compile_profile(
+            context, physical, oven, index, by_profile[profile], target, profile, rustc, environment, REFRESH,
+        )?)
+
+    # 2. The selected closure and producer choices lose the old rows together.
+    toolchain = context.toolchain_directory()
+    retired = set(list(transition.entries.keys()))
+    prepared = prepare_registry_generation(toolchain, REFRESH, producers, supply.pins, transition=Some(transition))?
+    select_registry_generation(toolchain, REFRESH, prepared)?
+    write_json(context.evidence.joinpath(f"{REFRESH}.json"), JsonValue.object({
+        "target": JsonValue.string(target),
+        "retired_entries": JsonValue.array([JsonValue.string(entry) for entry in sorted(list(retired))]),
+        "closure_sha256": JsonValue.string(prepared.closure_sha256),
+        "selected_sha256": JsonValue.string(prepared.selected_sha256),
+        "published_entries": JsonValue.array(prepared.issued_entries),
+    }))?
+    return Ok(index)
+
+
+pub def refresh_carriers(rows: list[JsonValue], profile: str) -> Result[list[str], str]:
+    """Render the profile's exact source demands, keeping conflicting feature variants in separate carriers."""
+    mut carriers: list[Dict[str, str]] = []
+    for row in rows:
+        if required_text(row, "profile")? != profile:
+            continue
+        loaf = required_text(row, "loaf")?
+        version = required_text(row, "version")?
+        features = [json_result(item.expect_str())? for item in required_items(row, "features")?]
+        request = carrier_dependency(loaf, version, sorted(features), false)?
+        key = f"{loaf}@{version}"
+        mut added = false
+        for position in range(len(carriers)):
+            mut carrier = carriers[position]
+            if key not in carrier or carrier[key] == request:
+                carrier[key] = request
+                carriers[position] = carrier
+                added = true
+                break
+        if not added:
+            carriers.append({key: request})
+    mut manifests: list[str] = []
+    for carrier in carriers:
+        dependencies = [carrier[key] for key in sorted(list(carrier.keys()))]
+        named = [f"published_{index} = {dependencies[index]}" for index in range(len(dependencies))]
+        manifests.append(carrier_manifest(named))
+    return Ok(manifests)
+
+
+def refresh_locks(
+    context: NativeContext, root: Path, oven: Path, environment: Dict[str, str], rows: list[JsonValue], profile: str,
+) -> Result[list[RegistryLock], str]:
+    """Lock each carrier with the ordinary command, against the candidate's authenticated source index."""
+    mut locks: list[RegistryLock] = []
+    for manifest in refresh_carriers(rows, profile)?:
+        project = root.joinpath(f"{profile}-project-{len(locks)}")
+        io_result(project.mkdir(false, false))?
+        write(project.joinpath("loaf.toml"), manifest)?
+        locks.append(lock_carrier(context, oven, project, environment, "newest", REFRESH)?)
+    return Ok(locks)
 
 
 model RegistryLock:
@@ -82,15 +180,14 @@ model RegistryPublication:
 
 def resolve_and_publish(
     context: NativeContext, root: Path, target: str, supply: PreparedRegistrySupply, closure: JsonValue,
+    index: RegistryIndex,
 ) -> Result[RegistryPublication, str]:
     """Lock each distinct request in both modes and publish only graphs absent from compiled supply."""
-    index = prepare_index(context, root, supply.pins)?
     screen = screen_registry(supply.offers, closure, index.alternatives, target)?
     if len(screen.demands) == 0:
         return Ok(RegistryPublication(producers=[], modes=screen.entries))
     oven = oven_surface(root, Path(context.builder))?
-    mut environment = common_environment(context)
-    environment["INCAN_TARGET_SOURCES"] = root.joinpath("target-sources.json").0
+    environment = publisher_environment(context, root)
     locks = lock_declarations(context, root, oven, environment, screen.demands)?
     profiles = [profile.value() for profile in standard_profiles(StandardGeneration.Candidate)]
     stage_missing_archives(context, index, locks, profiles)?
@@ -117,6 +214,13 @@ def resolve_and_publish(
     return Ok(RegistryPublication(producers=producers, modes=modes))
 
 
+def publisher_environment(context: NativeContext, index_root: Path) -> Dict[str, str]:
+    """Use one pinned source plan for stage publication and shipped-Oven qualification."""
+    mut environment = common_environment(context)
+    environment["INCAN_TARGET_SOURCES"] = index_root.joinpath("target-sources.json").0
+    return environment
+
+
 def profile_roots(lock: RegistryLock, profile: str, compiled: Dict[str, list[str]]) -> list[str]:
     """Keep the original roots when that profile's graph was already reusable."""
     roots = lock.reused[profile]
@@ -132,7 +236,9 @@ def lock_declarations(
     mut locks: list[RegistryLock] = []
     mut locked: set[str] = set()
     for offer in offers:
-        request = carrier_manifest(offer)?
+        demand = offer.request
+        dependency = carrier_dependency(demand.loaf, offer.version, demand.features, demand.default_features)?
+        request = carrier_manifest([f"published = {dependency}"])
         if request in locked:
             continue
         locked.add(request)
@@ -147,40 +253,47 @@ def lock_declarations(
 def stage_missing_archives(
     context: NativeContext, index: RegistryIndex, locks: list[RegistryLock], profiles: list[str],
 ) -> Result[None, str]:
+    """Fetch sources only for locks for which compiled supply still has gaps."""
+    missing = [lock for lock in locks if len([profile for profile in profiles if len(lock.reused[profile]) == 0]) != 0]
+    return stage_locked_archives(context, index, missing, "registry-supply")
+
+
+def stage_locked_archives(
+    context: NativeContext, index: RegistryIndex, locks: list[RegistryLock], phase: str,
+) -> Result[None, str]:
     """Stage each authenticated source once for the locks with native work pending."""
     mut archives: Dict[str, ArchiveUnit] = {}
     for lock in locks:
-        if len([profile for profile in profiles if len(lock.reused[profile]) == 0]) == 0:
-            continue
         for unit in index.locked_archives(lock.resolution)?:
             archives[unit.checksum] = unit
     if len(archives) > 0:
         enroll_index(context.home, index)?
         sources = registry_source_inputs(context)
         selected = [archives[key] for key in sorted(list(archives.keys()))]
-        _ = stage_sources(context, selected, sources, "registry-supply")?
+        _ = stage_sources(context, selected, sources, phase)?
     return Ok(None)
 
 
-def carrier_manifest(offer: RegistryOffer) -> Result[str, str]:
-    """Give each exact version and feature demand its own ordinary lock so independent roots never unify features."""
-    request = offer.request
-    loaf = quoted(request.loaf)?
-    version = quoted("=" + offer.version)?
-    features = json_result(JsonValue.array([JsonValue.string(feature) for feature in request.features]).to_json())?
-    defaults = str(request.default_features)
-    return Ok(
-        "[project]\nname = \"release_registry_carrier\"\nversion = \"0.1.0\"\n\n[dependencies]\n"
-        + f"published = {{ loaf = {loaf}, version = {version}, "
-        + f"features = {features}, default-features = {defaults} }}\n",
-    )
+def carrier_manifest(dependencies: list[str]) -> str:
+    """Give each set of exact registry demands an ordinary carrier project."""
+    header = "[project]\nname = \"release_registry_carrier\"\nversion = \"0.1.0\"\n\n[dependencies]\n"
+    return header + "\n".join(dependencies) + "\n"
+
+
+def carrier_dependency(loaf: str, version: str, features: list[str], defaults: bool) -> Result[str, str]:
+    """Request an exact version and features through the same dependency grammar as a user's project."""
+    package = quoted(loaf)?
+    pinned = quoted("=" + version)?
+    enabled = json_result(JsonValue.array([JsonValue.string(feature) for feature in features]).to_json())?
+    return Ok(f"{{ loaf = {package}, version = {pinned}, features = {enabled}, default-features = {str(defaults)} }}")
 
 
 def lock_carrier(
     context: NativeContext, oven: Path, project: Path, environment: Dict[str, str], mode: str,
+    phase: str = "registry-supply",
 ) -> Result[RegistryLock, str]:
     """Keep the ordinary target-source lock and bind its exact bytes and compiler to the following producer."""
-    name = f"registry-supply-lock-{project.name()}"
+    name = f"{phase}-lock-{project.name()}"
     require_native_step(context, step(
         context, name, oven.0, ["lock", "--versions", mode, project.0], environment, project,
         context.evidence.joinpath(f"{name}.log"),
@@ -217,9 +330,10 @@ def published_roots(closure: Path, locks: list[RegistryLock]) -> Result[Dict[str
 def compile_profile(
     context: NativeContext, root: Path, oven: Path, index: RegistryIndex, locks: list[RegistryLock], target: str,
     profile: str, rustc: str, environment: Dict[str, str],
+    phase: str = "registry-supply",
 ) -> Result[RegistryProducerSelection, str]:
     """Run the ordinary publisher once in the specified profile, with all unsupplied exact lock demands."""
-    name = f"registry-supply-{profile}"
+    name = f"{phase}-{profile}"
     output = root.joinpath(profile)
     arguments = ["compile-closure"] + [lock.path.0 for lock in locks] + [
         "--profile", profile, "--sources", registry_source_inputs(context).joinpath("sources").0,

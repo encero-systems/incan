@@ -349,10 +349,13 @@ fn linked_products(receipt: &File, native_store: &Path, incremental: &Path) -> O
 #[cfg(test)]
 mod tests {
     use super::{FORMAT, canonical_products, content_object_path, fs, linked_products};
-    use crate::adapter::stable_link::{CompletedObject, LinkedObject, LinkedObjects, file_identity};
+    use crate::adapter::stable_link::{
+        CompletedObject, LinkedObject, LinkedObjects, file_identity, settle_test_inputs,
+    };
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::MetadataExt;
     use std::path::Path;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     /// Two successful links can publish equal companions from different Bakery and rustc session placements.
     #[test]
@@ -379,6 +382,16 @@ mod tests {
         fs::create_dir_all(&finalized)?;
         let source = finalized.join("regular.o");
         fs::write(&source, b"native object")?;
+        if !restored {
+            // Put one fixture inside a whole-second stamp window even on a fine-resolution filesystem.
+            let next_second = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + 1;
+            let modified = UNIX_EPOCH + Duration::from_secs(next_second);
+            fs::File::options()
+                .write(true)
+                .open(&source)?
+                .set_times(fs::FileTimes::new().set_modified(modified))?;
+        }
+        settle_test_inputs(&[&source])?;
         let metadata = fs::metadata(&source)?;
         let store = root.join("native-shared");
         let digest = hex::encode(Sha256::digest(b"native object"));

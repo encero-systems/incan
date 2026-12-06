@@ -2,7 +2,7 @@
 
 from rust::std::process import Command, exit
 from rust::std::string import String as RustString
-from std.environ import args
+from std.environ import args, get_or
 from std.fs import IoError, Path
 from std.json import JsonError, JsonValue
 
@@ -61,8 +61,9 @@ pub def verify(settings: Settings) -> Result[None, str]:
     """
     Prove runtime requirements at the direct-driver boundary.
 
-    1. Compile four library fixtures with no Loaf retained: the Rust runtime is a native crate of the template.
-    2. Compile and execute a separate consumer against the minimal hex provider.
+    1. Require the native helper and Oven to bind the same registry producer for standard primitives.
+    2. Compile four library fixtures with no Loaf retained: the Rust runtime is a native crate of the template.
+    3. Compile and execute a separate consumer against the minimal hex provider.
     """
     if settings.scratch.exists():
         return Err(f"scratch directory already exists: {settings.scratch.0}")
@@ -72,10 +73,12 @@ pub def verify(settings: Settings) -> Result[None, str]:
     )
     if not fixtures.is_dir():
         return Err(f"runtime dependency fixtures are absent: {fixtures.0}")
+    # 1. The source-built native helper must preserve the installed runtime's registry edge.
+    verify_standard_registry(settings)?
     template = read_json(settings.template)?
     runtime = runtime_loaves(template)?
 
-    # 1. Every case starts a fresh compiler process and retains no ordinary standard Loaf.
+    # 2. Every case starts a fresh compiler process and retains no ordinary standard Loaf.
     for name in ["empty", "identity", "bytes_loop", "hex"]:
         project = settings.scratch.joinpath(name)
         make_directory(project.joinpath("src"))?
@@ -89,7 +92,7 @@ pub def verify(settings: Settings) -> Result[None, str]:
             return Err(f"{name} produced no library")
         println(f"PASS runtime requirement: {name} without ordinary core")
 
-    # 2. A separate consumer proves no success depended on retained compiler state.
+    # 3. A separate consumer proves no success depended on retained compiler state.
     project = settings.scratch.joinpath("consumer")
     make_directory(project.joinpath("src"))?
     _ = io_result(fixtures.joinpath("consumer.incn").copy(project.joinpath("src/main.incn"), true, true))?
@@ -103,6 +106,45 @@ pub def verify(settings: Settings) -> Result[None, str]:
         return Err(f"core-free consumer failed with status {result.code}: {result.stderr.strip()}")
     println("PASS runtime requirement: separately compiled core-free consumer")
     return Ok(None)
+
+
+def verify_standard_registry(settings: Settings) -> Result[None, str]:
+    """Keep the installed primitives tempfile producer when the native helper prepares either profile (#4112)."""
+    standard = Path(settings.source_root).joinpath("loaves/stdlib")
+    source = standard.joinpath("primitives/src/lib.incn")
+    home = get_or("INCAN_HOME", "")
+    oven = match home:
+        "" => "oven"
+        _ => Path(home).joinpath("bin/oven").0
+    description = run(
+        oven, ["describe-unit", source.0, "--profile", "release"], standard,
+        settings.scratch.joinpath("primitives-installed-describe"), {"INCAN_STDLIB": standard.0},
+    )?
+    if description.code != 0:
+        return Err(f"Oven primitives description failed with status {description.code}: {description.stderr.strip()}")
+    expected = tempfile_producer(description.stdout)?
+    for profile in ["release", "debug"]:
+        prefix = settings.scratch.joinpath(f"primitives-{profile}-describe")
+        observed = run(settings.builder, [settings.source_root, "primitives", profile], standard, prefix, {})?
+        if observed.code != 0:
+            return Err(f"native primitives description failed with status {observed.code}: {observed.stderr.strip()}")
+        actual = tempfile_producer(observed.stdout)?
+        if actual != expected:
+            return Err(f"{profile} native primitives selected {actual}, installed primitives bind {expected}")
+    println("PASS runtime requirement: native primitives preserve the installed registry producer")
+    return Ok(None)
+
+
+def tempfile_producer(description: str) -> Result[str, str]:
+    """Read the exact artifact of primitives' private tempfile alias from a unit description."""
+    unit = json_result(JsonValue.parse(description))?
+    externs = json_array(unit.get("externs"))?
+    selected = [
+        json_text(native, "path")? for native in externs if json_text(native, "name")? == "incan_stdlib_tempfile"
+    ]
+    if len(selected) != 1:
+        return Err("primitives must bind exactly one private tempfile producer")
+    return Ok(io_result(Path(selected[0]).resolve())?.0)
 
 
 pub model Outcome:

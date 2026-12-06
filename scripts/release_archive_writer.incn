@@ -311,6 +311,13 @@ pub def project_writerless_launcher(source: Path) -> Result[None, str]:
     write(oven.joinpath("src/closure_launcher_binding.incn"), binding)
 
 
+pub def restore_publisher_launcher(source: Path, qualified: Path) -> Result[None, str]:
+    """Restore the normal launcher sources in the private projection after the writer is admitted."""
+    for path in ["workspaces/oven/loaf.toml", "workspaces/oven/src/closure_launcher_binding.incn"]:
+        write(source.joinpath(path), read(qualified.joinpath(path))?)?
+    return Ok(None)
+
+
 def compile_writer_closure(
     context: NativeContext, plan: ArchiveWriterPlan, root: Path, launcher: Path,
 ) -> Result[RegistryProducerSelection, str]:

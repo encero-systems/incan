@@ -25,6 +25,7 @@ from native_build import (
     StandardGeneration,
     build_standard_packages,
     build_support_tool,
+    driver_selection_environment,
     publish_support,
     readmit_build_home,
     require_unique_runtime_root,
@@ -36,6 +37,7 @@ from oven_tests import default_jobs, host_memory, shared_memory
 from registry_checksums import prepare_seed_registry, read_registry_supply
 from release_helpers import SEED_GENERATION_SOURCES, command_text, host_target, require_commit
 from release_registry_supply import complete_registry_supply
+from release_residents import ReleaseResidents
 from release_support import TOOLCHAIN_DIRECTORY, TOOLCHAIN_VERSION, digest, installed_toolchain
 from relink_home import (
     build_conductor,
@@ -73,8 +75,9 @@ pub model Relink:
     pub trace_directory: str = ""
     # The Oven that reads products from the compiler selected before the relink.
     pub seed_builder: str = ""
-    # Re-admit each home whose installation this relink rewrites. Release production re-admits through its own
-    # helper, so only a standalone relink asks its builder.
+    # The admitted installation that can authenticate the predecessor named by the compiler-home manifest.
+    pub seed_driver_home: str = ""
+    # Re-admit the destination after installing the driver. Release production owns this step through its helper.
     pub readmit: bool = false
     # Rebuild the runtime and standard Loaves with the relinked compiler, as a release does after its relink. A release
     # rebuilds them itself, so only a standalone relink asks.
@@ -90,6 +93,16 @@ pub model Relink:
     # A release installs its bundle itself, so only a standalone standard relink asks.
     pub install: bool = false
 
+    pub def compiler_builder(self) -> str:
+        """Select the Oven that builds the driver from the previously admitted generation."""
+        if self.seed_builder == "":
+            return self.builder
+        return self.seed_builder
+
+    pub def compiler_home(self) -> Path:
+        """The separate installed home selected by the native driver build."""
+        return self.toolchain_home.joinpath("compiler-build")
+
     pub def built_by(self, builder: Path) -> Relink:
         """This relink with every later step run by `builder`."""
         return Relink(
@@ -102,6 +115,7 @@ pub model Relink:
             log=self.log,
             trace_directory=self.trace_directory,
             seed_builder=self.seed_builder,
+            seed_driver_home=self.seed_driver_home,
             readmit=self.readmit,
             standard=self.standard,
             helper_home=self.helper_home,
@@ -188,6 +202,15 @@ pub def relink_arguments(arguments: list[str], installs: bool) -> Result[tuple[s
     return Ok((profile, standard))
 
 
+pub def release_relink(relink: Relink) -> Result[DriverBuild, str]:
+    """Relink a release driver and retire the private compiler build home before the caller starts its next phase."""
+    compiler = ReleaseResidents.build(Path(relink.compiler_builder()), relink.compiler_home())
+    outcome = run(relink)
+    if not compiler.home.is_dir():
+        return outcome
+    return compiler.finish(outcome)
+
+
 pub def run(relink: Relink) -> Result[DriverBuild, str]:
     """
     Build and install one selected driver and linker pair, then return both producer views.
@@ -217,17 +240,15 @@ pub def run(relink: Relink) -> Result[DriverBuild, str]:
         source = Some(oven_source_decision(manifest, answer))
     mut tools: Option[NativeContext] = None
     mut helper: Option[Path] = None
-    builder = match relink.seed_builder == "":
-        true => relink.builder
-        false => relink.seed_builder
+    builder = relink.compiler_builder()
     if relink.standard:
         # As a release builds it with its seed: the relinked compiler would read the standard Loaves it replaces.
         context = helper_context(relink.built_by(Path(builder)))?
         helper = Some(build_support_tool(context, Path(relink.helper_home))?)
         tools = Some(context)
-    compiler_home = relink.toolchain_home.joinpath("compiler-build")
+    compiler_home = relink.compiler_home()
     # The compiler home selects the installation's current driver; its admitted page may still name the earlier one.
-    refresh_compiler_home(builder, relink.toolchain_home, compiler_home, [], relink.readmit)?
+    refresh_compiler_home(builder, relink.toolchain_home, compiler_home, relink.seed_driver_home)?
     prepared = started.elapsed().as_secs_f64()
     # 1. The driver, by the home's own Oven.
     built = build_driver(relink, builder, sysroot, compiler_home, relink.log)?
@@ -278,7 +299,7 @@ def finish_relink(relink: Relink, helper: Option[Path], compiler_home: Path) -> 
     if relink.readmit:
         # The refreshed homes select the new generation. A retained reader can still use the prior pair.
         readmit(relink.builder, relink.toolchain_home, [])?
-        refresh_compiler_home(relink.builder, relink.toolchain_home, compiler_home, [], true)?
+        refresh_compiler_home(relink.builder, relink.toolchain_home, compiler_home, relink.toolchain_home.0)?
     if let Some(built_helper) = helper:
         # 4. The support crates and the standard Loaves, with the relinked compiler.
         rebuild_standard(standard_context(relink)?, built_helper)?
@@ -286,10 +307,9 @@ def finish_relink(relink: Relink, helper: Option[Path], compiler_home: Path) -> 
         # still select its earlier page until it observes the completed provider generation with its own reader.
         if relink.readmit:
             readmit(relink.builder, relink.toolchain_home, [])?
-        # Standard publication rewrites the installed provider paths after the compiler home was prepared. Bind the
-        # compiler home to that final manifest too, so a copied relink never keeps the seed home's externs and search
-        # roots after the installed home has moved to the relinked providers.
-        refresh_compiler_home(relink.builder, relink.toolchain_home, compiler_home, [], relink.readmit)?
+        # Standard publication rewrites provider paths. Carry those paths and their admitted driver to the
+        # compiler home, so its next build sees the final externs and search roots.
+        refresh_compiler_home(relink.builder, relink.toolchain_home, compiler_home, relink.toolchain_home.0)?
     return Ok(None)
 
 
@@ -321,7 +341,7 @@ def relink_installed_home(relink: Relink, relinked: InstalledRelink) -> Result[N
     home = standard_context(relink)?
     commit_candidate(standard_context(building)?, home, archive)?
     installed = relink.toolchain_home.joinpath("bin/incan")
-    refresh_compiler_home(installed.0, relink.toolchain_home, relinked.compiler_home, [], relink.readmit)?
+    refresh_compiler_home(installed.0, relink.toolchain_home, relinked.compiler_home, relink.toolchain_home.0)?
     require_relinked_generation(home, relink.repo, relinked.conductor)?
     return io_result(candidate.remove_tree())
 
@@ -494,12 +514,10 @@ pub def withdraw_seed_providers(home: Path) -> Result[None, str]:
     return replace_text(toolchain.joinpath("toolchain.json"), text)
 
 
-pub def prepare_compiler_home(
-    installed_home: Path, compiler_home: Path, track_readmission: bool = false,
-) -> Result[bool, str]:
+pub def prepare_compiler_home(installed_home: Path, compiler_home: Path) -> Result[bool, str]:
     """
     Bind a compiler home to the installation's exact native support generation and report a placement or manifest
-    change. When the caller will re-admit it, leave a pending marker until admission succeeds.
+    change. Leave a pending marker until admission succeeds.
 
     Installed producers are validated against current source by Oven. Removing a shared root would rebake a second code
     generation variant while the runtime and standard Loaves still require the installed producer's exact bytes.
@@ -514,9 +532,7 @@ pub def prepare_compiler_home(
     if not selected.joinpath("toolchain.json").is_file():
         return Err(f"missing installed manifest: {selected.0}/toolchain.json")
     make_directory(destination)?
-    pending = match track_readmission:
-        true => Some(readmission_marker(compiler))
-        false => None
+    pending = Some(readmission_marker(compiler))
     # Loaf facts name native artifacts under `native/` and the registry closure names units under `registry/`, both
     # relative to the toolchain directory, so the compiler home selects the installed trees rather than a copy.
     nested = compiler.parent().0 == installed.0
@@ -540,14 +556,13 @@ pub def refresh_compiler_home(
     builder: str,
     installed_home: Path,
     compiler_home: Path,
-    removed: list[str],
-    admit: bool,
+    seed_driver_home: str = "",
 ) -> Result[None, str]:
     """Bind the compiler home and complete any readmission its new placement or manifest requires."""
-    _ = prepare_compiler_home(installed_home, compiler_home, admit)?
+    _ = prepare_compiler_home(installed_home, compiler_home)?
     pending = readmission_marker(compiler_home)
-    if admit and pending.is_file():
-        readmit(builder, compiler_home, removed)?
+    if pending.is_file():
+        readmit(builder, compiler_home, [], seed_driver_home)?
         io_result(pending.unlink())?
     return Ok(None)
 
@@ -994,14 +1009,18 @@ def replace_text(target: Path, text: str) -> Result[None, str]:
     return Ok(None)
 
 
-pub def readmit(builder: str, home: Path, removed: list[str]) -> Result[None, str]:
+pub def readmit(builder: str, home: Path, removed: list[str], seed_driver_home: str = "") -> Result[None, str]:
     """
     Ask `builder` to re-admit the installation in `home` after this relink rewrote its manifest, and to retire the
     admission records of the compiler files the relink removed, `removed`. An installed generation is otherwise frozen,
-    so without this the home keeps selecting the driver it admitted first.
+    so without this the home keeps selecting the driver it admitted first. For an inherited driver, `seed_driver_home`
+    identifies the admitted installation that can authenticate it.
     """
     mut command = Command.new(builder)
-    command.arg("--internal-readmit").env("INCAN_HOME", home.0).env_remove("INCAN_STDLIB")
+    command.arg("--internal-readmit").env_remove("INCAN_STDLIB")
+    selection = driver_selection_environment(home, seed_driver_home)
+    for name in selection.keys():
+        command.env(name, selection[name])
     for path in removed:
         command.arg(path)
     output = command.output().map_err((error) => f"cannot run {builder}: {error.to_string()}")?

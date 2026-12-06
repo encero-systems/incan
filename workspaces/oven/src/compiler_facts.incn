@@ -10,7 +10,7 @@ from pub::internal_models.crumb_rows import ModelField, model_description, requi
 from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, text
 from home_paths import home
 from json_fields import required_text
-from observation import PROVEN_STAMP_PREFIX, ObservationClock, file_digest, observe
+from observation import PROVEN_STAMP_PREFIX, ObservationClock, file_digest, matches_recorded_digest, observe
 from publication import publish_binary
 from frozen_inputs import payload as frozen_payload
 
@@ -120,15 +120,20 @@ def read_admission(location: Path) -> Result[FactAdmission, str]:
 
 
 pub def fact_identity(path: Path) -> Result[str, str]:
-    """Read an already admitted compiler fact's content identity without reading or hashing its payload."""
+    """Read a compiler fact's admitted identity, verifying the bytes once when its receipt changes observation form."""
     if let Some(admission) = frozen_payload(path)?:
         if admission.refusal != "":
             return Err(admission.refusal)
         return Ok(admission.payload)
     location = fact_record(path)?
     stored = read_admission(location)?
-    if stored.stamp() != observe(path)?.stamp:
+    current = observe(path)?.stamp
+    recorded = stored.stamp()
+    if not matches_recorded_digest(path, recorded, current, stored.digest)?:
         return Err(f"{path.0}: compiler fact changed after admission")
+    if recorded != current:
+        # A content check at the new stamp does not confer an editable freshness proof.
+        record_fact(path, stored.digest, current)?
     return Ok(stored.digest)
 
 

@@ -26,7 +26,7 @@ pub model RuntimeRegistryDemand:
                         selected = candidate
                 return Ok(Some(selected))
 
-    pub def qualifies(self, unit: RegistryUnit) -> Result[bool, str]:
+    pub def qualifies(self, unit: Borrowed[RegistryUnit]) -> Result[bool, str]:
         """Test the unit using the selected package's default definition and retain normal producer checks."""
         match self.versions:
             None => return unit.qualifies(self.demand.selection)

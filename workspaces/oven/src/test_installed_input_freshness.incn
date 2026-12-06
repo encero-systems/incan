@@ -14,7 +14,9 @@ from files import json_text, make_directory, read, read_json
 from frozen_inputs import Document
 from home_paths import installation_catalog
 from installation_check import verify_runtime
-from installation_capability import DriverCapabilityIntake, DriverProfiles, driver_profiles, probe_driver_capability
+from installation_capability import (
+    DriverCapabilityIntake, DriverProfiles, driver_profiles, probe_driver_capability, readmit_seed_driver,
+)
 from installation_codec import Installation, decode as decode_installation, encode as encode_installation
 from installation_page import (
     admitted_identity,
@@ -25,6 +27,7 @@ from installation_page import (
     end_command,
 )
 from json_fields import required_items
+from observation import matches_recorded_digest, observe
 from page_codec import Reader, put_texts
 from scratch import scratch_directory
 from store_path_conversion import payload_path
@@ -45,6 +48,46 @@ from pub::incan_platform.error_text import io_result
 
 const DRIVER_CAPABILITY_SCHEMA: str = "incan.driver-capabilities/1"
 const FIXTURE_REGISTRY: str = "/installed/registry/closure.json"
+
+pub def test_seed_driver_readmission_across_observation_forms() -> Result[None, str]:
+    """A decoded seed page authenticates the same driver across forms and refuses different bytes or location."""
+    scratch = scratch_directory()?
+    wire = scratch.path().joinpath("installation-page.bin")
+    directory = Path("/installed")
+    driver = "/installed/bin/incan-rustc-driver"
+    digest = fingerprint_page(b"seed driver")
+    other_digest = fingerprint_page(b"changed driver")
+    legacy = "16777232:1035601451:69335200:33261:1796529648.449572511:1796575490.350373668"
+    current = "darwin/010000100000001a:" + legacy
+    document = Document(path=driver, stamp=legacy, value=driver_capability(digest, DRIVER_CAPABILITY_SCHEMA))
+    recorded = driver_capability_page(driver, digest, legacy, [document], FIXTURE_REGISTRY)
+    seed = decode_page_at(wire, encode_installation(recorded)?)?
+    matching = driver_capability_page(driver, digest, current, [], FIXTURE_REGISTRY)
+    profiles = readmit_seed_driver(directory, seed.toolchain, seed.documents, matching.toolchain)?
+    assert profiles.plan_selection
+    for selected_path, selected_digest, stamp in [
+        (driver, other_digest, current),
+        (driver + "-other", digest, current),
+        (driver, digest, current + "0"),
+    ]:
+        selected = driver_capability_page(selected_path, selected_digest, stamp, [], FIXTURE_REGISTRY)
+        match readmit_seed_driver(directory, seed.toolchain, seed.documents, selected.toolchain):
+            Ok(_) => return Err("seed readmission accepted a different driver")
+            Err(reason) =>
+                assert driver in reason and selected_path in reason, reason
+                assert digest in reason and selected_digest in reason, reason
+    return verify_earlier_digest_receipt(scratch.path().joinpath("driver"))
+
+
+def verify_earlier_digest_receipt(path: Path) -> Result[None, str]:
+    """A loose earlier receipt needs byte authentication even when all shared metadata agree."""
+    write(path, "driver bytes")?
+    current = observe(path)?.stamp
+    if current.startswith("darwin/"):
+        recorded = ":".join(current.split(":")[1:])
+        assert matches_recorded_digest(path, recorded, current, fingerprint_page(b"driver bytes"))?
+        assert not matches_recorded_digest(path, recorded, current, fingerprint_page(b"other bytes"))?
+    return Ok(None)
 
 
 pub def test_installation_page_refuses_unbound_driver_capabilities() -> Result[None, str]:

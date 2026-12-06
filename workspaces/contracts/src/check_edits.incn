@@ -72,13 +72,20 @@ def relocated_check(incan: str, command: list[str], files: Dict[str, bytes]) -> 
     copy = materialize_files(location.path().joinpath("relocated"), files)?
     replayed = traced(incan, command, copy)?
     alone = io_result(TemporaryDirectory.try_new())?
-    fresh = traced(incan, command, copy, [f"INCAN_BAKERY={alone.path().0}"])?
+    selected = f"INCAN_BAKERY={alone.path().0}"
+    fresh = traced(incan, command, copy, [selected])
+    # Keep the Bakery's engine identity records until the engine exits. The caller still owns the compiler home.
+    stop_home = alone.path().joinpath("stop-home")
+    stop = invoke(incan, ["owner", "stop"], copy, [selected, f"INCAN_HOME={stop_home.0}"], Some("oven"))?
+    if stop.code != Some(0):
+        return Err(f"cannot retire check Bakery {alone.path().0}: {stop.stderr}")
+    checked = fresh?
     label = "the check of a copy at another path"
-    mut failures = differences(label, fresh.outcome, replayed.outcome)
+    mut failures = differences(label, checked.outcome, replayed.outcome)
     if not noted(replayed.notes, REPLAYED):
         failures.append(f"{label} was not replayed; Oven noted: {listing(replayed.notes)}")
-    if not noted(fresh.notes, CHECKED):
-        failures.append(f"the copy's check with its own bakery was not checked; Oven noted: {listing(fresh.notes)}")
+    if not noted(checked.notes, CHECKED):
+        failures.append(f"the copy's check with its own bakery was not checked; Oven noted: {listing(checked.notes)}")
     return Ok(failures)
 
 

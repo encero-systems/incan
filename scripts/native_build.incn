@@ -189,8 +189,6 @@ pub def readmit_build_home(
         arguments = arguments + [
             "--retain-driver-facts", selected.compiler_home.0, selected.driver.0, selected.linker.0, selected.destination.0,
         ]
-    mut environment = common_environment(context)
-    environment["SELFBUILD_SEED_DRIVER_HOME"] = context.seed_driver_home
     return require_native_step(
         context,
         step(
@@ -198,7 +196,7 @@ pub def readmit_build_home(
             phase,
             helper.0,
             arguments,
-            environment,
+            common_environment(context),
             context.repo,
             context.evidence.joinpath(f"{phase}.log"),
         ),
@@ -736,9 +734,8 @@ pub def require_native_step(context: NativeContext, child: Step) -> Result[None,
 
 
 pub def common_environment(context: NativeContext) -> Dict[str, str]:
-    """Pair the selected builder and its Rust workers with the same release home."""
+    """Pair the selected builder and its workers with the release home and its admitted driver authority."""
     mut environment = {
-        "INCAN_HOME": context.home.0,
         "INCAN_STDLIB": context.stdlib,
         "INCAN_NO_BANNER": "1",
         # A seed of 0.6.0-dev.9 or earlier still starts resident owners unless told not to.
@@ -751,11 +748,19 @@ pub def common_environment(context: NativeContext) -> Dict[str, str]:
         "SELFBUILD_OVEN": context.builder,
         "SELFBUILD_STDLIB": context.stdlib,
     }
+    selection = driver_selection_environment(context.home, context.seed_driver_home)
+    for name in selection.keys():
+        environment[name] = selection[name]
     if context.target != "":
         environment["INCAN_TARGET"] = context.target
     if context.link_owner != "":
         environment["INCAN_OVEN_LINK_OWNER_SUBSTITUTE"] = context.link_owner
     return environment
+
+
+pub def driver_selection_environment(home: Path, seed_driver_home: str) -> Dict[str, str]:
+    """Keep the selected home and the inherited driver's authenticated proof together in a child."""
+    return {"INCAN_HOME": home.0, "SELFBUILD_SEED_DRIVER_HOME": seed_driver_home}
 
 
 pub def step(

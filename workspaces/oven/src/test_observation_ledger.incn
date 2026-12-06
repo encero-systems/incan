@@ -1,11 +1,17 @@
 """Persisted input observations preserve selected digests and reobserve unavailable or foreign ledgers."""
 
 from rust::std::fs import File, FileTimes
+from rust::std::env::consts import OS
+from rust::std::os::unix::fs import symlink
+from rust::std::process import Command
+from rust::std::string import String as RustString
 from rust::std::time import Duration, SystemTime
 from std.fs import Path
+from std.tempfile import TemporaryDirectory
 from files import make_directory, read_bytes, write
-from observation import FileMetadata, FilesystemTime, file_metadata, load_ledger
+from observation import FileMetadata, FilesystemTime, Observation, ObservationClock, file_metadata, load_ledger
 from scratch import scratch_directory, wait_past_tick
+from trace_adapter import count_work, finish_counting
 from pub::incan_platform.error_text import io_result
 
 
@@ -13,6 +19,9 @@ pub def test_reconciled_observations_use_typed_rows() -> Result[None, str]:
     """Reuse unchanged typed observations and refresh them after damage, a filter change, or a source edit."""
     verify_stamp_boundary()
     scratch = scratch_directory()?
+    if OS == "macos":
+        verify_boot_and_data(scratch.path())?
+    verify_frozen_retention(scratch.path().joinpath("admitted-closure"))?
     root = scratch.path().joinpath("project")
     make_directory(root)?
     source = root.joinpath("módulo.incn")
@@ -47,7 +56,7 @@ pub def test_reconciled_observations_use_typed_rows() -> Result[None, str]:
 
 def verify_stamp_boundary() -> None:
     """Reject same-tick, future, foreign-device and nonadvancing stamps for both files and directories."""
-    time = FilesystemTime(device=2, timestamp_ns=100)
+    time = FilesystemTime(filesystem="2", timestamp_ns=100)
     for mode in [16384, 32768]:
         mut stamp = FileMetadata(device=2, inode=3, size=1, mode=mode, modified_ns=99, changed_ns=99)
         assert time.follows(stamp)
@@ -61,10 +70,62 @@ def verify_stamp_boundary() -> None:
         stamp.changed_ns = 0
         assert not time.follows(stamp)
         stamp.changed_ns = 99
+        stamp.volume = "darwin/another-volume"
+        assert not time.follows(stamp)
+        stamp.volume = ""
         stamp.device = 3
         assert not time.follows(stamp)
     fat = FileMetadata(device=2, inode=1, size=1, mode=16384, modified_ns=99, changed_ns=99)
     assert not time.follows(fat)
+
+
+def verify_frozen_retention(path: Path) -> Result[None, str]:
+    """An admitted immutable generation keeps its identity without touching the filesystem."""
+    identity = "admitted-registry-closure"
+    observed = Observation.frozen(identity)
+    mut clock = ObservationClock()
+    count_work("/")
+    retained = observed.retained(clock)
+    current = observed.current(path)?
+    work = finish_counting()
+    assert retained == identity, "frozen observation lost its admitted identity"
+    assert current
+    assert work.stats == 0
+    return Ok(None)
+
+
+def verify_boot_and_data(root: Path) -> Result[None, str]:
+    """Follow a symlink to the boot generation and retain a separate editable file using Data-volume scratch."""
+    data = io_result(TemporaryDirectory.try_new_with(".oven-volume-test-", "", Some(Path("/private/tmp"))))?
+    source = data.path().joinpath("source.incn")
+    write(source, "def data() -> int:\n    return 17\n")?
+    wait_past_tick(source)?
+    data_status = match file_metadata(source)?:
+        Some(info) => info
+        None => return Err("missing Data-volume fixture")
+    mut clock = ObservationClock()
+    assert clock.proves(source, data_status) and not data_status.immutable()
+
+    # A macOS installation can boot with authenticated root disabled. Require the generation on sealed boots.
+    mounts = Command.new("/sbin/mount").output().map_err((error) => str(error))?
+    assert mounts.status.success()
+    output = str(RustString.from_utf8_lossy(mounts.stdout).into_owned())
+    if " on / (apfs, sealed," not in output:
+        return Ok(None)
+    target = Path("/usr/bin/xcrun")
+    link = root.joinpath("snapshot-link")
+    symlink(target.0, link.0).map_err((error) => str(error))?
+    boot_status = match file_metadata(link)?:
+        Some(info) => info
+        None => return Err("missing followed system input")
+    assert file_metadata(target)? == Some(boot_status)
+    assert boot_status.immutable() and boot_status.filesystem() != data_status.filesystem()
+    mut snapshot_clock = ObservationClock()
+    count_work("/")
+    proved = snapshot_clock.proves(link, boot_status)
+    work = finish_counting()
+    assert proved and work.stats == 0
+    return Ok(None)
 
 
 def verify_unproved_receipt(source: Path, ledger: Path) -> Result[None, str]:

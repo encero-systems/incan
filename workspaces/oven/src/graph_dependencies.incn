@@ -33,7 +33,7 @@ from rust_metadata_admission import RustAdmissions, RustMetadataInputs, admitted
 from rust_unit_receipts import read_receipt, receipt_document
 from source_security import validate_native_sources
 from rust_build import BuiltUnit, RustBuild, facet_bindings, ordered, rust_output
-from rust_registry import project_registry, read_registry_units, registry_selection, selected_registry
+from rust_registry import project_registry, read_registry_units, registry_selection, selected_source_registry
 from rust_manifest import rust_facet
 from registry_units import RegistryUnits
 from rust_target import target_configuration
@@ -275,11 +275,12 @@ def prepare_project_graph(
     facets = ordered(local_facets(demand, target_configuration(rustc)?, substitutes, reader)?)?
     trace(f"graph unit discovery {root.0}: {started.elapsed().as_millis()} ms")
     prepared = Instant.now()
+    registry = project_registry(available, root.0, reader)?
     mut request = RustBuild(
         project=root.0,
         profile=profile,
         rustc=rustc,
-        registry=selected_registry(project_registry(available, root.0, reader)?, facets, profile)?,
+        registry=selected_source_registry(registry, root, facets, profile, toolchain.native_closures)?,
         features=features.features,
         default_features=features.default_features,
         all_features=features.all_features,

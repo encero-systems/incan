@@ -62,18 +62,15 @@ pub def native_bindings(path: Path, readings: NativeClosureInput) -> Result[list
 def reading(path: Path, mut store: BorrowedMut[Readings]) -> Result[JsonValue, str]:
     """Keep validation at each existing consumer while sharing the exact published input it validates."""
     # 1. Replacement and in-place edits both change the observed generation.
-    frozen = frozen_observation(path)
-    observed = match frozen:
-        Some(stamp) => Observation(stamp=stamp, newest=0)
+    observed = match frozen_observation(path):
+        Some(identity) => Observation.frozen(identity)
         None => observe(path)?
     if path.0 in store.files:
         previous = store.files[path.0]
         if previous.stamp == observed.stamp:
             return Ok(previous.fields)
     # 2. Registry receipts and other payloads are irrelevant to these linking consumers.
-    stamp = match frozen:
-        Some(admitted) => admitted
-        None => observed.retained(store.clock)
+    stamp = observed.retained(store.clock)
     document = read_json(path)?
     mut fields: Dict[str, JsonValue] = {}
     for name in ["search", "externs", "macro_externs"]:
@@ -82,6 +79,6 @@ def reading(path: Path, mut store: BorrowedMut[Readings]) -> Result[JsonValue, s
             None => pass
     selected = JsonValue.object(fields)
     # 3. No partial or concurrently replaced generation enters the shared readings.
-    if stamp != "" and (frozen == Some(stamp) or observe(path)?.stamp == stamp):
+    if stamp != "" and observed.current(path)?:
         store.files[path.0] = Reading(stamp=stamp, fields=selected)
     return Ok(selected)

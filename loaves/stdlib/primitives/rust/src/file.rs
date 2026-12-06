@@ -127,12 +127,13 @@ impl Write for File {
 #[cfg(test)]
 mod tests {
     use super::File;
+    use incan_stdlib_tempfile::tempdir;
     use std::fs;
 
     /// Bounded reads permit short final chunks, report EOF and keep independent cursors.
     #[test]
     fn bounded_reads_and_independent_cursors() -> Result<(), Box<dyn std::error::Error>> {
-        let directory = tempfile::tempdir()?;
+        let directory = tempdir()?;
         let path = directory.path().join("source.incn");
         fs::write(&path, b"abcdefg")?;
         let text = path.to_str().ok_or("test path is not UTF-8")?;
@@ -148,7 +149,7 @@ mod tests {
     /// Write, seek and remaining-read operations share one owned host cursor.
     #[test]
     fn writes_seek_and_read_remaining() -> Result<(), Box<dyn std::error::Error>> {
-        let directory = tempfile::tempdir()?;
+        let directory = tempdir()?;
         let path = directory.path().join("resource.bin");
         let text = path.to_str().ok_or("test path is not UTF-8")?;
         let mut file = File::open_options(text, true, true, false, true, true, false)?;
