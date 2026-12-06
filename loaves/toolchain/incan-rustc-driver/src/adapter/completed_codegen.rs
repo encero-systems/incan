@@ -1,8 +1,9 @@
-//! Pass rustc's actual regular codegen results to the existing development link.
+//! Pass checked allocator and regular-object information to the development link.
 
+use super::development_allocator;
 use super::stable_link::{CompletedObject, CompletedObjects, PreviousObject};
 use rustc_codegen_ssa::traits::CodegenBackend;
-use rustc_codegen_ssa::{CompiledModules, CrateInfo, ModuleKind, TargetConfig};
+use rustc_codegen_ssa::{CompiledModules, CrateInfo, ModuleKind, NativeLib, TargetConfig};
 use rustc_interface::interface::Config;
 use rustc_metadata::EncodedMetadata;
 use rustc_metadata::creader::MetadataLoaderDyn;
@@ -19,8 +20,8 @@ use std::io::{BufWriter, Write};
 use std::os::unix::fs::MetadataExt;
 use std::sync::Mutex;
 
-/// Keep the selected backend and add the regular-object result to this invocation's private handoff.
-pub(super) fn install(config: &mut Config, handoff: File, previous: BTreeMap<String, PreviousObject>) {
+/// Keep the selected backend and carry checked link inputs to its normal final link.
+pub(super) fn install(config: &mut Config, handoff: Option<(File, BTreeMap<String, PreviousObject>)>) {
     let selected = config.make_codegen_backend.take();
     config.make_codegen_backend = Some(Box::new(move |session| {
         let backend = match selected {
@@ -34,8 +35,9 @@ pub(super) fn install(config: &mut Config, handoff: File, previous: BTreeMap<Str
         };
         Box::new(CompletedCodegen {
             backend,
-            handoff: Mutex::new(Some(PendingLink {
-                file: handoff,
+            allocator: Mutex::new(Vec::new()),
+            handoff: Mutex::new(handoff.map(|(file, previous)| PendingLink {
+                file,
                 entries: Vec::new(),
                 previous,
             })),
@@ -43,9 +45,10 @@ pub(super) fn install(config: &mut Config, handoff: File, previous: BTreeMap<Str
     }));
 }
 
-/// Delegate the entire backend contract, observing only the successful join result.
+/// Delegate codegen and link while making the development link's checked inputs available.
 struct CompletedCodegen {
     backend: Box<dyn CodegenBackend>,
+    allocator: Mutex<Vec<NativeLib>>,
     handoff: Mutex<Option<PendingLink>>,
 }
 
@@ -116,7 +119,14 @@ impl CodegenBackend for CompletedCodegen {
         self.backend.target_cpu(session)
     }
 
+    /// Resolve allocator retention in the same rustc session that checks the loaded crate closure.
     fn codegen_crate<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
+        let mut allocator = self
+            .allocator
+            .lock()
+            .unwrap_or_else(|_| tcx.dcx().fatal("lost development allocator link state"));
+        *allocator = development_allocator::link_arguments(tcx);
+        drop(allocator);
         self.backend.codegen_crate(tcx)
     }
 
@@ -148,11 +158,12 @@ impl CodegenBackend for CompletedCodegen {
         self.backend.print_statistics_json()
     }
 
+    /// Supply the checked allocator arguments after handing off any retained regular objects.
     fn link(
         &self,
         session: &Session,
         modules: CompiledModules,
-        crate_info: CrateInfo,
+        mut crate_info: CrateInfo,
         metadata: EncodedMetadata,
         outputs: &OutputFilenames,
     ) {
@@ -171,6 +182,12 @@ impl CodegenBackend for CompletedCodegen {
                 let _ = writer.flush();
             }
         }
+        let mut allocator = self
+            .allocator
+            .lock()
+            .unwrap_or_else(|_| session.dcx().fatal("lost development allocator link state"));
+        crate_info.used_libraries.append(&mut allocator);
+        drop(allocator);
         self.backend.link(session, modules, crate_info, metadata, outputs);
     }
 }

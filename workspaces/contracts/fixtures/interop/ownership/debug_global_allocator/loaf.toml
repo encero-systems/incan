@@ -1,0 +1,9 @@
+[project]
+name = "debug_global_allocator"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+counting_allocator = { loaf = "counting_allocator", path = "rust/counting_allocator" }

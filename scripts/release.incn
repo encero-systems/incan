@@ -77,6 +77,7 @@ from release_support import (
 )
 from reference_cache import CensusInputs, CensusOrigin, census_inputs, reference_cache_root, store_census, stored_census
 from relocated_sysroot import RelocatedRust, shared_relocated_sysroot
+from rust_std_dispatch import build_rust_std_dispatch
 from registry_checksums import PreparedRegistrySupply, prepare_seed_registry, read_registry_supply
 from release_registry_supply import complete_registry_supply
 from relink_source import record_oven_source, require_oven_sources
@@ -757,6 +758,7 @@ def pack_bundle(run: ReleaseRun, oven: Path, lsp: Path) -> Result[tuple[Path, Pa
     _ = io_result(lsp.copy(bundle_lsp, true, true))?
     context = native_context(run, bundle_oven, run.paths.home)
     record_oven_source(context, require_oven_sources(context, bundle_oven)?)?
+    build_rust_std_dispatch(run.paths.source, run.paths.toolchain)?
     require_release_step(
         run,
         release_step(

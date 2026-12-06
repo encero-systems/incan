@@ -6,6 +6,8 @@ This page holds the detailed design supporting [DD-0010](../../design_records/00
 
 Oven's `incan toolchain pack OUT` produces the archive from an installed toolchain. It contains the named compiler driver, runtime dependencies, compiled standard Loaves, Rust standard-library ABI caches and prepared registry closure. Artifact paths are relative to their containing documents. The machine's Rust sysroot and local driver identity proof are not release contents.
 
+The macOS archive includes the shared Rust standard library built for [development linkage](development-linking.md). Installation combines that dylib with the pinned local Rust distribution in a content-addressed runtime. Installed verification checks that the active runtime contains the bundled dispatcher and that a debug program's allocations reach its declared allocator.
+
 `incan toolchain install ARCHIVE` installs under the selected Incan home. The archive must name the toolchain this Oven supports. Installation binds the local Rust sysroot and verifies the staged driver's identity before replacing an existing installation. Moving the archive between machines does not relax the pinned compiler or loaded-library identity checks.
 
 **An archive is releasable only if the toolchain it installs relocates.** The gate (`scripts/verify_installation.incn`) packs the installed toolchain, installs it into a fresh directory against a copied sysroot, and audits that every artifact path in every document Oven reads is relative and resolves inside that installation. It then runs the check, testing and interop contract families against the relocated installation with the source installation and its builder directories absent. Each case must have the source installation's outcome.
