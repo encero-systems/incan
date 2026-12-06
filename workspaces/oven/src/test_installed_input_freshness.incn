@@ -7,13 +7,14 @@ from std.hash import sha256
 from std.io import BytesIO
 from std.json import JsonValue
 from pub::incan_platform.trace import flush as flush_trace
+from pub::internal_models.checker_records import CHECKER_PROFILE
 from pub::internal_models.unit_document import unit_schema
 from freshness_fixtures import make_executable, write
 from files import json_text, make_directory, read, read_json
 from frozen_inputs import Document
 from home_paths import installation_catalog
 from installation_check import verify_runtime
-from installation_capability import DriverCapabilityIntake, probe_driver_capability
+from installation_capability import DriverCapabilityIntake, DriverProfiles, driver_profiles, probe_driver_capability
 from installation_codec import Installation, decode as decode_installation, encode as encode_installation
 from installation_page import (
     admitted_identity,
@@ -323,6 +324,33 @@ def verify_admitted_provider_count_reply(scratch: Path, original: Path) -> Resul
     selected = load_toolchain_at(target)?
     assert selected.supports_library_checked_local and selected.supports_provider_body_count
     assert read(target.joinpath("identity-requests"))? == "4\n"
+    return verify_seed_checker_profile(target, envelope, reply)
+
+
+def verify_seed_checker_profile(target: Path, envelope: str, reply: str) -> Result[None, str]:
+    """Keep the exact seed profile through admission and refuse the same reply for a candidate."""
+    current: str = CHECKER_PROFILE
+    older = "incan.checker-free-functions/21"
+    driver = target.joinpath("driver")
+    write_identity_fixture(driver, envelope + reply.replace(current, older))?
+    before = admitted_identity(target)?
+    match readmit_page(target, read_toolchain, None, DriverCapabilityIntake.Selected):
+        Ok(_) => return Err("candidate admission accepted the seed's checker profile")
+        Err(reason) =>
+            assert current in reason and older in reason, reason
+    assert admitted_identity(target)? == before
+    profiles = DriverProfiles(
+        plan_selection=true, library_local=true, provider_body_count=true, checker_profile=older,
+    )
+    proof = probe_driver_capability(driver.0, target.joinpath("sysroot").0, Some(profiles))?
+    assert proof.is_some()
+    _ = readmit_page(target, read_toolchain, None, DriverCapabilityIntake.Staged(proof))?
+    match recall_installation(target)?:
+        None => return Err("seed admission did not select a page")
+        Some(page) =>
+            recorded = driver_profiles(page.toolchain, page.documents)?
+            assert recorded.checker_profile == older
+            assert recorded.library_local and recorded.provider_body_count
     return Ok(None)
 
 

@@ -48,6 +48,7 @@ pub model NativeContext:
     pub memory: int
     pub timeout_seconds: int
     pub trace: Option[ReleaseTrace] = None
+    pub seed_driver_home: str = ""
     # A target other than the build host (RFC 163): native production writes that target's support, and the owner
     # substitute for its link facts when no published artifact reproduces their recorded owner.
     pub target: str = ""
@@ -74,6 +75,7 @@ pub model NativeContext:
             memory=self.memory,
             timeout_seconds=self.timeout_seconds,
             trace=self.trace,
+            seed_driver_home=self.seed_driver_home,
             target=self.target,
             link_owner=self.link_owner,
         )
@@ -187,6 +189,8 @@ pub def readmit_build_home(
         arguments = arguments + [
             "--retain-driver-facts", selected.compiler_home.0, selected.driver.0, selected.linker.0, selected.destination.0,
         ]
+    mut environment = common_environment(context)
+    environment["SELFBUILD_SEED_DRIVER_HOME"] = context.seed_driver_home
     return require_native_step(
         context,
         step(
@@ -194,7 +198,7 @@ pub def readmit_build_home(
             phase,
             helper.0,
             arguments,
-            common_environment(context),
+            environment,
             context.repo,
             context.evidence.joinpath(f"{phase}.log"),
         ),
@@ -259,6 +263,7 @@ def reserve_project_capacity(context: NativeContext, jobs: int, memory: int) -> 
         memory=memory,
         timeout_seconds=context.timeout_seconds,
         trace=context.trace,
+        seed_driver_home=context.seed_driver_home,
         target=context.target,
         link_owner=context.link_owner,
     )
