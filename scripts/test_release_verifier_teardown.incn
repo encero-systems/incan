@@ -1,23 +1,25 @@
 """
-The installed verifier's teardown leaves no compiler worker of the verification home alive: `oven owner stop` retires
-them, and one that outlives the stop is ended and named in the release's refusal. A request a client had to submit again
+The release retires each home's residents through `oven owner stop` and names any survivor in its refusal.
+A request a client had to submit again
 because its engine went away refuses the release too, and so does a request its engine ran again over a stale record.
 """
 
 from rust::std::process import Command, Stdio
+from rust::std::string import String as RustString
 from rust::std::thread import sleep
 from rust::std::time import Duration
 from std.environ import get_or
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
-from check_support import io_result, make_directory
+from check_support import io_result, make_directory, write
+from release_residents import ReleaseResidents
 from release_verifier_teardown import finish_installed_verifier
 
 
-def test_a_compiler_worker_that_outlives_the_owner_stop_is_ended_and_named() -> Result[None, str]:
+def test_a_compiler_worker_that_outlives_the_owner_stop_is_named() -> Result[None, str]:
     """
     A verification home without workers returns the step's outcome. A process started from the home's toolchains that
-    `oven owner stop` does not retire is ended, and the teardown refuses naming its process and program. So does an
+    `oven owner stop` does not retire is named in the refusal. So is an
     entry in the home's resubmission journal, or in its stale-retry journal.
     """
     temporary = io_result(TemporaryDirectory.try_new())?
@@ -50,10 +52,55 @@ def test_a_compiler_worker_that_outlives_the_owner_stop_is_ended_and_named() -> 
     pid = int(child.id())
     sleep(Duration.from_millis(200))
     refused = finish_installed_verifier(oven.0, Ok(7))
-    status = child.wait().map_err((error) => str(error))?
+    status = child.try_wait().map_err((error) => str(error))?
+    live = status is None
+    if live:
+        child.kill().map_err((error) => str(error))?
+        _ = child.wait().map_err((error) => str(error))?
     match refused:
         Ok(_) => return Err("a compiler worker that outlived `oven owner stop` passed the teardown")
         Err(message) =>
-            assert message.contains(f"{pid} incan-rustc-driver-test 60"), message
-    assert not status.success(), "the leftover worker was not ended"
+            assert message.contains(home.0) and message.contains(f"PID {pid} {worker.0} 60"), message
+    assert live, "the release signaled the leftover worker"
     return Ok(None)
+
+
+def test_seed_build_residents_retire_before_the_next_phase() -> Result[None, str]:
+    """Build through the seed's installed Oven, then retire its engine, settlement, and compiler worker."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = io_result(temporary.path().resolve())?
+    home = io_result(Path(get_or("INCAN_HOME", "")).resolve())?
+    oven = home.joinpath("bin/incan")
+    bakery = root.joinpath("seed bakery")
+    source = root.joinpath("main.incn")
+    write(source, "def main() -> None:\n    println(\"release source tool\")\n")?
+    mut build = Command.new(oven.0)
+    build.args(["build", source.0, "--profile", "release"])
+    build.env("INCAN_HOME", home.0).env("INCAN_BAKERY", bakery.0).env("OVEN_ENGINE_BINARY", oven.0)
+    report = build.output().map_err((error) => str(error))?
+    if not report.status.success():
+        return Err(RustString.from_utf8_lossy(report.stderr).into_owned())
+
+    before = seed_processes(home, bakery)?
+    residents = ReleaseResidents(oven=oven, home=home, bakery=bakery.0)
+    residents.retire()?
+    after = seed_processes(home, bakery)?
+    listing = "\n".join(before)
+    println(f"seed residents before retirement:\n{listing}\nseed residents afterward: {len(after)}")
+    assert " --internal-engine " in listing, "the seed build started no engine"
+    assert " --internal-engine-settlement " in listing, "the seed build started no settlement"
+    assert " --resident " in listing, "the seed build started no compiler worker"
+    assert len(after) == 0, f"seed-home residents survived retirement: {after}"
+    return Ok(None)
+
+
+def seed_processes(home: Path, bakery: Path) -> Result[list[str], str]:
+    """Independently sample the stage launcher's two Bakery roles and the stage compiler worker."""
+    mut ps = Command.new("/bin/ps")
+    ps.args(["-Aww", "-o", "pid=,command="]).env("LC_ALL", "C")
+    report = ps.output().map_err((error) => str(error))?
+    if not report.status.success():
+        return Err("cannot sample the seed processes")
+    owner = home.joinpath("owners").0
+    result = RustString.from_utf8_lossy(report.stdout).into_owned()
+    return Ok([row for row in result.split("\n") if bakery.0 in row or (" --resident " in row and owner in row)])

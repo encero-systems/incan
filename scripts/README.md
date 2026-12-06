@@ -21,6 +21,8 @@ Repository checks, release production, and development utilities are Incan progr
 
 The release writes `receipt.json`, `timings.tsv`, `memory.tsv`, memory timelines and summaries, per-phase logs, `bundle/{incan,incan-lsp,toolchain.tar.zst}`, and installed-verification evidence below `ci/run.*/`. While a phase works the receipt says `running`; a failed phase leaves a refused receipt and its complete log.
 
+The release stops the seed home's resident workers after its source-tool builds and reference census finish, and stops the candidate build workers before starting installed verification. It also retires the installed verifier and each fixed-point build at their handoff. These stops use `oven owner stop` and preserve compiled Bakery records. A resident that survives retirement refuses the release with its home and process in the diagnostic.
+
 ## Rebuild the installed driver
 
 `relink_driver.incn` rebuilds a home's native driver through an installed Oven and installs it, with everything a release builds from it, so the home holds what a release install holds. The installed support closure is release-only, so release qualification uses `--release`, and a relink that installs its driver needs `--standard`:

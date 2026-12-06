@@ -13,7 +13,8 @@ from native_build import (
     standard_profiles,
 )
 from release_support import TOOLCHAIN_DIRECTORY, append_timing, digest, same_bytes
-from relink_driver import Relink, run as relink
+from release_residents import ReleaseResidents
+from relink_driver import Relink, release_relink
 from check_support import io_result, make_directory, write
 
 
@@ -39,8 +40,9 @@ pub def prove_fixed_point(context: NativeContext, driver: Path) -> Result[None, 
     make_directory(evidence)?
     # 1-2. Generation one was authenticated by candidate production. Its Oven builds generation two. Candidate
     # production builds no release runner, so generation one's is built here before its files are retained.
-    _ = build_tool(context, "contracts", false, "generation-one-runner")?
-    first = snapshot_generation(evidence, named_artifacts(context, driver)?, "generation-one")?
+    first = match first_generation(context, evidence, driver):
+        Ok(artifacts) => artifacts
+        Err(message) => return ReleaseResidents.build(Path(context.builder), context.home).finish[None](Err(message))
     second_driver = rebuild_generation(context, evidence, first["oven"], "generation-two")?
 
     # 3-4. The second generation's Oven builds the third while selecting its own physical driver.
@@ -55,6 +57,12 @@ pub def prove_fixed_point(context: NativeContext, driver: Path) -> Result[None, 
     if len(mismatches) > 0:
         return Err(f"generation three differs from generation two: {", ".join(mismatches)}")
     return Ok(None)
+
+
+def first_generation(context: NativeContext, evidence: Path, driver: Path) -> Result[Dict[str, Path], str]:
+    """Build the candidate's runner and retain the complete artifacts used to start the fixed-point proof."""
+    _ = build_tool(context, "contracts", false, "generation-one-runner")?
+    return snapshot_generation(evidence, named_artifacts(context, driver)?, "generation-one")
 
 
 def named_artifacts(context: NativeContext, driver: Path) -> Result[list[Artifact], str]:
@@ -90,9 +98,15 @@ def snapshot_generation(evidence: Path, artifacts: list[Artifact], generation: s
 
 
 def rebuild_generation(context: NativeContext, evidence: Path, builder: Path, generation: str) -> Result[Path, str]:
-    """Produce one complete successor with the preceding generation's retained Oven and selected compiler home."""
+    """Produce one successor then retire its builder's residents before passing the home to the next generation."""
+    residents = ReleaseResidents.build(builder, context.home)
+    return residents.finish(build_generation(context, evidence, builder, generation))
+
+
+def build_generation(context: NativeContext, evidence: Path, builder: Path, generation: str) -> Result[Path, str]:
+    """Relink and build one complete generation with the preceding generation's retained Oven and compiler."""
     driver_started = Instant.now()
-    built = relink(
+    built = release_relink(
         Relink(
             repo=context.repo,
             bootstrap=context.lane.joinpath("bootstrap"),
