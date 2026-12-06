@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::body_ir::{
     AggregateKind, ArgumentElement, AssertionKind, Body, BodyIrModule, CallableParam, CallableParamDefault,
-    CallableTarget, Callee, DictEntry, FieldlessEnumVariantTarget, FormatPart, MethodTarget, Operand, Pattern, Place,
-    PlaceElem, PlaceRoot, Rvalue, Statement, StatementKind, TryErrorRouting,
+    CallableTarget, Callee, DictEntry, FieldlessEnumVariantTarget, FormatPart, LocalOrigin, MethodTarget, Operand,
+    Pattern, Place, PlaceElem, PlaceRoot, Rvalue, Statement, StatementKind, TryErrorRouting,
 };
 use crate::{CanonicalSymbolId, CompilerNodeId, HirSourceSpan, IncanType, SymbolOrigin};
 
@@ -301,8 +301,9 @@ pub(super) fn declaration_id(identity: &CanonicalSymbolId) -> Result<CompilerNod
 
 /// Project one eligible body onto package-owned addresses and audit every retained computation and type.
 ///
-/// Local slots and scope ordinals are fragment-local, not compiler-session symbol IDs. Their optional checker
-/// identities are removed because execution uses the slots and a local identity may contain a session discriminant.
+/// Receiver locals keep their checked identities, rebased with their declarations so native admission can validate
+/// member bodies. Other locals use fragment-local slots and scopes during execution.
+///
 /// Declaration references keep the canonical identity minted by the declaring compilation.
 /// Generated generic metadata retains its authenticated binder ancestry inside this fragment; it is never an
 /// independently addressable package declaration.
@@ -343,7 +344,7 @@ fn project_body_at(
         .and_then(|member| module.trait_declarations.iter().find(|owner| encloses(owner, member)));
     audit.trait_self = trait_owner.is_some()
         || source.locals.first().is_some_and(|local| {
-            local.ty == IncanType::SelfType && matches!(local.origin, crate::body_ir::LocalOrigin::Receiver { .. })
+            local.ty == IncanType::SelfType && matches!(local.origin, LocalOrigin::Receiver { .. })
         });
     audit.type_parameters.extend(source.type_parameters.iter().cloned());
     if let Some(member) = &source.canonical {
@@ -369,7 +370,10 @@ fn project_body_at(
     body.direct_call_id = body.decl_id.clone();
     audit.ty(&body.return_type)?;
     for local in &mut body.locals {
-        local.identity = None;
+        match (local.origin, &mut local.identity) {
+            (LocalOrigin::Receiver { .. }, Some(identity)) => audit.rebase(identity),
+            _ => local.identity = None,
+        }
         audit.ty(&local.ty)?;
     }
     for binding in &mut body.explicit_input_bindings {
