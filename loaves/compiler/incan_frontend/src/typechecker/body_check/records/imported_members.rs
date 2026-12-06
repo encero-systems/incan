@@ -90,6 +90,11 @@ pub(super) fn bind_transitive(
                 collect(owner, Nominal::Type(info), &positions.member_keys, &mut members);
             }
         }
+        if let Some(traits) = checker.transitive_pub_traits.get(binding) {
+            for info in traits.iter().filter_map(|layout| layout.get(checker)) {
+                collect(owner, Nominal::Trait(info), &positions.member_keys, &mut members);
+            }
+        }
     }
     for (key, member) in members {
         if let Some(prior) = positions.identities.insert(key, member.clone())

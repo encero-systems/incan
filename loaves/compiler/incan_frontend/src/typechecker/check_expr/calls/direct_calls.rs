@@ -186,7 +186,7 @@ impl TypeChecker {
                     self.type_info.record_call_site_callable_params_exact(span, &parameters);
                 }
                 if let Some(identity) = variant_identity {
-                    self.type_info.record_resolved_identity(callee.span, identity);
+                    self.record_nominal_member_identity(enum_name, callee.span, identity);
                 }
                 let result = crate::typechecker::collect::dotted_path_segments(&base.node)
                     .and_then(|segments| self.qualified_nominal_carrier(&segments))

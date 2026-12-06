@@ -7,9 +7,10 @@ use super::{
     substitute_resolved_type, surface_types, type_param_subst_map,
 };
 use crate::typechecker::ResolvedNamespaceMemberKind;
+use incan_semantics_core::SymbolOrigin;
 
-/// A checked instance member belongs to the class that physically declares it, even when a child exposes it.
-fn class_owns_member(owner: &CanonicalSymbolId, member: &CanonicalSymbolId) -> bool {
+/// A checked member belongs to the declaration that encloses it in its own source module.
+fn encloses_member(owner: &CanonicalSymbolId, member: &CanonicalSymbolId) -> bool {
     owner.origin == member.origin
         && owner.declaration_span.start <= member.declaration_span.start
         && member.declaration_span.end <= owner.declaration_span.end
@@ -125,46 +126,39 @@ impl TypeChecker {
     }
 
     /// Retain both the selected member and its declaring nominal at this exact reference site.
-    pub(in crate::typechecker::check_expr) fn record_nominal_member_identity(
+    pub(in crate::typechecker) fn record_nominal_member_identity(
         &mut self,
         type_name: &str,
         span: Span,
         identity: CanonicalSymbolId,
     ) {
-        let owner = self
-            .declaring_nominal_member(type_name, &identity)
-            .map(|(_, owner)| owner.clone());
-        self.type_info.record_resolved_identity(span, identity);
-        if let Some(owner) = owner {
-            self.type_info.references.stable_declaration_contexts.insert(
-                span,
-                incan_semantics_core::CanonicalStableDeclarationContext {
-                    owner,
-                    binding_ordinal: 0,
-                },
-            );
+        if let Some(owner) = self.source_member_owner(type_name, &identity).cloned() {
+            self.type_info.record_resolved_member_identity(span, identity, owner);
+        } else {
+            self.type_info.record_resolved_identity(span, identity);
         }
     }
 
-    /// Retain the declaring source of an inherited callable or constructor field. Ordinary references keep the
-    /// existing declaration and call-shape records for their own receiver.
-    pub(in crate::typechecker::check_expr) fn record_inherited_class_member(
-        &mut self,
-        receiver: &ResolvedType,
-        span: Span,
-        identity: CanonicalSymbolId,
-    ) {
-        match receiver {
-            ResolvedType::Named(name) | ResolvedType::Generic(name, _)
-                if self.inherited_class_parent(name, &identity).is_some() =>
-            {
-                self.record_nominal_member_identity(name, span, identity);
-            }
-            ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) => {
-                self.record_inherited_class_member(inner, span, identity);
-            }
-            _ => self.type_info.record_resolved_identity(span, identity),
+    /// Find a checked member's enclosing declaration, including a provider's trait used through an adopter without
+    /// a consumer import. The member's admitted package and module select the declaration table.
+    fn source_member_owner<'a>(&'a self, name: &'a str, member: &CanonicalSymbolId) -> Option<&'a CanonicalSymbolId> {
+        if let Some((_, owner)) = self.declaring_nominal_member(name, member)
+            && encloses_member(owner, member)
+        {
+            return Some(owner);
         }
+        let SymbolOrigin::Package { library, module_path } = &member.origin else {
+            return None;
+        };
+        let declared_name = name.rsplit(['.', ':']).next()?;
+        self.loaves
+            .package_names()
+            .filter(|(_, package)| *package == library)
+            .find_map(|(key, _)| {
+                let key = Self::declaration_type_key(key, module_path, declared_name);
+                let owner = self.public_library_type_identities.get(&key)?.canonical.as_ref()?;
+                encloses_member(owner, member).then_some(owner)
+            })
     }
 
     /// Select the visible nominal identity without assuming its source spelling is a qualified carrier.
@@ -185,7 +179,7 @@ impl TypeChecker {
     /// ancestor lookup when the current receiver's source range does not enclose the member.
     fn inherited_class_parent(&self, type_name: &str, member: &CanonicalSymbolId) -> Option<&str> {
         let owner = self.nominal_member_receiver(type_name)?;
-        if class_owns_member(owner, member) {
+        if encloses_member(owner, member) {
             return None;
         }
         let TypeInfo::Class(class) = self.lookup_semantic_type_info(type_name)? else {
@@ -239,7 +233,7 @@ impl TypeChecker {
             if !visited.insert(owner) {
                 return None;
             }
-            if class_owns_member(owner, member) {
+            if encloses_member(owner, member) {
                 return Some((ancestor, owner));
             }
             ancestor = self.inherited_class_parent(ancestor, member)?;
@@ -542,9 +536,7 @@ impl TypeChecker {
             }
         };
         let callable = format!("{module_name}.{field}");
-        if let Some(identity) = resolved.canonical.clone() {
-            self.type_info.record_resolved_identity(span, identity);
-        }
+        self.record_namespace_member_reference(span, &resolved);
         match resolved.kind {
             ResolvedNamespaceMemberKind::SurfaceType(surface) => {
                 self.type_info.expressions.ident_kinds.insert(span, IdentKind::TypeName);
@@ -935,8 +927,10 @@ impl TypeChecker {
                     .and_then(|properties| properties.get(field))
                     .cloned()
                 {
-                    if let Some(identity) = info.identity {
-                        checker.type_info.record_resolved_identity(span, identity);
+                    if let Some(identity) = info.identity
+                        && let Some(trait_name) = checker.current_trait_name.clone()
+                    {
+                        checker.record_nominal_member_identity(&trait_name, span, identity);
                     }
                     checker.type_info.record_computed_property_access(span, "Self", field);
                     info.return_type

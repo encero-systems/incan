@@ -63,6 +63,7 @@ impl TypeChecker {
                 arg_types,
                 call_site_span,
                 receiver_ty,
+                None,
                 expected_return_ty,
             ));
         }
@@ -265,6 +266,7 @@ impl TypeChecker {
                 arg_types,
                 call_site_span,
                 receiver_ty,
+                None,
                 expected_return_ty,
             ));
         }
@@ -510,6 +512,7 @@ impl TypeChecker {
             &[],
             call.span,
             call.receiver_ty,
+            None,
             call.expected_return_ty,
         ))
     }
@@ -553,6 +556,7 @@ impl TypeChecker {
             &[],
             call.span,
             call.receiver_ty,
+            None,
             call.expected_return_ty,
         ))
     }

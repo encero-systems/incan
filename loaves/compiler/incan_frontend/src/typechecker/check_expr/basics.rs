@@ -86,7 +86,12 @@ impl TypeChecker {
         // at definition or back-filled when the proof lands — see `SymbolTable::backfill_import_identity`), so no
         // name-keyed fallback exists here that a shadowing definition could make stale.
         if let Some(identity) = self.symbols.identity_of(sym_id).cloned() {
-            self.type_info.record_resolved_identity(span, identity);
+            if let Some(SymbolKind::Variant(info)) = self.symbols.get(sym_id).map(|symbol| &symbol.kind) {
+                let owner = info.enum_name.clone();
+                self.record_nominal_member_identity(&owner, span, identity);
+            } else {
+                self.type_info.record_resolved_identity(span, identity);
+            }
         }
         let Ok(source_target) = self.identifier_value_surface(name, sym_id, span) else {
             return ResolvedType::Unknown;

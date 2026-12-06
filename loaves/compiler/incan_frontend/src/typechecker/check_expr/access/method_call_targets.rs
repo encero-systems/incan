@@ -305,7 +305,7 @@ impl TypeChecker {
                 .method_info_for_owner(name, call.method)
                 .and_then(|info| info.identity.clone())
             {
-                self.type_info.record_resolved_identity(call.span, identity);
+                self.record_nominal_member_identity(name, call.span, identity);
             }
             self.check_call_args(call.args);
             if !self.checking_registry_entry_static_initializer {
@@ -452,7 +452,7 @@ impl TypeChecker {
             return None;
         }
         if let Some(trait_name) = self.current_trait_name.clone()
-            && let Some(info) = self.trait_method_info_resolved(&trait_name, call.method, call.span)
+            && let Some((declaring_trait, info)) = self.trait_method_with_origin(&trait_name, call.method, call.span)
         {
             if let Some(identity) = &info.identity {
                 self.type_info
@@ -474,6 +474,7 @@ impl TypeChecker {
                 arg_types,
                 call.span,
                 base_ty,
+                Some(&declaring_trait),
                 call.expected_return_ty,
             ));
         }
@@ -580,7 +581,7 @@ impl TypeChecker {
                 .record_call_site_callable_params_exact(call.span, &parameters);
         }
         if let Some(identity) = identity {
-            self.type_info.record_resolved_identity(call.span, identity);
+            self.record_nominal_member_identity(enum_name, call.span, identity);
         }
         let refused = (construction.is_none() && self.errors.len() == errors_before_payloads)
             .then(|| self.refuse_open_enum_construction(call, base_ty, arg_types))
