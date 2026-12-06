@@ -419,14 +419,7 @@ impl CheckContext<'_> {
         );
         // Warnings accumulate on the checker whether or not checking succeeded, so surface them from both arms: a
         // module that also has an error should not hide its warnings from the user or from the report.
-        render_module_warnings(
-            module.file_path.to_string_lossy().as_ref(),
-            &module.source,
-            checker.warnings(),
-        );
-        products
-            .warnings
-            .extend(typecheck_warning_diagnostics(module, checker.warnings()));
+        products.record_typecheck_warnings(module, checker.warnings());
         if checked.is_err() {
             visit(module, &checker, None);
         }
@@ -505,6 +498,13 @@ impl CheckProducts {
     /// A module restored whole from its admitted namespace: its Body IR and header, or its header alone.
     fn admit_namespace(&mut self, idx: usize, module: &ParsedModule, admitted: NamespaceAdmission) {
         self.warnings.extend(parser_warning_diagnostics(module));
+        self.record_typecheck_warnings(
+            module,
+            match &admitted {
+                NamespaceAdmission::Header(header) => &header.warnings,
+                NamespaceAdmission::Record(record) => &record.header.warnings,
+            },
+        );
         self.type_infos.push(TypeCheckInfo::default());
         self.source_receivers.push(None);
         match admitted {
@@ -526,10 +526,15 @@ impl CheckProducts {
         let warnings = &entry.warnings;
         self.source_receivers.push(entry.receivers.clone());
         self.warnings.extend(parser_warning_diagnostics(module));
-        render_module_warnings(module.file_path.to_string_lossy().as_ref(), &module.source, warnings);
-        self.warnings.extend(typecheck_warning_diagnostics(module, warnings));
+        self.record_typecheck_warnings(module, warnings);
         self.type_infos.push(TypeCheckInfo::default());
         self.namespace_bodies.push(None);
+    }
+
+    /// Deliver the selected module warnings to the console and structured report using the current source path.
+    fn record_typecheck_warnings(&mut self, module: &ParsedModule, warnings: &[diagnostics::CompileError]) {
+        render_module_warnings(module.file_path.to_string_lossy().as_ref(), &module.source, warnings);
+        self.warnings.extend(typecheck_warning_diagnostics(module, warnings));
     }
 
     /// Keep a checked module's facts, or only its C bindings when diagnostics are all the caller reads. Returns

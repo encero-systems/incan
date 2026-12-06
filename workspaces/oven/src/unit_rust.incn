@@ -61,6 +61,7 @@ from scratch import scratch_directory
 from unit_freshness import Key, artifact_files, unit_key
 from unit_publication import record_payload
 from compiler_facts import admit_fact
+from compiler_refusals import ordinary_compilation, replay_checked_warnings, retain_checked_warnings, warning_identity
 from frozen_inputs import observation as frozen_observation
 from vocabulary import prepare_vocabulary, published_workers, selected_vocabulary_entry, stage_vocabulary
 from compile_time_trust import MissingTrust, combine as combine_trust, decide, decide_registry
@@ -207,8 +208,13 @@ def compile_retained_library(
         return compile_unbaked(library, toolchain, output, key, provider_counts)
     store = bakery()?
     identity = unit_identity(key)
-    register_root(store, library.project_root, f"library\t{library.package}", [identity])?
-    completed = select_library(store, identity, library, toolchain, output, key, provider_counts)?
+    mut retained = [identity]
+    mut warnings = ""
+    if ordinary_compilation():
+        warnings = warning_identity(key)?
+        retained.append(warnings)
+    register_root(store, library.project_root, f"library\t{library.package}", retained)?
+    completed = select_library(store, identity, library, toolchain, output, key, provider_counts, warnings)?
     # Drop this request's input holds and producer claim before waiting on the output view.
     drop(library)
     if let Some(fact) = completed.library_fact:
@@ -219,16 +225,17 @@ def select_library(
     store: Path,
     identity: str,
     library: UnitDescription, toolchain: Toolchain, output: Path, key: Key, provider_counts: Option[bool],
+    warnings: str,
 ) -> Result[PreparedUnitCompletion, str]:
     """Find or seal a complete fact. The producer claim ends before the caller publishes a view."""
     label = f"unit {library.package} library"
     if let Some(fact) = find(store, identity)?:
         trace(f"{label}: reused")
-        return retained_library(library, store, fact)
+        return retained_library(library, toolchain, store, fact, warnings)
     held = claim(store, identity)?
     if let Some(fact) = find(store, identity)?:
         trace(f"{label}: reused (built meanwhile by another command)")
-        return retained_library(library, store, fact)
+        return retained_library(library, toolchain, store, fact, warnings)
     directory = output.parent()
     # 3. A failed compilation publishes nothing.
     staged = staging(store, identity, prior_size(store, unit_name(library)))?
@@ -242,6 +249,10 @@ def select_library(
     rows = match private:
         Some(directory) => Some(directory.path().joinpath("library-local" + LIBRARY_OWNER_OUTPUT_SUFFIX))
         None => None
+    warning_file = staged.joinpath(".checked-warnings")
+    warning_companion = match warnings:
+        "" => None
+        _ => Some(warning_file)
 
     mut compiled = compile_prepared_unit_completion(
         library,
@@ -249,6 +260,7 @@ def select_library(
         staged.joinpath(output.name()),
         Some(key),
         library_reason(store, library),
+        checked_warnings=warning_companion,
         library_checked_output=rows,
         provider_counts=provider_counts,
     )?
@@ -271,16 +283,21 @@ def select_library(
             _ = staged.remove_tree()
             return Err(reason)
         record_payload(staged.joinpath(PROVIDER_CALL_SHAPES), key.digest, key.provenance)?
+    _ = retain_checked_warnings(store, warnings, library, warning_file, false)?
     reaches = reached(store, [loaf.dir for loaf in library.loaves])?
     fact = seal(store, identity, staged, "library", unit_name(library), reaches, f"incan library {library.profile}")?
     compiled.library_fact = Some(fact)
     return Ok(compiled)
 
 
-def retained_library(library: UnitDescription, store: Path, fact: Fact) -> Result[PreparedUnitCompletion, str]:
-    """Confirm a reused fact still carries any provider accounting members the unit requires."""
+def retained_library(
+    library: UnitDescription, toolchain: Toolchain, store: Path, fact: Fact, warnings: str,
+) -> Result[PreparedUnitCompletion, str]:
+    """Deliver a selected library's checked warnings and require its provider accounting members."""
     if library.publication_profile() is not None:
         _ = provider_call_shapes_member(store, fact)?
+    if warnings != "":
+        _ = replay_checked_warnings(store, warnings, library.project_root, toolchain.console)?
     mut completed = PreparedUnitCompletion(code=0)
     completed.library_fact = Some(fact)
     return Ok(completed)

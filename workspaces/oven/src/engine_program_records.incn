@@ -19,17 +19,19 @@ from stale_retention import StaleRetention
 from files import parse_json
 from pub::incan_platform.error_text import store_result
 
-const DESCRIPTOR_ROW: bytes = b"natun3\x00"
+const DESCRIPTOR_ROW: bytes = b"natun4\x00"
+const ROOT_WARNINGS_ROW: bytes = b"natun3\x00"
 const OLD_DESCRIPTOR_ROW: bytes = b"natuni\x00"
 const SELECTION_ROW: bytes = b"natsel\x00"
 pub const SELECTION_KEY: str = "incan.engine.selected-native-unit/2"
-# Where each field of a decoded native descriptor sits, in both of its versions: Crumb orders a record's fields by
-# identity, and the earlier version has no warnings.
+# Where fields of the decoded native descriptor sit. Crumb orders the fields by identity.
 const DESCRIPTOR_BINARY_FIELD: int = 0
 const DESCRIPTOR_IDENTITY_FIELD: int = 1
 const DESCRIPTOR_KEY_FIELD: int = 2
 const DESCRIPTOR_PAYLOAD_FIELD: int = 3
 const DESCRIPTOR_WARNINGS_FIELD: int = 4
+const DESCRIPTOR_PREPARATION_FIELD: int = 4
+const DESCRIPTOR_COMPLETE_WARNINGS_FIELD: int = 5
 # Where each field of a decoded native selection sits.
 const SELECTION_HANDLE_FIELD: int = 0
 const SELECTION_KEY_FIELD: int = 1
@@ -44,16 +46,22 @@ pub model NativeUnit:
     pub payload: str
     pub binary: str
     pub warnings: str = ""
+    # Diagnostics emitted by dependency preparation for this exact request view.
+    pub preparation: bytes = b""
 
     pub def encoded(self, key: str) -> Result[bytes, str]:
         """Bind the descriptor to the exact program handle or standalone selector used to retrieve it."""
-        return encode_graph_row(DESCRIPTOR_ROW, descriptor_description(), [
+        mut fields = [
             required_value(b"binary", Value.Text(self.binary)),
             required_value(b"ident_", Value.Text(self.identity)),
             required_value(b"key___", Value.Text(key)),
             required_value(b"paylod", Value.Text(self.payload)),
             required_value(b"warn__", Value.Text(self.warnings)),
-        ])
+        ]
+        if len(self.preparation) == 0:
+            return encode_graph_row(ROOT_WARNINGS_ROW, descriptor_description(false), fields)
+        fields.append(required_value(b"prepar", Value.Binary(self.preparation)))
+        return encode_graph_row(DESCRIPTOR_ROW, descriptor_description(true), fields)
 
 
 pub model RestoredProgramSelection:
@@ -73,15 +81,19 @@ pub model RestoredProgramSelection:
         )
 
 
-def descriptor_description() -> Description:
-    """The current native descriptor: its binary, unit identity, retrieval key, payload and checked warnings."""
-    return model_description(DESCRIPTOR_ROW, "incan.engine.native-unit/3", [
+def descriptor_description(prepared: bool) -> Description:
+    """The selected native unit and its root warnings, with a preparation stream when one was delivered."""
+    mut fields = [
         ModelField(identity=b"binary", name="binary", storage="string"),
         ModelField(identity=b"ident_", name="identity", storage="string"),
         ModelField(identity=b"key___", name="key", storage="string"),
         ModelField(identity=b"paylod", name="payload", storage="string"),
         ModelField(identity=b"warn__", name="warnings", storage="string"),
-    ])
+    ]
+    if prepared:
+        fields.append(ModelField(identity=b"prepar", name="preparation", storage="binary"))
+        return model_description(DESCRIPTOR_ROW, "incan.engine.native-unit/4", fields)
+    return model_description(ROOT_WARNINGS_ROW, "incan.engine.native-unit/3", fields)
 
 
 def old_descriptor_description() -> Description:
@@ -97,7 +109,20 @@ def old_descriptor_description() -> Description:
 pub def decode_program(key: str, data: bytes) -> Result[NativeUnit, str]:
     """Open a keyed descriptor or validate the predecessor's native-unit JSON schema."""
     if data[:4] == b"CRMB":
-        if let Ok(fields) = decode_graph_row(data, DESCRIPTOR_ROW, descriptor_description(), 5):
+        if let Ok(fields) = decode_graph_row(data, DESCRIPTOR_ROW, descriptor_description(true), 6):
+            if text(fields[DESCRIPTOR_KEY_FIELD].value)? != key:
+                return Err("native descriptor was stored under a different key")
+            match fields[DESCRIPTOR_PREPARATION_FIELD].value:
+                Value.Binary(preparation) =>
+                    return Ok(NativeUnit(
+                        binary=text(fields[DESCRIPTOR_BINARY_FIELD].value)?,
+                        identity=text(fields[DESCRIPTOR_IDENTITY_FIELD].value)?,
+                        payload=text(fields[DESCRIPTOR_PAYLOAD_FIELD].value)?,
+                        warnings=text(fields[DESCRIPTOR_COMPLETE_WARNINGS_FIELD].value)?,
+                        preparation=preparation,
+                    ))
+                _ => return Err("native descriptor preparation diagnostics are not bytes")
+        if let Ok(fields) = decode_graph_row(data, ROOT_WARNINGS_ROW, descriptor_description(false), 5):
             if text(fields[DESCRIPTOR_KEY_FIELD].value)? != key:
                 return Err("native descriptor was stored under a different key")
             return Ok(NativeUnit(

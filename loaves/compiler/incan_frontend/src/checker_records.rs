@@ -65,6 +65,8 @@ pub struct GraphNamespaceHeader {
     pub source: String,
     /// Settled argument accesses imported by this namespace at publication.
     pub call_reads: Arc<[SettledCallRead]>,
+    /// Ordered checker warnings of the exact positioned source this namespace represents.
+    pub warnings: Arc<[crate::diagnostics::CompileError]>,
     /// Authenticated declaration surface. A downstream source check materializes its lookup tables on demand.
     pub interface: Arc<dyn GraphNamespaceInterface>,
     /// Exact external declarations the ordinary checker selected for executable dependency resolution.
@@ -78,6 +80,8 @@ pub struct GraphNamespaceHeader {
 pub struct GraphNamespaceAdmission {
     /// Settled argument accesses imported by this namespace at publication.
     pub call_reads: Arc<[SettledCallRead]>,
+    /// Ordered checker warnings admitted with the namespace, without opening the executable frame.
+    pub warnings: Arc<[crate::diagnostics::CompileError]>,
     /// Authenticated declaration surface, materialized from the namespace frame only when a checker installs it.
     pub interface: Arc<dyn GraphNamespaceInterface>,
 }

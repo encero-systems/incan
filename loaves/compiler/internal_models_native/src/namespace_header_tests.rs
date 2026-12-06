@@ -1,9 +1,10 @@
 //! A namespace header carries a checked namespace record's admission facts, and nothing else.
 
 use crate::checker_record_models::{GraphNamespaceValue, SettledCallRead};
-use crate::checker_records::encode_graph_namespace_value;
+use crate::checker_records::{encode_graph_namespace_value, encode_graph_namespace_with_warnings};
 use crate::namespace_headers::{
-    NamespaceHeaderValue, decode_namespace_header, encode_namespace_header, namespace_header_of,
+    NamespaceHeaderValue, decode_namespace_header, decode_namespace_header_with_warnings, encode_namespace_header,
+    namespace_header_of,
 };
 
 /// A current namespace record value: two lowering witness pairs, two package roots, one settled call read, known call
@@ -47,6 +48,13 @@ fn a_namespace_header_carries_the_records_admission_facts_without_its_payloads()
     };
     assert_eq!(decode_namespace_header(&header)?, expected);
     assert_eq!(encode_namespace_header(&expected)?, header);
+    let warnings = b"positioned warnings in checker order";
+    let record = encode_graph_namespace_with_warnings(&value, warnings).map_err(|fault| format!("{fault:?}"))?;
+    let header = namespace_header_of(&record)?.ok_or("a namespace with warnings has no header")?;
+    assert_eq!(
+        decode_namespace_header_with_warnings(&header)?,
+        (expected, warnings.to_vec())
+    );
     Ok(())
 }
 

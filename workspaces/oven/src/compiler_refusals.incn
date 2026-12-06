@@ -22,7 +22,7 @@ from std.primitives.locking import LockGuard
 from pub::incan_platform.store import Transaction
 from bakery import claim, fact_file, find, lookup, prepare_seal, seal, staging, unit_name
 from driver_command import driver_command
-from compiler_worker import Completion, captured_resident, observe_plan_module_dispatch
+from compiler_worker import Completion, captured_resident, observe_plan_module_dispatch, show_compiler_warnings
 from files import json_text, open_stream, read_bytes
 from observation import trace
 from core_process import status_code
@@ -101,12 +101,14 @@ pub def warning_identity(key: Key) -> Result[str, str]:
     return fingerprint([WARNING_DOMAIN, key.replayed()])
 
 
-pub def replay_checked_warnings(store: Path, identity: str, root: str, console: str) -> Result[bool, str]:
+pub def replay_checked_warnings(
+    store: Path, identity: str, root: str, console: str, preparation: bytes = b"",
+) -> Result[bool, str]:
     """Replay the selected checker's portable warning stream, distinguishing a silent check from missing evidence."""
     if let Some(found) = load_outcome(store, identity, root)?:
         if found.code == 0 and len(found.output) == 0:
-            if len(found.error) > 0:
-                _ = show(found, console)?
+            show_compiler_warnings(preparation, console)?
+            show_compiler_warnings(found.error, console)?
             return Ok(true)
     return Ok(false)
 
@@ -119,9 +121,13 @@ pub model PreparedWarnings:
 
 
 pub def retain_checked_warnings(
-    store: Path, identity: str, unit: UnitDescription, warning_bytes: bytes, defer_publication: bool,
+    store: Path, identity: str, unit: UnitDescription, companion: Path, defer_publication: bool,
 ) -> Result[Option[PreparedWarnings], str]:
-    """Retain a verified warning stream, deferring visibility when it belongs to a Records request."""
+    """Withdraw and retain a certified warning stream with its source result under the exact authored input key."""
+    if not companion.is_file():
+        return Ok(None)
+    warning_bytes = read_bytes(companion)?
+    companion.unlink().map_err((error) => f"cannot {error.message()}")?
     outcome = Completion(code=0, exited=true, output=b"", error=warning_bytes)
     if let Some(relative) = relative_outcome(outcome, unit.project_root):
         held = claim(store, identity)?

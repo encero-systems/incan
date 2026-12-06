@@ -169,6 +169,19 @@ pub def relay_console(prefix: str, destination: str = "") -> Result[None, str]:
     return Ok(None)
 
 
+pub def relay_preparation_console(prefix: str, destination: str) -> Result[bytes, str]:
+    """Deliver preparation output and return the same diagnostic bytes for the selected request result."""
+    relay_file(prefix, "out", destination)?
+    diagnostics = authored_stream(collected(Path(f"{prefix}.err"))?)?
+    write_console(diagnostics, "err", destination)?
+    return Ok(diagnostics)
+
+
+pub def show_compiler_warnings(warnings: bytes, console: str) -> Result[None, str]:
+    """Deliver persisted compiler warnings through the same console sinks as freshly prepared warnings."""
+    return write_console(warnings, "err", console)
+
+
 pub def collect_console(prefix: str) -> Result[list[str], str]:
     """
     A completed request's output and error text, withdrawn instead of relayed; invalid UTF-8 is replaced. An admitted
@@ -187,9 +200,14 @@ def relay_file(prefix: str, stream: str, destination: str) -> Result[None, str]:
     spelled as the directory it was admitted from, the files a user edits.
     """
     contents = authored_stream(collected(Path(f"{prefix}.{stream}"))?)?
+    return write_console(contents, stream, destination)
+
+
+def write_console(contents: bytes, stream: str, destination: str) -> Result[None, str]:
+    """Append one completed stream to the request sink or its terminal stream."""
+    if len(contents) == 0:
+        return Ok(None)
     if destination != "":
-        if len(contents) == 0:
-            return Ok(None)
         mut file = open_stream(f"{destination}.{stream}")?
         console_result(file.write_all(contents))?
         return console_result(file.flush())

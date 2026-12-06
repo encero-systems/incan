@@ -6,11 +6,12 @@
 use std::io::IsTerminal;
 
 use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin};
+use serde::{Deserialize, Serialize};
 
 use crate::ast::Span;
 
 /// A secondary source location that explains one compiler diagnostic.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelatedSpan {
     /// Source range associated with the diagnostic.
     pub span: Span,
@@ -22,7 +23,7 @@ pub struct RelatedSpan {
 ///
 /// Unlike [`RelatedSpan`], this never implies that the declaration's byte offsets belong to the diagnostic's
 /// primary file. Tooling may project it to another file only after resolving [`CanonicalSymbolId::origin`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelatedDeclaration {
     /// Canonical identity carrying the declaration origin and provider-local source span.
     pub identity: CanonicalSymbolId,
@@ -37,7 +38,7 @@ pub struct RelatedDeclaration {
 /// Keeping this payload out of the common [`CompileError`] layout matters because parser APIs return `Result<_,
 /// CompileError>` pervasively. The indirection preserves a compact error variant for ordinary syntax and type errors
 /// while still retaining rich facts when a producer supplies them.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 struct StructuredDiagnosticDetails {
     primary_label: Option<String>,
     notes: Vec<String>,
@@ -46,7 +47,22 @@ struct StructuredDiagnosticDetails {
     related_declarations: Vec<RelatedDeclaration>,
     expected: Option<String>,
     actual: Option<String>,
-    stable_code: Option<&'static str>,
+    stable_code: Option<DiagnosticCode>,
+}
+
+/// A catalog-owned code whose serialized string has no lifetime relationship with the catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+struct DiagnosticCode(&'static str);
+
+impl<'de> Deserialize<'de> for DiagnosticCode {
+    /// Resolve a stored code through the same catalog selection used by live diagnostics.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let code = String::deserialize(deserializer)?;
+        super::explain(&code)
+            .map(|entry| Self(entry.code))
+            .ok_or_else(|| serde::de::Error::custom(format!("unknown diagnostic code {code}")))
+    }
 }
 
 /// A compile-time error with location information.
@@ -54,7 +70,7 @@ struct StructuredDiagnosticDetails {
 /// Every diagnostic produced by the Incan compiler is represented as a `CompileError`. The [`errors`](super::errors)
 /// and [`lints`](super::lints) catalog modules provide constructor functions that build well-formatted instances with
 /// appropriate hints and notes.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompileError {
     /// Human-readable error message (the main line shown to the user).
     pub message: String,
@@ -186,7 +202,7 @@ impl CompileError {
 
     /// Select a narrow catalog code for a diagnostic with a stable public problem class.
     pub fn with_stable_code(mut self, code: &'static str) -> Self {
-        self.structured_details_mut().stable_code = Some(code);
+        self.structured_details_mut().stable_code = Some(DiagnosticCode(code));
         self
     }
 
@@ -233,7 +249,9 @@ impl CompileError {
 
     /// Return the narrow stable catalog code selected by the diagnostic producer, when present.
     pub fn stable_code(&self) -> Option<&'static str> {
-        self.details.as_deref().and_then(|details| details.stable_code)
+        self.details
+            .as_deref()
+            .and_then(|details| details.stable_code.map(|code| code.0))
     }
 
     /// Return the optional structured payload, allocating it only for a rich diagnostic.
@@ -307,7 +325,7 @@ struct RecipeDetails {
     related_declarations: Vec<RelatedDeclaration>,
     expected: Option<String>,
     actual: Option<String>,
-    stable_code: Option<&'static str>,
+    stable_code: Option<DiagnosticCode>,
 }
 
 /// The source ranges of one diagnostic in one revision, in the order its producer attached them.
@@ -389,7 +407,7 @@ impl DiagnosticRecipe {
 }
 
 /// Severity level for a [`CompileError`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ErrorKind {
     /// General compilation error.
     Error,

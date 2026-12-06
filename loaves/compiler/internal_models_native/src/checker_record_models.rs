@@ -130,6 +130,8 @@ pub struct GraphNamespaceView {
     pub call_reads: Vec<SettledCallRead>,
     pub call_reads_known: bool,
     pub identity_proof: Vec<u8>,
+    /// Opaque positioned checker diagnostics. Empty only in a predecessor's wire schema.
+    pub warnings: Option<MappedView>,
 }
 
 /// One compiler-produced checker triple and kernel-owned Body IR frame with its projected source owner.
