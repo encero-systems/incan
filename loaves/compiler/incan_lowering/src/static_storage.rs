@@ -5,11 +5,11 @@ use incan_mir_plan_native::{
     OperandKind, Parameter, Place, PlanType, Projection, RvalueKind, SourceSpan, StaticCell, TerminatorKind, Unwind,
     assign as plan_assign, block as plan_block, place as plan_place, source_span as plan_span,
 };
-use incan_semantics_core::IncanType;
 use incan_semantics_core::body_ir::{
     AggregateKind, ArgumentElement, Body, BodyIrModule, Constant as SourceConstant, GlobalPlace, GlobalWritePolicy,
     Operand as SourceOperand, OwnershipFact, Place as SourcePlace, PlaceElem, Rvalue, StaticInitializer,
 };
+use incan_semantics_core::{IncanType, SemanticSourceTargetKind};
 
 use crate::assignments::lower_local_assignment;
 use crate::carrier_operands::element_operand;
@@ -34,7 +34,7 @@ use crate::frame_instances::{FunctionNames, append_synthesized, function_names, 
 use crate::frozen_plan::frozen_observation_type;
 use crate::function_frames::lower_function;
 use crate::hashed_collections::dictionary_value_read;
-use crate::layout_types::{mutable_receiver_type, native_source_type};
+use crate::layout_types::{mutable_receiver_type, native_source_type, shared_receiver_type};
 use crate::list_methods::set_list_element;
 use crate::list_values::{list_assignment, list_base_place, list_index_operand, projected_element_read, value_operand};
 use crate::lists::{is_owned_list, list_element};
@@ -607,16 +607,24 @@ fn load_computed_static(builder: &mut Builder, slot: usize, ty: &PlanType, span:
     let snapshot = temporary(builder, ty.clone(), span);
     let declaration = &builder.program.statics[slot];
     if let Some(accessors) = linked_static(declaration) {
-        let path = linked_static_item(declaration, &accessors.load).ok_or("linked static has no declaring Loaf")?;
-        external_call(
-            builder,
-            &path,
-            Vec::new(),
-            ty.clone(),
-            Vec::new(),
-            snapshot.clone(),
-            span,
-        );
+        if matches!(
+            declaration.canonical.kind,
+            SemanticSourceTargetKind::Static | SemanticSourceTargetKind::Const
+        ) {
+            let callee = linked_snapshot_callee(builder, slot, ty, span)?;
+            terminate_call(builder, callee, Vec::new(), snapshot.clone(), span);
+        } else {
+            let path = linked_static_item(declaration, &accessors.load).ok_or("linked static has no declaring Loaf")?;
+            external_call(
+                builder,
+                &path,
+                Vec::new(),
+                ty.clone(),
+                Vec::new(),
+                snapshot.clone(),
+                span,
+            );
+        }
     } else {
         terminate_call(
             builder,
@@ -630,6 +638,43 @@ fn load_computed_static(builder: &mut Builder, slot: usize, ty: &PlanType, span:
         builder.owned.push(snapshot.local);
     }
     Ok(snapshot)
+}
+
+/// Request an owned snapshot at the linked read. The declaring Loaf only supplies the guard and never requires
+/// Clone to publish a cell. The reader selects Clone for an owning carrier and copies a plain carrier in place.
+fn linked_snapshot_callee(
+    builder: &mut Builder,
+    slot: usize,
+    ty: &PlanType,
+    span: &SourceSpan,
+) -> Result<CalleeKind, String> {
+    let receiver = shared_receiver_type(ty.clone())?;
+    let copy = if snapshot_owns(ty) {
+        let path = "core::clone::Clone::clone";
+        builder.externals.push(ExternalFunction {
+            path: path.into(),
+            type_arguments: vec![ty.clone()],
+            parameters: vec![receiver.clone()],
+            return_type: ty.clone(),
+            span: span.clone(),
+        });
+        FieldCopy::Clone {
+            reference: receiver.clone(),
+            callee: CalleeKind::Instantiated(path.into(), vec![ty.clone()]),
+        }
+    } else {
+        FieldCopy::Copy
+    };
+    let name = format!(
+        "{}__incan_static_snapshot_{slot}_{}",
+        builder.name,
+        builder.synthesized.len()
+    );
+    let callee = guarded_static_call(builder, slot, name.clone(), false)?;
+    builder
+        .synthesized
+        .push(field_copier(name, receiver, ty.clone(), Vec::new(), copy, span));
+    Ok(callee)
 }
 
 /// The plan place an element read selected, for a caller that needs storage rather than a value.

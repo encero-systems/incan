@@ -131,7 +131,7 @@ fn declare(
     });
 }
 
-/// The accessor that copies the field at `fields` of its borrowed `receiver` while the guard is held.
+/// Copy the selected field, or the whole receiver when the path is empty, while the guard is held.
 pub fn field_copier(
     name: String,
     receiver: PlanType,
@@ -142,7 +142,11 @@ pub fn field_copier(
 ) -> Function {
     let field = Place {
         local: 1,
-        projection: Projection::DerefFields(fields),
+        projection: if fields.is_empty() {
+            Projection::Deref(result.clone())
+        } else {
+            Projection::DerefFields(fields)
+        },
         span: span.clone(),
     };
     let mut locals = vec![local(&result, span), local(&receiver, span)];
