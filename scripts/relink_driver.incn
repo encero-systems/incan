@@ -70,6 +70,8 @@ pub model Relink:
     pub log: Path
     # A release directs the ordinary build child's native timings to its retained trace.
     pub trace_directory: str = ""
+    # The Oven that reads products from the compiler selected before the relink.
+    pub seed_builder: str = ""
     # Re-admit each home whose installation this relink rewrites. Release production re-admits through its own
     # helper, so only a standalone relink asks its builder.
     pub readmit: bool = false
@@ -98,6 +100,7 @@ pub model Relink:
             profile=self.profile,
             log=self.log,
             trace_directory=self.trace_directory,
+            seed_builder=self.seed_builder,
             readmit=self.readmit,
             standard=self.standard,
             helper_home=self.helper_home,
@@ -213,17 +216,20 @@ pub def run(relink: Relink) -> Result[DriverBuild, str]:
         source = Some(oven_source_decision(manifest, answer))
     mut tools: Option[NativeContext] = None
     mut helper: Option[Path] = None
+    builder = match relink.seed_builder == "":
+        true => relink.builder
+        false => relink.seed_builder
     if relink.standard:
         # As a release builds it with its seed: the relinked compiler would read the standard Loaves it replaces.
-        context = helper_context(relink)?
+        context = helper_context(relink.built_by(Path(builder)))?
         helper = Some(build_support_tool(context, Path(relink.helper_home))?)
         tools = Some(context)
     compiler_home = relink.toolchain_home.joinpath("compiler-build")
     # The compiler home selects the installation's current driver; its admitted page may still name the earlier one.
-    refresh_compiler_home(relink.builder, relink.toolchain_home, compiler_home, [], relink.readmit)?
+    refresh_compiler_home(builder, relink.toolchain_home, compiler_home, [], relink.readmit)?
     prepared = started.elapsed().as_secs_f64()
     # 1. The driver, by the home's own Oven.
-    built = build_driver(relink, sysroot, compiler_home, relink.log)?
+    built = build_driver(relink, builder, sysroot, compiler_home, relink.log)?
     compiled = started.elapsed().as_secs_f64()
     println(f"{relink.profile} driver built: {built.executable.0}")
     if get_or("INCAN_DRIVER_INSTALL", "1") == "0":
@@ -753,18 +759,20 @@ def absolute_fields(manifest: JsonValue, base: str, sysroot: Option[str]) -> Res
     return Ok(fields)
 
 
-def build_driver(relink: Relink, sysroot: str, compiler_home: Path, log: Path) -> Result[DriverBuild, str]:
-    """Build the driver with Oven against the compiler home, keeping the full build output in `log`."""
+def build_driver(
+    relink: Relink, builder: str, sysroot: str, compiler_home: Path, log: Path,
+) -> Result[DriverBuild, str]:
+    """Build the driver with the Oven that reads the selected compiler's products, keeping its output in `log`."""
     make_directory(log.parent())?
-    mut command = Command.new(relink.builder)
+    mut command = Command.new(builder)
     command.current_dir(relink.repo.0).arg("build").arg(str(DRIVER_LOAF)).arg("--profile").arg(relink.profile)
     command.env("OVEN_TRACE", "-").env("RUSTC", f"{sysroot}/bin/rustc")
     command.env("INCAN_STDLIB", relink.stdlib).env("INCAN_HOME", compiler_home.0)
-    command.env("OVEN_ENGINE_BINARY", relink.builder)
+    command.env("OVEN_ENGINE_BINARY", builder)
     if relink.trace_directory != "":
         command.env("INCAN_ENGINE_TRACE", relink.trace_directory).env("INCAN_NATIVE_TIMING", "1")
         command.env("INCAN_ENGINE_REQUEST", "release-driver-build")
-    output = command.output().map_err((error) => f"cannot run {relink.builder}: {error.to_string()}")?
+    output = command.output().map_err((error) => f"cannot run {builder}: {error.to_string()}")?
     stdout = RustString.from_utf8_lossy(output.stdout).into_owned()
     stderr = RustString.from_utf8_lossy(output.stderr).into_owned()
     replace_text(log, stdout + stderr)?

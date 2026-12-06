@@ -16,6 +16,26 @@ from payload_types import InstalledPayload, PayloadAdmission
 pub const PROFILE: str = "incan.installation-page/35"
 
 
+pub def readable_profiles() -> list[str]:
+    """List installation page formats this decoder can read, newest first."""
+    return [
+        PROFILE,
+        "incan.installation-page/34",
+        "incan.installation-page/33",
+        "incan.installation-page/32",
+        "incan.installation-page/31",
+        "incan.installation-page/30",
+        "incan.installation-page/29",
+        "incan.installation-page/28",
+        "incan.installation-page/27",
+        "incan.installation-page/26",
+        "incan.installation-page/25",
+        "incan.installation-page/24",
+        "incan.installation-page/23",
+        "incan.installation-page/22",
+    ]
+
+
 pub model StandardManifest:
     """A standard package's validated authored intent and exact manifest identity, at its admitted location."""
 
@@ -64,7 +84,7 @@ pub def decode(view: MappedView) -> Result[Installation, str]:
     """Refuse unknown versions, truncated or duplicate rows, malformed identities and trailing bytes."""
     mut reader = Reader(view=view)
     profile = reader.text()?
-    if profile not in [PROFILE, "incan.installation-page/34", "incan.installation-page/33", "incan.installation-page/32", "incan.installation-page/31", "incan.installation-page/30", "incan.installation-page/29", "incan.installation-page/28", "incan.installation-page/27", "incan.installation-page/26", "incan.installation-page/25", "incan.installation-page/24", "incan.installation-page/23", "incan.installation-page/22"]:
+    if profile not in readable_profiles():
         return Err("unsupported installation page version")
     mut toolchain = read_toolchain(reader, profile)?
     mut manifests: list[StandardManifest] = []

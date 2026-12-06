@@ -524,9 +524,8 @@ def build_source_closure(run: ReleaseRun) -> Result[Candidate, str]:
     """
     Build the conductor and the fresh support (the Rust runtime included) and standard source closure with the seed.
 
-    Only the driver build after this needs the conductor: the support helper, the support closure and the standard
-    providers run the helper and the seed's driver. So when a second child fits, the conductor builds in the background
-    from the start, they proceed beside it in the remaining capacity, and the conductor is joined last.
+    The conductor will run with a driver from the release sources. When a second child fits, it builds in the
+    background while the helper and the seed driver produce the support closure and standard providers.
     """
     seed_context = seed_tool_context(run)?
     if overlapping_project_capacity(seed_context.jobs, seed_context.memory) is None:
@@ -552,11 +551,13 @@ def source_providers_beside(run: ReleaseRun, seed_context: NativeContext, conduc
 
 def source_providers(run: ReleaseRun, context: NativeContext, helper: Path) -> Result[None, str]:
     """Replace the seed's providers in the candidate home with the support closure and the standard Loaves."""
+    mut seed_context = context
+    seed_context.seed_driver_home = run.seed_home.0
     withdraw_seed_providers(run.paths.home)?
-    readmit_build_home(context, helper, "source-home-readmit")?
-    publish_support(context, helper)?
-    require_unique_runtime_root(context)?
-    return build_standard_packages(context, helper, "", standard_profiles(StandardGeneration.SourceClosure))
+    readmit_build_home(seed_context, helper, "source-home-readmit")?
+    publish_support(seed_context, helper)?
+    require_unique_runtime_root(seed_context)?
+    return build_standard_packages(seed_context, helper, "", standard_profiles(StandardGeneration.SourceClosure))
 
 
 def seed_tool_context(run: ReleaseRun) -> Result[NativeContext, str]:
@@ -657,8 +658,10 @@ pub def validate_seed_bridge(source: str, bridge: str, parents: list[str], paths
 
 def build_candidate_compiler(run: ReleaseRun, candidate: Candidate) -> Result[Candidate, str]:
     """Bootstrap through an authenticated bridge when needed, then build and select only the qualified compiler."""
+    mut seed_builder = run.seed_oven.0
     if run.options.seed_bridge != "":
         build_bridge_compiler(run, candidate)?
+        seed_builder = ""
     driver_started = Instant.now()
     driver_span = run.trace.begin("driver-build")?
     driver_result = relink(
@@ -671,6 +674,7 @@ def build_candidate_compiler(run: ReleaseRun, candidate: Candidate) -> Result[Ca
             profile="release",
             log=run.paths.output.joinpath("driver-build.log"),
             trace_directory=run.paths.output.joinpath("trace").0,
+            seed_builder=seed_builder,
         ),
     )
     run.trace.finish(driver_span)?
@@ -702,6 +706,7 @@ def build_bridge_compiler(run: ReleaseRun, candidate: Candidate) -> Result[None,
             stdlib=bridge.joinpath("loaves/stdlib").0,
             profile="release",
             log=run.paths.output.joinpath("bridge-driver-build.log"),
+            seed_builder=run.seed_oven.0,
             readmit=true,
             standard=true,
             helper_home=run.paths.home.0,
