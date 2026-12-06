@@ -27,13 +27,14 @@ use crate::defaults::{DefaultCall, default_arguments};
 use crate::derived_methods::is_derived_display;
 use crate::element_borrows::{element_method_owner, element_method_receiver};
 use crate::element_places::{element_place_type, is_element_place};
-use crate::explicit_arguments::parameter_accesses;
+use crate::explicit_arguments::{parameter_accesses, reference_contract};
 use crate::frame::{Builder, dereferenced_place, drop_all_owned, place_type, read_place, temporary, terminate_call};
 use crate::generic_callables::owned_callable_slots;
 use crate::iterator_methods::standard_protocol as standard_iterator_protocol;
 use crate::layout_types::native_source_type;
 use crate::library_methods::{lower_library_method, lower_standard_slot};
 use crate::list_methods::materialized_receiver;
+use crate::lists::is_exclusive_borrow;
 use crate::method_refusals::missing_loaf_callable;
 use crate::model_values::is_json_serialize_method;
 use crate::models::model_place;
@@ -437,7 +438,7 @@ pub fn nominal_owner(module: &BodyIrModule, actual: &PlanType) -> Option<PlanTyp
         PlanType::Model(owner, name) | PlanType::ModelRef(owner, name) | PlanType::ModelMutRef(owner, name) => {
             Some(PlanType::Model(*owner, name.clone()))
         }
-        PlanType::Enum(owner, name) | PlanType::EnumRef(owner, name)
+        PlanType::Enum(owner, name) | PlanType::EnumRef(owner, name) | PlanType::EnumMutRef(owner, name)
             if table_position(*owner) < module.enum_declarations.len() =>
         {
             Some(PlanType::Enum(*owner, name.clone()))
@@ -599,12 +600,16 @@ fn receiver_matches(receiver: &PlanType, owner: &PlanType) -> bool {
         (PlanType::Model(owner_index, _), PlanType::ModelRef(index, _) | PlanType::ModelMutRef(index, _)) => {
             index == owner_index
         }
-        (PlanType::Enum(owner_index, _), PlanType::EnumRef(index, _)) => index == owner_index,
+        (PlanType::Enum(owner_index, _), PlanType::EnumRef(index, _) | PlanType::EnumMutRef(index, _)) => {
+            index == owner_index
+        }
         _ => false,
     }
 }
 
-/// Lower the checked receiver to a shared borrow or mutable reborrow without moving its owner.
+/// Lend the checked receiver for the selected method frame's shared or exclusive access without moving its owner.
+///
+/// A carried reference already holds a loan. Reborrow its referent so the invocation keeps that reference in place.
 fn method_receiver(
     module: &BodyIrModule,
     builder: &Builder,
@@ -638,29 +643,16 @@ fn method_receiver(
         builder.local_offset,
     )?;
     receiver.local += builder.local_offset;
-    // A receiver stored as a carried reference field.
     if place_type(&builder.locals, &receiver) == receiver_type {
-        match &receiver_type {
-            PlanType::ModelRef(owner, name) => {
-                let referent = dereferenced_place(&receiver, PlanType::Model(*owner, name.clone()), span)?;
-                return Ok((receiver_type, RvalueKind::Borrow(referent)));
-            }
-            PlanType::ModelMutRef(owner, name) => {
-                let referent = dereferenced_place(&receiver, PlanType::Model(*owner, name.clone()), span)?;
-                return Ok((receiver_type, RvalueKind::MutBorrow(referent)));
-            }
-            PlanType::EnumRef(owner, name) => {
-                let referent = dereferenced_place(&receiver, PlanType::Enum(*owner, name.clone()), span)?;
-                return Ok((receiver_type, RvalueKind::Borrow(referent)));
-            }
-            _ => {}
-        }
+        let (referent, _) = reference_contract(&receiver_type)?;
+        receiver = dereferenced_place(&receiver, referent, span)?;
     }
-    match &receiver_type {
-        PlanType::ModelRef(..) | PlanType::EnumRef(..) => Ok((receiver_type, RvalueKind::Borrow(receiver))),
-        PlanType::ModelMutRef(..) => Ok((receiver_type, RvalueKind::MutBorrow(receiver))),
-        _ => Err("invalid Body IR Method receiver type".into()),
-    }
+    let borrow = if is_exclusive_borrow(&receiver_type) {
+        RvalueKind::MutBorrow(receiver)
+    } else {
+        RvalueKind::Borrow(receiver)
+    };
+    Ok((receiver_type, borrow))
 }
 
 /// Invoke the selected method with its checked receiver and arguments, retaining async captures in a future.

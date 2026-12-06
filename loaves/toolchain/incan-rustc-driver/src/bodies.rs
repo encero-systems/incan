@@ -165,7 +165,7 @@ pub fn body<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId, function: &Function) -> Re
     Ok(body)
 }
 
-/// Give each owned nominal slot runtime storage identity, except a slot that only holds a constant.
+/// Give owned model and enum slots runtime storage identity, except a slot that only holds a constant.
 ///
 /// Treating a nominal slot as an anonymous temp lets PromoteTemps replace a later shared borrow with the slot's initial
 /// value despite an intervening mutable call, so a slot is a user variable to rustc. A temp stored once from a constant
@@ -179,7 +179,7 @@ fn mark_nominal_storage(function: &Function, body: &mut mir::Body<'_>) {
         let constant_owner = body.local_kind(slot) == mir::LocalKind::Temp
             && writes.constant_stores.get(&slot) == Some(&1)
             && writes.mutations.get(&slot) == Some(&1);
-        if !matches!(local.ty, PlanType::Model(..)) || constant_owner {
+        if !matches!(local.ty, PlanType::Model(..) | PlanType::Enum(..)) || constant_owner {
             continue;
         }
         let declaration = &mut body.local_decls[slot];

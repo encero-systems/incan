@@ -9,7 +9,8 @@ use incan_semantics_core::{
     CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin, canonical_module_identity,
 };
 
-use crate::layout_types::native_source_type;
+use crate::layout_types::{native_source_type, shared_receiver_type};
+use crate::lists::parameter_storage_type;
 use crate::native_type_identity::ConstructorIndex;
 use crate::plan_indices::plan_index;
 use crate::ranges::range_value_local;
@@ -22,8 +23,8 @@ pub fn parameter_local_index(body: &Body, index: usize) -> usize {
 
 /// Map checked receiver origins and retained types to native slots through borrowed declaration tables.
 ///
-/// A source enum's receiver is a shared reference; a `mut self` enum method would replace the value its caller
-/// holds, which no enum receiver frame retains, so it refuses. Unions resolve from retained intrinsic layouts.
+/// Models and retained source enums borrow the caller's storage. Mutable receivers use the same exclusive reference
+/// carriers as mutable parameters. Intrinsic enum layouts do not declare source method frames.
 pub fn frame_type(
     constructors: &ConstructorIndex,
     nominals: &[NominalDeclaration],
@@ -36,28 +37,18 @@ pub fn frame_type(
         return Ok(PlanType::RangeValue);
     }
     let ty = native_source_type(constructors, nominals, enums, &[], &local.ty, intrinsics, source_file)?;
-    match receiver_mode(&local.origin) {
-        Some(mutable) => {
-            match &ty {
-                PlanType::Model(index, name) => {
-                    if mutable {
-                        return Ok(PlanType::ModelMutRef(*index, name.clone()));
-                    }
-                    return Ok(PlanType::ModelRef(*index, name.clone()));
-                }
-                PlanType::Enum(index, name) => {
-                    if mutable {
-                        return Err("unsupported Body IR mutable enum receiver".into());
-                    }
-                    if *index < plan_index(enums.len()) {
-                        return Ok(PlanType::EnumRef(*index, name.clone()));
-                    }
-                }
-                _ => {}
-            }
-            Err("unsupported Body IR nonnominal receiver".into())
-        }
-        None => Ok(ty),
+    let Some(mutable) = receiver_mode(&local.origin) else {
+        return Ok(ty);
+    };
+    if !matches!(&ty, PlanType::Model(..))
+        && !matches!(&ty, PlanType::Enum(index, _) if *index < plan_index(enums.len()))
+    {
+        return Err("unsupported Body IR nonnominal receiver".into());
+    }
+    if mutable {
+        Ok(parameter_storage_type(&ty, true))
+    } else {
+        shared_receiver_type(ty)
     }
 }
 

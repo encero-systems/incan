@@ -12,6 +12,7 @@ use incan_semantics_core::{
 use incan_mir_plan_native::PlanType;
 
 use crate::classes::receiver_mode;
+use crate::method_calls::{nominal_owner, owner_identity};
 use crate::plan_indices::table_position;
 use crate::type_parameters::substitute;
 
@@ -258,7 +259,8 @@ fn concrete_self_type(
 
 /// Retain a concrete default's checked declaring-trait bindings beside its class and method arguments.
 ///
-/// 1. Select the receiver's canonical owner from its validated frame.
+/// 1. Select the receiver's canonical owner from its validated frame, whether the frame borrows it for reading or
+///    writing.
 /// 2. Read only that owner's implementation of this exact default body.
 /// 3. Close the bindings in the adopter scope before entering the default's declaring scope.
 pub fn append_default_type_bindings(
@@ -272,11 +274,7 @@ pub fn append_default_type_bindings(
     if body.locals.is_empty() || receiver_mode(&body.locals[0].origin).is_none() {
         return Ok(());
     }
-    let owner = match receiver {
-        PlanType::ModelRef(index, name) | PlanType::ModelMutRef(index, name) => PlanType::Model(*index, name.clone()),
-        PlanType::EnumRef(index, name) => PlanType::Enum(*index, name.clone()),
-        _ => receiver.clone(),
-    };
+    let owner = nominal_owner(module, receiver).ok_or("unsupported Body IR trait-object receiver")?;
     let identity = owner_identity(module, &owner)?;
     // 2. A default shared by several adopters keeps each adopter's own checked bindings.
     let mut selected: Option<&TraitImplementation> = None;
@@ -334,24 +332,6 @@ fn carries_adoption(
         }
     }
     Ok(true)
-}
-
-/// The retained declaration identity a model or source enum receiver owner fills its trait slots under.
-fn owner_identity(module: &BodyIrModule, owner: &PlanType) -> Result<CanonicalSymbolId, String> {
-    match owner {
-        PlanType::Model(index, _) => {
-            if let Some(declaration) = module.nominal_declarations.get(table_position(*index)) {
-                return Ok(declaration.canonical.clone());
-            }
-        }
-        PlanType::Enum(index, _) => {
-            if let Some(declaration) = module.enum_declarations.get(table_position(*index)) {
-                return Ok(declaration.canonical.clone());
-            }
-        }
-        _ => {}
-    }
-    Err("unsupported Body IR trait-object receiver".into())
 }
 
 /// Select the checked adoption of one concrete receiver even when several instances share its declaration.
