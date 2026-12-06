@@ -5,6 +5,7 @@ use super::{
     OpenTypeParamCall, ResolvedType, Span, Spanned, Type, TypeChecker, errors, first_open_type_param,
     substitute_resolved_type, type_param_subst_map_call_site,
 };
+use crate::typechecker::ResolvedMethodDispatch;
 
 impl TypeChecker {
     /// Check one method call after overload/trait resolution proved the selected declaration.
@@ -28,7 +29,7 @@ impl TypeChecker {
         let declared_params = method_info.params.clone();
         let returns_receiver = method_info.receiver.is_some() && method_info.return_type == ResolvedType::SelfType;
         if let Some(identity) = identity.clone() {
-            self.type_info.record_resolved_identity(call_site_span, identity);
+            self.record_selected_method_identity(&method_info, receiver_ty, call_site_span, identity);
         }
         let first_error = self.errors.len();
         self.refuse_inaccessible_method(method, &method_info, receiver_ty, call_site_span);
@@ -60,6 +61,28 @@ impl TypeChecker {
             self.attach_related_declaration_to_new_errors(first_error, &identity);
         }
         result
+    }
+
+    /// Record the checked method under its source declaration. A trait dispatch can select a supertrait of the
+    /// receiver, so references to the same method must share the declaring trait's identity.
+    fn record_selected_method_identity(
+        &mut self,
+        method: &MethodInfo,
+        receiver: &ResolvedType,
+        span: Span,
+        identity: CanonicalSymbolId,
+    ) {
+        if method.owner.is_none()
+            && let Some(call) = self.type_info.resolved_method_call(span)
+        {
+            let ResolvedMethodDispatch::Trait { trait_name, .. } = &call.dispatch;
+            let trait_name = trait_name.clone();
+            self.record_nominal_member_identity(&trait_name, span, identity);
+        } else if let ResolvedType::Named(owner) | ResolvedType::Generic(owner, _) = receiver {
+            self.record_nominal_member_identity(owner, span, identity);
+        } else {
+            self.type_info.record_resolved_identity(span, identity);
+        }
     }
 
     /// Attach one already-resolved declaration to errors produced while validating its call surface.

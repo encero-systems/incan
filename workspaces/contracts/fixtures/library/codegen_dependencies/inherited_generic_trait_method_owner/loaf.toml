@@ -1,0 +1,9 @@
+[project]
+name = "inherited_generic_trait_method_owner"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+widgets = { path = "deps/widgets" }
