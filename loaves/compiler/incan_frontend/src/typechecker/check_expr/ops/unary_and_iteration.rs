@@ -459,7 +459,7 @@ impl TypeChecker {
         hooks
     }
 
-    /// Capture the selected hook before the next probe replaces its span facts; no legacy artifact is changed here.
+    /// Snapshot the selected hook and its declaring context before another probe or the written call reuses its span.
     pub(super) fn body_ir_protocol_call(
         &self,
         receiver: &ResolvedType,
@@ -497,6 +497,7 @@ impl TypeChecker {
         };
         BodyIrProtocolCallInfo {
             canonical,
+            declaration_context: self.type_info.references.stable_declaration_contexts.get(&key).cloned(),
             dispatch: self
                 .type_info
                 .resolved_method_call(span)
