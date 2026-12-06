@@ -7,6 +7,7 @@ from registry_checksums import checked_offer_document, checksummed_closure, is_s
 from release_helpers import manifest_string, optional_string, read_json
 from release_support import digest, write_json
 from check_support import io_result, json_result, required_items
+from registry_supply import qualify_registry_modes
 
 pub const ARCHIVE_REGISTRY_GENERATION: str = "registry-archive-writer"
 const CLOSURE_SCHEMA: str = "incan.oven.closure/1"
@@ -48,6 +49,7 @@ pub def prepare_registry_generation(
     producers: list[RegistryProducerSelection],
     pins: JsonValue,
     offers: Option[list[RegistryOffer]] = None,
+    modes: Option[Dict[str, set[str]]] = None,
 ) -> Result[PreparedRegistryGeneration, str]:
     """Stage a full checked generation before the release names it in its toolchain manifest."""
     if len(producers) == 0:
@@ -85,6 +87,8 @@ pub def prepare_registry_generation(
     closure_fields["externs"] = JsonValue.object(products)
     mut closure = checksummed_closure(JsonValue.object(closure_fields), pins)?
     if let Some(declared) = offers:
+        if let Some(entries) = modes:
+            closure = qualify_registry_modes(closure, declared, entries, producers[0].target)?
         closure = checked_offer_document(closure, declared, producers[0].target)?
     selection = merge_registry_selection(registry_selection(toolchain, current)?, prior_entries, additions)?
     issued_entries = issued_entry_receipts(additions)?

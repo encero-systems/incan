@@ -836,6 +836,13 @@
         "checksum": "sha256:e49cf7617ac0808a6ce0fec27b40ce03f730dc318b38f15094e48773dd097657"
       }
     },
+    "crates-io/errno": {
+      "0.3.14": {
+        "registry": "sha256:b1600ee0af2f427a4f5dbebbe58ddf3b7dfd4e469462820ac2b415e3cfb87e90",
+        "revision": "1",
+        "checksum": "sha256:19027981c563b98ccfb3ecd85c71c9f3d356c9933f23232b48a4345e8bbe62f9"
+      }
+    },
     "crates-io/fastrand": {
       "2.5.0": {
         "registry": "sha256:b1600ee0af2f427a4f5dbebbe58ddf3b7dfd4e469462820ac2b415e3cfb87e90",

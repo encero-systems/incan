@@ -40,6 +40,9 @@ from project_lock import (
     untested_bounds,
 )
 from registry_units import RegistryUnit, RegistryUnits
+from pub::incan_registry_contract import RegistryRequest
+from pub::incan_registry_contract.declared_supply import RegistryOffer
+from pub::incan_registry_contract.registry_offers import index_offers
 from rust_activation import DependencyDomain
 from rust_registry import resolve_registry
 from scratch import scratch_directory
@@ -456,6 +459,43 @@ def resolved_versions(registry: RegistryUnits, facets: list[LocalFacet]) -> Resu
     """Each Loaf `registry` selects for `facets` under the root `/app`, as `NAME@VERSION`."""
     selected = resolve_registry(registry, facets, "release", "/app")?
     return Ok(sorted([f"{unit.loaf}@{unit.version}" for unit in selected.units]))
+
+
+pub def test_a_fresh_lock_records_the_declaration_selected_compiled_edge() -> Result[None, str]:
+    """Supply order and installation preferences cannot make a fresh lock record the wrong transitive version."""
+    low = versioned_unit("getrandom", "0.3.4")
+    high = versioned_unit("getrandom", "0.4.3")
+    mut old = versioned_unit("tempfile", "3.27.0")
+    old.dependencies = [high.entry]
+    old.resolved_modes = Some(["newest"])
+    mut new = versioned_unit("tempfile", "3.27.0")
+    new.entry = "tempfile-lowest"
+    new.dependencies = [low.entry]
+    new.resolved_modes = Some(["lowest"])
+    offers = index_offers([RegistryOffer(
+        request=RegistryRequest(loaf=old.loaf, requirement="3", features=[]),
+        version=old.version, defines_default=false,
+    )])?
+    mut registry = RegistryUnits(
+        units=[old, low, high], search=[], offers=Some(offers), resolution_mode="lowest",
+        installation_bindings=[("target", old.entry)],
+    )
+    facets = [requesting_facet("/app", [old.loaf], "3")]
+    assert resolve_registry(registry, facets, "release", "/app").is_err()
+    registry.units.append(new)
+    for mode, parent, child in [("lowest", new, low), ("newest", old, high), ("lowest-direct", old, high)]:
+        registry.resolution_mode = mode
+        selected = resolve_registry(registry, facets, "release", "/app")?
+        actual = [unit for unit in selected.units if unit.loaf == old.loaf][0]
+        locked = toolchain_entry(actual, selected.units, facets, selected.bindings, "aarch64-apple-darwin")?
+        assert locked.entry == parent.entry
+        assert len(locked.dependencies) == 1
+        assert locked.dependencies[0].version == child.version
+        assert locked.dependencies[0].entry == child.entry
+    registry.resolution_mode = "lowest"
+    registry.recorded_bindings = [("target", old.entry)]
+    assert "crates-io/getrandom@0.4.3" in resolved_versions(registry, facets)?
+    return Ok(None)
 
 
 pub def test_lowest_direct_takes_the_lowest_version_for_the_project_s_own_dependencies_only() -> Result[None, str]:

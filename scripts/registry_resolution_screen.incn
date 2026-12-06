@@ -1,0 +1,98 @@
+"""Find installed registry graphs that require a source lock before they can qualify for a version mode."""
+
+from std.json import JsonValue
+from pub::incan_registry_contract import RegistryRequest
+from pub::incan_registry_contract.declared_supply import RegistryOffer
+from check_support import json_result, required_items, required_text
+from release_helpers import optional_string
+
+
+pub model RegistryScreen:
+    """Prequalified exact entries and demands whose graph still needs resolution."""
+
+    pub entries: Dict[str, set[str]]
+    pub demands: list[RegistryOffer]
+
+
+pub def screen_registry(
+    offers: list[RegistryOffer], closure: JsonValue, alternatives: Dict[str, list[RegistryRequest]], target: str,
+) -> Result[RegistryScreen, str]:
+    """
+    Admit existing graphs with no linked version choice and leave any other graph to ordinary source resolution.
+
+    1. Index installed entries and follow their exact reverse edges from every declaration with alternatives.
+    2. Compare authored version and feature demands with the unaffected compiled roots.
+    """
+    units = required_items(closure, "units")?
+    mut by_entry: Dict[str, JsonValue] = {}
+    mut by_package: Dict[str, list[str]] = {}
+    for row in units:
+        identity = required_text(row, "entry")?
+        by_entry[identity] = row
+        coordinate = package_coordinate(row)?
+        if coordinate not in by_package:
+            by_package[coordinate] = []
+        by_package[coordinate].append(identity)
+    uncertain = graphs_with_alternatives(by_entry, alternatives)?
+    mut entries: Dict[str, set[str]] = {}
+    mut demands: list[RegistryOffer] = []
+    for offer in offers:
+        coordinate = offer.request.loaf + "@" + offer.version
+        mut covered = false
+        for identity in by_package.get(coordinate, []):
+            unit = by_entry[identity]
+            compiled_for = optional_string(unit, "target")?
+            if identity in uncertain or (compiled_for != "" and compiled_for != target):
+                continue
+            features = [json_result(item.expect_str())? for item in required_items(unit, "features")?]
+            if offer.request.features_covered_by(features, offer.defines_default):
+                entries[identity] = set(["lowest", "newest"])
+                covered = true
+        if not covered:
+            demands.append(offer)
+    return Ok(RegistryScreen(entries=entries, demands=demands))
+
+
+def graphs_with_alternatives(
+    units: Dict[str, JsonValue], alternatives: Dict[str, list[RegistryRequest]],
+) -> Result[set[str], str]:
+    """Uncertainty propagates to all compiled parents that include the source-sensitive Unit."""
+    mut parents: Dict[str, list[str]] = {}
+    mut pending: list[str] = []
+    for identity in units.keys():
+        row = units[identity]
+        if row.get("dependencies") is None or optional_string(row, "refusal")? != "":
+            pending.append(identity)
+            continue
+        choices = alternatives.get(package_coordinate(row)?, [])
+        for edge in required_items(row, "dependencies")?:
+            child = required_text(edge, "entry")?
+            if child not in units:
+                return Err(f"installed registry producer {identity} names absent entry {child}")
+            if child not in parents:
+                parents[child] = []
+            parents[child].append(identity)
+            if len(choices) > 0 and linked_choice(choices, units[child])?:
+                pending.append(identity)
+    mut uncertain: set[str] = set()
+    while len(pending) > 0:
+        identity = pending.pop()
+        if identity not in uncertain:
+            uncertain.add(identity)
+            pending.extend(parents.get(identity, []))
+    return Ok(uncertain)
+
+
+def linked_choice(declarations: list[RegistryRequest], unit: JsonValue) -> Result[bool, str]:
+    """A linked package covered by a declaration with multiple choices requires the source graph."""
+    loaf = required_text(unit, "loaf")?
+    version = required_text(unit, "version")?
+    for request in declarations:
+        if request.loaf == loaf and request.accepts_version(version)?:
+            return Ok(true)
+    return Ok(false)
+
+
+def package_coordinate(row: JsonValue) -> Result[str, str]:
+    """Index the scope, name and version independently of the borrowed artifact's location."""
+    return Ok(required_text(row, "loaf")? + "@" + required_text(row, "version")?)

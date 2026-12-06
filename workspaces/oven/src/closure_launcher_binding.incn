@@ -36,7 +36,11 @@ pub def run_compile_closure(options: ClosureOptions) -> Result[i32, str]:
     configuration = target_configuration(rustc)?
     version = compiler_version(rustc)?.split("\n")[0].strip()
     selected = ClosureToolchain(rustc=version, target=configuration.triple, compiler=compiler_fingerprint(toolchain)?)
-    admission = ClosureSourceAdmission(index=index, set_source_mode=set_unix_source_mode, installed=installed)
+    mut admission = ClosureSourceAdmission(index=index, set_source_mode=set_unix_source_mode, installed=installed)
+    if let Some(plan) = target_sources()?:
+        if plan.upstream is not None and (plan.index.issuer != index.issuer or plan.index.root.0 != index.root.0):
+            return Err("compiled release reuse names another source index")
+        admission.upstream = plan.upstream
     producer = ClosureProducer(activate=activate_locked_units, fact=publisher_fact, compile=compile_published)
     return compile_closure_command(options, admission, producer, selected, toolchain, configuration)
 

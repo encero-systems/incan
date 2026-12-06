@@ -38,7 +38,7 @@ from registry_units import sole_library as registry_artifact
 from frozen_inputs import REGISTRY_COMPLETION
 from error_text import json_result
 from target_link import foreign_host_units
-from pub::incan_registry_contract.declared_supply import DECLARED_SUPPLY, RegistryOffer, read_offer
+from pub::incan_registry_contract.declared_supply import DECLARED_SUPPLY, RESOLVED_MODES, RegistryOffer, read_offer
 from pub::incan_registry_contract.registry_offers import RegistryOffers, index_offers
 
 # The schema of the registry closure a toolchain ships.
@@ -293,8 +293,20 @@ def registry_unit(item: JsonValue, entries: str, closure_directory: Path) -> Res
             refusal=registry_text(item, "refusal")?,
             source_archive=registry_source_path(item, closure_directory)?,
             source_digest=registry_text(item, "checksum")?,
+            source_revision=registry_text(item, "revision")?,
+            resolved_modes=registry_modes(item)?,
         ),
     )
+
+
+def registry_modes(item: JsonValue) -> Result[Option[list[str]], str]:
+    """Read the modes authenticated by the release for this exact linked graph."""
+    if let Some(value) = item.get(RESOLVED_MODES):
+        modes = [string_value(entry)? for entry in array_value(value)?]
+        if modes != sorted(list(set(modes))) or len([mode for mode in modes if mode not in ["lowest", "newest"]]) > 0:
+            return Err("invalid compiled registry resolution modes")
+        return Ok(Some(modes))
+    return Ok(None)
 
 
 def registry_artifact_path(item: JsonValue, closure_directory: Path) -> Result[str, str]:

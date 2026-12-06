@@ -24,7 +24,7 @@ from rust::std::cell import RefCell
 from rust::std::io import Error as RustIoError
 from rust::std::rc import Rc
 from rust::std::string import String as RustString
-from rust::tempfile import Builder, NamedTempFile as RustNamedTemporaryFile, TempDir as RustTemporaryDirectory
+from rust::incan_stdlib_tempfile import Builder, NamedTempFile as RustNamedTemporaryFile, TempDir as RustTemporaryDirectory
 pub from std.io import IoError
 pub from crate.io import BytesIO
 from std.io import _BytesIO

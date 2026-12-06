@@ -2,7 +2,7 @@
 
 from std.json import JsonValue
 from pub::incan_registry_contract import RegistryRequest
-from pub::incan_registry_contract.declared_supply import RegistryOffer
+from pub::incan_registry_contract.declared_supply import RESOLVED_MODES, RegistryOffer
 from check_support import json_result, required_items
 
 pub const DEFAULT_EVIDENCE: str = "feature_defaults"
@@ -71,12 +71,12 @@ def pin_value(document: JsonValue, section: str, loaf: str, version: str) -> Res
 
 
 pub def offer_coverage(
-    offers: list[RegistryOffer], closure: JsonValue, target: str,
+    offers: list[RegistryOffer], closure: JsonValue, target: str, mode: str = "",
 ) -> Result[tuple[list[RegistryOffer], list[RegistryOffer]], str]:
     """Partition the offers by compiled coverage for the target."""
     if len(offers) == 0:
         return Ok(([], []))
-    units = compiled_versions(closure, target)?
+    units = compiled_versions(closure, target, mode)?
     mut supplied: list[RegistryOffer] = []
     mut missing: list[RegistryOffer] = []
     for offer in offers:
@@ -91,24 +91,64 @@ pub def offer_coverage(
 
 
 pub def require_compiled_offers(
-    offers: list[RegistryOffer], closure: JsonValue, target: str,
+    offers: list[RegistryOffer], closure: JsonValue, target: str, mode: str = "",
 ) -> Result[None, str]:
     """Refuse an offer whose full demand is absent from the selected compiled units."""
-    _, missing = offer_coverage(offers, closure, target)?
+    _, missing = offer_coverage(offers, closure, target, mode)?
     for offer in missing:
         request = offer.request
         label = f"{request.loaf} {offer.version} ({request.description()})"
-        return Err(f"declared registry supply has no compiled unit covering {label} for {target}")
+        mut suffix = ""
+        if mode != "":
+            suffix = f" in {mode} mode"
+        return Err(f"declared registry supply has no compiled unit covering {label} for {target}{suffix}")
     return Ok(None)
 
 
-def compiled_versions(closure: JsonValue, target: str) -> Result[Dict[str, list[list[str]]], str]:
+pub def qualify_registry_modes(
+    closure: JsonValue, offers: list[RegistryOffer], entries: Dict[str, set[str]], target: str,
+) -> Result[JsonValue, str]:
+    """Keep the original compiled rows and qualify the exact graphs selected by declaration resolution."""
+    offered = set([f"{offer.request.loaf}@{offer.version}" for offer in offers])
+    mut seen: set[str] = set()
+    mut rows: list[JsonValue] = []
+    for row in required_items(closure, "units")?:
+        identity = text(row, "entry")?
+        coordinate = text(row, "loaf")? + "@" + text(row, "version")?
+        if coordinate not in offered:
+            rows.append(row)
+            continue
+        seen.add(identity)
+        mut fields = json_result(row.expect_object())?
+        mut modes: list[str] = []
+        if identity in entries:
+            modes = sorted(list(entries[identity]))
+        fields[RESOLVED_MODES] = JsonValue.array([JsonValue.string(mode) for mode in modes])
+        rows.append(JsonValue.object(fields))
+    for identity in entries.keys():
+        if identity not in seen:
+            return Err(f"declaration resolution names an absent or unoffered registry producer: {identity}")
+    mut fields = json_result(closure.expect_object())?
+    fields["units"] = JsonValue.array(rows)
+    qualified = JsonValue.object(fields)
+    for mode in ["lowest", "newest"]:
+        require_compiled_offers(offers, qualified, target, mode)?
+    return Ok(qualified)
+
+
+def compiled_versions(closure: JsonValue, target: str, mode: str) -> Result[Dict[str, list[list[str]]], str]:
     """Index the recorded features of compiled package versions available to this target."""
     mut versions: Dict[str, list[list[str]]] = {}
     for unit in required_items(closure, "units")?:
         compiled_for = optional(unit, "target")?
         if compiled_for != "" and compiled_for != target:
             continue
+        if mode != "":
+            if unit.get(RESOLVED_MODES) is None:
+                continue
+            modes = [json_result(item.expect_str())? for item in required_items(unit, RESOLVED_MODES)?]
+            if mode not in modes:
+                continue
         loaf = text(unit, "loaf")?
         version = text(unit, "version")?
         features = [json_result(feature.expect_str())? for feature in required_items(unit, "features")?]

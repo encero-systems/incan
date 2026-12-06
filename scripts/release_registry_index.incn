@@ -2,6 +2,7 @@
 
 from std.fs import Path
 from std.json import JsonValue
+from pub::incan_registry_contract import RegistryRequest
 from check_support import json_result, read, required_items, write
 from native_build import NativeContext
 from release_archive_writer import ArchiveUnit, archive_unit, stage_registry_index
@@ -15,6 +16,7 @@ pub model RegistryIndex:
     pub root: Path
     pub issuer: str
     pub archives: JsonValue
+    pub alternatives: Dict[str, list[RegistryRequest]]
 
     pub def locked_archives(self, resolution: Path) -> Result[list[ArchiveUnit], str]:
         """Bind the ordinary lock's selected sources to committed archive pins before any fetch."""
@@ -34,21 +36,61 @@ pub def prepare_index(context: NativeContext, root: Path, pins: JsonValue) -> Re
     issuer = manifest_string(snapshot, "registry")?
     packages = json_result(archives.expect_object())?
     mut members = ["keys/root.json"]
-    for loaf in sorted(packages.keys()):
+    checksums = json_result(pins.require("checksums"))?
+    pinned_packages = json_result(checksums.expect_object())?
+    for loaf in sorted(pinned_packages.keys()):
         members.append(f"index/{loaf}")
+    for loaf in sorted(packages.keys()):
         for version in sorted(json_result(packages[loaf].expect_object())?.keys()):
             members.append(f"{loaf}/{version}")
     stage_registry_index(
         context, root, issuer, manifest_string(snapshot, "index_commit")?, manifest_string(snapshot, "index_tree")?,
         members, "registry-supply",
     )?
-    index = RegistryIndex(root=root.joinpath("index"), issuer=issuer, archives=archives)
-    enroll_index(context.home, index)?
-    write_json(root.joinpath("target-sources.json"), source_plan(index, packages)?)?
+    projection = root.joinpath("index")
+    alternatives = declared_alternatives(projection, pinned_packages)?
+    index = RegistryIndex(
+        root=projection, issuer=issuer, archives=archives, alternatives=alternatives,
+    )
+    write_json(root.joinpath("target-sources.json"), source_plan(index, packages, checksums)?)?
     return Ok(index)
 
 
-def enroll_index(home: Path, index: RegistryIndex) -> Result[None, str]:
+def declared_alternatives(
+    index: Path, pins: Dict[str, JsonValue],
+) -> Result[Dict[str, list[RegistryRequest]], str]:
+    """Use only the pinned declarations and non-yanked versions to identify requirements with a choice."""
+    mut selected: Dict[str, JsonValue] = {}
+    mut versions: Dict[str, list[str]] = {}
+    for loaf in pins.keys():
+        for line in read(index.joinpath(f"index/{loaf}"))?.split("\n"):
+            if line == "":
+                continue
+            row = json_result(JsonValue.parse(line))?
+            version = manifest_string(row, "vers")?
+            if pins[loaf].get(version) is None:
+                continue
+            selected[f"{loaf}@{version}"] = row
+            if not json_result(row.require("yanked").and_then((value) => value.expect_bool()))?:
+                if loaf not in versions:
+                    versions[loaf] = []
+                versions[loaf].append(version)
+    mut choices: Dict[str, list[RegistryRequest]] = {}
+    for key in selected.keys():
+        for edge in required_items(selected[key], "deps")?:
+            loaf = manifest_string(edge, "loaf")?
+            candidates = versions.get(loaf, [])
+            if len(candidates) < 2:
+                continue
+            request = RegistryRequest(loaf=loaf, requirement=manifest_string(edge, "req")?, features=[])
+            if len([version for version in candidates if request.accepts_version(version)?]) > 1:
+                if key not in choices:
+                    choices[key] = []
+                choices[key].append(request)
+    return Ok(choices)
+
+
+pub def enroll_index(home: Path, index: RegistryIndex) -> Result[None, str]:
     """Name the committed issuer in the ordinary publisher's private operator configuration."""
     root = read_json(index.root.joinpath("keys/root.json"))?
     key = manifest_string(root, "root")?
@@ -65,7 +107,7 @@ def enroll_index(home: Path, index: RegistryIndex) -> Result[None, str]:
     ))
 
 
-def source_plan(index: RegistryIndex, packages: Dict[str, JsonValue]) -> Result[JsonValue, str]:
+def source_plan(index: RegistryIndex, packages: Dict[str, JsonValue], checksums: JsonValue) -> Result[JsonValue, str]:
     """Expose the pinned versions at the verified index revision and leave selection to ordinary activation."""
     mut candidates: list[JsonValue] = []
     for loaf in sorted(packages.keys()):
@@ -92,6 +134,7 @@ def source_plan(index: RegistryIndex, packages: Dict[str, JsonValue]) -> Result[
         "schema": JsonValue.string("incan.target-sources/1"),
         "index": JsonValue.string(index.root.0),
         "candidates": JsonValue.array(candidates),
+        "upstream": checksums,
     }))
 
 

@@ -21,7 +21,7 @@ def main() -> Result[None, str]:
         Err(_) => return Err("tempfile could not create a temporary file")
     classes = locked_getrandom_classes()?
     assert "0.2" in classes
-    assert "0.4" in classes
+    assert "0.3" in classes
     return Ok(None)
 
 

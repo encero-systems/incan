@@ -23,6 +23,19 @@ pub model NativeProducts:
     pub portable: ProductFile
 
 
+pub def borrowed_products(built: BuiltUnit, unit: str, name: str, hash: str) -> Result[NativeProducts, str]:
+    """Verify the original admitted library identity while keeping its companions in the seed registry."""
+    path = Path(built.artifact)
+    identity, digest = publication(path)?
+    if identity != unit:
+        return Err(f"{path.0}: reusable native library names another producer")
+    return Ok(NativeProducts(
+        unit=identity, crate_name=built.crate_name, metadata_name=name, crate_hash=hash,
+        library=ProductFile(path=path, digest="sha256:" + digest),
+        graph=ProductFile(path=Path(""), digest=""), portable=ProductFile(path=Path(""), digest=""),
+    ))
+
+
 pub def native_products(
     built: BuiltUnit, qualified_name: str, store: Path, rustc: str, identify: (str, str) -> Result[Tuple[str, str], str],
 ) -> Result[NativeProducts, str]:
