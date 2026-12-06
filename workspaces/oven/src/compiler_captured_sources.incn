@@ -302,7 +302,7 @@ model SourceStaging:
                 return Ok(None)
         mut lines = [header]
         mut current: set[str] = set()
-        for path in Ledger(location=Path(""), settle=0).sources(Path(directory), true)?:
+        for path in Ledger(location=Path("")).sources(Path(directory), true)?:
             if let Some(identity) = self.identity(path, false)?:
                 digest = hexlify(sha256.digest(read_bytes(Path(path))?))
                 module = CapturedInput(

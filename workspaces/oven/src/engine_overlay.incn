@@ -9,7 +9,7 @@ with its diagnostics in document coordinates.
 """
 
 from std.fs import Path
-from observation import FileMetadata, SETTLE_SECONDS, file_metadata, trace
+from observation import FileMetadata, ObservationClock, file_metadata, trace
 from publication import publish_binary
 from std.json import JsonValue, parse
 from pub::incan_platform.path_components import names_current_directory
@@ -106,6 +106,7 @@ pub model OverlayMirror:
     pub files: Dict[str, Option[MirroredFile]] = {}
     pub read_files: int = 0
     pub read_bytes: int = 0
+    pub clock: ObservationClock = ObservationClock()
 
 
 pub def mirror_overlay(program: Path, overlay: Path, document: str, buffer: str) -> Result[int, str]:
@@ -129,6 +130,7 @@ pub def mirror_into(
         state.root = root
     state.read_files = 0
     state.read_bytes = 0
+    state.clock = ObservationClock()
     mut buffers = {path: siblings[path] for path in siblings.keys()}
     buffers[document] = buffer
     mut virtual_directories: set[str] = set()
@@ -183,14 +185,14 @@ def mirror_file(mut state: OverlayMirror, source: Path, destination: Path, key: 
             return Ok(false)
     if key in state.files:
         state.files[key] = None
-    settled = before.settled(SETTLE_SECONDS)
+    settled = state.clock.proves(before)
     content = source.read_bytes().map_err((error) => f"cannot {error.message()}")?
     state.read_files += 1
     state.read_bytes += len(content)
     written = write_if_changed(destination, content)?
     if settled and file_metadata(source)? == Some(before):
         if let Some(after) = file_metadata(destination)?:
-            if key in state.files or len(state.files) < 8192:
+            if state.clock.proves(after) and (key in state.files or len(state.files) < 8192):
                 state.files[key] = Some(MirroredFile(source=before, destination=after))
     return Ok(written)
 

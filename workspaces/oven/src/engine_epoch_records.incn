@@ -57,6 +57,7 @@ const EPOCH_LISTINGS_FIELD: int = 4
 const EPOCH_ROOTS_FIELD: int = 5
 const EPOCH_SELECTION_FIELD: int = 6
 const EPOCH_ENVIRONMENT_FIELD: int = 7
+const EPOCH_ENVIRONMENT_OBSERVED_FIELD: int = 8
 # Where each part of what a manifest declares sits in its encoded tuple.
 const DECLARED_MANIFEST_PART: int = 0
 const DECLARED_FILES_PART: int = 1
@@ -86,8 +87,12 @@ def epoch_description(version: int) -> Description:
         ModelField(identity=b"roots_", name="roots", storage="list<string>"),
         ModelField(identity=b"select", name="selection", storage="tuple<string,string,list<string>>"),
     ]
-    if version == 5:
+    if version >= 5:
         fields.append(ModelField(identity=b"witenv", name="compiler_environment", storage="list<tuple<string,string>>"))
+    if version == 6:
+        fields.append(
+            ModelField(identity=b"witset", name="compiler_environment_observed", storage="boolean"),
+        )
     return model_description(EPOCH, profile, fields)
 
 
@@ -201,12 +206,6 @@ pub def encode_epoch(epoch: BuildEpoch) -> Result[bytes, str]:
                 ],
             ),
         )
-    mut version = 3
-    for decl in epoch.declarations:
-        if len(decl.scripts) > 0:
-            version = 4
-    if epoch.compiler_environment is not None:
-        version = 5
     mut declarations: list[Value] = []
     for decl in epoch.declarations:
         mut fields = [
@@ -216,8 +215,7 @@ pub def encode_epoch(epoch: BuildEpoch) -> Result[bytes, str]:
             Value.Text(decl.rust_source_root),
             texts(decl.dependencies),
         ]
-        if version >= 4:
-            fields.append(texts(decl.scripts))
+        fields.append(texts(decl.scripts))
         declarations.append(Value.Tuple(fields))
     mut fields = [
         required_value(b"absent", paths(epoch.absent)),
@@ -228,17 +226,21 @@ pub def encode_epoch(epoch: BuildEpoch) -> Result[bytes, str]:
         required_value(b"roots_", texts(epoch.roots)),
         required_value(b"select", selection),
     ]
-    if let Some(environment) = epoch.compiler_environment:
-        witnesses = [Value.Tuple([Value.Text(name), Value.Text(digest)]) for name, digest in environment]
-        fields.append(required_value(b"witenv", Value.List(witnesses)))
-    return encode_graph_row(EPOCH, epoch_description(version), fields)
+    environment = epoch.compiler_environment.unwrap_or([])
+    witnesses = [Value.Tuple([Value.Text(name), Value.Text(digest)]) for name, digest in environment]
+    fields.append(required_value(b"witenv", Value.List(witnesses)))
+    fields.append(required_value(b"witset", Value.Boolean(epoch.compiler_environment is not None)))
+    return encode_graph_row(EPOCH, epoch_description(6), fields)
 
 
 pub def read_epoch(data: bytes) -> Result[BuildEpoch, str]:
     """Reopen the exact captured revision through its versioned record encoding."""
     if data[:4] != b"CRMB":
         return decoded_epoch(str(from_utf8(data).map_err((error) => str(error))?))
-    f, declaration_fields = epoch_fields(data)?
+    f, version = epoch_fields(data)?
+    declaration_fields = match version:
+        3 => 5
+        _ => 6
     mut declarations: list[Declarations] = []
     for item in items(f[EPOCH_DECLARATIONS_FIELD].value)?:
         p = tuple_items(item, declaration_fields)?
@@ -264,7 +266,7 @@ pub def read_epoch(data: bytes) -> Result[BuildEpoch, str]:
                 role=role_of(text(p[INPUT_ROLE_PART])?)?,
                 metadata=read_metadata(p[INPUT_METADATA_PART])?,
                 digest=text(p[INPUT_DIGEST_PART])?,
-                settled=flag(p[INPUT_SETTLED_PART])?,
+                settled=flag(p[INPUT_SETTLED_PART])? and version == 6,
             ),
         )
     mut listings: list[CapturedListing] = []
@@ -274,7 +276,7 @@ pub def read_epoch(data: bytes) -> Result[BuildEpoch, str]:
             CapturedListing(
                 path=text(p[LISTING_PATH_PART])?,
                 metadata=read_metadata(p[LISTING_METADATA_PART])?,
-                settled=flag(p[LISTING_SETTLED_PART])?,
+                settled=flag(p[LISTING_SETTLED_PART])? and version == 6,
                 files=read_texts(p[LISTING_FILES_PART])?,
                 directories=read_texts(p[LISTING_DIRECTORIES_PART])?,
             ),
@@ -286,8 +288,10 @@ pub def read_epoch(data: bytes) -> Result[BuildEpoch, str]:
         features=read_texts(selected[SELECTION_FEATURES_PART])?,
     )
     mut environment: Option[list[tuple[str, str]]] = None
-    if len(f) > EPOCH_ENVIRONMENT_FIELD:
-        environment = Some(read_environment(f[EPOCH_ENVIRONMENT_FIELD].value)?)
+    if version >= 5:
+        entries = read_environment(f[EPOCH_ENVIRONMENT_FIELD].value)?
+        if version == 5 or flag(f[EPOCH_ENVIRONMENT_OBSERVED_FIELD].value)?:
+            environment = Some(entries)
     return Ok(
         BuildEpoch(
             roots=read_texts(f[EPOCH_ROOTS_FIELD].value)?,
@@ -303,12 +307,14 @@ pub def read_epoch(data: bytes) -> Result[BuildEpoch, str]:
 
 
 def epoch_fields(data: bytes) -> Result[tuple[list[ValueField], int], str]:
-    """Admit an exact epoch schema and return the width of its declaration tuples."""
+    """Admit an exact epoch schema, recognizing the clock proof only on version six."""
+    if let Ok(current) = decode_graph_row(data, EPOCH, epoch_description(6), 9):
+        return Ok((current, 6))
     if let Ok(plain) = decode_graph_row(data, EPOCH, epoch_description(3), 7):
-        return Ok((plain, 5))
+        return Ok((plain, 3))
     if let Ok(scripted) = decode_graph_row(data, EPOCH, epoch_description(4), 7):
-        return Ok((scripted, 6))
-    return Ok((decode_graph_row(data, EPOCH, epoch_description(5), 8)?, 6))
+        return Ok((scripted, 4))
+    return Ok((decode_graph_row(data, EPOCH, epoch_description(5), 8)?, 5))
 
 
 def read_environment(value: Value) -> Result[list[tuple[str, str]], str]:

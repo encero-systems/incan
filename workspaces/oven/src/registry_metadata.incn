@@ -4,9 +4,9 @@ from pub::incan_platform.trace import Operation
 from rust::std::process import Command
 from std.fs import Path
 from std.json import JsonValue
-from observation import observe
+from observation import ObservationClock, observe
 from retained_reading_records import ReadingKind
-from retained_readings import recall, retain
+from retained_readings import file_reading
 from registry_units import RegistryUnit, sole_library
 from rust_target import decoded
 from toolchain import load_toolchain, rust_compiler
@@ -126,23 +126,27 @@ pub def bound_entries(units: list[RegistryUnit], paths: list[str]) -> Result[lis
 def metadata(artifact: str, rustc: str) -> Result[str, str]:
     """Read one artifact generation once with its pinned compiler; native dependencies are immutable metadata."""
     path = Path(artifact)
-    observed = observe(path)?
     compiler = observe(Path(rustc))?
-    selection = f"registry-crate-metadata/1:{rustc}:{compiler.stamp}"
-    if let Some(value) = recall(path, selection, observed.stamp, ReadingKind.CrateMetadata):
+    selection = f"registry-crate-metadata/2:{rustc}:{compiler.stamp}"
+    mut receipt = file_reading(path, selection, ReadingKind.CrateMetadata)?
+    if let Some(value) = receipt.recalled():
         if let Some(printed) = value.as_str():
             return Ok(printed)
+    mut clock = ObservationClock()
+    compiler_proven = compiler.retained(clock) != ""
+    receipt.before_read()
     mut command = Command.new(rustc)
     command.env("RUSTC_BOOTSTRAP", "1")
     command.arg("-Zls=root")
     command.arg(artifact)
-    clock = begin()
+    reading = begin()
     output = command.output().map_err((error) => error.to_string())?
-    record(Operation.RegistryMetadata, artifact, clock)
+    record(Operation.RegistryMetadata, artifact, reading)
     if not output.status.success():
         return Err(f"cannot read registry producer metadata {artifact}: {decoded(output.stderr)}")
     printed = decoded(output.stdout)
-    retain(path, selection, observed, JsonValue.string(printed), ReadingKind.CrateMetadata)
+    if compiler_proven and observe(Path(rustc))?.stamp == compiler.stamp:
+        receipt.retain(JsonValue.string(printed))
     return Ok(printed)
 
 

@@ -20,12 +20,14 @@ from intake import ManifestReader, resolved_lock_text
 from home_paths import TOOLCHAIN
 from lock_format import OvenLock, lock_path, read_lock, read_lock_text, recorded_bindings
 from loaf_local_graph import LocalFacet
-from observation import Observation, observe, trace
+from observation import Observation, ObservationClock, observe, trace
 from pub::incan_platform.trace import Operation
 from jec import begin, record as record_work
 from registry_units import RegistryUnit, RegistrySelection, RegistryDemand, RegistryUnits
 from registry_metadata import complete_legacy, completion_selection
-from registry_pages import artifact_stamps, directory_stamps, question, recall_catalog_with_admission, retain_catalog
+from registry_pages import (
+    CompletionObservations, admit_catalog, question, recall_catalog_with_admission, retain_catalog,
+)
 from registry_pages import current as catalog_current
 from store_path_conversion import ClientStoreAdmission
 from toolchain import load_toolchain, located, rust_compiler
@@ -114,6 +116,8 @@ def read_closure_units(
         # 2. Directory membership and artifact rewrites invalidate independently of the closure file.
         completion_clock = begin()
         if frozen or catalog_current(catalog):
+            if frozen:
+                admit_catalog(catalog)?
             record_work(Operation.RegistryCompletion, path.0, completion_clock)
             registry = catalog_registry(catalog.units, catalog.offers, path, host_products)?
             return project_registry(registry, project, reader, use_project_lock)
@@ -121,6 +125,8 @@ def read_closure_units(
     held = claim(bakery()?, f"registry/catalog/{key}")?
     if let Some(catalog) = recall_catalog_with_admission(key, admission)?:
         if frozen or catalog_current(catalog):
+            if frozen:
+                admit_catalog(catalog)?
             registry = catalog_registry(catalog.units, catalog.offers, path, host_products)?
             return project_registry(registry, project, reader, use_project_lock)
     registry = read_registry_catalog(path, key, observed, host_products)?
@@ -129,6 +135,8 @@ def read_closure_units(
 
 def read_registry_catalog(path: Path, key: str, observed: Observation, host_products: bool) -> Result[RegistryUnits, str]:
     """Complete a missing generation under its claim, bracketing producer observations before sealing its typed page."""
+    mut filesystem = ObservationClock()
+    mut products = CompletionObservations(proven=observed.retained(filesystem) != "")
     clock = begin()
     document = read_json(path)?
     schema = required_text(document, "schema")?
@@ -148,11 +156,10 @@ def read_registry_catalog(path: Path, key: str, observed: Observation, host_prod
         units.append(unit)
     record_work(Operation.RegistryIndex, path.0, clock)
     completion_clock = begin()
-    listings = directory_stamps(units)
-    artifacts = artifact_stamps(units)
+    products.observe_units(units, filesystem)
     completed = complete_legacy(units)?
     record_work(Operation.RegistryCompletion, path.0, completion_clock)
-    retain_catalog(key, path, observed, completed, listings, artifacts, offers)?
+    retain_catalog(key, path, observed, completed, products, offers)?
     return catalog_registry(completed, offers, path, host_products)
 
 

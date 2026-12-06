@@ -3,7 +3,7 @@
 from rust::std::mem import take
 from std.fs import Path
 from files import read, write
-from observation import Ledger, file_metadata, load_ledger, note_variable, observe, skipped_directory, SETTLE_SECONDS
+from observation import Ledger, file_metadata, load_ledger, note_variable, observe, skipped_directory
 from toolchain import Toolchain
 from unit_freshness import Key, compiler_fingerprint, fingerprint
 from unit_publication import published_identity, source_origins
@@ -62,7 +62,7 @@ def observed_library_key(
     text = read(dependencies)?
     paths, variables = dependency_inputs(text)?
     selected = source_paths(project, dependencies, arguments, paths)?
-    mut ledger = load_ledger(directory.joinpath("observations.crumb"), SETTLE_SECONDS)
+    mut ledger = load_ledger(directory.joinpath("observations.crumb"))
     mut selected_compiler = compiler
     if selected_compiler == "":
         selected_compiler = compiler_fingerprint(toolchain)?

@@ -12,9 +12,9 @@ cheaply as its kind allows.
   and the absent paths they probed, or, before it has a graph, its listed Incan membership.
 - **Editable inputs out of reach**, such as unrelated sibling fixtures, are never listed, checked or read.
 
-Freshness builds on the metadata observation of `observation`. A file whose device, inode, size, nanosecond
-modification and status change times and mode all match its settled record keeps its digest unread; any other file is
-read and hashed. A read is admitted only when the file's metadata, its status change time apart, is the same after the
+Freshness builds on the metadata observation of `observation`. A file whose stamp matches a record proved older
+than its read keeps its digest unread. A directory can keep its membership under the same rule. A read is admitted
+only when the file's metadata, its status change time apart, is the same after the
 read as before it: unlinking a hard link changes the surviving inode's status change time, so that time never decides
 whether a read was stable. A file still changing after three reads is reported unstable. An unchanged capture returns
 the previous epoch itself, so there is nothing to write.
@@ -40,7 +40,7 @@ from git_sources import GitRequest, GitRevisionKind
 from lock_format import read_lock_text
 from manifest_models import LocalDependency
 from pub::incan_platform.error_text import io_result
-from observation import SETTLE_SECONDS, FileMetadata, SourceReading, children, file_metadata, source_reading
+from observation import FileMetadata, ObservationClock, SourceReading, children, file_metadata, source_reading
 from project_library import selects_shared_executable
 from pub::incan_platform.trace import Operation
 from pub::incan_platform.path_components import names_current_directory
@@ -419,18 +419,16 @@ pub def capture(
     request: CaptureRequest,
     previous: Option[BuildEpoch],
     admitted: AdmittedHome,
-    settle: int = SETTLE_SECONDS,
     probe_only: bool = false,
 ) -> Result[CaptureResult, str]:
     """Capture `request`, or probe an existing epoch without reading candidate source bytes."""
-    return capture_with(request, previous, admitted, settle, (path) => read_file(path), probe_only)
+    return capture_with(request, previous, admitted, (path) => read_file(path), probe_only)
 
 
 pub def capture_with(
     request: CaptureRequest,
     previous: Option[BuildEpoch],
     admitted: AdmittedHome,
-    settle: int,
     reader: (Path) -> Result[bytes, str],
     probe_only: bool = false,
 ) -> Result[CaptureResult, str]:
@@ -446,7 +444,7 @@ pub def capture_with(
     """
     if request.selection.command not in ["run", "build", "bake"]:
         return Err(f"capture knows the roots of `run`, `build` and `bake`, not of `{request.selection.command}`")
-    mut state = Capture(admitted=admitted, settle=settle, reader=reader, probe_only=probe_only)
+    mut state = Capture(admitted=admitted, reader=reader, probe_only=probe_only)
     state.remember(previous)
     # 1. Frozen roots come first, so that nothing under them is ever checked.
     state.take_frozen_roots()?
@@ -472,10 +470,10 @@ model Capture:
     """One capture in progress: what it found so far and the work it did."""
 
     admitted: AdmittedHome
-    settle: int
     reader: (Path) -> Result[bytes, str]
     probe_only: bool
     readings: Dict[str, SourceReading] = {}
+    clock: ObservationClock = ObservationClock()
     # The frozen roots: the home's own, and those the pin names (sorted and distinct). A path is frozen when it or one
     # of its ancestors is one of them.
     frozen: list[str] = []
@@ -800,13 +798,14 @@ model Capture:
                     if recorded.settled and recorded.metadata == observed:
                         self.listed[directory] = recorded
                         return Ok(Some(recorded))
+                settled = self.clock.proves(observed)
                 entry = children(Path(directory), "", include_nested=true)?
                 self.counters.in_reach.listings += 1
                 self.counters.in_reach.stats += entry.checked
                 listing = CapturedListing(
                     path=directory,
                     metadata=observed,
-                    settled=observed.settled_for_capture(self.settle),
+                    settled=settled,
                     files=[name for name in entry.files if name.endswith(".incn") or name.endswith(".rs")],
                     directories=entry.directories,
                 )
@@ -899,6 +898,7 @@ model Capture:
         read = self.reader
         mut before = observed
         for attempt in range(READ_ATTEMPTS):
+            proved = self.clock.proves(before)
             if attempt > 0:
                 self.counters.retries += 1
             reading = begin_work()
@@ -919,7 +919,7 @@ model Capture:
                         if path.endswith(".incn"):
                             if let Ok(source) = content.decode("utf-8", "strict"):
                                 self.readings[path] = source_reading(source, digest, retain_comments=true)
-                        settled = after.settled_for_capture(self.settle)
+                        settled = proved and (before == after or self.clock.proves(after))
                         self.found[path] = CapturedInput(
                             path=path,
                             role=role,
