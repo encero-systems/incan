@@ -128,11 +128,11 @@ pub def test_an_export_hashes_a_settled_dependency_graph_once() -> Result[None, 
         sleep(Duration.from_millis(100))
     unit = GraphUnit(path=graph, root=Path("@std/provider"), package="provider")
     location = temporary.path().joinpath("observations.crumb")
-    mut first = load_ledger(location, SETTLE_SECONDS, "")
+    mut first = load_ledger(location, "")
     reference = dependency_reference(unit, first)?
     assert first.hashed == 1
     save_observations(first)
-    mut second = load_ledger(location, SETTLE_SECONDS, "")
+    mut second = load_ledger(location, "")
     assert dependency_reference(unit, second)?.to_json().unwrap() == reference.to_json().unwrap()
     assert second.hashed == 0
     return Ok(None)

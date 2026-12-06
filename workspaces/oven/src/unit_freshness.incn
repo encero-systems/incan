@@ -18,7 +18,7 @@ from home import unit_ledger
 from loaf_local_graph import unique
 from loaf_sources import unit_source_files
 from manifest_vocabulary import manifest_vocabulary
-from observation import Ledger, SETTLE_SECONDS, load_ledger, observe, trace
+from observation import Ledger, load_ledger, observe, trace
 from pub::incan_platform.trace import Operation
 from jec import begin, record as record_work
 from publication import place, publish
@@ -198,7 +198,7 @@ pub def unit_key_and_reach(
 
 def source_ledger(unit: UnitDescription) -> Ledger:
     """Open retained observations and prefer the inputs already read and hashed for this activation."""
-    mut project = load_ledger(unit_ledger(unit.project_root, ledger_name(unit)), SETTLE_SECONDS)
+    mut project = load_ledger(unit_ledger(unit.project_root, ledger_name(unit)))
     project.readings = unit.source_readings
     return project
 

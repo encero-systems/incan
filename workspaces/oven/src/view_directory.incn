@@ -12,7 +12,7 @@ from bakery_views import ViewSelection, observed_file_digest, read_view, remembe
 from files import make_directory, read_json
 from jec import begin as begin_work, record as record_work
 from json_fields import required_text
-from observation import file_metadata, observe
+from observation import PROVEN_STAMP_PREFIX, ObservationClock, file_metadata, observe
 from pub::incan_platform.error_text import io_result
 from pub::incan_platform.store.files import StoreError
 from pub::incan_platform.trace import Operation
@@ -127,13 +127,14 @@ def matched_view_stamp(source: Path, view: Path, digest: str) -> Option[str]:
         return None
     if original.device == copied.device and original.inode == copied.inode:
         return Some(copied.stamp())
-    settled = copied.settled_for_capture(0)
     stamp = copied.stamp()
-    if settled:
-        if let Ok(Some(known)) = observed_file_digest(view, stamp):
-            if known == digest:
-                return Some(stamp)
-            return None
+    proof = PROVEN_STAMP_PREFIX + stamp
+    if let Ok(Some(known)) = observed_file_digest(view, proof):
+        if known == digest:
+            return Some(stamp)
+        return None
+    mut clock = ObservationClock()
+    settled = clock.proves(copied)
     hashing = begin_work()
     content = match file_digest(view, "sha256"):
         Ok(found) => hexlify(found)
@@ -146,7 +147,7 @@ def matched_view_stamp(source: Path, view: Path, digest: str) -> Option[str]:
     if content != digest:
         return None
     if settled:
-        _ = remember_file_digest(view, stamp, digest)
+        _ = remember_file_digest(view, proof, digest)
     return Some(stamp)
 
 

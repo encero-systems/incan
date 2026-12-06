@@ -360,7 +360,8 @@ def prepare_captured_program(mut pending: BorrowedMut[Pending], console: str) ->
         return prepare_initial_program(pending, console)
     let captured: Borrowed[CapturedRequest] = pending.capture
     begin_compiler_observations({
-        item.path: FileDigest(metadata=item.metadata, digest=item.digest) for item in captured.epoch.inputs
+        item.path: FileDigest(metadata=item.metadata, digest=item.digest, settled=item.settled)
+        for item in captured.epoch.inputs
     })
     prepared = prepare_program(
         captured.epoch, pending.view, console, Some(captured.selected), pending.unit_options, pending.origin,

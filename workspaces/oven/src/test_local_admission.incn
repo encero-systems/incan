@@ -241,13 +241,13 @@ pub def test_the_archive_holds_what_the_build_routines_name() -> Result[None, st
     ]
     assert selected == expected, f"{selected}"
     # Each part's own routine names nothing the archive leaves out.
-    mut incan = load_ledger(Path(""), 0)
+    mut incan = load_ledger(Path(""))
     library_files = unit_source_files(root.joinpath("src/lib.incn").0, root.joinpath("src").0, root.0, [], incan)?
     mut named = [relative(root, path) for path in library_files]
     match rust_source_tree(root, ""):
         None => return Err("the Rust tree is not named")
         Some(tree) =>
-            mut crate_ledger = load_ledger(Path(""), 0, ".rs")
+            mut crate_ledger = load_ledger(Path(""), ".rs")
             named.extend([relative(root, path) for path in crate_ledger.sources(tree, true)?])
     named.extend(expanded("mixed", root.0, "csrc/*.c")?)
     for path in named:
