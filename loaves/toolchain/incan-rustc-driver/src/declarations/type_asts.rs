@@ -5,6 +5,9 @@ use super::{
     range_field_types, thin_vec, tuple_element_type, type_token_ty, zip_signature_ty,
 };
 
+/// Physical `std::iter::Iterator` trait that owns the `Item` projection for uninhabited values.
+const RUST_STD_ITER_ITERATOR_SYMBOL: &str = "Iterator";
+
 /// Retain the standard library's absolute carrier identity independently of source nominal spellings.
 pub(super) fn standard_path(segments: &[&str], span: Span) -> ast::Path {
     let mut path = ast::Path {
@@ -315,7 +318,7 @@ fn never_value_type(span: Span) -> ast::TyKind {
     })));
     carrier.segments.push(once_with);
 
-    let mut iterator = standard_path(&["iter", "Iterator"], span);
+    let mut iterator = standard_path(&["iter", RUST_STD_ITER_ITERATOR_SYMBOL], span);
     let projection = ast::QSelf {
         ty: crate::ast_build::path_ty(carrier, span),
         path_span: span,

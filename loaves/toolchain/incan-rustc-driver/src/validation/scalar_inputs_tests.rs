@@ -1,6 +1,7 @@
 //! Exact exclusive scalar parameter carriers preserve their checked referent and shape.
 
 use super::{Scalar, source_parameter_type, source_return_type};
+use incan_lang::lang::types::collections::{self, CollectionTypeId};
 
 /// Exclusive scalar parameters and returned reborrows preserve one supported scalar or reference value.
 #[test]
@@ -36,7 +37,10 @@ fn nested_tuple_signatures_retain_owned_frozen_carriers() {
         Scalar::U8,
         Scalar::FrozenBytes,
         Scalar::Tuple(vec![
-            Scalar::FrozenCollection("FrozenList".into(), vec![Scalar::Float]),
+            Scalar::FrozenCollection(
+                collections::as_str(CollectionTypeId::FrozenList).into(),
+                vec![Scalar::Float],
+            ),
             Scalar::Int,
         ]),
     ]);
