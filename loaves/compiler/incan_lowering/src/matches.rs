@@ -134,7 +134,11 @@ pub fn lower_enum_match(
             slot = dispatch_enum_arm(builder, &source, owner, &arm.pattern, selected, missed, span)?;
             builder.select(selected);
             builder.owned = owners.clone();
-            bind_enum_payload(builder, &source, slot, &arm.pattern, span)?;
+            if slot == -1 {
+                bind_structural_pattern(builder, &source, &arm.pattern, span)?;
+            } else {
+                bind_enum_payload(builder, &source, slot, &arm.pattern, span)?;
+            }
         }
         let arm_target = ArmTarget {
             target: &target,
@@ -290,8 +294,8 @@ fn finish_match(
 /// Branch to `selected` when an arm's pattern matches the scrutinee and to `rejected` otherwise; return the variant.
 ///
 /// A plain variant pattern tests its checked native variant. A pattern with a literal or nested payload, or an
-/// alternation, runs the full pattern tests in source order. A wildcard selects every value (-1), and an alternation
-/// names no single variant to bind (-2).
+/// alternation, runs the full pattern tests in source order. A wildcard or whole-value binding selects every value
+/// (-1), and an alternation names no single variant to bind (-2).
 fn dispatch_enum_arm(
     builder: &mut Builder,
     source: &Place,
@@ -859,7 +863,7 @@ pub fn bind_structural_pattern(
     Ok(())
 }
 
-/// The shared-reference carrier a binding takes to a matched scalar, text or model component; Unit when none.
+/// The shared-reference carrier a binding takes to a matched scalar, text, model or enum; Unit when none.
 fn borrowed_binding_type(ty: &PlanType) -> PlanType {
     if numeric_carrier(ty) || *ty == PlanType::Bool {
         return PlanType::ScalarRef(vec![ty.clone()]);
@@ -867,6 +871,7 @@ fn borrowed_binding_type(ty: &PlanType) -> PlanType {
     match ty {
         PlanType::String => PlanType::StringRef,
         PlanType::Model(index, name) => PlanType::ModelRef(*index, name.clone()),
+        PlanType::Enum(index, name) => PlanType::EnumRef(*index, name.clone()),
         _ => PlanType::Unit,
     }
 }

@@ -227,7 +227,6 @@ pub fn validate_binding(binding: &ArgumentBinding, count: usize) -> Result<(), S
 /// Resolve exact variant identities while allowing checked owner aliases; payload layout and ownership stay explicit.
 pub fn pattern_variant(declaration: &SourceEnumDeclaration, pattern: &Pattern) -> Result<i64, String> {
     match pattern {
-        Pattern::Wildcard => return Ok(-1),
         Pattern::Enum {
             canonical,
             variant: written,

@@ -123,8 +123,11 @@ pub fn pattern_tests(
     Ok(())
 }
 
-/// Select the variant a source enum, union, `Option` or `Result` pattern names; a wildcard names none (-1).
+/// Resolve the variant of a checked carrier pattern. A whole-value binding or wildcard selects every variant (-1).
 pub fn carrier_pattern_slot(builder: &Builder, owner: i64, pattern: &Pattern) -> Result<i64, String> {
+    if matches!(pattern, Pattern::Var(_) | Pattern::Wildcard) {
+        return Ok(-1);
+    }
     if owner < plan_index(builder.enums().len()) {
         return pattern_variant(&builder.enums()[table_position(owner)], pattern);
     }

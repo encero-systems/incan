@@ -93,12 +93,11 @@ pub(super) fn borrowed_pattern_bindings(pattern: &bir::Pattern, bindings: &mut V
     }
 }
 
-/// Bind a payload by reference when its arm only reads it (#1607), instead of copying it into an owned binding that
-/// the arm then drops. A binding qualifies when it takes a copy of a whole payload of an enum, `Option` or `Result`
-/// pattern at the arm's top, its type is text, a list or a model or enum, and its arm only reads it. The scrutinee must
-/// be a local or fields of one that the arm also only reads, so the payload stays in place until the arm ends. The
-/// binding's local becomes a reference to the payload's type and its fact a borrow; a call into a shared parameter then
-/// lends that reference. This runs on final signatures, so no callable's input changes.
+/// Lend read-only bindings of enum subjects and of enum, `Option` and `Result` payloads instead of copying them.
+///
+/// The scrutinee must be a local or fields of one that the arm only reads, so the matched value stays in place until
+/// the arm ends. The binding's local becomes a reference to that value and its fact a borrow. This runs on final
+/// signatures, so no callable's input changes.
 pub(super) fn retain_borrowed_payload_bindings(
     body: &mut bir::Body,
     signatures: &Signatures,
@@ -136,7 +135,7 @@ pub(super) fn retain_borrowed_payload_bindings(
             derived: false,
         };
         for arm in arms {
-            let bindings = copied_payload_bindings(&arm.pattern, &body.locals, &body.named_type_identities);
+            let bindings = lendable_arm_bindings(&arm.pattern, &body.locals, &body.named_type_identities);
             if !bindings.is_empty() && arm_only_reads(arm, &context(root)) {
                 lent.extend(bindings.into_iter().filter(|&local| {
                     arm_only_reads(arm, &context(local)) && !arm_formats_reference(arm, local, &body.locals)
@@ -155,7 +154,7 @@ pub(super) fn retain_borrowed_payload_bindings(
         } = &mut statement.kind
         {
             for arm in arms {
-                lend_payload_bindings(&mut arm.pattern, &lent);
+                lend_arm_bindings(&mut arm.pattern, &lent);
             }
         }
     });
@@ -174,25 +173,28 @@ fn field_scrutinee_root(scrutinee: &bir::Operand) -> Option<bir::LocalId> {
         .flatten()
 }
 
-/// The bindings of a top-level enum, `Option` or `Result` pattern that copy a whole lendable payload.
-fn copied_payload_bindings(
+/// Find top-level bindings that can borrow an enum subject or a whole lendable payload.
+fn lendable_arm_bindings(
     pattern: &bir::Pattern,
     locals: &[bir::LocalDecl],
     identities: &bir::SharedIdentities,
 ) -> Vec<bir::LocalId> {
-    let (bir::Pattern::Enum { fields, .. } | bir::Pattern::Result { fields, .. }) = pattern else {
-        return Vec::new();
-    };
-    fields
+    arm_binding_patterns(pattern)
         .iter()
         .filter_map(|field| match field {
             bir::Pattern::Var(binding)
-                if matches!(binding.fact, bir::OwnershipFact::Clone | bir::OwnershipFact::Borrow)
-                    && locals
-                        .get(binding.local.index())
-                        .is_some_and(|local| lendable_payload(&local.ty, identities)) =>
+                if matches!(binding.fact, bir::OwnershipFact::Clone | bir::OwnershipFact::Borrow) =>
             {
-                Some(binding.local)
+                let ty = &locals.get(binding.local.index())?.ty;
+                let lendable = if matches!(pattern, bir::Pattern::Var(_)) {
+                    matches!(ty, IncanType::Named(name) if identities.get(name).is_some_and(|identity| {
+                        identity.kind == SemanticSourceTargetKind::Enum
+                            && matches!(identity.origin, SymbolOrigin::Module(_) | SymbolOrigin::Package { .. })
+                    }))
+                } else {
+                    lendable_payload(ty, identities)
+                };
+                lendable.then_some(binding.local)
             }
             _ => None,
         })
@@ -220,10 +222,21 @@ pub(super) fn lendable_value(ty: &IncanType, identities: &bir::SharedIdentities)
     }
 }
 
-/// Rewrite the lent bindings of one arm's top-level payload pattern as borrows of their payload.
-fn lend_payload_bindings(pattern: &mut bir::Pattern, lent: &[bir::LocalId]) {
-    let (bir::Pattern::Enum { fields, .. } | bir::Pattern::Result { fields, .. }) = pattern else {
-        return;
+/// The checked pattern itself for a whole-value binding, or its immediate payload patterns.
+fn arm_binding_patterns(pattern: &bir::Pattern) -> &[bir::Pattern] {
+    match pattern {
+        bir::Pattern::Var(_) => std::slice::from_ref(pattern),
+        bir::Pattern::Enum { fields, .. } | bir::Pattern::Result { fields, .. } => fields,
+        _ => &[],
+    }
+}
+
+/// Rewrite the lent bindings of one arm as borrows of the same matched places.
+fn lend_arm_bindings(pattern: &mut bir::Pattern, lent: &[bir::LocalId]) {
+    let fields = match pattern {
+        bir::Pattern::Var(_) => std::slice::from_mut(pattern),
+        bir::Pattern::Enum { fields, .. } | bir::Pattern::Result { fields, .. } => fields.as_mut_slice(),
+        _ => return,
     };
     for field in fields {
         if let bir::Pattern::Var(binding) = field

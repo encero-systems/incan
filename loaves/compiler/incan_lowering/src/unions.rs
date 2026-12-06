@@ -602,10 +602,9 @@ pub fn carrier_injection(
     Ok(RvalueKind::Enum(*owner, slot, vec![operand]))
 }
 
-/// Dispatch checker-retained member patterns; subset, literal and binding fallback refinements stay refused.
+/// Resolve the exact member named by a checker-retained union pattern.
 pub fn union_pattern_slot(builder: &Builder, owner: i64, pattern: &Pattern) -> Result<i64, String> {
     match pattern {
-        Pattern::Wildcard => Ok(-1),
         Pattern::UnionMember { ty, fields } => {
             if fields.len() > 1 {
                 return Err("unsupported Body IR union payload pattern arity".into());
