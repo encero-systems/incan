@@ -1,5 +1,4 @@
 # behavior: A native array slice iterator can borrow a tuple containing exact-width values (#3408)
-# pending: A Rust slice iterator with a tuple element is refused after type checking (#3408)
 # expect-stdout:
 #   true
 
