@@ -137,7 +137,7 @@ pub enum StaticInitializer {
 /// canonical identity names and cannot initialize its own storage from this record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkedStaticAccessors {
-    /// Read a value from the declaring Loaf's storage.
+    /// Direct read path for scalar storage and callable replacements. Ordinary guarded cells use `with_ref`.
     pub load: String,
     /// Replace a value in the declaring Loaf's storage. Constants publish no store path.
     pub store: Option<String>,

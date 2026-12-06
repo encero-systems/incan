@@ -1,0 +1,24 @@
+# behavior: A move-only static can initialize and be observed without copying its payload
+# expect-stdout:
+#   initialized
+#   true
+#   [3]
+
+from rust::std::fs import File
+from pub::cells import OPENED, ITEMS
+
+def initialize() -> Option[File]:
+    """Record the declaration-order initialization of an unread static."""
+    println("initialized")
+    return None
+
+static UNUSED: Option[File] = initialize()
+
+def snapshot() -> list[int]:
+    """Read an independent list from the producer's guarded cell."""
+    return ITEMS
+
+pub def main() -> None:
+    """Observe the imported optional file and copy the imported list."""
+    println(OPENED.is_none())
+    println(snapshot())

@@ -82,9 +82,7 @@ pub(super) fn native_static_items(plan: &Plan, sources: &Sources<'_>) -> Result<
         .collect();
     for cell in &plan.statics {
         let span = sources.span(&cell.span)?;
-        items.extend(crate::statics::items(cell, span));
-        items.extend(crate::statics::callback_items(cell, &static_exports, span));
-        items.extend(crate::statics::method_items(plan, cell, span)?);
+        items.extend(crate::statics::cell_items(plan, cell, &static_exports, span)?);
     }
     items.extend(crate::statics::linked_method_items(plan, sources.span(&plan.span)?)?);
     Ok(items)

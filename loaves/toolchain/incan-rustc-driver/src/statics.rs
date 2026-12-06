@@ -75,6 +75,12 @@ fn result_outlives_guard(plan: &Plan, method: &Function, tcx: Option<TyCtxt<'_>>
         return true;
     }
     guard_owned_result(plan, &method.return_type, &mut BTreeSet::new(), tcx)
+        || (method
+            .parameters
+            .first()
+            .and_then(|receiver| incan_lowering::reference_contract(&receiver.ty).ok())
+            .is_some_and(|(carrier, mutable)| !mutable && carrier == method.return_type)
+            && native_result_is_owned(tcx, &method.return_type))
 }
 
 /// Require owned source layouts and defer opaque native ownership to the exact metadata type. Preflight has no
@@ -389,25 +395,40 @@ fn linked_method_forwarders(accessor: &str, method: &Function, span: Span) -> Re
     );
     Ok([adapter, wrapper])
 }
-/// Declare each selected guarded method once. Caller arguments are evaluated before this accessor acquires its guard;
-/// mutation, panic poisoning and guard release then follow the legacy StaticCell call shape.
-pub(crate) fn method_items(plan: &Plan, cell: &StaticCell, span: Span) -> Result<Vec<Box<ast::Item>>, PlanError> {
+/// Emit the cell and its selected operations. Only a snapshot call or export needs a whole-value clone.
+pub(crate) fn cell_items(
+    plan: &Plan,
+    cell: &StaticCell,
+    exports: &BTreeSet<&str>,
+    span: Span,
+) -> Result<Vec<Box<ast::Item>>, PlanError> {
+    let mut load = exports.contains(load_name(cell.slot).as_str());
     let names = plan
         .functions
         .iter()
         .flat_map(|function| &function.blocks)
         .filter_map(|block| match &block.terminator.kind {
             TerminatorKind::Call(callee, ..) => match &callee.kind {
+                CalleeKind::StaticLoad(slot) if *slot == cell.slot => {
+                    load = true;
+                    None
+                }
                 CalleeKind::StaticMethod(slot, name) if *slot == cell.slot => Some(name.as_str()),
                 _ => None,
             },
             _ => None,
         })
         .collect::<BTreeSet<_>>();
-    names
-        .into_iter()
-        .map(|name| guarded_method_item(cell.slot, method_target(plan, cell.slot, name)?, span))
-        .collect()
+    let mut items = storage_items(cell, load, span);
+    items.extend(callback_items(cell, exports, span));
+    for name in names {
+        items.push(guarded_method_item(
+            cell.slot,
+            method_target(plan, cell.slot, name)?,
+            span,
+        )?);
+    }
+    Ok(items)
 }
 
 /// Emit a normal Rust body that keeps the actual read/write guard alive throughout the selected planned method call.
@@ -598,8 +619,8 @@ fn completion_items(slot: i64, span: Span) -> Vec<Box<ast::Item>> {
     vec![storage, probe, complete]
 }
 
-/// Declare one computed static's storage and its accessors.
-pub fn items(cell: &StaticCell, span: Span) -> Vec<Box<ast::Item>> {
+/// Declare the storage and its initialization and replacement operations. Materialize a snapshot accessor on demand.
+fn storage_items(cell: &StaticCell, load: bool, span: Span) -> Vec<Box<ast::Item>> {
     let value_ty = || declarations::ty(&cell.ty, span);
     let lock_ty = || std_type(&["sync", "RwLock"], value_ty(), span);
     let storage = || path_expr(&[storage_name(cell.slot).as_str()], false, span);
@@ -653,21 +674,24 @@ pub fn items(cell: &StaticCell, span: Span) -> Vec<Box<ast::Item>> {
     );
 
     // ---- Read a snapshot, recovering a poisoned lock as legacy's StaticCell does ----
-    let guard = recover_lock(call(&["std", "sync", "RwLock", "read"], vec![lock()], span));
-    let current = expression(
-        ast::ExprKind::AddrOf(ast::BorrowKind::Ref, ast::Mutability::Not, deref(guard, span)),
-        span,
-    );
-    let load_item = function(
-        &load_name(cell.slot),
-        Vec::new(),
-        Some(value_ty()),
-        vec![tail(
-            call(&["std", "clone", RUST_CLONE_SYMBOL, "clone"], vec![current], span),
+    let mut items = vec![storage_item, cell_item];
+    if load {
+        let guard = recover_lock(call(&["std", "sync", "RwLock", "read"], vec![lock()], span));
+        let current = expression(
+            ast::ExprKind::AddrOf(ast::BorrowKind::Ref, ast::Mutability::Not, deref(guard, span)),
             span,
-        )],
-        span,
-    );
+        );
+        items.push(function(
+            &load_name(cell.slot),
+            Vec::new(),
+            Some(value_ty()),
+            vec![tail(
+                call(&["std", "clone", RUST_CLONE_SYMBOL, "clone"], vec![current], span),
+                span,
+            )],
+            span,
+        ));
+    }
 
     // ---- Replace the current value with the same lock recovery ----
     let guard = recover_lock(call(&["std", "sync", "RwLock", "write"], vec![lock()], span));
@@ -694,7 +718,7 @@ pub fn items(cell: &StaticCell, span: Span) -> Vec<Box<ast::Item>> {
     );
     let force_item = function(&force_name(cell.slot), Vec::new(), None, vec![semi(forced, span)], span);
 
-    let mut items = vec![storage_item, cell_item, load_item, store_item, force_item];
+    items.extend([store_item, force_item]);
     if cell.module_completion {
         items.extend(completion_items(cell.slot, span));
     }
