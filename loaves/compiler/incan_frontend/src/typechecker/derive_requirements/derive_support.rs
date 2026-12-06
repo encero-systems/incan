@@ -229,8 +229,8 @@ impl TypeChecker {
     ///
     /// A `list` is a `Vec`, a `set` a `HashSet` and a `dict` a `HashMap`: none is `Copy`, each has an empty `Default`,
     /// and the hashed ones are neither ordered nor hashable. `Option`, `Result` and tuples follow their type arguments,
-    /// except that only `Option` has a `Default`. A generator's erased iterator has neither `Clone` nor `Debug`.
-    /// The frozen collections are baked slices that record `Clone`, `Debug`, `PartialEq` and `Eq` only.
+    /// except that only `Option` has a `Default`. A generator's erased iterator lacks `Clone`, `Debug`, `Eq` and
+    /// `Hash`. The frozen collections are baked slices that record `Clone`, `Debug`, `PartialEq` and `Eq` only.
     pub(super) fn collection_derive_support(
         &self,
         ty: &ResolvedType,
@@ -244,7 +244,7 @@ impl TypeChecker {
             |checker: &Self, visiting: &mut Vec<String>| checker.all_derive_support(args, derive, assumed, visiting);
         match collection {
             CollectionTypeId::Generator => match derive {
-                DeriveId::Clone | DeriveId::Debug => DeriveSupport::Missing(ty.clone()),
+                DeriveId::Clone | DeriveId::Debug | DeriveId::Eq | DeriveId::Hash => DeriveSupport::Missing(ty.clone()),
                 _ => DeriveSupport::Unknown,
             },
             CollectionTypeId::List => match derive {

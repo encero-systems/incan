@@ -1,10 +1,14 @@
 //! Automatic-derive member refusals, hashable collection keys and type arguments, and literal argument bindings.
 
+use std::borrow::Cow;
+
 use super::{
     CallArg, CallableParam, CanonicalSymbolId, CollectionTypeId, CompileError, DeriveId, DeriveSupport, DerivedMember,
     DictEntry, Expr, HashMap, HashRemedy, HashedCollectionRole, ListEntry, ParamKind, ResolvedType, Span, Spanned,
     SurfaceTypeId, SymbolKind, Type, TypeBoundInfo, TypeChecker, TypeInfo, collection_type_id, derives, errors,
 };
+use crate::symbols::UNION_TYPE_NAME;
+use incan_lang::interop::RustCollectionFamily;
 
 impl TypeChecker {
     // ========================================================================
@@ -81,58 +85,123 @@ impl TypeChecker {
 
     /// Refuse the set element and dict key types an annotation names that lack `Eq` or `Hash` (#1758).
     ///
-    /// The annotation and its resolved type are walked together so each refusal points at the element or key type as
-    /// written; the interop `HashMap[K, V]` keys like a dict. A spelling that no longer lines up with its resolved type
-    /// (a type alias) is not descended into: the alias's own declaration is where its target is checked.
+    /// Written children retain their spans even if resolution erases their structure, as it does for native
+    /// applications and normalized unions. Borrow an aligned resolved child when available and resolve only the
+    /// member being checked when its semantic type was erased.
     pub(in crate::typechecker) fn refuse_unhashable_collection_keys(
         &mut self,
         annotation: &Spanned<Type>,
-        resolved: &ResolvedType,
+        resolved: Option<&ResolvedType>,
     ) {
         match (&annotation.node, resolved) {
-            (Type::Generic(_, args), ResolvedType::Generic(name, resolved_args))
-                if args.len() == resolved_args.len() =>
-            {
-                let role = match collection_type_id(name) {
-                    Some(CollectionTypeId::Set) => Some(HashedCollectionRole::SetElement),
-                    Some(CollectionTypeId::Dict) => Some(HashedCollectionRole::DictKey),
-                    _ if self.surface_type_named(name) == Some(SurfaceTypeId::HashMap) => {
-                        Some(HashedCollectionRole::DictKey)
-                    }
-                    _ => None,
-                };
-                if let (Some(role), Some(key), Some(key_ty)) = (role, args.first(), resolved_args.first()) {
-                    self.refuse_unhashable_collection_member(role, key_ty, key.span);
-                }
-                for (arg, resolved_arg) in args.iter().zip(resolved_args) {
-                    self.refuse_unhashable_collection_keys(arg, resolved_arg);
-                }
-            }
-            (Type::Generic(_, args), ResolvedType::FrozenList(element) | ResolvedType::FrozenSet(element)) => {
+            (
+                Type::Generic(_, args),
+                Some(
+                    ResolvedType::FrozenList(element)
+                    | ResolvedType::FrozenSet(element)
+                    | ResolvedType::TypeToken(element),
+                ),
+            ) => {
                 if let [arg] = args.as_slice() {
-                    self.refuse_unhashable_collection_keys(arg, element);
+                    self.refuse_unhashable_collection_keys(arg, Some(element));
                 }
             }
-            (Type::Generic(_, args), ResolvedType::FrozenDict(key, value)) => {
+            (Type::Generic(_, args), Some(ResolvedType::FrozenDict(key, value))) => {
                 if let [key_arg, value_arg] = args.as_slice() {
-                    self.refuse_unhashable_collection_keys(key_arg, key);
-                    self.refuse_unhashable_collection_keys(value_arg, value);
+                    self.refuse_unhashable_collection_keys(key_arg, Some(key));
+                    self.refuse_unhashable_collection_keys(value_arg, Some(value));
                 }
             }
-            (Type::Tuple(items), ResolvedType::Tuple(resolved_items)) if items.len() == resolved_items.len() => {
-                for (item, resolved_item) in items.iter().zip(resolved_items) {
-                    self.refuse_unhashable_collection_keys(item, resolved_item);
+            (Type::Generic(_, args) | Type::DottedGeneric(_, args), _) => {
+                self.refuse_unhashable_generic_arguments(&annotation.node, args, resolved);
+            }
+            (Type::Tuple(items), _) => {
+                let resolved_items = match resolved {
+                    Some(ResolvedType::Tuple(items)) => items.as_slice(),
+                    _ => &[],
+                };
+                for (index, item) in items.iter().enumerate() {
+                    self.refuse_unhashable_collection_keys(item, resolved_items.get(index));
                 }
             }
-            (Type::Function(params, ret), ResolvedType::Function(resolved_params, resolved_ret))
-                if params.len() == resolved_params.len() =>
-            {
-                for (param, resolved_param) in params.iter().zip(resolved_params) {
-                    self.refuse_unhashable_collection_keys(param, &resolved_param.ty);
+            (Type::Function(params, ret), _) => {
+                let (resolved_params, resolved_ret) = match resolved {
+                    Some(ResolvedType::Function(params, ret)) => (params.as_slice(), Some(ret.as_ref())),
+                    _ => (&[][..], None),
+                };
+                for (index, param) in params.iter().enumerate() {
+                    self.refuse_unhashable_collection_keys(param, resolved_params.get(index).map(|param| &param.ty));
                 }
                 self.refuse_unhashable_collection_keys(ret, resolved_ret);
             }
+            (Type::Ref(inner), Some(ResolvedType::Ref(item)))
+            | (Type::RefMut(inner), Some(ResolvedType::RefMut(item))) => {
+                self.refuse_unhashable_collection_keys(inner, Some(item));
+            }
+            (Type::Ref(inner) | Type::RefMut(inner), _) => self.refuse_unhashable_collection_keys(inner, None),
+            (Type::MutParam(inner), _) => self.refuse_unhashable_collection_keys(inner, resolved),
             _ => {}
+        }
+    }
+
+    /// Check a written generic application's key and then its independently written arguments.
+    ///
+    /// A normalized union can reorder or discard arms, and an opaque native application stores its arguments as
+    /// Rust text. Neither representation supplies positional semantic arguments for this traversal.
+    fn refuse_unhashable_generic_arguments(
+        &mut self,
+        written: &Type,
+        args: &[Spanned<Type>],
+        resolved: Option<&ResolvedType>,
+    ) {
+        let name = match written {
+            Type::Generic(name, _) => Some(name.as_str()),
+            _ => None,
+        };
+        let resolved_args = match resolved {
+            Some(ResolvedType::Generic(head, resolved_args))
+                if name != Some(UNION_TYPE_NAME) && head != UNION_TYPE_NAME && args.len() == resolved_args.len() =>
+            {
+                resolved_args.as_slice()
+            }
+            _ => &[],
+        };
+        let aligned = (args.len() == resolved_args.len()).then_some(resolved).flatten();
+        if let (Some(key), Some(role)) = (args.first(), self.written_hashed_collection_role(name, aligned)) {
+            let key_type = match resolved_args.first() {
+                Some(key_type) => Cow::Borrowed(key_type),
+                None => Cow::Owned(self.resolve_known_annotation(&key.node)),
+            };
+            self.refuse_unhashable_collection_member(role, &key_type, key.span);
+        }
+        for (index, arg) in args.iter().enumerate() {
+            self.refuse_unhashable_collection_keys(arg, resolved_args.get(index));
+        }
+    }
+
+    /// Classify source collection constructors and imported Rust hash maps by their resolved identity.
+    fn written_hashed_collection_role(
+        &self,
+        written: Option<&str>,
+        resolved: Option<&ResolvedType>,
+    ) -> Option<HashedCollectionRole> {
+        if let Some(name) = written
+            && let Some(symbol) = self.lookup_symbol(name)
+            && let SymbolKind::RustItem(info) = &symbol.kind
+        {
+            return (RustCollectionFamily::for_canonical_path(Self::normalize_rust_namespace_path(&info.path))
+                == Some(RustCollectionFamily::HashMap))
+            .then_some(HashedCollectionRole::DictKey);
+        }
+        let name = match resolved {
+            Some(ResolvedType::Generic(name, _)) => name,
+            _ => written?,
+        };
+        match collection_type_id(name) {
+            Some(CollectionTypeId::Set) => Some(HashedCollectionRole::SetElement),
+            Some(CollectionTypeId::Dict) => Some(HashedCollectionRole::DictKey),
+            _ if self.surface_type_named(name) == Some(SurfaceTypeId::HashMap) => Some(HashedCollectionRole::DictKey),
+            _ => None,
         }
     }
 
