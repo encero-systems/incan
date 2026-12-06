@@ -7,6 +7,7 @@ from registry_checksums import checked_offer_document, checksummed_closure, is_s
 from release_helpers import manifest_string, optional_string, read_json
 from release_support import digest, write_json
 from check_support import io_result, json_result, required_items
+from registry_pin_transition import RegistryPinTransition
 from registry_supply import qualify_registry_modes
 
 pub const ARCHIVE_REGISTRY_GENERATION: str = "registry-archive-writer"
@@ -50,12 +51,14 @@ pub def prepare_registry_generation(
     pins: JsonValue,
     offers: Option[list[RegistryOffer]] = None,
     modes: Option[Dict[str, set[str]]] = None,
-    retired_entries: Option[set[str]] = None,
+    transition: Option[RegistryPinTransition] = None,
 ) -> Result[PreparedRegistryGeneration, str]:
     """Stage a full checked generation before the release names it in its toolchain manifest."""
     if len(producers) == 0:
         return Err("a registry generation requires at least one publisher result")
-    retired = retired_entries.unwrap_or(set())
+    retired: set[str] = match transition:
+        Some(planned) => set(list(planned.entries.keys()))
+        None => set()
     manifest = toolchain.joinpath("toolchain.json")
     manifest_digest = digest(manifest)?
     current = read_json(manifest)?
@@ -101,8 +104,13 @@ pub def prepare_registry_generation(
         closure = checked_offer_document(closure, declared, producers[0].target)?
     if len(retired) != 0 or offers is not None:
         closure = checksummed_closure(closure, pins)?
-    selection = merge_registry_selection(registry_selection(toolchain, current)?, prior_entries, additions, retired)?
     issued_entries = issued_entry_receipts(additions)?
+    replacements: Option[Dict[str, str]] = match transition:
+        Some(planned) => Some(planned.replacements(issued_entries)?)
+        None => None
+    selection = merge_registry_selection(
+        registry_selection(toolchain, current)?, prior_entries, additions, replacements,
+    )?
 
     # The combined documents and both entry sets are checked before creating a new registry namespace.
     if digest(manifest)? != manifest_digest:
@@ -240,19 +248,30 @@ def require_same_entry(prior: RegistryEntry, current: RegistryEntry) -> Result[N
 
 
 def merge_registry_selection(
-    prior: JsonValue, old_entries: Dict[str, RegistryEntry], new_entries: Dict[str, RegistryEntry], retired: set[str],
+    prior: JsonValue, old_entries: Dict[str, RegistryEntry], new_entries: Dict[str, RegistryEntry],
+    replacements: Option[Dict[str, str]],
 ) -> Result[JsonValue, str]:
-    """Carry original producer rows and replace only the bindings compiled by these publisher commands."""
+    """Keep the stage's preferences through a pin transition and enroll all products of a new supply."""
     if manifest_string(prior, "schema")? != CLOSURE_SCHEMA:
         return Err("the admitted seed registry selects an unexpected producer schema")
     mut selected: list[JsonValue] = []
+    mut preferred: set[str] = match replacements:
+        Some(_) => set()
+        None => set(list(new_entries.keys()))
     for row in closure_rows(prior, "units")?:
         entry = manifest_string(row, "entry")?
         if entry not in old_entries:
             return Err(f"the admitted seed registry selects absent entry {entry}")
-        if entry not in retired and not replaces_binding(old_entries[entry].row, new_entries)?:
-            selected.append(row)
-    for entry in sorted([entry for entry in new_entries.keys()]):
+        match replacements:
+            Some(transition) =>
+                if entry in transition:
+                    preferred.add(transition[entry])
+                else:
+                    selected.append(row)
+            None =>
+                if not replaces_binding(old_entries[entry].row, new_entries)?:
+                    selected.append(row)
+    for entry in sorted(list(preferred)):
         domain = manifest_string(new_entries[entry].row, "domain")?
         selected.append(JsonValue.object({"entry": JsonValue.string(entry), "domain": JsonValue.string(domain)}))
     mut fields = json_result(prior.expect_object())?

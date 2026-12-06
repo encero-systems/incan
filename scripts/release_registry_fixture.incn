@@ -44,7 +44,7 @@ pub def assert_stage_registry_pin_transition(root: Path) -> Result[None, str]:
     old_debug = registry_rows("debug", OLD_ARCHIVE, "stage", reused_entry)?
     old_release = registry_rows("release", OLD_ARCHIVE, "stage", reused_entry)?
     stage_rows = old_debug + old_release + [unchanged]
-    write_registry(registry, stage_rows, "release")?
+    write_registry(registry, stage_rows, "release", selected_units=Some(old_release + [unchanged]))?
     stage_closure = registry.joinpath("closure.json")
     stage_bytes = read(stage_closure)?
     stage_selection = registry.joinpath("selected.json")
@@ -71,7 +71,8 @@ pub def assert_stage_registry_pin_transition(root: Path) -> Result[None, str]:
 
     # 3. Exercise the same registry-generation selector used by the release publisher.
     mut producers: list[RegistryProducerSelection] = []
-    mut expected = [reused_entry]
+    mut expected_closure = [reused_entry]
+    mut expected_selection = [reused_entry]
     for profile in ["debug", "release"]:
         carriers = refresh_carriers(transition.roots, profile)?
         assert len(carriers) == 1
@@ -81,18 +82,20 @@ pub def assert_stage_registry_pin_transition(root: Path) -> Result[None, str]:
         output = root.joinpath(profile)
         rows = registry_rows(profile, NEW_ARCHIVE, "candidate", reused_entry)?
         write_registry(output, rows, profile)?
-        expected.extend([required_text(row, "entry")? for row in rows])
+        entries = [required_text(row, "entry")? for row in rows]
+        expected_closure.extend(entries)
+        if profile == "release":
+            expected_selection.extend(entries)
         producers.append(RegistryProducerSelection(
             closure=output.joinpath("closure.json"), lock_sha256=[UPSTREAM[7:]],
             compiler="fixture", rustc="fixture", target=TARGET, profile=profile,
         ))
     generation = "candidate-registry"
     prepared = prepare_registry_generation(
-        candidate, generation, producers, candidate_pins, retired_entries=Some(set(list(transition.entries.keys()))),
+        candidate, generation, producers, candidate_pins, transition=Some(transition),
     )?
-    transition.require_replacements(prepared.issued_entries)?
     select_registry_generation(candidate, generation, prepared)?
-    for document in ["closure.json", "selected.json"]:
+    for document, expected in [("closure.json", expected_closure), ("selected.json", expected_selection)]:
         selected = read_json(candidate.joinpath(generation).joinpath(document))?
         entries = [required_text(row, "entry")? for row in required_items(selected, "units")?]
         assert sorted(entries) == sorted(expected), document
@@ -175,10 +178,11 @@ def registry_policy(archive: str) -> JsonValue:
     })
 
 
-def write_registry(root: Path, units: list[JsonValue], profile: str) -> Result[None, str]:
+def write_registry(
+    root: Path, units: list[JsonValue], profile: str, selected_units: Option[list[JsonValue]] = None,
+) -> Result[None, str]:
     """Place portable fixture payloads, the compiled result and its exact selection."""
     mut externs: Dict[str, JsonValue] = {}
-    mut selected: list[JsonValue] = []
     for unit in units:
         entry = required_text(unit, "entry")?
         location = required_text(unit, "artifact")?
@@ -188,7 +192,10 @@ def write_registry(root: Path, units: list[JsonValue], profile: str) -> Result[N
         externs[entry] = JsonValue.object({
             "path": JsonValue.string(location), "payload_digest": JsonValue.string(digest(artifact)?),
         })
-        selected.append(JsonValue.object({"entry": JsonValue.string(entry), "domain": JsonValue.string("target")}))
+    selected = [
+        JsonValue.object({"entry": JsonValue.string(required_text(unit, "entry")?), "domain": JsonValue.string("target")})
+        for unit in selected_units.unwrap_or(units)
+    ]
     schema = JsonValue.string(SCHEMA)
     selection = JsonValue.object({"schema": schema, "units": JsonValue.array(selected)})
     write_json(root.joinpath("selected.json"), selection)?

@@ -16,20 +16,26 @@ pub model RegistryPinTransition:
         """Whether the candidate needs a new registry generation before compiling."""
         return len(self.entries) != 0
 
-    pub def require_replacements(self, published: list[JsonValue]) -> Result[None, str]:
-        """Require issued replacements of every affected version, domain, target, profile and feature set."""
-        mut bindings: set[str] = set()
+    pub def replacements(self, published: list[JsonValue]) -> Result[Dict[str, str], str]:
+        """Map every retired entry to its unique issued replacement with the same compilation demand."""
+        mut bindings: Dict[str, list[str]] = {}
         for row in published:
             if required_text(row, "registry")? != "":
-                bindings.add(binding(row)?)
+                key = binding(row)?
+                if key not in bindings:
+                    bindings[key] = []
+                bindings[key].append(required_text(row, "entry")?)
+        mut replacements: Dict[str, str] = {}
         for entry in sorted(list(self.entries.keys())):
             row = self.entries[entry]
-            if binding(row)? not in bindings:
+            matches = bindings.get(binding(row)?, [])
+            if len(matches) != 1:
                 loaf = required_text(row, "loaf")?
                 version = required_text(row, "version")?
                 profile = required_text(row, "profile")?
-                return Err(f"the candidate publisher did not replace {loaf} {version} ({profile}, {entry})")
-        return Ok(None)
+                return Err(f"expected one replacement for {loaf} {version} ({profile}, {entry}), found {len(matches)}")
+            replacements[entry] = matches[0]
+        return Ok(replacements)
 
 
 pub def prepare_registry_transition(

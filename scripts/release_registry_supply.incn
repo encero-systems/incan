@@ -105,8 +105,7 @@ pub def refresh_registry_pins(
     # 2. The selected closure and producer choices lose the old rows together.
     toolchain = context.toolchain_directory()
     retired = set(list(transition.entries.keys()))
-    prepared = prepare_registry_generation(toolchain, REFRESH, producers, supply.pins, retired_entries=Some(retired))?
-    transition.require_replacements(prepared.issued_entries)?
+    prepared = prepare_registry_generation(toolchain, REFRESH, producers, supply.pins, transition=Some(transition))?
     select_registry_generation(toolchain, REFRESH, prepared)?
     write_json(context.evidence.joinpath(f"{REFRESH}.json"), JsonValue.object({
         "target": JsonValue.string(target),
