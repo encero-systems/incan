@@ -2,11 +2,11 @@
 //!
 //! A declared callable's immutable `list[T]` parameter is lent as the slice `&[T]`, the most efficient shared form:
 //! a caller lends a slice of the list it holds, and a native caller needs no vector to call it. Reads that have a
-//! slice route read the view in place: length, indexing, iteration, membership, `count` and `index`, equality, `join`
-//! and lending it on to another slice input. An owned use copies the view into a fresh vector at that operation, as an
-//! owned use of a lent vector copied it before. Any other list construct reads an owned copy taken at that construct
-//! ([`slice_snapshot`]). Callable values keep their vector inputs; a function item reaches one through a forwarder
-//! that lends each vector's slice view ([`vector_input_item`]).
+//! slice route read the view in place: length, indexing, slicing, iteration, membership, `count` and `index`, equality,
+//! `join` and lending it on to another slice input. An owned use copies the view into a fresh vector at that operation,
+//! as an owned use of a lent vector copied it before. Any other list construct reads an owned copy taken at that
+//! construct ([`slice_snapshot`]). Callable values keep their vector inputs; a function item reaches one through a
+//! forwarder that lends each vector's slice view ([`vector_input_item`]).
 
 use incan_lang::lang::surface::list_methods::ListMethodId;
 use incan_mir_plan_native::{
