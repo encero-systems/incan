@@ -252,7 +252,7 @@ impl TypeChecker {
     /// Resolve an annotation whose outer ownership mode, when `defer` selects it, is checked by its declaration's
     /// contract instead of being refused here. With `carried`, the mode of one `Result` or `Option` payload, or of one
     /// tuple element, is deferred the same way, for a view carried in the result. Other nested modes are always
-    /// refused.
+    /// refused. In the checking pass, collection key requirements are validated at their written type spans.
     pub(super) fn resolve_type_checked_deferring(
         &mut self,
         ty: &Spanned<Type>,
@@ -328,7 +328,7 @@ impl TypeChecker {
         let resolved = self.expand_type_aliases(resolved);
         // Only the checking pass sees every declaration's derives; collection may resolve a name declared further on.
         if self.validate_source_type_names {
-            self.refuse_unhashable_collection_keys(ty, &resolved);
+            self.refuse_unhashable_collection_keys(ty, Some(&resolved));
         }
         resolved
     }
