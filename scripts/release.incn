@@ -6,6 +6,7 @@ from std.environ import args, get_or
 from std.fs import Path
 from std.json import JsonValue
 from pub::incan_platform.directory_retention import remove_retained_runtime_receipt, write_retained_runtime_receipt
+from pub::incan_platform.file_limits import raise_open_file_limit
 from pub::incan_platform.toolchain_location import TOOLCHAINS
 from check_support import (
     io_result,
@@ -189,7 +190,9 @@ pub def release(options: ReleaseOptions) -> Result[Path, str]:
 
 
 def qualify(run: ReleaseRun) -> Result[Path, str]:
-    """Run the phases `release` names, each announced by its running receipt before its work starts."""
+    """Set the inherited descriptor capacity for release children, then run each announced release phase."""
+    # Packing holds leases on the compiler-record payloads until the sealed set commits.
+    raise_open_file_limit().map_err((error) => f"cannot raise the release open-file limit: {error}")?
     adopted = run.options.verified_bundle != ""
 
     # 1. A release builds a full committed tree while its orchestration remains this compiled Incan program.
