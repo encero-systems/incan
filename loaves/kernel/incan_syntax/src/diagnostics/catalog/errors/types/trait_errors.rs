@@ -860,6 +860,17 @@ pub fn static_value_cannot_be_copied(value_type: &str, span: Span) -> CompileErr
     .with_hint("Inspect the value in the static, or return, bind or pass a copyable part of it")
 }
 
+/// Report a type whose storage cannot be shared by the module's threads.
+pub fn static_type_cannot_be_shared(component: &str, span: Span) -> CompileError {
+    CompileError::type_error(
+        format!("A static is shared by every thread. `{component}` cannot be shared between threads"),
+        span,
+    )
+    .with_stable_code("INCAN-T0141")
+    .with_primary_label("this type cannot live in shared static storage")
+    .with_hint("Keep the value local to a function and store only thread-safe data in the static")
+}
+
 // -- Validate derive ---------------------------------------------------------
 
 /// Report a `@derive(Validate)` type that defines no `validate(self) -> Result[Self, E]` hook.
