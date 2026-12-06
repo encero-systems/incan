@@ -81,3 +81,53 @@ fn owns(class: &CanonicalSymbolId, member: &CanonicalSymbolId) -> bool {
         && class.declaration_span.start <= member.declaration_span.start
         && member.declaration_span.end <= class.declaration_span.end
 }
+
+/// Find a retained call that supplies the declaring receiver to a concrete parent parameter. Read the actual
+/// checked argument binding, excluding the method's dispatch receiver, and leave the signature in its own frame.
+pub fn retained_receiver_argument_call<E>(
+    body: &incan_semantics_core::body_ir::Body,
+    mut requires_owner: impl FnMut(&CanonicalSymbolId, usize) -> Result<bool, E>,
+) -> Result<Option<incan_semantics_core::HirSourceSpan>, E> {
+    use incan_semantics_core::body_ir::{CallableTarget, Callee, LocalOrigin, Operand, StatementKind};
+
+    let Some(receiver) = body
+        .locals
+        .first()
+        .filter(|local| matches!(local.origin, LocalOrigin::Receiver { .. }))
+    else {
+        return Ok(None);
+    };
+    let mut result = Ok(None);
+    super::shared_reads::walk(&body.block.stmts, &mut |statement| {
+        if !matches!(result, Ok(None)) {
+            return;
+        }
+        let StatementKind::Call { callee, args, .. } = &statement.kind else {
+            return;
+        };
+        let (target, binding, offset) = match callee {
+            Callee::Function(CallableTarget::Named(target)) => (&target.canonical, &target.binding, 0),
+            Callee::Method(target) => (&target.canonical, &target.binding, 1),
+            _ => return,
+        };
+        let (Some(target), Some(slots)) = (target, binding.slot_arguments()) else {
+            return;
+        };
+        for (argument, binding) in args.iter().skip(offset).zip(slots) {
+            let Some(Operand::Place(read)) = argument.as_one() else {
+                continue;
+            };
+            if read.place.local_id() != Some(receiver.id) || !read.place.projection.is_empty() {
+                continue;
+            }
+            match requires_owner(target, binding.slot + offset) {
+                Ok(false) => {}
+                found => {
+                    result = found.map(|_| Some(statement.span));
+                    break;
+                }
+            }
+        }
+    });
+    result
+}

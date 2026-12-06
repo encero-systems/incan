@@ -73,17 +73,27 @@ pub(super) fn checked_attempt(
     let mut requested = required_loaf_identities(&modules, &analysis, package_identity)?;
     let checked_local = checked_local_identities(manifest.as_ref());
     let (runtime_callable_bindings, runtime_binding_scopes) = runtime_declarations(&session, manifest.as_ref())?;
-    let inherited = incan_driver::body_ir::required_loaf_inheritance(&modules, &analysis, package_identity);
-    requested.extend(inherited.iter().cloned());
+    let inheritance = analysis
+        .receiver_selection(&modules, package_identity)
+        .map_err(|failure| request.receipt.diagnostic(failure))?;
+    requested.extend(inheritance.parents().iter().cloned());
     let resolved = incan_frontend::executable_resolution::resolve_loaf_declarations_for_inheritance(
         session.loaves(),
         &requested,
-        &inherited,
+        inheritance.parents(),
         &checked_local,
         &Default::default(),
     )
     .map_err(incan_driver::body_ir::BodyIrError::LoafDeclaration)
     .map_err(|error| super::executable_diagnostics::checked_requirement(error, &modules, &analysis, &[], entry))?;
+    analysis
+        .validate_receiver_inheritance(
+            &inheritance,
+            &modules,
+            &resolved.modules,
+            library.then_some(package_identity),
+        )
+        .map_err(|failure| request.receipt.diagnostic(failure))?;
     drop(body_ir_inputs_invocation);
 
     let mut program = ProgramBodies::reaching(resolved, unit, entry);

@@ -26,6 +26,8 @@ pub struct RelatedSpan {
 pub struct RelatedDeclaration {
     /// Canonical identity carrying the declaration origin and provider-local source span.
     pub identity: CanonicalSymbolId,
+    /// A more specific source site inside the declaring file, when the annotation is about a use.
+    pub site_span: Option<Span>,
     /// Compiler-owned explanation of why this declaration is related.
     pub label: String,
 }
@@ -151,6 +153,24 @@ impl CompileError {
             .related_declarations
             .push(RelatedDeclaration {
                 identity,
+                site_span: None,
+                label: label.into(),
+            });
+        self
+    }
+
+    /// Attach a checked site in the file that owns the supplied declaration without changing its identity.
+    pub fn with_related_declaration_at(
+        mut self,
+        identity: CanonicalSymbolId,
+        site_span: Span,
+        label: impl Into<String>,
+    ) -> Self {
+        self.structured_details_mut()
+            .related_declarations
+            .push(RelatedDeclaration {
+                identity,
+                site_span: Some(site_span),
                 label: label.into(),
             });
         self
@@ -516,7 +536,7 @@ fn format_error_at_sources<'a>(
                 related_file,
                 related_source,
                 &mut [SourceAnnotation {
-                    span: related.identity.declaration_span,
+                    span: related.site_span.unwrap_or(related.identity.declaration_span),
                     label: Some(&related.label),
                     style: SourceAnnotationStyle::Related,
                 }],
@@ -558,11 +578,12 @@ fn format_error_at_sources<'a>(
         ));
     }
     for related in unresolved {
-        out.push_str(&format!(
-            "  {cyan}= note:{reset} {} ({})\n",
-            related.label,
-            display_origin(&related.identity.origin),
-        ));
+        let origin = display_origin(&related.identity.origin);
+        let location = match related.site_span {
+            Some(span) => format!("{origin}, bytes {}..{}", span.start, span.end),
+            None => origin,
+        };
+        out.push_str(&format!("  {cyan}= note:{reset} {} ({location})\n", related.label));
     }
     for hint in error.hints() {
         out.push_str(&format!(

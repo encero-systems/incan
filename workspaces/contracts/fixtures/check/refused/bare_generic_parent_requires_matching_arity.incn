@@ -1,0 +1,12 @@
+# behavior: A bare generic parent requires as many parameters as its child declares (#4022)
+# expect-diagnostic: INCAN-T0001
+
+class Parent[T]:
+    pub value: T
+
+class Concrete extends Parent:
+    pub marker: int
+
+class TooMany[A, B] extends Parent:
+    pub first: A
+    pub second: B

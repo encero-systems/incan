@@ -326,6 +326,19 @@ fn lay_out_instance(
             collect_nominal_type(constructors, module, field, instances, &lineage)?;
         }
     }
+    if let Some(inheritance) = &declaration.class_inheritance
+        && let Some(parent) = module
+            .nominal_declarations
+            .iter()
+            .find(|parent| parent.canonical == inheritance.parent && !parent.type_parameters.is_empty())
+    {
+        // Defaults and partial presets remain in the declaring layout at the child's checked argument list.
+        let parent_type = IncanType::Generic {
+            base: parent.template_carrier_name(),
+            args: instance.arguments.clone(),
+        };
+        collect_nominal_type(constructors, module, &parent_type, instances, &lineage)?;
+    }
     Ok(owner_bodies(module, templates, &instance))
 }
 
@@ -738,8 +751,17 @@ fn admitted_owner(declaration: &NominalDeclaration) -> bool {
 
 /// Close receiver and field-dependent frame types while leaving the method's own parameters open for scheduling.
 pub fn close_owner_body(body: &Body, instance: &NominalInstance) -> Result<Body, String> {
-    let mut names = instance.declaration.type_parameters.clone();
-    let mut arguments = instance.arguments.clone();
+    close_owner_body_at(body, &instance.declaration.type_parameters, &instance.arguments)
+}
+
+/// Close the declaring owner's binders before a selected frame runs on a specialized receiver.
+pub(crate) fn close_owner_body_at(
+    body: &Body,
+    parameters: &[String],
+    type_arguments: &[IncanType],
+) -> Result<Body, String> {
+    let mut names = parameters.to_vec();
+    let mut arguments = type_arguments.to_vec();
     for name in &body.type_parameters {
         if names.contains(name) {
             return Err(format!(
@@ -750,11 +772,9 @@ pub fn close_owner_body(body: &Body, instance: &NominalInstance) -> Result<Body,
         arguments.push(IncanType::TypeVar(name.clone()));
     }
     let mut result = body.clone();
-    let owner_bindings: Vec<TraitTypeArgument> = instance
-        .declaration
-        .type_parameters
+    let owner_bindings: Vec<TraitTypeArgument> = parameters
         .iter()
-        .zip(&instance.arguments)
+        .zip(type_arguments)
         .map(|(parameter, argument)| TraitTypeArgument {
             parameter: parameter.clone(),
             argument: argument.clone(),

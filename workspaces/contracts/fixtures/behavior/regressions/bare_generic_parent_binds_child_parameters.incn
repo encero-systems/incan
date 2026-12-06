@@ -1,0 +1,24 @@
+# behavior: A bare generic parent binds its parameters in child declaration order (#4022)
+# expect-stdout:
+#   7
+#   tag
+#   8
+#   9
+
+class Parent[T, U]:
+    pub value: T
+    pub label: U
+    pub bonus: int = 9
+
+    pub def read(self) -> T:
+        return self.value
+
+class Child[A, B] extends Parent:
+    pub extra: A
+
+def main() -> None:
+    child = Child(value=7, label="tag", extra=8)
+    println(child.read())
+    println(child.label)
+    println(child.extra)
+    println(child.bonus)

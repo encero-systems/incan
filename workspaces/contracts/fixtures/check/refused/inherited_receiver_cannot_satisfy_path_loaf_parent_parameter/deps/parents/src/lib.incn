@@ -1,0 +1,8 @@
+pub class Parent:
+    pub value: int
+
+    pub def read(self) -> int:
+        return original(self)
+
+def original(value: Parent) -> int:
+    return value.value

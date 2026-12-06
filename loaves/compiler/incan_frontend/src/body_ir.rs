@@ -639,6 +639,7 @@ mod trait_partials;
 mod async_;
 
 mod class_inheritance;
+pub use class_inheritance::retained_receiver_argument_call;
 mod literals;
 mod liveness;
 mod nominal_carriers;

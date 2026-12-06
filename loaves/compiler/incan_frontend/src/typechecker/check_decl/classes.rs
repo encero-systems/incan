@@ -39,12 +39,7 @@ impl TypeChecker {
         let derives = self.check_class_derives(class);
         self.validate_made_private_decorators(&class.decorators, class.visibility, &format!("class '{}'", class.name));
 
-        // Check base class exists
-        if let Some(base) = &class.extends
-            && self.symbols.lookup(base).is_none()
-        {
-            self.errors.push(errors::unknown_symbol(base, Span::default()));
-        }
+        self.check_class_parent(class);
 
         // ---- Trait and field validation ----
         let resolved_trait_adoptions = self.check_class_trait_adoptions(class, &derives);
@@ -53,6 +48,7 @@ impl TypeChecker {
             .iter()
             .filter(|field| self.member_binding_is_active(field.span))
             .collect::<Vec<_>>();
+        self.refuse_inherited_field_redeclarations(class, &active_class_fields);
         self.refuse_awaitable_adoptions(&class.name, &resolved_trait_adoptions);
         self.refuse_pub_on_trait_implementations(&class.name, &class.traits, &class.methods);
 
@@ -102,6 +98,47 @@ impl TypeChecker {
 
         self.current_type_param_bound_details.pop();
         (self.symbols.suspend_scope(), resolved_trait_adoptions)
+    }
+
+    /// A bare generic base binds only when each parent parameter has a child parameter in the same position.
+    fn check_class_parent(&mut self, class: &ClassDecl) {
+        let Some(base) = &class.extends else { return };
+        let span = class.extends_span.unwrap_or_default();
+        match self.lookup_type_info(base) {
+            Some(TypeInfo::Class(parent))
+                if !parent.type_params.is_empty() && parent.type_params.len() != class.type_params.len() =>
+            {
+                self.errors.push(errors::bare_generic_parent_arity(
+                    base,
+                    parent.type_params.len(),
+                    class.type_params.len(),
+                    span,
+                ));
+            }
+            None if self.symbols.lookup(base).is_none() => self.errors.push(errors::unknown_symbol(base, span)),
+            _ => {}
+        }
+    }
+
+    /// A child keeps the ancestor's storage identity, even when the inherited field is private.
+    fn refuse_inherited_field_redeclarations(&mut self, class: &ClassDecl, fields: &[&Spanned<FieldDecl>]) {
+        let Some(TypeInfo::Class(parent)) = class.extends.as_deref().and_then(|name| self.lookup_type_info(name))
+        else {
+            return;
+        };
+        let errors = fields
+            .iter()
+            .filter_map(|field| {
+                let inherited = parent.fields.get(&field.node.name)?;
+                Some(errors::inherited_field_redeclaration(
+                    &class.name,
+                    &field.node.name,
+                    field.span,
+                    inherited.identity.as_ref(),
+                ))
+            })
+            .collect::<Vec<_>>();
+        self.errors.extend(errors);
     }
 
     /// Check class members after its field/default producer returns, then complete its declaration-only surface

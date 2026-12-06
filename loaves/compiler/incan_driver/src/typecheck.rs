@@ -24,10 +24,15 @@ use incan_frontend::{diagnostics, typechecker};
 use incan_lang::lang::standard_packages::StandardPackageNamespacePolicy;
 use incan_semantics_core::SymbolOrigin;
 
+pub(crate) mod receiver_inheritance;
+use receiver_inheritance::SourceReceivers;
+
 /// Products retained from one dependency-safe typechecking pass.
 pub struct TypecheckedModules {
     /// One result per input module, in input order.
     pub type_infos: Vec<TypeCheckInfo>,
+    /// Source receiver obligations kept separately from ordinary declaration witnesses.
+    pub(crate) source_receivers: Vec<Option<Arc<SourceReceivers>>>,
     /// Whole-module Body IR selected with an installable namespace interface, aligned with `type_infos`.
     pub namespace_bodies: Vec<Option<incan_semantics_core::body_ir::BodyIrModule>>,
     /// External package declarations witnessed by restored modules before their type facts were released.
@@ -99,6 +104,7 @@ pub(crate) fn typecheck_modules(
         body_reuse,
         cycle_peers: imports.cycle_peers(),
         diagnostics_only,
+        check_receivers: modules.iter().any(receiver_inheritance::has_extension),
         declared: unit.rust_crates.iter().cloned().collect(),
         not_prepared: not_prepared_loaves(unit),
         dependency_preparations: DependencyInterfacePreparationCache::default(),
@@ -154,7 +160,7 @@ pub(crate) fn typecheck_modules(
             && let Some(entry) = retained.as_deref().and_then(|cache| cache.get(idx))
         {
             tracing::trace!(target: "incan::invocation", module = %module.file_path.display(), "editor retained checked module");
-            products.reuse_retained(module, &entry.warnings);
+            products.reuse_retained(module, entry);
             continue;
         }
         context.check_module(&mut products, idx, dep_indexes, visit, retained.as_deref_mut());
@@ -228,6 +234,7 @@ struct CheckContext<'a> {
     body_reuse: &'a dyn crate::session::CallableBodySource,
     cycle_peers: &'a [Vec<usize>],
     diagnostics_only: bool,
+    check_receivers: bool,
     declared: std::collections::HashSet<String>,
     not_prepared: std::collections::HashSet<String>,
     dependency_preparations: DependencyInterfacePreparationCache,
@@ -242,6 +249,7 @@ struct CheckProducts {
     diagnostics: Vec<CliDiagnostic>,
     warnings: Vec<CliDiagnostic>,
     type_infos: Vec<TypeCheckInfo>,
+    source_receivers: Vec<Option<Arc<SourceReceivers>>>,
     namespace_bodies: Vec<Option<incan_semantics_core::body_ir::BodyIrModule>>,
     namespace_package_roots: std::collections::BTreeSet<incan_semantics_core::CanonicalSymbolId>,
     lowering_namespaces: Vec<Arc<incan_frontend::checker_records::GraphNamespaceHeader>>,
@@ -344,12 +352,16 @@ impl CheckContext<'_> {
                     self.build_component_interfaces(products, idx, dep_indexes, &deps_for_module);
                 }
                 visit(module, &checker, products.dependency_interfaces[idx].as_deref());
+                let receivers = (self.check_receivers || retained.is_some())
+                    .then(|| SourceReceivers::checked(module, &checker))
+                    .flatten();
+                products.source_receivers.push(receivers.clone());
                 let foreign_bindings = products.record_type_info(checker.into_type_info(), self.diagnostics_only);
                 if !foreign_bindings
                     && let (Some(cache), Some(interface), Some(warnings)) =
                         (retained, products.dependency_interfaces[idx].as_ref(), warnings)
                 {
-                    cache.stage(idx, interface, warnings);
+                    cache.stage(idx, interface, warnings, receivers);
                 }
             }
             Err(errs) => products.diagnostics.extend(errs.into_iter().map(|error| CliDiagnostic {
@@ -481,6 +493,7 @@ impl CheckProducts {
             diagnostics: Vec::new(),
             warnings: Vec::new(),
             type_infos: Vec::with_capacity(count),
+            source_receivers: Vec::with_capacity(count),
             namespace_bodies: Vec::with_capacity(count),
             namespace_package_roots: std::collections::BTreeSet::new(),
             lowering_namespaces: Vec::new(),
@@ -493,6 +506,7 @@ impl CheckProducts {
     fn admit_namespace(&mut self, idx: usize, module: &ParsedModule, admitted: NamespaceAdmission) {
         self.warnings.extend(parser_warning_diagnostics(module));
         self.type_infos.push(TypeCheckInfo::default());
+        self.source_receivers.push(None);
         match admitted {
             NamespaceAdmission::Record(record) => {
                 self.namespace_bodies.push(Some(record.body_ir));
@@ -508,7 +522,9 @@ impl CheckProducts {
     }
 
     /// A module an editor already checked: its retained warnings, and no facts to lower.
-    fn reuse_retained(&mut self, module: &ParsedModule, warnings: &[diagnostics::CompileError]) {
+    fn reuse_retained(&mut self, module: &ParsedModule, entry: &crate::check::RetainedModule) {
+        let warnings = &entry.warnings;
+        self.source_receivers.push(entry.receivers.clone());
         self.warnings.extend(parser_warning_diagnostics(module));
         render_module_warnings(module.file_path.to_string_lossy().as_ref(), &module.source, warnings);
         self.warnings.extend(typecheck_warning_diagnostics(module, warnings));
@@ -540,6 +556,7 @@ impl CheckProducts {
         if self.diagnostics.is_empty() {
             return Ok(TypecheckedModules {
                 type_infos: self.type_infos,
+                source_receivers: self.source_receivers,
                 namespace_bodies: self.namespace_bodies,
                 lowering_namespaces: self.lowering_namespaces,
                 namespace_package_roots: self.namespace_package_roots,

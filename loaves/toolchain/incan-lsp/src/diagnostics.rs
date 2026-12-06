@@ -237,6 +237,7 @@ struct OverlayRelatedSpan {
 #[derive(Deserialize)]
 struct OverlayRelatedDeclaration {
     identity: CanonicalSymbolId,
+    site_span: Option<incan_semantics_core::HirSourceSpan>,
     label: String,
 }
 
@@ -286,6 +287,7 @@ pub(crate) fn stable_overlay_diagnostic(
         .into_iter()
         .map(|related| DiagnosticRelatedDeclaration {
             identity: related.identity,
+            site_span: related.site_span,
             label: related.label,
         })
         .collect::<Vec<_>>();
@@ -355,14 +357,11 @@ fn present_stable_diagnostic(
 
     for related in stable.related_declarations {
         if let Some(declaration_source) = related_sources.get(&related.identity.origin) {
+            let span = related.site_span.unwrap_or(related.identity.declaration_span);
             related_information.push(DiagnosticRelatedInformation {
                 location: Location {
                     uri: declaration_source.uri.clone(),
-                    range: span_to_range(
-                        &declaration_source.source,
-                        related.identity.declaration_span.start,
-                        related.identity.declaration_span.end,
-                    ),
+                    range: span_to_range(&declaration_source.source, span.start, span.end),
                 },
                 message: related.label.clone(),
             });

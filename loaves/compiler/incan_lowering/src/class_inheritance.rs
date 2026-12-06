@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::nominal_instances::close_owner_body_at;
 use incan_semantics_core::IncanType;
 use incan_semantics_core::body_ir::{
     Block, Body, BodyIrModule, LocalOrigin, NominalDeclaration, Operand, Rvalue, StatementKind,
@@ -53,7 +54,23 @@ pub fn specialize_classes(module: &BodyIrModule, declarations: &[NominalDeclarat
                 if owns_member(declaration, &record.implementation) {
                     continue;
                 }
-                result.push(instantiate_body(body, &receiver)?);
+                let parameters = match body.locals.first().map(|local| &local.ty) {
+                    Some(IncanType::Generic { .. }) => {
+                        &module
+                            .nominal_declarations
+                            .iter()
+                            .find(|owner| owns_member(owner, &record.implementation))
+                            .ok_or("invalid Body IR inherited method without a declaring template")?
+                            .type_parameters[..]
+                    }
+                    _ => &[][..],
+                };
+                result.push(instantiate_body(
+                    body,
+                    &receiver,
+                    parameters,
+                    &declaration.native_type_arguments,
+                )?);
             }
         }
     }
@@ -69,14 +86,23 @@ fn owns_member(owner: &NominalDeclaration, member: &incan_semantics_core::Canoni
 
 /// Retarget the receiver and its local aliases. Ordinary parameters and values of the parent type keep their
 /// original contracts, so passing the child to a function requiring the parent still cannot bind that argument.
-fn instantiate_body(body: &Body, receiver: &IncanType) -> Result<Body, String> {
+fn instantiate_body(
+    body: &Body,
+    receiver: &IncanType,
+    parameters: &[String],
+    arguments: &[IncanType],
+) -> Result<Body, String> {
     if body.locals.is_empty() || body.params.is_empty() {
         return Err("unsupported Body IR inherited class receiver frame".into());
     }
     if !matches!(body.locals[0].origin, LocalOrigin::Receiver { .. }) {
         return Err("unsupported Body IR inherited class method without instance receiver".into());
     }
-    let mut result = body.clone();
+    let mut result = if parameters.is_empty() {
+        body.clone()
+    } else {
+        close_owner_body_at(body, parameters, arguments)?
+    };
     for local in receiver_aliases(body) {
         result.locals[local].ty = receiver.clone();
     }

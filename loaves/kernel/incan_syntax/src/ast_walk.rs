@@ -24,7 +24,7 @@
 
 use crate::ast::{
     AssertKind, CallArg, ComprehensionClause, Condition, Declaration, DecoratorArg, DecoratorArgValue, DictEntry, Expr,
-    ImportKind, ListEntry, MatchArm, MatchBody, Program, RaceForBody, Spanned, Statement, SurfaceExprPayload,
+    ImportKind, ListEntry, MatchArm, MatchBody, Program, RaceForBody, Span, Spanned, Statement, SurfaceExprPayload,
 };
 
 /// Returns `true` if any expression in `program` satisfies `pred`.
@@ -35,10 +35,11 @@ pub fn any_expr_in_program<F>(program: &Program, mut pred: F) -> bool
 where
     F: FnMut(&Expr) -> bool,
 {
+    let mut visit = |expr: &Expr, _: Option<Span>| pred(expr);
     program
         .declarations
         .iter()
-        .any(|decl| declaration_has_expr(decl, &mut pred))
+        .any(|decl| declaration_has_expr(decl, &mut visit))
 }
 
 /// Visit one already parsed declaration with the same expression coverage and ordering as a program walk. Signature
@@ -47,7 +48,7 @@ pub fn any_expr_in_declaration<F>(declaration: &Spanned<Declaration>, mut pred: 
 where
     F: FnMut(&Expr) -> bool,
 {
-    declaration_has_expr(declaration, &mut pred)
+    declaration_has_expr(declaration, &mut |expr, _| pred(expr))
 }
 
 /// Returns `true` if any expression reachable from `body` satisfies `pred`.
@@ -58,7 +59,7 @@ pub fn any_expr_in_body<F>(body: &[Spanned<Statement>], mut pred: F) -> bool
 where
     F: FnMut(&Expr) -> bool,
 {
-    any_expr_in_body_impl(body, &mut pred)
+    any_expr_in_body_impl(body, &mut |expr, _| pred(expr))
 }
 
 /// Returns `true` if `expr` or any expression nested in it satisfies `pred`.
@@ -69,7 +70,7 @@ pub fn any_expr_in_expr<F>(expr: &Expr, mut pred: F) -> bool
 where
     F: FnMut(&Expr) -> bool,
 {
-    expr_has(expr, &mut pred)
+    expr_has(expr, None, &mut |expr, _| pred(expr))
 }
 
 /// Returns `true` if the expression of an `if` or `while` condition, or any expression nested in it, satisfies
@@ -80,7 +81,15 @@ pub fn any_expr_in_condition<F>(condition: &Condition, mut pred: F) -> bool
 where
     F: FnMut(&Expr) -> bool,
 {
-    condition_has_expr(condition, &mut pred)
+    condition_has_expr(condition, &mut |expr, _| pred(expr))
+}
+
+/// Find an expression in a statement body using its exact checked source span.
+pub fn any_spanned_expr_in_body<F>(body: &[Spanned<Statement>], mut pred: F) -> bool
+where
+    F: FnMut(&Expr, Span) -> bool,
+{
+    any_expr_in_body_impl(body, &mut |expr, span| span.is_some_and(|span| pred(expr, span)))
 }
 
 /// Checks whether a top-level declaration contains any matching expression.
@@ -89,7 +98,7 @@ where
 /// method/function bodies).
 fn declaration_has_expr<F>(decl: &Spanned<Declaration>, pred: &mut F) -> bool
 where
-    F: FnMut(&Expr) -> bool,
+    F: FnMut(&Expr, Option<Span>) -> bool,
 {
     match &decl.node {
         Declaration::Import(_)
@@ -99,8 +108,8 @@ where
         | Declaration::Capability(_)
         | Declaration::Docstring(_) => false,
         Declaration::VocabBlock(block) => any_expr_in_body_impl(&block.body, pred),
-        Declaration::Const(c) => expr_has(&c.value.node, pred),
-        Declaration::Static(s) => expr_has(&s.value.node, pred),
+        Declaration::Const(c) => spanned_expr_has(&c.value, pred),
+        Declaration::Static(s) => spanned_expr_has(&s.value, pred),
         Declaration::Model(m) => {
             decorators_have_expr(&m.decorators, pred)
                 || m.fields.iter().any(|field| {
@@ -108,7 +117,7 @@ where
                         .node
                         .default
                         .as_ref()
-                        .is_some_and(|value| expr_has(&value.node, pred))
+                        .is_some_and(|value| spanned_expr_has(&value, pred))
                 })
                 || m.methods.iter().any(|method| method_has_expr(&method.node, pred))
         }
@@ -119,7 +128,7 @@ where
                         .node
                         .default
                         .as_ref()
-                        .is_some_and(|value| expr_has(&value.node, pred))
+                        .is_some_and(|value| spanned_expr_has(&value, pred))
                 })
                 || c.methods.iter().any(|method| method_has_expr(&method.node, pred))
         }
@@ -131,10 +140,10 @@ where
             decorators_have_expr(&n.decorators, pred)
                 || n.rebindings
                     .iter()
-                    .any(|rebinding| expr_has(&rebinding.node.target.node, pred))
+                    .any(|rebinding| spanned_expr_has(&rebinding.node.target, pred))
                 || n.interop_edges
                     .iter()
-                    .any(|edge| expr_has(&edge.node.adapter.node, pred))
+                    .any(|edge| spanned_expr_has(&edge.node.adapter, pred))
                 || n.methods.iter().any(|method| method_has_expr(&method.node, pred))
         }
         Declaration::Enum(e) => decorators_have_expr(&e.decorators, pred),
@@ -152,7 +161,7 @@ where
 /// Abstract methods (`body: None`) only contribute via decorators/parameter defaults.
 fn method_has_expr<F>(method: &crate::ast::MethodDecl, pred: &mut F) -> bool
 where
-    F: FnMut(&Expr) -> bool,
+    F: FnMut(&Expr, Option<Span>) -> bool,
 {
     decorators_have_expr(&method.decorators, pred)
         || params_have_expr(&method.params, pred)
@@ -165,14 +174,14 @@ where
 /// Checks parameter default expressions for a match.
 fn params_have_expr<F>(params: &[Spanned<crate::ast::Param>], pred: &mut F) -> bool
 where
-    F: FnMut(&Expr) -> bool,
+    F: FnMut(&Expr, Option<Span>) -> bool,
 {
     params.iter().any(|param| {
         param
             .node
             .default
             .as_ref()
-            .is_some_and(|value| expr_has(&value.node, pred))
+            .is_some_and(|value| spanned_expr_has(&value, pred))
     })
 }
 
@@ -181,14 +190,14 @@ where
 /// Type-valued named decorator args are intentionally excluded.
 fn decorators_have_expr<F>(decorators: &[Spanned<crate::ast::Decorator>], pred: &mut F) -> bool
 where
-    F: FnMut(&Expr) -> bool,
+    F: FnMut(&Expr, Option<Span>) -> bool,
 {
     decorators.iter().any(|decorator| {
         decorator.node.args.iter().any(|arg| match arg {
-            DecoratorArg::Positional(value) => expr_has(&value.node, pred),
+            DecoratorArg::Positional(value) => spanned_expr_has(&value, pred),
             DecoratorArg::Named(_, value) => match value {
                 DecoratorArgValue::Type(_) => false,
-                DecoratorArgValue::Expr(value) => expr_has(&value.node, pred),
+                DecoratorArgValue::Expr(value) => spanned_expr_has(&value, pred),
             },
         })
     })
@@ -197,7 +206,7 @@ where
 /// Checks a statement slice in source order, short-circuiting on first match.
 fn any_expr_in_body_impl<F>(body: &[Spanned<Statement>], pred: &mut F) -> bool
 where
-    F: FnMut(&Expr) -> bool,
+    F: FnMut(&Expr, Option<Span>) -> bool,
 {
     body.iter().any(|stmt| statement_has_expr(&stmt.node, pred))
 }
@@ -205,37 +214,37 @@ where
 /// Checks a single statement and all expression-bearing descendants for a match.
 fn statement_has_expr<F>(stmt: &Statement, pred: &mut F) -> bool
 where
-    F: FnMut(&Expr) -> bool,
+    F: FnMut(&Expr, Option<Span>) -> bool,
 {
     // ---- Context: direct expression-bearing statement forms ----
     match stmt {
-        Statement::Assignment(a) => expr_has(&a.value.node, pred),
-        Statement::FieldAssignment(a) => expr_has(&a.object.node, pred) || expr_has(&a.value.node, pred),
+        Statement::Assignment(a) => spanned_expr_has(&a.value, pred),
+        Statement::FieldAssignment(a) => spanned_expr_has(&a.object, pred) || spanned_expr_has(&a.value, pred),
         Statement::IndexAssignment(a) => {
-            expr_has(&a.object.node, pred) || expr_has(&a.index.node, pred) || expr_has(&a.value.node, pred)
+            spanned_expr_has(&a.object, pred) || spanned_expr_has(&a.index, pred) || spanned_expr_has(&a.value, pred)
         }
-        Statement::Return(Some(expr)) => expr_has(&expr.node, pred),
-        Statement::Expr(expr) => expr_has(&expr.node, pred),
+        Statement::Return(Some(expr)) => spanned_expr_has(&expr, pred),
+        Statement::Expr(expr) => spanned_expr_has(&expr, pred),
         Statement::VocabExpressionItem(item) => {
-            expr_has(&item.expr.node, pred)
+            spanned_expr_has(&item.expr, pred)
                 || item
                     .modifiers
                     .iter()
-                    .any(|modifier| expr_has(&modifier.value.node, pred))
+                    .any(|modifier| spanned_expr_has(&modifier.value, pred))
         }
-        Statement::CompoundAssignment(a) => expr_has(&a.value.node, pred),
-        Statement::TupleUnpack(u) => expr_has(&u.value.node, pred),
+        Statement::CompoundAssignment(a) => spanned_expr_has(&a.value, pred),
+        Statement::TupleUnpack(u) => spanned_expr_has(&u.value, pred),
         Statement::TupleAssign(a) => {
-            a.targets.iter().any(|target| expr_has(&target.node, pred)) || expr_has(&a.value.node, pred)
+            a.targets.iter().any(|target| spanned_expr_has(&target, pred)) || spanned_expr_has(&a.value, pred)
         }
-        Statement::ChainedAssignment(a) => expr_has(&a.value.node, pred),
+        Statement::ChainedAssignment(a) => spanned_expr_has(&a.value, pred),
         Statement::Assert(assert_stmt) => assert_has_expr(assert_stmt, pred),
         Statement::Surface(surface_stmt) => match &surface_stmt.payload {
-            crate::ast::SurfaceStmtPayload::KeywordArgs(args) => args.iter().any(|arg| expr_has(&arg.node, pred)),
+            crate::ast::SurfaceStmtPayload::KeywordArgs(args) => args.iter().any(|arg| spanned_expr_has(&arg, pred)),
         },
         Statement::VocabBlock(block) => {
             decorators_have_expr(&block.decorators, pred)
-                || block.header_args.iter().any(|arg| expr_has(&arg.node, pred))
+                || block.header_args.iter().any(|arg| spanned_expr_has(&arg, pred))
                 || any_expr_in_body_impl(&block.body, pred)
         }
 
@@ -246,7 +255,7 @@ where
             }
 
             for (condition, body) in &s.elif_branches {
-                if expr_has(&condition.node, pred) || any_expr_in_body_impl(body, pred) {
+                if spanned_expr_has(&condition, pred) || any_expr_in_body_impl(body, pred) {
                     return true;
                 }
             }
@@ -257,9 +266,9 @@ where
         }
         Statement::Loop(s) => any_expr_in_body_impl(&s.body, pred),
         Statement::While(s) => condition_has_expr(&s.condition, pred) || any_expr_in_body_impl(&s.body, pred),
-        Statement::For(s) => expr_has(&s.iter.node, pred) || any_expr_in_body_impl(&s.body, pred),
+        Statement::For(s) => spanned_expr_has(&s.iter, pred) || any_expr_in_body_impl(&s.body, pred),
         Statement::Unsafe(s) => any_expr_in_body_impl(&s.body, pred),
-        Statement::Break(Some(expr)) => expr_has(&expr.node, pred),
+        Statement::Break(Some(expr)) => spanned_expr_has(&expr, pred),
         Statement::Return(None) | Statement::Break(None) | Statement::Pass | Statement::Continue => false,
     }
 }
@@ -267,40 +276,48 @@ where
 /// Return whether an assert pattern contains an expression.
 fn assert_has_expr<F>(assert_stmt: &crate::ast::AssertStmt, pred: &mut F) -> bool
 where
-    F: FnMut(&Expr) -> bool,
+    F: FnMut(&Expr, Option<Span>) -> bool,
 {
     let has_core_expr = match &assert_stmt.kind {
-        AssertKind::Condition(condition) => expr_has(&condition.node, pred),
-        AssertKind::IsPattern { value, .. } => expr_has(&value.node, pred),
-        AssertKind::Raises { call, .. } => expr_has(&call.node, pred),
+        AssertKind::Condition(condition) => spanned_expr_has(&condition, pred),
+        AssertKind::IsPattern { value, .. } => spanned_expr_has(&value, pred),
+        AssertKind::Raises { call, .. } => spanned_expr_has(&call, pred),
     };
     has_core_expr
         || assert_stmt
             .message
             .as_ref()
-            .is_some_and(|message| expr_has(&message.node, pred))
+            .is_some_and(|message| spanned_expr_has(&message, pred))
 }
 
 /// Return whether a condition pattern contains an expression.
 fn condition_has_expr<F>(condition: &Condition, pred: &mut F) -> bool
 where
-    F: FnMut(&Expr) -> bool,
+    F: FnMut(&Expr, Option<Span>) -> bool,
 {
     match condition {
-        Condition::Expr(expr) => expr_has(&expr.node, pred),
-        Condition::Let { value, .. } => expr_has(&value.node, pred),
+        Condition::Expr(expr) => spanned_expr_has(&expr, pred),
+        Condition::Let { value, .. } => spanned_expr_has(&value, pred),
     }
+}
+
+/// Preserve the source range supplied by an enclosing statement or expression.
+fn spanned_expr_has<F>(expr: &Spanned<Expr>, pred: &mut F) -> bool
+where
+    F: FnMut(&Expr, Option<Span>) -> bool,
+{
+    expr_has(&expr.node, Some(expr.span), pred)
 }
 
 /// Recursive expression walker used by all traversal entry points.
 ///
 /// Visits `expr` first (pre-order) and then descends into child expressions in source order until `pred` returns
 /// `true`.
-fn expr_has<F>(expr: &Expr, pred: &mut F) -> bool
+fn expr_has<F>(expr: &Expr, span: Option<Span>, pred: &mut F) -> bool
 where
-    F: FnMut(&Expr) -> bool,
+    F: FnMut(&Expr, Option<Span>) -> bool,
 {
-    if pred(expr) {
+    if pred(expr, span) {
         return true;
     }
 
@@ -310,33 +327,33 @@ where
 
         // ---- Context: unary / binary / call-like expressions ----
         Expr::Binary(left, _, right) | Expr::Index(left, right) => {
-            expr_has(&left.node, pred) || expr_has(&right.node, pred)
+            spanned_expr_has(&left, pred) || spanned_expr_has(&right, pred)
         }
         Expr::Unary(_, operand)
         | Expr::Try(operand)
         | Expr::Paren(operand)
         | Expr::Field(operand, _)
-        | Expr::BracketCallee(operand) => expr_has(&operand.node, pred),
+        | Expr::BracketCallee(operand) => spanned_expr_has(&operand, pred),
         Expr::Call(callee, _type_args, args) => {
-            expr_has(&callee.node, pred) || args.iter().any(|arg| call_arg_has_expr(arg, pred))
+            spanned_expr_has(&callee, pred) || args.iter().any(|arg| call_arg_has_expr(arg, pred))
         }
         Expr::MethodCall(base, _, _type_args, args) => {
-            expr_has(&base.node, pred) || args.iter().any(|arg| call_arg_has_expr(arg, pred))
+            spanned_expr_has(&base, pred) || args.iter().any(|arg| call_arg_has_expr(arg, pred))
         }
         Expr::Constructor(_, args) => args.iter().any(|arg| call_arg_has_expr(arg, pred)),
 
         // ---- Context: structured / control-flow expressions ----
         Expr::Slice(base, slice) => {
-            expr_has(&base.node, pred)
-                || slice.start.as_ref().is_some_and(|expr| expr_has(&expr.node, pred))
-                || slice.end.as_ref().is_some_and(|expr| expr_has(&expr.node, pred))
-                || slice.step.as_ref().is_some_and(|expr| expr_has(&expr.node, pred))
+            spanned_expr_has(&base, pred)
+                || slice.start.as_ref().is_some_and(|expr| spanned_expr_has(&expr, pred))
+                || slice.end.as_ref().is_some_and(|expr| spanned_expr_has(&expr, pred))
+                || slice.step.as_ref().is_some_and(|expr| spanned_expr_has(&expr, pred))
         }
         Expr::Match(scrutinee, arms) => {
-            expr_has(&scrutinee.node, pred) || arms.iter().any(|arm| match_arm_has_expr(&arm.node, pred))
+            spanned_expr_has(&scrutinee, pred) || arms.iter().any(|arm| match_arm_has_expr(&arm.node, pred))
         }
         Expr::If(if_expr) => {
-            expr_has(&if_expr.condition.node, pred)
+            spanned_expr_has(&if_expr.condition, pred)
                 || any_expr_in_body_impl(&if_expr.then_body, pred)
                 || if_expr
                     .else_body
@@ -345,45 +362,51 @@ where
         }
         Expr::Loop(loop_expr) => any_expr_in_body_impl(&loop_expr.body, pred),
         Expr::Generator(generator) => {
-            expr_has(&generator.expr.node, pred)
+            spanned_expr_has(&generator.expr, pred)
                 || generator.clauses.iter().any(|clause| match clause {
-                    ComprehensionClause::For { iter, .. } => expr_has(&iter.node, pred),
-                    ComprehensionClause::If(condition) => expr_has(&condition.node, pred),
+                    ComprehensionClause::For { iter, .. } => spanned_expr_has(&iter, pred),
+                    ComprehensionClause::If(condition) => spanned_expr_has(&condition, pred),
                 })
         }
         Expr::ListComp(comp) => {
-            expr_has(&comp.expr.node, pred)
-                || expr_has(&comp.iter.node, pred)
-                || comp.filter.as_ref().is_some_and(|filter| expr_has(&filter.node, pred))
+            spanned_expr_has(&comp.expr, pred)
+                || spanned_expr_has(&comp.iter, pred)
+                || comp
+                    .filter
+                    .as_ref()
+                    .is_some_and(|filter| spanned_expr_has(&filter, pred))
         }
         Expr::DictComp(comp) => {
-            expr_has(&comp.key.node, pred)
-                || expr_has(&comp.value.node, pred)
-                || expr_has(&comp.iter.node, pred)
-                || comp.filter.as_ref().is_some_and(|filter| expr_has(&filter.node, pred))
+            spanned_expr_has(&comp.key, pred)
+                || spanned_expr_has(&comp.value, pred)
+                || spanned_expr_has(&comp.iter, pred)
+                || comp
+                    .filter
+                    .as_ref()
+                    .is_some_and(|filter| spanned_expr_has(&filter, pred))
         }
-        Expr::Closure(params, body) => params_have_expr(params, pred) || expr_has(&body.node, pred),
-        Expr::Range { start, end, .. } => expr_has(&start.node, pred) || expr_has(&end.node, pred),
+        Expr::Closure(params, body) => params_have_expr(params, pred) || spanned_expr_has(&body, pred),
+        Expr::Range { start, end, .. } => spanned_expr_has(&start, pred) || spanned_expr_has(&end, pred),
         Expr::Surface(surface_expr) => surface_has_expr(&surface_expr.payload, pred),
 
         // ---- Context: collection / interpolation expressions ----
-        Expr::Tuple(items) | Expr::Set(items) => items.iter().any(|item| expr_has(&item.node, pred)),
+        Expr::Tuple(items) | Expr::Set(items) => items.iter().any(|item| spanned_expr_has(&item, pred)),
         Expr::List(entries) => entries.iter().any(|entry| match entry {
-            ListEntry::Element(value) | ListEntry::Spread(value) => expr_has(&value.node, pred),
+            ListEntry::Element(value) | ListEntry::Spread(value) => spanned_expr_has(&value, pred),
         }),
         Expr::Dict(entries) => entries.iter().any(|entry| match entry {
-            DictEntry::Pair(key, value) => expr_has(&key.node, pred) || expr_has(&value.node, pred),
-            DictEntry::Spread(value) => expr_has(&value.node, pred),
+            DictEntry::Pair(key, value) => spanned_expr_has(&key, pred) || spanned_expr_has(&value, pred),
+            DictEntry::Spread(value) => spanned_expr_has(&value, pred),
         }),
         Expr::FString(parts) => parts.iter().any(|part| match part {
             crate::ast::FStringPart::Literal(_) => false,
-            crate::ast::FStringPart::Expr { expr, .. } => expr_has(&expr.node, pred),
+            crate::ast::FStringPart::Expr { expr, .. } => spanned_expr_has(&expr, pred),
         }),
-        Expr::Yield(Some(expr)) => expr_has(&expr.node, pred),
+        Expr::Yield(Some(expr)) => spanned_expr_has(&expr, pred),
         Expr::VocabBlock(block) => {
-            block.header_args.iter().any(|arg| expr_has(&arg.node, pred)) || any_expr_in_body_impl(&block.body, pred)
+            block.header_args.iter().any(|arg| spanned_expr_has(&arg, pred)) || any_expr_in_body_impl(&block.body, pred)
         }
-        Expr::Embedded(fragment) => fragment.holes().iter().any(|hole| expr_has(&hole.node, pred)),
+        Expr::Embedded(fragment) => fragment.holes().iter().any(|hole| spanned_expr_has(&hole, pred)),
         Expr::Yield(None) | Expr::Partial(_) => false,
     }
 }
@@ -391,13 +414,13 @@ where
 /// Visit a match arm's guard before its body, stopping as soon as the predicate matches.
 fn match_arm_has_expr<F>(arm: &MatchArm, pred: &mut F) -> bool
 where
-    F: FnMut(&Expr) -> bool,
+    F: FnMut(&Expr, Option<Span>) -> bool,
 {
-    if arm.guard.as_ref().is_some_and(|guard| expr_has(&guard.node, pred)) {
+    if arm.guard.as_ref().is_some_and(|guard| spanned_expr_has(&guard, pred)) {
         return true;
     }
     match &arm.body {
-        MatchBody::Expr(value) => expr_has(&value.node, pred),
+        MatchBody::Expr(value) => spanned_expr_has(&value, pred),
         MatchBody::Block(body) => any_expr_in_body_impl(body, pred),
     }
 }
@@ -405,20 +428,20 @@ where
 /// Visit surface expression operands without treating paths, patterns or types as expression children.
 fn surface_has_expr<F>(surface: &SurfaceExprPayload, pred: &mut F) -> bool
 where
-    F: FnMut(&Expr) -> bool,
+    F: FnMut(&Expr, Option<Span>) -> bool,
 {
     match surface {
-        SurfaceExprPayload::PrefixUnary(expr) => expr_has(&expr.node, pred),
+        SurfaceExprPayload::PrefixUnary(expr) => spanned_expr_has(&expr, pred),
         SurfaceExprPayload::RaceFor(race) => race.arms.iter().any(|arm| {
-            expr_has(&arm.awaitable.node, pred)
+            spanned_expr_has(&arm.awaitable, pred)
                 || match &arm.body {
-                    RaceForBody::Expr(expr) => expr_has(&expr.node, pred),
+                    RaceForBody::Expr(expr) => spanned_expr_has(&expr, pred),
                     RaceForBody::Block(stmts) => any_expr_in_body_impl(stmts, pred),
                 }
         }),
         SurfaceExprPayload::LeadingDotPath { .. } => false,
         SurfaceExprPayload::ScopedGlyph { left, right, .. } => {
-            expr_has(&left.node, pred) || expr_has(&right.node, pred)
+            spanned_expr_has(&left, pred) || spanned_expr_has(&right, pred)
         }
         SurfaceExprPayload::ScopedSymbolCall { args, .. } => args.iter().any(|arg| call_arg_has_expr(arg, pred)),
     }
@@ -427,13 +450,13 @@ where
 /// Checks a call argument expression for a match.
 fn call_arg_has_expr<F>(arg: &CallArg, pred: &mut F) -> bool
 where
-    F: FnMut(&Expr) -> bool,
+    F: FnMut(&Expr, Option<Span>) -> bool,
 {
     match arg {
         CallArg::Positional(expr)
         | CallArg::Named(_, expr)
         | CallArg::PositionalUnpack(expr)
-        | CallArg::KeywordUnpack(expr) => expr_has(&expr.node, pred),
+        | CallArg::KeywordUnpack(expr) => spanned_expr_has(&expr, pred),
     }
 }
 

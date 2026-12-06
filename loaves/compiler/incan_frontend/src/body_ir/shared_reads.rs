@@ -1138,7 +1138,7 @@ fn overlapping(left: &bir::Place, right: &bir::Place) -> bool {
 }
 
 /// Traverse lexical control flow while leaving closure and generator frames independent.
-fn walk(statements: &[bir::Statement], visit: &mut impl FnMut(&bir::Statement)) {
+pub(super) fn walk(statements: &[bir::Statement], visit: &mut impl FnMut(&bir::Statement)) {
     walk_neighbors(statements, &mut |statement, _next| visit(statement));
 }
 

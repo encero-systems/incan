@@ -1229,7 +1229,15 @@ pub(crate) fn method_partial_arguments(
     if !has_defaulted_slots(&target.binding) {
         return Ok(None);
     }
-    for owner in &module.nominal_declarations {
+    let receiver = &body.params[0].ty;
+    let mut declaration = module.nominal_declarations.iter().find(|owner| match receiver {
+        IncanType::Named(base) => owner.carrier_name() == *base,
+        IncanType::Generic { base, args } => {
+            owner.template_carrier_name() == *base && owner.native_type_arguments == *args
+        }
+        _ => false,
+    });
+    while let Some(owner) = declaration {
         for preset in &owner.method_partial_defaults {
             if preset.name != target.name || Some(&preset.target) != target.canonical.as_ref() {
                 continue;
@@ -1241,16 +1249,14 @@ pub(crate) fn method_partial_arguments(
             {
                 return Err("invalid Body IR method-partial frame".into());
             }
-            if template.params[0].ty != body.params[0].ty {
-                continue;
-            }
             let frame = if template.type_parameters.is_empty() {
                 Cow::Borrowed(template)
             } else {
                 let arguments = checked_type_arguments(builder, &target.type_args)?;
                 Cow::Owned(instantiate(template, &arguments, &[])?)
             };
-            for (declared, actual) in frame.params.iter().zip(&body.params) {
+            // A preset belongs to the declaring class, and its expression cannot read the receiver.
+            for (declared, actual) in frame.params.iter().zip(&body.params).skip(1) {
                 if declared.name != actual.name
                     || declared.ty != actual.ty
                     || declared.input_access != actual.input_access
@@ -1266,6 +1272,12 @@ pub(crate) fn method_partial_arguments(
             let values = default_arguments(module, builder, &target.binding, &arguments[1..], types, &call, span)?;
             return Ok(Some(values));
         }
+        declaration = owner.class_inheritance.as_ref().and_then(|edge| {
+            module.nominal_declarations.iter().find(|parent| {
+                parent.canonical == edge.parent
+                    && (parent.type_parameter_count == 0 || parent.native_type_arguments == owner.native_type_arguments)
+            })
+        });
     }
     Ok(None)
 }

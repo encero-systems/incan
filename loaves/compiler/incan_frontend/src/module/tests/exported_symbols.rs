@@ -120,6 +120,7 @@ fn test_exported_symbols_class() -> Result<(), Box<dyn std::error::Error>> {
         name: "MyClass".to_string(),
         type_params: vec![],
         extends: None,
+        extends_span: None,
         traits: vec![],
         docstring: None,
         fields: vec![],
