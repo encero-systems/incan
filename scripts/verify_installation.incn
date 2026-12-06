@@ -50,6 +50,7 @@ from release_support import (
 )
 from shared_residents import shared_places
 from verification_options import parse_verification_options
+from rust_std_dispatch import require_rust_std_dispatch
 
 const GIB: int = 1073741824
 const FACET_RESERVATION_BYTES: int = 2 * GIB
@@ -124,7 +125,7 @@ pub def verify(output: Path, jobs: int, timeout_seconds: int) -> Result[Path, st
     """
     Verify an installed toolchain in three steps.
 
-    1. Select only shipped standard packages and check the pristine installation.
+    1. Select only shipped standard packages and check the pristine installation and shared Rust library.
     2. Concurrently audit relocation and run Oven, every Rust facet, direct-driver integration, the census (which builds
        its own runner and checks the installed language server live), and memory.
     3. Preserve every committed PASS key, require the language-server case, and keep all per-phase evidence.
@@ -132,6 +133,7 @@ pub def verify(output: Path, jobs: int, timeout_seconds: int) -> Result[Path, st
     installation = prepare(output, jobs, timeout_seconds)?
     # 1. Refuse path-keyed cache payloads before any gate can regenerate them.
     require_pristine_relocation_inputs(installation.home)?
+    require_rust_std_dispatch(installed_toolchain(installation.home)?)?
 
     # 2. The relocation audit and independent gates share only the read-only installed toolchain.
     phase_started = Instant.now()

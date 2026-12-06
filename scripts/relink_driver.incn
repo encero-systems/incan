@@ -39,6 +39,7 @@ from registry_checksums import prepare_seed_registry, read_registry_supply
 from release_helpers import SEED_GENERATION_SOURCES, command_text, host_target, require_commit
 from release_registry_supply import complete_registry_supply
 from release_residents import ReleaseResidents
+from rust_std_dispatch import build_rust_std_dispatch
 from release_support import TOOLCHAIN_DIRECTORY, TOOLCHAIN_VERSION, digest, installed_toolchain
 from relink_home import (
     build_conductor,
@@ -377,6 +378,7 @@ def build_candidate(building: Relink, relinked: InstalledRelink) -> Result[Path,
         Some(found) => found
         None => require_oven_sources(context, Path(building.builder))?
     record_oven_source(context, identity)?
+    build_rust_std_dispatch(building.repo, toolchain)?
     archive = building.toolchain_home.joinpath(CANDIDATE_ARCHIVE)
     pack_release_home(context, archive)?
     install_release_archive(context, context.home.joinpath("bin/incan"), archive, "relink-candidate-install")?

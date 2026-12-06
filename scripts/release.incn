@@ -81,6 +81,7 @@ from release_registry_index import RegistryIndex
 from release_reference import finish_seed, reference_cache, start_reference_census
 from release_residents import ReleaseResidents
 from release_registry_supply import complete_registry_supply, refresh_registry_pins
+from rust_std_dispatch import build_rust_std_dispatch
 from relink_source import record_oven_source, require_oven_sources
 from release_helpers import (
     SEED_GENERATION_SOURCES,
@@ -783,6 +784,7 @@ def pack_bundle(run: ReleaseRun, oven: Path, lsp: Path) -> Result[tuple[Path, Pa
     _ = io_result(lsp.copy(bundle_lsp, true, true))?
     context = native_context(run, bundle_oven, run.paths.home)
     record_oven_source(context, require_oven_sources(context, bundle_oven)?)?
+    build_rust_std_dispatch(run.paths.source, run.paths.toolchain)?
     require_release_step(
         run,
         release_step(

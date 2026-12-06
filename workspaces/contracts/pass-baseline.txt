@@ -476,6 +476,7 @@ interop/emit/borrowed_map_associated_get_issue2229
 interop/emit/crc_multi_artifacts_issue2244
 interop/emit/rust_std_duration_field_method_by_value
 interop/lowering/rust_box_generic_receiver
+interop/ownership/debug_global_allocator
 interop/ownership/generic_functions_over_a_non_clone_rust_value
 interop/ownership/loop_returns_non_clone_owner
 interop/ownership/rust_buf_parameter_from_bytes

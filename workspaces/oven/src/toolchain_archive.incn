@@ -2,6 +2,7 @@
 
 from pub::incan_platform.store import sync_durable
 from pub::incan_platform.trace import Operation
+from pub::incan_platform.rust_std_dispatch import DISPATCH_DIGEST, DISPATCH_LIBRARY
 from archive_decompression import plain_archive
 from bakery_views import FILE_VIEW_SUFFIX
 from rust::std::env::consts import OS
@@ -186,6 +187,8 @@ def pack_staged(toolchain: Toolchain, directory: Path, stage: Path, output: Path
     stage_standard_sources(stage)?
     # 4. The description names only paths inside the toolchain, so the archive installs wherever it is unpacked.
     mut description = portable_description(driver, abi, externs, search)
+    if let Some(dispatch) = stage_rust_std_dispatch(directory, stage)?:
+        description = replaced(description, DISPATCH_DIGEST, JsonValue.string(dispatch))?
     installed = read_json(directory.joinpath("toolchain.json"))?
     if let Some(value) = installed.get(LIBRARY_SOURCES):
         description = replaced(description, LIBRARY_SOURCES, value)?
@@ -246,6 +249,19 @@ def sealed_records(driver: str, stage: Path, manifests: Path, typed: bool) -> Re
     """Seal the compiler records of the staged Loaves into the stage, exporting them from a view of their manifests."""
     shipped_manifests(stage, manifests)?
     return convert(driver, manifests, stage, typed)
+
+
+def stage_rust_std_dispatch(directory: Path, stage: Path) -> Result[Option[str], str]:
+    """Ship the Darwin library with the digest that distinguishes the selected runtime in the portable manifest."""
+    if cross_target() != "":
+        return Ok(None)
+    source = directory.joinpath(DISPATCH_LIBRARY)
+    if not source.exists() and not source.is_symlink():
+        return Ok(None)
+    if OS != "macos" or source.is_symlink() or not source.is_file():
+        return Err(f"{source.0}: expected a regular macOS Rust standard library")
+    link_file(source, stage.joinpath(DISPATCH_LIBRARY))?
+    return Ok(Some(file_digest(source)?))
 
 
 pub def shipped_manifests(stage: Path, view: Path) -> Result[None, str]:
@@ -931,7 +947,6 @@ def install_staged(
     mut clock = begin()
     stage = selection.stage()
     selection.reclaim_interrupted()?
-    sysroot = retain_install_runtime(rust_root, stage)?
     plain = selection.plain_archive()
     readable = plain_archive(archive, plain)?
     listing = command_text("tar", ["-tf", readable.0]).map_err(
@@ -960,6 +975,10 @@ def install_staged(
     toolchain, _initial_admission = prepare_installation(stage)?
     verify_contents(toolchain)?
     # 5. Link the checked local sysroot and prove the driver was built against it.
+    dispatch: Option[str] = match document.get(DISPATCH_DIGEST):
+        None => None
+        Some(value) => Some(string_value(value)?)
+    sysroot = retain_install_runtime(rust_root, stage, dispatch)?
     sysroot_link = stage.joinpath("sysroot")
     symlink(install_runtime_link(sysroot), sysroot_link.0).map_err(
         (error) => f"cannot link Rust sysroot {sysroot.root()} at {sysroot_link.0}: {error}",

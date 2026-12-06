@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex};
 mod active_plan;
 mod callbacks;
 mod completed_codegen;
+mod development_allocator;
 mod library_verification;
 mod native_object_products;
 mod rustc_queries;

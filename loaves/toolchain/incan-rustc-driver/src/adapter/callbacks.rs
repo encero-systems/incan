@@ -174,8 +174,8 @@ impl rustc_driver::Callbacks for Callbacks {
         }
         self.timing.configure(config);
         crate::cross_target::configure(config);
-        if let Some((handoff, previous)) = self.completed_objects.take() {
-            completed_codegen::install(config, handoff, previous);
+        if self.development {
+            completed_codegen::install(config, self.completed_objects.take());
         }
         config.input = Input::Str {
             name: FileName::Custom(SYNTHETIC_SOURCE_NAME.to_owned()),

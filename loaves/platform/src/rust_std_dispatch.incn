@@ -1,0 +1,17 @@
+"""Names the bundled Darwin allocator dispatcher and the pinned Rust runtime member it replaces."""
+
+from std.primitives.fs import Path
+
+pub const DISPATCH_LIBRARY: str = "rust-std-dispatch.dylib"
+pub const DISPATCH_DIGEST: str = "darwin_std_dispatch_sha256"
+pub const DARWIN_RUST_LIBRARIES: str = "lib/rustlib/aarch64-apple-darwin/lib"
+
+
+pub def darwin_std_member(sysroot: str) -> Result[str, str]:
+    """Select the single shared Rust standard library in the supported Darwin target's pinned sysroot."""
+    directory = Path(value=sysroot).join(DARWIN_RUST_LIBRARIES)
+    entries = directory.children()?
+    names = [entry.name() for entry in entries if entry.name().startswith("libstd-") and entry.name().endswith(".dylib")]
+    if len(names) != 1:
+        return Err(f"{directory.value}: expected one pinned Rust standard dylib")
+    return Ok(f"{DARWIN_RUST_LIBRARIES}/{names[0]}")
