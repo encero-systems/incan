@@ -869,7 +869,7 @@ def rust_pass(setup: RustCrate, compiler: str, feature: str) -> Result[Pass, str
     """Key the crate as a new process would, built with `feature`: load the ledger, reconcile, save it."""
     described = ["crate data lib", "--cfg", f"feature=\"{feature}\""]
     sources = setup.facet.joinpath("rust").joinpath("src")
-    mut crates = load_ledger(setup.ledger, 0, "")
+    mut crates = load_ledger(setup.ledger, "")
     paths = crates.sources(sources, true)?
     key = reconciled_rust_key(setup.facet, setup.facet, paths, [], described, {}, [setup.dependency.0], compiler, crates)?
     crates.save()?

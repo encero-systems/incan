@@ -17,7 +17,7 @@ from loaf_identity import crate_name
 from local_admission import admit_local
 from lock_format import lock_path, read_lock_text
 from loaf_sources import source_root_for
-from observation import observe
+from observation import ObservationClock, observe
 from rust::std::rc import Rc
 from rust::std::cell import RefCell
 from rust::std::ops import DerefMut
@@ -77,6 +77,7 @@ model ManifestStore:
     """Mutable memo state owned by one preparation context, never by process-global collection storage."""
 
     pub manifests: Dict[str, ManifestReading] = {}
+    clock: ObservationClock = ObservationClock()
     pub projects: Dict[str, LocalProject] = {}
     # The lock text a command resolved in memory for each root whose oven.lock is missing or stale, by lock path.
     pub resolved_locks: Dict[str, str] = {}
@@ -95,6 +96,7 @@ model ManifestStore:
             previous = self.manifests[manifest.0]
             if previous.stamp == observed.stamp:
                 return Ok(previous.snapshot)
+        stamp = observed.retained(self.clock)
         clock = begin()
         raw = manifest
             .read_bytes()
@@ -104,7 +106,7 @@ model ManifestStore:
         current = observe(manifest).map_err((error) => refusal(manifest.0, [], IntakeErrorKind.Missing, error))?
         if current.stamp == observed.stamp:
             digest = hexlify(sha256.digest(raw))
-            self.manifests[manifest.0] = ManifestReading(stamp=observed.stamp, digest=digest, snapshot=snapshot)
+            self.manifests[manifest.0] = ManifestReading(stamp=stamp, digest=digest, snapshot=snapshot)
         return Ok(snapshot)
 
     pub def resolve(mut self, path: str, text: str) -> None:

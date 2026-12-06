@@ -109,13 +109,13 @@ pub def loaf_sources(selection: LoafSelection) -> Result[list[str], str]:
         entries.append(root.joinpath(script).0)
     if let Some(entry) = intent.vocab_entry:
         entries.append(root.joinpath(entry).0)
-    mut incan = load_ledger(Path(""), 0)
+    mut incan = load_ledger(Path(""))
     for entry in entries:
         declared = intent.contract_models + intent.c_headers
         files.extend(unit_source_files(entry, selection.source_root, root.0, declared, incan)?)
     # 3. The Rust tree is what membership capture watches.
     if let Some(tree) = rust_source_tree(root, selection.rust_root):
-        mut crate_ledger = load_ledger(Path(""), 0, ".rs")
+        mut crate_ledger = load_ledger(Path(""), ".rs")
         files.extend(crate_ledger.sources(tree, true)?)
     # 4. C sources as the Clove expands them, for every target and configuration.
     files.extend(c_sources(selection)?)
@@ -144,7 +144,7 @@ def c_sources(selection: LoafSelection) -> Result[list[str], str]:
             if artifact.path != "":
                 relative.append(artifact.path)
     mut files = [root.joinpath(path).0 for path in relative]
-    mut headers = load_ledger(Path(""), 0, "")
+    mut headers = load_ledger(Path(""), "")
     for directory in distinct(include):
         if root.joinpath(directory).is_dir():
             for file in headers.sources(root.joinpath(directory), true)?:

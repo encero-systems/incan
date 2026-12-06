@@ -16,10 +16,9 @@ from std.json import JsonValue
 from files import json_text
 from home import home
 from loaf_local_graph import unique
-from observation import Observation, observe
 from publication import publish_binary
 from retained_reading_records import ReadingKind
-from retained_readings import recall, retain
+from retained_readings import file_reading
 from rust_registry import read_registry_units
 from registry_units import RegistryUnits
 from toolchain import Toolchain, toolchain_file
@@ -39,29 +38,24 @@ pub def search_index(toolchain: Toolchain, registry: Option[RegistryUnits] = Non
     """
     # 1. Both identities are taken before anything is derived from the files.
     description = toolchain_file()?
-    mut generation = ""
-    match frozen_observation(description):
-        Some(stamp) => generation = stamp
-        None =>
-            # Installation selections must use the generation sealed into their page. Staged and synthetic
-            # toolchains have no page yet and retain the direct observation used while preparing an installation.
-            if len(toolchain.compiler_facts) == len(toolchain.rust_abi) + 1:
-                return Err("search index requires the admitted toolchain generation")
-            generation = observe(description)?.stamp
-    observed = Observation(stamp=generation, newest=0)
+    # Staged and synthetic toolchains have no admission page yet.
+    if frozen_observation(description) is None and len(toolchain.compiler_facts) == len(toolchain.rust_abi) + 1:
+        return Err("search index requires the admitted toolchain generation")
     current = toolchain.search_index_crumb and allow_crumb
     mut profile = "search-index/1"
     if current:
         profile = "search-index/2"
     selection = f"{profile} {registry_identity(toolchain)}"
     # 2. An index never changes once published, so a retained path is used while the file is there.
-    if let Some(value) = recall(description, selection, observed.stamp, ReadingKind.SearchPath):
+    mut receipt = file_reading(description, selection, ReadingKind.SearchPath)?
+    if let Some(value) = receipt.recalled():
         if let Some(path) = value.as_str():
             if Path(path).is_file():
                 return Ok(path)
     # 3. The same directories always publish the same bytes, and so the same path.
+    receipt.before_read()
     path = published_index(toolchain, registry, current)?
-    retain(description, selection, observed, JsonValue.string(path), ReadingKind.SearchPath)
+    receipt.retain(JsonValue.string(path))
     return Ok(path)
 
 

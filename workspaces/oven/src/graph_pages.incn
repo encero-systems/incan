@@ -27,7 +27,7 @@ from toolchain import Toolchain
 from unit_freshness import fingerprint
 from error_text import json_result
 
-const PAGE_SCHEMA: str = "incan.graph.page/3"
+const PAGE_SCHEMA: str = "incan.graph.page/4"
 # How many preference selections one page keeps answers for; the oldest is dropped first.
 const ANSWERS: int = 8
 # Where each part of a page input sits: its path, its metadata stamp, and whether it only anchors the page.
@@ -129,8 +129,8 @@ pub def publish_page(
     Publish `answer` in the page of `key`, beside the answers it already has for the same inputs.
 
     1. Record each input as the request first observed it, with no status query of its own: an input that changed
-       later no longer matches, so the next request is cold. An authored file changed too recently for its metadata
-       to vouch for its bytes publishes nothing; files under the home are Oven's own content-named publications,
+       later no longer matches, so the next request is cold. An editable input without a freshness proof publishes
+       nothing; files under the home are Oven's own content-named publications,
        written once and replaced only by rename, so their metadata vouch at once.
     2. Keep the page's other answers when it was answered from the same inputs, dropping the oldest beyond `ANSWERS`.
     3. Replace the page by rename.

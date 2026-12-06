@@ -244,7 +244,7 @@ pub def observe_submit(
         defer_environment=defer_compiler_inputs,
     )
     checking = begin_work()
-    captured = capture(request, previous, admitted, 0, probe_only)?
+    captured = capture(request, previous, admitted, probe_only)?
     record_work(Operation.EngineCaptureInputs, source.0, checking)
     match captured.epoch:
         None =>
@@ -310,7 +310,7 @@ pub def after_projection(captured: CapturedRequest) -> Result[CapturedRequest, s
         if let Some(graphed) = graph_published(captured)?:
             return Ok(graphed)
     # 3. The reach the request was captured with.
-    checked = capture(recaptured(captured, captured.reach), Some(captured.epoch), captured.selected.admitted, 0)?
+    checked = capture(recaptured(captured, captured.reach), Some(captured.epoch), captured.selected.admitted)?
     match checked.epoch:
         None => return Err("inputs did not settle before request publication")
         Some(epoch) =>
@@ -379,7 +379,7 @@ pub def admit_compiler_inputs(
             continue
         by_path[path] = CapturedInput(
             path=path, role=InputRole.Compiler, digest=file.digest, metadata=file.metadata,
-            settled=file.metadata.settled_for_capture(0),
+            settled=file.settled,
         )
     captured.epoch.inputs = [by_path[path] for path in sorted([path for path in by_path.keys()])]
     if captured.rust_reach or len(observed.environment) > 0 or len(observed.files) > 0:
@@ -416,7 +416,7 @@ def graph_published(captured: CapturedRequest) -> Result[Option[CapturedRequest]
     reach = recorded_reach(Path(captured.epoch.roots[0]), captured.epoch.selection.profile)
     if reach is None:
         return Ok(None)
-    graphed = capture(recaptured(captured, reach), Some(captured.epoch), captured.selected.admitted, 0)?
+    graphed = capture(recaptured(captured, reach), Some(captured.epoch), captured.selected.admitted)?
     match graphed.epoch:
         None => return Ok(None)
         Some(epoch) =>

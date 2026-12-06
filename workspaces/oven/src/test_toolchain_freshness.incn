@@ -13,7 +13,7 @@ from registry_metadata import completion_selection
 from registry_pages import question, recall_catalog, current as catalog_current
 from registry_codec import Catalog, decode as decode_catalog, encode as encode_catalog
 from registry_units import RegistryUnit
-from retained_readings import INSTALLED_DIGEST, installed_digest, retain
+from retained_readings import INSTALLED_DIGEST, file_reading, installed_digest
 from observation import SETTLE_SECONDS, file_digest, now_seconds, observe
 from project_lock import toolchain_entry
 from scratch import scratch_directory
@@ -250,7 +250,9 @@ def check_installed_digest(scratch: Path) -> Result[None, str]:
     settled(library)?
     assert installed_digest(library)? == file_digest(library)?
     # 2. A retained answer that is not the bytes' digest shows that the bytes were not read again.
-    retain(library, INSTALLED_DIGEST, observe(library)?, JsonValue.string("retained"))
+    mut reading = file_reading(library, INSTALLED_DIGEST)?
+    reading.before_read()
+    reading.retain(JsonValue.string("retained"))
     assert installed_digest(library)? == "retained"
     # 3. A rewrite in place, even with its modification time put back, is another generation.
     rewrite_in_place(library, "driver library two")?
