@@ -16,7 +16,7 @@ pub def _read_directive(format: str, start: int) -> Result[_ParsedNumber, DateTi
     Locate the directive character after the `%` at `start`, skipping one `-`, `_`, `0` or `:` modifier.
 
     The result's `value` is the directive's index and `next` the index after it. A format that ends before the
-    directive is refused.
+    directive is refused. Only `%z` accepts the colon modifier.
     """
     mut index = start + 1
     if index >= len(format):
@@ -26,6 +26,10 @@ pub def _read_directive(format: str, start: int) -> Result[_ParsedNumber, DateTi
         index += 1
         if index >= len(format):
             return Err(DateTimeError(detail="unexpected end of strftime format"))
+        if modifier == ":":
+            directive = format[index:index + 1]
+            if directive != "z":
+                return Err(DateTimeError(detail=f"unknown format directive %:{directive}"))
     return Ok(_ParsedNumber(value=index, next=index + 1))
 
 

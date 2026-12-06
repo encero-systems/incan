@@ -14,6 +14,21 @@ const _NANOS_PER_MILLISECOND: int = 1_000_000
 pub const _NANOS_PER_SECOND: int = 1_000_000_000
 pub const _NANOS_PER_DAY: int = _SECONDS_PER_DAY * _NANOS_PER_SECOND
 pub const _UNIX_EPOCH_YEAR: int = 1970
+pub const _MIN_CIVIL_YEAR: int = 1
+pub const _MAX_CIVIL_YEAR: int = 9999
+pub const _CIVIL_YEAR_ERROR: str = "year must be in 1..9999"
+
+
+pub def _is_civil_year(year: int) -> bool:
+    """Whether the year fits the checked civil date range."""
+    return year >= _MIN_CIVIL_YEAR and year <= _MAX_CIVIL_YEAR
+
+
+pub def _days_before_year(year: int) -> int:
+    """Count days before January 1 using the Gregorian 4-, 100-, and 400-year leap cycles."""
+    prior = year - 1
+    leap_days = prior // 4 - prior // 100 + prior // 400
+    return prior * _DAYS_PER_YEAR + leap_days
 
 
 pub def is_leap_year(year: int) -> bool:

@@ -1,0 +1,31 @@
+# behavior: Calendar and ISO weeks accept both numeric weekday spellings (#3610)
+# expect-stdout:
+#   2025-12-29
+#   2025-12-29
+#   2026-01-04
+#   2026-01-04
+#   2026-01-04
+#   2026-01-04
+#   2026-11-30
+#   calendar week directives cannot be combined with ISO week directives
+
+from std.datetime import Date, DateTimeError
+
+
+def print_parsed_date(text: str, format: str) -> None:
+    """Print the parsed date or the directive error."""
+    match Date.strptime(text, format):
+        Ok(date) => println(date.isoformat())
+        Err(error) => println(error.message())
+
+
+def main() -> None:
+    """Compare weekdays with Monday-first, Sunday-first, and ISO week numbers."""
+    print_parsed_date("2026 00 1", "%Y %W %u")
+    print_parsed_date("2026 00 1", "%Y %W %w")
+    print_parsed_date("2026 01 7", "%Y %U %u")
+    print_parsed_date("2026 01 0", "%Y %U %w")
+    print_parsed_date("2026 01 7", "%G %V %u")
+    print_parsed_date("2026 01 0", "%G %V %w")
+    print_parsed_date("2026-11-30 1", "%F %u")
+    print_parsed_date("26 01 01 1", "%g %V %W %u")

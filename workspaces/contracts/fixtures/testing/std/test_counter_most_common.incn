@@ -1,0 +1,19 @@
+# behavior: Counter ranking leaves the source entries in insertion order (#3610)
+# expect-stdout-contains:
+#   test_counter_most_common.incn::test_most_common_leaves_the_counter_in_insertion_order PASSED
+
+"""Counter ranking preserves the underlying entries."""
+
+from std.collections import Counter
+
+
+pub def test_most_common_leaves_the_counter_in_insertion_order() -> None:
+    """Rank current entries and leave the counter's original order intact."""
+    mut counter = Counter[str]()
+    counter.set("first", 2)
+    counter.set("removed", 3)
+    counter.set("second", 2)
+    counter.set("higher", 5)
+    counter.set("removed", 0)
+    assert counter.most_common() == [("higher", 5), ("first", 2), ("second", 2)]
+    assert counter.items() == [("first", 2), ("second", 2), ("higher", 5)]

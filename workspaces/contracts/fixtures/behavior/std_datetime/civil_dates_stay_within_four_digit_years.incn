@@ -1,0 +1,36 @@
+# behavior: Checked civil dates and date arithmetic stay within years 1 through 9999 (#3610)
+# expect-stdout:
+#   year must be in 1..9999
+#   year must be in 1..9999
+#   year must be in 1..9999
+#   year must be in 1..9999
+#   year must be in 1..9999
+#   0001-01-02
+#   9999-12-30
+# expect-stderr-contains:
+#   year must be in 1..9999
+# expect-exit: 101
+
+from std.datetime import Date, DateTimeError
+
+
+def print_date(result: Result[Date, DateTimeError]) -> None:
+    """Print the date or its range error."""
+    match result:
+        Ok(date) => println(date.isoformat())
+        Err(error) => println(error.message())
+
+
+def main() -> Result[None, DateTimeError]:
+    """Exercise checked construction, parsing, and day arithmetic at the civil limits."""
+    print_date(Date.from_fields(0, 12, 31))
+    print_date(Date.from_fields(-1, 1, 1))
+    print_date(Date.from_fields(10000, 1, 1))
+    print_date(Date.fromisoformat("0000-01-01"))
+    print_date(Date.fromisocalendar(9999, 52, 7))
+    first = Date.from_fields(1, 1, 1)?
+    last = Date.from_fields(9999, 12, 31)?
+    println(first.add_days(1).isoformat())
+    println(last.add_days(-1).isoformat())
+    println(first.add_days(-1).isoformat())
+    return Ok(None)
