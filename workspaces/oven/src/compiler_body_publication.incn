@@ -28,7 +28,7 @@ from pub::internal_models.records import (
 from pub::internal_models.source_value_records import source_value
 from pub::internal_models.namespace_order import encode_checking_basis
 from compiler_owner_retirement import retire_missing_functions, retire_missing_methods
-from compiler_owner_records import encode_body_frame, encode_eligibility, read_body_frame
+from compiler_owner_records import encode_body_frame, read_body_frame
 from store_selection_records import encode_binding
 from compiler_graph_records import EditCutoff, prepare_evaluation, reusable_evaluation
 from compiler_publication_local_receipts import PublicationLocalReceipts
@@ -71,7 +71,7 @@ from compiler_body_projection import (
     root,
     source_projection,
 )
-from compiler_body_keys import body_key, eligibility_key, namespace_header_key, namespace_key, project_declaration_slot
+from compiler_body_keys import body_key, namespace_header_key, namespace_key, project_declaration_slot
 from compiler_rust_records import RUST_SLOT, SelectedRustRecords, checked_rust_slots, selected_rust_values
 from compiler_plan_values import LOWERING_PROFILE
 from compiler_body_values import CoveredBodyOwners, SelectedBodyRecord
@@ -693,7 +693,7 @@ def stage_compiled_body_sources(
     mut captured_sources: Dict[str, SourceProjection],
 ) -> Result[StagedCompiledBodySources, str]:
     """
-    Stage source, dependency, declaration and eligibility records that authenticate compiler output rows, and the
+    Stage the source, dependency and declaration records that authenticate compiler output rows, and the
     unit's compiler generation, which every receipt of this publication reads.
     """
     scope = ReadScope(snapshot=transaction.id, profile=CHECKER_PROFILE)
@@ -724,12 +724,6 @@ def stage_compiled_body_sources(
         )?
         stage_put(prepared, declaration_key, value.declaration)
         source.add(declaration_key, value.declaration)
-        eligibility = eligibility_key(origin, value.identity, value.name)
-        stage_put(prepared, encode_record_key(eligibility)?, encode_eligibility(eligibility, None)?)
-    for fallback in outputs.fallbacks:
-        if let Some(identity) = fallback.identity:
-            eligibility = eligibility_key(origin, identity, fallback.name)
-            stage_put(prepared, encode_record_key(eligibility)?, encode_eligibility(eligibility, Some(fallback.reason))?)
     return Ok(
         StagedCompiledBodySources(
             transaction=prepared,
@@ -786,10 +780,7 @@ def stage_source_projection(
     """Stage one module header, declaration index and owner records through the prepared request authority."""
     stage_put(prepared, encode_record_key(projection.documentation_key())?, projection.encoded_documentation()?)
     for record in [projection.header, projection.declarations, projection.census, projection.positioned] + projection.feature_inputs:
-        key = encode_record_key(record.key)?
-        value = record.encoded()?
-        stage_put(prepared, key, value)
-        source.add(key, value)
+        stage_source_record(prepared, source, record)?
     for facet in projection.placements.keys():
         stage_source_record(prepared, source, projection.placements[facet])?
     for owner in projection.owners:
@@ -797,10 +788,7 @@ def stage_source_projection(
         if signatures:
             records.append(signature_record(owner))
         for record in records:
-            key = encode_record_key(record.key)?
-            value = record.encoded()?
-            stage_put(prepared, key, value)
-            source.add(key, value)
+            stage_source_record(prepared, source, record)?
     return Ok(None)
 
 
