@@ -14,6 +14,7 @@ from payload_types import PayloadAdmission
 from frozen_inputs import payload as frozen_payload
 from frozen_inputs import admit_registry_stores, cached_registry_store, read as frozen_document, registry_selection
 from error_text import json_result
+from rust_fact_values import fact_digest
 
 pub const PUBLICATION_SCHEMA: str = "incan.oven.unit-publication/1"
 
@@ -205,20 +206,24 @@ pub def admitted_registry_identity(path: Path) -> Result[Option[str], str]:
     The identity of the registry entry an artifact belongs to: `<store>/entries/sha256-<digest>/artifacts/<file>`
     names entry `sha256:<digest>`. Registry stores are content-named, so the entry directory is the producer identity.
     """
+    if let Some((store, entry)) = registry_entry_location(path):
+        if registry_store_admitted(store.0)?:
+            return Ok(Some(entry))
+    return Ok(None)
+
+
+pub def registry_entry_location(path: Path) -> Option[Tuple[Path, str]]:
+    """Read the entry encoded by a portable registry locator. Its owning receipt must authenticate the entry."""
     artifacts = path.parent()
     entry = artifacts.parent()
+    store = entry.parent()
     name = entry.name()
-    if artifacts.name() != "artifacts" or entry.parent().name() != "entries" or not name.startswith("sha256-"):
-        return Ok(None)
-    if not registry_store_admitted(entry.parent().0)?:
-        return Ok(None)
-    digest = name[len("sha256-"):]
-    if len(digest) != 64:
-        return Ok(None)
-    for character in digest:
-        if character not in "0123456789abcdef":
-            return Ok(None)
-    return Ok(Some(f"sha256:{digest}"))
+    if artifacts.name() != "artifacts" or store.name() != "entries" or not name.startswith("sha256-"):
+        return None
+    identity = "sha256:" + name[len("sha256-"):]
+    if not fact_digest(identity):
+        return None
+    return Some((store, identity))
 
 
 pub def import_payload(path: Path, identity: str, expected_payload: str = "") -> Result[None, str]:

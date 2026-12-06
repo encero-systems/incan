@@ -98,31 +98,6 @@ def unit_metadata(unit: RegistryUnit, rustc: str) -> Result[Tuple[str, str, str,
     return Ok((artifact, printed, name, digest))
 
 
-pub def bound_entries(units: list[RegistryUnit], paths: list[str]) -> Result[list[str], str]:
-    """Pin requested Loaf-offered identities after relocation; unrelated installation dependencies stay private."""
-    mut artifacts: Dict[str, str] = {}
-    mut hashes: Dict[str, str] = {}
-    for unit in units:
-        if unit.artifact != "":
-            artifacts[unit.artifact] = unit.entry
-        if unit.crate_hash != "":
-            hashes[unit.crate_hash] = unit.entry
-    rustc = rust_compiler(load_toolchain()?)
-    mut result: list[str] = []
-    for path in paths:
-        physical = Path(path).resolve().map_err((error) => f"cannot {error.message()}")?.0
-        mut entry = ""
-        if physical in artifacts:
-            entry = artifacts[physical]
-        else:
-            _name, digest = crate_identity(metadata(physical, rustc)?)?
-            if digest in hashes:
-                entry = hashes[digest]
-        if entry != "" and entry not in result:
-            result.append(entry)
-    return Ok(result)
-
-
 def metadata(artifact: str, rustc: str) -> Result[str, str]:
     """Read one artifact generation once with its pinned compiler; native dependencies are immutable metadata."""
     path = Path(artifact)

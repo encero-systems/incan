@@ -28,6 +28,7 @@ from observation import Observation, ObservationClock, observe, trace
 from pub::incan_platform.trace import Operation
 from jec import begin, record as record_work
 from registry_units import RegistryUnit, RegistrySelection, RegistryDemand, RegistryUnits
+from registry_binding import RegistryBindings
 from registry_runtime_demand import restrict_demands
 from registry_metadata import complete_legacy, completion_selection
 from registry_pages import (
@@ -380,7 +381,7 @@ pub def bind_installed_standard_registry(
     readings: NativeClosureInput,
 ) -> Result[None, str]:
     """Use installed registry bindings for a source graph rooted at a selected standard Loaf."""
-    if len(registry.units) == 0 or not standard_source_root(root)?:
+    if not standard_source_root(root)?:
         return Ok(None)
     return bind_standard_registry_facets(registry, root.parent(), facets, readings)
 
@@ -398,17 +399,12 @@ pub def bind_standard_registry_facets(
     2. Bind their declared registry aliases to the exact catalog entries recorded at publication.
     """
     # 1. Release providers carry the native support bindings for both profiles.
-    if len(registry.units) == 0:
-        return Ok(None)
     roots = set(
         [facet.project for facet in facets if len(facet.registry) > 0 and Path(facet.project).parent().0 == stdlib.0],
     )
     if len(roots) == 0:
         return Ok(None)
-    entries = {
-        registry.units[index].artifact: index
-        for index in range(len(registry.units)) if registry.units[index].artifact != ""
-    }
+    mut bindings = RegistryBindings.index(registry.units, readings)
     anchors = native_anchors()?
 
     # 2. An existing alias is part of the installed runtime's native closure and takes precedence over version modes.
@@ -427,9 +423,12 @@ pub def bind_standard_registry_facets(
             if len(paths) != 1:
                 return Err(f"{closure.0}: expected one installed registry binding for `{alias}`")
             path = closure_reference(directory, paths[0], anchors)?
-            if path not in entries:
-                return Err(f"{closure.0}: installed registry binding for `{alias}` names no catalog producer")
-            slot = entries[path]
+            found = bindings.find(registry.units, Path(path)).map_err(
+                (reason) => f"{closure.0}: installed registry binding for `{alias}`: {reason}",
+            )?
+            slot = match found:
+                Some(index) => index
+                None => return Err(f"{closure.0}: installed registry binding for `{alias}` names no registry entry")
             request = restrict_demands([demand], registry.offers)?[0]
             if not request.qualifies(registry.units[slot])?:
                 return Err(f"{closure.0}: installed registry binding for `{alias}` does not satisfy its declaration")

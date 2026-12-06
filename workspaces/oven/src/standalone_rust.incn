@@ -17,7 +17,7 @@ from rust_registry import read_registry_units
 from registry_units import RegistrySelection
 from rust_target import decoded
 from registry_units import RegistryDemand, RegistryUnits
-from registry_metadata import bound_entries
+from registry_binding import RegistryBindings
 from native_closure_input import native_bindings
 from native_references import closure_reference, native_anchors
 from toml_fields import optional_string, optional_strings, read_manifest
@@ -88,10 +88,11 @@ pub def bind_published(
     standard Loaves a checked program actually reaches.
     """
     mut bound = registry
-    for entry in bound_entries(bound.units, published_bindings(unit, toolchain, roots)?)?:
+    mut bindings = RegistryBindings.index(bound.units, toolchain.native_closures)
+    for entry in bindings.bound_entries(bound.units, published_bindings(unit, toolchain, roots)?)?:
         if ("target", entry) not in bound.anchors:
             bound.anchors.append(("target", entry))
-    for entry in bound_entries(bound.units, published_bindings(unit, toolchain, roots, true)?)?:
+    for entry in bindings.bound_entries(bound.units, published_bindings(unit, toolchain, roots, true)?)?:
         if ("target", entry) not in bound.installation_bindings:
             bound.installation_bindings.append(("target", entry))
     return Ok(bound)

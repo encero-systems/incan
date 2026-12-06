@@ -1,0 +1,72 @@
+"""Reconcile published native registry bindings with one selected catalog."""
+
+from std.fs import Path
+from std.json import JsonValue
+from error_text import json_result
+from json_fields import required_text
+from native_closure_input import NativeClosureInput
+from registry_units import RegistryUnit
+from rust_fact_values import fact_digest
+from unit_publication import registry_entry_location
+
+
+pub model RegistryBindings:
+    """The selected entry index and owning registry receipts read during one binding pass."""
+
+    entries: Dict[str, int]
+    readings: NativeClosureInput
+    externs: Dict[str, JsonValue] = {}
+
+    @staticmethod
+    pub def index(units: Borrowed[list[RegistryUnit]], readings: NativeClosureInput) -> Self:
+        """Index the selected catalog by producer identity without inspecting artifact locations."""
+        entries = {units[index].entry: index for index in range(len(units)) if units[index].entry != ""}
+        return RegistryBindings(entries=entries, readings=readings)
+
+    pub def find(
+        mut self, units: Borrowed[list[RegistryUnit]], recorded: Path,
+    ) -> Result[Option[int], str]:
+        """
+        Join a published registry reference to the selected entry and require the same payload.
+
+        Native extern pairs spell the entry in its portable store layout. Their owning registry receipt
+        supplies the digest. A local native extern has no registry entry.
+        """
+        match registry_entry_location(recorded):
+            None => return Ok(None)
+            Some((store, entry)) =>
+                expected = self.payload(store, entry)?
+                if entry not in self.entries:
+                    return Err(f"recorded registry entry {entry} with payload {expected} is absent from the catalog")
+                slot = self.entries[entry]
+                selected_store = Path(units[slot].directory).parent().parent()
+                selected = self.payload(selected_store, entry)?
+                if selected != expected:
+                    return Err(f"registry entry {entry} records payload {expected}, catalog has {selected}")
+                return Ok(Some(slot))
+
+    pub def bound_entries(
+        mut self, units: Borrowed[list[RegistryUnit]], paths: list[str],
+    ) -> Result[list[str], str]:
+        """Return the registry entries of published native externs, in order without duplicates."""
+        mut result: list[str] = []
+        for path in paths:
+            if let Some(slot) = self.find(units, Path(path)).map_err((reason) => f"{path}: {reason}")?:
+                entry = units[slot].entry
+                if entry not in result:
+                    result.append(entry)
+        return Ok(result)
+
+    def payload(mut self, store: Path, entry: str) -> Result[str, str]:
+        """Read only one linking projection per owning catalog and require a portable payload identity."""
+        closure = store.parent().joinpath("closure.json")
+        if closure.0 not in self.externs:
+            receipt = self.readings.read(closure)?
+            self.externs[closure.0] = json_result(receipt.require("externs"))?
+        external = json_result(self.externs[closure.0].require(entry)).map_err(
+            (reason) => f"{closure.0}: no registry payload for entry {entry}: {reason}",
+        )?
+        digest = "sha256:" + required_text(external, "payload_digest")?
+        if not fact_digest(digest):
+            return Err(f"{closure.0}: invalid payload identity {digest} for registry entry {entry}")
+        return Ok(digest)
