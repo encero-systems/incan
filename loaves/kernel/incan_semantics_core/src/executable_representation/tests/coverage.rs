@@ -8,6 +8,76 @@ use super::{
 };
 use crate::test_rows::{SourceMutRow, run_source_mut_rows};
 
+/// Methods and getters retain their checked receiver identities and erase ordinary local identities.
+#[test]
+fn published_member_bodies_keep_checked_receiver_identities() -> Result<(), Box<dyn std::error::Error>> {
+    use super::{ScopeId, SymbolNamespace};
+    use crate::ScopeDiscriminant;
+    use crate::body_ir::{LocalDecl, LocalId, LocalOrigin};
+
+    let source_origin = SymbolOrigin::Module(vec!["lib".into()]);
+    let package_origin = SymbolOrigin::Package {
+        library: "probe".into(),
+        module_path: vec!["lib".into()],
+    };
+    for (kind, mutable) in [
+        (SemanticSourceTargetKind::Method, true),
+        (SemanticSourceTargetKind::Property, false),
+    ] {
+        let mut source = body("member", 1);
+        let member = source.canonical.as_mut().ok_or("missing fixture member identity")?;
+        member.kind = kind;
+        member.namespace = SymbolNamespace::Member;
+        let eligible = BTreeSet::from([member.clone()]);
+        let receiver = CanonicalSymbolId {
+            namespace: SymbolNamespace::OrdinaryLexical,
+            origin: source_origin.clone(),
+            declaration_name: "self".into(),
+            kind: SemanticSourceTargetKind::Receiver,
+            scope_discriminant: Some(ScopeDiscriminant(1)),
+            declaration_span: source.span,
+        };
+        let local = CanonicalSymbolId {
+            declaration_name: "item".into(),
+            kind: SemanticSourceTargetKind::Local,
+            ..receiver.clone()
+        };
+        source.locals = vec![
+            LocalDecl {
+                id: LocalId(0),
+                name: Some("self".into()),
+                identity: Some(Box::new(receiver.clone())),
+                ty: IncanType::Primitive(IncanPrimitiveType::Int),
+                origin: LocalOrigin::Receiver { mutable },
+                scope: ScopeId(0),
+                span: source.span,
+            },
+            LocalDecl {
+                id: LocalId(1),
+                name: Some("item".into()),
+                identity: Some(Box::new(local)),
+                ty: IncanType::Primitive(IncanPrimitiveType::Int),
+                origin: LocalOrigin::UserBinding,
+                scope: ScopeId(0),
+                span: source.span,
+            },
+        ];
+        let projected = publication::project_body(&source, &module(Vec::new()), "probe", &eligible)
+            .map_err(|reason| reason.to_string())?;
+        let [receiver_local, ordinary_local] = projected.body.locals.as_slice() else {
+            return Err("publication changed the body local slots".into());
+        };
+        let expected = CanonicalSymbolId {
+            origin: package_origin.clone(),
+            ..receiver
+        };
+        assert_eq!(receiver_local.identity.as_deref(), Some(&expected));
+        assert!(ordinary_local.identity.is_none());
+        assert!(projected.requirements.is_empty());
+    }
+    Ok(())
+}
+
 /// A published binding can move in its source file without changing the native names consumers call.
 #[test]
 fn linked_static_paths_follow_the_declaration_name() -> Result<(), Box<dyn std::error::Error>> {
