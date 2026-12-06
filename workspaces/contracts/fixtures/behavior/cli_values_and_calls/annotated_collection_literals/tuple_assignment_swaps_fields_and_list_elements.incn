@@ -1,4 +1,4 @@
-# Former case tuple_assignment_swaps_fields_and_list_elements: a tuple assignment writes fields and list elements from the values read before the first write, so swapping two fields or two list elements exchanges them, and a field and a name can be assigned together
+# Former case tuple_assignment_swaps_fields_and_list_elements: a tuple assignment snapshots its fields before writing any target, including when a dictionary lookup supplies the tuple (#4135)
 
 class Grid:
     pub width: int
@@ -25,3 +25,15 @@ pub def main() -> None:
     mut total = 1
     grid.width, total = (total + 4, grid.width)
     println(f"{grid.width} {total}")
+    mut reads: list[int] = []
+    mut labels = ["old"]
+    entries: dict[str, tuple[str, int]] = {"one": ("stored", 2)}
+    labels[0], total = entries[key_once(reads)]
+    assert reads == [1]
+    assert labels[0] == "stored" and total == 2
+
+
+def key_once(mut reads: list[int]) -> str:
+    """Record the evaluation of the source tuple's key before assigning its fields."""
+    reads.append(1)
+    return "one"

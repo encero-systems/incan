@@ -20,6 +20,7 @@ use crate::carrier_operands::lower_union_isinstance;
 use crate::checked_values::scalar_place;
 use crate::collections::is_collection;
 use crate::decimal_plan::decimal_comparison;
+use crate::display_projections::SharedElementPath;
 use crate::element_borrows::shared_element_place;
 use crate::element_places::is_element_place;
 use crate::enum_display::native_enum_owner;
@@ -40,7 +41,7 @@ use crate::models::model_place;
 use crate::numerics::{integer_carrier, is_float_constant, numeric_carrier};
 use crate::operand_borrows::{borrow_scalar_operand, borrow_text_operand};
 use crate::optional_text_equality::optional_text_equality;
-use crate::options::carrier_layout;
+use crate::options::{carrier_layout, clone_tuple_operand};
 use crate::plan_indices::{plan_index, table_position};
 use crate::result_carriers::retained_reference_value;
 use crate::sequence_builtins::source_operand_type;
@@ -209,6 +210,15 @@ pub fn scalar_rvalue(
         Rvalue::Use(operand) => {
             if let Some(reference) = retained_reference_value(builder, operand, expected, span)? {
                 return Ok(RvalueKind::Use(reference));
+            }
+            if matches!(expected, PlanType::Tuple(_))
+                && let SourceOperand::Place(read) = operand
+                && is_element_place(builder, &read.place)?
+                && let Some(place) = SharedElementPath::local(builder, &read.place, span)?
+            {
+                // Materialize the selected tuple through one lookup so each field can be transferred from the
+                // snapshot while the original entry remains available.
+                return Ok(RvalueKind::Use(clone_tuple_operand(builder, place, span)?));
             }
             match owner_borrow(builder, operand, expected, span)? {
                 Some(reference) => Ok(RvalueKind::Use(reference)),

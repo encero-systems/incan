@@ -13,7 +13,7 @@ use incan_semantics_core::body_ir::{
 
 use crate::checked_values::{clone_nominal_operand, scalar_place};
 use crate::collections::{is_collection, is_owned_collection};
-use crate::display_projections::{SharedDisplayPath, structured_display_type};
+use crate::display_projections::{SharedElementPath, structured_display_type};
 use crate::element_places::{element_place_type, is_element_place};
 use crate::enum_display::{borrowed_enum_debug, display_enum_place, native_enum_owner, native_enum_text};
 use crate::frame::{
@@ -173,7 +173,7 @@ fn display_value_operand(
         if is_element_place(builder, &read.place)?
             && structured_display_type(&element_place_type(builder, &read.place)?)
         {
-            let place = match SharedDisplayPath::local(builder, &read.place, span)? {
+            let place = match SharedElementPath::local(builder, &read.place, span)? {
                 Some(place) => place,
                 // A slice (as opposed to an element) produces a new value.
                 None => materialized_receiver(builder, &read.place, span)?,
@@ -231,7 +231,7 @@ fn format_static_place(
     };
     let Some(observation) = StaticObservation::for_place(builder, &read.place, span)? else {
         if !matches!(style, FormatStyle::Debug) {
-            return SharedDisplayPath::with_static(builder, &read.place, span, |frame, place| {
+            return SharedElementPath::with_static(builder, &read.place, span, |frame, place| {
                 display_observed_value(frame, place, matches!(style, FormatStyle::TypeParameterDisplay), span)
             });
         }

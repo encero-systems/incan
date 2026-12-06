@@ -1,9 +1,9 @@
 //! Compound, multi-target, tuple-unpacking and chained assignments.
 
 use super::{
-    BodyBuilder, HashMap, HirSourceSpan, IncanPrimitiveType, IncanType, ReadCountdown, ResolvedOperatorKind,
-    SemanticSourceTargetKind, ast, bir, chained_integer_literal_types, hir_span, same_container_kind,
-    tuple_element_types, tuple_type_elements, unsupported_tuple_destructure,
+    BodyBuilder, CollectionTypeId, HashMap, HirSourceSpan, IncanPrimitiveType, IncanType, ReadCountdown,
+    ResolvedOperatorKind, SemanticSourceTargetKind, ast, bir, chained_integer_literal_types, hir_span,
+    same_container_kind, tuple_element_types, tuple_type_elements, unsupported_tuple_destructure,
 };
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
@@ -222,6 +222,93 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             .ok_or_else(|| format!("assignment target `{name}` is not writable"))
     }
 
+    /// Evaluate the tuple source once. A collection projection contains an evaluated index or key that a native
+    /// accessor may consume, so every field must read from the same materialized result. An ordinary structural
+    /// place has no accessor to repeat and keeps its existing field ownership policy.
+    fn lower_tuple_source(
+        &mut self,
+        source: &ast::Spanned<ast::Expr>,
+        checked_type: IncanType,
+        scope: bir::ScopeId,
+        span: HirSourceSpan,
+        out: &mut Vec<bir::Statement>,
+    ) -> (bir::Place, IncanType, bool) {
+        let operand = self.lower_expr_to_operand(source, scope, out);
+        let ty = self.retained_operand_type(&operand).unwrap_or(checked_type);
+        let operand = if matches!(&operand, bir::Operand::Place(read) if !read.place.projection.is_empty())
+            && self.tuple_source_uses_collection_lookup(source)
+        {
+            self.push_assign_temp(bir::Rvalue::Use(operand), ty.clone(), scope, hir_span(source.span), out)
+        } else {
+            operand
+        };
+        let consumes_tuple = matches!(&operand, bir::Operand::Place(read)
+            if read.fact == bir::OwnershipFact::Move && read.last_use && read.place.projection.is_empty());
+        let place = self.materialize_operand_to_place(operand, ty.clone(), scope, span, out);
+        let transfers_fields = consumes_tuple
+            || (place.projection.is_empty()
+                && place
+                    .local_id()
+                    .is_some_and(|local| self.locals[local.index()].origin == bir::LocalOrigin::Temporary));
+        (place, ty, transfers_fields)
+    }
+
+    /// Distinguish runtime list and dictionary lookups from a tuple's structural constant indices, even when a
+    /// structural field or tuple index follows the collection access.
+    fn tuple_source_uses_collection_lookup(&self, source: &ast::Spanned<ast::Expr>) -> bool {
+        let mut current = source;
+        loop {
+            current = match &current.node {
+                ast::Expr::Index(base, _) => {
+                    if self.type_info.resolved_operator_call(current.span).is_some() {
+                        return false;
+                    }
+                    let ty = self.resolve_ty(base.span);
+                    let mut receiver = &ty;
+                    while let IncanType::Ref(inner) | IncanType::RefMut(inner) = receiver {
+                        receiver = inner;
+                    }
+                    if matches!(
+                        receiver.collection(),
+                        Some((
+                            CollectionTypeId::List
+                                | CollectionTypeId::Dict
+                                | CollectionTypeId::FrozenList
+                                | CollectionTypeId::FrozenDict,
+                            _
+                        ))
+                    ) {
+                        return true;
+                    }
+                    base
+                }
+                ast::Expr::Field(base, _) | ast::Expr::Paren(base) | ast::Expr::BracketCallee(base) => base,
+                _ => return false,
+            };
+        }
+    }
+
+    /// Copy a Copy field or transfer it from a consumed tuple. A live source tuple keeps its projected read
+    /// policy so destructuring cannot invalidate the original storage.
+    fn tuple_source_field(
+        &mut self,
+        source: &bir::Place,
+        index: usize,
+        ty: &IncanType,
+        transfers_fields: bool,
+    ) -> bir::Operand {
+        let mut place = source.clone();
+        place
+            .projection
+            .push(bir::PlaceElem::structural_field(index.to_string()));
+        let (fact, last_use) = if transfers_fields && !self.reads_as_copy(ty) && !matches!(ty, IncanType::Ref(_)) {
+            (bir::OwnershipFact::Move, true)
+        } else {
+            self.ownership_fact_for_place(&place, ty)
+        };
+        bir::Operand::place(place, fact, last_use)
+    }
+
     /// Lower `a, b = value` / `let a, b = value` into a sequence of single-target `Assign` statements: materialize
     /// `value` once, then bind each name to the corresponding `.{index}` tuple-field projection off it, in
     /// left-to-right order. A freshly materialized result transfers non-Copy fields without requiring Clone.
@@ -251,19 +338,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             }
             return;
         }
-        let value_operand = self.lower_expr_to_operand(&tuple_unpack.value, scope, out);
-        let value_ty = self.retained_operand_type(&value_operand).unwrap_or(value_ty);
-        let consumes_tuple = matches!(&value_operand, bir::Operand::Place(read)
-            if read.fact == bir::OwnershipFact::Move && read.last_use && read.place.projection.is_empty());
-        let value_place = self.materialize_operand_to_place(value_operand, value_ty.clone(), scope, span, out);
+        let (value_place, value_ty, transfers_fields) =
+            self.lower_tuple_source(&tuple_unpack.value, value_ty, scope, span, out);
         let element_types = tuple_element_types(&value_ty, tuple_unpack.names.len());
-        // A fresh result has no source alias to preserve. Its fields transfer individually, including non-Clone
-        // SDK handles; borrowed source tuples continue through the ordinary projected ownership policy.
-        let transfers_fields = consumes_tuple
-            || (value_place.projection.is_empty()
-                && value_place
-                    .local_id()
-                    .is_some_and(|local| matches!(self.locals[local.index()].origin, bir::LocalOrigin::Temporary)));
 
         if tuple_unpack.names.len() != tuple_unpack.name_spans.len() {
             self.push_unsupported_stmt(
@@ -281,16 +358,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             .zip(&element_types)
             .enumerate()
         {
-            let mut element_place = value_place.clone();
-            element_place
-                .projection
-                .push(bir::PlaceElem::structural_field(index.to_string()));
-            let (fact, last_use) = if transfers_fields && !element_ty.abi_v0_facts().ownership.is_trivially_copy() {
-                (bir::OwnershipFact::Move, true)
-            } else {
-                self.ownership_fact_for_place(&element_place, element_ty)
-            };
-            let element_operand = bir::Operand::place(element_place, fact, last_use);
+            let element_operand = self.tuple_source_field(&value_place, index, element_ty, transfers_fields);
             let place = match self.bind_multi_target_name(
                 name,
                 element_ty.clone(),
@@ -340,18 +408,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             self.push_unsupported_stmt(reason, span, out);
             return;
         }
-        let value_operand = self.lower_expr_to_operand(&tuple_assign.value, scope, out);
-        let value_place = self.materialize_operand_to_place(value_operand, value_ty.clone(), scope, span, out);
+        let (value_place, value_ty, transfers_fields) =
+            self.lower_tuple_source(&tuple_assign.value, value_ty, scope, span, out);
         let element_types = tuple_element_types(&value_ty, tuple_assign.targets.len());
 
         let mut element_operands = Vec::with_capacity(tuple_assign.targets.len());
         for (index, element_ty) in element_types.iter().enumerate() {
-            let mut element_place = value_place.clone();
-            element_place
-                .projection
-                .push(bir::PlaceElem::structural_field(index.to_string()));
-            let (fact, last_use) = self.ownership_fact_for_place(&element_place, element_ty);
-            let element_operand = bir::Operand::place(element_place, fact, last_use);
+            let element_operand = self.tuple_source_field(&value_place, index, element_ty, transfers_fields);
             element_operands.push(self.push_assign_temp(
                 bir::Rvalue::Use(element_operand),
                 element_ty.clone(),

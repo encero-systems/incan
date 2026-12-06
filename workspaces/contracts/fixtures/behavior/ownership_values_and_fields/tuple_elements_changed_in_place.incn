@@ -1,4 +1,4 @@
-# behavior: tuple places retain mutation, borrowed equality and dictionary/set Result payload owners (#1530, #2256)
+# behavior: tuple places retain mutation and owners through reads and unpacking (#1530, #2256, #4135)
 # expect-stdout:
 #   2 3 4 5 6
 #   2 8
@@ -29,6 +29,7 @@ def main() -> None:
     2. Mutate tuple fields, nested lists and model elements.
     3. Compare shared tuple fields without consuming their data.
     4. Unpack dictionary and set fields from a Result payload without losing their owned values.
+    5. Unpack indexed tuples once, preserving each value across its uses.
     """
     # 1. Reach mutable list elements through local, nested and iterated tuples.
     mut pair: tuple[list[int], int] = ([], 0)
@@ -66,6 +67,11 @@ def main() -> None:
     match observe_collections():
         Ok(_) => pass
         Err(_) => assert false
+    # 5. Exercise the taken and skipped paths and keep the original collection entries readable.
+    assert labels(["one"], true) == ["one=one left", "one=one right"]
+    assert labels(["one"], false) == ["one=one left"]
+    observe_indexed_tuples(true, Some(1))
+    observe_indexed_tuples(false, None)
 
 
 def same_pair(holder: Holder, expected: tuple[list[int], int]) -> bool:
@@ -86,3 +92,54 @@ def observe_collections() -> Result[None, str]:
 def collection_payload() -> Result[tuple[list[Path], dict[str, Path], set[str]], str]:
     """Return exact nominal list/dictionary leaves and an independently owned set in one tuple."""
     return Ok(([Path("first")], {"root": Path("second")}, {"first", "second"}))
+
+
+def labels(keys: list[str], include_right: bool) -> list[str]:
+    """Unpack owned strings from a keyed tuple and format the second string only on request."""
+    mut entries: dict[str, tuple[str, str]] = {}
+    for key in keys:
+        entries[key] = (key + " left", key + " right")
+    mut result: list[str] = []
+    for key in keys:
+        left, right = entries[key]
+        result.append(f"{key}={left}")
+        if include_right:
+            result.append(f"{key}={right}")
+    return result
+
+
+def index_once(mut reads: list[int]) -> int:
+    """Record the evaluation of the collection index."""
+    reads.append(1)
+    return 0
+
+
+def key_once(mut reads: list[int]) -> str:
+    """Record the evaluation of the dictionary key."""
+    reads.append(1)
+    return "one"
+
+
+def observe_indexed_tuples(writable: bool, tag: Option[int]) -> None:
+    """Read mixed fields across a branch, a loop and a match, leaving one field unused."""
+    mut reads: list[int] = []
+    rows: list[tuple[int, str, int, str, str]] = [(7, "branch", 2, "match", "unused")]
+    mut first, branch, limit, matched, unused = rows[index_once(reads)]
+    assert reads == [1]
+    assert first == 7
+    if writable:
+        assert branch == "branch"
+        branch = "local"
+    for i in range(limit):
+        assert first > i
+    match tag:
+        Some(_) => assert matched == "match"
+        None => pass
+    assert rows[0][1] == "branch"
+    entries: dict[str, tuple[str, int, str]] = {"one": ("stored", 2, "loop")}
+    let text, count, repeated = entries[key_once(reads)]
+    assert reads == [1, 1]
+    assert text == "stored"
+    for _ in range(count):
+        assert repeated == "loop"
+    assert entries["one"][0] == "stored"

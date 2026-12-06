@@ -34,12 +34,12 @@ enum SharedStep<'a> {
 }
 
 /// A checked path that can be observed through shared storage. No lookup is evaluated until the full path is known.
-pub(crate) struct SharedDisplayPath<'a> {
+pub(crate) struct SharedElementPath<'a> {
     steps: Vec<SharedStep<'a>>,
     selected: PlanType,
 }
 
-impl<'a> SharedDisplayPath<'a> {
+impl<'a> SharedElementPath<'a> {
     /// Select a local's indexed storage, leaving value-producing projections such as slices to their ordinary read.
     pub(crate) fn local(
         builder: &mut Builder,
