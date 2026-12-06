@@ -15,7 +15,13 @@ from compiler_body_keys import IDENTITY_PROFILE
 from compiler_graph_records import decode_record_key
 from compiler_source_projection import SourceFamily
 from files import json_text, parse_json, read, read_bytes, write
-from lowering_record_fixtures import attempt_trace, command_proof, proof_count, stop_example_engine
+from lowering_record_fixtures import (
+    attempt_trace,
+    command_proof,
+    proof_count,
+    report_fixture_build,
+    stop_example_engine,
+)
 from scratch import scratch_directory
 from rust_argument_borrow_return_fixture import (
     rechecked_application_owners, require_retained_dependency_reader, write_borrowing_provider,
@@ -259,6 +265,82 @@ pub def test_an_edit_that_moves_what_a_fallback_body_names_reaches_the_program()
     again = records_run(binary, app, store)?
     assert again.output == edited.output and proof_count(again.report, "body_evaluations")? == 0, again.output
     return stop_example_engine(binary, store)
+
+
+pub def test_release_builds_use_the_selected_path_loaf_version() -> Result[None, str]:
+    """Release entries agree across warm and fresh Bakeries after a path Loaf version change."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    warm = root.joinpath("warm")
+    fresh = root.joinpath("fresh")
+    exercised = exercise_release_versions(root, binary, warm, fresh)
+
+    mut stopped: Result[None, str] = Ok(None)
+    for store in [warm, fresh]:
+        if store.joinpath("CURRENT").is_file():
+            match stop_example_engine(binary, store):
+                Ok(_) => pass
+                Err(reason) => stopped = Err(reason)
+    exercised?
+    return stopped
+
+
+def exercise_release_versions(root: Path, binary: str, warm: Path, fresh: Path) -> Result[None, str]:
+    """
+    1. Release-build a program that passes a model from its project library to a path Loaf.
+    2. Compare the next version in the kept Bakery with the same version in a fresh Bakery.
+    3. Return to the first version and use its kept executable.
+    """
+    # 1. Seed the kept Bakery with the original path Loaf and the project's shared library.
+    program = "from pub::pathlib import lease\nfrom session import snapshot\n\n"
+    main = program + "def main() -> None:\n    println(lease(snapshot()))\n"
+    provider = "pub model Snapshot:\n    pub text: str\n\npub def lease(view: Snapshot) -> str:\n    return view.text\n"
+    app = write_path_dependency(root, provider, main)?
+    manifest = app.joinpath("loaf.toml")
+    scripts = read(manifest)?.replace(
+        "main = \"src/main.incn\"\n",
+        "main = \"src/main.incn\"\nsecond = \"src/second.incn\"\n",
+    )
+    write(manifest, scripts)?
+    write(app.joinpath("src/second.incn"), main)?
+    write(app.joinpath("src/session.incn"), "from pub::pathlib import Snapshot\n\n"
+        + "pub def snapshot() -> Snapshot:\n    return Snapshot(text=\"selected\")\n")?
+    original = app.joinpath("src/main.incn")
+    second = app.joinpath("src/second.incn")
+    _ = report_fixture_build(binary, original, warm)?
+
+    # 2. Edit only the provider manifest and compare the two release executions.
+    dependency = root.joinpath("lib/loaf.toml")
+    first = read(dependency)?
+    write(dependency, first.replace("version = \"0.1.0\"", "version = \"0.2.0\""))?
+    edited, _edited_report = release_version_run(binary, second, warm)?
+    cold, _cold_report = release_version_run(binary, second, fresh)?
+    if edited != cold or edited != "selected\n":
+        return Err(f"the kept Bakery printed {edited}; the fresh Bakery printed {cold}")
+
+    # 3. Restore the earlier binding and require a native hit.
+    write(dependency, first)?
+    restored, report = release_version_run(binary, original, warm)?
+    if restored != "selected\n" or proof_count(report, "native_bakes")? != 0:
+        return Err("returning to the original path Loaf version lost its kept executable")
+    return Ok(None)
+
+
+def release_version_run(binary: str, source: Path, store: Path) -> Result[tuple[str, JsonValue], str]:
+    """Run a release entry with exact program stdout and no compile diagnostics."""
+    outcome = Command
+        .new(binary)
+        .args(["run", source.0, "--profile", "release", "--engine-report"])
+        .env("INCAN_BAKERY", store.0)
+        .output()
+        .map_err((error) => str(error))?
+    output = from_utf8(outcome.stdout).map_err((error) => str(error))?
+    diagnostics = from_utf8(outcome.stderr).map_err((error) => str(error))?
+    if not outcome.status.success() or diagnostics != "":
+        return Err(f"release run: status={outcome.status.code()} stdout={output} stderr={diagnostics}")
+    report = command_proof(outcome.stdout)?
+    return Ok(("\n".join(output.split("\n")[1:]), report))
 
 
 def class_dependency_fixture(root: Path, member: bool = true) -> Result[Path, str]:
