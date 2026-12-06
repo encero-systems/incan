@@ -2,8 +2,8 @@
 
 use super::PrivateOutput;
 use super::stable_link::{
-    COMPLETED_ARGUMENT, LinkedObjects, PreviousObject, content_object_digest, content_object_path, file_identity,
-    recalls_regular_digest, remember_regular_digest,
+    COMPLETED_ARGUMENT, LinkedObjects, PreviousObject, RegularDigestMemo, content_object_digest, content_object_path,
+    file_identity, remember_regular_digest,
 };
 use crate::byte_lengths::recorded_length;
 use serde::{Deserialize, Serialize};
@@ -150,7 +150,7 @@ fn legacy_products(selected: LegacyLink, native_store: &Path, incremental: &Path
     prior
 }
 
-/// Discover local saved slots independently of the payload and admit only memoized observations with its digest.
+/// Discover local saved slots and authenticate them against the digest in the independently selected witness.
 fn canonical_products(
     selected: StoredLink,
     native_store: &Path,
@@ -164,10 +164,7 @@ fn canonical_products(
         else {
             continue;
         };
-        let Some(metadata) = sessions.iter().find_map(|session| {
-            let metadata = fs::symlink_metadata(session.join(&product.saved_name)).ok()?;
-            (metadata.is_file() && recalls_regular_digest(native_store, &metadata, &product.sha256)).then_some(metadata)
-        }) else {
+        let Some(metadata) = canonical_slot(&sessions, native_store, &product) else {
             continue;
         };
         let record = PreviousObject {
@@ -183,6 +180,30 @@ fn canonical_products(
         }
     }
     prior
+}
+
+/// Prefer an existing matching memo across the finalized sessions. On a miss, authenticate at most the newest
+/// unrecorded slot, so historical sessions cost no object reads when a memo already qualifies.
+fn canonical_slot(sessions: &[PathBuf], native_store: &Path, product: &StoredProduct) -> Option<fs::Metadata> {
+    let mut unrecorded = None;
+    let recorded = sessions.iter().find_map(|session| {
+        let path = session.join(&product.saved_name);
+        let metadata = fs::symlink_metadata(&path).ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        let memo = RegularDigestMemo::new(native_store, &metadata);
+        match memo.recall() {
+            Some(digest) if digest == product.sha256 => return Some(metadata),
+            None if unrecorded.is_none() => unrecorded = Some((path, metadata, memo)),
+            _ => {}
+        }
+        None
+    });
+    recorded.or_else(|| {
+        let (path, metadata, memo) = unrecorded?;
+        memo.settle(&path, &metadata, &product.sha256).then_some(metadata)
+    })
 }
 
 /// Inspect only rustc's finalized children, preferring the newest fixed-width session timestamp as rustc does.
@@ -348,84 +369,164 @@ fn linked_products(receipt: &File, native_store: &Path, incremental: &Path) -> O
 
 #[cfg(test)]
 mod tests {
-    use super::{FORMAT, canonical_products, content_object_path, fs, linked_products};
+    use super::{FORMAT, StoredLink, canonical_products, content_object_path, fs, linked_products};
+    use crate::adapter::stable_link::tests::take_link_work;
     use crate::adapter::stable_link::{
-        CompletedObject, LinkedObject, LinkedObjects, file_identity, settle_test_inputs,
+        CompletedObject, LinkedObject, LinkedObjects, RegularDigestMemo, file_identity, settle_test_inputs,
     };
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::MetadataExt;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    const OBJECT: &[u8] = b"native object";
 
     /// Two successful links can publish equal companions from different Bakery and rustc session placements.
     #[test]
     fn a_completed_object_witness_contains_only_logical_names_and_content() -> Result<(), Box<dyn std::error::Error>> {
         let scratch = tempfile::tempdir()?;
-        let first = completed_witness(&scratch.path().join("first"), "s-first-finalized", false)?;
-        let second = completed_witness(&scratch.path().join("second"), "s-second-finalized", true)?;
+        let root = scratch.path().canonicalize()?;
+        let first = completed_witness(&root.join("first"), "s-first-finalized", false)?;
+        let second = completed_witness(&root.join("second"), "s-second-finalized", true)?;
         assert_eq!(first, second);
         let witness: serde_json::Value = serde_json::from_slice(&first)?;
         assert_eq!(witness["format"], FORMAT);
         assert_eq!(witness["products"][0]["saved_name"], "regular.o");
-        assert_eq!(
-            witness["products"][0]["sha256"],
-            hex::encode(Sha256::digest(b"native object"))
-        );
+        assert_eq!(witness["products"][0]["sha256"], hex::encode(Sha256::digest(OBJECT)));
         assert_eq!(witness["products"][0].as_object().map(|member| member.len()), Some(3));
         Ok(())
     }
 
-    /// Give a real regular file identity to a synthetic completed-link handoff and inspect its wire projection.
+    /// A link that writes the digest memo immediately makes its settled slot available without hashing it.
     fn completed_witness(root: &Path, session: &str, restored: bool) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        let incremental = root.join("incremental");
-        let finalized = incremental.join("crate").join(session);
-        fs::create_dir_all(&finalized)?;
-        let source = finalized.join("regular.o");
-        fs::write(&source, b"native object")?;
-        if !restored {
-            // Put one fixture inside a whole-second stamp window even on a fine-resolution filesystem.
-            let next_second = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + 1;
-            let modified = UNIX_EPOCH + Duration::from_secs(next_second);
-            fs::File::options()
-                .write(true)
-                .open(&source)?
-                .set_times(fs::FileTimes::new().set_modified(modified))?;
-        }
-        settle_test_inputs(&[&source])?;
-        let metadata = fs::metadata(&source)?;
-        let store = root.join("native-shared");
-        let digest = hex::encode(Sha256::digest(b"native object"));
-        let selected = content_object_path(&store, &digest).ok_or("invalid content name")?;
-        let entry = CompletedObject {
-            group: "regular".into(),
-            source: source.clone(),
-            source_identity: file_identity(&metadata),
-            cached_source: restored.then_some(source),
-            same_cache_file: restored,
-            saved_name: "regular.o".into(),
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            length: metadata.len(),
-            modified: (metadata.mtime(), metadata.mtime_nsec()),
-        };
-        let handoff = LinkedObjects {
-            finalized,
-            entries: vec![LinkedObject {
-                completed: entry,
-                selected,
-            }],
-        };
-        let receipt = tempfile::NamedTempFile::new_in(root)?;
-        serde_json::to_writer(receipt.as_file(), &handoff)?;
-        let witness = linked_products(receipt.as_file(), &store, &incremental).ok_or("missing witness")?;
-        let bytes = serde_json::to_vec(&witness)?;
-        let prior = canonical_products(witness, &store, &incremental);
-        assert_eq!(prior.len(), 1, "the finalized local object lost its digest memo");
-        let saved = prior.get("regular").ok_or("missing prior slot")?;
+        let fixture = FinalizedObject::new(root, session, restored)?;
+        settle_test_inputs(&[&fixture.source])?;
+        let witness = fixture.link()?;
+        assert!(fixture.memoized()?);
+        let newer = fixture.incremental.join("crate/s-z-finalized");
+        fs::create_dir_all(&newer)?;
+        let unrecorded = newer.join("regular.o");
+        fs::write(&unrecorded, OBJECT)?;
+        settle_test_inputs(&[&unrecorded])?;
+        let _ = take_link_work();
+        assert_eq!(fixture.reusable(&witness)?, 1);
+        assert_eq!(take_link_work().hashed(), 0);
+        Ok(witness)
+    }
+
+    /// A link in the change tick declines the memo, which the first settled lookup supplies with one hash.
+    #[test]
+    fn a_finalized_slot_gets_its_memo_at_the_first_settled_lookup() -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = tempfile::tempdir()?;
+        let fixture = FinalizedObject::new(scratch.path(), "s-first-finalized", false)?;
+        let witness = fixture.link()?;
+        assert!(!fixture.memoized()?);
+        let _ = take_link_work();
+        assert_eq!(fixture.reusable(&witness)?, 0);
+        assert_eq!(take_link_work().hashed(), 0);
+        settle_test_inputs(&[&fixture.source])?;
+
         assert_eq!(
-            saved.selected,
-            content_object_path(&store, &digest).ok_or("invalid object name")?
+            fixture.reusable(&witness)?,
+            1,
+            "the settled slot never acquired its memo"
         );
-        Ok(bytes)
+        assert_eq!(take_link_work().hashed(), fs::metadata(&fixture.source)?.len());
+        assert!(fixture.memoized()?);
+
+        assert_eq!(fixture.reusable(&witness)?, 1);
+        assert_eq!(take_link_work().hashed(), 0);
+
+        fs::write(&fixture.source, b"other object!")?;
+        settle_test_inputs(&[&fixture.source])?;
+        assert_eq!(fixture.reusable(&witness)?, 0);
+        assert!(!fixture.memoized()?);
+        Ok(())
+    }
+
+    struct FinalizedObject {
+        incremental: PathBuf,
+        source: PathBuf,
+        store: PathBuf,
+        digest: String,
+        receipt: tempfile::NamedTempFile,
+    }
+
+    impl FinalizedObject {
+        /// Give a real finalized regular slot and its identity to a synthetic completed-link handoff.
+        fn new(root: &Path, session: &str, restored: bool) -> Result<Self, Box<dyn std::error::Error>> {
+            let incremental = root.join("incremental");
+            let finalized = incremental.join("crate").join(session);
+            fs::create_dir_all(&finalized)?;
+            let source = finalized.join("regular.o");
+            fs::write(&source, OBJECT)?;
+            if !restored {
+                // Put one fixture inside a whole-second stamp window even on a fine-resolution filesystem.
+                let next_second = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + 1;
+                let modified = UNIX_EPOCH + Duration::from_secs(next_second);
+                fs::File::options()
+                    .write(true)
+                    .open(&source)?
+                    .set_times(fs::FileTimes::new().set_modified(modified))?;
+            }
+            let metadata = fs::metadata(&source)?;
+            let store = root.join("native-shared");
+            let digest = hex::encode(Sha256::digest(OBJECT));
+            let selected = content_object_path(&store, &digest).ok_or("invalid content name")?;
+            let entry = CompletedObject {
+                group: "regular".into(),
+                source: source.clone(),
+                source_identity: file_identity(&metadata),
+                cached_source: restored.then(|| source.clone()),
+                same_cache_file: restored,
+                saved_name: "regular.o".into(),
+                device: metadata.dev(),
+                inode: metadata.ino(),
+                length: metadata.len(),
+                modified: (metadata.mtime(), metadata.mtime_nsec()),
+            };
+            let handoff = LinkedObjects {
+                finalized,
+                entries: vec![LinkedObject {
+                    completed: entry,
+                    selected,
+                }],
+            };
+            let receipt = tempfile::NamedTempFile::new_in(root)?;
+            serde_json::to_writer(receipt.as_file(), &handoff)?;
+            Ok(Self {
+                incremental,
+                source,
+                store,
+                digest,
+                receipt,
+            })
+        }
+
+        /// Read the content witness produced from the completed handoff by the real publish path.
+        fn link(&self) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+            let witness =
+                linked_products(self.receipt.as_file(), &self.store, &self.incremental).ok_or("missing witness")?;
+            Ok(serde_json::to_vec(&witness)?)
+        }
+
+        /// Read an identity memo directly so admission cannot hide when it was written.
+        fn memoized(&self) -> std::io::Result<bool> {
+            let memo = RegularDigestMemo::new(&self.store, &fs::metadata(&self.source)?);
+            Ok(memo.recall().as_deref() == Some(self.digest.as_str()))
+        }
+
+        /// Admit the same published witness from a new lookup and check any selected content path.
+        fn reusable(&self, witness: &[u8]) -> Result<usize, Box<dyn std::error::Error>> {
+            let stored: StoredLink = serde_json::from_slice(witness)?;
+            let prior = canonical_products(stored, &self.store, &self.incremental);
+            if let Some(saved) = prior.get("regular") {
+                assert_eq!(
+                    saved.selected,
+                    content_object_path(&self.store, &self.digest).ok_or("invalid object name")?
+                );
+            }
+            Ok(prior.len())
+        }
     }
 }
