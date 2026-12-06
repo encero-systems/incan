@@ -24,6 +24,16 @@ pub fn frozen_list_length_ref<T: 'static>(value: &FrozenList<T>) -> i64 {
     int_length(value.len())
 }
 
+/// Test an exact-type probe against baked list elements without taking ownership of any element.
+pub fn frozen_list_contains<T: PartialEq + 'static>(value: &FrozenList<T>, probe: &T) -> bool {
+    value.as_slice().contains(probe)
+}
+
+/// Test a probe whose native representation differs from the list's baked element layout.
+pub fn frozen_list_contains_by<T: 'static, Q>(value: &FrozenList<T>, probe: &Q, matches: fn(&T, &Q) -> bool) -> bool {
+    value.iter().any(|stored| matches(stored, probe))
+}
+
 /// Lend the selected element of a frozen list, keeping the ordinary signed-index and bounds behavior.
 pub fn borrow_frozen_list<T: 'static>(value: &FrozenList<T>, index: i64) -> &'static T {
     list_get(value.as_slice(), index)
@@ -32,6 +42,16 @@ pub fn borrow_frozen_list<T: 'static>(value: &FrozenList<T>, index: i64) -> &'st
 /// Measure borrowed static set storage.
 pub fn frozen_set_length_ref<T: 'static>(value: &FrozenSet<T>) -> i64 {
     int_length(value.len())
+}
+
+/// Test an exact-type probe through the frozen set's borrowed membership operation.
+pub fn frozen_set_contains<T: PartialEq + 'static>(value: &FrozenSet<T>, probe: &T) -> bool {
+    value.contains(probe)
+}
+
+/// Test a probe whose native representation differs from the set's baked element layout.
+pub fn frozen_set_contains_by<T: 'static, Q>(value: &FrozenSet<T>, probe: &Q, matches: fn(&T, &Q) -> bool) -> bool {
+    value.iter().any(|stored| matches(stored, probe))
 }
 
 /// Measure borrowed static dictionary storage, duplicate keys included.

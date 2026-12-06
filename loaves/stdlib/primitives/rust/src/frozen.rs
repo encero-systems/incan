@@ -377,7 +377,7 @@ impl<T: 'static> FrozenSet<T> {
     where
         T: PartialEq,
     {
-        self.data.iter().any(|x| x == item)
+        self.data.contains(item)
     }
 
     /// Return the underlying slice.

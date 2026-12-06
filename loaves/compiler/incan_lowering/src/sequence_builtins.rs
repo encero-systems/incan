@@ -93,7 +93,7 @@ pub fn lower_sequence_builtin(
     if arguments.len() != 1 {
         return Err("unsupported Body IR sequence builtin arity".into());
     }
-    let receiver = shared_sequence_receiver(builder, arguments, span, false)?;
+    let receiver = shared_sequence_receiver(builder, arguments, span)?;
     let (leaf, depth) = require_list_shape(
         &place_type(&builder.locals, &receiver),
         "unsupported Body IR sequence builtin type",

@@ -1,10 +1,11 @@
-//! Borrowed dictionary probes whose checked values differ from their baked key storage.
+//! Borrowed membership and dictionary probes over baked collection storage.
 
+use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_mir_plan_native::{
     Constant, Function, Local, Operand, OperandKind, Parameter, Place, PlanType, RvalueKind, SourceSpan,
-    TerminatorKind, assign as plan_assign, place as plan_place,
+    TerminatorKind, UnaryOp, assign as plan_assign, place as plan_place,
 };
-use incan_semantics_core::body_ir::Operand as SourceOperand;
+use incan_semantics_core::body_ir::{ArgumentElement, Operand as SourceOperand, Place as SourcePlace};
 
 use crate::calls::instantiated_external_call;
 use crate::carrier_operands::boundary_operand;
@@ -13,7 +14,11 @@ use crate::element_places::is_element_place;
 use crate::frame::{Builder, dereferenced_place, literal, place_type, read_place, temporary, value_type};
 use crate::frozen_plan::frozen_read_type;
 use crate::generator_expressions::step_pointer;
-use crate::layout_types::shared_receiver_type;
+use crate::layout_types::{collection_leaf, shared_receiver_type};
+use crate::list_methods::{admit_membership_equality, argument_value, call_destination};
+use crate::list_values::collection_read_storage;
+use crate::operand_borrows::borrow_text_operand;
+use crate::sequence_builtins::argument_type;
 use crate::statements::finish_return;
 use crate::static_observations::borrow_observed_place;
 use crate::string_input::{SyntheticFrame, synthetic_builder};
@@ -37,8 +42,14 @@ pub(crate) fn borrow_key_probe(
         && !is_element_place(builder, &read.place)?
     {
         let place = scalar_place(builder, &read.place, span)?;
-        if place_type(&builder.locals, &place) == observed {
+        let carrier = place_type(&builder.locals, &place);
+        if carrier == observed {
             return borrow_observed_place(builder, place, span);
+        }
+        if let Ok((referent, false)) = crate::explicit_arguments::reference_contract(&carrier)
+            && referent == observed
+        {
+            return Ok(read_place(place, false, span));
         }
     }
     let value = boundary_operand(builder, source, &observed, span)?;
@@ -63,6 +74,85 @@ pub(crate) fn borrow_frozen_receiver(
         return Ok(read_place(place, false, span));
     }
     borrow_observed_place(builder, place, span)
+}
+
+/// Test membership against the frozen wrapper's stored elements. Cross-layout probes compare borrowed components,
+/// while same-layout and whole-text probes call their native equality operations directly.
+pub(crate) fn frozen_sequence_contains(
+    builder: &mut Builder,
+    negated: bool,
+    arguments: &[ArgumentElement],
+    destination: &Option<SourcePlace>,
+    span: &SourceSpan,
+) -> Result<bool, String> {
+    let (PlanType::FrozenCollection(name, fields) | PlanType::FrozenCollectionRef(name, fields)) =
+        argument_type(builder, arguments, 0, span)?
+    else {
+        return Ok(false);
+    };
+    let (text, exact, different) = match collections::from_str(&name) {
+        Some(CollectionTypeId::FrozenList) => (
+            "incan_std_primitives::frozen::frozen_list_contains_text",
+            "incan_native_runtime::frozen_list_contains",
+            "incan_native_runtime::frozen_list_contains_by",
+        ),
+        Some(CollectionTypeId::FrozenSet) => (
+            "incan_std_primitives::frozen::frozen_set_contains_text",
+            "incan_native_runtime::frozen_set_contains",
+            "incan_native_runtime::frozen_set_contains_by",
+        ),
+        _ => return Ok(false),
+    };
+    let ([storage], Some(source)) = (fields.as_slice(), arguments[1].as_one()) else {
+        return Err("unsupported Body IR frozen membership shape".into());
+    };
+    let (OperandKind::Copy(receiver) | OperandKind::Move(receiver)) = argument_value(builder, arguments, 0, span)?.kind
+    else {
+        return Err("invalid frozen membership receiver storage".into());
+    };
+    let output = call_destination(builder, destination, PlanType::Bool, span)?;
+    if matches!(storage, PlanType::StaticText | PlanType::FrozenStr) {
+        let receiver = collection_read_storage(builder, receiver, span)?;
+        let probe = borrow_text_operand(builder, source, span)?;
+        let parameters = vec![
+            PlanType::FrozenCollection(name, vec![storage.clone()]),
+            PlanType::StringRef,
+        ];
+        instantiated_external_call(
+            builder,
+            text,
+            fields,
+            parameters,
+            PlanType::Bool,
+            vec![read_place(receiver, false, span), probe],
+            output.clone(),
+            span,
+        )?;
+    } else {
+        let receiver = borrow_frozen_receiver(builder, receiver, span)?;
+        let probe = borrow_key_probe(builder, source, storage, span)?;
+        if needs_key_predicate(storage) {
+            run_probe(builder, different, receiver, &fields, probe, output.clone(), span)?;
+        } else {
+            admit_membership_equality(builder, &collection_leaf(storage)?)?;
+            let parameters = vec![value_type(builder, &receiver)?, value_type(builder, &probe)?];
+            instantiated_external_call(
+                builder,
+                exact,
+                fields,
+                parameters,
+                PlanType::Bool,
+                vec![receiver, probe],
+                output.clone(),
+                span,
+            )?;
+        }
+    }
+    if negated {
+        let result = read_place(output.clone(), false, span);
+        builder.emit(plan_assign(output, RvalueKind::Unary(UnaryOp::Not, result), span));
+    }
+    Ok(true)
 }
 
 /// Borrow the selected value using a predicate over the actual stored and observed key carriers.
@@ -107,7 +197,7 @@ pub(crate) fn contains_dictionary_key(
     )
 }
 
-/// Connect the native helper to a compiler-owned predicate over two borrowed values.
+/// Connect a borrowed lookup to a predicate over the baked and observed layouts.
 fn run_probe(
     builder: &mut Builder,
     helper: &str,
@@ -117,8 +207,8 @@ fn run_probe(
     output: Place,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let [storage, value] = fields else {
-        return Err("invalid frozen dictionary probe layout".into());
+    let Some((storage, values)) = fields.split_first() else {
+        return Err("invalid frozen probe layout".into());
     };
     let observed = frozen_read_type(storage);
     let signature = vec![
@@ -137,7 +227,10 @@ fn run_probe(
     instantiated_external_call(
         builder,
         helper,
-        vec![storage.clone(), observed, value.clone()],
+        std::iter::once(storage.clone())
+            .chain(std::iter::once(observed))
+            .chain(values.iter().cloned())
+            .collect(),
         inputs,
         result,
         vec![receiver, probe, pointer],
