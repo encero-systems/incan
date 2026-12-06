@@ -68,8 +68,11 @@ const DECLARED_SCRIPTS_PART: int = 5
 
 
 def epoch_description(version: int) -> Description:
-    """Describe each retained epoch format, including v5's compiler environment witnesses."""
+    """Describe retained epochs, including the volume identity carried by version seven."""
     mut profile = "incan.engine.build-epoch/3"
+    mut stamp = META
+    if version >= 7:
+        stamp = "tuple<i64,i64,i64,i64,i64,i64,string>"
     mut declarations = "list<tuple<string,list<tuple<string,string>>,string,string,list<string>>>"
     if version >= 4:
         profile = f"incan.engine.build-epoch/{version}"
@@ -78,18 +81,18 @@ def epoch_description(version: int) -> Description:
         ModelField(identity=b"absent", name="absent", storage="list<tuple<string,string>>"),
         ModelField(identity=b"admitt", name="admitted", storage="list<string>"),
         ModelField(identity=b"declar", name="declarations", storage=declarations),
-        ModelField(identity=b"inputs", name="inputs", storage=f"list<tuple<string,string,{META},string,boolean>>"),
+        ModelField(identity=b"inputs", name="inputs", storage=f"list<tuple<string,string,{stamp},string,boolean>>"),
         ModelField(
             identity=b"listin",
             name="listings",
-            storage=f"list<tuple<string,{META},boolean,list<string>,list<string>>>",
+            storage=f"list<tuple<string,{stamp},boolean,list<string>,list<string>>>",
         ),
         ModelField(identity=b"roots_", name="roots", storage="list<string>"),
         ModelField(identity=b"select", name="selection", storage="tuple<string,string,list<string>>"),
     ]
     if version >= 5:
         fields.append(ModelField(identity=b"witenv", name="compiler_environment", storage="list<tuple<string,string>>"))
-    if version == 6:
+    if version >= 6:
         fields.append(
             ModelField(identity=b"witset", name="compiler_environment_observed", storage="boolean"),
         )
@@ -138,13 +141,20 @@ def metadata(value: FileMetadata) -> Value:
             signed(value.mode),
             signed(value.modified_ns),
             signed(value.changed_ns),
+            Value.Text(value.volume),
         ],
     )
 
 
-def read_metadata(value: Value) -> Result[FileMetadata, str]:
-    """Restore device, inode, size, mode and both timestamps from the fixed-width metadata tuple."""
-    p = tuple_items(value, 6)?
+def read_metadata(value: Value, version: int) -> Result[FileMetadata, str]:
+    """Restore the status tuple, including the volume on versions that bound it to the stamp."""
+    mut parts = 6
+    if version >= 7:
+        parts = 7
+    p = tuple_items(value, parts)?
+    mut volume = ""
+    if version >= 7:
+        volume = text(p[6])?
     return Ok(
         FileMetadata(
             device=number(p[METADATA_DEVICE_PART])?,
@@ -153,6 +163,7 @@ def read_metadata(value: Value) -> Result[FileMetadata, str]:
             mode=number(p[METADATA_MODE_PART])?,
             modified_ns=number(p[METADATA_MODIFIED_PART])?,
             changed_ns=number(p[METADATA_CHANGED_PART])?,
+            volume=volume,
         ),
     )
 
@@ -230,7 +241,7 @@ pub def encode_epoch(epoch: BuildEpoch) -> Result[bytes, str]:
     witnesses = [Value.Tuple([Value.Text(name), Value.Text(digest)]) for name, digest in environment]
     fields.append(required_value(b"witenv", Value.List(witnesses)))
     fields.append(required_value(b"witset", Value.Boolean(epoch.compiler_environment is not None)))
-    return encode_graph_row(EPOCH, epoch_description(6), fields)
+    return encode_graph_row(EPOCH, epoch_description(7), fields)
 
 
 pub def read_epoch(data: bytes) -> Result[BuildEpoch, str]:
@@ -264,9 +275,9 @@ pub def read_epoch(data: bytes) -> Result[BuildEpoch, str]:
             CapturedInput(
                 path=text(p[INPUT_PATH_PART])?,
                 role=role_of(text(p[INPUT_ROLE_PART])?)?,
-                metadata=read_metadata(p[INPUT_METADATA_PART])?,
+                metadata=read_metadata(p[INPUT_METADATA_PART], version)?,
                 digest=text(p[INPUT_DIGEST_PART])?,
-                settled=flag(p[INPUT_SETTLED_PART])? and version == 6,
+                settled=flag(p[INPUT_SETTLED_PART])? and version >= 6,
             ),
         )
     mut listings: list[CapturedListing] = []
@@ -275,8 +286,8 @@ pub def read_epoch(data: bytes) -> Result[BuildEpoch, str]:
         listings.append(
             CapturedListing(
                 path=text(p[LISTING_PATH_PART])?,
-                metadata=read_metadata(p[LISTING_METADATA_PART])?,
-                settled=flag(p[LISTING_SETTLED_PART])? and version == 6,
+                metadata=read_metadata(p[LISTING_METADATA_PART], version)?,
+                settled=flag(p[LISTING_SETTLED_PART])? and version >= 6,
                 files=read_texts(p[LISTING_FILES_PART])?,
                 directories=read_texts(p[LISTING_DIRECTORIES_PART])?,
             ),
@@ -307,9 +318,11 @@ pub def read_epoch(data: bytes) -> Result[BuildEpoch, str]:
 
 
 def epoch_fields(data: bytes) -> Result[tuple[list[ValueField], int], str]:
-    """Admit an exact epoch schema, recognizing the clock proof only on version six."""
-    if let Ok(current) = decode_graph_row(data, EPOCH, epoch_description(6), 9):
-        return Ok((current, 6))
+    """Admit an exact epoch schema. Only version seven carries the volume of a Darwin proof."""
+    if let Ok(current) = decode_graph_row(data, EPOCH, epoch_description(7), 9):
+        return Ok((current, 7))
+    if let Ok(clock) = decode_graph_row(data, EPOCH, epoch_description(6), 9):
+        return Ok((clock, 6))
     if let Ok(plain) = decode_graph_row(data, EPOCH, epoch_description(3), 7):
         return Ok((plain, 3))
     if let Ok(scripted) = decode_graph_row(data, EPOCH, epoch_description(4), 7):

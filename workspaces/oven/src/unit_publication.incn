@@ -6,7 +6,7 @@ from std.hash import sha256
 from files import json_text, read_bytes, read_json
 from json_fields import array_value, required_text, string_value
 from std.json import JsonValue
-from observation import Observation, file_digest, observe
+from observation import Observation, file_digest, matches_recorded_digest, observe
 from publication import publish, publish_binary
 from pub::internal_models.unit_admission import encode_unit_admission, decode_unit_admission
 from home_paths import home
@@ -74,9 +74,20 @@ pub def verified_payload(path: Path) -> Result[PayloadAdmission, str]:
             return Err(reason)
     if admitted_registry_identity(path)? == Some(record.identity):
         return Ok(record)
-    if observe(path)?.stamp != record.observation:
-        return Err(f"{path.0}: published payload changed; admission is required")
-    return Ok(record)
+    if let Some(proof) = current_payload(path, record)?:
+        return Ok(proof)
+    return Err(f"{path.0}: published payload changed; admission is required")
+
+
+def current_payload(path: Path, mut proof: PayloadAdmission) -> Result[Option[PayloadAdmission], str]:
+    """Rebind an earlier loose receipt only after checking its digest against the current stable file."""
+    current = observe(path)?.stamp
+    if not matches_recorded_digest(path, proof.observation, current, proof.payload)?:
+        return Ok(None)
+    if current != proof.observation:
+        proof.observation = current
+        write_imported(path, proof)?
+    return Ok(Some(proof))
 
 
 pub def relocate_payload(path: Path, admission: PayloadAdmission) -> Result[None, str]:
@@ -170,10 +181,9 @@ pub def published_identity(path: Path) -> Result[str, str]:
         if let Some(entry) = admitted_registry_identity(path)?:
             return Ok(entry)
         return Err(missing_producer(path))
-    proof = read_evidence(record, path)?
-    if observe(path)?.stamp != proof.observation:
-        return Err(f"{path.0}: published payload changed; admission is required")
-    return accepted_identity(proof)
+    if let Some(proof) = current_payload(path, read_evidence(record, path)?)?:
+        return accepted_identity(proof)
+    return Err(f"{path.0}: published payload changed; admission is required")
 
 
 def accepted_identity(proof: PayloadAdmission) -> Result[str, str]:
@@ -418,10 +428,10 @@ pub def published_facts(path: Path) -> Result[Option[str], str]:
     record = available_record(path)?
     if not record.is_file():
         return Ok(None)
-    proof = read_evidence(record, path)?
-    if proof.observation != observe(path)?.stamp or proof.facts == "":
-        return Ok(None)
-    return Ok(Some(proof.facts))
+    if let Some(proof) = current_payload(path, read_evidence(record, path)?)?:
+        if proof.facts != "":
+            return Ok(Some(proof.facts))
+    return Ok(None)
 
 
 pub def recorded_refusal(document: JsonValue) -> Result[str, str]:

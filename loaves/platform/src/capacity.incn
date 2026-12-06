@@ -1,6 +1,8 @@
-"""Filesystem capacity probes for admitting writes against the space a filesystem can still allocate."""
+"""Host filesystem status, scratch and capacity probes."""
 
+from rust::std::io import ErrorKind
 from rust::std::path import Path as RustPath
+from rust::incan_platform_clock import anonymous_input_clock, read_followed_status, volume_scratch
 from rust::rustix::fs import statvfs
 
 
@@ -13,3 +15,34 @@ pub def available_bytes(path: str) -> Result[int, str]:
     """
     stats = statvfs(RustPath.new(path)).map_err((error) => f"{path}: {error}")?
     return Ok(int(stats.f_bavail) * int(stats.f_frsize))
+
+
+pub def followed_status(
+    path: str,
+    required: bool,
+) -> Result[Option[tuple[tuple[int, int, int, int, int, int], str]], str]:
+    """Return a single status observation, allowing a missing object only when it is optional."""
+    match read_followed_status(path):
+        Ok(found) =>
+            stamp, volume = found
+            device, inode, size, mode, modified, changed = stamp
+            return Ok(Some(((int(device), int(inode), int(size), int(mode), int(modified), int(changed)), str(volume))))
+        Err(error) =>
+            if not required and error.kind() == ErrorKind.NotFound:
+                return Ok(None)
+            return Err(f"{path}: {error}")
+
+
+pub def item_replacement_scratch(path: str) -> Option[str]:
+    """Return macOS scratch created for this input. The caller removes the empty directory."""
+    if let Some(directory) = volume_scratch(path):
+        return Some(str(directory))
+    return None
+
+
+pub def anonymous_clock(directory: str) -> Option[tuple[int, int]]:
+    """Read the actual device and filesystem time of an anonymous Linux inode."""
+    if let Some(found) = anonymous_input_clock(directory):
+        device, timestamp = found
+        return Some((int(device), int(timestamp)))
+    return None

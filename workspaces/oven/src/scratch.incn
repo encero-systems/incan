@@ -30,7 +30,7 @@ pub def wait_past_tick(path: Path) -> Result[None, str]:
     if let Some(info) = file_metadata(path)?:
         for attempt in range(100):
             mut clock = ObservationClock()
-            if clock.proves(info):
+            if clock.proves(path, info):
                 return Ok(None)
             sleep(Duration.from_millis(20))
     return Err(f"the scratch filesystem did not provide a later stamp for {path.0}")

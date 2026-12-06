@@ -185,14 +185,14 @@ def mirror_file(mut state: OverlayMirror, source: Path, destination: Path, key: 
             return Ok(false)
     if key in state.files:
         state.files[key] = None
-    settled = state.clock.proves(before)
+    settled = state.clock.proves(source, before)
     content = source.read_bytes().map_err((error) => f"cannot {error.message()}")?
     state.read_files += 1
     state.read_bytes += len(content)
     written = write_if_changed(destination, content)?
     if settled and file_metadata(source)? == Some(before):
         if let Some(after) = file_metadata(destination)?:
-            if state.clock.proves(after) and (key in state.files or len(state.files) < 8192):
+            if state.clock.proves(destination, after) and (key in state.files or len(state.files) < 8192):
                 state.files[key] = Some(MirroredFile(source=before, destination=after))
     return Ok(written)
 

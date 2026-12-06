@@ -125,7 +125,7 @@ def matched_view_stamp(source: Path, view: Path, digest: str) -> Option[str]:
         or original.modified_ns != copied.modified_ns
     ):
         return None
-    if original.device == copied.device and original.inode == copied.inode:
+    if original.same_inode(copied):
         return Some(copied.stamp())
     stamp = copied.stamp()
     proof = PROVEN_STAMP_PREFIX + stamp
@@ -134,7 +134,7 @@ def matched_view_stamp(source: Path, view: Path, digest: str) -> Option[str]:
             return Some(stamp)
         return None
     mut clock = ObservationClock()
-    settled = clock.proves(copied)
+    settled = clock.proves(view, copied)
     hashing = begin_work()
     content = match file_digest(view, "sha256"):
         Ok(found) => hexlify(found)
