@@ -1,6 +1,7 @@
 //! An append that moves a binding the body gives up records no clone in the native plan (#3894).
 
 use super::borrowed_plans::lowered;
+use incan_mir_plan_native::{Callee, CalleeKind, TerminatorKind};
 
 /// A reduced `Iterator.collect` over a model item, and a function that appends a model it uses again.
 const SOURCE: &str = r#"model Item:
@@ -36,16 +37,30 @@ def kept(item: Item) -> list[Item]:
     return items
 "#;
 
-/// The clones the planned functions whose names contain `part` record, and how many functions there are.
+/// Count functions matching `part` and the model clone calls in their planned blocks.
 fn planned_clones(plan: &incan_lowering::Plan, part: &str) -> (usize, usize) {
-    let functions = plan
-        .functions
-        .iter()
-        .filter(|function| function.name.contains(part))
-        .map(|function| format!("{:?}", function.blocks))
-        .collect::<Vec<_>>();
-    let clones = functions.iter().map(|blocks| blocks.matches("Clone").count()).sum();
-    (functions.len(), clones)
+    let mut functions = 0;
+    let mut clones = 0;
+    for function in plan.functions.iter().filter(|function| function.name.contains(part)) {
+        functions += 1;
+        clones += function
+            .blocks
+            .iter()
+            .filter(|block| {
+                matches!(
+                    &block.terminator.kind,
+                    TerminatorKind::Call(
+                        Callee {
+                            kind: CalleeKind::CloneModel(..),
+                            ..
+                        },
+                        ..
+                    )
+                )
+            })
+            .count();
+    }
+    (functions, clones)
 }
 
 /// The reduced `collect` appends each payload `__next__` returns without a clone, while appending a model the body
@@ -71,6 +86,6 @@ fn an_appended_payload_is_moved_without_a_clone() -> Result<(), Box<dyn std::err
     assert_eq!((drains, drain_clones), (1, 0), "{names:?}");
     let (kept, kept_clones) = planned_clones(&plan, "kept");
     assert_eq!(kept, 1, "{names:?}");
-    assert!(kept_clones > 0, "the second append of a model it uses again copies it");
+    assert!(kept_clones > 0, "appending a model the body uses again copies it");
     Ok(())
 }
