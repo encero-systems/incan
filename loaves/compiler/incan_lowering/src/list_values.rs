@@ -393,7 +393,7 @@ fn read_indexed_element(
             if name == "FrozenDict" {
                 return frozen_dictionary_element(builder, place, source, slot, span);
             }
-            let snapshot = frozen_list_snapshot(builder, read_place(place, false, span), span, false)?;
+            let snapshot = frozen_list_snapshot(builder, read_place(place, false, span), span)?;
             let argument = list_index_operand(builder, source, slot, span)?;
             let selected = read_list_element(builder, snapshot, argument, span)?;
             return own_frozen_read(builder, selected, span);
@@ -867,7 +867,7 @@ pub fn frozen_list_assignment(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let ty = place_type(&builder.locals, &target);
-    let snapshot = frozen_list_snapshot_type(&ty, false)?;
+    let snapshot = frozen_list_snapshot_type(&ty)?;
     let values = temporary(builder, snapshot.clone(), span);
     list_assignment(builder, values.clone(), value, span)?;
     let PlanType::FrozenCollection(_, elements) = &ty else {

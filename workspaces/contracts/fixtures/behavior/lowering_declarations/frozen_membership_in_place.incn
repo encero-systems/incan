@@ -1,0 +1,27 @@
+# behavior: Frozen membership compares borrowed text, bytes, and tuple keys in place
+# expect-stdout:
+#   true
+#   true
+#   true
+#   true
+#   true
+#   true
+
+const LIST: FrozenList[tuple[str, int]] = [("a", 1), ("b", 2)]
+const SET: FrozenSet[bytes] = {b"abc", b"xyz"}
+const DICT: FrozenDict[tuple[str, int], int] = {("b", 2): 5}
+
+def test_list(values: FrozenList[tuple[str, int]], key: tuple[str, int]) -> bool:
+    """Test a borrowed tuple against the stored elements."""
+    return key in values
+
+def main() -> None:
+    key: tuple[str, int] = ("b", 2)
+    miss: tuple[str, int] = ("z", 2)
+    data: bytes = b"abc"
+    println(test_list(LIST, key))
+    println(miss not in LIST)
+    println(data in SET)
+    println(SET.contains(data))
+    println(key in DICT)
+    println(not DICT.contains_key(miss))

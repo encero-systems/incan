@@ -1,5 +1,6 @@
 //! Iterate lists, text, and frozen collections.
 
+use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_mir_plan_native::{
     BinaryOp, Constant, ListLeaf, Operand, OperandKind, Place, PlanType, Projection, RvalueKind, SourceSpan,
     TerminatorKind, UnaryOp, assign as plan_assign, place as plan_place, tuple_element_type,
@@ -123,23 +124,22 @@ pub fn initialize_text_iterator(
     Ok(())
 }
 
-/// Read frozen snapshots or shared collection receivers, optionally materializing frozen text for membership.
+/// Read a shared collection receiver, taking an owned sequence only where the builtin requires one.
 pub fn shared_sequence_receiver(
     builder: &mut Builder,
     arguments: &[ArgumentElement],
     span: &SourceSpan,
-    text_membership: bool,
 ) -> Result<Place, String> {
     match argument_type(builder, arguments, 0, span)? {
         PlanType::FrozenCollection(..) | PlanType::FrozenCollectionRef(..) => match arguments[0].as_one() {
             Some(SourceOperand::Place(_)) => {
                 let receiver = shared_receiver_place(builder, arguments, 0, span)?;
                 let storage = collection_read_storage(builder, receiver, span)?;
-                frozen_list_snapshot(builder, read_place(storage, false, span), span, text_membership)
+                frozen_list_snapshot(builder, read_place(storage, false, span), span)
             }
             Some(_) => {
                 let value = argument_value(builder, arguments, 0, span)?;
-                frozen_list_snapshot(builder, value, span, text_membership)
+                frozen_list_snapshot(builder, value, span)
             }
             None => Err("unsupported Body IR spread frozen sequence receiver".into()),
         },
@@ -257,10 +257,10 @@ pub fn frozen_dictionary_contains(
         return Err("unsupported Body IR frozen dictionary membership arity".into());
     }
     let ty = argument_type(builder, arguments, 0, span)?;
-    let PlanType::FrozenCollection(name, elements) = &ty else {
+    let (PlanType::FrozenCollection(name, elements) | PlanType::FrozenCollectionRef(name, elements)) = &ty else {
         return Err("unsupported Body IR nonfrozen dictionary membership".into());
     };
-    if name != "FrozenDict" || elements.len() != 2 {
+    if collections::from_str(name) != Some(CollectionTypeId::FrozenDict) || elements.len() != 2 {
         return Err("unsupported Body IR frozen dictionary membership shape".into());
     }
     let Some(value) = arguments[1].as_one() else {
@@ -287,15 +287,19 @@ pub fn frozen_dictionary_contains(
     } else {
         "incan_native_runtime::frozen_dict_contains"
     };
-    let receiver = argument_value(builder, arguments, 0, span)?;
+    let (OperandKind::Copy(receiver) | OperandKind::Move(receiver)) = argument_value(builder, arguments, 0, span)?.kind
+    else {
+        return Err("invalid frozen dictionary receiver storage".into());
+    };
+    let receiver = collection_read_storage(builder, receiver, span)?;
     let output = call_destination(builder, destination, PlanType::Bool, span)?;
     instantiated_external_call(
         builder,
         path,
         elements.clone(),
-        vec![ty.clone(), key_type],
+        vec![PlanType::FrozenCollection(name.clone(), elements.clone()), key_type],
         PlanType::Bool,
-        vec![receiver, key],
+        vec![read_place(receiver, false, span), key],
         output.clone(),
         span,
     )?;
@@ -311,8 +315,8 @@ fn negate(builder: &mut Builder, output: Place, span: &SourceSpan) {
     builder.emit(plan_assign(output, RvalueKind::Unary(UnaryOp::Not, value), span));
 }
 
-/// Keep ordinary elements exact while allowing membership to compare owned text with frozen text.
-pub fn frozen_list_snapshot_type(ty: &PlanType, text_membership: bool) -> Result<PlanType, String> {
+/// Select the owned sequence type for an operation that needs an independent frozen collection snapshot.
+pub fn frozen_list_snapshot_type(ty: &PlanType) -> Result<PlanType, String> {
     let PlanType::FrozenCollection(name, elements) = ty else {
         return Err("unsupported Body IR nonfrozen snapshot".into());
     };
@@ -320,7 +324,7 @@ pub fn frozen_list_snapshot_type(ty: &PlanType, text_membership: bool) -> Result
         return Err("unsupported Body IR frozen collection snapshot".into());
     }
     let element = &elements[0];
-    if *element == PlanType::StaticText || (text_membership && *element == PlanType::FrozenStr) {
+    if *element == PlanType::StaticText {
         return Ok(PlanType::List(ListLeaf::Str, 1));
     }
     if *element == PlanType::StaticBytes {
@@ -329,19 +333,14 @@ pub fn frozen_list_snapshot_type(ty: &PlanType, text_membership: bool) -> Result
     Ok(PlanType::List(collection_leaf(element)?, 1))
 }
 
-/// Materialize an ordered owned snapshot, converting frozen text only for cross-text membership.
-pub fn frozen_list_snapshot(
-    builder: &mut Builder,
-    value: Operand,
-    span: &SourceSpan,
-    text_membership: bool,
-) -> Result<Place, String> {
+/// Materialize an ordered owned snapshot, converting static text and bytes to their owned representations.
+pub fn frozen_list_snapshot(builder: &mut Builder, value: Operand, span: &SourceSpan) -> Result<Place, String> {
     let ty = value_type(builder, &value)?;
-    let snapshot = frozen_list_snapshot_type(&ty, text_membership)?;
+    let snapshot = frozen_list_snapshot_type(&ty)?;
     let PlanType::FrozenCollection(name, elements) = &ty else {
         return Err("unsupported Body IR nonfrozen snapshot".into());
     };
-    let text = elements[0] == PlanType::StaticText || (text_membership && elements[0] == PlanType::FrozenStr);
+    let text = elements[0] == PlanType::StaticText;
     let path = match (name.as_str(), text) {
         ("FrozenSet", true) => "incan_native_runtime::frozen_set_text_items",
         ("FrozenDict", true) => "incan_native_runtime::frozen_dict_text_keys",
@@ -377,7 +376,7 @@ pub fn set_constructor_source(
     let value = value_operand(builder, source, span)?;
     match value_type(builder, &value)? {
         PlanType::FrozenCollection(..) => {
-            let snapshot = frozen_list_snapshot(builder, value, span, false)?;
+            let snapshot = frozen_list_snapshot(builder, value, span)?;
             Ok(read_place(snapshot, true, span))
         }
         PlanType::Generator(leaf, depth) => {
@@ -735,7 +734,7 @@ pub fn iterator_assignment(
     let read = match value {
         SourceOperand::Constant(constant @ SourceConstant::FrozenAggregate(..)) => {
             let frozen = frozen_collection_literal(builder, constant, span)?;
-            let snapshot = frozen_list_snapshot(builder, frozen, span, false)?;
+            let snapshot = frozen_list_snapshot(builder, frozen, span)?;
             let reference = list_borrow(builder, snapshot, false, span)?;
             builder.emit(plan_assign(destination.clone(), RvalueKind::Use(reference), span));
             initialize_frozen_iterator(builder, &destination, span);
@@ -764,7 +763,7 @@ pub fn iterator_assignment(
         if exclusive {
             return Err("unsupported Body IR mutable frozen iteration".into());
         }
-        root = frozen_list_snapshot(builder, read_place(root, false, span), span, false)?;
+        root = frozen_list_snapshot(builder, read_place(root, false, span), span)?;
     }
     let root_type = place_type(&builder.locals, &root);
     let dictionary = collection_arguments(&root_type).len() == 2;
@@ -839,47 +838,4 @@ pub fn list_root_place(builder: &mut Builder, value: &SourcePlace, span: &Source
 /// Name the retained carrier and projection that cannot provide structural collection storage.
 fn list_projection_refusal(name: &str, ty: &PlanType, projection: &PlaceElem) -> String {
     format!("unsupported Body IR list root projection in {name}: {ty:?}; {projection:?}")
-}
-
-/// Test text membership in a frozen list or set in place: the frozen carrier compares each static element's text with
-/// the borrowed needle, and no element is copied or formatted (#2944). Any other membership keeps the ordinary route.
-pub fn frozen_text_membership(
-    builder: &mut Builder,
-    negated: bool,
-    arguments: &[ArgumentElement],
-    destination: &Option<SourcePlace>,
-    span: &SourceSpan,
-) -> Result<bool, String> {
-    let ty = argument_type(builder, arguments, 0, span)?;
-    let PlanType::FrozenCollection(name, elements) = &ty else {
-        return Ok(false);
-    };
-    if elements.len() != 1 || !matches!(elements[0], PlanType::StaticText | PlanType::FrozenStr) {
-        return Ok(false);
-    }
-    let path = match name.as_str() {
-        "FrozenList" => "incan_std_primitives::frozen::frozen_list_contains_text",
-        "FrozenSet" => "incan_std_primitives::frozen::frozen_set_contains_text",
-        _ => return Ok(false),
-    };
-    let Some(value) = arguments[1].as_one() else {
-        return Err("unsupported Body IR frozen membership needle spread".into());
-    };
-    let needle = borrow_text_operand(builder, value, span)?;
-    let receiver = argument_value(builder, arguments, 0, span)?;
-    let output = call_destination(builder, destination, PlanType::Bool, span)?;
-    instantiated_external_call(
-        builder,
-        path,
-        elements.clone(),
-        vec![ty.clone(), PlanType::StringRef],
-        PlanType::Bool,
-        vec![receiver, needle],
-        output.clone(),
-        span,
-    )?;
-    if negated {
-        negate(builder, output, span);
-    }
-    Ok(true)
 }
