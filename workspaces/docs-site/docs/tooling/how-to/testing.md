@@ -20,6 +20,8 @@ def test_addition() -> None:
 
 The command reports each test by file and name. A failed assertion or compilation returns nonzero. Running it again executes the tests again, even when Oven reuses their executable.
 
+A test in a standard Loaf's `tests/` directory resolves its own Loaf's `std` imports against the source of the Loaf under test.
+
 ## Run a Rust facet's unit tests
 
 Pass the Loaf directory to compile and run its Rust library and declared binary unit tests:

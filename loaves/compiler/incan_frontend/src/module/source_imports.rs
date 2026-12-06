@@ -171,7 +171,7 @@ pub fn resolve_source_module_import_probing(
         return SourceModuleImportResolution::OutsideSourceRoot { spelling };
     }
     if let Some(module_ref) =
-        resolve_first_source_candidate(&primary_base, identity_root.as_deref(), &candidates, probes)
+        resolve_first_source_candidate(&primary_base, identity_root.as_deref(), &candidates, false, probes)
     {
         return classify_local_source_import(module_ref, current_source_file, &path.segments, can_use_root_import);
     }
@@ -182,7 +182,7 @@ pub fn resolve_source_module_import_probing(
         && let Some(root) = identity_root
         && root != primary_base
     {
-        if let Some(module_ref) = resolve_first_source_candidate(&root, Some(&root), &candidates, probes) {
+        if let Some(module_ref) = resolve_first_source_candidate(&root, Some(&root), &candidates, false, probes) {
             return classify_local_source_import(module_ref, current_source_file, &path.segments, can_use_root_import);
         }
         bases.push(root);
@@ -377,24 +377,32 @@ pub(super) fn discover_source_root_from_layout(base_dir: &Path) -> PathBuf {
     }
 }
 
-/// Resolve a module path under `source_root` to its source file, the way a crate-root import of it resolves; a
-/// standard package reaches its own `std.<root>` modules this way.
-pub fn resolve_source_module_path(source_root: &Path, segments: &[String]) -> Option<SourceModuleRef> {
-    resolve_first_source_candidate(source_root, Some(source_root), &[segments.to_vec()], &mut Vec::new())
+/// Resolve the physical path of a `std` module whose namespace the caller has established belongs to this project.
+///
+/// The namespace's directory prelude is a module entry alongside the ordinary source layouts. The selected file
+/// keeps its source-root-relative identity, and absent candidates remain inputs of the import lookup.
+pub fn resolve_owned_standard_module_path(
+    source_root: &Path,
+    segments: &[String],
+    probes: &mut Vec<PathBuf>,
+) -> Option<SourceModuleRef> {
+    resolve_first_source_candidate(source_root, Some(source_root), &[segments.to_vec()], true, probes)
 }
 
-/// Resolve the first candidate path that exists under `base`, appending each absent path looked for to `probes`.
+/// Resolve the first candidate path that exists under `base`, appending each absent path to `probes`.
+/// Only an owned standard namespace also considers directory preludes.
 pub(super) fn resolve_first_source_candidate(
     base: &Path,
     identity_root: Option<&Path>,
     candidates: &[Vec<String>],
+    include_prelude: bool,
     probes: &mut Vec<PathBuf>,
 ) -> Option<SourceModuleRef> {
     for candidate in candidates {
         if candidate.is_empty() {
             continue;
         }
-        if let Some(file_path) = resolve_module_path_from_base(base, candidate, probes) {
+        if let Some(file_path) = resolve_module_path_from_base(base, candidate, include_prelude, probes) {
             let logical_segments = identity_root
                 .and_then(|root| logical_module_segments_from_file(root, &file_path))
                 .or_else(|| logical_module_segments_from_file(base, &file_path))
@@ -513,11 +521,13 @@ pub fn logical_module_segments_from_file(base: &Path, module_file: &Path) -> Opt
 /// Resolves an Incan module file under `base` from import path segments (e.g. `foo.bar` → `foo/bar`).
 ///
 /// Tries, in order: `segments.incn`, `segments.incan`, `segments/mod.incn`, `segments/mod.incan`,
-/// `segments/__init__.incn`, `segments/__init__.incan`. Returns the first path that exists on disk, canonicalized when
-/// possible, and appends every path tried before it to `probes`. Returns `None` if none match.
+/// `segments/__init__.incn`, `segments/__init__.incan`, and the directory prelude for an owned `std` import.
+/// Returns the first path that exists on disk, canonicalized when possible, and appends every path tried before it
+/// to `probes`. Returns `None` if none match.
 pub(super) fn resolve_module_path_from_base(
     base: &Path,
     path: &[String],
+    include_prelude: bool,
     probes: &mut Vec<PathBuf>,
 ) -> Option<PathBuf> {
     let file_path = path
@@ -531,7 +541,11 @@ pub(super) fn resolve_module_path_from_base(
         file_path.join("__init__.incn"),
         file_path.join("__init__.incan"),
     ];
-    for candidate in candidates {
+    let prelude = include_prelude
+        .then_some(())
+        .into_iter()
+        .map(|()| file_path.join(stdlib::STDLIB_PRELUDE_SEGMENT).with_extension("incn"));
+    for candidate in candidates.into_iter().chain(prelude) {
         if candidate.exists() {
             return Some(candidate.canonicalize().unwrap_or(candidate));
         }
