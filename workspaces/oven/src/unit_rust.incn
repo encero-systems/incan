@@ -33,7 +33,7 @@ from loaf_local_graph import LocalDemand, LocalFacet, local_facets, root_purpose
 from rust_activation import DependencyDomain
 from rust_units import build_dependencies, closure_search
 from rust_build import BuiltUnit, RustBuild, facet_bindings, incan_artifacts
-from rust_registry import read_registry_units, registry_selection, selected_registry
+from rust_registry import bind_installed_standard_registry, read_registry_units, registry_selection, selected_registry
 from rust_manifest import rust_facet
 from registry_units import RegistryUnits
 from rust_target import target_configuration
@@ -679,7 +679,10 @@ def linked_registry(
     """
     for facet in facets:
         if len(facet.registry) > 0 or rust_facet(facet.project, false, reader)?.kind != "":
-            return read_registry_units(Path(toolchain.registry_units), project, reader)
+            mut registry = read_registry_units(Path(toolchain.registry_units), project, reader)?
+            # An engine request prepares its own unit without the invoking process's in-memory project lock.
+            bind_installed_standard_registry(registry, Path(project), facets, toolchain.native_closures)?
+            return Ok(registry)
     return Ok(RegistryUnits(units=[], search=[]))
 
 

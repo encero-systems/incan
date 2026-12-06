@@ -50,7 +50,10 @@ from semver_req import (
     requirement_matches,
     version_text,
 )
-from rust_registry import read_registry_units_with_admission, registry_selection, resolve_registry
+from rust_registry import (
+    bind_installed_standard_registry, read_registry_units_with_admission, registry_selection, resolve_registry,
+    standard_source_root,
+)
 from store_path_conversion import ClientStoreAdmission
 from rust_target import target_configuration
 from toolchain import load_toolchain, rust_compiler
@@ -195,10 +198,12 @@ pub def ensure_project_lock_with_admission(
         None => return Ok(None)
         Some(root) =>
             # 1. An edit to a source changes nothing a lock is resolved from.
-            question = settled_question(profile, request, substitutes, locked)?
+            mut question = settled_question(profile, request, substitutes, locked)?
             mut lock = ""
             if lock_path(root).is_file():
                 lock = content_identity(lock_path(root))?
+                if standard_source_root(root)?:
+                    question += "\ninstalled-standard-registry"
             if settled(root, question, lock)?:
                 return Ok(None)
             # 2. Only a no-change result is retained, for the lock bytes it compared against.
@@ -364,6 +369,7 @@ def reconcile(
     if let Some(known) = existing:
         if keeps_existing(known, requested_mode, mode):
             registry.recorded_bindings = retained_bindings(known, facets, registry.units)?
+    bind_installed_standard_registry(registry, root, facets, toolchain.native_closures)?
     selected = resolve_registry(registry, facets, profile, root.0)?
     mut generated = resolved_lock(root, mode, identity, configuration.triple, facets, selected, reader)?
     projects = [("", root.0)] + [(facet_package(facet), facet.project) for facet in facets]

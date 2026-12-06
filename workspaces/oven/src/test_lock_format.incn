@@ -1,6 +1,9 @@
 """Format-1 oven.lock contracts for serialization, identity and tamper refusal."""
 
 from rust::std::fs import OpenOptions, metadata
+from rust::std::os::unix::process import CommandExt
+from rust::std::process import Command, Stdio
+from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
 from c_interop import CArtifactKind, CArtifactOrigin, CInteropArtifact, CInteropTarget, target_triple
@@ -15,9 +18,11 @@ from dependency_plans import (
     short_name_matches,
 )
 from features import FeatureRequest
-from files import make_directory, read, write
+from files import make_directory, parse_json, read, write
+from home import home, standard_artifact_dir
 from intake import ManifestReader
 from interop_lock import interop_difference, locked_interop
+from json_fields import required_items, required_text
 from loaf_local_graph import LocalFacet
 from lock_format import (
     LockDependency,
@@ -40,12 +45,16 @@ from project_lock import (
     untested_bounds,
 )
 from registry_units import RegistryUnit, RegistryUnits
+from native_closure_input import native_bindings
+from native_references import closure_reference, native_anchors
 from pub::incan_registry_contract import RegistryRequest
 from pub::incan_registry_contract.declared_supply import RegistryOffer
 from pub::incan_registry_contract.registry_offers import index_offers
 from rust_activation import DependencyDomain
-from rust_registry import resolve_registry
+from rust_registry import read_registry_units, resolve_registry
+from rust_target import decoded
 from scratch import scratch_directory
+from toolchain import load_toolchain
 from trace_adapter import count_work, finish_counting
 from pub::incan_platform.error_text import io_result
 
@@ -462,7 +471,7 @@ def resolved_versions(registry: RegistryUnits, facets: list[LocalFacet]) -> Resu
 
 
 pub def test_a_fresh_lock_records_the_declaration_selected_compiled_edge() -> Result[None, str]:
-    """Supply order and installation preferences cannot make a fresh lock record the wrong transitive version."""
+    """A fresh project lock selects its mode's graph and a standard rebuild preserves its installed producer."""
     low = versioned_unit("getrandom", "0.3.4")
     high = versioned_unit("getrandom", "0.4.3")
     mut old = versioned_unit("tempfile", "3.27.0")
@@ -495,7 +504,58 @@ pub def test_a_fresh_lock_records_the_declaration_selected_compiled_edge() -> Re
     registry.resolution_mode = "lowest"
     registry.recorded_bindings = [("target", old.entry)]
     assert "crates-io/getrandom@0.4.3" in resolved_versions(registry, facets)?
+    verify_installed_standard_registry_lock()?
     return Ok(None)
+
+
+def verify_installed_standard_registry_lock() -> Result[None, str]:
+    """Prepare and lock a standard source fixture using the registry artifact its installed provider records."""
+    package = "incan_stdlib_primitives"
+    loaf = "crates-io/tempfile"
+    directory = standard_artifact_dir(package, "release")?
+    closure = directory.joinpath(f"{package}.native.json")
+    toolchain = load_toolchain()?
+    registry = read_registry_units(Path(toolchain.registry_units), use_project_lock=false)?
+    entries = {unit.artifact: unit.entry for unit in registry.units if unit.loaf == loaf}
+    anchors = native_anchors()?
+    mut installed: list[Tuple[str, str, str]] = []
+    for alias, reference in native_bindings(closure, toolchain.native_closures)?:
+        artifact = closure_reference(directory, reference, anchors)?
+        if artifact in entries:
+            installed.append((alias, entries[artifact], artifact))
+    assert len(installed) == 1, str(installed)
+    alias, entry, artifact = installed[0]
+
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("stdlib")
+    project = root.joinpath("primitives")
+    source = project.joinpath("src/main.incn")
+    make_directory(source.parent())?
+    write(source, "def main() -> None:\n    pass\n")?
+    manifest = f"[project]\nname = \"{package}\"\nversion = \"0.5.0\"\nprivate = true\n"
+    script = "\n[project.scripts]\nmain = \"src/main.incn\"\n\n[dependencies]\n"
+    dependency = f"{alias} = {{ loaf = \"{loaf}\", version = \"3\", default-features = true }}\n"
+    write(project.joinpath("loaf.toml"), manifest + script + dependency)?
+    binary = get_or("OVEN_ENGINE_BINARY", home()?.joinpath("bin/incan").0)
+    description = standard_source_command(binary, root, ["describe-unit", source.0, "--profile", "release"])?
+    externs = required_items(parse_json(description)?, "externs")?
+    bound = [required_text(item, "path")? for item in externs if required_text(item, "name")? == alias]
+    assert bound == [artifact], f"installed registry artifact {artifact}, selected {bound}"
+
+    _ = standard_source_command(binary, root, ["lock", project.0])?
+    lock = read_lock(project.joinpath("oven.lock"))?
+    selected = [node.entry for node in lock.loaves if node.name == loaf]
+    assert selected == [entry], f"installed registry producer {entry}, selected {selected}"
+    return Ok(None)
+
+
+def standard_source_command(binary: str, root: Path, arguments: list[str]) -> Result[str, str]:
+    """Run the Oven command with the fixture's standard-library root and the selected toolchain."""
+    mut command = Command.new(binary)
+    command.arg0("oven").args(arguments).env("INCAN_STDLIB", root.0).stdin(Stdio.null())
+    output = command.output().map_err((error) => error.to_string())?
+    assert output.status.success(), decoded(output.stderr)
+    return Ok(decoded(output.stdout))
 
 
 pub def test_lowest_direct_takes_the_lowest_version_for_the_project_s_own_dependencies_only() -> Result[None, str]:
