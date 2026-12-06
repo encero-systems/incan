@@ -61,6 +61,25 @@ pub(super) struct LocalMode {
     pub annotation: Span,
 }
 
+/// An indexed local must have the permission to take its loan even in a body checked with ordinary native ownership.
+fn native_borrow_conflict(graph: &flow::Graph, conflict: &flow::Conflict) -> bool {
+    match conflict.kind {
+        flow::ConflictKind::ActiveLoan(_) => true,
+        flow::ConflictKind::Permission => {
+            let flow::Event::Borrow(id) = graph.nodes[conflict.node].event else {
+                return false;
+            };
+            graph.loans[id.0]
+                .source
+                .projection
+                .iter()
+                .any(|step| matches!(step, flow::Projection::Element(_)))
+                && graph.local_loans.values().any(|loan| *loan == id)
+        }
+        _ => false,
+    }
+}
+
 /// One successfully checked call retains the exact contract owner and instantiated parameter values. A call in
 /// declaration/default evaluation has no callable body owner, but still cannot cross a record profile unaware of it.
 #[derive(Debug, Clone, PartialEq)]
@@ -260,9 +279,8 @@ impl TypeChecker {
             self.drop_ordinary_input_calls(&identity);
             return;
         }
-        // RFC 164: a body that needs no proof but lends a place to an exclusive borrow, or binds a local borrow of a
-        // value, still has its loan conflicts reported. Only overlapping loans are reported there: an owned use of a
-        // borrow takes a clone, so the proof's transfer and permission refusals do not apply to it.
+        // RFC 164: ordinary bodies report overlapping loans and access to indexed locals. Other permission and
+        // transfer checks in the explicit profile do not apply to ordinary owned uses that take a clone.
         let borrow_conflicts_only = may_conflict_through_borrows
             && !requires_explicit_flow
             && !may_replace_borrowed_iteration
@@ -366,7 +384,7 @@ impl TypeChecker {
                             let mut loans = analysis.clone();
                             loans
                                 .conflicts
-                                .retain(|conflict| matches!(conflict.kind, flow::ConflictKind::ActiveLoan(_)));
+                                .retain(|conflict| native_borrow_conflict(&graph, conflict));
                             self.errors.extend(report::conflicts(&graph, &loans, &self.type_info));
                         } else {
                             self.errors

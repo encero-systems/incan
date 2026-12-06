@@ -4,6 +4,9 @@ use super::{
     AssignmentStmt, BindingKind, CollectionTypeId, DeriveId, DeriveSupport, Expr, ResolvedType, Span, Spanned, Symbol,
     SymbolKind, Type, TypeChecker, VariableInfo, collection_type_id, errors, module_qualified_nominal_name,
 };
+use crate::typechecker::helpers::{is_frozen_bytes, is_frozen_str};
+use incan_lang::lang::types::ownership::OwnershipMode;
+use incan_syntax::diagnostics::CompileError;
 
 impl TypeChecker {
     /// Validate an assignment statement, then remember a local bound directly to a module static (see
@@ -129,6 +132,7 @@ impl TypeChecker {
 
         // A local borrow takes a reference to the place rather than copying it, so it is not a place copy.
         let local_borrow = matches!(annotated_ty, Some(ResolvedType::Ref(_) | ResolvedType::RefMut(_)));
+        self.refuse_computed_local_borrow(assign, local_borrow, explicit_mode.as_ref().map(|mode| mode.mode));
         let inferred_field = (explicit_mode.is_none()
             && !local_borrow
             && new_local
@@ -173,6 +177,43 @@ impl TypeChecker {
         if local_borrow_of_value {
             self.record_native_local_borrow(assign, ty, is_mutable);
         }
+    }
+
+    /// A native or explicit local loan requires stored data at every subscript in its source path.
+    fn refuse_computed_local_borrow(&mut self, assign: &AssignmentStmt, native: bool, access: Option<OwnershipMode>) {
+        if (native || matches!(access, Some(OwnershipMode::Borrowed | OwnershipMode::BorrowedMut)))
+            && let Some(subscript) = self.value_producing_borrow_subscript(&assign.value)
+        {
+            self.errors.push(
+                CompileError::type_error(
+                    "This subscript produces a value. A local borrow needs a stored place".into(),
+                    subscript.span,
+                )
+                .with_stable_code("INCAN-T0123"),
+            );
+        }
+    }
+
+    /// Find a value-producing string index or slice within a local loan's source path.
+    fn value_producing_borrow_subscript<'a>(&self, source: &'a Spanned<Expr>) -> Option<&'a Spanned<Expr>> {
+        let base = match &source.node {
+            Expr::Paren(base) | Expr::Field(base, _) => return self.value_producing_borrow_subscript(base),
+            Expr::Index(base, _) | Expr::Slice(base, _) => base,
+            _ => return None,
+        };
+        let mut ty = self.type_info.expr_type(base.span)?;
+        while let ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) = ty {
+            ty = inner;
+        }
+        let text = *ty == ResolvedType::Str || is_frozen_str(ty);
+        let sliced_collection = matches!(source.node, Expr::Slice(..))
+            && (*ty == ResolvedType::Bytes
+                || is_frozen_bytes(ty)
+                || matches!(ty, ResolvedType::Generic(name, _) if collection_type_id(name) == Some(CollectionTypeId::List)));
+        if text || sliced_collection {
+            return Some(source);
+        }
+        self.value_producing_borrow_subscript(base)
     }
 
     /// Check an assignment to an existing binding, returning whether it was handled.

@@ -3,7 +3,7 @@
 use incan_mir_plan_native::{Constant, Operand, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign};
 use incan_semantics_core::body_ir::{
     ArgumentBinding, ArgumentElement, Body, BoundArgument, CallableParam, CallableParamDefault,
-    Constant as SourceConstant, Operand as SourceOperand, OwnershipFact, PlaceElem, PlaceOperand,
+    Constant as SourceConstant, Operand as SourceOperand, OwnershipFact, PlaceElem,
 };
 use incan_semantics_core::{IncanCallableParamKind, IncanInputAccess, IncanType};
 
@@ -13,7 +13,7 @@ use crate::carrier_operands::boundary_operand;
 use crate::checked_values::{scalar_constant, scalar_place};
 use crate::closures::{function_assignment, packed_input, parameter_representation};
 use crate::collections::is_collection;
-use crate::element_borrows::shared_element_place;
+use crate::element_borrows::{indexed_reference_operand, shared_element_place};
 use crate::element_places::element_place_type;
 use crate::element_places::is_element_place;
 use crate::explicit_arguments::{argument_access, explicit_place_argument, reference_contract};
@@ -481,7 +481,7 @@ fn explicit_argument_operand(
             // RFC 164: what a whole borrow local borrows (`*x`) is lent through that borrow, not as an element.
             let through_borrow = matches!(read.place.projection.as_slice(), [PlaceElem::Deref]);
             if !through_borrow && is_element_place(builder, &read.place)? {
-                return explicit_indexed_argument(builder, read, ty, access, span);
+                return indexed_reference_operand(builder, read, ty, access, span);
             }
             let source = scalar_place(builder, &read.place, span)?;
             explicit_place_argument(builder, source, read.fact, ty, access, span)
@@ -728,26 +728,5 @@ fn slice_elements(ty: &PlanType) -> &[PlanType] {
         | PlanType::ScalarRef(elements)
         | PlanType::ScalarMutRef(elements) => elements,
         _ => &[],
-    }
-}
-
-/// Lend retained shared indexed storage to an explicit shared input, never a copy of the element.
-fn explicit_indexed_argument(
-    builder: &mut Builder,
-    read: &PlaceOperand,
-    ty: &PlanType,
-    access: IncanInputAccess,
-    span: &SourceSpan,
-) -> Result<Operand, String> {
-    if access != IncanInputAccess::Shared || read.fact != OwnershipFact::Borrow {
-        return Err("unsupported Body IR explicit argument requires retained shared indexed storage".into());
-    }
-    let (referent, writable) = reference_contract(ty)?;
-    if writable || element_place_type(builder, &read.place)? != referent {
-        return Err("unsupported Body IR explicit indexed argument carrier mismatch".into());
-    }
-    match shared_element_place(builder, &read.place, span)? {
-        Some(source) => explicit_place_argument(builder, source, read.fact, ty, access, span),
-        None => Err("unsupported Body IR explicit argument requires retained list element storage".into()),
     }
 }

@@ -574,13 +574,14 @@ impl Builder<'_> {
                 self.consumed_values(values, incoming)
             }
             Expr::Dict(entries)
-                if entries.iter().any(|entry| match entry {
-                    crate::ast::DictEntry::Pair(_, value) | crate::ast::DictEntry::Spread(value) => {
-                        self.is_loop_item_value(value)
-                    }
-                }) =>
+                if self.checker.native_borrow_pass
+                    || entries.iter().any(|entry| match entry {
+                        crate::ast::DictEntry::Pair(_, value) | crate::ast::DictEntry::Spread(value) => {
+                            self.is_loop_item_value(value)
+                        }
+                    }) =>
             {
-                self.consumed_dict_entries(entries, incoming)
+                self.evaluate_dict_entries(entries, incoming, !self.checker.native_borrow_pass)
             }
             Expr::Closure(..) => Err(Unavailable {
                 span: expression.span,
@@ -831,21 +832,23 @@ impl Builder<'_> {
         Ok(outgoing)
     }
 
-    /// Evaluate a dict display that holds a loop item: keys are read, and values and spread sources are consumed.
-    fn consumed_dict_entries(
+    /// Evaluate dictionary entries in written order. Loop-item transfer consumes values. Native loan checking
+    /// observes ordinary entries because their value construction may copy borrowed inputs.
+    fn evaluate_dict_entries(
         &mut self,
         entries: &[crate::ast::DictEntry],
         incoming: Vec<usize>,
+        consume_values: bool,
     ) -> Result<Vec<usize>, Unavailable> {
         let mut outgoing = incoming;
         for entry in entries {
             match entry {
                 crate::ast::DictEntry::Pair(key, value) => {
                     outgoing = self.expression(key, outgoing, false)?;
-                    outgoing = self.expression(value, outgoing, true)?;
+                    outgoing = self.expression(value, outgoing, consume_values)?;
                 }
                 crate::ast::DictEntry::Spread(value) => {
-                    outgoing = self.expression(value, outgoing, true)?;
+                    outgoing = self.expression(value, outgoing, consume_values)?;
                 }
             }
         }
