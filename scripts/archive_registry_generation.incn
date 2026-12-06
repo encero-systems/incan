@@ -1,27 +1,30 @@
-"""Join the admitted archive-writer producer result to the release's selected seed registry."""
+"""Join authenticated registry producer results to the release's selected seed registry."""
 
 from std.fs import Path
 from std.json import JsonValue
-from registry_checksums import checksummed_closure, is_sha256
+from pub::incan_registry_contract.declared_supply import RegistryOffer
+from registry_checksums import checked_offer_document, checksummed_closure, is_sha256
 from release_helpers import manifest_string, optional_string, read_json
 from release_support import digest, write_json
 from check_support import io_result, json_result, required_items
+from registry_supply import qualify_registry_modes
 
 pub const ARCHIVE_REGISTRY_GENERATION: str = "registry-archive-writer"
 const CLOSURE_SCHEMA: str = "incan.oven.closure/1"
 
 
-pub model ArchiveProducerSelection:
-    """The staged lock's installed compiler and the ordinary release's Rust enrollment."""
+pub model RegistryProducerSelection:
+    """One publisher result with the exact issued locks, compiler, target and profile that produced it."""
 
-    pub lock_sha256: str
+    pub closure: Path
+    pub lock_sha256: list[str]
     pub compiler: str
     pub rustc: str
     pub target: str
     pub profile: str
 
 
-pub model PreparedArchiveRegistry:
+pub model PreparedRegistryGeneration:
     """Both registry documents and the unchanged earlier selector ready for private admission."""
 
     pub manifest_sha256: str
@@ -40,56 +43,95 @@ model RegistryEntry:
     artifact: Path
 
 
-pub def prepare_archive_registry(
-    toolchain: Path, compiled: Path, producer: ArchiveProducerSelection, policy: Path,
-) -> Result[PreparedArchiveRegistry, str]:
+pub def prepare_registry_generation(
+    toolchain: Path,
+    generation: str,
+    producers: list[RegistryProducerSelection],
+    pins: JsonValue,
+    offers: Option[list[RegistryOffer]] = None,
+    modes: Option[Dict[str, set[str]]] = None,
+) -> Result[PreparedRegistryGeneration, str]:
     """Stage a full checked generation before the release names it in its toolchain manifest."""
+    if len(producers) == 0:
+        return Err("a registry generation requires at least one publisher result")
     manifest = toolchain.joinpath("toolchain.json")
     manifest_digest = digest(manifest)?
     current = read_json(manifest)?
     old_closure = selected_document(toolchain, current, "registry_units")?
-    old_selection = selected_document(toolchain, current, "registry_lock")?
     old = read_json(old_closure)?
-    new = read_json(compiled)?
-    require_compiled_selection(new, producer)?
     prior_entries = registry_entries(old, old_closure.parent())?
-    active_entries = registry_entries(new, compiled.parent())?
-    mut entries = prior_entries.clone()
+    mut additions: Dict[str, RegistryEntry] = {}
     mut carried = closure_rows(old, "units")?
-    mut products = json_result(new.require("externs").and_then((value) => value.expect_object()))?
+    mut products: Dict[str, JsonValue] = {}
     for key in prior_entries.keys():
-        if key in active_entries:
-            require_same_entry(prior_entries[key], active_entries[key])?
         products[key] = prior_entries[key].external
-    for unit in closure_rows(new, "units")?:
-        entry = manifest_string(unit, "entry")?
-        require_new_payload(active_entries[entry])?
-        if entry not in prior_entries:
-            carried.append(unit)
-            entries[entry] = active_entries[entry]
+    for producer in producers:
+        new = read_json(producer.closure)?
+        require_compiled_selection(new, producer)?
+        entries = registry_entries(new, producer.closure.parent())?
+        for unit in closure_rows(new, "units")?:
+            entry = manifest_string(unit, "entry")?
+            active = entries[entry]
+            require_new_payload(active)?
+            if entry in prior_entries:
+                require_same_entry(prior_entries[entry], active)?
+            elif entry in additions:
+                require_same_entry(additions[entry], active)?
+            else:
+                carried.append(unit)
+                products[entry] = active.external
+            if entry not in additions:
+                additions[entry] = active
     mut closure_fields = json_result(old.expect_object())?
     closure_fields["units"] = JsonValue.array(carried)
     closure_fields["externs"] = JsonValue.object(products)
-    closure = checksummed_closure(JsonValue.object(closure_fields), read_json(policy)?)?
-    selection = merge_registry_selection(read_json(old_selection)?, prior_entries, active_entries)?
-    issued_entries = issued_entry_receipts(active_entries)?
+    mut closure = checksummed_closure(JsonValue.object(closure_fields), pins)?
+    if let Some(declared) = offers:
+        if let Some(entries) = modes:
+            closure = qualify_registry_modes(closure, declared, entries, producers[0].target)?
+        closure = checked_offer_document(closure, declared, producers[0].target)?
+    selection = merge_registry_selection(registry_selection(toolchain, current)?, prior_entries, additions)?
+    issued_entries = issued_entry_receipts(additions)?
 
     # The combined documents and both entry sets are checked before creating a new registry namespace.
     if digest(manifest)? != manifest_digest:
-        return Err("the private toolchain manifest changed before preparing the archive registry")
-    root = toolchain.joinpath(ARCHIVE_REGISTRY_GENERATION)
+        return Err("the private toolchain manifest changed before preparing the registry generation")
+    root = toolchain.joinpath(generation)
     io_result(root.mkdir(false, false))?
-    place_registry_entries(root, old_closure.parent(), entries, prior_entries)?
+    place_registry_entries(root, old_closure.parent(), additions, prior_entries)?
     new_closure = root.joinpath("closure.json")
     new_selection = root.joinpath("selected.json")
     write_json(new_closure, closure)?
     write_json(new_selection, selection)?
-    return Ok(PreparedArchiveRegistry(
+    return Ok(PreparedRegistryGeneration(
         manifest_sha256=manifest_digest,
         closure_sha256=digest(new_closure)?,
         selected_sha256=digest(new_selection)?,
         issued_entries=issued_entries,
     ))
+
+
+pub def select_registry_generation(
+    toolchain: Path, generation: str, prepared: PreparedRegistryGeneration,
+) -> Result[None, str]:
+    """Select the checked registry and producer choices together in the private candidate manifest."""
+    manifest = toolchain.joinpath("toolchain.json")
+    if digest(manifest)? != prepared.manifest_sha256:
+        return Err("the private toolchain manifest changed before selecting the registry generation")
+    mut fields = json_result(read_json(manifest)?.expect_object())?
+    fields["registry_units"] = JsonValue.string(f"{generation}/closure.json")
+    fields["registry_lock"] = JsonValue.string(f"{generation}/selected.json")
+    staged = toolchain.joinpath("toolchain.json.registry-next")
+    write_json(staged, JsonValue.object(fields))?
+    _ = io_result(staged.move(manifest))?
+    return Ok(None)
+
+
+def registry_selection(toolchain: Path, manifest: JsonValue) -> Result[JsonValue, str]:
+    """Keep the original producer choices, including the absence of preferences in older seeds."""
+    if optional_string(manifest, "registry_lock")? == "":
+        return Ok(JsonValue.object({"schema": JsonValue.string(CLOSURE_SCHEMA), "units": JsonValue.array([])}))
+    return read_json(selected_document(toolchain, manifest, "registry_lock")?)
 
 
 def issued_entry_receipts(entries: Dict[str, RegistryEntry]) -> Result[list[JsonValue], str]:
@@ -106,23 +148,21 @@ def issued_entry_receipts(entries: Dict[str, RegistryEntry]) -> Result[list[Json
     return Ok(listed)
 
 
-def require_compiled_selection(result: JsonValue, producer: ArchiveProducerSelection) -> Result[None, str]:
+def require_compiled_selection(result: JsonValue, producer: RegistryProducerSelection) -> Result[None, str]:
     """Admit only the seal from the ordinary producer of this invocation's exact issued lock."""
     if manifest_string(result, "profile")? != producer.profile:
-        return Err("the archive writer producer returned another profile")
+        return Err("the registry producer returned another profile")
     compiler = json_result(result.require("toolchain"))?
     if manifest_string(compiler, "target")? != producer.target or manifest_string(compiler, "compiler")? != producer.compiler:
-        return Err("the archive writer producer returned another selected compiler or target")
+        return Err("the registry producer returned another selected compiler or target")
     if manifest_string(compiler, "rustc")? != producer.rustc:
-        return Err("the archive writer producer returned another Rust generation")
+        return Err("the registry producer returned another Rust generation")
     locks = closure_rows(result, "locks")?
-    if len(locks) != 1:
-        return Err("the archive writer producer did not compile exactly one issued lock")
-    lock = json_result(locks[0].expect_str())?
-    if lock != "sha256:" + producer.lock_sha256:
-        return Err("the archive writer producer returned another issued lock")
+    found = [json_result(lock.expect_str())? for lock in locks]
+    if sorted(found) != sorted(["sha256:" + digest for digest in producer.lock_sha256]):
+        return Err("the registry producer returned different issued locks")
     if len(closure_rows(result, "refused")?) != 0 or len(closure_rows(result, "units")?) == 0:
-        return Err("the archive writer producer refused or omitted selected native results")
+        return Err("the registry producer refused or omitted selected native results")
     return Ok(None)
 
 
@@ -162,26 +202,26 @@ def require_new_payload(entry: RegistryEntry) -> Result[None, str]:
 def require_same_entry(prior: RegistryEntry, current: RegistryEntry) -> Result[None, str]:
     """Allow an already installed entry only when its native and issued identities are unchanged."""
     if not same_binding(prior.row, current.row)?:
-        return Err("an archive writer generation changed the compiled binding of an existing entry")
+        return Err("a registry generation changed the compiled binding of an existing entry")
     if manifest_string(prior.row, "checksum")? != manifest_string(current.row, "checksum")?:
-        return Err("an archive writer generation changed the source binding of an existing entry")
+        return Err("a registry generation changed the source binding of an existing entry")
     if manifest_string(prior.row, "revision")? != manifest_string(current.row, "revision")?:
-        return Err("an archive writer generation changed the issued revision of an existing entry")
+        return Err("a registry generation changed the issued revision of an existing entry")
     old_artifact = prior.artifact
     new_artifact = current.artifact
     if old_artifact.name() != new_artifact.name() or digest(old_artifact)? != digest(new_artifact)?:
-        return Err("an archive writer generation changed the payload of an existing entry")
+        return Err("a registry generation changed the payload of an existing entry")
     for member in io_result(new_artifact.parent().iterdir())?:
         if member.name() != new_artifact.name():
             if digest(old_artifact.parent().joinpath(member.name()))? != digest(member)?:
-                return Err(f"an archive writer generation changed the {member.name()} companion of an existing entry")
+                return Err(f"a registry generation changed the {member.name()} companion of an existing entry")
     return Ok(None)
 
 
 def merge_registry_selection(
     prior: JsonValue, old_entries: Dict[str, RegistryEntry], new_entries: Dict[str, RegistryEntry],
 ) -> Result[JsonValue, str]:
-    """Carry original producer rows and replace only the bindings compiled for this bootstrap."""
+    """Carry original producer rows and replace only the bindings compiled by these publisher commands."""
     if manifest_string(prior, "schema")? != CLOSURE_SCHEMA:
         return Err("the admitted seed registry selects an unexpected producer schema")
     mut selected: list[JsonValue] = []
@@ -224,25 +264,24 @@ def closure_features(row: JsonValue) -> Result[list[str], str]:
 
 
 def place_registry_entries(
-    generation: Path, prior: Path, entries: Dict[str, RegistryEntry], old_entries: Dict[str, RegistryEntry],
+    generation: Path, prior: Path, additions: Dict[str, RegistryEntry], old_entries: Dict[str, RegistryEntry],
 ) -> Result[None, str]:
     """Keep old entries immutable and move verified new producer directories within this release."""
     root = generation.joinpath("entries")
     io_result(root.mkdir(false, false))?
-    for key in sorted([key for key in entries.keys()]):
-        source = entries[key].directory
-        destination = root.joinpath(source.name())
-        if key in old_entries:
-            io_result(destination.symlink_to(source))?
-        else:
-            _ = io_result(source.move(destination))?
+    for key in sorted([key for key in old_entries.keys()]):
+        source = old_entries[key].directory
+        io_result(root.joinpath(source.name()).symlink_to(source))?
+    for key in sorted([key for key in additions.keys() if key not in old_entries]):
+        source = additions[key].directory
+        _ = io_result(source.move(root.joinpath(source.name())))?
     sources = prior.joinpath("sources")
     if sources.is_dir():
         io_result(generation.joinpath("sources").symlink_to(sources))?
     return Ok(None)
 
 
-def selected_document(toolchain: Path, manifest: JsonValue, key: str) -> Result[Path, str]:
+pub def selected_document(toolchain: Path, manifest: JsonValue, key: str) -> Result[Path, str]:
     """Reopen the compiled registry input already selected by this private toolchain."""
     path = manifest_string(manifest, key)?
     if path.startswith("/"):

@@ -31,9 +31,12 @@ pub model RegistryUnit:
     pub refusal: str = ""
     pub artifact: str = ""
     pub kind: str = "lib"
-    # The admitted source archive and its digest are evidence for trust only; resolution uses compiled entry fields.
+    # Source provenance is checked before a release reuses this producer for an issued source lock.
     pub source_archive: str = ""
     pub source_digest: str = ""
+    pub source_revision: str = ""
+    # Omitted by seed closures. A qualified release binds its exact compiled graph to the modes it realizes.
+    pub resolved_modes: Option[list[str]] = None
 
     pub def identity(self) -> str:
         """Use the published entry, preserving small source-free fixtures that identify units by directory."""
@@ -67,6 +70,14 @@ pub model RegistryDemand:
         features = sorted(self.selection.features)
         prefix = f"{self.domain}:{self.selection.loaf}:{self.selection.requirement}"
         return f"{prefix}:{features}:{self.selection.default_features}"
+
+
+pub model ReusedRegistryUnit:
+    """An admitted release producer, its exact aliases in the new lock, and its native search directories."""
+
+    pub unit: RegistryUnit
+    pub edges: Dict[str, str]
+    pub search: list[str]
 
 
 pub model RegistryUnits:
@@ -294,8 +305,15 @@ def candidate_groups(
         if len([unit for unit in units if unit.version in versions and restricted.qualifies(unit)?]) > 0:
             return Err(f"recorded registry closure does not satisfy {demand.key()}")
     mut candidates: list[RegistryUnit] = []
+    root_mode = demand_mode(mode, demand.direct)
+    declared_version = restricted.selected_version(root_mode)?
+    dependency_mode = demand_mode(mode, false)
     for domain in [demand.domain, "host", "target"]:
-        candidates = [unit for unit in units if unit.domain == domain and restricted.qualifies(unit)?]
+        candidates = [
+            unit for unit in units if unit.domain == domain and restricted.qualifies(unit)?
+            and (declared_version is None or declared_version == Some(unit.version))
+            and realizes_mode(unit, dependency_mode)
+        ]
         if len(candidates) > 0:
             break
     if len(candidates) == 0:
@@ -308,7 +326,8 @@ def candidate_groups(
         return Err(
             f"{selected.loaf} is not published in the compiled registry closure for requirement {selected.requirement} with features {selected.features}\n{UNPUBLISHED_HINT}",
         )
-    candidates = mode_candidates(candidates, demand_mode(mode, demand.direct))?
+    if declared_version is None:
+        candidates = mode_candidates(candidates, root_mode)?
     preferred = [unit for unit in candidates if (demand.domain, unit.identity()) in installation]
     mut groups: list[list[RegistryUnit]] = []
     if len(preferred) > 0:
@@ -323,6 +342,16 @@ def demand_mode(mode: str, direct: bool) -> str:
     if direct:
         return "lowest"
     return "newest"
+
+
+def realizes_mode(unit: RegistryUnit, mode: str) -> bool:
+    """A fresh request can use a qualified producer only in a mode its complete linked graph realizes."""
+    match unit.resolved_modes:
+        None => return true
+        Some(modes) =>
+            if mode == "":
+                return "lowest" in modes
+            return mode in modes
 
 
 def mode_candidates(candidates: list[RegistryUnit], mode: str) -> Result[list[RegistryUnit], str]:

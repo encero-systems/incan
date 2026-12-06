@@ -1,0 +1,184 @@
+"""The release's contract registry declarations cover the fixtures and are exercised by them."""
+
+from std.fs import Path
+from std.json import JsonValue
+from std.toml import TomlError, TomlKind, TomlValue
+from pub::incan_registry_contract import RegistryRequest
+from pub::incan_registry_contract.declared_supply import RegistryOffer
+from pub::incan_registry_contract.loaf_identity import validate_loaf_identity
+from families import FAMILIES
+from files import io_result, json_result, parse_json, read
+from fixture import Fixture, discover_family
+
+const REFUSAL: str = "outside the toolchain's declared registry supply"
+
+
+def test_contract_registry_manifest_matches_fixture_demand() -> Result[None, str]:
+    """Every fixture request is declared or expressly refused, and every declared offer is exercised."""
+    contracts = match Path("fixtures").is_dir():
+        true => Path(".")
+        false => Path("workspaces/contracts")
+    scripts = contracts.joinpath("../../scripts")
+    pins = parse_json(read(scripts.joinpath("registry-checksums.json"))?)?
+    checksums = json_result(pins.require("checksums"))?
+    declarations = requests(scripts.joinpath("contract-registry.toml"))?
+    offers = bind_declarations(declarations, pins, checksums)?
+    mut exercised: set[int] = set()
+    for family in FAMILIES:
+        for fixture in discover_family(contracts.joinpath("fixtures"), family)?:
+            if fixture.shape == "project":
+                check_fixture(fixture, offers, checksums, exercised)?
+    for position in range(len(offers)):
+        if position not in exercised:
+            offer = offers[position]
+            return Err(f"contract-registry.toml: no fixture exercises {offer.request.loaf} {offer.version}")
+    return Ok(None)
+
+
+def check_fixture(
+    fixture: Fixture, offers: list[RegistryOffer], checksums: JsonValue, mut exercised: set[int],
+) -> Result[None, str]:
+    """Check all authored manifests of one fixture against its own documented refusal expectations."""
+    for path in project_manifests(fixture.entry)?:
+        for request in requests(path)?:
+            versions = matching_versions(checksums, request)?
+            mut covered_every_version = len(versions) > 0
+            for version in versions:
+                mut covered = false
+                for position in range(len(offers)):
+                    offer = offers[position]
+                    if offer.request.loaf == request.loaf and offer.version == version and offer.covers(request)?:
+                        covered = true
+                        features = request.effective_features(offer.defines_default)
+                        if offer.request.features_covered_by(features, offer.defines_default):
+                            exercised.add(position)
+                covered_every_version = covered_every_version and covered
+            if not covered_every_version and not expects_refusal(fixture)?:
+                name = fixture.case_name()
+                return Err(f"{name} ({path.0}): uncovered registry dependency {request.loaf} {request.description()}")
+    return Ok(None)
+
+
+def expects_refusal(fixture: Fixture) -> Result[bool, str]:
+    """Allow an uncovered request only when the fixture already asserts the declared-supply refusal."""
+    header = fixture.input.program(fixture.program)?.header
+    expected = (
+        header.items("expect-stderr") + header.items("expect-stderr-contains") + header.items("expect-stderr-once")
+    )
+    return Ok(len([line for line in expected if REFUSAL in line]) > 0)
+
+
+def project_manifests(directory: Path) -> Result[list[Path], str]:
+    """Find authored project manifests, including nested path Loaves owned by a fixture."""
+    mut manifests: list[Path] = []
+    for child in io_result(directory.iterdir())?:
+        if child.name().startswith("."):
+            continue
+        if child.is_dir() and child.name() != "target":
+            manifests.extend(project_manifests(child)?)
+        elif child.name().lower() == "loaf.toml":
+            manifests.append(child)
+    return Ok(manifests)
+
+
+def bind_declarations(
+    requests: list[RegistryRequest], pins: JsonValue, checksums: JsonValue,
+) -> Result[list[RegistryOffer], str]:
+    """Check authoring coverage at the same pinned versions and default-feature facts as a release."""
+    mut offers: list[RegistryOffer] = []
+    archives = json_result(pins.require("source_archives"))?
+    defaults = json_result(pins.require("feature_defaults"))?
+    for request in requests:
+        versions = matching_versions(checksums, request)?
+        if len(versions) == 0:
+            return Err(f"contract-registry.toml: no release pin for {request.loaf} {request.description()}")
+        for version in versions:
+            archive = json_result(archives.require(request.loaf).and_then((rows) => rows.require(version)))?
+            checksum = json_result(archive.require("checksum").and_then((value) => value.expect_str()))?
+            defines_default = json_result(defaults.require(checksum).and_then((value) => value.expect_bool()))?
+            offers.append(RegistryOffer(request=request, version=version, defines_default=defines_default))
+    return Ok(offers)
+
+
+def matching_versions(checksums: JsonValue, request: RegistryRequest) -> Result[list[str], str]:
+    """Select the pinned versions using the same requirement grammar as Oven."""
+    match checksums.get(request.loaf):
+        None => return Ok([])
+        Some(versions) =>
+            available = json_result(versions.expect_object())?
+            return Ok([version for version in sorted(available.keys()) if request.accepts_version(version)?])
+
+
+def requests(path: Path) -> Result[list[RegistryRequest], str]:
+    """Read registry dependencies from all named scopes of one project manifest."""
+    text = read(path)?
+    return parse_requests(text).map_err((error) => f"{path.0}: {error}")
+
+
+def parse_requests(text: str) -> Result[list[RegistryRequest], str]:
+    """Read the default and named-environment dependency declarations."""
+    document = toml(TomlValue.parse(text))?
+    fields = toml(document.as_table())?
+    enabled = optional_dependencies(fields)?
+    mut requests = scope_requests(fields, enabled)?
+    if "envs" in fields:
+        for environment in toml(fields["envs"].as_table())?.values():
+            requests.extend(scope_requests(toml(environment.as_table())?, enabled)?)
+    return Ok(requests)
+
+
+def scope_requests(scope: Dict[str, TomlValue], enabled: set[str]) -> Result[list[RegistryRequest], str]:
+    """Collect the required registry requests and optional aliases that a feature can select."""
+    mut requests: list[RegistryRequest] = []
+    for section in ["dependencies", "rust-dependencies"]:
+        if section not in scope:
+            continue
+        dependencies = toml(scope[section].as_table())?
+        for alias in sorted(dependencies.keys()):
+            value = dependencies[alias]
+            if value.kind() != TomlKind.Table:
+                continue
+            fields = toml(value.as_table())?
+            if "loaf" not in fields or "path" in fields or "git" in fields:
+                continue
+            if toml(value.get_optional[bool]("optional"))?.unwrap_or(false) and alias not in enabled:
+                continue
+            loaf = toml(value.get[str]("loaf"))?
+            if validate_loaf_identity(loaf).is_err():
+                # Intake refuses a malformed identity before it can request registry supply.
+                continue
+            requests.append(RegistryRequest(
+                loaf=loaf,
+                requirement=toml(value.get[str]("version"))?,
+                features=sorted(toml(value.get_optional[list[str]]("features"))?.unwrap_or([])),
+                default_features=toml(value.get_optional[bool]("default-features"))?.unwrap_or(true),
+            ))
+    return Ok(requests)
+
+
+def optional_dependencies(fields: Dict[str, TomlValue]) -> Result[set[str], str]:
+    """Read the optional dependency aliases named by compact and expanded feature declarations."""
+    mut enabled: set[str] = set()
+    mut scopes = [fields]
+    if "project" in fields:
+        scopes.append(toml(fields["project"].as_table())?)
+    for scope in scopes:
+        if "features" not in scope:
+            continue
+        for feature in toml(scope["features"].as_table())?.values():
+            if feature.kind() == TomlKind.Array:
+                for item in toml(feature.as_array())?:
+                    name = toml(item.as_str())?
+                    if name.startswith("dep:"):
+                        enabled.add(name[4:])
+                    elif "/" in name and "?/" not in name:
+                        enabled.add(name.split("/")[0])
+            else:
+                for alias in toml(feature.get_optional[list[str]]("optional-dependencies"))?.unwrap_or([]):
+                    enabled.add(alias)
+    return Ok(enabled)
+
+
+def toml[T](result: Result[T, TomlError]) -> Result[T, str]:
+    """Preserve the TOML parser's diagnostic for the manifest owner."""
+    return result.map_err((error) => error.message())

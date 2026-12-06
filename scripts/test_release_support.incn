@@ -82,7 +82,11 @@ from verify_installation import (
 from relink_driver import absolute_manifest
 from release import validate_seed_bridge
 from release_receipts import release_receipt
-from registry_checksums import REGISTRY_CHECKSUMS, checksummed_closure, is_sha256, write_checksummed_registry
+from registry_checksums import REGISTRY_CHECKSUMS, checksummed_closure, is_sha256, prepare_seed_registry
+from registry_supply import qualify_registry_modes
+from registry_resolution_screen import screen_registry
+from pub::incan_registry_contract import RegistryRequest
+from pub::incan_registry_contract.declared_supply import RegistryOffer
 from check_support import (
     io_result,
     json_result,
@@ -1086,6 +1090,35 @@ def test_a_seed_of_an_earlier_version_is_read_by_its_own_toolchain_directory() -
     return Ok(None)
 
 
+def test_registry_supply_requires_a_compiled_root_for_each_resolved_mode() -> Result[None, str]:
+    """A compiled root linked against a different admissible version covers only its own resolved mode."""
+    closure = json_result(JsonValue.parse("""{"units": [
+        {"entry":"old","loaf":"crates-io/tempfile","version":"3.27.0","features":["default"],
+         "dependencies":[{"entry":"getrandom-0.4.3"}]},
+        {"entry":"new","loaf":"crates-io/tempfile","version":"3.27.0","features":["default"],
+         "dependencies":[{"entry":"getrandom-0.3.4"}]},
+        {"entry":"getrandom-0.3.4","loaf":"crates-io/getrandom","version":"0.3.4","features":[],"dependencies":[]},
+        {"entry":"getrandom-0.4.3","loaf":"crates-io/getrandom","version":"0.4.3","features":[],"dependencies":[]}
+    ]}"""))?
+    offers = [RegistryOffer(
+        request=RegistryRequest(loaf="crates-io/tempfile", requirement="3", features=[]),
+        version="3.27.0", defines_default=true,
+    )]
+    target = "aarch64-apple-darwin"
+    requirement = RegistryRequest(loaf="crates-io/getrandom", requirement=">=0.3.0, <0.5", features=[])
+    screened = screen_registry(offers, closure, {"crates-io/tempfile@3.27.0": [requirement]}, target)?
+    assert len(screened.demands) == 1
+    assert len(screened.entries) == 0
+    assert qualify_registry_modes(closure, offers, {"old": {"newest"}}, target).is_err()
+    qualified = qualify_registry_modes(closure, offers, {"old": {"newest"}, "new": {"lowest"}}, target)?
+    rows = required_items(qualified, "units")?
+    assert [json_result(item.expect_str())? for item in required_items(rows[0], "resolved_modes")?] == ["newest"]
+    assert [json_result(item.expect_str())? for item in required_items(rows[1], "resolved_modes")?] == ["lowest"]
+    dependencies = required_items(rows[1], "dependencies")?
+    assert [required_text(edge, "entry")? for edge in dependencies] == ["getrandom-0.3.4"]
+    return Ok(None)
+
+
 def test_the_release_s_registry_closure_records_each_unit_s_pinned_checksum() -> Result[None, str]:
     """
     A release writes the candidate home's own registry closure, each unit carrying its pinned crates.io checksum.
@@ -1117,7 +1150,7 @@ def test_the_release_s_registry_closure_records_each_unit_s_pinned_checksum() ->
     write(candidate.joinpath("toolchain.json"), manifest)?
     # 1. The candidate's closure carries each unit's pin; the seed's stays as it was.
     pinned = json_result(JsonValue.parse(read(pins)?))?
-    _ = write_checksummed_registry(candidate, pinned, pinned, [])?
+    prepare_seed_registry(candidate, pinned, [], "aarch64-apple-darwin")?
     written = json_result(JsonValue.parse(read(candidate.joinpath("registry/closure.json"))?))?
     units: list[JsonValue] = required_items(written, "units")?
     mut recorded: list[str] = []
@@ -1193,7 +1226,7 @@ def require_repacked_registry_archive(root: Path) -> Result[None, str]:
     write(candidate.joinpath("toolchain.json"), manifest_text)?
 
     policy = json_result(JsonValue.parse(read(pins)?))?
-    _ = write_checksummed_registry(candidate, policy, policy, [])?
+    prepare_seed_registry(candidate, policy, [], "aarch64-apple-darwin")?
     written = read(candidate.joinpath("registry/closure.json"))?
     document = json_result(JsonValue.parse(written))?
     units = required_items(document, "units")?
@@ -1222,7 +1255,7 @@ def require_repacked_writer_refusal(root: Path, pins: Path, closure: str, reason
     before = "{\"registry_units\":\"" + seed.0 + "\"}"
     write(manifest, before)?
     policy = json_result(JsonValue.parse(read(pins)?))?
-    match write_checksummed_registry(candidate, policy, policy, []):
+    match prepare_seed_registry(candidate, policy, [], "aarch64-apple-darwin"):
         Ok(_) => return Err(f"the release writer accepted the invalid {reason_text} candidate")
         Err(reason) => assert reason_text in reason, reason
     assert read(manifest)? == before

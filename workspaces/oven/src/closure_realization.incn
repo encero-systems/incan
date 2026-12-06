@@ -3,7 +3,8 @@
 from std.fs import Path
 from closure_compile import Binding, PreparedUnit, RealizedEdge, RealizedUnit, SelectedEdge
 from closure_installed import BootstrapInstalled, InstalledClosureEdge
-from closure_products import NativeProducts, native_products
+from closure_products import NativeProducts, borrowed_products, native_products
+from registry_units import ReusedRegistryUnit
 from rust_build import BuiltUnit
 from target_link import shipped_host_units
 from toolchain_types import NativeCrate
@@ -39,16 +40,29 @@ pub def realize_compiled_units(
         active = request.activation
         actual = compiled[active.facet.key()]
         artifacts = products[actual.library.artifact].products
-        edges, installed_edges = linked_edges(active.source_root, actual.externs, products, installed, shipped)?
+        reused: Option[ReusedRegistryUnit] = request.reused
+        edges, installed_edges = match reused:
+            Some(prior) => reused_edges(active.edges, prior)
+            None => linked_edges(active.source_root, actual.externs, products, installed, shipped)?
         observed.append(
             RealizedUnit(
                 binding=active.binding, source_root=active.source_root, edges=edges, installed_edges=installed_edges, unit=artifacts.unit,
                 kind=actual.kind, crate_name=artifacts.crate_name, metadata_name=artifacts.metadata_name,
                 crate_hash=artifacts.crate_hash,
                 library=artifacts.library, graph=artifacts.graph, portable=artifacts.portable,
+                reused=request.reused is not None,
             ),
         )
     return Ok(observed)
+
+
+def reused_edges(
+    requested: list[SelectedEdge], prior: ReusedRegistryUnit,
+) -> Tuple[list[RealizedEdge], list[InstalledClosureEdge]]:
+    """Project the inherited library's matched child entries into the ordinary observed graph."""
+    linked = [RealizedEdge(selected=edge, unit=prior.edges[edge.alias]) for edge in requested]
+    installed: list[InstalledClosureEdge] = []
+    return (linked, installed)
 
 
 def produced_libraries(
@@ -66,7 +80,10 @@ def produced_libraries(
         path = actual.library.artifact
         if path in products or actual.kind == "":
             return Err(f"{path}: the ordinary compiler returned a repeated or incomplete library selection")
-        readback = native_products(actual.library, actual.qualified_name, store, rustc, identify)?
+        reused: Option[ReusedRegistryUnit] = request.reused
+        readback = match reused:
+            Some(prior) => borrowed_products(actual.library, prior.unit.entry, prior.unit.name, prior.unit.crate_hash)?
+            None => native_products(actual.library, actual.qualified_name, store, rustc, identify)?
         products[path] = ObservedProduct(binding=active.binding, products=readback)
     return Ok(products)
 

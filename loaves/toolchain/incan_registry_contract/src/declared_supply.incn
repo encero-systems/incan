@@ -5,6 +5,7 @@ from registry_request import RegistryRequest
 
 pub const DECLARED_SUPPLY: str = "declared_supply"
 pub const DEFINES_DEFAULT: str = "defines_default"
+pub const RESOLVED_MODES: str = "resolved_modes"
 
 
 pub model RegistryOffer:
