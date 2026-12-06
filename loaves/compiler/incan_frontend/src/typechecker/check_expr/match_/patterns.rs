@@ -31,17 +31,17 @@ impl TypeChecker {
     ) {
         if let Some(qualifier) = qualifier {
             let segments = qualifier.split("::").map(str::to_owned).collect::<Vec<_>>();
-            let identity = self
+            let selected = self
                 .resolve_qualified_name(&segments)
                 .ok()
                 .and_then(|resolved| match resolved.kind {
                     ResolvedNamespaceMemberKind::Symbol(SymbolKind::Type(TypeInfo::Enum(info))) => {
-                        info.variant_identities.get(variant).cloned()
+                        Some((resolved.canonical?, info.variant_identities.get(variant)?.clone()))
                     }
                     _ => None,
                 });
-            if let Some(identity) = identity {
-                self.type_info.record_resolved_identity(span, identity);
+            if let Some((owner, identity)) = selected {
+                self.type_info.record_resolved_member_identity(span, identity, owner);
             }
             return;
         }
@@ -54,7 +54,7 @@ impl TypeChecker {
             _ => None,
         };
         if let Some(identity) = identity {
-            self.type_info.record_resolved_identity(span, identity);
+            self.record_nominal_member_identity(enum_name, span, identity);
         }
     }
 
@@ -245,7 +245,7 @@ impl TypeChecker {
                         continue;
                     };
                     if let Some(identity) = info.identity.clone() {
-                        self.type_info.record_resolved_identity(field_name.span, identity);
+                        self.record_nominal_member_identity(type_name, field_name.span, identity);
                     }
                     if self.private_field_is_inaccessible(type_name, info) {
                         self.errors

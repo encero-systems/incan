@@ -515,6 +515,7 @@ impl TypeChecker {
             span,
             &receiver_ty,
             None,
+            None,
         );
         let key = span;
         if self.errors.len() == errors_before_call

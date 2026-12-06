@@ -22,6 +22,7 @@ impl TypeChecker {
         arg_types: &[ResolvedType],
         call_site_span: Span,
         receiver_ty: &ResolvedType,
+        source_trait: Option<&str>,
         expected_return_ty: Option<&ResolvedType>,
     ) -> ResolvedType {
         let identity = method_info.identity.clone();
@@ -29,7 +30,7 @@ impl TypeChecker {
         let declared_params = method_info.params.clone();
         let returns_receiver = method_info.receiver.is_some() && method_info.return_type == ResolvedType::SelfType;
         if let Some(identity) = identity.clone() {
-            self.record_selected_method_identity(&method_info, receiver_ty, call_site_span, identity);
+            self.record_selected_method_identity(&method_info, receiver_ty, source_trait, call_site_span, identity);
         }
         let first_error = self.errors.len();
         self.refuse_inaccessible_method(method, &method_info, receiver_ty, call_site_span);
@@ -73,19 +74,29 @@ impl TypeChecker {
         &mut self,
         method: &MethodInfo,
         receiver: &ResolvedType,
+        source_trait: Option<&str>,
         span: Span,
         identity: CanonicalSymbolId,
     ) {
-        if method.owner.is_none()
-            && let Some(call) = self.type_info.resolved_method_call(span)
-        {
-            let ResolvedMethodDispatch::Trait { trait_name, .. } = &call.dispatch;
-            let trait_name = trait_name.clone();
-            self.record_nominal_member_identity(&trait_name, span, identity);
-        } else if let ResolvedType::Named(owner) | ResolvedType::Generic(owner, _) = receiver {
-            self.record_nominal_member_identity(owner, span, identity);
+        let mut receiver = receiver;
+        while let ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) = receiver {
+            receiver = inner;
+        }
+        let declaring_trait = source_trait.or_else(|| {
+            if method.owner.is_some() {
+                return None;
+            }
+            let ResolvedMethodDispatch::Trait { trait_name, .. } = &self.type_info.resolved_method_call(span)?.dispatch;
+            Some(trait_name.as_str())
+        });
+        let owner = declaring_trait.or(match receiver {
+            ResolvedType::Named(owner) | ResolvedType::Generic(owner, _) => Some(owner.as_str()),
+            _ => None,
+        });
+        if let Some(owner) = owner.map(str::to_owned) {
+            self.record_nominal_member_identity(&owner, span, identity);
         } else {
-            self.record_inherited_class_member(receiver, span, identity);
+            self.type_info.record_resolved_identity(span, identity);
         }
     }
 

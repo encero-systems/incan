@@ -20,6 +20,17 @@ impl TypeChecker {
         method: &str,
         ambiguity_span: Span,
     ) -> Option<MethodInfo> {
+        self.trait_method_with_origin(adopted_trait, method, ambiguity_span)
+            .map(|(_, info)| info)
+    }
+
+    /// Resolve a method with the trait that declares the selected slot, including one inherited from a supertrait.
+    pub(in crate::typechecker) fn trait_method_with_origin(
+        &mut self,
+        adopted_trait: &str,
+        method: &str,
+        ambiguity_span: Span,
+    ) -> Option<(String, MethodInfo)> {
         let mut entries: Vec<(String, MethodInfo)> = Vec::new();
         if let Some(root) = self.lookup_semantic_trait_info(adopted_trait)
             && let Some(info) = root.methods.get(method)
@@ -44,11 +55,11 @@ impl TypeChecker {
         if filtered.is_empty()
             && let Some(info) = self.standard_trait_method(adopted_trait, method)
         {
-            return Some(info);
+            return Some((adopted_trait.to_owned(), info));
         }
         match filtered.as_slice() {
             [] => None,
-            [(_, info)] => Some(info.clone()),
+            [entry] => Some(entry.clone()),
             rest => {
                 let exp0 = &rest[0].1;
                 let all_mutually_compat = rest
@@ -71,7 +82,7 @@ impl TypeChecker {
                     ));
                     return None;
                 }
-                Some(exp0.clone())
+                Some(rest[0].clone())
             }
         }
     }
@@ -98,10 +109,10 @@ impl TypeChecker {
     ) -> Option<TraitMethodEntry> {
         if adoption.module_path.is_none() && adoption.type_args.is_empty() {
             return self
-                .trait_method_info_resolved(&adoption.name, method, ambiguity_span)
-                .map(|info| TraitMethodEntry {
+                .trait_method_with_origin(&adoption.name, method, ambiguity_span)
+                .map(|(origin_trait, info)| TraitMethodEntry {
                     method_name: method.to_string(),
-                    origin_trait: adoption.name.clone(),
+                    origin_trait,
                     origin_type_args: Vec::new(),
                     origin_module_path: None,
                     implementation_type_params: adoption.implementation_type_params.clone(),

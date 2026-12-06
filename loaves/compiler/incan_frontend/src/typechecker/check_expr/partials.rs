@@ -350,7 +350,7 @@ impl TypeChecker {
         );
         let method_ty = ResolvedType::Function(params, Box::new(ret));
         if let Some(identity) = info.identity {
-            self.type_info.record_resolved_identity(target.span, identity);
+            self.record_nominal_member_identity(&type_name, target.span, identity);
         }
         self.type_info
             .expressions

@@ -733,9 +733,10 @@ impl TypeChecker {
                 .as_deref()
                 .and_then(|name| self.symbols.lookup(name))
                 .and_then(|symbol| self.symbols.identity_of(symbol))
+                .cloned()
             {
-                let identity = Self::synthetic_member_identity(owner, field, SemanticSourceTargetKind::Field);
-                self.type_info.record_resolved_identity(span, identity);
+                let identity = Self::synthetic_member_identity(&owner, field, SemanticSourceTargetKind::Field);
+                self.type_info.record_resolved_member_identity(span, identity, owner);
             }
             return Some(ty);
         }

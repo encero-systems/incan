@@ -475,7 +475,7 @@ impl TypeChecker {
             implementation_type_params: Vec::new(),
             inferred: false,
         };
-        let method_info = self.trait_method_info_resolved_for_adoption(&adoption, method, span)?;
+        let entry = self.trait_method_entry_resolved_for_adoption(&adoption, method, span)?;
         if !self.is_clone_type(receiver_ty) {
             self.errors.push(CompileError::type_error(
                 format!(
@@ -488,12 +488,13 @@ impl TypeChecker {
         }
         Some(self.check_resolved_generic_method_call(
             method,
-            method_info,
+            entry.info,
             type_args,
             args,
             arg_types,
             span,
             receiver_ty,
+            Some(&entry.origin_trait),
             None,
         ))
     }

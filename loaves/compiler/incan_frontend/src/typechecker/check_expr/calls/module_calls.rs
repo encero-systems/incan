@@ -48,6 +48,9 @@ impl TypeChecker {
         }
         let callee_span = call.callee_span.unwrap_or(call.span);
         let callable = format!("{module_name}.{member}");
+        if matches!(&resolved.kind, ResolvedNamespaceMemberKind::Symbol(_)) {
+            self.record_namespace_member_reference(callee_span, &resolved);
+        }
         let kind = match resolved.kind {
             ResolvedNamespaceMemberKind::SurfaceType(surface) => {
                 return Some(self.check_module_surface_constructor(
@@ -79,9 +82,6 @@ impl TypeChecker {
             if callee_span != call.span {
                 self.record_source_target(callee_span, source.clone(), resolved.source_name.clone(), source_kind);
             }
-        }
-        if let Some(identity) = resolved.canonical {
-            self.type_info.record_resolved_identity(callee_span, identity);
         }
         Some(match &kind {
             SymbolKind::Function(info) => self.check_selected_function_call(&callable, info, call),

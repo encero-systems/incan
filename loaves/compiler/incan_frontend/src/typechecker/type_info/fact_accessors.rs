@@ -165,6 +165,23 @@ impl TypeCheckInfo {
         self.references.resolved_identities.insert(span, identity);
     }
 
+    /// Retain the checked member and its enclosing source declaration together for stable dependency reads.
+    pub(in crate::typechecker) fn record_resolved_member_identity(
+        &mut self,
+        span: Span,
+        identity: CanonicalSymbolId,
+        owner: CanonicalSymbolId,
+    ) {
+        self.record_resolved_identity(span, identity);
+        self.references.stable_declaration_contexts.insert(
+            span,
+            incan_semantics_core::CanonicalStableDeclarationContext {
+                owner,
+                binding_ordinal: 0,
+            },
+        );
+    }
+
     /// Return the canonical binding selected for a statement-owned write target.
     pub fn resolved_write_identity(&self, span: Span, name: &str) -> Option<&CanonicalSymbolId> {
         self.references.resolved_write_identities.get(&(span, name.to_string()))
