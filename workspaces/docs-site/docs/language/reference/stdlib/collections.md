@@ -170,7 +170,7 @@ Common decoding error kinds:
 | `counter.update(values: list[T])` | `None` | Add one count for each value. |
 | `counter.subtract(values: list[T])` | `None` | Subtract one count for each value. |
 | `counter.total()` | `int` | Sum of counts. |
-| `counter.most_common(n: int = -1)` | `list[tuple[T, int]]` | Highest-count elements, or all elements when `n` is negative. |
+| `counter.most_common(n: int = -1)` | `list[tuple[T, int]]` | Returns up to `n` elements in descending count order, or all elements when `n` is negative. Ties follow first-seen order. |
 | `counter.elements()` | `list[T]` | Expand positive counts back into repeated elements. |
 
 ## DefaultDict

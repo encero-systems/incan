@@ -4,6 +4,7 @@ Naive civil date, time, datetime, and fixed-offset primitives for `std.datetime.
 This module owns Gregorian calendar arithmetic, fixed-offset formatting helpers, and Python-shaped strftime/strptime support for values that do not carry named timezone rules.
 """
 
+from rust::incan_std_primitives::errors import raise_value_error
 pub from std.collections import OrdinalKey, OrdinalMapError
 pub from std.datetime.error import DateTimeError
 pub from std.datetime.runtime import SystemTime
@@ -22,6 +23,11 @@ from crate.datetime.civil.naive._calendar import (
     _NANOS_PER_SECOND,
     _NANOS_PER_DAY,
     _UNIX_EPOCH_YEAR,
+    _MIN_CIVIL_YEAR,
+    _MAX_CIVIL_YEAR,
+    _CIVIL_YEAR_ERROR,
+    _is_civil_year,
+    _days_before_year,
     _min_int,
 )
 from crate.datetime.civil.naive._format_text import (
@@ -73,6 +79,7 @@ pub model Date with OrdinalKey:
     """
     Gregorian calendar date.
 
+    Civil years run from 1 through 9999. The field constructor requires valid fields. `from_fields` checks them.
     Date arithmetic applies calendar rules. Adding months clamps the day to the last valid day in the target month,
     so adding one month to January 31 yields the last day of February.
     """
@@ -137,13 +144,15 @@ pub model Date with OrdinalKey:
         Construct a checked date from fields.
 
         Args:
-            year: Gregorian year.
+            year: Gregorian year in `1..9999`.
             month: Month in `1..12`.
             day: Day of month.
 
         Returns:
             `Ok(Date)` when the fields form a valid date, otherwise `Err(DateTimeError)`.
         """
+        if not _is_civil_year(year):
+            return Err(DateTimeError(detail=_CIVIL_YEAR_ERROR))
         if month < 1 or month > _MONTHS_PER_YEAR:
             return Err(DateTimeError(detail="month must be in 1..12"))
         last = days_in_month(year, month)
@@ -180,18 +189,19 @@ pub model Date with OrdinalKey:
         Construct a date from ISO week calendar fields.
 
         Args:
-            year: ISO week-numbering year.
+            year: ISO week-numbering year in `1..9999`.
             week: ISO week in the valid range for `year`.
             weekday: ISO weekday, where Monday is `1` and Sunday is `7`.
 
         Returns:
-            `Ok(Date)` for valid ISO calendar fields, otherwise `Err(DateTimeError)`.
+            `Ok(Date)` for ISO fields that resolve within the civil range, otherwise `Err(DateTimeError)`.
         """
+        jan4 = Date.from_fields(year, 1, 4)?
         if week < 1 or week > iso_weeks_in_year(year) or weekday < 1 or weekday > _DAYS_PER_WEEK:
             return Err(DateTimeError(detail="invalid ISO calendar fields"))
-        jan4 = Date(year=year, month=1, day=4)
-        monday = jan4.add_days(1 - jan4.weekday())
-        return Ok(monday.add_days((week - 1) * _DAYS_PER_WEEK + weekday - 1))
+        first_monday = 5 - jan4.weekday()
+        ordinal = first_monday + (week - 1) * _DAYS_PER_WEEK + weekday - 1
+        return _date_from_year_ordinal_offset(year, ordinal)
 
     pub def isoformat(self) -> str:
         """
@@ -236,8 +246,11 @@ pub model Date with OrdinalKey:
             days: Signed day count.
 
         Returns:
-            Shifted `Date`.
+            Shifted `Date`. Raises `ValueError` when the result falls outside the civil year range.
         """
+        ordinal = self._ordinal()
+        if days < 1 - ordinal or days > _days_before_year(_MAX_CIVIL_YEAR + 1) - ordinal:
+            return raise_value_error(_CIVIL_YEAR_ERROR)
         mut out = Date(year=self.year, month=self.month, day=self.day)
         mut remaining = days
         while remaining > 0:
@@ -256,9 +269,15 @@ pub model Date with OrdinalKey:
             months: Signed month count.
 
         Returns:
-            Shifted `Date`, clamped to the target month's last valid day when needed.
+            Shifted `Date`, clamped to the target month's last valid day when needed. Raises `ValueError` when
+            the target month falls outside the civil year range.
         """
-        raw_month = (self.year * _MONTHS_PER_YEAR) + (self.month - 1) + months
+        current_month = (self.year * _MONTHS_PER_YEAR) + self.month - 1
+        first_month = _MIN_CIVIL_YEAR * _MONTHS_PER_YEAR
+        last_month = (_MAX_CIVIL_YEAR + 1) * _MONTHS_PER_YEAR - 1
+        if months < first_month - current_month or months > last_month - current_month:
+            return raise_value_error(_CIVIL_YEAR_ERROR)
+        raw_month = current_month + months
         year = raw_month // _MONTHS_PER_YEAR
         month = (raw_month % _MONTHS_PER_YEAR) + 1
         day = _min_int(self.day, days_in_month(year, month))
@@ -403,18 +422,9 @@ pub model Date with OrdinalKey:
         """
         Return the proleptic Gregorian day number, with 0001-01-01 as day 1.
 
-        Weekdays, date ordering and date differences all derive from it. Years below 1 add no days, so dates before
-        0001-01-01 do not get distinct day numbers.
+        Weekdays, date ordering and date differences all derive from it.
         """
-        mut total = 0
-        mut year = 1
-        while year < self.year:
-            if is_leap_year(year):
-                total += 366
-            else:
-                total += 365
-            year += 1
-        return total + self.day_of_year()
+        return _days_before_year(self.year) + self.day_of_year()
 
 
 pub model Time with OrdinalKey:
@@ -1101,13 +1111,14 @@ def _week_number_monday(date: Date) -> int:
 
 
 def _date_from_ordinal(year: int, ordinal: int) -> Result[Date, DateTimeError]:
-    """Return day `ordinal` of `year`, counting January 1 as 1; refuses an ordinal outside that year's days."""
+    """Return day `ordinal` of a checked civil year, counting January 1 as 1."""
+    jan1 = Date.from_fields(year, 1, 1)?
     mut limit = _DAYS_PER_YEAR
     if is_leap_year(year):
         limit = _DAYS_PER_LEAP_YEAR
     if ordinal < 1 or ordinal > limit:
         return Err(DateTimeError(detail="ordinal day is out of range"))
-    return Ok(Date(year=year, month=1, day=1).add_days(ordinal - 1))
+    return Ok(jan1.add_days(ordinal - 1))
 
 
 def _date_from_calendar_week(
@@ -1122,7 +1133,7 @@ def _date_from_calendar_week(
     `starts_monday` selects `%W`. Week 0 holds the days before the year's first week start, and a day that falls
     outside `year` carries into the adjacent year.
     """
-    jan1 = Date(year=year, month=1, day=1)
+    jan1 = Date.from_fields(year, 1, 1)?
     mut first_day_index = jan1.weekday()
     mut day_index = iso_weekday
     if starts_monday:
