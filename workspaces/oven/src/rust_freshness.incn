@@ -6,18 +6,20 @@ from files import read, write
 from observation import Ledger, file_metadata, load_ledger, note_variable, observe, skipped_directory
 from toolchain import Toolchain
 from unit_freshness import Key, compiler_fingerprint, fingerprint
-from unit_publication import published_identity, source_origins
+from unit_publication import publication, published_identity, source_origins
 from invocation_identity import invocation_facts
 from lock_format import LOCK_NAME
 from source_identity import source_inputs
 from compiler_observations import CompilerObservations, captured_compiler_inputs, collecting_compiler_observations
 from request_environment import environment_value
+from target_selection import build_host
 
 # A unit whose dependency scan is absent, or lists a file that no longer exists, as after a module is removed, has no
 # current scan. That is not an error: the scan names no identity, and the unit is scanned again before anything is
 # hashed.
 const STALE_SCAN: str = "unit identity refused: no current dependency scan"
 const CODEGEN_DOMAIN: str = "incan.oven.rust-codegen/2"
+const LIBRARY_CODEGEN_DOMAIN: str = "incan.oven.rust-library-codegen/1"
 
 
 pub def library_key(
@@ -29,9 +31,12 @@ pub def library_key(
     linked: list[str],
     toolchain: Toolchain,
     compiler: str = "",
+    content_symbols: bool = false,
 ) -> Result[Key, str]:
     """Identify admitted Rust inputs, or explicitly refuse portable identity while allowing an uncached local bake."""
-    match observed_library_key(project, directory, dependencies, arguments, environment, linked, toolchain, compiler):
+    match observed_library_key(
+        project, directory, dependencies, arguments, environment, linked, toolchain, compiler, content_symbols,
+    ):
         Ok(key) => return Ok(key)
         Err(reason) =>
             if "unit identity refused:" in reason:
@@ -48,6 +53,7 @@ def observed_library_key(
     linked: list[str],
     toolchain: Toolchain,
     compiler: str,
+    content_symbols: bool,
 ) -> Result[Key, str]:
     """
     Key the actual compiler inputs; unavailable dependency evidence prevents reuse.
@@ -77,6 +83,7 @@ def observed_library_key(
         linked,
         selected_compiler,
         ledger,
+        content_symbols,
     )?
     # 3. Retain observations separately from the portable identity.
     ledger.save()?
@@ -133,6 +140,7 @@ pub def reconciled_rust_key(
     linked: list[str],
     compiler: str,
     mut ledger: Ledger,
+    content_symbols: bool = false,
 ) -> Result[Key, str]:
     """
     Identify one Rust unit from its observed source, invocation, environment and linked-unit facts.
@@ -146,14 +154,11 @@ pub def reconciled_rust_key(
     ledger.retain_file_digests = collecting
     ledger.captured_file_digests = captured_compiler_inputs()
     sources = recorded_sources(paths, project, ledger)?
-    mut artifacts: list[str] = []
-    for path in sorted(linked + extern_paths(arguments)):
-        artifacts.append(published_identity(Path(path)).map_err((error) => f"artifacts: {error}")?)
-    artifacts.extend(extern_identities(arguments)?)
+    identities = linked_identities(linked, arguments, content_symbols).map_err((error) => f"artifacts: {error}")?
     # 2. Only compilation facts, not output directories or manifest publication metadata, decide identity.
     command = fingerprint(invocation_facts(arguments, project, directory))?
     authored = fingerprint(sorted(sources))?
-    native = fingerprint(sorted(artifacts))?
+    mut native = fingerprint(sorted(identities.producers))?
     mut reported: Dict[str, str] = {}
     settings = environment_inputs(variables, environment, project, collecting, reported)
     mut observed: Option[CompilerObservations] = None
@@ -167,8 +172,16 @@ pub def reconciled_rust_key(
                     digest="", parts=[], provenance=[project.0], refusal=reason, compiler_observations=observed,
                 ))
             return Err(reason)
+    mut codegen = ""
+    if content_symbols:
+        # Preserve the producer dependency and also pin the exact payload if that producer has multiple variants.
+        content = fingerprint(sorted(identities.payloads))?
+        native = fingerprint([native, content])?
+        target = rust_codegen_target(arguments)
+        codegen = "sha256:" + fingerprint([LIBRARY_CODEGEN_DOMAIN, target, command, authored, content, ambient])?
+    else:
+        codegen = "sha256:" + fingerprint([CODEGEN_DOMAIN, command, authored, ambient])?
     digest = "sha256:" + fingerprint(["incan.oven.rust-unit/2", compiler, command, authored, native, ambient])?
-    codegen = "sha256:" + fingerprint([CODEGEN_DOMAIN, command, authored, ambient])?
     # 3. Provenance is recorded but deliberately absent from the digest above.
     return Ok(
         Key(
@@ -185,6 +198,14 @@ pub def reconciled_rust_key(
             compiler_observations=observed,
         ),
     )
+
+
+def rust_codegen_target(arguments: list[str]) -> str:
+    """Name rustc's effective target independently of the compiler executable."""
+    for index in range(1, len(arguments)):
+        if arguments[index - 1] == "--target":
+            return arguments[index]
+    return build_host()
 
 
 pub def recorded_sources(paths: list[str], project: Path, mut ledger: Ledger) -> Result[list[str], str]:
@@ -219,15 +240,41 @@ pub def recorded_rust_source_removed(project: Path, dependencies: Path, argument
         Err(_) => return Ok(false)
 
 
-def extern_identities(arguments: list[str]) -> Result[list[str], str]:
-    """Bind each extern alias to its selected producer identity so swapping providers cannot preserve a key."""
-    mut identities: list[str] = []
+model LinkedIdentities:
+    """Freshness and symbol inputs from the same admitted native selections."""
+
+    producers: list[str] = []
+    payloads: list[str] = []
+
+
+def linked_identities(linked: list[str], arguments: list[str], content_symbols: bool) -> Result[LinkedIdentities, str]:
+    """Read each distinct publication once and bind each extern alias in both input projections."""
+    paths = extern_paths(arguments)
+    mut publications: Dict[str, tuple[str, str]] = {}
+    for path in linked + paths:
+        if path not in publications:
+            if content_symbols:
+                producer, payload = publication(Path(path))?
+                publications[path] = (producer, "sha256:" + payload)
+            else:
+                publications[path] = (published_identity(Path(path))?, "")
+    # Keep the existing producer dimensions, including linked publisher archives and named Rust aliases.
+    mut producers = [publications[path][0] for path in linked + paths]
+    mut payloads: list[str] = []
+    if content_symbols:
+        # Publisher-selected static archives bind their alias in the file name and appear in the command's -l flags.
+        externs = set(paths)
+        for path in linked:
+            if path not in externs:
+                payloads.append(f"archive {Path(path).name()}={publications[path][1]}")
     for index in range(1, len(arguments)):
         if arguments[index - 1] == "--extern" and "=" in arguments[index]:
             binding = arguments[index].split("=")
-            producer = published_identity(Path("=".join(binding[1:]))).map_err((error) => f"artifacts: {error}")?
-            identities.append(f"{binding[0]}={producer}")
-    return Ok(sorted(identities))
+            selected = publications["=".join(binding[1:])]
+            producers.append(f"{binding[0]}={selected[0]}")
+            if content_symbols:
+                payloads.append(f"extern {binding[0]}={selected[1]}")
+    return Ok(LinkedIdentities(producers=producers, payloads=payloads))
 
 
 pub def producer_arguments(arguments: list[str]) -> list[str]:
