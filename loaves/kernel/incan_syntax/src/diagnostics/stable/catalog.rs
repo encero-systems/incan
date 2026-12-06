@@ -966,6 +966,19 @@ pub(super) const STATIC_VALUE_CANNOT_BE_COPIED: DiagnosticCatalogEntry = Diagnos
     docs_url: Some("https://encero-systems.github.io/incan/language/reference/static_storage/"),
 };
 
+pub(super) const STATIC_TYPE_CANNOT_BE_SHARED: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
+    code: "INCAN-T0141",
+    title: "Static type cannot be shared by every thread",
+    severity: "error",
+    phase: "typecheck",
+    summary: "A static's declared type must be safe to share between threads.",
+    explanation: "Every thread shares the module's static storage cell. A generator cannot be shared between threads, even when it is nested inside the declared type or the initializer does not populate it.",
+    examples: &["static pending: dict[str, Generator[int]] = {}"],
+    common_causes: &["A generator stored directly or through a field, element, payload, or type argument."],
+    fixes: &["Keep the generator local to a function, or consume it there and store its items in a thread-safe type."],
+    docs_url: Some("https://encero-systems.github.io/incan/language/reference/static_storage/"),
+};
+
 pub(super) const CATALOG: &[DiagnosticCatalogEntry] = &[
     OWNERSHIP_BOUNDARY_UNPROVABLE,
     RESULT_SOURCE_INVALID,
@@ -983,6 +996,7 @@ pub(super) const CATALOG: &[DiagnosticCatalogEntry] = &[
     RUST_ITEM_WITHOUT_ADMITTED_FACTS,
     EXPRESSION_WITHOUT_TYPE,
     STATIC_VALUE_CANNOT_BE_COPIED,
+    STATIC_TYPE_CANNOT_BE_SHARED,
     PARSER_SYNTAX,
     BIDIRECTIONAL_CONTROL_IN_SOURCE,
     MALFORMED_UNICODE_SCALAR_ESCAPE,

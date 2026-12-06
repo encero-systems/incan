@@ -1,0 +1,53 @@
+# behavior: A static refuses a generator anywhere in its declared storage type (#4050)
+# cli-commands:
+#   check src/main.incn --profile release
+# expect-stdout:
+# expect-stderr-contains:
+#   error[INCAN-T0141]: A static is shared by every thread. `Generator[Int]` cannot be shared between threads
+#   Keep the value local to a function and store only thread-safe data in the static
+#   --> <project>/src/main.incn:35:16
+#   --> <project>/src/main.incn:36:15
+#   --> <project>/src/main.incn:37:15
+#   --> <project>/src/main.incn:38:18
+#   --> <project>/src/main.incn:39:15
+#   --> <project>/src/main.incn:40:15
+#   --> <project>/src/main.incn:41:15
+#   --> <project>/src/main.incn:42:15
+#   --> <project>/src/main.incn:43:17
+#   --> <project>/src/main.incn:44:16
+# expect-exit: 1
+
+type Pending = Option[Generator[int]]
+
+enum StreamState:
+    Waiting
+    Reading(Generator[int])
+
+model Ledger:
+    pub stream: StreamState
+
+class Reader:
+    pub stream: StreamState
+
+class Slot[T]:
+    pub value: T
+
+static DIRECT: Generator[int] = numbers()
+static ITEMS: list[Generator[int]] = []
+static BY_ID: dict[str, Generator[int]] = {}
+static OPTIONAL: Option[Generator[int]] = None
+static ALIAS: Pending = None
+static TUPLE: Option[tuple[int, Generator[int]]] = None
+static MODEL: Option[Ledger] = None
+static CLASS: Option[Reader] = None
+static GENERIC: Option[Slot[Generator[int]]] = None
+static FROZEN: Option[FrozenList[Generator[int]]] = None
+
+def numbers() -> Generator[int]:
+    """Produce one value."""
+    yield 1
+
+def main() -> None:
+    """Read the dictionary without consuming a generator."""
+    println("missing" in BY_ID)
+    println(len(BY_ID))

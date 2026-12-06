@@ -15,6 +15,7 @@ pub static name: Type = expr
 ## Storage
 
 - Each `static` declaration is one storage cell of its module.
+- Every thread shares that cell. Its declared type must be safe to move between threads and to share between threads. This requirement applies to fields, elements, payloads, and type arguments at any depth, even when the initializer is empty.
 - A read of the static observes the cell's current value.
 - An assignment, a compound assignment, a mutating method call, and a field or index assignment through the static change the cell.
 - Inside its module, a static is assigned and compound-assigned by its name, without `mut`. `mut` is not written on a `static` declaration.
@@ -103,7 +104,8 @@ import counters::hits
 | A `for` loop, comprehension or pattern that changes the items of a static, or of a local bound to one, through a name it binds | `INCAN-T0001` |
 | `from counters import hits` of a static declared without `pub` | `INCAN-I0001` |
 | An assignment or compound assignment to a `const` | `INCAN-T0001` |
-| `get` on a static dict, or on a dict field of a static, whose value type cannot be copied, such as a `Generator` (see [Kept and in-place dict lookups](language.md#kept-and-in-place-dict-lookups)) | `INCAN-T0118` |
+| A static type known to be unsafe to share between threads, such as `dict[str, Generator[int]]`. The diagnostic points to the type annotation. | `INCAN-T0141` |
+| `get` on a static dict, or on a dict field of a static, whose value type cannot be copied (see [Kept and in-place dict lookups](language.md#kept-and-in-place-dict-lookups)) | `INCAN-T0118` |
 | An ordinary value read from a static that needs a copy of a value whose type cannot be copied | `INCAN-T0140` |
 
 ```incan
