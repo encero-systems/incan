@@ -7,7 +7,7 @@ whether the bakery was already populated or not.
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from compare import compare
-from fixture import Fixture, fixture_files, materialize_files
+from fixture import Fixture, materialize_copy
 from header import Header
 from run import Outcome, clear_trace, invoke, trace_file, traced_setting, unit_notes
 from files import io_result
@@ -47,7 +47,7 @@ pub def compare_check_edits(
     if not noted(repeat.notes, REPLAYED):
         failures.append(f"the unchanged repeat was not replayed; Oven noted: {listing(repeat.notes)}")
     # 3. The record is keyed by content and rendered in the requesting project's paths.
-    failures = failures + relocated_check(incan, command, fixture_files(fixture)?)?
+    failures = failures + relocated_check(incan, command, fixture)?
     # 4. A fresh directory name makes edited content new even in a bakery populated by earlier contract runs.
     nonce = io_result(TemporaryDirectory.try_new())?
     edit = f"\n# check-edits {nonce.path().0}\n"
@@ -63,13 +63,13 @@ def traced(incan: str, command: list[str], project: Path, environment: list[str]
     return Ok(Traced(outcome=outcome, notes=unit_notes(trace_file(project))))
 
 
-def relocated_check(incan: str, command: list[str], files: Dict[str, bytes]) -> Result[list[str], str]:
+def relocated_check(incan: str, command: list[str], fixture: Fixture) -> Result[list[str], str]:
     """
     Check a copy of the case project in a new directory: it replays the case's stored report, and shows exactly what
     a fresh check of the copy shows when the copy has a bakery of its own.
     """
     location = io_result(TemporaryDirectory.try_new())?
-    copy = materialize_files(location.path().joinpath("relocated"), files)?
+    copy = materialize_copy(fixture, location.path().joinpath("relocated"))?
     replayed = traced(incan, command, copy)?
     alone = io_result(TemporaryDirectory.try_new())?
     fresh = traced(incan, command, copy, [f"INCAN_BAKERY={alone.path().0}"])?

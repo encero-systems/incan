@@ -1,0 +1,92 @@
+"""Fixture staging preserves declared paths and confines them to the fixtures tree."""
+
+from rust::std::env::consts import OS
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from files import io_result, make_directory, read, write
+from fixture import Fixture, discover_family, materialize
+
+
+def test_stages_declared_dependencies_beside_an_isolated_case() -> Result[None, str]:
+    """Keep the original manifest, reuse the prepared target, and prune stale dependency inputs."""
+    location = io_result(TemporaryDirectory.try_new())?
+    fixtures = location.path().joinpath("fixtures")
+    dependency = fixtures.joinpath(".shared/probe")
+    original = write_case(fixtures, "case_one", "../../../.shared/probe")?
+    _ = write_case(fixtures, "case_two", "../../../.shared/probe")?
+    make_directory(dependency.joinpath("src"))?
+    write(dependency.joinpath("loaf.toml"), "[project]\nname = \"probe\"\nversion = \"0.1.0\"\n")?
+    write(dependency.joinpath("src/lib.incn"), "# shared source\n")?
+    make_directory(fixtures.joinpath(".shared/unrelated"))?
+    write(fixtures.joinpath(".shared/unrelated/loaf.toml"), "# unrelated\n")?
+    cases = discover_family(fixtures, "behavior")?
+    scratch = location.path().joinpath("scratch")
+    first = materialize(cases[0], scratch)?
+    second = materialize(cases[1], scratch)?
+    assert first.0 == cases[0].project_path(scratch).0
+    assert read(first.joinpath("loaf.toml"))? == original
+    first_dependency = first.joinpath("../../../.shared/probe")
+    second_dependency = second.joinpath("../../../.shared/probe")
+    assert read(first_dependency.joinpath("src/lib.incn"))? == "# shared source\n"
+    assert not first_dependency.is_symlink()
+    assert not first_dependency.parent().joinpath("unrelated").exists()
+    make_directory(first.joinpath("target"))?
+    write(first.joinpath("target/kept"), "prepared output")?
+    io_result(dependency.joinpath("src/lib.incn").unlink())?
+    write(dependency.joinpath("src/shared.incn"), "# edited source\n")?
+    _ = materialize(cases[0], scratch)?
+    assert read(first.joinpath("target/kept"))? == "prepared output"
+    assert read(first_dependency.joinpath("src/shared.incn"))? == "# edited source\n"
+    assert not first_dependency.joinpath("src/lib.incn").exists()
+    assert read(second_dependency.joinpath("src/lib.incn"))? == "# shared source\n"
+    # An absent sibling keeps its declared path in the same private tree.
+    _ = write_case(fixtures, "case_one", "../../../.shared/absent")?
+    repeat = materialize(cases[0], scratch)?
+    assert repeat.0 == first.0
+    assert not first_dependency.exists()
+    assert read(first.joinpath("target/kept"))? == "prepared output"
+    return Ok(None)
+
+
+def test_refuses_a_declared_dependency_that_leaves_the_fixtures_tree() -> Result[None, str]:
+    """Name the alias and the authored path even when the outside destination is absent."""
+    location = io_result(TemporaryDirectory.try_new())?
+    fixtures = location.path().joinpath("fixtures")
+    outside = "../../../../outside"
+    _ = write_case(fixtures, "escape", outside)?
+    cases = discover_family(fixtures, "behavior")?
+    scratch = location.path().joinpath("scratch")
+    assert_escape(cases[0], scratch, outside)
+    assert not scratch.exists()
+    if str(OS) != "windows":
+        linked_path = "../../../.shared/linked"
+        _ = write_case(fixtures, "escape", linked_path)?
+        outside_directory = location.path().joinpath("outside")
+        make_directory(outside_directory)?
+        make_directory(fixtures.joinpath(".shared"))?
+        io_result(fixtures.joinpath(".shared/linked").symlink_to(outside_directory))?
+        assert_escape(cases[0], scratch, linked_path)
+        assert not scratch.exists()
+    return Ok(None)
+
+
+def assert_escape(fixture: Fixture, scratch: Path, outside: str) -> None:
+    """Require the named staging refusal before any source is written to scratch."""
+    match materialize(fixture, scratch):
+        Ok(_) => assert false, "an outside dependency was staged"
+        Err(reason) =>
+            assert "loaf.toml" in reason
+            assert "dependencies.probe.path" in reason
+            assert outside in reason
+            assert "leaves the fixtures tree" in reason
+
+
+def write_case(fixtures: Path, name: str, dependency: str) -> Result[str, str]:
+    """Author a project fixture with a single path declaration and return the exact manifest."""
+    entry = fixtures.joinpath(f"behavior/staging/{name}")
+    mut manifest = f"[project]\nname = \"{name}\"\nversion = \"0.1.0\"\n"
+    manifest += f"\n[dependencies]\nprobe = {{ path = \"{dependency}\" }}\n"
+    make_directory(entry.joinpath("src"))?
+    write(entry.joinpath("loaf.toml"), manifest)?
+    write(entry.joinpath("src/main.incn"), "# behavior: stages a project\n# expect-stdout:\n")?
+    return Ok(manifest)
