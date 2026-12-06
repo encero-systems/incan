@@ -1,14 +1,66 @@
-"""A documentation edit in a dependency rekeys none of its consumers, whether they compile against it or link it."""
+"""Compilation identity keeps publication versions and documentation outside a checked library's meaning."""
 
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
 from scratch import scratch_directory
-from files import json_text
+from files import json_text, read_json
+from json_fields import required_text
+from lowering_record_fixtures import stop_example_engine
+from pub::incan_platform.error_text import io_result
 from observation import file_digest
 from unit import UnitDescription
 from unit_publication import LOAF_FACTS_SCHEMA, facts_path, record_payload
 from unit_freshness import fingerprint
 from freshness_fixtures import fixture, unit_key, write
+
+
+pub def test_republishing_a_checked_library_keeps_its_semantic_facts_digest() -> Result[None, str]:
+    """The normal producer's nested package versions change only the checked library's full content digest."""
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    store = root.joinpath("bakery")
+    result = compare_published_versions(binary, root, store)
+    if store.is_dir():
+        stop_example_engine(binary, store)?
+    return result
+
+
+def compare_published_versions(binary: str, root: Path, store: Path) -> Result[None, str]:
+    """Build the same checked declarations twice, changing only their manifest's version."""
+    io_result(root.joinpath("src").mkdir(true, true))?
+    write(
+        root.joinpath("src/lib.incn"),
+        "pub model Value:\n    pub text: str\n\npub def read(value: Value) -> str:\n    return value.text\n",
+    )?
+    before = published_version(binary, root, store, "0.1.0")?
+    after = published_version(binary, root, store, "0.2.0")?
+    before_semantic = required_text(before, "semantic_facts")?
+    after_semantic = required_text(after, "semantic_facts")?
+    before_content = required_text(before, "record_content")?
+    after_content = required_text(after, "record_content")?
+    if before_semantic != after_semantic or before_content == after_content:
+        return Err(
+            f"version-only bake: semantic {before_semantic} -> {after_semantic}; "
+            + f"record content {before_content} -> {after_content}",
+        )
+    return Ok(None)
+
+
+def published_version(binary: str, root: Path, store: Path, version: str) -> Result[JsonValue, str]:
+    """Select this publication version through the release build and read its actual facts sidecar."""
+    write(root.joinpath("loaf.toml"), f"[project]\nname = \"priced\"\nversion = \"{version}\"\n")?
+    mut command = Command.new(binary)
+    command.arg("build").arg("src/lib.incn").arg("--profile").arg("release").current_dir(root.0)
+    command.env("OVEN_ENGINE_BINARY", binary).env("INCAN_BAKERY", store.0)
+    outcome = command.output().map_err((error) => str(error))?
+    if not outcome.status.success():
+        return Err(from_utf8(outcome.stderr).map_err((error) => str(error))?)
+    facts = root.joinpath("target/incan/loaves/priced/release/priced.incnfacts")
+    return read_json(facts)
 
 
 pub def test_a_documentation_edit_in_a_dependency_keeps_its_consumers_identities() -> Result[None, str]:
