@@ -77,7 +77,8 @@ from release_support import (
 )
 from reference_cache import CensusInputs, CensusOrigin, census_inputs, reference_cache_root, store_census, stored_census
 from relocated_sysroot import RelocatedRust, shared_relocated_sysroot
-from registry_checksums import prepare_candidate_registry
+from registry_checksums import PreparedRegistrySupply, prepare_seed_registry, read_registry_supply
+from release_registry_supply import complete_registry_supply
 from relink_source import record_oven_source, require_oven_sources
 from release_helpers import (
     SEED_GENERATION_SOURCES,
@@ -199,9 +200,10 @@ def qualify(run: ReleaseRun) -> Result[Path, str]:
         _ = require_pinned_source(
             run.root, run.paths.source, run.options.source_sha, run.target, bundle, run.paths.output, run.seed_home,
         )?
+    mut supply: Option[PreparedRegistrySupply] = None
     if not adopted:
         phase(run, "seed-home")?
-        prepare_candidate_home(run)?
+        supply = Some(prepare_candidate_home(run)?)
 
     # 2. The seed census starts once its only inputs exist, yielding workers while candidate production proceeds.
     reference = match start_reference_census(run):
@@ -211,7 +213,7 @@ def qualify(run: ReleaseRun) -> Result[Path, str]:
             return Err(message)
 
     # 3. The candidate is built here, or is the signed or pinned bundle; a refusal stops the overlapping census.
-    candidate = match produce_candidate(run):
+    candidate = match produce_candidate(run, supply):
         Ok(built) => built
         Err(message) => refuse_candidate_after_cancellation(reference, message)?
 
@@ -279,7 +281,7 @@ def refuse_candidate_after_cancellation(reference: BackgroundStep, message: str)
         Err(cancel_message) => return Err(f"{message}; release cancellation failed: {cancel_message}")
 
 
-def produce_candidate(run: ReleaseRun) -> Result[Candidate, str]:
+def produce_candidate(run: ReleaseRun, supply: Option[PreparedRegistrySupply]) -> Result[Candidate, str]:
     """Phases 2 to 4: build and pack the candidate, or take the signed or pinned bundle without building anything."""
     if run.options.verified_bundle != "":
         phase(run, "bundle")?
@@ -299,7 +301,9 @@ def produce_candidate(run: ReleaseRun) -> Result[Candidate, str]:
         phase(run, "archive-writer")?
         admit_archive_writer(candidate.context, run.paths.lane.joinpath("out/native-builds/toolchain-native"), plan)?
     phase(run, "bundle")?
-    return build_bundle(run, candidate)
+    match supply:
+        Some(declared) => return build_bundle(run, candidate, declared)
+        None => return Err("candidate production has no declared registry supply")
 
 
 def start_reference_census(run: ReleaseRun) -> Result[BackgroundStep, str]:
@@ -473,7 +477,7 @@ def materialize_source(run: ReleaseRun) -> Result[None, str]:
     return Ok(None)
 
 
-def prepare_candidate_home(run: ReleaseRun) -> Result[None, str]:
+def prepare_candidate_home(run: ReleaseRun) -> Result[PreparedRegistrySupply, str]:
     """Select immutable seed artifacts by absolute identity inside a fresh writable candidate home."""
     seed_directory = seed_toolchain_directory(run.seed_home)?
     seed = run.seed_home.joinpath(seed_directory)
@@ -488,9 +492,10 @@ def prepare_candidate_home(run: ReleaseRun) -> Result[None, str]:
     seed_candidate_toolchain(seed, run.paths.toolchain)?
     apply_release_trust(run.paths.source, run.paths.toolchain)?
     # The candidate ships its own registry closure, each unit with the source checksum the release pins.
-    prepared = prepare_candidate_registry(run.paths.toolchain, run.paths.source, run.root)?
+    supply = read_registry_supply(run.paths.source, run.root)?
+    prepare_seed_registry(run.paths.toolchain, supply.pins, supply.offers, run.target)?
     context = native_context(run, run.seed_oven, run.paths.home)
-    verify_source_defaults(context, prepared.pins, prepared.evidence, prepared.coordinates())?
+    verify_source_defaults(context, supply.pins, supply.evidence, supply.coordinates())?
     preserve_registry_lock(run.paths.toolchain)?
     retain_seed_digests(run, seed)?
     if run.target == "x86_64-unknown-linux-gnu":
@@ -507,7 +512,7 @@ def prepare_candidate_home(run: ReleaseRun) -> Result[None, str]:
         {"RUSTUP_TOOLCHAIN": "1.98.0"},
     )
     require_release_step(run, rust_step)?
-    return Ok(None)
+    return Ok(supply)
 
 
 def apply_release_trust(source: Path, toolchain: Path) -> Result[None, str]:
@@ -729,15 +734,17 @@ def build_candidate_providers(context: NativeContext, helper: Path, built: Drive
     return read_driver_pair(result)
 
 
-def build_bundle(run: ReleaseRun, candidate: Candidate) -> Result[Candidate, str]:
-    """Build the shipped tools, stamped for the workflow, copy the bundle tools, and pack the candidate toolchain."""
+def build_bundle(run: ReleaseRun, candidate: Candidate, supply: PreparedRegistrySupply) -> Result[Candidate, str]:
+    """Build the shipped tools, complete their declared registry supply, and pack the candidate toolchain."""
     _ = stamp_release_signer(run.paths.source, run.paths.toolchain, run.options.stamp_signer)?
     helper = run.paths.lane.joinpath("out/native-builds/toolchain-native")
     tools = build_shipped_tools(candidate.context, helper, "candidate-")?
+    context = native_context(run, tools.oven, run.paths.home)
+    complete_registry_supply(context, helper, run.target, supply)?
     bundle_oven, bundle_lsp = pack_bundle(run, tools.oven, tools.lsp)?
-    context = native_context(run, bundle_oven, run.paths.home)
     return Ok(Candidate(
-        context=context, oven=bundle_oven, lsp=bundle_lsp, driver=candidate.driver,
+        context=native_context(run, bundle_oven, run.paths.home),
+        oven=bundle_oven, lsp=bundle_lsp, driver=candidate.driver,
         driver_evidence=candidate.driver_evidence, driver_pair=candidate.driver_pair,
     ))
 

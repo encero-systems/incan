@@ -33,8 +33,9 @@ from native_build import (
     standard_profiles,
 )
 from oven_tests import default_jobs, host_memory, shared_memory
-from registry_checksums import prepare_candidate_registry
-from release_helpers import SEED_GENERATION_SOURCES, command_text, require_commit
+from registry_checksums import prepare_seed_registry, read_registry_supply
+from release_helpers import SEED_GENERATION_SOURCES, command_text, host_target, require_commit
+from release_registry_supply import complete_registry_supply
 from release_support import TOOLCHAIN_DIRECTORY, TOOLCHAIN_VERSION, digest, installed_toolchain
 from relink_home import (
     build_conductor,
@@ -331,7 +332,9 @@ def build_candidate(building: Relink, relinked: InstalledRelink) -> Result[Path,
     archive (steps 3 to 5 of `run`); return the archive.
     """
     toolchain = building.toolchain_home.joinpath(TOOLCHAIN_DIRECTORY)
-    _ = prepare_candidate_registry(toolchain, building.repo, building.repo)?
+    target = host_target()?
+    supply = read_registry_supply(building.repo, building.repo)?
+    prepare_seed_registry(toolchain, supply.pins, supply.offers, target)?
     driver = install_driver(
         toolchain, relinked.built.executable, relinked.built.companion, relinked.sysroot, standard_abi, relinked.schema,
     )?
@@ -345,6 +348,8 @@ def build_candidate(building: Relink, relinked: InstalledRelink) -> Result[Path,
         # still select its earlier page until it observes the completed provider generation with its own reader.
         if building.readmit:
             readmit(building.builder, building.toolchain_home, [])?
+        context = standard_context(building)?
+        complete_registry_supply(context, helper, target, supply)?
     # 5. The candidate's archive, installed and run in the candidate before anything reaches the home.
     context = standard_context(building)?
     identity = match relinked.source_identity:
