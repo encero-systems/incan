@@ -109,15 +109,6 @@ impl TypeChecker {
         }
     }
 
-    /// Return whether a lexical binding is the root of a Rust namespace.
-    pub(super) fn is_rust_namespace_binding(&self, name: &str) -> bool {
-        self.lookup_symbol(name).is_some_and(|symbol| {
-            matches!(&symbol.kind, SymbolKind::RustItem(_))
-                || matches!(&symbol.kind, SymbolKind::Module(info)
-                    if info.path.first().is_some_and(|segment| segment == "rust"))
-        })
-    }
-
     /// Resolve a path through the namespace of its head and return the selected declaration once.
     ///
     /// Module heads use the same checked dependency or Loaf registry as an import by name. Type and value heads use

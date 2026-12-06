@@ -1,13 +1,18 @@
 //! Const calls, newtype constants, model constructors and literals.
 
 use super::{
-    Arc, BTreeMap, BakedConst, CallArg, CompileError, ConstEvalResult, ConstKind, ConstValue, Expr, IntLiteral,
-    Literal, PartialPresetRef, PartialProjectionTargetKind, ResolvedType, Span, Spanned, TypeChecker, TypeInfo, errors,
-    frozen_bytes_ty, frozen_str_ty, merge_named_partial_args, unsigned_int_literal_fits_numeric_target,
+    Arc, BTreeMap, BakedConst, CallArg, CompileError, ConstEvalResult, ConstKind, ConstValue, Expr, Literal,
+    PartialPresetRef, PartialProjectionTargetKind, ResolvedType, Span, Spanned, TypeChecker, TypeInfo, errors,
+    frozen_bytes_ty, frozen_str_ty, merge_named_partial_args,
 };
 
+use crate::ast::IntLiteral;
+use incan_lang::lang::types::numerics::{NumericTypeId, as_str as numeric_name};
+use incan_lang::numeric_values::{IntegerBounds, integer_bounds};
+use incan_semantics_core::body_ir::TypedNumericConstant;
+
 impl TypeChecker {
-    /// Validate a const model, partial constructor or expected numeric newtype call without explicit type arguments.
+    /// Validate a const model, partial constructor or numeric newtype call without explicit type arguments.
     pub(super) fn eval_const_call(
         &mut self,
         callee: &Spanned<Expr>,
@@ -27,93 +32,77 @@ impl TypeChecker {
         {
             return Some(result);
         }
-        let Some(ResolvedType::Named(expected_name)) = expected else {
-            self.errors.push(errors::const_expression_not_allowed(span));
-            return None;
-        };
         let Expr::Ident(name) = &callee.node else {
             self.errors.push(errors::const_expression_not_allowed(span));
             return None;
         };
+        self.eval_const_newtype(name, args, stack, decl_span, span)
+    }
+
+    /// Validate one raw exact-width newtype construction and retain its payload under the canonical owner.
+    fn eval_const_newtype(
+        &mut self,
+        name: &str,
+        args: &[CallArg],
+        stack: &mut Vec<String>,
+        decl_span: Span,
+        span: Span,
+    ) -> Option<ConstEvalResult> {
         let Some(TypeInfo::Newtype(newtype)) = self.lookup_type_info(name) else {
             self.errors.push(errors::const_expression_not_allowed(span));
             return None;
         };
-        let underlying = newtype.underlying.clone();
-        if name != expected_name {
+        let Some(owner) = self.named_type_reference_identity(name) else {
+            self.errors.push(errors::const_expression_not_allowed(span));
+            return None;
+        };
+        if let Some(hook) = self.validated_newtype_ctor(&owner, newtype) {
+            self.errors
+                .push(errors::const_newtype_requires_validation(name, &hook, span));
+            return None;
+        }
+        if !newtype.constraints.is_empty() || !newtype.type_params.is_empty() {
             self.errors.push(errors::const_expression_not_allowed(span));
             return None;
         }
+        let underlying = newtype.underlying.clone();
+        let Some(kind) = super::numeric_type_id_for_compat(&underlying) else {
+            self.errors.push(errors::const_expression_not_allowed(span));
+            return None;
+        };
+        let Some(bounds) = integer_bounds(kind) else {
+            self.errors.push(errors::const_expression_not_allowed(span));
+            return None;
+        };
         let [CallArg::Positional(arg)] = args else {
-            self.errors.push(errors::const_expression_not_allowed(span));
+            self.errors.push(errors::newtype_constructor_shape(name, span));
             return None;
         };
-        let Some(target) = super::numeric_type_id_for_compat(&underlying) else {
-            self.errors.push(errors::const_expression_not_allowed(span));
-            return None;
-        };
-        let Expr::Literal(Literal::Int(literal)) = &arg.node else {
-            self.errors.push(errors::const_expression_not_allowed(span));
-            return None;
-        };
-        if !unsigned_int_literal_fits_numeric_target(literal, target) {
-            self.errors.push(CompileError::type_error(
-                format!(
-                    "Integer literal {} does not fit in {}",
-                    literal.repr,
-                    self.diagnostic_type(&underlying)
-                ),
+        let result = self.eval_const_expr(arg, Some(&underlying), stack, decl_span)?;
+        if result.ty != underlying && !matches!(&result.ty, ResolvedType::Int) {
+            self.errors.push(errors::type_mismatch(
+                &self.diagnostic_type(&underlying),
+                &self.diagnostic_type(&result.ty),
                 arg.span,
             ));
             return None;
         }
-        if literal.suffix.is_none() {
-            self.retain_body_ir_const_newtype(name, &underlying, literal.magnitude, span);
-        }
+        let Some((magnitude, negative)) = const_integer_parts(&result) else {
+            self.errors
+                .push(errors::const_newtype_integer_not_known(name, arg.span));
+            return None;
+        };
+        let Some(value) = exact_integer(kind, bounds, magnitude, negative) else {
+            self.errors
+                .push(errors::const_newtype_integer_out_of_range(numeric_name(kind), arg.span));
+            return None;
+        };
         Some(ConstEvalResult {
-            ty: ResolvedType::Named(expected_name.clone()),
+            ty: ResolvedType::Named(name.to_string()),
             kind: ConstKind::RustNative,
             value: None,
-            baked: self
-                .named_type_reference_identity(name)
-                .map(|owner| Arc::new(BakedConst::Newtype(owner, literal.magnitude))),
+            baked: Some(Arc::new(BakedConst::Newtype(owner, value))),
         })
-    }
-
-    /// Retain only an already range-checked unsuffixed sized integer constructor, without altering legacy evaluation.
-    pub(super) fn retain_body_ir_const_newtype(
-        &mut self,
-        name: &str,
-        underlying: &ResolvedType,
-        magnitude: u128,
-        span: Span,
-    ) {
-        use incan_lang::lang::types::numerics::{NumericFamily, info_for};
-        use incan_semantics_core::body_ir::TypedNumericConstant;
-        let ResolvedType::Numeric(kind) = underlying else {
-            return;
-        };
-        let Some(owner) = self.named_type_reference_identity(name) else {
-            return;
-        };
-        if owner.kind != incan_semantics_core::SemanticSourceTargetKind::Newtype {
-            return;
-        }
-        let value = match info_for(*kind).family {
-            NumericFamily::SignedInteger => match i128::try_from(magnitude) {
-                Ok(value) => TypedNumericConstant::Signed { kind: *kind, value },
-                Err(_) => return,
-            },
-            NumericFamily::UnsignedInteger => TypedNumericConstant::Unsigned {
-                kind: *kind,
-                value: magnitude,
-            },
-            _ => return,
-        };
-        self.type_info
-            .consts
-            .body_ir_newtype_values
-            .insert(span, super::type_info::BodyIrNewtypeConstantValue { owner, value });
     }
 
     /// Return whether a name resolves to a model constructor that can be considered for const literal validation.
@@ -376,13 +365,17 @@ impl TypeChecker {
                 baked: None,
             },
             Literal::None => {
-                // None is ambiguous without annotation.
-                let ty = expected.cloned().unwrap_or(ResolvedType::Unknown);
-                if matches!(ty, ResolvedType::Unknown) {
+                let Some(ty) = expected.filter(|ty| !matches!(ty, ResolvedType::Unknown)) else {
                     self.errors.push(errors::const_none_type_inference(span));
+                    return None;
+                };
+                if ty.option_inner_type().is_none() {
+                    self.errors
+                        .push(errors::const_none_requires_option(&self.diagnostic_type(ty), span));
+                    return None;
                 }
                 ConstEvalResult {
-                    ty,
+                    ty: ty.clone(),
                     kind: ConstKind::RustNative,
                     value: None,
                     baked: Some(Arc::new(BakedConst::None)),
@@ -390,5 +383,42 @@ impl TypeChecker {
             }
         };
         (self.errors.len() == errors).then_some(result)
+    }
+}
+
+/// Read the full exact integer retained by literal or scalar evaluation.
+fn const_integer_parts(result: &ConstEvalResult) -> Option<(u128, bool)> {
+    if let Some(ConstValue::Int(value)) = result.baked_scalar() {
+        return Some((u128::from(value.unsigned_abs()), *value < 0));
+    }
+    match result.baked.as_deref()? {
+        BakedConst::WideInteger(magnitude, negative) => Some((*magnitude, *negative)),
+        _ => None,
+    }
+}
+
+/// Convert the evaluated sign and magnitude only after validating the exact destination bounds.
+fn exact_integer(
+    kind: NumericTypeId,
+    bounds: IntegerBounds,
+    magnitude: u128,
+    negative: bool,
+) -> Option<TypedNumericConstant> {
+    match bounds {
+        IntegerBounds::Signed { minimum, maximum } => {
+            let value = if negative && magnitude == i128::MIN.unsigned_abs() {
+                i128::MIN
+            } else {
+                let signed = i128::try_from(magnitude).ok()?;
+                if negative { -signed } else { signed }
+            };
+            (minimum..=maximum)
+                .contains(&value)
+                .then_some(TypedNumericConstant::Signed { kind, value })
+        }
+        IntegerBounds::Unsigned { maximum } if !negative && magnitude <= maximum => {
+            Some(TypedNumericConstant::Unsigned { kind, value: magnitude })
+        }
+        _ => None,
     }
 }

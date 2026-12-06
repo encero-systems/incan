@@ -70,13 +70,13 @@ pub(in crate::body_ir) fn collect_local_receiver_methods(
     methods
 }
 
-/// Retain checker-evaluated constants, checked literal integer arithmetic, static literal aggregates and consts that
-/// name one scalar Rust constant once. Computed or symbolic values remain absent. These Body IR facts never update
-/// legacy evaluation tables.
+/// Publish checked immutable constants before lowering any storage or executable bodies. Scalar imports use the
+/// exact exported constant selected by the checker, so an alias needs no module initializer.
 pub(in crate::body_ir) fn collect_constants(
     program: &ast::Program,
     type_info: &TypeCheckInfo,
     nominals: &[bir::NominalDeclaration],
+    imports: &HashMap<CanonicalSymbolId, bir::Constant>,
 ) -> Vec<bir::ConstantDeclaration> {
     program
         .declarations
@@ -90,7 +90,7 @@ pub(in crate::body_ir) fn collect_constants(
                 .declaration_identities
                 .get(&declaration.span)?
                 .clone();
-            let value = match type_info.const_value(&item.name) {
+            let value = match type_info.evaluated_const_scalar(&item.name) {
                 Some(crate::typechecker::ConstValue::Int(value)) => {
                     evaluated_integer(*value, type_info.expr_type(item.value.span))?
                 }
@@ -100,19 +100,31 @@ pub(in crate::body_ir) fn collect_constants(
                 Some(crate::typechecker::ConstValue::Bool(value)) => bir::Constant::Bool(*value),
                 Some(crate::typechecker::ConstValue::FrozenStr(value)) => bir::Constant::Str(value.clone()),
                 Some(crate::typechecker::ConstValue::FrozenBytes(value)) => bir::Constant::Bytes(value.clone()),
-                None if type_info.expr_type(item.value.span) == Some(&ResolvedType::Int) => {
-                    bir::Constant::Int(literal_integer_constant(&item.value.node)?)
-                }
-                _ => checked_newtype_constant(&item.value, type_info, nominals)
-                    .or_else(|| rust_item_constant(&item.value, type_info))
-                    .or_else(|| {
-                        let ty = semantic_type_from_resolved(type_info.expr_type(item.value.span)?);
-                        let value = type_info.consts.baked_values.get(&item.name)?;
-                        if !matches!(value.as_ref(), crate::typechecker::BakedConst::Sequence(_)) {
+                None => {
+                    let expression = unparenthesized(&item.value);
+                    let ty = type_info.expr_type(item.value.span)?;
+                    let imported = type_info
+                        .resolved_identity(expression.span)
+                        .and_then(|id| imports.get(id));
+                    let baked = type_info.consts.baked_values.get(&item.name);
+                    if let Some(value) = imported.and_then(|value| imported_scalar(value, ty)) {
+                        value
+                    } else if let Some(value) = rust_item_constant(expression, type_info) {
+                        value
+                    } else if let Some(crate::typechecker::BakedConst::Newtype(owner, value)) = baked.map(AsRef::as_ref)
+                    {
+                        baked_constants::numeric_newtype(owner, value, type_info, nominals)?
+                    } else {
+                        let value = baked?;
+                        if !matches!(
+                            value.as_ref(),
+                            crate::typechecker::BakedConst::Sequence(_) | crate::typechecker::BakedConst::None
+                        ) {
                             return None;
                         }
-                        baked_constants::retained(value, &ty, type_info, nominals)
-                    })?,
+                        baked_constants::retained(value, &semantic_type_from_resolved(ty), type_info, nominals)?
+                    }
+                }
             };
             Some(bir::ConstantDeclaration { canonical, value })
         })
@@ -158,8 +170,7 @@ fn evaluated_integer(value: i64, ty: Option<&ResolvedType>) -> Option<bir::Const
 ///
 /// rustc evaluates the item, so the const has no storage and nothing to initialize: every read of it is the item, in
 /// this module and in a consumer. Only a numeric or boolean value qualifies, the carriers a plan constant copies; a
-/// Rust constant of any other type, and any expression over one, keeps its computed initializer. The checker refuses
-/// a parenthesized const initializer, so there is no wrapper to look through.
+/// Rust constant of any other type, and any expression over one, keeps its existing lowering path.
 pub(super) fn rust_item_constant(
     expression: &ast::Spanned<ast::Expr>,
     type_info: &TypeCheckInfo,
@@ -178,65 +189,30 @@ pub(super) fn rust_item_constant(
     .then(|| bir::Constant::RustItem(path.clone(), ty))
 }
 
-/// Bind the const checker's exact numeric value to its already retained source newtype layout.
-/// The checker accepted one positional literal; only that proven one-slot binding is represented. Generic owners,
-/// runtime ingress hooks, constraints, imported layouts and missing physical declarations remain unretained.
-pub(super) fn checked_newtype_constant(
-    expression: &ast::Spanned<ast::Expr>,
-    type_info: &TypeCheckInfo,
-    nominals: &[bir::NominalDeclaration],
-) -> Option<bir::Constant> {
-    let fact = type_info.consts.body_ir_newtype_values.get(&expression.span)?;
-    let mut owners = nominals.iter().filter(|nominal| nominal.canonical == fact.owner);
-    let owner = owners.next()?;
-    if owners.next().is_some() {
-        return None;
+/// Resolve grouping without reading or evaluating the enclosed expression.
+fn unparenthesized(mut expression: &ast::Spanned<ast::Expr>) -> &ast::Spanned<ast::Expr> {
+    while let ast::Expr::Paren(inner) = &expression.node {
+        expression = inner;
     }
-    let ingress = type_info.declarations.newtype_construction.get(&owner.canonical)?;
-    if ingress.checked_constructor.is_some() || !ingress.constraints.is_empty() {
-        return None;
-    }
-    let value = bir::NumericNewtypeConstant {
-        constructor: bir::ConstructorTarget {
-            name: owner.name.clone(),
-            canonical: Some(owner.canonical.clone()),
-            direct_declaration_id: Some(owner.direct_declaration_id.clone()),
-            canonical_field_layout: Some(owner.fields.clone()),
-            binding: bir::ArgumentBinding::resolved_positional(1),
-        },
-        value: fact.value.clone(),
-    };
-    value
-        .matches_layout(owner)
-        .then(|| bir::Constant::NumericNewtype(Box::new(value)))
+    expression
 }
 
-/// Evaluate only literal signed integer addition, subtraction, multiplication and negation. Each intermediate must fit
-/// i64; names, calls, sized literals and every other operation stay unretained. A unary-negative literal is admitted
-/// from its full magnitude before narrowing, so the minimum does not require an unrepresentable positive intermediate.
-pub(super) fn literal_integer_constant(value: &ast::Expr) -> Option<i64> {
+/// Copy an imported scalar into its checked placement type without duplicating an aggregate payload.
+fn imported_scalar(value: &bir::Constant, ty: &ResolvedType) -> Option<bir::Constant> {
     match value {
-        ast::Expr::Literal(ast::Literal::Int(value)) if value.suffix.is_none() => {
-            i64::try_from(value.signed_value(false)?).ok()
+        bir::Constant::Int(value) => evaluated_integer(*value, Some(ty)),
+        bir::Constant::Float(_) if *ty == ResolvedType::Float => Some(value.clone()),
+        bir::Constant::Bool(_) if *ty == ResolvedType::Bool => Some(value.clone()),
+        bir::Constant::TypedNumeric(
+            bir::TypedNumericConstant::Signed { kind, .. } | bir::TypedNumericConstant::Unsigned { kind, .. },
+        ) if ResolvedType::from_numeric_id(*kind) == *ty => Some(value.clone()),
+        bir::Constant::TypedNumeric(bir::TypedNumericConstant::F32 { .. })
+            if *ty == ResolvedType::Numeric(NumericTypeId::F32) =>
+        {
+            Some(value.clone())
         }
-        ast::Expr::Unary(ast::UnaryOp::Neg, inner) => {
-            if let ast::Expr::Literal(ast::Literal::Int(value)) = &inner.node
-                && value.suffix.is_none()
-            {
-                return i64::try_from(value.signed_value(true)?).ok();
-            }
-            literal_integer_constant(&inner.node)?.checked_neg()
-        }
-        ast::Expr::Binary(left, op, right) => {
-            let left = literal_integer_constant(&left.node)?;
-            let right = literal_integer_constant(&right.node)?;
-            match op {
-                ast::BinaryOp::Add => left.checked_add(right),
-                ast::BinaryOp::Sub => left.checked_sub(right),
-                ast::BinaryOp::Mul => left.checked_mul(right),
-                _ => None,
-            }
-        }
+        bir::Constant::None if ty.option_inner_type().is_some() => Some(bir::Constant::None),
+        bir::Constant::RustItem(_, carrier) if *carrier == semantic_type_from_resolved(ty) => Some(value.clone()),
         _ => None,
     }
 }

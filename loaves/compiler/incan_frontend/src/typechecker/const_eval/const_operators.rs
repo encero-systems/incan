@@ -3,8 +3,8 @@
 use super::{
     Arc, BakedConst, BinaryOp, ConstEvalResult, ConstKind, ConstValue, DictEntry, Expr, ListEntry, Literal, NumericTy,
     NumericTypeId, ResolvedType, SliceExpr, Span, Spanned, StringAccessError, TypeChecker, UnaryOp, baked_operators,
-    const_int, const_str, errors, frozen_str_ty, is_frozen_str, is_intlike_for_index, is_str_like, numeric_op_from_ast,
-    numeric_ty_from_resolved, pow_exponent_kind_from_ast, result_numeric_type, strings,
+    const_float, const_int, const_str, errors, frozen_str_ty, is_frozen_str, is_intlike_for_index, is_str_like,
+    numeric_op_from_ast, numeric_ty_from_resolved, pow_exponent_kind_from_ast, result_numeric_type, strings,
 };
 
 impl TypeChecker {
@@ -30,7 +30,7 @@ impl TypeChecker {
                     result.ty,
                     ResolvedType::Int | ResolvedType::Float | ResolvedType::Numeric(NumericTypeId::F32)
                 ) {
-                    let value = match result.value.as_ref() {
+                    let value = match result.baked_scalar() {
                         Some(ConstValue::Int(number)) => number.checked_neg().map(ConstValue::Int),
                         Some(ConstValue::Float(number)) => Some(ConstValue::Float(-number)),
                         _ => None,
@@ -52,7 +52,7 @@ impl TypeChecker {
             }
             UnaryOp::Not => {
                 if matches!(result.ty, ResolvedType::Bool) {
-                    let value = match result.value.as_ref() {
+                    let value = match result.baked_scalar() {
                         Some(ConstValue::Bool(value)) => Some(ConstValue::Bool(!value)),
                         _ => None,
                     };
@@ -73,7 +73,7 @@ impl TypeChecker {
             }
             UnaryOp::Invert => {
                 if matches!(numeric_ty_from_resolved(&result.ty), Some(NumericTy::Int)) {
-                    let value = match result.value.as_ref() {
+                    let value = match result.baked_scalar() {
                         Some(ConstValue::Int(number)) => Some(ConstValue::Int(!number)),
                         _ => None,
                     };
@@ -381,6 +381,15 @@ impl TypeChecker {
         let right_numeric = numeric_ty_from_resolved(&right.ty);
         match (left_numeric, right_numeric) {
             (Some(lhs), Some(rhs)) => {
+                if matches!(op, BinaryOp::Div | BinaryOp::FloorDiv | BinaryOp::Mod)
+                    && right
+                        .baked_scalar()
+                        .is_some_and(|value| const_int(value) == Some(0) || const_float(value) == Some(0.0))
+                {
+                    self.errors
+                        .push(errors::const_zero_divisor(&op.to_string(), right_expr.span));
+                    return None;
+                }
                 let Some(numeric_op) = numeric_op_from_ast(op) else {
                     self.errors.push(errors::const_binary_op_not_supported(
                         &op.to_string(),
@@ -441,7 +450,7 @@ impl TypeChecker {
             ));
             return None;
         }
-        let value = match (left.value.as_ref(), right.value.as_ref(), op) {
+        let value = match (left.baked_scalar(), right.baked_scalar(), op) {
             (Some(ConstValue::Int(lhs)), Some(ConstValue::Int(rhs)), BinaryOp::BitAnd) => {
                 Some(ConstValue::Int(lhs & rhs))
             }

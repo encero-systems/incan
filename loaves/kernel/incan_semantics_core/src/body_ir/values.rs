@@ -90,7 +90,7 @@ impl NumericNewtypeConstant {
             && binding_matches
     }
 
-    /// Require a matching signed/unsigned kind and an in-range payload; other numeric families are absent.
+    /// Require a matching signed or unsigned kind and an in-range payload in its canonical source carrier.
     pub(super) fn numeric_type(&self) -> Option<IncanType> {
         use incan_lang::numeric_values::{IntegerBounds, integer_bounds};
         let kind = match &self.value {
@@ -114,7 +114,12 @@ impl NumericNewtypeConstant {
             }
             _ => return None,
         };
-        Some(IncanType::Primitive(crate::IncanPrimitiveType::Numeric(kind)))
+        let carrier = if kind == NumericTypeId::I64 {
+            crate::IncanPrimitiveType::Int
+        } else {
+            crate::IncanPrimitiveType::Numeric(kind)
+        };
+        Some(IncanType::Primitive(carrier))
     }
 }
 

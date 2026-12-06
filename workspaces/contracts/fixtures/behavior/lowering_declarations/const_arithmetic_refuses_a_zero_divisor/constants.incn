@@ -1,0 +1,2 @@
+pub const ZERO: int = 2 - 2
+pub const NEGATIVE_ZERO: float = -0.0
