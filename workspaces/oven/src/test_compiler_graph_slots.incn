@@ -148,7 +148,7 @@ pub def test_scope_name_leaves_only_after_its_last_reader_is_retired() -> Result
     positions, _output_slots, _renewed_scopes = output_replacements(transfer.writes)
     mut edges = 0
     for position in range(len(transfer.writes)):
-        written = transfer.writes[position].key
+        written = transfer.writes[position].as_ref().key
         assert not written.startswith("incan.engine.edge-out/3\t"), "an evaluation stored a forward copy of its read"
         if written.startswith("incan.engine.edge-in/3\t"):
             assert positions.get(written) == Some(position)

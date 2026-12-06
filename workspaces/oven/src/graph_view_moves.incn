@@ -7,6 +7,7 @@ conflict. The engine publishes the evaluations that still hold and the captured 
 request on the new view.
 """
 
+from rust::std::rc import Rc
 from pub::incan_platform.store import Lookup, Snapshot, Transaction, begin_compared, get, lookup
 from pub::incan_platform.store.codec import KIND_VALUE, Write
 from pub::internal_models import decode_read_receipt
@@ -64,7 +65,7 @@ pub def settle_on_moved_view(
     readers of effective changes, except the readers the transaction writes or kept as `base` named them. Bind the
     reconciled transaction to the same revision the publisher holds.
     """
-    written = set([write.key for write in transaction.writes])
+    written = set([write.as_ref().key for write in transaction.writes])
     fresh = fresh_evaluations(transaction)?
     sources = compare_sources(base, current, transaction)?
     mut stale = sources.conflicts
@@ -95,7 +96,7 @@ pub def holding_evaluations(current: Snapshot, transaction: Borrowed[Transaction
     3. Publish those evaluations and only the captured inputs they read.
     """
     # 1. Resolve exact staged keys without copying their payloads.
-    positions = {transaction.writes[index].key: index for index in range(len(transaction.writes))}
+    positions = {transaction.writes[index].as_ref().key: index for index in range(len(transaction.writes))}
     mut held = fresh_evaluations(transaction)?
     captured = missing_captured_inputs(current, transaction.writes, positions, held)?
 
@@ -118,14 +119,14 @@ pub def holding_evaluations(current: Snapshot, transaction: Borrowed[Transaction
     for evaluation in held:
         for key in holding_keys(evaluation, captured)?:
             if key in positions and key not in staged_keys:
-                staged.writes.append(transaction.writes[positions[key]])
+                staged.writes.append(transaction.writes[positions[key]].clone())
                 staged_keys.add(key)
     supersede_outputs(current, staged)?
     return Ok(Some(staged))
 
 
 def missing_captured_inputs(
-    current: Snapshot, writes: Borrowed[list[Write]], positions: Borrowed[Dict[str, int]],
+    current: Snapshot, writes: Borrowed[list[Rc[Write]]], positions: Borrowed[Dict[str, int]],
     evaluations: Borrowed[list[FreshEvaluation]],
 ) -> Result[set[str], str]:
     """
@@ -142,7 +143,7 @@ def missing_captured_inputs(
                 if key in checked or key in produced or key not in positions:
                     continue
                 checked.add(key)
-                if writes[positions[key]].kind != KIND_VALUE:
+                if writes[positions[key]].as_ref().kind != KIND_VALUE:
                     continue
                 if let Lookup.Absent = store_result(lookup(current, key))?:
                     captured.add(key)
@@ -167,7 +168,8 @@ def holding_keys(evaluation: Borrowed[FreshEvaluation], captured: Borrowed[set[s
 def fresh_evaluations(transaction: Borrowed[Transaction]) -> Result[list[FreshEvaluation], str]:
     """Each evaluation `transaction` stages, read from its receipt."""
     mut fresh: list[FreshEvaluation] = []
-    for write in transaction.writes:
+    for staged in transaction.writes:
+        let write: Borrowed[Write] = staged.as_ref()
         if write.kind != KIND_VALUE or not write.key.startswith(RECEIPT_PREFIX):
             continue
         receipt = decode_read_receipt(write.value)?
@@ -223,7 +225,8 @@ def compare_sources(
     """Distinguish source values already published from overlapping changes to different values."""
     already_current: set[str] = set()
     mut compared = SourceComparison(already_current=already_current)
-    for write in transaction.writes:
+    for staged in transaction.writes:
+        let write: Borrowed[Write] = staged.as_ref()
         fields = write.key.split("\t")
         if len(fields) != 6 or fields[1] != SOURCE_PROFILE:
             continue
