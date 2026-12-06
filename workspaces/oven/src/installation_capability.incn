@@ -8,7 +8,7 @@ from pub::internal_models.checked_body_counts import provider_body_count_profile
 from compiler_facts import FactAdmission, verified_fact
 from frozen_inputs import Document
 from json_fields import required_text
-from observation import observe
+from observation import observe, same_frozen_observation
 from rust_target import decoded, host_triple
 from toolchain_types import InstalledCompiler
 
@@ -40,6 +40,29 @@ pub enum DriverCapabilityIntake:
     Legacy
     Selected
     Staged(Option[DriverCapabilityProof])
+
+pub def readmit_seed_driver(
+    directory: Path, admitted: InstalledCompiler, documents: list[Document], selected: InstalledCompiler,
+) -> Result[DriverProfiles, str]:
+    """Authenticate the selected driver against the seed's sealed installation before using its capabilities."""
+    expected = match len(admitted.compiler_facts) > 0:
+        true => admitted.compiler_facts[0]
+        false => "(missing)"
+    found = match len(selected.compiler_facts) > 0:
+        true => selected.compiler_facts[0]
+        false => "(missing)"
+    if (
+        admitted.driver != selected.driver
+        or len(expected) != 64
+        or expected != found
+        or not same_frozen_observation(admitted.driver_observation, selected.driver_observation)
+    ):
+        return Err(
+            f"{selected.driver}: selected driver differs from the admitted seed in {directory.0}. "
+            + f"Expected {admitted.driver} (SHA-256 {expected}), found {selected.driver} (SHA-256 {found}). "
+            + f"Expected observation {admitted.driver_observation}, found {selected.driver_observation}.",
+        )
+    return driver_profiles(admitted, documents)
 
 pub def driver_profiles(toolchain: InstalledCompiler, documents: list[Document]) -> Result[DriverProfiles, str]:
     """Read the one driver-addressed declaration, refusing misplaced or malformed claims."""

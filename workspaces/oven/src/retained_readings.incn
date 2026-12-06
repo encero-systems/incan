@@ -117,7 +117,6 @@ pub model FileReading:
     pub selection: str
     pub kind: ReadingKind
     pub observed: Observation
-    pub frozen: bool
     proven: bool = false
 
     pub def recalled(self) -> Option[JsonValue]:
@@ -125,10 +124,7 @@ pub model FileReading:
         return recall(self.source, self.selection, self.key(), self.kind)
 
     pub def before_read(mut self) -> None:
-        """Sample the source clock before opening a file that has no retained reading."""
-        if self.frozen:
-            self.proven = true
-            return
+        """Establish retention proof before opening a file that has no retained reading."""
         mut clock = ObservationClock()
         self.proven = self.observed.retained(clock) != ""
 
@@ -136,11 +132,11 @@ pub model FileReading:
         """Whether the read has a proof and the source still has the recorded stamp."""
         if not self.proven:
             return false
-        if self.frozen:
+        if self.observed.is_frozen():
             return frozen_observation(self.source) == Some(self.observed.stamp)
-        match observe(self.source):
+        match self.observed.current(self.source):
             Err(_) => return false
-            Ok(now) => return now.stamp == self.observed.stamp
+            Ok(current) => return current
 
     pub def retain(self, value: JsonValue) -> None:
         """Publish the value only while the file remains at the proven observation."""
@@ -151,7 +147,7 @@ pub model FileReading:
 
     def key(self) -> str:
         """Require the freshness proof on mutable records while keeping the admitted generation identity."""
-        if self.frozen:
+        if self.observed.is_frozen():
             return self.observed.stamp
         return PROVEN_STAMP_PREFIX + self.observed.stamp
 
@@ -159,15 +155,13 @@ pub model FileReading:
 pub def file_reading(source: Path, selection: str, kind: ReadingKind = ReadingKind.Digest) -> Result[FileReading, str]:
     """Observe the source and build the receipt that owns its reuse and retention."""
     observed = admitted_observation(source)?
-    return Ok(FileReading(
-        source=source, selection=selection, kind=kind, observed=observed, frozen=observed.metadata is None,
-    ))
+    return Ok(FileReading(source=source, selection=selection, kind=kind, observed=observed))
 
 
 def admitted_observation(source: Path) -> Result[Observation, str]:
     """Use the selected installation generation without re-observing a frozen source."""
     match frozen_observation(source):
-        Some(stamp) => return Ok(Observation(stamp=stamp, newest=0))
+        Some(identity) => return Ok(Observation.frozen(identity))
         None => return observe(source)
 
 

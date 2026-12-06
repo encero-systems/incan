@@ -58,7 +58,7 @@ pub class NativeSourceScanner:
             stamp = info.stamp()
             if admitted_sources.get(path.0, "") == stamp:
                 return Ok(None)
-            if not self.clock.proves(info):
+            if not self.clock.proves(path, info):
                 stamp = ""
         data = path.read_bytes().map_err((error) => f"{path.0}: {error.message()}")?
         source_reads[path.0] = source_reads.get(path.0, 0) + 1

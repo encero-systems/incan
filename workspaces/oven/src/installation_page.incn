@@ -35,6 +35,7 @@ from installation_capability import (
     driver_document,
     driver_profiles,
     probe_driver_capability,
+    readmit_seed_driver,
 )
 from installation_documents import capture as capture_documents
 from installation_runtime import installed_runtime, rebind_install_runtime, runtime_document
@@ -457,15 +458,7 @@ def seed_driver_profiles(seed: Path, compiler: InstalledCompiler) -> Result[Driv
     store = store_result(snapshot(carrier.joinpath("bakery")))?
     held = store_result(lease(store))?
     page = seed_installation_page(directory, store)?
-    admitted = page.toolchain
-    if (
-        admitted.driver != compiler.driver
-        or admitted.driver_observation != compiler.driver_observation
-        or len(admitted.compiler_facts) == 0
-        or admitted.compiler_facts[0] != compiler.compiler_facts[0]
-    ):
-        return Err(f"{compiler.driver}: selected driver differs from the admitted seed in {directory.0}")
-    return driver_profiles(admitted, page.documents)
+    return readmit_seed_driver(directory, page.toolchain, page.documents, compiler)
 
 
 def seed_installation_page(directory: Path, store: Snapshot) -> Result[Installation, str]:

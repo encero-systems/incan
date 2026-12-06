@@ -23,7 +23,7 @@ from pub::incan_platform.error_text import store_result
 pub def question(path: Path, observed: Observation, compiler: str) -> Result[str, str]:
     """Name an observed closure and compiler generation; locators are observations, never native unit identity."""
     mut parts = [PROFILE, path.0, observed.stamp, compiler]
-    if observed.metadata is not None:
+    if not observed.is_frozen():
         parts.append(str(PROVEN_STAMP_PREFIX))
     return page_fingerprint(parts)
 
@@ -96,12 +96,12 @@ pub def retain_catalog(
 
     The caller holds the question's claim and supplies observations captured before reading producer metadata.
 
-    1. Require a settled, unchanged closure and capture the completed artifact generations.
+    1. Require an admitted or unchanged and proven closure and capture the completed artifact generations.
     2. Seal the typed bytes through the same export and admission path as any other record set.
     3. Atomically bind this question to the admitted revision; equal repeated work writes nothing.
     """
     # 1. Directory observations bracket metadata completion; artifacts vouch for their own generations.
-    if not products.proven or observe(path)?.stamp != observed.stamp:
+    if not products.proven or not observed.current(path)?:
         return Ok(None)
     catalog = Catalog(units=units, listings=products.listings, artifacts=products.artifacts, offers=offers)
     if not current(catalog):

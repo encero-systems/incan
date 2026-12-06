@@ -104,14 +104,13 @@ def read_closure_units(
     clock = begin()
     toolchain = load_toolchain()?
     frozen = path.0 == toolchain.registry_units and toolchain.registry_units_identity != ""
-    mut observed = Observation(stamp="", newest=0)
-    mut selection = ""
-    if frozen:
-        observed = Observation(stamp=toolchain.registry_units_identity, newest=0)
-        selection = f"{REGISTRY_COMPLETION}:{rust_compiler(toolchain)}:{toolchain.rustc_observation}"
-    else:
-        observed = observe(path)?
-        selection = completion_selection(rust_compiler(toolchain))?
+    rustc = rust_compiler(toolchain)
+    observed = match frozen:
+        true => Observation.frozen(toolchain.registry_units_identity)
+        false => observe(path)?
+    mut selection = match frozen:
+        true => f"{REGISTRY_COMPLETION}:{rustc}:{toolchain.rustc_observation}"
+        false => completion_selection(rustc)?
     if host_products:
         # A foreign host listing supplies products. The primary closure alone supplies their declaration policy.
         selection += ":host-products"

@@ -798,7 +798,7 @@ model Capture:
                     if recorded.settled and recorded.metadata == observed:
                         self.listed[directory] = recorded
                         return Ok(Some(recorded))
-                settled = self.clock.proves(observed)
+                settled = self.clock.proves(Path(directory), observed)
                 entry = children(Path(directory), "", include_nested=true)?
                 self.counters.in_reach.listings += 1
                 self.counters.in_reach.stats += entry.checked
@@ -898,7 +898,7 @@ model Capture:
         read = self.reader
         mut before = observed
         for attempt in range(READ_ATTEMPTS):
-            proved = self.clock.proves(before)
+            proved = self.clock.proves(Path(path), before)
             if attempt > 0:
                 self.counters.retries += 1
             reading = begin_work()
@@ -919,7 +919,7 @@ model Capture:
                         if path.endswith(".incn"):
                             if let Ok(source) = content.decode("utf-8", "strict"):
                                 self.readings[path] = source_reading(source, digest, retain_comments=true)
-                        settled = proved and (before == after or self.clock.proves(after))
+                        settled = proved and (before == after or self.clock.proves(Path(path), after))
                         self.found[path] = CapturedInput(
                             path=path,
                             role=role,
@@ -1009,7 +1009,12 @@ def stable_across_read(before: FileMetadata, after: FileMetadata) -> bool:
     Whether a read saw one file generation. The status change time is left out: a concurrent move that unlinks a hard
     link changes it without changing the bytes.
     """
-    same_file = before.device == after.device and before.inode == after.inode and before.mode == after.mode
+    same_file = (
+        before.device == after.device
+        and before.volume == after.volume
+        and before.inode == after.inode
+        and before.mode == after.mode
+    )
     return same_file and before.size == after.size and before.modified_ns == after.modified_ns
 
 
