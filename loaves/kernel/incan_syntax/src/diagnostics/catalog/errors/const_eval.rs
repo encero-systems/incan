@@ -150,6 +150,66 @@ pub fn const_none_type_inference(span: Span) -> CompileError {
     )
 }
 
+/// Report an empty option at a const destination that cannot contain one.
+pub fn const_none_requires_option(destination: &str, span: Span) -> CompileError {
+    CompileError::type_error(format!("None cannot initialize a const of type '{destination}'"), span)
+        .with_hint("Use a value of the declared type, or give the destination an Option type")
+}
+
+/// Reject division, floor division or remainder with a known zero divisor during const evaluation.
+pub fn const_zero_divisor(operator: &str, span: Span) -> CompileError {
+    CompileError::type_error(
+        format!("Operator '{operator}' has a zero divisor in this const initializer"),
+        span,
+    )
+    .with_stable_code("INCAN-T0141")
+    .with_hint("Use a nonzero divisor")
+}
+
+/// Explain why a validated newtype cannot be constructed by a constant initializer.
+pub fn const_newtype_requires_validation(name: &str, hook: &str, span: Span) -> CompileError {
+    CompileError::type_error(
+        format!("Constructing '{name}' in this const initializer requires calling '{hook}'"),
+        span,
+    )
+    .with_stable_code("INCAN-T0142")
+    .with_note("A const initializer cannot execute a runtime validation hook")
+    .with_hint("Construct and validate the value at runtime")
+}
+
+/// Explain that a numeric newtype requires a compile-time integer payload.
+pub fn const_newtype_integer_not_known(name: &str, span: Span) -> CompileError {
+    CompileError::type_error(
+        format!("The integer argument to '{name}' has no evaluated const value"),
+        span,
+    )
+    .with_hint("Supply an exact-width integer literal or a constant with a known integer value")
+}
+
+/// Report a compile-time integer outside the newtype's underlying carrier.
+pub fn const_newtype_integer_out_of_range(carrier: &str, span: Span) -> CompileError {
+    CompileError::type_error(format!("Constant integer argument does not fit in '{carrier}'"), span)
+        .with_hint("Use an integer within the underlying type's range")
+}
+
+/// Reject an imported Rust item whose admitted metadata identifies it as something other than a constant.
+pub fn const_rust_item_not_constant(path: &str, span: Span) -> CompileError {
+    CompileError::type_error(
+        format!("Rust item '{path}' is not a constant and cannot initialize a const"),
+        span,
+    )
+    .with_stable_code("INCAN-T0143")
+    .with_hint("Import a Rust constant with the required type, or use the item in runtime code")
+}
+
+/// Reject an import for which metadata cannot establish a constant's type or even that it is a value.
+pub fn const_rust_metadata_unavailable(path: &str, span: Span) -> CompileError {
+    CompileError::type_error(format!("Cannot verify that Rust item '{path}' is a constant"), span)
+        .with_stable_code("INCAN-T0143")
+        .with_note("The import has no admitted Rust item metadata")
+        .with_hint("Use a constant with available metadata or use the imported item in runtime code")
+}
+
 // -- Builtin function calls --------------------------------------------------
 
 pub fn constructor_single_arg_required(name: &str, found: usize, span: Span) -> CompileError {

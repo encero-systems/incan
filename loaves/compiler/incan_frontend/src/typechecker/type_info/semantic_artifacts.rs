@@ -260,8 +260,6 @@ pub struct ReferenceArtifacts {
 /// Additive Body IR values do not replace legacy's classification or scalar evaluation tables.
 #[derive(Debug, Default, Clone)]
 pub struct ConstArtifacts {
-    /// Exact immutable sized-integer constructor values selected by the const checker, keyed by initializer span.
-    pub(crate) body_ir_newtype_values: HashMap<crate::ast::Span, BodyIrNewtypeConstantValue>,
     /// Const category classification (RFC 008): const name -> kind.
     pub const_kinds: HashMap<String, const_eval::ConstKind>,
     /// Computed const values (when available), keyed by const name.
@@ -272,13 +270,4 @@ pub struct ConstArtifacts {
     /// collected it with the dependency's semantics. A const initializer reads only its own module's consts, so the
     /// digest changes whenever such a const's value can.
     pub dependency_const_witnesses: HashMap<CanonicalSymbolId, [u8; 32]>,
-}
-
-/// A validated const expression's newtype owner and full numeric value, without a backend-selected layout.
-#[derive(Debug, Clone)]
-pub(crate) struct BodyIrNewtypeConstantValue {
-    /// Canonical lexical newtype binding selected during const validation.
-    pub owner: CanonicalSymbolId,
-    /// Complete checked numeric kind and value; source `int` and noninteger carriers are outside this slice.
-    pub value: incan_semantics_core::body_ir::TypedNumericConstant,
 }

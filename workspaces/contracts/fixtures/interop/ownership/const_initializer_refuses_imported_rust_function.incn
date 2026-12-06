@@ -1,0 +1,6 @@
+# behavior: An imported Rust function does not become a constant of the annotated type
+# expect-diagnostic: INCAN-T0143
+
+from rust::std::mem import size_of
+
+const VALUE: int = size_of

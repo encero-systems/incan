@@ -311,7 +311,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Keep a frozen byte const's checked carrier in a typed temporary. The byte literal vocabulary alone does not
     /// distinguish mutable bytes from static storage, so flattening this read to a bare constant would lose that fact.
     /// A const that is a Rust constant is read the way the Rust item itself is: assigned to a temporary first, which
-    /// is where the driver finds the crate the item needs.
+    /// is where the driver finds the crate the item needs. An empty option also needs a typed place so its payload
+    /// carrier survives an ordinary argument read.
     pub(super) fn checked_constant_operand(
         &mut self,
         constant: bir::Constant,
@@ -322,6 +323,11 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     ) -> bir::Operand {
         let ty = match &constant {
             bir::Constant::RustItem(_, carrier) => carrier.clone(),
+            bir::Constant::None => {
+                let place =
+                    self.materialize_operand_to_place(bir::Operand::Constant(constant), ty.clone(), scope, span, out);
+                return self.source_place_operand(place, &ty);
+            }
             _ if ty == IncanType::Primitive(IncanPrimitiveType::FrozenBytes) => ty,
             _ => return bir::Operand::Constant(constant),
         };
@@ -686,21 +692,14 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         {
             return self.materialize_operand_to_place(value, ty, scope, hir_span(expr.span), out);
         }
-        if matches!(ty, IncanType::Tuple(_)) {
-            let constant_place = match &expr.node {
-                ast::Expr::Ident(name) => self.place_for_name(name, expr.span, &ty),
-                ast::Expr::Field(base, _) => self.module_member_place(base, expr.span),
-                _ => None,
-            };
-            if let Some(constant) = constant_place
-                .as_ref()
-                .and_then(|place| self.checked_constant(place, &ty))
-            {
-                // A retained const has immutable data but no runtime cell; local and mutable tuple places stay in
-                // place.
-                let operand = bir::Operand::Constant(constant);
-                return self.materialize_operand_to_place(operand, ty, scope, hir_span(expr.span), out);
-            }
+        if self
+            .type_info
+            .resolved_identity(expr.span)
+            .is_some_and(|identity| identity.kind == SemanticSourceTargetKind::Const)
+        {
+            // A retained constant has no cell to project through. Computed consts already lower to their global place.
+            let operand = self.lower_expr_to_operand(expr, scope, out);
+            return self.materialize_operand_to_place(operand, ty, scope, hir_span(expr.span), out);
         }
         if (ty == IncanType::Primitive(IncanPrimitiveType::FrozenStr)
             || ty == IncanType::Primitive(IncanPrimitiveType::FrozenBytes)

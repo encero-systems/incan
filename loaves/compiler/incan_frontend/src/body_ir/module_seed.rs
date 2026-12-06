@@ -62,8 +62,10 @@ pub(super) fn build_module_seed_observed(
     let local_enum_declarations = collect_visible_enum_declarations(&enum_declarations, context);
     let local_receiver_methods = collect_local_receiver_methods(program, type_info);
     // Immutable values bind to retained layout skeletons before deferred defaults are attached.
-    let constant_declarations = collect::collect_constants(program, type_info, &nominal_declarations);
-    let published_constants = collect_published_constants(context, &constant_declarations);
+    let mut published_constants = collect_published_constants(context);
+    let constant_declarations =
+        collect::collect_constants(program, type_info, &nominal_declarations, &published_constants);
+    publish_local_constants(&mut published_constants, &constant_declarations);
     let mut local_nominal_declarations: LocalNominalDeclarations =
         keyed_by_name(&nominal_declarations, |declaration| &declaration.name);
     let mut local_fieldless_enum_declarations: LocalFieldlessEnumDeclarations =
@@ -283,27 +285,38 @@ pub(super) fn extend_published_nominal_declarations(
     }
 }
 
-/// Index dependency constants and the local immutable values whose retained layouts are available before
-/// deferred defaults are attached. Other local constant forms keep their existing lowering path.
-pub(super) fn collect_published_constants(
-    context: ContextModules<'_>,
-    local_constants: &[bir::ConstantDeclaration],
-) -> HashMap<CanonicalSymbolId, bir::Constant> {
+/// Index dependency values by their published declaration rather than the consumer's import spelling.
+fn collect_published_constants(context: ContextModules<'_>) -> HashMap<CanonicalSymbolId, bir::Constant> {
     context
         .iter()
         .flat_map(|module| module.constant_declarations.iter())
-        .chain(local_constants.iter().filter(|declaration| {
-            matches!(
-                declaration.value,
-                bir::Constant::Int(_)
-                    | bir::Constant::TypedNumeric(_)
-                    | bir::Constant::FrozenAggregate(..)
-                    | bir::Constant::NumericNewtype(_)
-                    | bir::Constant::RustItem(..)
-            )
-        }))
         .map(|declaration| (declaration.canonical.clone(), declaration.value.clone()))
         .collect()
+}
+
+/// Expose retained local values whose carrier is already available before building defaults and bodies.
+fn publish_local_constants(
+    published: &mut HashMap<CanonicalSymbolId, bir::Constant>,
+    local: &[bir::ConstantDeclaration],
+) {
+    published.extend(
+        local
+            .iter()
+            .filter(|declaration| {
+                matches!(
+                    declaration.value,
+                    bir::Constant::Int(_)
+                        | bir::Constant::Float(_)
+                        | bir::Constant::Bool(_)
+                        | bir::Constant::TypedNumeric(_)
+                        | bir::Constant::None
+                        | bir::Constant::FrozenAggregate(..)
+                        | bir::Constant::NumericNewtype(_)
+                        | bir::Constant::RustItem(..)
+                )
+            })
+            .map(|declaration| (declaration.canonical.clone(), declaration.value.clone())),
+    );
 }
 
 /// Lower executable declarations in source order using the module's already collected checked facts. Inline test

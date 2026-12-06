@@ -370,7 +370,10 @@ pub(super) fn api_const(
         name: export.name.clone(),
         anchor: anchor(module_path, name, span),
         ty: type_ref_from_resolved(&export.ty),
-        value: checker.type_info().const_value(name).map(safe_value_from_const),
+        value: checker
+            .type_info()
+            .evaluated_const_scalar(name)
+            .map(safe_value_from_const),
     }
 }
 

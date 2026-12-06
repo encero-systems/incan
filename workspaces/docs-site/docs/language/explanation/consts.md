@@ -1,6 +1,6 @@
 # Const bindings
 
-`const` declares a **compile-time constant**: a name whose value is validated during compilation and can be baked into the output program.
+`const` declares a **compile-time constant**. Its initializer must be const-evaluable, and its result is exposed as a read-only (frozen) value.
 
 ## Why is `const` a thing?
 
@@ -71,7 +71,7 @@ For the full story, see:
 **Allowed**
 
 - Integer and floating-point literals, including exact-width numeric suffixes, as well as Boolean, string, and byte literals. Decimal literals require a `decimal[p, s]` destination.
-- `None` where the destination supplies its option type. Here the list annotation supplies `Option[int]` for the element.
+- `None` where the destination supplies its option type. The destination can be the binding itself or a member of an annotated tuple or collection. Here the list annotation supplies `Option[int]` for the element.
 
     ```incan
     const VALUES: FrozenList[Option[int]] = [None]
@@ -81,12 +81,12 @@ For the full story, see:
         println(VALUES[0] is None)
     ```
 
-- Unary negation, Boolean `not`, integer bitwise complement (`~`), arithmetic (`+`, `-`, `*`, `/`, `//`, `%`, `**`), integer bitwise and shift operators (`&`, `|`, `^`, `<<`, `>>`), comparisons, and Boolean `and` and `or`. Operands must be const-evaluable and have types the operator supports.
+- Unary negation, Boolean `not`, integer bitwise complement (`~`), arithmetic (`+`, `-`, `*`, `/`, `//`, `%`, `**`), integer bitwise and shift operators (`&`, `|`, `^`, `<<`, `>>`), comparisons, and Boolean `and` and `or`. Operands must be const-evaluable and have types the operator supports. Parentheses group expressions without changing whether they can be evaluated. Division, floor division, and remainder require a nonzero divisor.
 - String concatenation with `+`, substring tests with `in` and `not in`, and string indexing and slicing. The string and its operands must be const-evaluable. Index and slice operands must be integers.
 - Tuple, list, dict, and set literals composed of const-evaluable elements, keys, or values. Supply each entry directly. Give empty collections a frozen collection type.
-- References to other `const` bindings, including module-qualified references. A directly imported Rust constant can also be used with a matching destination type.
+- References to other `const` bindings, including names brought into scope by an import and module-qualified references. The referenced declaration supplies its type. A directly imported Rust constant can also be used when Rust metadata establishes its type and it matches the destination.
 - Model construction with every field supplied by name from const-evaluable expressions. A model constructor partial can supply fields through its presets. Supply any remaining fields in the call.
-- Construction of an exact-width integer newtype without a validation hook from a const-evaluable argument. The current const checker requires a destination of that newtype and an in-range, nonnegative integer literal for the argument.
+- Construction of an exact-width integer newtype without a validation hook from a const-evaluable argument of its underlying type or an in-range contextual integer literal. The constructor supplies the result type when the binding has no annotation.
 
     ```incan
     type Octet = newtype u8
@@ -100,6 +100,7 @@ For the full story, see:
 **Disallowed**
 
 - Ordinary function and method calls, including builtins, and model field defaults.
+- Newtype construction that requires a runtime validation hook.
 - Comprehensions, ranges, f-strings, and collection spreads.
 - Accessing non-const variables or runtime state.
 

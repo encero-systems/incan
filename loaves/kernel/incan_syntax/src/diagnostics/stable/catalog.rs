@@ -966,6 +966,48 @@ pub(super) const STATIC_VALUE_CANNOT_BE_COPIED: DiagnosticCatalogEntry = Diagnos
     docs_url: Some("https://encero-systems.github.io/incan/language/reference/static_storage/"),
 };
 
+const CONST_ZERO_DIVISOR: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
+    code: "INCAN-T0141",
+    title: "Zero divisor in a const initializer",
+    severity: "error",
+    phase: "typecheck",
+    summary: "The divisor of a constant division, floor division or remainder is zero.",
+    explanation: "A const initializer must evaluate during checking. Dividing by zero does not produce a constant value.",
+    examples: &["const VALUE = 1 // 0"],
+    common_causes: &["The divisor is a literal zero or a constant expression that evaluates to zero."],
+    fixes: &["Use a nonzero divisor."],
+    docs_url: Some("https://encero-systems.github.io/incan/language/explanation/consts/"),
+};
+
+const CONST_NEWTYPE_RUNTIME_VALIDATION: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
+    code: "INCAN-T0142",
+    title: "Runtime newtype validation in a const initializer",
+    severity: "error",
+    phase: "typecheck",
+    summary: "Constructing the newtype requires a runtime validation hook.",
+    explanation: "A const initializer cannot execute an ordinary function, including a newtype's checked construction hook.",
+    examples: &[],
+    common_causes: &["A const calls a newtype constructor that must run from_underlying."],
+    fixes: &["Construct and validate the value at runtime."],
+    docs_url: Some("https://encero-systems.github.io/incan/language/explanation/consts/"),
+};
+
+const CONST_RUST_ITEM_UNPROVEN: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
+    code: "INCAN-T0143",
+    title: "Rust import does not establish a constant",
+    severity: "error",
+    phase: "typecheck",
+    summary: "The Rust import does not supply a metadata-proven constant value.",
+    explanation: "A Rust import in a const initializer must resolve to an item with checked constant metadata. Importing a function does not give it the type of the destination.",
+    examples: &["from rust::std::mem import size_of\nconst VALUE: int = size_of"],
+    common_causes: &["The imported item is a function, or its Rust item metadata is unavailable."],
+    fixes: &[
+        "Import a Rust constant with the required type.",
+        "Use the item in runtime code.",
+    ],
+    docs_url: Some("https://encero-systems.github.io/incan/language/explanation/consts/"),
+};
+
 pub(super) const CATALOG: &[DiagnosticCatalogEntry] = &[
     OWNERSHIP_BOUNDARY_UNPROVABLE,
     RESULT_SOURCE_INVALID,
@@ -983,6 +1025,9 @@ pub(super) const CATALOG: &[DiagnosticCatalogEntry] = &[
     RUST_ITEM_WITHOUT_ADMITTED_FACTS,
     EXPRESSION_WITHOUT_TYPE,
     STATIC_VALUE_CANNOT_BE_COPIED,
+    CONST_ZERO_DIVISOR,
+    CONST_NEWTYPE_RUNTIME_VALIDATION,
+    CONST_RUST_ITEM_UNPROVEN,
     PARSER_SYNTAX,
     BIDIRECTIONAL_CONTROL_IN_SOURCE,
     MALFORMED_UNICODE_SCALAR_ESCAPE,

@@ -106,9 +106,7 @@ pub use rust_interop_facts::{
     RustCheckedCall, RustCheckedEnum, RustCheckedFieldValue, RustCheckedLayout, RustCheckedSignature,
     RustInteropArtifacts, RustIterationHooks, rust_field_default_function,
 };
-pub(crate) use semantic_artifacts::{
-    BodyIrEmptyListRequirement, BodyIrNewtypeConstantValue, BodyIrOpenCall, BodyIrOpenValue,
-};
+pub(crate) use semantic_artifacts::{BodyIrEmptyListRequirement, BodyIrOpenCall, BodyIrOpenValue};
 pub use semantic_artifacts::{
     ConstArtifacts, DerivationArtifacts, ExpressionArtifacts, ReferenceArtifacts, TraitArtifacts,
 };

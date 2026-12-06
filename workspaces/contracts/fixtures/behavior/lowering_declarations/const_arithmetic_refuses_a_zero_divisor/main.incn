@@ -1,0 +1,9 @@
+# behavior: Division, floor division and remainder refuse zero divisors from imported consts during checking
+# expect-diagnostic: INCAN-T0141
+
+import constants
+from constants import ZERO
+
+const DIVIDED = 1 / ZERO
+const FLOORED = 1 // constants.ZERO
+const REMAINDER = 1.0 % constants.NEGATIVE_ZERO

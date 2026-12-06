@@ -68,7 +68,7 @@ impl TypeChecker {
         self.register_dependency_derivable_metadata(module_name, module_ast);
         self.cache_dependency_direct_member_symbols(module_name, module_ast, true);
         self.cache_dependency_registry_definitions(module_name, module_ast, true);
-        self.cache_dependency_registry_consts(module_ast);
+        self.cache_dependency_registry_consts(module_ast, false);
         self.cache_dependency_member_symbols(module_name, module_ast, true);
         let owned_names = module_ast
             .declarations
@@ -158,7 +158,7 @@ impl TypeChecker {
         self.register_dependency_derivable_metadata(module_name, module_ast);
         self.cache_dependency_direct_member_symbols(module_name, module_ast, false);
         self.cache_dependency_registry_definitions(module_name, module_ast, false);
-        self.cache_dependency_registry_consts(module_ast);
+        self.cache_dependency_registry_consts(module_ast, false);
         self.cache_dependency_member_symbols(module_name, module_ast, false);
         let owned_names = module_ast
             .declarations
