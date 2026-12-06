@@ -3,12 +3,13 @@
 
 use crate::checker_record_models::SettledCallRead;
 use crate::checker_records::decode_owned_namespace_view;
-use crate::crumb_rows::{ModelField, model_description, required_value};
-use crate::graph_crumb_fields::{decode_graph_row, encode_graph_row, items, text};
+use crate::crumb_rows::{ModelField, decode_rows, model_description, required_value};
+use crate::graph_crumb_fields::{MAX_GRAPH_RECORD_BYTES, encode_graph_row, items, text};
 use crate::settled_call_reads::{call_read_values, decoded_call_reads};
 use internal_models_bindings::{Description, Value};
 
-const SELECTOR: &[u8] = b"grnmh1\x00";
+const OLD_SELECTOR: &[u8] = b"grnmh1\x00";
+const SELECTOR: &[u8] = b"grnmh2\x00";
 const MAX_PROOF_BYTES: usize = 65_536;
 const MAX_ENTRIES: usize = 4096;
 
@@ -31,19 +32,24 @@ crate::incan_debug::incan_debug!(NamespaceHeaderValue {
     call_reads
 });
 
-/// Declare the header row: call reads, flattened lowering witness pairs, module, package roots and identity proof.
-fn description() -> Description {
-    model_description(
-        SELECTOR,
-        "incan.checker-graph-namespace-header/1",
-        &[
-            ModelField::new(b"calls_", "call_reads", "list<tuple<string,string,string>>"),
-            ModelField::new(b"inputs", "lowering_inputs", "list<string>"),
-            ModelField::new(b"module", "module", "string"),
-            ModelField::new(b"roots_", "package_roots", "list<string>"),
-            ModelField::new(b"zproof", "identity_proof", "binary"),
-        ],
-    )
+/// Describe the header and the diagnostics that can be delivered without opening the checked namespace frame.
+fn description(warnings: bool) -> Description {
+    let mut fields = vec![
+        ModelField::new(b"calls_", "call_reads", "list<tuple<string,string,string>>"),
+        ModelField::new(b"inputs", "lowering_inputs", "list<string>"),
+        ModelField::new(b"module", "module", "string"),
+        ModelField::new(b"roots_", "package_roots", "list<string>"),
+    ];
+    if warnings {
+        fields.push(ModelField::new(b"warn__", "warnings", "binary"));
+    }
+    fields.push(ModelField::new(b"zproof", "identity_proof", "binary"));
+    let (selector, path) = if warnings {
+        (SELECTOR, "incan.checker-graph-namespace-header/2")
+    } else {
+        (OLD_SELECTOR, "incan.checker-graph-namespace-header/1")
+    };
+    model_description(selector, path, &fields)
 }
 
 /// Refuse what a namespace record would refuse: an empty module or proof, witness pairs out of owner order, and
@@ -79,6 +85,11 @@ fn validate(value: &NamespaceHeaderValue) -> Result<(), String> {
 
 /// Encode one namespace header as one Crumb row.
 pub fn encode_namespace_header(value: &NamespaceHeaderValue) -> Result<Vec<u8>, String> {
+    encode_header(value, &[])
+}
+
+/// Publish the same admission row as the namespace, keeping its optional wire-version diagnostic field opaque.
+fn encode_header(value: &NamespaceHeaderValue, warnings: &[u8]) -> Result<Vec<u8>, String> {
     validate(value)?;
     let inputs = value
         .lowering_inputs
@@ -88,25 +99,51 @@ pub fn encode_namespace_header(value: &NamespaceHeaderValue) -> Result<Vec<u8>, 
         .map(Value::Text)
         .collect();
     let calls = call_read_values(&value.call_reads).map_err(|fault| format!("{fault:?}"))?;
-    encode_graph_row(
-        SELECTOR,
-        &description(),
-        vec![
-            required_value(b"calls_", Value::List(calls)),
-            required_value(b"inputs", Value::List(inputs)),
-            required_value(b"module", Value::Text(value.module.clone())),
-            required_value(
-                b"roots_",
-                Value::List(value.package_roots.iter().cloned().map(Value::Text).collect()),
-            ),
-            required_value(b"zproof", Value::Binary(value.identity_proof.clone())),
-        ],
-    )
+    let mut fields = vec![
+        required_value(b"calls_", Value::List(calls)),
+        required_value(b"inputs", Value::List(inputs)),
+        required_value(b"module", Value::Text(value.module.clone())),
+        required_value(
+            b"roots_",
+            Value::List(value.package_roots.iter().cloned().map(Value::Text).collect()),
+        ),
+    ];
+    let selector = if warnings.is_empty() {
+        OLD_SELECTOR
+    } else {
+        fields.push(required_value(b"warn__", Value::Binary(warnings.to_vec())));
+        SELECTOR
+    };
+    fields.push(required_value(b"zproof", Value::Binary(value.identity_proof.clone())));
+    encode_graph_row(selector, &description(!warnings.is_empty()), fields)
 }
 
 /// Decode and validate one namespace header.
 pub fn decode_namespace_header(encoded: &[u8]) -> Result<NamespaceHeaderValue, String> {
-    let [calls, inputs, module, roots, proof]: [_; 5] = decode_graph_row(encoded, SELECTOR, &description(), 5)?
+    decode_namespace_header_with_warnings(encoded).map(|(header, _)| header)
+}
+
+/// Read the exact admission row and its compiler warning bytes from a single authenticated envelope.
+pub fn decode_namespace_header_with_warnings(encoded: &[u8]) -> Result<(NamespaceHeaderValue, Vec<u8>), String> {
+    let [row]: [_; 1] = decode_rows(
+        encoded,
+        &vec![description(true), description(false)],
+        MAX_GRAPH_RECORD_BYTES,
+    )?
+    .try_into()
+    .map_err(|_| "checked namespace header has the wrong row count".to_owned())?;
+    let Value::Record(mut fields) = row.value else {
+        return Err("checked namespace header is not a record".into());
+    };
+    let warnings = match row.key.as_slice() {
+        SELECTOR if fields.len() == 6 => match fields.remove(4).value {
+            Value::Binary(warnings) if !warnings.is_empty() => warnings,
+            _ => return Err("checked namespace header has no warning value".into()),
+        },
+        OLD_SELECTOR => Vec::new(),
+        _ => return Err("invalid checked namespace header row".into()),
+    };
+    let [calls, inputs, module, roots, proof]: [_; 5] = fields
         .try_into()
         .map_err(|_| "checked namespace header has the wrong field count".to_owned())?;
     let flattened = items(&inputs.value)?.iter().map(text).collect::<Result<Vec<_>, _>>()?;
@@ -124,7 +161,7 @@ pub fn decode_namespace_header(encoded: &[u8]) -> Result<NamespaceHeaderValue, S
         call_reads: decoded_call_reads(&calls.value).map_err(|fault| format!("{fault:?}"))?,
     };
     validate(&value)?;
-    Ok(value)
+    Ok((value, warnings))
 }
 
 /// The header of one complete namespace record: the same facts, without its interface and Body IR. Only a current
@@ -134,12 +171,16 @@ pub fn namespace_header_of(record: &[u8]) -> Result<Option<Vec<u8>>, String> {
     if !view.call_reads_known || view.identity_proof.is_empty() {
         return Ok(None);
     }
-    encode_namespace_header(&NamespaceHeaderValue {
-        module: view.module,
-        identity_proof: view.identity_proof,
-        lowering_inputs: view.lowering_inputs,
-        package_roots: view.package_roots,
-        call_reads: view.call_reads,
-    })
+    let warnings = view.warnings.as_ref().map_or(&[][..], |bytes| bytes.0.as_bytes());
+    encode_header(
+        &NamespaceHeaderValue {
+            module: view.module,
+            identity_proof: view.identity_proof,
+            lowering_inputs: view.lowering_inputs,
+            package_roots: view.package_roots,
+            call_reads: view.call_reads,
+        },
+        warnings,
+    )
     .map(Some)
 }

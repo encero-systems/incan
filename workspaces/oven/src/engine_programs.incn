@@ -9,7 +9,7 @@ from rust::std::rc import Rc
 from rust::std::mem import drop, take
 from engine_body_selection import body_reading, select_bodies, trust_mark_key
 from engine_capture import BuildEpoch, InputRole, SelectedHome
-from bakery import fact_file, find_executable_payload, find_launch_executable_payload
+from bakery import fact_file
 from bakery_records import Fact
 from bakery_roots import register_root
 from check_pages import check_page_directory, keep_check_pages
@@ -36,7 +36,7 @@ from compiler_plan_values import (
 )
 from compiler_plan_modules import PlanModuleAdmissions, plan_module_admissions
 from compiler_source_projection import SourceProjection
-from compiler_refusals import replay_checked_warnings
+from compiler_worker import relay_preparation_console
 from compiler_graph_records import (
     EditCutoff, EditReaders, InputReaders, PlanImportReach, ReceiptProjectionCache,
     retire_compiler_versions, retire_executable_predecessors, supersede_outputs,
@@ -46,15 +46,17 @@ from compiler_owner_retirement import retire_stale_readers
 from graph_read_demands import note_graph_demand
 from engine_epochs import load_epoch
 pub from engine_program_records import NativeUnit, ProgramOutcome, SealedProgram
+pub from engine_native_results import restore_program
+from engine_native_results import executable_payload, stored_program, unit_record
 from engine_program_records import (
-    RestoredProgramSelection, SELECTION_KEY, decode_program, encode_selection, program_key, program_view,
+    RestoredProgramSelection, SELECTION_KEY, encode_selection, program_key, program_view,
     selected_program_handle,
 )
 from features import FeatureRequest
 from home import StandardPackage, configured_stdlib, dependency_artifact_dir
 from resident_endpoints import prepare_directory
 from incan_units import (
-    Made, check_prepared, executable_project_root, executable_view, obtain_executable, prepare_project_library,
+    Made, check_prepared, executable_view, obtain_executable, prepare_project_library,
     program_binary, view_executable,
 )
 from project_library import planned_program
@@ -87,7 +89,7 @@ from callable_products import desugared_by_a_dependency, select_graph_rust_facts
 from unit_freshness import Key, collect_program_reach, fingerprint, unit_key, unit_key_and_reach
 from unit_sources import SourceGraph
 from observation import FileMetadata, SourceReading, file_metadata, trace
-from shared_link import carriers_present, development_link, linkage_key, library_witness
+from shared_link import development_link, linkage_key
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
 from pub::internal_models.checker_records import CHECKER_PROFILE
@@ -137,6 +139,7 @@ pub model PreparedProgram:
     pub key: Option[Key] = None
     pub reach: Option[SourceGraph] = None
     pub provider_bodies: ProviderBodyTotal = ProviderBodyTotal()
+    pub diagnostics: bytes = b""
 
 
 pub model NativeSelection:
@@ -295,7 +298,7 @@ pub def obtain(
             Some(unit) =>
                 standalone = manifest_free_capture(captured)
                 current = not standalone and selected_program_handle(selected)? == Some(handle)
-                if (standalone or current) and restore_program(store, unit, console)?:
+                if (standalone or current) and restore_program(store, unit, console, prepared is None)?:
                     mut restored: Option[RestoredProgramSelection] = None
                     if current:
                         restored = Some(RestoredProgramSelection(snapshot=selected, handle=handle, unit=unit))
@@ -336,7 +339,7 @@ pub def obtain(
         mut outcome = whole_unit_program(
             store, selector, ready, toolchain, console, preparation.whole, epoch_reads, view_retry, indexed_retry,
         )?
-        return Ok(with_provider_body_work(outcome, preparation.provider_bodies))
+        return Ok(finish_prepared_program(outcome, preparation.provider_bodies, preparation.diagnostics))
     compiled_key = match preparation.key:
         Some(key) => key
         None => return Err("prepared records program has no unit key")
@@ -346,14 +349,19 @@ pub def obtain(
         listing_refusals=listing_refusals, report_lowering=report_lowering,
     )
     mut outcome = retried_record_program(request, admission, previous_view, view_retry, indexed_retry, receipts)?
-    return Ok(with_provider_body_work(outcome, preparation.provider_bodies))
+    return Ok(finish_prepared_program(outcome, preparation.provider_bodies, preparation.diagnostics))
 
 
-def with_provider_body_work(mut outcome: ProgramOutcome, providers: ProviderBodyTotal) -> ProgramOutcome:
-    """Account for current provider work once after the root outcome, including a root executable hit."""
+def finish_prepared_program(
+    mut outcome: ProgramOutcome, providers: ProviderBodyTotal, diagnostics: bytes,
+) -> ProgramOutcome:
+    """Keep the request's preparation diagnostics and provider work with its selected root outcome."""
     bodies, incomplete = providers.with_root(outcome.body_evaluations)
     outcome.body_evaluations = bodies
     outcome.incomplete_provider_proof = incomplete
+    if let Some(mut unit) = take(outcome.unit):
+        unit.preparation = diagnostics
+        outcome.unit = Some(unit)
     return outcome
 
 
@@ -816,8 +824,12 @@ pub def prepare_program(
     work = match count_providers:
         true => Some(ProviderBodyWork(supported=toolchain.supports_provider_body_count))
         false => None
-    described, _ = prepare_project_library(planned, toolchain, work)?
-    mut ready = prepared_for(view, described, toolchain, work)?
+    preparation_console = f"{console}.preparation"
+    toolchain.console = preparation_console
+    prepared = prepare_program_unit(view, planned, toolchain, work)
+    diagnostics = relay_preparation_console(preparation_console, console)?
+    toolchain.console = console
+    mut ready = prepared?
     provider_bodies = match work:
         Some(providers) => providers.total()
         None => ProviderBodyTotal()
@@ -837,8 +849,17 @@ pub def prepare_program(
         reach = graph
     record_work(Operation.EnginePrepare, epoch.roots[0], preparing)
     return Ok(PreparedProgram(
-        unit=ready, toolchain=toolchain, sources=sources, whole=whole, key=key, reach=reach, provider_bodies=provider_bodies,
+        unit=ready, toolchain=toolchain, sources=sources, whole=whole, key=key, reach=reach,
+        provider_bodies=provider_bodies, diagnostics=diagnostics,
     ))
+
+
+def prepare_program_unit(
+    view: str, planned: UnitDescription, toolchain: Toolchain, work: Option[ProviderBodyWork],
+) -> Result[UnitDescription, str]:
+    """Produce the program's shared library and dependencies in their existing dependency order."""
+    described, _ = prepare_project_library(planned, toolchain, work)?
+    return prepared_for(view, described, toolchain, work)
 
 
 def verify_scheduled_origin(unit: Borrowed[UnitDescription], scheduled: str) -> Result[None, str]:
@@ -1129,48 +1150,6 @@ def regular_link_member(store: Path, fact: Fact, relative: str) -> Result[Option
     page = SelectedBodyPage(key="native-link-predecessor.json", value=encoded)
     return Ok(Some(PreviousLinkMember(page=page, payload=payload)))
 
-
-def stored_program(selected: Snapshot, key: str) -> Result[Option[NativeUnit], str]:
-    """Open the exact descriptor visible at the supplied snapshot."""
-    match store_result(get(selected, key))?:
-        None => return Ok(None)
-        Some(data) => return Ok(Some(decode_program(key, data)?))
-
-
-pub def restore_program(store: Path, unit: NativeUnit, console: str = "") -> Result[bool, str]:
-    """
-    Validate the exact selected launch payload and its required companions, restoring only missing or changed views.
-    False tells the caller to resolve a missing carrier, a superseded executable, or a missing warning result.
-    """
-    match find_launch_executable_payload(store, unit.identity, Path(unit.binary).name(), unit.payload)?:
-        None => return Ok(false)
-        Some(fact) =>
-            if not carriers_present(store, fact, Path(unit.binary))?:
-                return Ok(false)
-            binary = Path(unit.binary)
-            view_executable(store, fact, binary, "program", loader_witness(store, fact, unit) is not None)?
-            if unit.warnings != "":
-                return replay_checked_warnings(store, unit.warnings, executable_project_root(binary), console)
-            return Ok(true)
-
-
-def unit_record(store: Path, unit: NativeUnit) -> Result[Option[Fact], str]:
-    """Look up the immutable fact for this exact descriptor and its admitted loader generations."""
-    return find_executable_payload(store, unit.identity, Path(unit.binary).name(), unit.payload)
-
-
-def loader_witness(store: Path, fact: Fact, unit: NativeUnit) -> Option[Path]:
-    """Resolve the loader witness through this unit's immutable payload binding, never an ambient path."""
-    binary = Path(unit.binary)
-    return fact_file(store, fact, library_witness(Path(binary.name())).0)
-
-
-def executable_payload(fact: Fact, name: str) -> Result[str, str]:
-    """The payload identity of the descriptor's executable, excluding sidecars and debug files."""
-    for file in fact.files:
-        if file.path == name and file.program:
-            return Ok(file.digest)
-    return Err("unit record does not contain the selected executable")
 
 def require_captured_file(path: Path, recorded: FileMetadata) -> Result[None, str]:
     """Refuse a file replaced while compilation ran and report the two observations."""

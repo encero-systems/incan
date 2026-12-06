@@ -9,6 +9,7 @@ use super::{
     graph_body_output, load_loaf_modules, lower_authored_modules, required_loaf_identities,
     validate_module_declarations,
 };
+use incan_driver::diagnostics::{capture_warning_output, emit_warning_output};
 
 mod attempt;
 pub(super) mod executable_diagnostics;
@@ -300,7 +301,13 @@ pub(super) fn checked_modules(
     };
     let mut prior_body_evaluations = 0usize;
     loop {
-        match checked_attempt(&request, &graph_body_records)? {
+        let (attempt, warnings) = capture_warning_output(|| checked_attempt(&request, &graph_body_records));
+        if !matches!(&attempt, Ok(CheckedAttempt::Reopen(..))) {
+            for warning in warnings {
+                emit_warning_output(warning);
+            }
+        }
+        match attempt? {
             CheckedAttempt::Complete(mut program) => {
                 program.body_evaluations = program.body_evaluations.saturating_add(prior_body_evaluations);
                 return Ok(program);

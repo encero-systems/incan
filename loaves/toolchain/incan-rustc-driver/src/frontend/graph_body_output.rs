@@ -61,6 +61,7 @@ struct PendingNamespaceValue {
     interface: Vec<u8>,
     semantic_interface: Vec<u8>,
     identity_proof: Vec<u8>,
+    warnings: Arc<[incan_frontend::diagnostics::CompileError]>,
     package_roots: Vec<CanonicalSymbolId>,
     interface_owner: Arc<dyn GraphNamespaceInterface>,
     settled_inputs: Vec<(CompilerNodeId, String)>,
@@ -351,6 +352,7 @@ impl GraphBodyOutput {
                 settled_inputs: Vec::new(),
                 module: module_path.clone(),
                 identity_proof,
+                warnings: checker.warnings().into(),
                 interface: published.interface,
                 semantic_interface: published.semantic_interface,
                 member_owners,
@@ -774,8 +776,14 @@ impl PendingNamespaceValue {
                 call_reads: self.call_reads.clone(),
                 call_reads_known: true,
             };
-            published_record = internal_models::encode_graph_namespace_value(&value)
-                .map_err(|error| format!("compiled namespace output refused: {error:?}"))?;
+            let warnings = if value.identity_proof.is_empty() {
+                Vec::new()
+            } else {
+                serde_json::to_vec(self.warnings.as_ref()).map_err(|error| error.to_string())?
+            };
+            published_record =
+                internal_models_native::checker_records::encode_graph_namespace_with_warnings(&value, &warnings)
+                    .map_err(|error| format!("compiled namespace output refused: {error:?}"))?;
             let call_reads = self
                 .call_reads
                 .iter()
@@ -790,6 +798,7 @@ impl PendingNamespaceValue {
                 interface: self.interface_owner,
                 package_roots: self.package_roots.into(),
                 call_reads,
+                warnings: self.warnings,
                 lowering_inputs: self.settled_inputs.into(),
             });
             let owners = &header.lowering_inputs;

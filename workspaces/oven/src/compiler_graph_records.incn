@@ -921,10 +921,11 @@ pub def retire_executable_predecessors(selected: Snapshot, mut transaction: Tran
     body_slots = OutputSlots(origin=origin, identity_profile="incan.stable-declaration/1")
     for prior in family_outputs(selected, "body-ir", checker, Some(body_slots))?:
         retire_output(transaction, checker, decode_record_key(prior)?)?
-    namespace_slots = OutputSlots(origin=origin, identity_profile="incan.editable-namespace-crumb/7")
-    for family in ["namespace", "namespace-header", "namespace-layout"]:
-        for prior in family_outputs(selected, family, checker, Some(namespace_slots))?:
-            retire_output(transaction, checker, decode_record_key(prior)?)?
+    for existing in ["incan.editable-namespace-crumb/7", "incan.editable-namespace-crumb/8"]:
+        namespace_slots = OutputSlots(origin=origin, identity_profile=existing)
+        for family in ["namespace", "namespace-header", "namespace-layout"]:
+            for prior in family_outputs(selected, family, checker, Some(namespace_slots))?:
+                retire_output(transaction, checker, decode_record_key(prior)?)?
     return Ok(None)
 
 

@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use incan_frontend::checker_records::{GraphNamespaceAdmission, GraphNamespaceInterface, RecordAdapterFault};
+use incan_frontend::diagnostics::{CompileError, ErrorKind};
 use incan_frontend::typechecker::ModuleDependencyInterface;
 use incan_semantics_core::CanonicalSymbolId;
 use internal_models::NamespaceReference;
@@ -106,8 +107,9 @@ pub(super) fn admit_header(
     )
     .entered();
     let view = access.read(header)?;
-    let value =
-        internal_models_native::decode_namespace_header(view.0.as_bytes()).map_err(RecordAdapterFault::InvalidField)?;
+    let (value, warnings) =
+        internal_models_native::namespace_headers::decode_namespace_header_with_warnings(view.0.as_bytes())
+            .map_err(RecordAdapterFault::InvalidField)?;
     if value.module != source {
         return Err(RecordAdapterFault::InvalidField(
             "graph namespace header disagrees with its requested source".into(),
@@ -126,6 +128,7 @@ pub(super) fn admit_header(
         .collect();
     Ok(GraphNamespaceAdmission {
         call_reads,
+        warnings: checked_warnings(&warnings)?,
         interface: Arc::new(FrameInterface {
             source: source.to_owned(),
             name: identity.name,
@@ -136,6 +139,24 @@ pub(super) fn admit_header(
             admitted: OnceLock::new(),
         }),
     })
+}
+
+/// Admit the same positioned warnings whether the request selected the entire namespace or only its header.
+pub(super) fn checked_warnings(encoded: &[u8]) -> Result<Arc<[CompileError]>, RecordAdapterFault> {
+    if encoded.is_empty() {
+        return Ok(Arc::default());
+    }
+    let warnings: Vec<CompileError> =
+        serde_json::from_slice(encoded).map_err(|error| RecordAdapterFault::InvalidField(error.to_string()))?;
+    if warnings
+        .iter()
+        .any(|warning| !matches!(warning.kind, ErrorKind::Warning | ErrorKind::Lint))
+    {
+        return Err(RecordAdapterFault::InvalidField(
+            "checked namespace contains a fatal diagnostic".into(),
+        ));
+    }
+    Ok(warnings.into())
 }
 
 /// A namespace's declaration surface known by its header's identity, opened from its frame on installation.

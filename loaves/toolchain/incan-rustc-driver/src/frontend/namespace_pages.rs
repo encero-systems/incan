@@ -695,6 +695,9 @@ fn admit_namespace(
     let header = Arc::new(GraphNamespaceHeader {
         source: record.module,
         call_reads,
+        warnings: super::namespace_admission::checked_warnings(
+            record.warnings.as_ref().map_or(&[][..], |bytes| bytes.0.as_bytes()),
+        )?,
         interface: checked,
         package_roots: package_roots.into(),
         lowering_inputs: lowering_inputs.into(),

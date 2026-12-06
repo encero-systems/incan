@@ -35,7 +35,8 @@ pub(super) fn compile_unit(
     if census_complete(&mut checked.program, checked.kind, checked.overflow_checks)? {
         return Ok(UnitCompiled::InProcess);
     }
-    let lowered = checked.lower()?;
+    let receipt = checked.receipt.clone();
+    let lowered = receipt.checked_warnings(|| checked.lower())?;
     checked.compile_native(lowered, arguments, hands_off)
 }
 

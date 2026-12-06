@@ -11,7 +11,7 @@ from compiler_graph_records import ReceiptProjectionCache
 from compiler_owner_retirement import retire_stale_readers
 from engine_messages import BindingOutcome, Captured, Complete, CompletionStatus, Message
 from engine_overlay import is_editor_view, preparation_stop_report
-from files import write
+from files import discard_file, write
 from engine_replies import send
 from request_directory import serve_from, served
 from engine_programs import (
@@ -129,10 +129,11 @@ def settled_request(
     mut attempts = GraphAttempts()
     # Each retry starts from at least the revision that changed an input. Unrelated or equal writes settle under the
     # publication lock; when the other requests stop changing actual inputs there is no further retry.
+    console = directory.joinpath(run).0
     while true:
         mut counters = pending.capture.counters
         mut produced = measured_program(
-            store, admission, pending, directory.joinpath(run).0, channel, receipts, counters, attempts.reruns == 0,
+            store, admission, pending, console, channel, receipts, counters, attempts.reruns == 0,
         )?
         produced.graph_conflict_reruns = attempts.reruns
         produced.graph_view_moves = attempts.moves
@@ -146,6 +147,8 @@ def settled_request(
                 selected = selected_program(store, admission, pending, run, counters, produced, unit, attempts)?
                 if let Some(ready) = selected:
                     return Ok(ready)
+        discard_file(Path(f"{console}.out"))
+        discard_file(Path(f"{console}.err"))
         attempts.reruns += 1
 
 

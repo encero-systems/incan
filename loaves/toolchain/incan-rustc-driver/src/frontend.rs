@@ -92,8 +92,8 @@ impl RefusalReceipt {
         failure.render_human()
     }
 
-    /// Publish only warnings earned by source checking beside this invocation's private certificate. An empty
-    /// companion certifies a silent check. The caller admits it only after normal compilation and input validation.
+    /// Append the warnings of a successful stage to this invocation's private companion. An empty companion
+    /// certifies silent stages. The caller admits it only after normal compilation and input validation.
     fn checked_warnings<T, E>(&self, check: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
         let Some(certificate) = self.0.as_ref().filter(|path| {
             path.extension()
@@ -107,7 +107,11 @@ impl RefusalReceipt {
         if result.is_ok() {
             let mut companion = certificate.as_os_str().to_os_string();
             companion.push(".warnings");
-            let _ = std::fs::write(companion, warnings);
+            let _ = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(companion)
+                .and_then(|mut file| std::io::Write::write_all(&mut file, warnings.as_bytes()));
         }
         result
     }

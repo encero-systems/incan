@@ -68,7 +68,7 @@ from unit_compiler import (
     run_compiler,
     write_unit,
 )
-from files import discard_file, read_bytes
+from files import discard_file
 from unit_freshness import Key, unit_key
 from unit_rust import obtain_library_unit, prepare_native
 from shared_link import carriers_present, development_link, library_witness, linkage_key
@@ -342,7 +342,7 @@ pub def obtain_executable(
     label = f"unit {crate_name(unit)} {unit.kind}"
     mut warnings = ""
     mut retained = [identity]
-    if unit.kind == "program" and key.compiler != "" and ordinary_compilation():
+    if key.compiler != "" and ordinary_compilation():
         warnings = warning_identity(key)?
         retained.append(warnings)
     register_root(store, unit.project_root, root_registration(unit), retained)?
@@ -412,11 +412,7 @@ def bake_executable(
     if key.compiler != "" and not executable_inputs_match(unit, toolchain, key, warnings != "")?:
         _ = staged.remove_tree()
         return Err("unit inputs changed while the native producer ran; no unit record was published")
-    mut prepared_warnings: Option[PreparedWarnings] = None
-    if warning_file.is_file():
-        warning_bytes = read_bytes(warning_file)?
-        io_result(warning_file.unlink())?
-        prepared_warnings = retain_checked_warnings(store, warnings, unit, warning_bytes, defer_publication)?
+    prepared_warnings = retain_checked_warnings(store, warnings, unit, warning_file, defer_publication)?
     # 5. A request may group the record with capture and selection while retaining the producer claim.
 
     reaches = reached(store, [loaf.dir for loaf in unit.loaves])?
