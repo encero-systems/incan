@@ -4,7 +4,7 @@ and of every evaluation that read a record a request changed or removed and that
 """
 
 from pub::incan_platform.store import Snapshot, Transaction, get, stage_delete
-from pub::incan_platform.store.codec import KIND_TOMBSTONE
+from pub::incan_platform.store.codec import KIND_TOMBSTONE, Write
 from pub::internal_models import CompiledBodyOutputs
 from pub::internal_models.checker_records import CHECKER_PROFILE
 from pub::internal_models.records import ReadWitness, RecordKey, encode_record_key
@@ -155,7 +155,7 @@ def retire_owners(
     if len(retired) == 0:
         return Ok(None)
     owners = Some(sorted([owner for owner in retired]))
-    written = set([write.key for write in transaction.writes if write.kind != KIND_TOMBSTONE])
+    written = set([write.as_ref().key for write in transaction.writes if write.as_ref().kind != KIND_TOMBSTONE])
     for family in OWNER_FAMILIES:
         lowering = family in ["lowering-demand", "plan-function"]
         if lowering_only and not lowering:
@@ -194,7 +194,7 @@ pub def retire_stale_readers(
     removed = removed_source_records(transaction, already_current)?
     if len(removed) > 0:
         inputs.extend(select_edit_readers(selected, removed, [CHECKER_PROFILE, LOWERING_PROFILE], false)?.direct)
-    written = set([write.key for write in transaction.writes if write.kind != KIND_TOMBSTONE])
+    written = set([write.as_ref().key for write in transaction.writes if write.as_ref().kind != KIND_TOMBSTONE])
     mut retired: set[str] = set()
     # The owners of stale readers, under their profile and origin.
     mut owners: Dict[str, list[str]] = {}
@@ -224,7 +224,8 @@ def removed_source_records(
 ) -> Result[list[RecordKey], str]:
     """The source records this request's transaction removes, as removing a name from a module does."""
     mut removed: list[RecordKey] = []
-    for write in transaction.writes:
+    for staged in transaction.writes:
+        let write: Borrowed[Write] = staged.as_ref()
         if write.kind != KIND_TOMBSTONE or write.key in already_current:
             continue
         fields = write.key.split("\t")
