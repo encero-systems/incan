@@ -696,9 +696,11 @@ pub def validate_seed_bridge(source: str, bridge: str, parents: list[str], paths
 def build_candidate_compiler(run: ReleaseRun, candidate: Candidate) -> Result[Candidate, str]:
     """Bootstrap through an authenticated bridge when needed, then build and select only the qualified compiler."""
     mut seed_builder = run.seed_oven.0
+    mut seed_driver_home = run.seed_home.0
     if run.options.seed_bridge != "":
         build_bridge_compiler(run, candidate)?
         seed_builder = ""
+        seed_driver_home = run.paths.home.0
     driver_started = Instant.now()
     driver_span = run.trace.begin("driver-build")?
     driver_result = relink(
@@ -712,6 +714,7 @@ def build_candidate_compiler(run: ReleaseRun, candidate: Candidate) -> Result[Ca
             log=run.paths.output.joinpath("driver-build.log"),
             trace_directory=run.paths.output.joinpath("trace").0,
             seed_builder=seed_builder,
+            seed_driver_home=seed_driver_home,
         ),
     )
     run.trace.finish(driver_span)?
@@ -744,6 +747,7 @@ def build_bridge_compiler(run: ReleaseRun, candidate: Candidate) -> Result[None,
             profile="release",
             log=run.paths.output.joinpath("bridge-driver-build.log"),
             seed_builder=run.seed_oven.0,
+            seed_driver_home=run.seed_home.0,
             readmit=true,
             standard=true,
             helper_home=run.paths.home.0,

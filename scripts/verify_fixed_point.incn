@@ -101,6 +101,7 @@ def rebuild_generation(context: NativeContext, evidence: Path, builder: Path, ge
             stdlib=context.stdlib,
             profile="release",
             log=evidence.joinpath(f"{generation}-driver.log"),
+            seed_driver_home=context.home.0,
         ),
     )?
     append_timing(context.timings, f"{generation}-driver", driver_started.elapsed().as_secs_f64())?
