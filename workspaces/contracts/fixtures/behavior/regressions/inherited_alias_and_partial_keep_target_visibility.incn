@@ -1,0 +1,23 @@
+# behavior: Inherited aliases and partials of a public method can be called from outside their class
+# expect-stdout:
+#   8
+#   17
+#   9
+
+class Parent:
+    pub value: int
+
+    pub def plus(self, extra: int) -> int:
+        return self.value + extra
+
+    add = alias plus
+    ten = partial plus(extra=10)
+
+class Child extends Parent:
+    pub tag: int
+
+def main() -> None:
+    child = Child(value=7, tag=1)
+    println(child.add(extra=1))
+    println(child.ten())
+    println(child.ten(extra=2))

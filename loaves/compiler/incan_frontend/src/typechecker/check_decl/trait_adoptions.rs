@@ -248,7 +248,7 @@ impl TypeChecker {
         }
         for param in &m.params {
             if let Some(name) = param.name() {
-                parts.push(format!("{name}: {}", param.ty));
+                parts.push(format!("{name}: {}", self.diagnostic_type(&param.ty)));
             }
         }
         let async_kw = if m.is_async { "async " } else { "" };
@@ -256,7 +256,7 @@ impl TypeChecker {
             "{async_kw}def {name}({params}) -> {ret}",
             name = method_name,
             params = parts.join(", "),
-            ret = m.return_type
+            ret = self.diagnostic_type(&m.return_type)
         )
     }
 
@@ -291,7 +291,11 @@ impl TypeChecker {
     /// Declaration conflicts compare the shared positional-count range and its parameter types. Defaults widen that
     /// range, a positional rest parameter leaves it unbounded, and method type parameters compare by declaration
     /// position rather than spelling. Parameter names and return types deliberately take no part.
-    pub(super) fn method_overload_shapes_conflict(&self, left: &MethodInfo, right: &MethodInfo) -> bool {
+    pub(in crate::typechecker) fn method_overload_shapes_conflict(
+        &self,
+        left: &MethodInfo,
+        right: &MethodInfo,
+    ) -> bool {
         if left.receiver != right.receiver || left.type_params.len() != right.type_params.len() {
             return false;
         }
@@ -472,11 +476,7 @@ impl TypeChecker {
             return Some((trait_info, Vec::new()));
         }
 
-        let resolved_args: Vec<ResolvedType> = bound
-            .type_args
-            .iter()
-            .map(|arg| self.resolve_type_checked(arg))
-            .collect();
+        let resolved_args = self.resolve_trait_application_arguments(trait_name, bound, adoption_span);
         if resolved_args.len() != trait_info.type_params.len() {
             self.errors.push(errors::trait_adoption_bound_arity_mismatch(
                 trait_name,

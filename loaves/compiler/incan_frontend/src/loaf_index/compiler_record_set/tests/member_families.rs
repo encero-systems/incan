@@ -48,7 +48,7 @@ fn catalog_exporting_an_enum() -> Result<LibraryManifest, Box<dyn std::error::Er
     let mut checker = crate::typechecker::TypeChecker::new();
     checker.set_current_package_identity(Some("prices".into()));
     checker
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
     let exports = crate::library_exports::collect_checked_public_exports(&program, &checker);
     let root = LibraryManifest::from_checked_exports("prices", "0.1.0", &exports);

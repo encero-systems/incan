@@ -315,6 +315,7 @@ impl TypeChecker {
     }
 
     /// Replay the declaration identities, alias targets and deferred layouts from the admitted install record.
+    /// A root trait's enclosing identity comes from the root export, whose public path omits the physical module.
     pub(super) fn register_recorded_declarations(
         &mut self,
         library: &str,
@@ -336,7 +337,13 @@ impl TypeChecker {
                 if !self.public_library_type_identities.contains_key(&key) {
                     let mut source_path = module.module_path.clone();
                     source_path.push(declared.name.clone());
-                    let canonical = declared.canonical.as_ref().and_then(CanonicalIdentityExport::hydrate);
+                    let canonical = if is_package_root_module(&module.module_path)
+                        && declared.kind == InstallDeclarationKind::Trait
+                    {
+                        record.identity_graph.canonical_for_public_name(&declared.name)
+                    } else {
+                        declared.canonical.as_ref().and_then(CanonicalIdentityExport::hydrate)
+                    };
                     let declaration_path = canonical
                         .as_ref()
                         .and_then(|canonical| record.identity_graph.declaration_source_path(canonical));

@@ -1,0 +1,11 @@
+pub class Parent:
+    pub value: int
+
+    def twice(self) -> int:
+        return self.value * 2
+
+    pub property reported -> int:
+        return self.twice()
+
+    pub def read(self) -> int:
+        return self.reported

@@ -15,12 +15,17 @@ pub struct DeclarationArtifacts {
     pub ownership_contracts: BTreeMap<CanonicalSymbolId, crate::ownership_metadata::CheckedOwnershipContract>,
     /// Checked source-signature identities published before body checks or native representation selection.
     pub source_identities: BTreeMap<CanonicalSymbolId, incan_semantics_core::stable_identity::StableDeclarationId>,
+    /// The trait instantiations each source method implements, as checking paired it with the methods of the traits
+    /// its type adopts by RFC 025's rule. Recorded with the source identities, before any body is checked.
+    pub implemented_traits: BTreeMap<CanonicalSymbolId, Vec<incan_semantics_core::body_ir::ImplementedTrait>>,
     /// Body IR-only canonical trait adoptions, retaining marker protocols and ordered checked arguments.
     /// Legacy conformance, derive selection, and method tables never consume this snapshot.
     pub body_ir_trait_adoptions: HashMap<String, Vec<BodyIrCheckedTraitAdoption>>,
     /// Rust trait method slots a class fills with its own methods. The native compiler checks each implementation.
     pub native_trait_implementations: Vec<incan_semantics_core::body_ir::TraitImplementation>,
-    /// Body IR-only checked local inheritance and ordered ancestor field identities; legacy class layouts stay intact.
+    /// Authored bodies that fill implicit standard slots. This authorizes dispatch through the source body.
+    pub authored_standard_implementations: Vec<incan_semantics_core::body_ir::TraitImplementation>,
+    /// Checked inheritance and ordered ancestor field identities used by native lowering.
     pub body_ir_class_inheritance: HashMap<String, BodyIrClassInheritance>,
     /// Body IR-only source trait slots adopted by checked derive bundles, keyed by the adopting declaration.
     pub body_ir_derived_methods: HashMap<String, Vec<BodyIrDerivedMethod>>,
@@ -72,10 +77,14 @@ pub struct DeclarationArtifacts {
     /// not have consumer-side AST declarations, so lowering must consume this checked layout instead of rediscovering
     /// inherited fields from syntax.
     pub class_layouts: HashMap<String, ClassLayoutInfo>,
-    /// Compiler-checked construction semantics for local newtypes.
+    /// Compiler-checked construction semantics for every newtype the module declares or reaches, keyed by the
+    /// declaration's canonical identity.
     ///
-    /// Lowering consumes this snapshot instead of rediscovering newtypes from tuple-struct shape or raw decorators.
-    pub newtype_construction: HashMap<String, NewtypeConstructionInfo>,
+    /// A construction reads its facts by the identity its checked call resolved, whether the program names the
+    /// newtype by an imported name, a local name or through its module path (#3852), so a same-named declaration
+    /// elsewhere can never answer. Lowering consumes this snapshot instead of rediscovering newtypes from
+    /// tuple-struct shape or raw decorators.
+    pub newtype_construction: BTreeMap<CanonicalSymbolId, NewtypeConstructionInfo>,
     /// Module-local function declarations keyed by source name after annotation resolution.
     ///
     /// Lowering consumes this instead of re-lowering raw AST annotations so aliases such as `type Expr = Union[...]`
@@ -225,10 +234,10 @@ pub struct BodyIrDecoratorStaticReceiver {
     pub ty: ResolvedType,
 }
 
-/// Checked local inheritance facts for direct execution, without changing the legacy class or symbol tables.
+/// Checked inheritance facts authorizing receiver dispatch and constructor layout in the native unit.
 #[derive(Debug, Clone)]
 pub struct BodyIrClassInheritance {
-    /// Canonical parent edge and nearest inherited source-method implementations.
+    /// Canonical parent edge and nearest inherited receiver-member implementations.
     pub inheritance: incan_semantics_core::body_ir::ClassInheritance,
     /// Parent-first physical field identities, preserving each field's declaring class.
     pub field_identities: Vec<CanonicalSymbolId>,

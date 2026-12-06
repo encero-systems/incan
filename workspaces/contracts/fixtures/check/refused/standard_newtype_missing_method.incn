@@ -1,0 +1,9 @@
+# behavior: a standard library newtype refuses a method its declaration does not expose (#3840)
+# expect-diagnostic: INCAN-T0001
+
+from std.fs import Path
+
+
+def main() -> None:
+    println(Path("a/b.txt").name())
+    Path("a/b.txt").missing()

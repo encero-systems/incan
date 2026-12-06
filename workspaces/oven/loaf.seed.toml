@@ -10,6 +10,7 @@ incan_loaf_names = { loaf = "incan_loaf_names", path = "../../loaves/kernel/inca
 incan_semantics_core = { loaf = "incan_semantics_core", path = "../../loaves/kernel/incan_semantics_core" }
 toml = { loaf = "crates-io/toml", version = "0.9", default-features = true }
 incan_platform = { path = "../../loaves/platform" }
+incan_registry_contract = { path = "../../loaves/toolchain/incan_registry_contract" }
 incan_worker_host = { path = "../../loaves/compiler/incan_worker_host" }
 internal_models = { path = "../../loaves/compiler/internal_models" }
 internal_models_bindings = { path = "../../loaves/compiler/internal_models_bindings" }

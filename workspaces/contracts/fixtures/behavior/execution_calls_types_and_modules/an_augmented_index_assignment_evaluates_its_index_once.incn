@@ -1,0 +1,27 @@
+# behavior: an augmented index assignment evaluates its target and index once, then the value (#3886)
+# expect-stdout:
+#   index
+#   value
+#   11
+
+
+def note(label: str, value: int) -> int:
+    """
+    Print `label` and return `value`.
+
+    Args:
+        label: The text to print.
+        value: The value to return.
+
+    Returns:
+        The value.
+    """
+    println(label)
+    return value
+
+
+def main() -> None:
+    """Add to an element selected by a computed index."""
+    mut values = [1, 2]
+    values[note("index", 0)] += note("value", 10)
+    println(values[0])

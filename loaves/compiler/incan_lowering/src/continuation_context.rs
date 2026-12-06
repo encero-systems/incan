@@ -38,7 +38,8 @@ pub fn refresh_entry_context(context: &mut BodyIrModule, entry: &BodyIrModule) -
     callables_changed
 }
 
-/// Select changed modules and their entry, preserving the entry's invocation-only contracts in the reduced slice.
+/// Select changed modules and their entry. An already checked entry contributes only its invocation contracts, so
+/// planning a runtime delta cannot revalidate or specialize one of its classes without the retained ancestors.
 pub fn continuation_inputs(
     source_context: &BodyIrModule,
     context: &BodyIrModule,
@@ -49,11 +50,14 @@ pub fn continuation_inputs(
     if entry >= modules.len() {
         return Err("invalid Body IR continuation entry".into());
     }
-    let changed = modules.iter().any(|row| {
-        let owner = row.module.module_id.path();
-        !owners.iter().any(|known| known == owner) || adds_checked_facts(source_context, context, row.module)
-    });
-    if !changed {
+    let changed: Vec<_> = modules
+        .iter()
+        .map(|row| {
+            let owner = row.module.module_id.path();
+            !owners.iter().any(|known| known == owner) || adds_checked_facts(source_context, context, row.module)
+        })
+        .collect();
+    if !changed.iter().any(|changed| *changed) {
         return Ok(ContinuationInputs {
             modules: Arc::new(Vec::new()),
             sources: Vec::new(),
@@ -65,19 +69,22 @@ pub fn continuation_inputs(
     let mut addition_sources = Vec::new();
     let mut addition_files = Vec::new();
     let mut addition_entry = 0;
-    for (position, row) in modules.iter().enumerate() {
+    for (position, (row, changed)) in modules.iter().zip(changed).enumerate() {
         let module = row.module;
-        let owner = module.module_id.path();
-        if position != entry
-            && owners.iter().any(|known| known == owner)
-            && !adds_checked_facts(source_context, context, module)
-        {
+        if position != entry && !changed {
             continue;
         }
         if position == entry {
             addition_entry = additions.len();
         }
-        additions.push(module.clone());
+        let selected = if changed {
+            module.clone()
+        } else {
+            let mut selected = BodyIrModule::declarations_only(module.module_id.path().to_owned());
+            refresh_entry_context(&mut selected, module);
+            selected
+        };
+        additions.push(selected);
         addition_sources.push(row.source.to_owned());
         addition_files.push(row.file.to_owned());
     }
@@ -87,6 +94,44 @@ pub fn continuation_inputs(
         files: addition_files,
         entry: addition_entry,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BodyIrModule, RuntimeModule, continuation_inputs};
+    use incan_semantics_core::body_ir::StringConversionContract;
+
+    /// Adding a runtime module keeps the entry's invocation facts and uses its already checked executable bodies.
+    #[test]
+    fn runtime_delta_retains_the_checked_entry_body() -> Result<(), String> {
+        let mut entry = BodyIrModule::declarations_only("main".into());
+        entry.bodies.push(crate::tests::bodies::empty_body("main"));
+        entry.string_conversion_contract = StringConversionContract::Inactive;
+        let runtime = BodyIrModule::declarations_only("late".into());
+        let inputs = [
+            RuntimeModule {
+                module: &runtime,
+                source: "",
+                file: "late.incn",
+            },
+            RuntimeModule {
+                module: &entry,
+                source: "def main() -> None: pass",
+                file: "main.incn",
+            },
+        ];
+        let selected = continuation_inputs(&entry, &entry, &["main".into()], &inputs, 1)?;
+        assert_eq!(selected.modules.len(), 2);
+        assert_eq!(selected.entry, 1);
+        assert_eq!(selected.modules[0].module_id, runtime.module_id);
+        assert_eq!(selected.modules[1].module_id, entry.module_id);
+        assert!(selected.modules[1].bodies.is_empty());
+        assert_eq!(
+            selected.modules[1].string_conversion_contract,
+            entry.string_conversion_contract
+        );
+        Ok(())
+    }
 }
 
 /// Extend the retained source and execution contexts from the refreshed module graph.

@@ -18,6 +18,7 @@ use crate::symbols::ResolvedType;
 pub(super) struct BoundCarrier {
     pub(super) payload: usize,
     pub(super) loop_depth: usize,
+    pub(super) stores_reference: bool,
 }
 
 /// The carrier bookkeeping at a branch point: the locals still holding a carried call, each with its alias, and the
@@ -146,9 +147,14 @@ impl Builder<'_> {
             let (evaluated, path) = self.evaluate_view_call(scrutinee, relation, incoming)?;
             aggregate = Some((path, payload));
             (evaluated, None)
-        } else if let Some((identity, payload)) = self.bound_carrier(scrutinee) {
+        } else if let Some((identity, carrier)) = self.bound_carrier(scrutinee) {
             let (evaluated, path) = self.take_bound_view(scrutinee, identity, incoming)?;
-            (evaluated, Some((path, payload)))
+            if carrier.stores_reference {
+                aggregate = Some((path, carrier.payload));
+                (evaluated, None)
+            } else {
+                (evaluated, Some((path, carrier.payload)))
+            }
         } else if self.is_taken_carrier(scrutinee) {
             return Err(super::taken_carrier(scrutinee.span));
         } else if let Some(relation) = self.native_result_relation(scrutinee)?
@@ -167,43 +173,36 @@ impl Builder<'_> {
         let mut ends = Vec::new();
         for arm in arms {
             self.restore_carrier_state(&entry);
+            let mut arm_input = remaining.clone();
             let binding = view.as_ref().and_then(|(path, payload)| {
                 super::super::builtins::carried_view_binding(&arm.node.pattern, *payload).map(|binding| (path, binding))
             });
             match binding {
                 Some((path, (name, span))) => self.view_arm_binding(name, span, path)?,
                 None => {
-                    self.arm_binding(
+                    let independent = view.is_none() && aggregate.is_none() && native.is_none();
+                    arm_input = self.arm_binding(
                         &arm.node.pattern,
-                        view.is_none() && aggregate.is_none() && native.is_none(),
+                        independent,
+                        independent && !self.loops.is_empty(),
+                        arm_input,
                     )?;
-                    if let Some((path, payload)) = &aggregate
-                        && let Some((name, span)) =
-                            super::super::builtins::carried_view_binding(&arm.node.pattern, *payload)
-                    {
-                        let loan = path.through.ok_or(Unavailable {
-                            span,
-                            reason: "aggregate match payload has no retained source loan".into(),
-                        })?;
-                        self.native_arm_binding(name, span, &[loan])?;
-                    }
-                    if let Some((loans, payload)) = &native
-                        && let Some((name, span)) =
-                            super::super::builtins::carried_view_binding(&arm.node.pattern, *payload)
-                    {
-                        self.native_arm_binding(name, span, loans)?;
-                    }
+                    self.bind_match_payload_references(
+                        &arm.node.pattern,
+                        aggregate.as_ref(),
+                        native.as_ref().map(|(loans, payload)| (loans.as_slice(), *payload)),
+                    )?;
                 }
             }
             if let Some(payload) = assignment_payload {
                 self.constrained.insert(Root::Binding(payload.clone()));
             }
             let arm_input = if let Some(guard) = &arm.node.guard {
-                let guarded = self.expression(guard, remaining, false)?;
+                let guarded = self.expression(guard, arm_input, false)?;
                 remaining = guarded.clone();
                 guarded
             } else {
-                remaining.clone()
+                arm_input
             };
             let continuing = match &arm.node.body {
                 MatchBody::Expr(value) => self.expression(
@@ -230,6 +229,30 @@ impl Builder<'_> {
         }
         self.join_carrier_states(&entry, &ends);
         Ok(outgoing)
+    }
+
+    /// Bind physical reference payloads to their checked source loans while the corresponding arm is active.
+    fn bind_match_payload_references(
+        &mut self,
+        pattern: &Spanned<Pattern>,
+        aggregate: Option<&(Path, usize)>,
+        native: Option<(&[super::LoanId], usize)>,
+    ) -> Result<(), Unavailable> {
+        if let Some((path, payload)) = aggregate
+            && let Some((name, span)) = super::super::builtins::carried_view_binding(pattern, *payload)
+        {
+            let loan = path.through.ok_or(Unavailable {
+                span,
+                reason: "aggregate match payload has no retained source loan".into(),
+            })?;
+            self.native_arm_binding(name, span, &[loan])?;
+        }
+        if let Some((loans, payload)) = native
+            && let Some((name, span)) = super::super::builtins::carried_view_binding(pattern, payload)
+        {
+            self.native_arm_binding(name, span, loans)?;
+        }
+        Ok(())
     }
 
     /// A carried view's body returns the variant holding the view (`Ok` or `Some`, or `Err` for a view carried in the
@@ -509,13 +532,13 @@ impl Builder<'_> {
     }
 
     /// The identity of a local still holding a carried view, through parentheses, with the payload carrying it.
-    pub(super) fn bound_carrier(&self, expression: &Spanned<Expr>) -> Option<(CanonicalSymbolId, usize)> {
+    pub(super) fn bound_carrier(&self, expression: &Spanned<Expr>) -> Option<(CanonicalSymbolId, BoundCarrier)> {
         match &expression.node {
             Expr::Paren(inner) => self.bound_carrier(inner),
             Expr::Ident(_) => {
                 let identity = self.checker.type_info.resolved_identity(expression.span)?;
                 let carrier = self.carriers.get(identity)?;
-                Some((identity.clone(), carrier.payload))
+                Some((identity.clone(), *carrier))
             }
             _ => None,
         }
@@ -689,13 +712,19 @@ impl Builder<'_> {
     /// grants no authority. Binding identities and permissions still come from pattern checking. Carrier views
     /// retain their separate alias/dependency path and flat payload patterns until nested dependency projection is
     /// available; unsupported patterns never receive guessed access facts.
-    fn arm_binding(&mut self, pattern: &Spanned<Pattern>, independent: bool) -> Result<(), Unavailable> {
+    fn arm_binding(
+        &mut self,
+        pattern: &Spanned<Pattern>,
+        independent: bool,
+        fresh: bool,
+        mut incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
         let unsupported = || Unavailable {
             span: pattern.span,
             reason: "match pattern needs checked binding access".into(),
         };
         match &pattern.node {
-            Pattern::Wildcard | Pattern::Literal(_) => Ok(()),
+            Pattern::Wildcard | Pattern::Literal(_) => Ok(incoming),
             Pattern::Binding(name) | Pattern::MutBinding(name) if independent => {
                 let identity = self
                     .checker
@@ -706,14 +735,30 @@ impl Builder<'_> {
                         span: pattern.span,
                         reason: "missing checked match binding".into(),
                     })?;
-                self.root(&identity, pattern.span).map(|_| ())
+                let place = self.root(&identity, pattern.span)?;
+                if fresh {
+                    // Entering this arm again initializes a new payload. The pattern write, like a for-loop
+                    // binding, is independent of whether the source allows assigning to the name later.
+                    let permission = self.graph.permissions.get_mut(&place.root).ok_or_else(unsupported)?;
+                    permission.writable = true;
+                    incoming = self.event(
+                        incoming,
+                        super::Event::Access {
+                            place,
+                            access: super::Access::Replace,
+                            through: None,
+                        },
+                        pattern.span,
+                    );
+                }
+                Ok(incoming)
             }
-            Pattern::Group(inner) if independent => self.arm_binding(inner, true),
+            Pattern::Group(inner) if independent => self.arm_binding(inner, true, fresh, incoming),
             Pattern::Tuple(elements) if independent => {
                 for element in elements {
-                    self.arm_binding(element, true)?;
+                    incoming = self.arm_binding(element, true, fresh, incoming)?;
                 }
-                Ok(())
+                Ok(incoming)
             }
             Pattern::Constructor(name, arguments) => {
                 let checked_variant = self
@@ -726,7 +771,7 @@ impl Builder<'_> {
                 }
                 if !checked_variant {
                     match constructors::from_str(&name.node) {
-                        Some(ConstructorId::None) if arguments.is_empty() => return Ok(()),
+                        Some(ConstructorId::None) if arguments.is_empty() => return Ok(incoming),
                         Some(ConstructorId::Ok | ConstructorId::Err | ConstructorId::Some) if arguments.len() == 1 => {}
                         _ => return Err(unsupported()),
                     }
@@ -743,9 +788,9 @@ impl Builder<'_> {
                     {
                         return Err(unsupported());
                     }
-                    self.arm_binding(payload, true)?;
+                    incoming = self.arm_binding(payload, true, fresh, incoming)?;
                 }
-                Ok(())
+                Ok(incoming)
             }
             _ => Err(unsupported()),
         }

@@ -1,0 +1,10 @@
+# behavior: A computed property on a generic model from another Loaf returns the receiver's concrete item type (#4020)
+# expect-stdout:
+#   7
+
+from pub::boxes import Box
+
+
+def main() -> None:
+    """Read the computed value from an imported generic receiver."""
+    println(Box[int](item=7).value)

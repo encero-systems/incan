@@ -1,9 +1,9 @@
 //! Const calls, newtype constants, model constructors and literals.
 
 use super::{
-    CallArg, CompileError, ConstEvalResult, ConstKind, ConstValue, Expr, IntLiteral, Literal, PartialPresetRef,
-    PartialProjectionTargetKind, ResolvedType, Span, Spanned, TypeChecker, TypeInfo, errors, frozen_bytes_ty,
-    frozen_str_ty, merge_named_partial_args, unsigned_int_literal_fits_numeric_target,
+    Arc, BTreeMap, BakedConst, CallArg, CompileError, ConstEvalResult, ConstKind, ConstValue, Expr, IntLiteral,
+    Literal, PartialPresetRef, PartialProjectionTargetKind, ResolvedType, Span, Spanned, TypeChecker, TypeInfo, errors,
+    frozen_bytes_ty, frozen_str_ty, merge_named_partial_args, unsigned_int_literal_fits_numeric_target,
 };
 
 impl TypeChecker {
@@ -58,7 +58,11 @@ impl TypeChecker {
         };
         if !unsigned_int_literal_fits_numeric_target(literal, target) {
             self.errors.push(CompileError::type_error(
-                format!("Integer literal {} does not fit in {}", literal.repr, underlying),
+                format!(
+                    "Integer literal {} does not fit in {}",
+                    literal.repr,
+                    self.diagnostic_type(&underlying)
+                ),
                 arg.span,
             ));
             return None;
@@ -70,6 +74,9 @@ impl TypeChecker {
             ty: ResolvedType::Named(expected_name.clone()),
             kind: ConstKind::RustNative,
             value: None,
+            baked: self
+                .named_type_reference_identity(name)
+                .map(|owner| Arc::new(BakedConst::Newtype(owner, literal.magnitude))),
         })
     }
 
@@ -162,6 +169,7 @@ impl TypeChecker {
                 ty: ResolvedType::Named(type_name.to_string()),
                 kind: ConstKind::RustNative,
                 value: None,
+                baked: None,
             });
         }
 
@@ -171,6 +179,7 @@ impl TypeChecker {
         };
 
         let mut provided = std::collections::HashSet::new();
+        let mut baked = Some(BTreeMap::new());
         let mut result_kind = ConstKind::RustNative;
         let mut had_error = false;
 
@@ -201,7 +210,7 @@ impl TypeChecker {
                 continue;
             }
 
-            let Some(field_result) = self.eval_const_expr(value, Some(&field_info.ty), stack, decl_span) else {
+            let Some(mut field_result) = self.eval_const_expr(value, Some(&field_info.ty), stack, decl_span) else {
                 had_error = true;
                 continue;
             };
@@ -210,22 +219,26 @@ impl TypeChecker {
             }
 
             if field_result.ty != field_info.ty {
-                match self.const_numeric_value_checked_against_numeric_expected(
-                    &field_result,
-                    &field_info.ty,
-                    value.span,
-                ) {
+                match self.const_numeric_value_checked_against_numeric_expected(&field_result, &field_info.ty, value) {
                     Some(true) => {}
                     Some(false) => had_error = true,
+                    None if self.types_compatible(&field_result.ty, &field_info.ty) => {}
                     None => {
                         self.errors.push(errors::field_type_mismatch(
                             &field_name.node,
-                            &field_info.ty.to_string(),
-                            &field_result.ty.to_string(),
+                            &self.diagnostic_type(&field_info.ty),
+                            &self.diagnostic_type(&field_result.ty),
                             field_name.span,
                         ));
                         had_error = true;
                     }
+                }
+            }
+            if let Some(fields) = &mut baked {
+                if let Some(field_value) = field_result.take_baked() {
+                    fields.insert(canonical_name, field_value);
+                } else {
+                    baked = None;
                 }
             }
         }
@@ -258,6 +271,10 @@ impl TypeChecker {
             ty: ResolvedType::Named(type_name.to_string()),
             kind: result_kind,
             value: None,
+            baked: self
+                .named_type_reference_identity(type_name)
+                .zip(baked)
+                .map(|(owner, fields)| Arc::new(BakedConst::Model(owner, fields))),
         })
     }
 
@@ -277,36 +294,37 @@ impl TypeChecker {
             })
     }
 
-    /// Retain an integer literal only when its exact signed magnitude fits the default constant carrier. An
-    /// unretained value keeps its declared numeric carrier and proceeds through ordinary expected-type checking,
-    /// which validates the full magnitude instead of publishing a saturated integer to Body IR.
+    /// Validate the literal's suffix before storing its value. The evaluator's signed 64-bit payload is independent
+    /// of the source type, and wide literals keep their exact magnitude for aggregate storage.
     pub(super) fn eval_const_integer_literal(
+        &mut self,
         literal: &IntLiteral,
         negative: bool,
         expected: Option<&ResolvedType>,
-    ) -> ConstEvalResult {
+        span: Span,
+    ) -> Option<ConstEvalResult> {
+        let errors = self.errors.len();
         let value = literal
             .signed_value(negative)
             .and_then(|value| i64::try_from(value).ok())
             .map(ConstValue::Int);
-        let ty = if value.is_some() {
-            ResolvedType::Int
-        } else {
-            literal
-                .suffix
-                .map(ResolvedType::from_numeric_id)
-                .or_else(|| {
-                    expected
-                        .filter(|ty| super::numeric_type_id_for_compat(ty).is_some())
-                        .cloned()
-                })
-                .unwrap_or(ResolvedType::Int)
+        let ty = match literal.suffix {
+            Some(_) => self.check_suffixed_int_literal(literal, negative, span),
+            None if value.is_some() => ResolvedType::Int,
+            None => expected
+                .filter(|ty| super::numeric_type_id_for_compat(ty).is_some())
+                .cloned()
+                .unwrap_or(ResolvedType::Int),
         };
-        ConstEvalResult {
+        let baked = value
+            .is_none()
+            .then(|| Arc::new(BakedConst::WideInteger(literal.magnitude, negative)));
+        (self.errors.len() == errors).then_some(ConstEvalResult {
             ty,
             kind: ConstKind::RustNative,
             value,
-        }
+            baked,
+        })
     }
 
     /// Evaluate a literal in a const context, optionally checking it against an expected type.
@@ -315,34 +333,47 @@ impl TypeChecker {
         lit: &Literal,
         expected: Option<&ResolvedType>,
         span: Span,
-        _decl_span: Span,
-    ) -> ConstEvalResult {
-        match lit {
-            Literal::Int(il) => Self::eval_const_integer_literal(il, false, expected),
-            Literal::Float(f) => ConstEvalResult {
-                ty: ResolvedType::Float,
-                kind: ConstKind::RustNative,
-                value: Some(ConstValue::Float(f.value)),
-            },
+    ) -> Option<ConstEvalResult> {
+        let errors = self.errors.len();
+        let result = match lit {
+            Literal::Int(il) => return self.eval_const_integer_literal(il, false, expected, span),
+            Literal::Float(f) => {
+                let ty = self.check_suffixed_float_literal(f, span);
+                let value = if ty == ResolvedType::Numeric(incan_lang::lang::types::numerics::NumericTypeId::F32) {
+                    f64::from(f.value as f32)
+                } else {
+                    f.value
+                };
+                ConstEvalResult {
+                    ty,
+                    kind: ConstKind::RustNative,
+                    value: Some(ConstValue::Float(value)),
+                    baked: None,
+                }
+            }
             Literal::Decimal(_) => ConstEvalResult {
                 ty: ResolvedType::Unknown,
                 kind: ConstKind::RustNative,
                 value: None,
+                baked: None,
             },
             Literal::Bool(b) => ConstEvalResult {
                 ty: ResolvedType::Bool,
                 kind: ConstKind::RustNative,
                 value: Some(ConstValue::Bool(*b)),
+                baked: None,
             },
             Literal::String(s) => ConstEvalResult {
                 ty: frozen_str_ty(),
                 kind: ConstKind::Frozen,
                 value: Some(ConstValue::FrozenStr(s.clone())),
+                baked: None,
             },
             Literal::Bytes(b) => ConstEvalResult {
                 ty: frozen_bytes_ty(),
                 kind: ConstKind::Frozen,
                 value: Some(ConstValue::FrozenBytes(b.clone())),
+                baked: None,
             },
             Literal::None => {
                 // None is ambiguous without annotation.
@@ -354,8 +385,10 @@ impl TypeChecker {
                     ty,
                     kind: ConstKind::RustNative,
                     value: None,
+                    baked: Some(Arc::new(BakedConst::None)),
                 }
             }
-        }
+        };
+        (self.errors.len() == errors).then_some(result)
     }
 }

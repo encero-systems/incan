@@ -143,7 +143,7 @@ fn validate_declarations_and_bodies(module: &BodyIrModule, modules: &[BodyIrModu
         }
     }
     for declaration in &module.nominal_declarations {
-        if !module.is_well_formed_nominal_declaration(declaration) {
+        if !module.is_well_formed_nominal_declaration_in_project(declaration, modules) {
             return Err(format!(
                 "invalid Body IR nominal declaration identity {} in {}",
                 declaration.name,
@@ -162,7 +162,7 @@ fn validate_declarations_and_bodies(module: &BodyIrModule, modules: &[BodyIrModu
         }
     }
     for body in &module.bodies {
-        if !module.body_has_canonical_direct_call_id(body) {
+        if !module.body_has_canonical_direct_call_id_in_project(body, modules) {
             return Err(format!(
                 "unsupported Body IR body identity {}::{}",
                 module.module_id.path(),
@@ -190,6 +190,8 @@ pub struct UnitInputs<'a> {
     /// Producer-owned native exports chosen before lowering the Loaf.
     pub linked_static_exports: &'a BTreeMap<CanonicalSymbolId, LinkedStaticAccessors>,
     pub recorded_layouts: &'a Arc<crate::RecordedLayouts>,
+    /// Producer diagnostic facts stay outside reusable native products.
+    pub dependency_diagnostics: &'a Arc<incan_semantics_core::executable_representation::ExecutableDiagnosticFacts>,
 }
 
 /// Lower one checked unit by kind; test entries come from session collection, never from naming heuristics here.
@@ -198,10 +200,10 @@ pub fn unit_plan(
     inputs: &UnitInputs<'_>,
     published: &mut Vec<NativeUnionDeclaration>,
     admissions: &mut PlanAdmissions,
-) -> Result<UnitPlanning, String> {
+) -> Result<UnitPlanning, crate::LoweringError> {
     let kind = inputs.kind;
     if kind != "program" && kind != "library" && kind != "test" {
-        return Err(format!("unsupported unit kind {kind}"));
+        return Err(format!("unsupported unit kind {kind}").into());
     }
     let mut scalar_index: BTreeMap<CompilerNodeId, String> = BTreeMap::new();
     for (identity, witness) in inputs.scalar_bodies {
@@ -241,6 +243,7 @@ pub fn program_context(
         observe_work: std::env::var_os("INCAN_NATIVE_TIMING").is_some(),
         described: Arc::default(),
         recorded: Arc::default(),
+        dependency_diagnostics: Arc::default(),
     })
 }
 
@@ -261,7 +264,7 @@ fn lowered_plan(
     scalar_bodies: BTreeMap<CompilerNodeId, String>,
     published: &mut Vec<NativeUnionDeclaration>,
     admissions: &mut PlanAdmissions,
-) -> Result<UnitPlanning, String> {
+) -> Result<UnitPlanning, crate::LoweringError> {
     let trace = traced("INCAN_TRACE_LOWERING");
     let sources = inputs.sources;
     let files = inputs.files;
@@ -282,6 +285,7 @@ fn lowered_plan(
         mut inventories,
         mut program,
     } = prepared_lowering(modules, inputs, trace)?;
+    program.dependency_diagnostics = Arc::clone(inputs.dependency_diagnostics);
     let mut emitted_frames = no_emitted_frames();
     // 2. Lower ordinary frames and static initializers exactly once.
     let instance_products = instance_transport(
@@ -496,6 +500,10 @@ fn checked_entry(modules: &[BodyIrModule], entry: i64) -> Result<usize, String> 
 
 include!("runtime_continuation.rs");
 
+#[cfg(test)]
+#[path = "tests/retry_snapshots.rs"]
+mod retry_snapshots;
+
 /// Rebase ordinary-frame body positions after resolved dependency modules enter before authored modules.
 fn rebase_emitted_frames(context: &BodyIrModule, previous: &EmittedFrames) -> EmittedFrames {
     let mut emitted = no_emitted_frames();
@@ -540,7 +548,7 @@ fn finish_unit_plan(
     linked_static_exports: &BTreeMap<CanonicalSymbolId, LinkedStaticAccessors>,
     published: &mut Vec<NativeUnionDeclaration>,
     trace: bool,
-) -> Result<UnitPlanning, String> {
+) -> Result<UnitPlanning, crate::LoweringError> {
     let original_nominal_count = finishing.context.nominal_declarations.len();
     trace_lowering(trace, "generic instances");
     let (finishing, instance_cells) = match finishing.lower_generic_instances(original_nominal_count)? {
@@ -631,7 +639,8 @@ impl Finishing {
     fn lower_generic_instances(
         mut self,
         original_nominal_count: usize,
-    ) -> Result<Result<(Self, Vec<StaticCell>), (UnitContinuation, Vec<RuntimeRequirement>)>, String> {
+    ) -> Result<Result<(Self, Vec<StaticCell>), (UnitContinuation, Vec<RuntimeRequirement>)>, crate::LoweringError>
+    {
         let snapshot = RetrySnapshot::take(&self.inventories, &self.intrinsics);
         let mut instance_cells: Vec<StaticCell> = Vec::new();
         let mut instances = std::mem::take(&mut self.inventories.instances);
@@ -738,6 +747,8 @@ struct RetrySnapshot {
     future_callees: Vec<(usize, Callee)>,
     externals: Vec<ExternalFunction>,
     instances: Vec<Instance>,
+    #[cfg(test)]
+    held: retry_snapshots::HeldSnapshot,
 }
 
 impl RetrySnapshot {
@@ -755,6 +766,8 @@ impl RetrySnapshot {
                 .collect(),
             externals: inventories.externals.clone(),
             instances: inventories.instances.clone(),
+            #[cfg(test)]
+            held: retry_snapshots::HeldSnapshot::take(),
         }
     }
 

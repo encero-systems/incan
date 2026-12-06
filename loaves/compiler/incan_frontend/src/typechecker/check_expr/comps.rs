@@ -207,6 +207,7 @@ impl TypeChecker {
         self.enter_mut_param_closure();
         let return_ty = self.check_expr(body);
         self.exit_mut_param_closure();
+        self.retain_checked_bracket_captures(params, body, span);
         // A side the body's `Ok(...)` or `Err(...)` leaves open is built with a type all the same (#1561).
         let return_ty = self.settle_open_closure_result_side(body, return_ty, None);
         self.current_return_error_type = prev_return_error_type;
@@ -270,7 +271,13 @@ impl TypeChecker {
             .iter()
             .zip(expected_params.iter())
             .map(|(param, expected)| {
-                let ty = expected.ty.clone();
+                let ty = match self.function_input_mode(&expected.ty) {
+                    Some((incan_semantics_core::IncanInputAccess::Shared, value)) => {
+                        ResolvedType::Ref(Box::new(value.clone()))
+                    }
+                    Some((_, value)) => value.clone(),
+                    None => expected.ty.clone(),
+                };
                 self.validate_protected_builtin_binding(&param.node.name, param.span);
                 self.symbols.define_with_target_kind(
                     Symbol {
@@ -287,18 +294,26 @@ impl TypeChecker {
                 );
                 self.record_write_target_identity(param.span, &param.node.name);
                 // The closure takes each argument the way the expected shape passes it, `mut` marker included.
-                CallableParam::named(param.node.name.clone(), ty, param.node.kind).with_mut(expected.is_mut)
+                CallableParam::named(param.node.name.clone(), expected.ty.clone(), param.node.kind)
+                    .with_mut(expected.is_mut)
             })
             .collect();
 
         self.enter_mut_param_closure();
         let return_ty = self.check_expr_with_expected(body, Some(expected_ret));
+        if expected_params.iter().any(|slot| {
+            self.function_input_mode(&slot.ty)
+                .is_some_and(|(access, _)| access == incan_semantics_core::IncanInputAccess::Shared)
+        }) {
+            self.record_value_destination_if_compatible(body.span, &return_ty, expected_ret);
+        }
         let executable_return = self.body_ir_checked_value_type(body.span).unwrap_or(&return_ty).clone();
         self.exit_mut_param_closure();
+        self.retain_checked_bracket_captures(params, body, span);
         if !matches!(return_ty, ResolvedType::Unknown) && !self.types_compatible(&return_ty, expected_ret) {
             self.errors.push(errors::type_mismatch(
-                &expected_ret.to_string(),
-                &return_ty.to_string(),
+                &self.diagnostic_type(&expected_ret),
+                &self.diagnostic_type(&return_ty),
                 body.span,
             ));
         }

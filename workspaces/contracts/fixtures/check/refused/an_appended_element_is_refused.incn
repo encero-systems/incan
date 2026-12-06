@@ -1,0 +1,11 @@
+# behavior: list.append of an element copies it out of the list the body keeps, so a type without Clone is refused (#3894)
+# expect-diagnostic: INCAN-T0001
+
+trait Source[T]:
+    def __next__(mut self) -> Option[T]: ...
+
+    def from_element(mut self) -> list[Option[T]]:
+        mut polls: list[Option[T]] = []
+        listed = [self.__next__()]
+        polls.append(listed[0])
+        return polls

@@ -233,6 +233,7 @@ fn body_ir_module_snapshot_wraps_bodies() {
         trait_implementations: Vec::new(),
         published_callables: Vec::new(),
         bodies: vec![sample_body()],
+        inherited_receiver_bodies: Vec::new(),
     };
     let snapshot = module.render_snapshot();
     assert!(snapshot.starts_with("body_ir_module module:m\n"));

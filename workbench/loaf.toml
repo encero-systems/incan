@@ -1,0 +1,3 @@
+# The workbench is one project developed as three Loaves: its app builds its catalog and pricing from their sources.
+[workspace]
+members = ["app", "catalog", "pricing"]

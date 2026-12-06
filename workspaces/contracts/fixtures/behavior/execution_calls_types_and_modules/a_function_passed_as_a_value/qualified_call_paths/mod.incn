@@ -1,0 +1,3 @@
+"""Provide a nested path to the callable declarations."""
+
+import qualified_call_paths.provider

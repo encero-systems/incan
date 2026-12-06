@@ -7,7 +7,7 @@ the lease's end: an operating-system lock ends with the last descriptor, however
 """
 
 from rust::std::fs import File, OpenOptions, remove_file, rename
-from rust::std::io import ErrorKind
+from rust::std::io import Error, ErrorKind
 from rust::std::os::fd import AsFd
 from rust::std::path import Path as RustPath
 from rust::std::process import id
@@ -34,7 +34,7 @@ pub def hold(directory: str, name: str) -> Result[ProcessLease, str]:
     """
     # 1. A reader skips names that start with a dot, so a lease is never seen unheld.
     staged = f"{directory}/.{name}.{id()}"
-    file = open_lease(staged)?
+    file = open_lease(staged, true).map_err((error) => f"{staged}: {error}")?
     flock(file.as_fd(), FlockOperation.LockShared).map_err((error) => f"{staged}: {error}")?
     # 2. The program this process becomes, and every program it starts, hold the same lock.
     fcntl_setfd(file.as_fd(), FdFlags.empty()).map_err((error) => f"{staged}: {error}")?
@@ -45,11 +45,19 @@ pub def hold(directory: str, name: str) -> Result[ProcessLease, str]:
 
 
 pub def held(path: str) -> Result[bool, str]:
-    """Whether a process holds the lease at `path`. A lease no process holds is removed, and is not held."""
-    file = open_lease(path)?
+    """Check the operating-system lock and remove the published lease when no process holds it."""
+    file = match open_lease(path, false):
+        Ok(opened) => opened
+        Err(error) =>
+            if error.kind() == ErrorKind.NotFound:
+                return Ok(false)
+            return Err(f"{path}: {error}")
     match flock(file.as_fd(), FlockOperation.NonBlockingLockExclusive):
         Ok(_) =>
-            remove_file(RustPath.new(path)).map_err((error) => f"{path}: {error}")?
+            # A second reader may have opened this inode before the first reader removed its name.
+            if let Err(error) = remove_file(RustPath.new(path)):
+                if error.kind() != ErrorKind.NotFound:
+                    return Err(f"{path}: {error}")
             return Ok(false)
         Err(error) =>
             if error.kind() == ErrorKind.WouldBlock:
@@ -57,8 +65,8 @@ pub def held(path: str) -> Result[bool, str]:
             return Err(f"{path}: {error}")
 
 
-def open_lease(path: str) -> Result[File, str]:
-    """Open, or create, the lease file itself; its own lock is the lease."""
+def open_lease(path: str, create: bool) -> Result[File, Error]:
+    """Create only a private staging name. A recovery reader opens only an existing published lease."""
     mut options = OpenOptions.new()
-    options.read(true).write(true).create(true).truncate(false)
-    return options.open(RustPath.new(path)).map_err((error) => f"{path}: {error}")
+    options.read(true).write(true).create(create).truncate(false)
+    return options.open(RustPath.new(path))

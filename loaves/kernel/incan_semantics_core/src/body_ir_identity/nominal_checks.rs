@@ -5,6 +5,75 @@ use super::{
     IncanPrimitiveType, IncanType, NominalDeclaration, SemanticSourceTargetKind, SymbolNamespace, ValueEnumDeclaration,
     declares_member, nominal_receiver_type,
 };
+use crate::body_ir::{Body, ClassMethodImplementation, LocalOrigin};
+
+/// Authenticate inherited field types after the positional substitution of the parent's binders.
+fn class_inherits_field_types(child: &NominalDeclaration, parent: &NominalDeclaration) -> bool {
+    if parent.type_parameters.is_empty() || parent.type_parameters == child.type_parameters {
+        return child.field_types.starts_with(&parent.field_types);
+    }
+    let arguments: Vec<_> = child.type_parameters.iter().cloned().map(IncanType::TypeVar).collect();
+    child.field_types.len() >= parent.field_types.len()
+        && parent
+            .field_types
+            .iter()
+            .zip(&child.field_types)
+            .all(|(original, inherited)| {
+                crate::substitute_type_parameters(original, &parent.type_parameters, &arguments)
+                    .is_ok_and(|ty| &ty == inherited)
+            })
+}
+
+/// A checked instance body participates in receiver dispatch. An associated callable keeps its declaration owner.
+fn class_receiver_member(body: &Body) -> Option<&CanonicalSymbolId> {
+    let identity = body.canonical.as_ref()?;
+    (matches!(
+        identity.kind,
+        SemanticSourceTargetKind::Method | SemanticSourceTargetKind::Property
+    ) && body
+        .locals
+        .first()
+        .is_some_and(|local| matches!(local.origin, LocalOrigin::Receiver { .. })))
+    .then_some(identity)
+}
+
+/// Iterate only the instance slots owned by this exact class declaration in its source module.
+fn class_receiver_members<'a>(
+    module: &'a BodyIrModule,
+    owner: &'a NominalDeclaration,
+) -> impl Iterator<Item = &'a CanonicalSymbolId> {
+    module
+        .bodies
+        .iter()
+        .chain(module.inherited_receiver_bodies.iter().map(std::sync::Arc::as_ref))
+        .filter_map(class_receiver_member)
+        .filter(|member| member.origin == owner.canonical.origin && declares_member(&owner.canonical, member))
+}
+
+/// Validate the check's exact overload identity in the nearest declaring class. When that class still owns the
+/// original slot, selecting a sibling overload would change what the checked call means.
+fn is_nearest_class_implementation(
+    chain: &[(&BodyIrModule, &NominalDeclaration)],
+    slot: &ClassMethodImplementation,
+) -> bool {
+    for (module, owner) in chain {
+        let mut declares_slot = false;
+        let mut retains_implementation = false;
+        for member in class_receiver_members(module, owner)
+            .filter(|member| member.kind == slot.method.kind && member.declaration_name == slot.method.declaration_name)
+        {
+            if member == &slot.method {
+                return slot.method == slot.implementation;
+            }
+            declares_slot = true;
+            retains_implementation |= member == &slot.implementation;
+        }
+        if declares_slot {
+            return retains_implementation;
+        }
+    }
+    false
+}
 
 impl BodyIrModule {
     /// Admit declared record namespaces only for source models/enums and retain package ownership when it is known.
@@ -35,6 +104,15 @@ impl BodyIrModule {
     /// native types rustc verifies. A linked Loaf's item must encode its canonical declaration. A selected native
     /// equality witness must be a member of its model; lowering separately validates that body's executable ABI.
     pub fn is_well_formed_nominal_declaration(&self, declaration: &NominalDeclaration) -> bool {
+        self.is_well_formed_nominal_declaration_in_project(declaration, std::slice::from_ref(self))
+    }
+
+    /// Validate the local layout and its checked inheritance against the selected declaration modules.
+    pub fn is_well_formed_nominal_declaration_in_project(
+        &self,
+        declaration: &NominalDeclaration,
+        modules: &[BodyIrModule],
+    ) -> bool {
         if !Self::record_package_matches_owner(declaration.record_package_identity.as_ref(), &declaration.canonical) {
             return false;
         }
@@ -91,6 +169,9 @@ impl BodyIrModule {
         {
             return false;
         }
+        if !self.are_well_formed_method_partial_defaults(declaration) {
+            return false;
+        }
         if declaration.canonical.kind == SemanticSourceTargetKind::Newtype {
             return self.is_well_formed_newtype_layout(declaration);
         }
@@ -99,12 +180,14 @@ impl BodyIrModule {
         {
             return false;
         }
-        if !self.are_well_formed_method_partial_defaults(declaration) {
-            return false;
-        }
-        if !self.class_inheritance_is_well_formed(declaration) {
-            return false;
-        }
+        let parent = if declaration.class_inheritance.is_some() {
+            let Some(parent) = self.validated_class_parent(declaration, modules) else {
+                return false;
+            };
+            Some(parent)
+        } else {
+            None
+        };
 
         matches!(
             declaration.canonical.kind,
@@ -134,15 +217,15 @@ impl BodyIrModule {
                     identity.namespace == SymbolNamespace::Member
                         && identity.kind == SemanticSourceTargetKind::Field
                         && identity.scope_discriminant.is_none()
-                        && identity.origin == declaration.canonical.origin
-                        && (declares_member(&declaration.canonical, identity)
-                            || self.inherited_field_matches(declaration, index))
+                        && (identity.origin == declaration.canonical.origin
+                            && declares_member(&declaration.canonical, identity)
+                            || parent.is_some_and(|parent| parent.field_identities.get(index) == Some(identity)))
                         && identity.declaration_name == *name
                 })
     }
 
-    /// Whether a newtype's layout is its one public `0` field of its own canonical identity, with no aliases, defaults,
-    /// inheritance or partial defaults, and well-formed string conversion and deserialization selections.
+    /// Whether a newtype retains its own public `0` field, without field aliases, field defaults or inheritance.
+    /// Method partial frames are validated through the common nominal check.
     fn is_well_formed_newtype_layout(&self, declaration: &NominalDeclaration) -> bool {
         self.declaration_id_for_canonical(
             &declaration.canonical,
@@ -157,7 +240,6 @@ impl BodyIrModule {
             && declaration.field_aliases.iter().all(Option::is_none)
             && !declaration.has_field_defaults
             && declaration.class_inheritance.is_none()
-            && declaration.method_partial_defaults.is_empty()
             && Self::has_well_formed_newtype_string_conversion(declaration)
             && self.has_well_formed_newtype_deserialize(declaration)
     }
@@ -282,76 +364,84 @@ impl BodyIrModule {
         opaque == *declaration
     }
 
-    /// Validate a bounded local class edge and complete ancestor-slot mapping without recursively validating bodies.
-    /// Original bodies are validated separately; nearest dispatch is checked against their retained owner spans.
-    pub(super) fn class_inheritance_is_well_formed(&self, declaration: &NominalDeclaration) -> bool {
-        let Some(inheritance) = &declaration.class_inheritance else {
-            return true;
-        };
-        if declaration.canonical.kind != SemanticSourceTargetKind::Class
-            || declaration.type_parameter_count != 0
-            || declaration.has_field_defaults
-            || !declaration.method_partial_defaults.is_empty()
-        {
-            return false;
-        }
-        let Some(chain) = self.class_owner_chain(declaration) else {
-            return false;
-        };
-        let parent = chain[1];
-        if declaration.fields.len() < parent.fields.len()
-            || !parent.fields.iter().enumerate().all(|(index, name)| {
-                declaration.fields.get(index) == Some(name)
-                    && declaration.field_identities.get(index) == parent.field_identities.get(index)
-                    && declaration.field_types.get(index) == parent.field_types.get(index)
-                    && declaration.field_public.get(index) == parent.field_public.get(index)
-            })
-        {
-            return false;
-        }
-        let ancestors = &chain[1..];
-        let slots: BTreeSet<_> = self
-            .bodies
-            .iter()
-            .filter_map(|body| body.canonical.as_ref())
-            .filter(|method| {
-                method.kind == SemanticSourceTargetKind::Method
-                    && ancestors.iter().any(|owner| declares_member(&owner.canonical, method))
-            })
-            .collect();
-        if inheritance.methods.len() != slots.len() {
-            return false;
-        }
-        let mut recorded = BTreeSet::new();
-        inheritance.methods.iter().all(|record| {
-            slots.contains(&record.method)
-                && recorded.insert(&record.method)
-                && self.nearest_class_body_identity(&chain, &record.method) == Some(&record.implementation)
-                && !self.decorated_bindings.iter().any(|binding| {
-                    binding.original_body.canonical.as_ref() == Some(&record.method)
-                        || binding.original_body.canonical.as_ref() == Some(&record.implementation)
-                })
-        })
-    }
-
-    /// Resolve a local class's concrete-to-oldest owner chain, rejecting cycles, unretained parents and open layouts.
-    pub(super) fn class_owner_chain<'a>(
+    /// Authenticate the parent-first layout and nearest receiver dispatch from each selected declaration module.
+    /// Original bodies are validated on their own module before native scheduling.
+    fn validated_class_parent<'a>(
         &'a self,
         declaration: &'a NominalDeclaration,
-    ) -> Option<Vec<&'a NominalDeclaration>> {
-        let mut chain = vec![declaration];
+        modules: &'a [BodyIrModule],
+    ) -> Option<&'a NominalDeclaration> {
+        let inheritance = declaration.class_inheritance.as_ref()?;
+        if declaration.canonical.kind != SemanticSourceTargetKind::Class {
+            return None;
+        }
+        let chain = self.class_owner_chain(declaration, modules)?;
+        let (_, parent) = *chain.get(1)?;
+        if !declaration.fields.starts_with(&parent.fields)
+            || !declaration.field_identities.starts_with(&parent.field_identities)
+            || !class_inherits_field_types(declaration, parent)
+            || !declaration.field_public.starts_with(&parent.field_public)
+        {
+            return None;
+        }
+        if !declaration.native_item.is_empty() {
+            let valid = inheritance.methods.iter().all(|edge| {
+                edge.method.kind == edge.implementation.kind
+                    && chain[1..].iter().any(|(_, owner)| {
+                        edge.method.origin == owner.canonical.origin && declares_member(&owner.canonical, &edge.method)
+                    })
+                    && chain.iter().any(|(_, owner)| {
+                        edge.implementation.origin == owner.canonical.origin
+                            && declares_member(&owner.canonical, &edge.implementation)
+                    })
+            });
+            return valid.then_some(parent);
+        }
+        let slots: BTreeSet<_> = chain[1..]
+            .iter()
+            .flat_map(|(module, owner)| class_receiver_members(module, owner))
+            .collect();
+        if inheritance.methods.len() != slots.len() {
+            return None;
+        }
+        let mut recorded = BTreeSet::new();
+        inheritance
+            .methods
+            .iter()
+            .all(|record| {
+                slots.contains(&record.method)
+                    && recorded.insert(&record.method)
+                    && is_nearest_class_implementation(&chain, record)
+                    && !chain.iter().any(|(module, _)| {
+                        module.decorated_bindings.iter().any(|binding| {
+                            binding.original_body.canonical.as_ref() == Some(&record.method)
+                                || binding.original_body.canonical.as_ref() == Some(&record.implementation)
+                        })
+                    })
+            })
+            .then_some(parent)
+    }
+
+    /// Resolve the checked parent chain across selected modules, rejecting cycles and unretained layouts.
+    fn class_owner_chain<'a>(
+        &'a self,
+        declaration: &'a NominalDeclaration,
+        modules: &'a [BodyIrModule],
+    ) -> Option<Vec<(&'a BodyIrModule, &'a NominalDeclaration)>> {
+        let mut chain = vec![(self, declaration)];
         let mut seen = BTreeSet::from([&declaration.canonical]);
         let mut current = declaration;
         while let Some(inheritance) = &current.class_inheritance {
-            let parent = self
+            let module_name = crate::canonical_module_identity(&inheritance.parent)?;
+            let module = modules.iter().find(|module| module.module_id.path() == module_name)?;
+            let parent = module
                 .nominal_declarations
                 .iter()
                 .find(|owner| owner.canonical == inheritance.parent)?;
             if !seen.insert(&parent.canonical)
                 || parent.canonical.kind != SemanticSourceTargetKind::Class
-                || parent.type_parameter_count != 0
-                || parent.canonical.origin != declaration.canonical.origin
-                || self.declaration_id_for_canonical(
+                || (parent.type_parameter_count != 0 && parent.type_parameter_count != current.type_parameter_count)
+                || module.declaration_id_for_canonical(
                     &parent.canonical,
                     SymbolNamespace::OrdinaryLexical,
                     SemanticSourceTargetKind::Class,
@@ -359,47 +449,10 @@ impl BodyIrModule {
             {
                 return None;
             }
-            chain.push(parent);
+            chain.push((module, parent));
             current = parent;
         }
         Some(chain)
-    }
-
-    /// Check an inherited field at its exact parent-first position, preserving identity, type and visibility.
-    pub(super) fn inherited_field_matches(&self, declaration: &NominalDeclaration, index: usize) -> bool {
-        let Some(chain) = self.class_owner_chain(declaration) else {
-            return false;
-        };
-        declaration.class_inheritance.is_some()
-            && chain[1..].iter().any(|parent| {
-                parent.field_identities.get(index) == declaration.field_identities.get(index)
-                    && parent.fields.get(index) == declaration.fields.get(index)
-                    && parent.field_types.get(index) == declaration.field_types.get(index)
-                    && parent.field_public.get(index) == declaration.field_public.get(index)
-            })
-    }
-
-    /// Select the nearest retained original method body for one ancestor slot, without minting or rewriting identities.
-    pub(super) fn nearest_class_body_identity<'a>(
-        &'a self,
-        chain: &[&NominalDeclaration],
-        slot: &CanonicalSymbolId,
-    ) -> Option<&'a CanonicalSymbolId> {
-        for owner in chain {
-            for body in &self.bodies {
-                let Some(method) = &body.canonical else {
-                    continue;
-                };
-                if method.kind == SemanticSourceTargetKind::Method
-                    && method.declaration_name == slot.declaration_name
-                    && method.origin == owner.canonical.origin
-                    && declares_member(&owner.canonical, method)
-                {
-                    return Some(method);
-                }
-            }
-        }
-        None
     }
 
     /// Validate reconstruction authority against the exact attached owner and its unique checked source Body.
@@ -496,7 +549,7 @@ impl BodyIrModule {
             }
     }
 
-    /// Whether each method-partial frame of a model or class is a uniquely named binding inside its owner whose frame
+    /// Whether each method-partial frame is a uniquely named binding inside its owner whose frame
     /// is the target method's own surface: the checked target is a method of this owner, and the frame carries that
     /// method's identity, name, span and direct call id, with the owner's receiver first.
     pub(super) fn are_well_formed_method_partial_defaults(&self, declaration: &NominalDeclaration) -> bool {

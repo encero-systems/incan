@@ -153,9 +153,13 @@ const CALL_ARTIFACT_SCHEMA: &[ArtifactFieldSchema] = &[
         name: "error_message_display_types",
         codec: "manual",
     },
+    ArtifactFieldSchema {
+        name: "body_ir_generic_newtype_constructors",
+        codec: "span-identity",
+    },
 ];
 
-const GENERATOR_SHA256: &str = "67535beca70148e80c84678fe61463022b10495f22a9794f19d7fb8e492664d8";
+const GENERATOR_SHA256: &str = "5d3272650ef85ee83df173aa9fd25614c00d0acc9c7eac908d301b59375c05fd";
 
 /// Project every call-artifact collection, in schema order, into its record rows.
 pub(super) fn project(
@@ -166,6 +170,7 @@ pub(super) fn project(
     project_part_0(positions, calls, fields)?;
     project_part_1(positions, calls, fields)?;
     project_part_2(positions, calls, fields)?;
+    project_part_3(positions, calls, fields)?;
     Ok(())
 }
 
@@ -183,7 +188,8 @@ pub(super) fn restore(
     let selector = row[2].as_str();
     if !(restore_part_0(positions, calls, selector, span, &mut values)?
         || restore_part_1(positions, calls, selector, span, &mut values)?
-        || restore_part_2(positions, calls, selector, span, &mut values)?)
+        || restore_part_2(positions, calls, selector, span, &mut values)?
+        || restore_part_3(positions, calls, selector, span, &mut values)?)
     {
         return Err(NodeBindingError::MissingNode);
     }
@@ -641,6 +647,46 @@ fn restore_part_2(
     Ok(true)
 }
 
+/// Project call-artifact group 3 into its record rows.
+fn project_part_3(
+    positions: &Positions,
+    calls: &crate::typechecker::type_info::CallArtifacts,
+    fields: &mut Fields,
+) -> Result<(), NodeBindingError> {
+    for (span, value) in &calls.body_ir_generic_newtype_constructors {
+        fields.push(vec![
+            "artifact-call".into(),
+            positions.nodes.anchor(*span)?.path,
+            "body_ir_generic_newtype_constructors".into(),
+            positions.identity(value)?,
+        ]);
+    }
+    Ok(())
+}
+
+/// Restore a row whose selector names a collection of call-artifact group 3. Returns whether it named one.
+fn restore_part_3(
+    positions: &Positions,
+    calls: &mut crate::typechecker::type_info::CallArtifacts,
+    selector: &str,
+    span: crate::ast::Span,
+    values: &mut std::slice::Iter<'_, String>,
+) -> Result<bool, NodeBindingError> {
+    match selector {
+        "body_ir_generic_newtype_constructors" => {
+            if calls
+                .body_ir_generic_newtype_constructors
+                .insert(span, positions.canonical(next(values)?)?)
+                .is_some()
+            {
+                return Err(NodeBindingError::MissingNode);
+            }
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod generated_tests {
     use super::{CALL_ARTIFACT_SCHEMA, GENERATOR_SHA256};
@@ -651,7 +697,7 @@ mod generated_tests {
 
         let source = include_bytes!("../../../../../../../scripts/generate_checker_artifact_codecs.incn");
         assert_eq!(format!("{:x}", Sha256::digest(source)), GENERATOR_SHA256);
-        assert_eq!(CALL_ARTIFACT_SCHEMA.len(), 36);
+        assert_eq!(CALL_ARTIFACT_SCHEMA.len(), 37);
     }
 
     #[test]

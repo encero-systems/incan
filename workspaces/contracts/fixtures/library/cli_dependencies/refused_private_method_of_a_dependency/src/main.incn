@@ -1,4 +1,4 @@
-# behavior: a compiled dependency preserves made-private field, method and type guidance while its own code keeps owner access (#2524, #2570)
+# behavior: a compiled dependency preserves made-private field, method and type guidance while its own code keeps owner access, and an absent field on a returned newtype names its declaration (#2524, #2570, #3864)
 # expect-stderr-contains:
 #   Field 'secret' on 'Ledger' is private
 #   Method 'checksum' on 'Ledger' is private
@@ -7,6 +7,7 @@
 #   Use `Ledger.report` instead
 #   Use Ledger
 #   Use `Ledger` instead
+#   Type 'Path' has no field 'missing'
 # expect-exit: 1
 from pub::ledger import Ledger, LegacyLedger
 
@@ -16,4 +17,5 @@ def main() -> None:
     println(ledger.report())
     println(ledger.secret)
     println(ledger.checksum())
+    println(ledger.path().missing)
     legacy = LegacyLedger(total=4)

@@ -1,0 +1,102 @@
+# behavior: A subclass uses inherited constructor defaults and getters, preserves checked overloads, and dispatches inherited receiver aliases on the child (#4021)
+# expect-stdout:
+#   17
+#   20
+#   20
+#   9
+#   true
+#   25
+#   10
+#   12
+#   10
+#   10
+#   11
+#   23
+#   20
+
+class Parent:
+    pub value: int
+    offset: int = 10
+
+    pub property reported -> int:
+        return self.value + self.offset
+
+    pub def read(self) -> int:
+        return self.reported
+
+    pub def read_if(self, enabled: bool) -> int:
+        if enabled:
+            alias = self
+            return alias.read()
+        return 0
+
+    def adjusted(self) -> int:
+        return self.offset
+
+    pub def readings(self, extra: Option[int] = None) -> list[int]:
+        match extra:
+            Some(amount) => return [self.adjusted() + amount]
+            None => return [self.adjusted()]
+
+    pub def read_with(self, amount: int) -> int:
+        return self.value + amount
+
+    pub def read_with(self, label: str) -> int:
+        return self.value + len(label)
+
+    pub def combined_read(self) -> int:
+        return self.read_with(3) + self.read_with("four")
+
+    @staticmethod
+    pub def increment() -> int:
+        return 10
+
+class Child extends Parent:
+    pub tag: int = 0
+
+    @staticmethod
+    pub def new(value: int) -> Child:
+        return Child(value=value)
+
+class Grandchild extends Child:
+    pub property reported -> int:
+        return self.value + self.tag + 13
+
+    pub def read_with(self, amount: int) -> int:
+        return self.value + self.tag + amount
+
+    pub def read_with(self, label: str) -> int:
+        return self.value + self.tag + len(label)
+
+@derive(Eq)
+class Forward extends Later:
+    pub tag: int = 2
+
+    pub def plus(self, extra: int) -> int:
+        return self.value + extra
+
+    add = alias plus
+    eighteen = partial plus(extra=18)
+
+class Later:
+    pub value: int = 7
+
+    pub def read(self) -> int:
+        return self.value
+
+
+def main() -> None:
+    println(Child.new(7).reported)
+    derived = Grandchild(value=7)
+    println(derived.reported)
+    println(derived.read())
+    println(Forward().read() + Forward().tag)
+    println(Forward() == Forward())
+    println(Forward().eighteen())
+    println(Child(value=0).readings()[0])
+    println(Child(value=0).readings(Some(2))[0])
+    println(Child.increment())
+    println(Child(value=7).read_with(3))
+    println(Child(value=7).read_with("four"))
+    println(Grandchild(value=7, tag=1).combined_read())
+    println(derived.read_if(true))

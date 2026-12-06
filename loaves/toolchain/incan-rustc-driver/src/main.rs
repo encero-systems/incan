@@ -105,7 +105,7 @@ const CHECK_CERTIFICATE: &str = "incan.compiler-check/1\n";
 
 const USAGE: &str = "usage: incan-rustc-driver --unit UNIT CRATE OUTPUT SYSROOT [--certify PATH] [OPTIONS] | --rustc-handoff PATH | \
                      --source-interface UNIT SYSROOT DIRECTORY [OPTIONS] | --dependencies UNIT SYSROOT [OPTIONS] | --compiler-records INSTALLED OUTPUT | \
-                     --check UNIT SYSROOT [--format text|json] [--certify PATH] [--checked-bodies PATH | --checked-body-counts PATH] [--retain-checked-modules] [--editor-document] [OPTIONS] | --explain CODE | --fmt UNIT PATH [--check] | --source-files PATH | --rust-imports UNIT [--source-graph] | --emit-model PATH MODEL incan|json [LABEL] | --editor-loaves UNIT OUTPUT | --codegraph UNIT SYSROOT OUTPUT [INTERFACE] | --read-codegraph GRAPH ROOT GROUP [FIELDS_JSON] | --read-codegraph-origins GRAPH... | --rust-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-compile-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-abi SYSROOT OUTPUT CRATE... [--target TRIPLE] [--extern CRATE=RLIB] [--search DIR] | --resident SOCKET GENERATION READY HOME | --identity SYSROOT\n\
+                     --check UNIT SYSROOT [--format text|json] [--certify PATH] [--checked-bodies PATH | --checked-body-counts PATH] [--retain-checked-modules] [--editor-document] [OPTIONS] | --explain CODE | --fmt UNIT PATH [--check] | --source-files PATH | --rust-imports UNIT [--source-graph] | --emit-model PATH MODEL incan|json [LABEL] | --editor-loaves UNIT OUTPUT | --codegraph UNIT SYSROOT OUTPUT [INTERFACE] | --read-codegraph GRAPH ROOT GROUP [FIELDS_JSON] | --read-codegraph-origins GRAPH... | --rust-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-compile-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-abi SYSROOT OUTPUT CRATE... [--target TRIPLE] [--extern CRATE=RLIB] [--search DIR] | --resident SOCKET GENERATION READY HOME | --identity SYSROOT | --unit-schema\n\
                      OPTIONS: --rustc-arg ARG, --library, --no-codegraph, --inspection, --shared-native DIR, --toolchain-root DIR, --bakery-root DIR, --graph-body-records PATH, --graph-body-output PATH (native artifacts and ABI caches come from UNIT)";
 
 /// Compile an Incan unit (`--unit`, or serially from a `--resident` worker, with rustc in a fresh driver process that
@@ -201,8 +201,19 @@ fn command() -> Result<(), Box<dyn std::error::Error>> {
         Some("--emit-model") => model_emit::emit(&args[1..]),
         Some("--editor-loaves") => editor_loaves(&args[1..]),
         Some("--identity") => verify_sysroot(&args[1..]),
+        Some("--unit-schema") => unit_schema(&args[1..]),
         _ => Err(USAGE.into()),
     }
+}
+
+/// Print the unit schema this compiler reads, named by its newest field, which a relink records in the manifest of the
+/// toolchain it installs this compiler into.
+fn unit_schema(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    if !arguments.is_empty() {
+        return Err(USAGE.into());
+    }
+    println!("{}", internal_models_native::unit_schema());
+    Ok(())
 }
 
 /// Write the editor's Loaf index of a unit (`incan.editor-loaves/1`) to OUTPUT: every Loaf its compilation reaches,
@@ -296,7 +307,7 @@ mod identity_reply_tests {
                 "incan.driver-capabilities/2\naarch64-apple-darwin\n",
                 "incan.plan-module-selection-sha256/1\n",
                 "incan.library-local-compiled-body-rows/1\n",
-                "incan.checker-free-functions/21\n"
+                "incan.checker-free-functions/22\n"
             )
         );
         let [sysroot, capability, _] = arguments;
@@ -313,7 +324,7 @@ mod identity_reply_tests {
                 "incan.driver-capabilities/3\naarch64-apple-darwin\n",
                 "incan.plan-module-selection-sha256/1\n",
                 "incan.library-local-compiled-body-rows/1\n",
-                "incan.checker-free-functions/21\n",
+                "incan.checker-free-functions/22\n",
                 "incan.checked-body-counts/2\n"
             )
         );

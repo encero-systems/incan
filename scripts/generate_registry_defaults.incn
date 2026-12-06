@@ -1,0 +1,52 @@
+"""Generate default-feature evidence from the source Loaves authenticated by the release pins."""
+
+from rust::std::process import exit
+from std.environ import args
+from std.fs import Path
+from std.json import JsonValue
+from check_support import json_result, make_directory, write_stderr
+from native_build import NativeContext
+from registry_checksums import REGISTRY_CHECKSUMS
+from registry_declarations import declarations
+from registry_supply import pinned_versions
+from release_archive_writer import pinned_feature_sources, read_source_defaults
+from release_helpers import read_json
+from release_support import write_json
+
+
+def main() -> None:
+    """Generate the evidence at an explicit destination and report source authentication failures."""
+    arguments = args().unwrap_or([])
+    if len(arguments) != 4:
+        write_stderr("usage: generate_registry_defaults SOURCE SCRATCH OUTPUT\n")
+        exit(2)
+    match generate(Path(arguments[1]), Path(arguments[2]), Path(arguments[3])):
+        Ok(_) => exit(0)
+        Err(reason) =>
+            write_stderr(reason + "\n")
+            exit(1)
+
+
+def generate(source: Path, scratch: Path, output: Path) -> Result[None, str]:
+    """
+    Generate the pin document's default-feature evidence from the package archives.
+
+    1. Select the pinned versions named by the source workspace's declarations.
+    2. Fetch and check each exact source archive through the release archive reader.
+    3. Write the generated feature-definition facts.
+    """
+    pins = read_json(source.joinpath(REGISTRY_CHECKSUMS))?
+    checksums = json_result(pins.require("checksums"))?
+    mut coordinates: set[Tuple[str, str]] = set()
+    for request in declarations(source)?:
+        for version in pinned_versions(checksums, request)?:
+            coordinates.add((request.loaf, version))
+    inputs = pinned_feature_sources(pins, sorted(list(coordinates)))?
+    evidence = scratch.joinpath("logs")
+    make_directory(evidence)?
+    context = NativeContext(
+        repo=source, lane=scratch, home=Path(""), builder="", stdlib="", evidence=evidence,
+        timings=evidence.joinpath("timings.tsv"), jobs=1, memory=0, timeout_seconds=120,
+    )
+    facts = read_source_defaults(context, inputs, scratch)?
+    return write_json(output, JsonValue.object(facts))

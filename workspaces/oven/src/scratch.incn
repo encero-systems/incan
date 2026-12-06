@@ -1,9 +1,12 @@
 """Temporary directories for the contracts that write files."""
 
 from rust::std::env import temp_dir
+from rust::std::thread import sleep
+from rust::std::time import Duration
 from std.environ import get_or
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
+from observation import ObservationClock, file_metadata
 
 # A test step's own directory for its tests' scratch, which it removes when they have exited.
 const STEP_SCRATCH: str = "OVEN_TEST_SCRATCH"
@@ -20,3 +23,14 @@ pub def scratch_directory() -> Result[TemporaryDirectory, str]:
     root = Path(get_or(STEP_SCRATCH, str(temp_dir().display())))
     resolved = root.resolve().map_err((error) => f"cannot resolve the scratch root {root.0}: {error.message()}")?
     return TemporaryDirectory.try_new_with(".tmp", "", Some(resolved)).map_err((error) => f"cannot {error.message()}")
+
+
+pub def wait_past_tick(path: Path) -> Result[None, str]:
+    """Wait for a real clock witness before a contract starts measuring the unchanged fast path."""
+    if let Some(info) = file_metadata(path)?:
+        for attempt in range(100):
+            mut clock = ObservationClock()
+            if clock.proves(info):
+                return Ok(None)
+            sleep(Duration.from_millis(20))
+    return Err(f"the scratch filesystem did not provide a later stamp for {path.0}")

@@ -116,8 +116,22 @@ def projections(source: str) -> Result[Dict[str, list[str]], str]:
     mut is_model = false
     mut members: list[str] = []
     mut alternatives: list[str] = []
+    mut wrapped_field = ""
     for raw in source.split("\n"):
-        line = raw.strip()
+        mut line = raw.strip()
+        if owner != "" and is_model:
+            if wrapped_field != "":
+                if line != "),":
+                    wrapped_field += line + " "
+                    continue
+                line = wrapped_field.strip()
+                if line.endswith(","):
+                    line = line[:-1]
+                line += "),"
+                wrapped_field = ""
+            elif line == "ModelField(":
+                wrapped_field = line
+                continue
         if line.startswith("return model_description(") or line.startswith("return enum_schema("):
             parts = line.split("\"")
             if owner != "" or len(parts) != 5 or not parts[NAME_PIECE].startswith(PREFIX):

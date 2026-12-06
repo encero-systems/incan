@@ -288,10 +288,9 @@ impl<'a> Parser<'a> {
 
     /// Return whether the current vocab body is contractually an expression list.
     fn vocab_expression_list_items_enabled(&self) -> bool {
-        matches!(
-            self.vocab_body_kind_stack.last(),
-            Some(Some(incan_vocab::ClauseBodyKind::ExpressionList))
-        )
+        self.vocab_block_stack
+            .last()
+            .is_some_and(|spec| spec.clause_body_kind == Some(incan_vocab::ClauseBodyKind::ExpressionList))
     }
 
     /// Parse declared trailing keyword payloads for one expression-list item.
@@ -349,9 +348,13 @@ impl<'a> Parser<'a> {
     /// Return the declared expression-list item modifier matching the current token.
     fn current_expression_item_modifier_surface(&self) -> Option<incan_vocab::ExpressionItemModifierSurface> {
         let keyword = self.current_vocab_word_token()?;
-        self.vocab_expression_item_modifier_stack
+        self.vocab_block_stack
             .last()
-            .and_then(|modifiers| modifiers.iter().find(|modifier| modifier.keyword == keyword))
+            .and_then(|spec| {
+                spec.expression_item_modifiers
+                    .iter()
+                    .find(|modifier| modifier.keyword == keyword)
+            })
             .cloned()
     }
 

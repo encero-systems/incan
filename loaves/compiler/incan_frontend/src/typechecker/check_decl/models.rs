@@ -1,17 +1,16 @@
 //! Model declaration checking.
 
 use super::{
-    CallableMarkerOwner, CollectionTypeId, CompileError, DeriveId, DerivedKind, DerivedMember, FieldDecl, FieldInfo,
-    HashSet, ModelDecl, Program, Receiver, ResolvedTraitAdoption, ResolvedType, ScopeKind, SemanticSourceTargetKind,
-    Span, Spanned, Symbol, SymbolKind, TraitInfo, TypeChecker, TypeInfo, UNION_TYPE_NAME, Visibility,
-    collection_type_id, derives, errors, substitute_resolved_type, type_param_subst_map,
+    CallableMarkerOwner, CollectionTypeId, CompileError, DeriveId, DerivedKind, DerivedMember, FieldDecl, HashSet,
+    ModelDecl, Program, Receiver, ResolvedTraitAdoption, ResolvedType, ScopeKind, SemanticSourceTargetKind, Span,
+    Spanned, Symbol, SymbolKind, TraitInfo, TypeChecker, TypeInfo, UNION_TYPE_NAME, Visibility, collection_type_id,
+    derives, errors, substitute_resolved_type, type_param_subst_map,
 };
 
 impl TypeChecker {
     /// Validate a model declaration and defaults, returning its exact lexical inputs before member checking begins.
     pub(super) fn prepare_model_declaration(&mut self, model: &ModelDecl) -> (crate::symbols::PreparedScope, bool) {
         self.symbols.enter_scope(ScopeKind::Model);
-        self.refuse_unbounded_model_members(model);
 
         // ---- Declared derives ----
         self.validate_decorators_rejecting_user_defined(&model.decorators, "model");
@@ -56,6 +55,8 @@ impl TypeChecker {
                 SemanticSourceTargetKind::GenericBinder,
             );
         }
+        self.check_declaration_type_param_bounds(&model.type_params);
+        self.enter_owner_bound_scope(&model.type_params);
         self.refuse_unsupported_callable_markers(
             &model.type_params,
             CallableMarkerOwner::Nominal {
@@ -95,17 +96,18 @@ impl TypeChecker {
             }
         }
         if let Some(TypeInfo::Model(info)) = self.lookup_type_info(&model.name).cloned() {
-            let method_spans = Self::method_decl_spans_by_name(&model.methods);
             self.validate_multi_instantiation_trait_surface(
                 &model.name,
                 &resolved_trait_adoptions,
                 &info.method_overloads,
-                &method_spans,
+                &model.fields,
+                &model.methods,
             );
         }
 
         self.check_model_fields(model, active_model_fields);
 
+        self.current_type_param_bound_details.pop();
         (self.symbols.suspend_scope(), has_validate)
     }
 
@@ -226,8 +228,11 @@ impl TypeChecker {
         resolved_trait_adoptions
     }
 
-    /// Consume the active field inventory in source order, publishing each field before checking its default.
+    /// Consume the active field inventory in source order and check each field's default.
     /// Stored trait, recursion, automatic derive and JSON-form checks retain the existing checked field contracts.
+    ///
+    /// A field is a member, reached through a value of the model, never a lexical binding: a name in a default,
+    /// a method or a method's parameter default means what it means in the declaring module.
     pub(super) fn check_model_fields(&mut self, model: &ModelDecl, fields: Vec<&Spanned<FieldDecl>>) {
         let mut json_members = Vec::new();
         for field in fields {
@@ -241,41 +246,7 @@ impl TypeChecker {
                 &ty,
                 field.span,
             );
-            json_members.push((DerivedMember::Field(&field.node.name), ty.clone(), field.span));
-            self.symbols.define(Symbol {
-                name: field.node.name.clone(),
-                kind: SymbolKind::Field(FieldInfo {
-                    identity: Some(self.symbols.member_declaration_identity(
-                        &field.node.name,
-                        SemanticSourceTargetKind::Field,
-                        field.span,
-                    )),
-                    record_identity: crate::symbols::field_record_identity(&field.node),
-                    record_canonical: crate::symbols::field_record_canonical(&field.node),
-                    renamed_from: crate::symbols::field_renamed_from(&field.node),
-                    renamed_from_lifecycle: crate::symbols::field_renamed_from_lifecycle(&field.node),
-                    default_is_empty: crate::symbols::field_default_is_empty(&field.node),
-                    surface_type_name: Some(crate::symbols::field_surface_type_name(&field.node.ty.node, &ty)),
-                    ty,
-                    visibility: field.node.visibility,
-                    is_type_private: crate::symbols::field_is_type_private(
-                        &field.node,
-                        crate::symbols::members_are_type_private(false, model.visibility),
-                    ),
-                    owner: Some(model.name.clone()),
-                    has_default: field.node.default.is_some(),
-                    alias: field.node.metadata.alias.clone(),
-                    description: field.node.metadata.description.clone(),
-                    made_private: field
-                        .node
-                        .metadata
-                        .made_private
-                        .as_ref()
-                        .map(crate::symbols::MadePrivateInfo::from_field),
-                }),
-                span: field.span,
-                scope: 0,
-            });
+            json_members.push((DerivedMember::Field(&field.node.name), ty, field.span));
             if let Some(default) = &field.node.default {
                 let field_ty = self.resolve_stored_type_checked(&field.node.ty);
                 self.check_work.field_defaults += 1;
@@ -284,8 +255,8 @@ impl TypeChecker {
                     && !self.record_validated_newtype_coercion_if_possible(&default_ty, &field_ty, default.span)
                 {
                     self.errors.push(errors::type_mismatch(
-                        &field_ty.to_string(),
-                        &default_ty.to_string(),
+                        &self.diagnostic_type(&field_ty),
+                        &self.diagnostic_type(&default_ty),
                         default.span,
                     ));
                 }
@@ -307,7 +278,8 @@ impl TypeChecker {
         if self.type_contains_direct_recursive_model(field_ty, model_name, true, &mut visiting) {
             self.errors.push(CompileError::type_error(
                 format!(
-                    "Model '{model_name}' has a direct recursive field type '{field_ty}'. Use an indirection such as List[...] for recursive payloads."
+                    "Model '{model_name}' has a direct recursive field type '{}'. Use an indirection such as List[...] for recursive payloads.",
+                    self.diagnostic_type(field_ty)
                 ),
                 span,
             ));
@@ -531,8 +503,8 @@ impl TypeChecker {
                     let actual_ty = self.resolve_type_checked(&f.node.ty);
                     if !self.types_compatible(&actual_ty, field_ty) {
                         self.errors.push(errors::type_mismatch(
-                            &field_ty.to_string(),
-                            &actual_ty.to_string(),
+                            &self.diagnostic_type(&field_ty),
+                            &self.diagnostic_type(&actual_ty),
                             f.node.ty.span,
                         ));
                     }

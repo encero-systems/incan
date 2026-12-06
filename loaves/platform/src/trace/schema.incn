@@ -36,6 +36,7 @@ pub enum Operation(str):
     GraphExport = "graph_export"
     EngineCapture = "engine_capture"
     StoreLock = "store_lock"
+    StorePublication = "store_publication"
     StoreFileSync = "store_file_sync"
     StoreFileWrite = "store_file_write"
     StoreFileRename = "store_file_rename"

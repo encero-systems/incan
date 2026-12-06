@@ -214,20 +214,27 @@ def worker_main(entry: str) -> str:
     return ("\"\"\"Run the producer vocabulary desugarer.\"\"\"\n\n" + f"from {entry} import desugar\n" + "from std.vocab import run_desugar_worker\n\n\n" + "def main() -> Result[None, str]:\n" + "    \"\"\"Serve structured requests until the compiler closes input.\"\"\"\n" + "    return run_desugar_worker(desugar)\n")
 
 
-def entry_module(unit: UnitDescription) -> Result[str, str]:
-    """Require an existing Incan module inside the Loaf, including after symlink resolution."""
+pub def selected_vocabulary_entry(unit: UnitDescription) -> Result[Option[str], str]:
+    """Resolve the declared Incan registration to its canonical Loaf-relative path."""
     match unit.vocab_entry:
-        None => return Err(f"missing [vocab] entry in {unit.project_root}")
+        None => return Ok(None)
         Some(declared) =>
             root = Path(unit.project_root).resolve().map_err((error) => f"cannot {error.message()}")?
             entry = root.joinpath(declared).resolve().map_err((error) => f"cannot {error.message()}")?
             if not entry.0.startswith(root.0 + "/") or not entry.is_file() or not entry.0.endswith(".incn"):
                 return Err("[vocab] entry must name an Incan module inside the Loaf")
-            relative = entry.0[len(root.0) + 1:-5]
-            for part in relative.split("/"):
+            relative = entry.0[len(root.0) + 1:]
+            for part in relative[:-5].split("/"):
                 if not valid_module_name(part):
                     return Err(f"[vocab] entry has an invalid module name: {part}")
-            return Ok(relative.replace("/", "."))
+            return Ok(Some(relative))
+
+
+def entry_module(unit: UnitDescription) -> Result[str, str]:
+    """Name the validated registration module in the generated native adapters."""
+    match selected_vocabulary_entry(unit)?:
+        None => return Err("missing [vocab] entry")
+        Some(source) => return Ok(source[:-5].replace("/", "."))
 
 
 def valid_module_name(name: str) -> bool:

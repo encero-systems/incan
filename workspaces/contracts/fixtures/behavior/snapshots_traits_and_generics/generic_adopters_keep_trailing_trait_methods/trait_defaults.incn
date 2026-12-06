@@ -1,0 +1,46 @@
+trait Plan:
+    def reason(self) -> str
+
+
+model DecodePlan with Plan:
+    reason_text: str
+
+    def reason(self) -> str:
+        return self.reason_text
+
+
+trait Source[E]:
+    def malformed(mut self, reason: str) -> E
+
+    def numeric_range(mut self) -> E:
+        return self.malformed("numeric range")
+
+    def shape_mismatch(mut self) -> E:
+        return self.malformed("shape mismatch")
+
+
+class PlainSource with Source[str]:
+    pub plan: DecodePlan
+
+    def malformed(mut self, reason: str) -> str:
+        return f"{self.plan.reason()}: {reason}"
+
+
+class PlannedSource[P with Plan] with Source[str]:
+    pub plan: P
+
+    def malformed(mut self, reason: str) -> str:
+        return f"{self.plan.reason()}: {reason}"
+
+
+def describe[S with Source[str]](mut source: S) -> None:
+    println(source.numeric_range())
+    println(source.shape_mismatch())
+
+
+pub def report_inherited_defaults() -> None:
+    """Call trait-owned defaults on plain and generic adopters."""
+    describe(PlainSource(plan=DecodePlan(reason_text="plain")))
+    describe(PlannedSource(plan=DecodePlan(reason_text="planned")))
+    mut planned = PlannedSource(plan=DecodePlan(reason_text="direct"))
+    println(planned.shape_mismatch())

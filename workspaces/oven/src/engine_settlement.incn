@@ -4,11 +4,8 @@ from rust::std::io import stdin
 from rust::std::os::fd import AsFd, OwnedFd
 from rust::std::os::unix::net import UnixStream
 from rust::std::process import Command, Stdio
-from rust::std::thread import sleep
-from rust::std::time import Duration
 from std.encoding.hex import hexlify
 from std.fs import Path
-from pub::incan_platform.children import reap_retained_children
 from pub::incan_platform.ipc import Connection
 from pub::incan_platform.store import SnapshotAdmission
 from pub::incan_platform.trace import Operation, flush as flush_trace
@@ -17,14 +14,17 @@ from core_process import Process, executable
 from compiler_graph_records import ReceiptProjectionCache
 from engine_actions import ExecutionLease, Pending, Ready, finish_request
 from engine_channel import Channel, Envelope
-from engine_endpoint import transport
-from engine_epochs import prepare_admitted_submit
+from engine_endpoint import HANDSHAKE_SECONDS, transport
+from engine_environment import receive_environment
+from engine_epochs import CapturedRequest, observe_submit, required_capture
+from engine_faults import FaultBoundary, fault_at
 from engine_messages import Event, Message, Submit
 from engine_replies import send, send_request_refusal
 from engine_state import service_generation
 from engine_wire import Refusal, RefusalKind, zero_id
 from jec import begin as begin_work, record as record_work
 from observation import trace
+from request_environment import begin_environment, end_environment
 from store_path_conversion import store_path
 
 # Where each operand of the settlement role sits after its role flag, as `SettlementProgram.start` passes them.
@@ -89,22 +89,20 @@ pub class Settlement:
     @staticmethod
     pub def run(store: Path, producer: str, records: str, channel: Channel) -> Result[None, Refusal]:
         """Own the worker's store context until its coordinator closes the private stream."""
+        fault_at(FaultBoundary.Waiting)
         mut settlement = Settlement(store=store, producer=producer, records=records, channel=channel)
         return settlement.serve()
 
     def serve(mut self) -> Result[None, Refusal]:
         """
-        Read one command at a time and reap every compiler worker that retires while this process is idle.
+        Read one command at a time, blocked in the read between commands, so an idle settlement uses no CPU. Its
+        retired compiler workers are reaped as they exit, whatever it is doing (`retain_child`).
 
         A closed stream ends the worker normally, whether a read or a write finds it: a coordinator that closes the
         stream as an activation completes is retiring this process, and the activation's end is the worker's own exit,
         not a failure. Any other refusal, such as a malformed header or a command out of order, is returned.
         """
         while true:
-            _ = reap_retained_children().map_err(transport)?
-            if not self.channel.transport.readable().map_err(transport)?:
-                sleep(Duration.from_millis(2))
-                continue
             match self.channel.receive():
                 Err(refusal) => return stream_end(refusal)
                 Ok(frame) =>
@@ -132,17 +130,22 @@ pub class Settlement:
         return Ok(None)
 
     def settle(mut self, request: bytes, submit: Submit) -> Result[None, Refusal]:
+        """Select the caller's transient environment through capture and compilation."""
+        settled = self.settle_with_environment(request, submit)
+        end_environment()
+        return settled
+
+    def settle_with_environment(mut self, request: bytes, submit: Submit) -> Result[None, Refusal]:
         """
         1. Observe the request's inputs under its selected view and installation.
         2. Announce the authoritative capture, then produce and publish the selected result.
         3. Release request observations before sending completion, keeping only the caller's live lease.
         """
+        fault_at(FaultBoundary.Submitted)
         # 1. Capture is ordered with production, so a queued edit sees the preceding request's publication.
         capturing = begin_work()
         mut admission = SnapshotAdmission.for_store(store_path(self.store))
-        captured = prepare_admitted_submit(
-            admission, submit, discover_standalone=true, canonical_source=Some(Path(submit.requested_roots)),
-        )
+        captured = self.capture_request(admission, request, submit)
         record_work(Operation.EngineCapture, submit.requested_roots, capturing)
         match captured:
             Err(reason) =>
@@ -181,8 +184,27 @@ pub class Settlement:
                     Ok(ready) => return self.complete(request, ready)
                     Err(reason) => return self.refuse(request, reason)
 
+    def capture_request(
+        mut self, mut admission: SnapshotAdmission, request: bytes, submit: Submit,
+    ) -> Result[CapturedRequest, str]:
+        """Check source reach once, then settle named witnesses with the caller's transient values."""
+        observed = observe_submit(
+            admission, submit, discover_standalone=true, canonical_source=Some(Path(submit.requested_roots)),
+            defer_compiler_inputs=true,
+        )?
+        if let Some(found) = observed:
+            if found.needs_environment():
+                self.channel.transport.wait_at_most(HANDSHAKE_SECONDS)
+                received = receive_environment(self.channel, request)
+                self.channel.transport.wait_at_most(0)
+                entries = received.map_err((reason) => reason.detail)?
+                if entries is None:
+                    return Err("caller withdrew before Rust preparation")
+                begin_environment(entries)
+        return required_capture(observed)
+
     def complete(mut self, request: bytes, ready: Ready) -> Result[None, Refusal]:
-        """Keep the actual store lock through the client's execution and deliver its bounded protocol replies."""
+        """Deliver the bounded replies while the scoped reader lock protects the selected result for handoff."""
         if ready.console != "":
             send(self.channel, request, Message.Event(Event(status="Console", trace_handle=ready.console)))?
         if ready.incomplete_proof != "":
@@ -204,6 +226,7 @@ pub class Settlement:
 
     def release(mut self, request: bytes, token: str) -> Result[None, Refusal]:
         """Acknowledge release only after dropping the store lock in its owning process."""
+        fault_at(FaultBoundary.Releasing)
         self.pins = [pin for pin in self.pins if pin.token != token]
         return send(self.channel, request, Message.Event(Event(status="Released", trace_handle=token)))
 

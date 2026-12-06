@@ -10,7 +10,7 @@ pub(super) fn assert_settled_function_seeds() -> Result<(), Box<dyn std::error::
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut checker = TypeChecker::new();
     checker
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
     let providers = ProviderOperationCatalog::new();
     let context = BodyIrContext {
@@ -147,7 +147,7 @@ fn assert_refused_reference_inputs() -> Result<(), Box<dyn std::error::Error>> {
     let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut checker = TypeChecker::new();
-    assert!(checker.check_program(&program).is_err());
+    assert!(checker.check_test_program(&program).is_err());
     let declaration = program.declarations.first().ok_or("missing refused owner")?;
     let body = checker.checked_body(declaration.span).ok_or("missing refused body")?;
     let owner = checker
@@ -168,7 +168,7 @@ pub(super) fn assert_free_function_input_baseline() -> Result<(), Box<dyn std::e
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut checker = TypeChecker::new();
     checker
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
     let owners = checker.body_ir_baseline_inputs();
     let mut info = checker.into_type_info();

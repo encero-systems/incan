@@ -130,6 +130,8 @@ pub struct GraphNamespaceView {
     pub call_reads: Vec<SettledCallRead>,
     pub call_reads_known: bool,
     pub identity_proof: Vec<u8>,
+    /// Opaque positioned checker diagnostics. Empty only in a predecessor's wire schema.
+    pub warnings: Option<MappedView>,
 }
 
 /// One compiler-produced checker triple and kernel-owned Body IR frame with its projected source owner.
@@ -184,12 +186,15 @@ pub struct CompiledBodyFallback {
     pub name: String,
     pub identity: Option<String>,
     pub reason: String,
+    /// The declarations the owner's body names, resolved before it fell back; its namespace record reads them.
+    pub dependency_reads: Vec<CompiledBodyDependencyRead>,
 }
 crate::incan_debug::incan_debug!(CompiledBodyFallback {
     module,
     name,
     identity,
-    reason
+    reason,
+    dependency_reads
 });
 
 /// The executable declaration that supplies one positional access contract.

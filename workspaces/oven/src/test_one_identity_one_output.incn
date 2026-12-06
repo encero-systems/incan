@@ -1,0 +1,156 @@
+"""
+One identity names one output (#3929). Two project trees with equal project names share one Bakery and each builds
+from its own sources (#3869), and a build that meets two outputs under its unit builds its own (#3870).
+
+In both trees of #3869 the program `consumer` prints a `reader` Loaf's `Label`. The first tree's `reader` declares
+`Label` itself; the second's imports it from a `values` Loaf. The consumer's own sources are equal in both, so what it
+read from its dependencies is the only difference its checked records can witness.
+"""
+
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.environ import get_or
+from std.fs import Path
+from bakery import claim, fact_file, find, lookup, seal, staging
+from files import make_directory, write
+from lowering_record_fixtures import stop_example_engine
+from scratch import scratch_directory
+from pub::incan_platform.error_text import io_result
+
+
+pub def test_trees_with_equal_project_names_build_their_own_sources() -> Result[None, str]:
+    """
+    Each tree checks and prints its own value the first time, in either order and again after the other ran. Its
+    first check passes too: the local Loaves its reader reaches are admitted before anything is captured.
+    """
+    for order in [["own", "imported"], ["imported", "own"]]:
+        scratch = scratch_directory()?
+        root = scratch.path()
+        store = root.joinpath("bakery")
+        mut programs: list[Path] = []
+        for shape in order:
+            programs.append(equal_names_tree(root.joinpath(shape), shape == "imported")?)
+        for program in programs + [programs[0]]:
+            _ = run(program, store, "check")?
+            printed = run(program, store, "run")?
+            assert printed.strip() == "example", f"{program.0} printed {printed} after the other tree ({order})"
+        stop_example_engine(binary(), store)?
+    return Ok(None)
+
+
+pub def test_trees_with_distinct_project_names_build_their_own_sources() -> Result[None, str]:
+    """The control: with another consumer name the two trees share nothing and each prints its own value."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("bakery")
+    first = equal_names_tree(root.joinpath("own"), false)?
+    second = equal_names_tree(root.joinpath("imported"), true, "other_consumer")?
+    for program in [first, second, first]:
+        _ = run(program, store, "check")?
+        printed = run(program, store, "run")?
+        assert printed.strip() == "example", f"{program.0} printed {printed}"
+    return stop_example_engine(binary(), store)
+
+
+pub def test_a_run_that_meets_two_outputs_under_its_unit_builds_its_own() -> Result[None, str]:
+    """
+    A program's unit holds a second executable beside the one its first run linked. A run from another placement of
+    the same sources pins neither, so it links its own, which the Bakery finds equal to the first, and prints. The
+    first placement still runs the executable it pinned.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("bakery")
+    first = equal_names_tree(root.joinpath("first"), false)?
+    assert run(first, store, "run")?.strip() == "example"
+    identity = match lookup(store, "consumer\t0.1.0\tprogram\tdebug\t")?:
+        Some(found) => found
+        None => return Err("the program's unit is not named in the Bakery")
+    second_variant(store, identity)?
+    match find(store, identity):
+        Ok(_) => return Err("one unit identity with two executables was selected by identity alone")
+        Err(reason) => assert reason.startswith(f"ambiguous unit {identity}:"), reason
+    second = equal_names_tree(root.joinpath("second"), false)?
+    assert run(second, store, "run")?.strip() == "example", "a run over two outputs did not print its own"
+    assert run(first, store, "run")?.strip() == "example", "the first placement lost the executable it pinned"
+    return stop_example_engine(binary(), store)
+
+
+def second_variant(store: Path, identity: str) -> Result[None, str]:
+    """Seal a second executable under `identity`: the first one's files, its executable with other bytes."""
+    fact = match find(store, identity)?:
+        Some(found) => found
+        None => return Err(f"no unit {identity}")
+    held = claim(store, identity)?
+    staged = staging(store, identity)?
+    for file in fact.files:
+        source = match fact_file(store, fact, file.path):
+            Some(path) => path
+            None => return Err(f"unit {identity} has no payload for {file.path}")
+        target = staged.joinpath(file.path)
+        make_directory(target.parent())?
+        mut copy = f"cp '{source.0}' '{target.0}' && chmod u+w '{target.0}'"
+        if file.program:
+            copy += f" && printf 'another output' >> '{target.0}' && chmod +x '{target.0}'"
+        copied = Command.new("/bin/sh").arg("-c").arg(copy).status().map_err((error) => str(error))?
+        assert copied.success(), f"cannot stage {file.path}"
+    _ = seal(store, identity, staged, fact.kind, fact.name, fact.reaches, "a second executable of one unit")?
+    _ = held
+    return Ok(None)
+
+
+def equal_names_tree(root: Path, imported: bool, name: str = "consumer") -> Result[Path, str]:
+    """
+    One tree: the program `name` and its `reader` Loaf, whose `Label` is its own or, with `imported`, the `values`
+    Loaf's. Returns the program's directory.
+    """
+    mut reader_manifest = loaf("reader", "")
+    mut label = "pub type Label = newtype str\n"
+    if imported:
+        reader_manifest = loaf("reader", "\n[dependencies]\nvalues = { path = \"../values\" }\n")
+        label = "from pub::values import Label\n"
+        library(root.joinpath("values"), loaf("values", ""), "pub type Label = newtype str\n")?
+    mut reader = "\npub model Reader:\n    pub text: str\n\n"
+    reader += "    pub def label(self) -> Label:\n        return Label(self.text)\n"
+    library(root.joinpath("reader"), reader_manifest, label + reader)?
+    program = root.joinpath("consumer")
+    make_directory(program.joinpath("src"))?
+    scripts = "\n[project.scripts]\nmain = \"src/main.incn\"\n\n[dependencies]\nreader = { path = \"../reader\" }\n"
+    write(program.joinpath("loaf.toml"), loaf(name, scripts))?
+    main = "from pub::reader import Reader\n\ndef main() -> None:\n    println(Reader(text=\"example\").label().0)\n"
+    write(program.joinpath("src/main.incn"), main)?
+    return Ok(io_result(program.resolve())?)
+
+
+def library(root: Path, manifest: str, source: str) -> Result[None, str]:
+    """A library Loaf with one module."""
+    make_directory(root.joinpath("src"))?
+    write(root.joinpath("loaf.toml"), manifest)?
+    return write(root.joinpath("src/lib.incn"), source)
+
+
+def loaf(name: str, rest: str) -> str:
+    """A manifest naming `name` at version 0.1.0, then `rest`."""
+    return f"[project]\nname = \"{name}\"\nversion = \"0.1.0\"\n{rest}"
+
+
+def run(program: Path, store: Path, command: str) -> Result[str, str]:
+    """Run `incan <command> src/main.incn` in the program's directory against `store` and return what it printed."""
+    outcome = Command
+        .new(binary())
+        .args([command, "src/main.incn"])
+        .current_dir(program.0)
+        .env("INCAN_BAKERY", store.0)
+        .env_remove("INCAN_ENGINE_TRACE")
+        .output()
+        .map_err((error) => str(error))?
+    printed = str(from_utf8(outcome.stdout).map_err((error) => str(error))?)
+    errors = str(from_utf8(outcome.stderr).map_err((error) => str(error))?)
+    if not outcome.status.success():
+        return Err(f"`incan {command}` in {program.0} failed: {printed}{errors}")
+    return Ok(printed)
+
+
+def binary() -> str:
+    """The engine under test, or the installed one."""
+    return get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")

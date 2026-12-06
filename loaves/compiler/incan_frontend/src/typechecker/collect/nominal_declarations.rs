@@ -1,5 +1,9 @@
 //! Collection of consts, statics, models, classes, newtypes, method partials and enums.
 
+use crate::resolved_type_subst::{
+    substitute_method_info, substitute_property_info, substitute_resolved_type, type_param_subst_map,
+};
+
 use super::{
     CanonicalSymbolId, ClassDecl, ClassInfo, CompileError, ConstDecl, EnumDecl, EnumInfo, EnumVariantAliasDecl, Expr,
     HashMap, Ident, InheritedMembers, MethodInfo, MethodPartialDecl, ModelDecl, ModelInfo, NewtypeDecl, NewtypeInfo,
@@ -144,25 +148,22 @@ impl TypeChecker {
             mut properties,
             mut methods,
             mut method_overloads,
-        ) = self.inherit_from_parent(&class.extends);
+        ) = self.inherit_from_parent(class);
 
-        // Add own fields (can override inherited ones)
+        // A later declaration check diagnoses any repeated field. Keep the inherited slot and its default intact.
         let members_private = crate::symbols::members_are_type_private(true, class.visibility);
-        fields.extend(collect_fields(
-            &class.fields,
-            self,
-            &class.name,
-            &class.type_params,
-            members_private,
-        ));
+        for (name, field) in collect_fields(&class.fields, self, &class.name, &class.type_params, members_private) {
+            fields.entry(name).or_insert(field);
+        }
         for field in class
             .fields
             .iter()
             .filter(|field| self.member_binding_is_active(field.span))
         {
-            if !field_order.iter().any(|name| name == &field.node.name) {
-                field_order.push(field.node.name.clone());
+            if field_order.contains(&field.node.name) {
+                continue;
             }
+            field_order.push(field.node.name.clone());
             if let Some(default) = &field.node.default {
                 field_defaults.insert(field.node.name.clone(), default.clone());
                 field_default_metadata.remove(&field.node.name);
@@ -223,41 +224,64 @@ impl TypeChecker {
         }
     }
 
-    /// Inherit fields and methods from a parent class if present.
-    pub(super) fn inherit_from_parent(&self, extends: &Option<String>) -> InheritedMembers {
-        let Some(parent_name) = extends else {
-            return (
-                HashMap::new(),
-                HashMap::new(),
-                HashMap::new(),
-                HashMap::new(),
-                Vec::new(),
-                HashMap::new(),
-                HashMap::new(),
-                HashMap::new(),
-            );
+    /// Project the parent surface, giving its generic parameters the child's binders in declaration order.
+    fn inherit_from_parent(&self, class: &ClassDecl) -> InheritedMembers {
+        let Some(TypeInfo::Class(parent_info)) = class.extends.as_deref().and_then(|name| self.lookup_type_info(name))
+        else {
+            return InheritedMembers::default();
         };
-        let Some(TypeInfo::Class(parent_info)) = self.lookup_type_info(parent_name) else {
-            return (
-                HashMap::new(),
-                HashMap::new(),
-                HashMap::new(),
-                HashMap::new(),
-                Vec::new(),
-                HashMap::new(),
-                HashMap::new(),
-                HashMap::new(),
-            );
-        };
+        let mut fields = parent_info.fields.clone();
+        let (properties, methods, overloads) =
+            if parent_info.type_params.is_empty() || parent_info.type_params.len() != class.type_params.len() {
+                (
+                    parent_info.properties.clone(),
+                    parent_info.methods.clone(),
+                    parent_info.method_overloads.clone(),
+                )
+            } else {
+                let arguments = class
+                    .type_params
+                    .iter()
+                    .map(|param| ResolvedType::TypeVar(param.name.clone()))
+                    .collect::<Vec<_>>();
+                let bindings = type_param_subst_map(&parent_info.type_params, &arguments);
+                for field in fields.values_mut() {
+                    field.ty = substitute_resolved_type(&field.ty, &bindings);
+                }
+                let properties = parent_info
+                    .properties
+                    .iter()
+                    .map(|(name, property)| (name.clone(), substitute_property_info(property, &bindings)))
+                    .collect();
+                let methods = parent_info
+                    .methods
+                    .iter()
+                    .map(|(name, method)| (name.clone(), substitute_method_info(method, &bindings)))
+                    .collect();
+                let overloads = parent_info
+                    .method_overloads
+                    .iter()
+                    .map(|(name, overloads)| {
+                        (
+                            name.clone(),
+                            overloads
+                                .iter()
+                                .map(|method| substitute_method_info(method, &bindings))
+                                .collect(),
+                        )
+                    })
+                    .collect();
+                (properties, methods, overloads)
+            };
         (
-            parent_info.fields.clone(),
+            fields,
             parent_info.field_defaults.as_ref().clone(),
             parent_info.field_default_metadata.as_ref().clone(),
             parent_info.field_provider_libraries.as_ref().clone(),
             parent_info.field_order.clone(),
-            parent_info.properties.clone(),
-            parent_info.methods.clone(),
-            parent_info.method_overloads.clone(),
+            properties,
+            methods,
+            overloads,
         )
     }
 
@@ -273,10 +297,12 @@ impl TypeChecker {
         traits
             .iter()
             .map(|trait_ref| {
-                let module_path = self.trait_bound_module_path(&trait_ref.node.name);
+                let name = self.resolve_trait_bound_name(&trait_ref.node.name, trait_ref.span);
+                let module_path = self.trait_bound_module_path(&name);
+                let source_name = self.trait_bound_source_name(&name);
                 TypeBoundInfo {
-                    name: self.resolve_trait_bound_name(&trait_ref.node.name, trait_ref.span),
-                    source_name: self.trait_bound_source_name(&trait_ref.node.name),
+                    name,
+                    source_name,
                     type_args: trait_ref
                         .node
                         .type_args

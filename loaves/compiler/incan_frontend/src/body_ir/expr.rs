@@ -4,8 +4,10 @@ use super::primitives::{lower_checked_literal, lower_checked_negative_literal};
 use super::refusals::{tuple_type_elements, unsupported_expr_label};
 use super::{
     BodyBuilder, CanonicalSymbolId, HirSourceSpan, IncanPrimitiveType, IncanType, SemanticSourceTargetKind, ast, bir,
-    checked_json, collect, hir_span, lower_unary_op, parameter_types, registry_effects,
+    collect, hir_span, lower_unary_op, parameter_types, registry_effects,
 };
+use crate::typechecker::CheckedCallTarget;
+use incan_lang::lang::conventions::NEWTYPE_TUPLE_FIELD;
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_semantics_core::SymbolNamespace;
 
@@ -15,7 +17,10 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// whole call. Function references do not enter this boundary and keep their callable types.
     pub(super) fn published_expression_type(&self, expr: &ast::Spanned<ast::Expr>) -> Option<IncanType> {
         let span = match &expr.node {
-            ast::Expr::Call(callee, _, _) => callee.span,
+            ast::Expr::Call(callee, _, _) => match self.type_info.checked_call_target(callee) {
+                CheckedCallTarget::Direct(callee) | CheckedCallTarget::Indexed(callee) => callee.span,
+                CheckedCallTarget::Method(_, _) => expr.span,
+            },
             ast::Expr::MethodCall(_, _, _, _) => expr.span,
             ast::Expr::Field(base, _) => return self.published_field_type(base, expr.span),
             _ => return None,
@@ -114,15 +119,22 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// conflict refusal, before selecting the canonical layout. They never parse a key or use later name bindings.
     /// A provider method's checked nongeneric newtype return can supply that authority without a consumer import,
     /// but its own return binding and retained layout must agree; conflicting copies or bindings deny the projection.
-    /// A checked nongeneric newtype identity also authenticates its wrapped slot before its declaring module's body
-    /// is built. Final layout validation still requires that exact owner; module ordering supplies no second identity.
-    /// A checked wrapped-slot reference carries the newtype owner's identity directly, including after a method call.
+    /// The checked wrapped-slot reference carries the newtype declaration identity for every instantiation.
+    /// Native layout validation requires that exact owner, including when it comes from another module.
     pub(super) fn lower_checked_field_projection(
         &self,
         base: &ast::Spanned<ast::Expr>,
         name: &str,
         span: ast::Span,
     ) -> bir::PlaceElem {
+        if name == NEWTYPE_TUPLE_FIELD
+            && let Some(identity) = self.type_info.resolved_identity(span).filter(|identity| {
+                identity.namespace == SymbolNamespace::OrdinaryLexical
+                    && identity.kind == SemanticSourceTargetKind::Newtype
+            })
+        {
+            return bir::PlaceElem::field(name, Some(identity.clone()));
+        }
         let ty = self
             .published_expression_type(base)
             .unwrap_or_else(|| self.resolve_ty(base.span));
@@ -137,36 +149,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         } else {
             ty
         };
-        if name == "0"
-            && matches!(ty, IncanType::Named(_))
-            && let Some(identity) = self.type_info.resolved_identity(span).filter(|identity| {
-                identity.namespace == SymbolNamespace::OrdinaryLexical
-                    && identity.kind == SemanticSourceTargetKind::Newtype
-            })
-        {
-            return bir::PlaceElem::field(name, Some(identity.clone()));
-        }
-        if name == "0"
-            && let IncanType::Generic { base: owner, args } = &ty
-            && let Some(identity) = parameter_types::retained_nominal_identity(owner, self.type_info)
-                .filter(|identity| identity.kind == SemanticSourceTargetKind::Newtype)
-        {
-            if let Some(declaration) = self.local_nominal_declarations.values().find(|declaration| {
-                declaration.canonical == *identity
-                    && declaration.template_carrier_name() == *owner
-                    && declaration.type_parameters.len() == args.len()
-                    && declaration.fields == ["0"]
-            }) && (self.type_info.body_ir_newtypes.field_owner(span, self.type_info) == Some(identity)
-                || self.newtype_implementation.as_ref() == Some(identity)
-                    && self.type_info.resolved_identity(span) == Some(identity)
-                || checked_json::has_checked_string_payload(declaration, args, self.type_info, self.module_identity))
-            {
-                return bir::PlaceElem::field(name, Some(declaration.canonical.clone()));
-            }
-            // A shared reference identity cannot replace the atomic generic payload proof.
-            return bir::PlaceElem::field(name, None);
-        }
-        if name == "0"
+        if name == NEWTYPE_TUPLE_FIELD
             && let IncanType::Named(owner) = &ty
             && let ast::Expr::MethodCall(_, _, _, _) = &base.node
             && let Some(returned) = self
@@ -177,7 +160,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             let identity = self.published_newtype_field_owner(owner, returned.as_ref()).cloned();
             return bir::PlaceElem::field(name, identity);
         }
-        if name == "0"
+        if name == NEWTYPE_TUPLE_FIELD
             && let IncanType::Named(owner) = &ty
             && let Some(identity) = parameter_types::retained_nominal_identity(owner, self.type_info)
                 .filter(|identity| identity.kind == SemanticSourceTargetKind::Newtype)
@@ -192,7 +175,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             if let Some(identity) = self.retained_native_field_identity(&ty, name) {
                 return bir::PlaceElem::field(name, Some(identity));
             }
-            if name == "0" && matches!(ty, IncanType::Generic { .. }) {
+            if name == NEWTYPE_TUPLE_FIELD && matches!(ty, IncanType::Generic { .. }) {
                 return bir::PlaceElem::field(name, None);
             }
             if let Some(identity) = self.type_info.resolved_identity(span)
@@ -365,6 +348,23 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     ) -> bir::Operand {
         self.retain_result_scalar_context(expr);
         let span = hir_span(expr.span);
+        if let Some((actual, expected)) = self.type_info.held_callable_conversion(expr) {
+            let actual = self.checked_type(actual);
+            let destination = self
+                .type_info
+                .held_callable_forwarding(expr)
+                .then(|| self.checked_type(expected));
+            let prior = self.type_overrides.insert(expr.span, actual);
+            let value = self.lower_expression_form(expr, scope, span, out);
+            self.type_overrides.remove(&expr.span);
+            if let Some(prior) = prior {
+                self.type_overrides.insert(expr.span, prior);
+            }
+            return match destination {
+                Some(destination) => self.push_assign_temp(bir::Rvalue::Use(value), destination, scope, span, out),
+                None => value,
+            };
+        }
         if let Some(value) = self.lower_checked_expression_value(expr, scope, span, out) {
             return value;
         }
@@ -436,14 +436,19 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 self.source_place_operand(place, &ty)
             }
             ast::Expr::Literal(lit) => bir::Operand::Constant(lower_checked_literal(lit, &self.resolve_ty(expr.span))),
-            ast::Expr::Paren(inner) => self.lower_expr_to_operand(inner, scope, out),
+            ast::Expr::Paren(inner) | ast::Expr::BracketCallee(inner) => self.lower_expr_to_operand(inner, scope, out),
             ast::Expr::Field(base, name) => self.lower_field_value(expr, base, name, scope, span, out),
             ast::Expr::Index(base, index) => {
+                if let Some(super::CompoundIndexRead::Projection(place)) = self.take_compound_index_read(expr.span) {
+                    let ty = self.resolve_ty(expr.span);
+                    return self.source_place_operand(place, &ty);
+                }
                 if let Some(call) = self.type_info.rust.checked_calls.get(&expr.span).cloned() {
                     return self.lower_checked_native_index(base, index, &call, expr.span, scope, out);
                 }
-                let index_operand = self.lower_checked_index_operand(base, index, scope, out);
+                // Written order: the indexed value, then the index (#3886).
                 let mut place = self.lower_expr_to_place(base, scope, out);
+                let index_operand = self.lower_checked_index_operand(base, index, scope, out);
                 place.projection.push(bir::PlaceElem::Index(Box::new(index_operand)));
                 let ty = self.resolve_ty(expr.span);
                 self.source_place_operand(place, &ty)
@@ -763,8 +768,12 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             }
             // A `__getitem__` hook returns a value; it is not a projection of its receiver.
             ast::Expr::Index(base, index) if self.type_info.resolved_operator_call(expr.span).is_none() => {
-                let index_operand = self.lower_checked_index_operand(base, index, scope, out);
+                if let Some(super::CompoundIndexRead::Projection(place)) = self.take_compound_index_read(expr.span) {
+                    return place;
+                }
+                // Written order: the indexed value, then the index (#3886).
                 let mut place = self.lower_expr_to_place(base, scope, out);
+                let index_operand = self.lower_checked_index_operand(base, index, scope, out);
                 self.project_through_reference(&mut place);
                 place.projection.push(bir::PlaceElem::Index(Box::new(index_operand)));
                 place

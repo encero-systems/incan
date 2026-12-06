@@ -57,6 +57,7 @@ impl TypeChecker {
             if let Some(method) = info.methods.get(name) {
                 candidates.push(InteropAdapterSig {
                     name: format!("{}.{}", nt.name, name),
+                    identity: method.identity.clone(),
                     receiver: method.receiver,
                     params: method.params.iter().map(|param| param.ty.clone()).collect(),
                     return_type: method.return_type.clone(),
@@ -86,6 +87,7 @@ impl TypeChecker {
                     let return_display = self.rust_display_for_owner_path(method.signature.return_type.as_str(), path);
                     candidates.push(InteropAdapterSig {
                         name: format!("rust::{}.{name}", path),
+                        identity: None,
                         receiver,
                         params,
                         return_type: self.resolved_type_from_rust_display(return_display.as_str()),
@@ -248,8 +250,8 @@ impl TypeChecker {
                     self.errors.push(errors::interop_adapter_input_mismatch(
                         &nt.name,
                         adapter.name.as_str(),
-                        &expected_input.to_string(),
-                        &found_input.to_string(),
+                        &self.diagnostic_type(&expected_input),
+                        &self.diagnostic_type(&found_input),
                         edge.node.adapter.span,
                     ));
                 }
@@ -262,7 +264,7 @@ impl TypeChecker {
                     self.errors.push(errors::interop_via_adapter_must_be_infallible(
                         &nt.name,
                         adapter.name.as_str(),
-                        &adapter.return_type.to_string(),
+                        &self.diagnostic_type(&adapter.return_type),
                         edge.node.adapter.span,
                     ));
                 }
@@ -285,7 +287,7 @@ impl TypeChecker {
                     self.errors.push(errors::interop_try_adapter_requires_result_or_option(
                         &nt.name,
                         adapter.name.as_str(),
-                        &adapter.return_type.to_string(),
+                        &self.diagnostic_type(&adapter.return_type),
                         edge.node.adapter.span,
                     ));
                     ResolvedType::Unknown
@@ -297,8 +299,8 @@ impl TypeChecker {
             self.errors.push(errors::interop_adapter_output_mismatch(
                 &nt.name,
                 adapter.name.as_str(),
-                &expected_output.to_string(),
-                &adapted_return.to_string(),
+                &self.diagnostic_type(&expected_output),
+                &self.diagnostic_type(&adapted_return),
                 edge.node.adapter.span,
             ));
         }

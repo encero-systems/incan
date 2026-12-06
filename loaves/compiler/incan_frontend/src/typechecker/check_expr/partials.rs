@@ -141,8 +141,8 @@ impl TypeChecker {
                 && !self.types_compatible(actual, &param.ty)
             {
                 self.errors.push(errors::type_mismatch(
-                    &param.ty.to_string(),
-                    &actual.to_string(),
+                    &self.diagnostic_type(&param.ty),
+                    &self.diagnostic_type(&actual),
                     arg.value.span,
                 ));
             }
@@ -212,8 +212,12 @@ impl TypeChecker {
             }
             return None;
         }
+        let project_source = self
+            .type_info
+            .resolved_identity(partial.target.span)
+            .is_some_and(|identity| self.callable_source_is_in_current_project(identity));
         self.emit_explicit_bound_errors(
-            &target.callee,
+            (&target.callee, project_source),
             &target.bounds,
             &target.bound_details,
             bindings,
@@ -346,7 +350,7 @@ impl TypeChecker {
         );
         let method_ty = ResolvedType::Function(params, Box::new(ret));
         if let Some(identity) = info.identity {
-            self.type_info.record_resolved_identity(target.span, identity);
+            self.record_nominal_member_identity(&type_name, target.span, identity);
         }
         self.type_info
             .expressions

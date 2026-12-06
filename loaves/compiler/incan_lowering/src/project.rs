@@ -78,6 +78,7 @@ fn project_module(modules: &[BodyIrModule], position: usize) -> Result<BodyIrMod
     let module = &modules[position];
     let mut projection = BodyIrModule::declarations_only(module.module_id.path().to_owned());
     append_specialized_project_trait_bodies(module, modules, &mut projection.bodies)?;
+    projection.inherited_receiver_bodies = module.inherited_receiver_bodies.clone();
     for declaration in &module.nominal_declarations {
         let mut declaration = declaration.clone();
         declaration.name = if declaration.type_parameters.is_empty() {
@@ -109,6 +110,9 @@ fn merge_project_modules(context: &mut BodyIrModule, projections: Vec<BodyIrModu
     for projection in projections {
         owners.push(projection.module_id.path().to_owned());
         context.bodies.extend(projection.bodies);
+        context
+            .inherited_receiver_bodies
+            .extend(projection.inherited_receiver_bodies);
         for declaration in projection.nominal_declarations {
             if !retains_nominal(context, &declaration)? {
                 context.nominal_declarations.push(declaration);

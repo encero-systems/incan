@@ -1,0 +1,24 @@
+# behavior: a Rust Result carries its borrowed success value through a match and through a named carrier consumed with ? (#2947)
+# expect-stdout:
+
+from rust::std::ffi import CStr, FromBytesWithNulError
+
+
+def read_c_string(data: Borrowed[bytes]) -> Result[Borrowed[CStr], FromBytesWithNulError] from data:
+    return CStr.from_bytes_with_nul(data)
+
+
+def size(data: Borrowed[bytes]) -> Result[int, FromBytesWithNulError]:
+    result = read_c_string(data)
+    value = result?
+    return Ok(int(value.count_bytes()))
+
+
+def main() -> None:
+    data = b"abc\0"
+    match read_c_string(data):
+        Ok(value) => assert value.count_bytes() == 3
+        Err(_) => assert false
+    match size(data):
+        Ok(count) => assert count == 3
+        Err(_) => assert false

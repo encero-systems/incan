@@ -14,6 +14,7 @@ These derives belong to every declaration of the kind, without `@derive(...)`:
 | `newtype` | `Debug` when the underlying type implements it; `Clone` as listed below; `Copy` as listed under [Copy](derives/copying_default.md#copy) |
 
 - An automatic derive satisfies a generic bound on the same trait.
+- An enum's authored `__eq__` supplies equality through `PartialEq` and through `Eq` when the enum has the automatic `Eq` shape. A type's authored `clone` supplies the implementation called under `Clone`.
 - Writing an automatic derive in `@derive(...)` is accepted and adds nothing.
 - A class whose name starts with `_` and whose fields contain a directly imported Rust type omits automatic `Debug`. An explicit or implied `Debug` derive still applies and requires the fields to implement it. A private class with only source fields keeps automatic `Debug`.
 - A newtype carries `Clone` when its underlying type implements `Clone` or is `Copy`. The newtype's own type parameters count as implementing `Clone`, and the newtype is then `Clone` for the type arguments that are. A newtype over a `rust::` type or a `rusttype` carries `Clone` only through `@derive(Clone)` or `@rust.derive(Clone)`.
@@ -177,11 +178,26 @@ def wrap[T](value: T) -> int:                           # refused: Stream(item=v
     return 1
 ```
 
+A function or method acquires the bounds required by a trait in its parameter or return type when the trait is instantiated with the callable's own type parameter. The bounds hold in the body and apply to the type argument at each call.
+
+```incan
+trait DataSet[T with Clone]:
+    def item(self) -> T: ...
+
+trait BoundedDataSet[T with Clone] with DataSet[T]:
+    def bound(self) -> T: ...
+
+def upcast[T](value: BoundedDataSet[T]) -> DataSet[T]:
+    return value
+```
+
 ### Operations on a type parameter
 
 - A function or method body applies these to values of its own type parameter `T` without a declared bound: `==`, `!=`, `<`, `<=`, `>`, `>=`, `+`, `-` and `*`; `{value:?}`; `.clone()`; reading a `T` out of a `list[T]` by index or slice, or out of a `dict[K, T]` by key; using a `T` as a `set` element or `dict` key; and passing a `T` to a generic function or method that does one of these.
+- Passing a callable's own type parameter to a function or method of the same project supplies the callee's `Clone` and `Debug` requirements and its declared `PartialEq`, `PartialOrd`, `Eq`, and `Hash` bounds. The same applies to the standard arithmetic bounds `Add[T, T]`, `Sub[T, T]`, and `Mul[T, T]`, where both arguments of the trait are the callee's type parameter. The supplied bound applies when a call binds that parameter to a concrete type. A caller in another package declares the bound on its own type parameter.
 - A comprehension, `sorted()` call or spread that keeps its source collection and copies elements of a type parameter needs a `Clone` bound on that parameter; without one it is refused with a message naming the parameter.
 - A call's type argument provides each operation the body applies to its type parameter. A type argument that does not implement `Eq` and `Hash`, for a type parameter used as a set element or dict key, is refused (`INCAN-T0114`, see [Set elements and dict keys](derives/comparison.md#set-elements-and-dict-keys)).
+- A built-in number satisfies `Add[T, T]`, `Sub[T, T]`, or `Mul[T, T]` when the corresponding operation on two values of `T` produces `T`. The bound and the expression use the same numeric type rules.
 - Inside the function, method, model, class, enum or newtype that declares it, a type parameter `T` is one type the declaration does not choose. Where a `T` is expected, as a returned, bound, assigned, appended, yielded or passed value, alone or inside a `list[T]`, `dict[K, T]`, `Option[T]` or `Result[T, E]`, a value of a concrete type (`0`, `"s"`) or of another type parameter is refused (`INCAN-T0001`). A value of `T` and a `&T` are accepted. A call binds its callee's own type parameters from its arguments, so `ident(0)` for `def ident[U](x: U) -> U` is accepted in such a body.
 - In the same declaration, a value of `T` is not a value of a concrete type. Where an `int`, a `str`, a model, a collection of another element type, a function type or a union with no `T` member is expected, a value of `T` is refused (`INCAN-T0001`): `return x` for an `int` result of `def f[T](x: T)`. Where a trait is expected, a value of `T` is accepted when a bound of `T` names that trait or a subtrait of it, and refused otherwise (`INCAN-T0001`). A `CallableN` bound does not make it a value of a function type.
 - A method call on a value of `T` calls a method that the trait of one of its bounds, or a supertrait of that trait, declares, or `.clone()`. Any other method call is refused (`INCAN-T0001`), under a builtin trait's bound too: `x.to_string()` for `T with Display`. Under a bound on a Rust trait, a method call is accepted, and the Rust trait decides whether it builds.

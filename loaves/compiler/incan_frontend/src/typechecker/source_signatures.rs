@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use incan_semantics_core::CanonicalSymbolId;
+use incan_semantics_core::body_ir::ImplementedTrait;
 use incan_semantics_core::stable_identity::source_signature::SourceSignatureContext;
 use incan_semantics_core::stable_identity::{StableDeclarationContext, StableDeclarationId};
 
@@ -30,6 +31,7 @@ impl TypeChecker {
                 parameters: &binding.params,
                 ownership: self.type_info.declarations.ownership_contracts.get(canonical),
                 receiver_offset: 0,
+                implements: &[],
             },
             &binding.return_type,
             binding.is_async,
@@ -58,8 +60,21 @@ impl TypeChecker {
         }
     }
 
+    /// The key this module's own check gave each of its methods: its stable identity, owner, name and signature, as a
+    /// body record spells it. Overloads of one name differ in their signature, so each has a key of its own.
+    pub(crate) fn own_method_keys(&self) -> impl Iterator<Item = (&CanonicalSymbolId, String)> {
+        self.type_info
+            .declarations
+            .source_identities
+            .iter()
+            .filter(|(member, _)| member.kind == incan_semantics_core::SemanticSourceTargetKind::Method)
+            .map(|(member, identity)| (member, identity.render_compact()))
+    }
+
     /// Freeze source identities using settled collected signatures, before defaults, bodies or decorator rebinding.
+    /// The trait instantiations each method implements are recorded first, from the same collected declarations.
     pub(super) fn record_source_declaration_identities(&mut self, program: &Program) {
+        self.record_implemented_traits(program);
         let nominals = self.checked_nominal_type_identities();
         let mut identities = BTreeMap::new();
         for declaration in &program.declarations {
@@ -79,6 +94,7 @@ impl TypeChecker {
                         parameters: &binding.params,
                         ownership: self.type_info.declarations.ownership_contracts.get(canonical),
                         receiver_offset: 0,
+                        implements: &[],
                     },
                     &binding.return_type,
                     binding.is_async,
@@ -157,6 +173,12 @@ impl TypeChecker {
                         parameters: &callable_parameters,
                         ownership: self.type_info.declarations.ownership_contracts.get(canonical),
                         receiver_offset: usize::from(candidate.receiver.is_some()),
+                        implements: self
+                            .type_info
+                            .declarations
+                            .implemented_traits
+                            .get(canonical)
+                            .map_or(&[], Vec::as_slice),
                     },
                     &candidate.return_type,
                     candidate.is_async,
@@ -219,11 +241,13 @@ fn record_enum_variant_identities(
     }
 }
 
-/// The checked callable frame and its source slots; method ownership indices exclude the prepended receiver.
+/// The checked callable frame and its source slots; method ownership indices exclude the prepended receiver. A method
+/// that implements trait methods carries the trait instantiations it implements.
 struct SourceInputs<'a> {
     parameters: &'a [CallableParam],
     ownership: Option<&'a CheckedOwnershipContract>,
     receiver_offset: usize,
+    implements: &'a [ImplementedTrait],
 }
 
 /// Project one checked callable with explicit binder and owner context; unresolved types publish no portable key.
@@ -258,10 +282,11 @@ fn source_callable_identity(
             parameter.ty = semantic_type_from_resolved(&mode.underlying);
         }
     }
-    let signature = SourceSignatureContext { nominals, binders }.callable(
+    let signature = SourceSignatureContext { nominals, binders }.method(
         &parameters,
         &semantic_type_from_resolved(return_type),
         is_async,
+        inputs.implements,
     )?;
     StableDeclarationId::from_canonical(canonical, Some(signature), owner)
 }
@@ -318,7 +343,7 @@ mod tests {
         let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
         let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
         let mut checker = TypeChecker::new();
-        if let Err(errors) = checker.check_program(&program) {
+        if let Err(errors) = checker.check_test_program(&program) {
             checker.errors = errors;
         }
         Ok(checker
@@ -389,7 +414,7 @@ mod tests {
         let mut checker = TypeChecker::new();
         checker.set_current_module_path(Some(vec!["engine_messages".into()]));
         checker
-            .check_program(&program)
+            .check_test_program(&program)
             .map_err(|errors| format!("{errors:?}"))?;
 
         for name in ["Failed", "Cancelled"] {
@@ -426,7 +451,7 @@ mod tests {
         let mut checker = TypeChecker::new();
         checker.set_current_module_path(Some(vec!["engine_programs".into()]));
         checker
-            .check_program(&program)
+            .check_test_program(&program)
             .map_err(|errors| format!("{errors:?}"))?;
 
         let fields = checker

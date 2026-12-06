@@ -1,6 +1,7 @@
 //! Field and alias errors (RFC 021).
 
 use super::{CompileError, Span};
+use incan_semantics_core::CanonicalSymbolId;
 
 // -- Fields & aliases (RFC 021) ----------------------------------------------
 
@@ -17,6 +18,57 @@ pub fn direct_recursive_class_field(class_name: &str, field: &str, span: Span) -
         span,
     )
     .with_hint("Store the field as `Option[...]` or in a collection such as `list[...]`")
+}
+
+/// Report a bare generic base whose argument slots the child cannot fill positionally.
+pub fn bare_generic_parent_arity(parent: &str, required: usize, supplied: usize, span: Span) -> CompileError {
+    CompileError::type_error(
+        format!("Generic parent `{parent}` needs {required} type arguments, but the child declares {supplied} type parameters"),
+        span,
+    )
+    .with_primary_label("this bare parent cannot bind all type arguments in order")
+    .with_hint("Declare the same number of type parameters on the child as on the parent.")
+}
+
+/// A class receiver used at a parent-typed argument cannot be supplied by a child class.
+pub fn inherited_receiver_requires_parent(
+    method: &CanonicalSymbolId,
+    parent: &CanonicalSymbolId,
+    extends: Span,
+    call: Span,
+    same_source: bool,
+) -> CompileError {
+    let error = CompileError::type_error(
+        format!(
+            "Cannot inherit method `{}`: its receiver is passed where `{}` is required",
+            method.declaration_name, parent.declaration_name
+        ),
+        extends,
+    )
+    .with_primary_label("this inheritance changes the method's receiver type")
+    .with_related_declaration(method.clone(), "inherited method declared here")
+    .with_hint("Change the parameter to a trait both classes adopt, or override the method in the child.");
+    if same_source {
+        error.with_related_span(call, "this call requires the declaring class")
+    } else {
+        error.with_related_declaration_at(method.clone(), call, "this call requires the declaring class")
+    }
+}
+
+/// Reject a child field that would replace an inherited storage slot.
+pub fn inherited_field_redeclaration(
+    class: &str,
+    field: &str,
+    span: Span,
+    inherited: Option<&CanonicalSymbolId>,
+) -> CompileError {
+    let error = CompileError::type_error(format!("Class `{class}` redeclares inherited field `{field}`"), span)
+        .with_primary_label("this declaration repeats an inherited field")
+        .with_hint("Remove the field declaration from the child, or give the child's field a different name.");
+    match inherited {
+        Some(identity) => error.with_related_declaration(identity.clone(), "inherited field declared here"),
+        None => error,
+    }
 }
 
 /// Report access to a class field that is not visible from the current member-access context.
@@ -102,9 +154,19 @@ pub fn property_called_as_method(property: &str, span: Span) -> CompileError {
 
 /// Report a method call on a receiver type that has no method of that name.
 pub fn missing_method(type_name: &str, method: &str, span: Span) -> CompileError {
-    CompileError::type_error(format!("Type '{}' has no method '{}(...)'", type_name, method), span)
+    missing_method_diagnostic(type_name, method, span)
         .with_hint("Check the method name spelling and receiver type")
         .with_hint("If this is your type, implement the method on the class/model/newtype")
+}
+
+/// Report a slice of a value whose type cannot declare a slicing hook.
+pub fn unsliceable_type(type_name: &str, method: &str, span: Span) -> CompileError {
+    missing_method_diagnostic(type_name, method, span).with_hint("Slice a value whose type supports slicing")
+}
+
+/// Keep missing method wording consistent for explicit calls and syntax that selects a hook.
+fn missing_method_diagnostic(type_name: &str, method: &str, span: Span) -> CompileError {
+    CompileError::type_error(format!("Type '{type_name}' has no method '{method}(...)'"), span)
 }
 
 /// The imported Rust item shape is known but currently unsupported in this language surface.

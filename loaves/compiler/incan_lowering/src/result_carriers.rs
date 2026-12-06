@@ -32,6 +32,7 @@ use crate::options::{
 };
 use crate::plan_indices::{plan_index, table_position};
 use crate::statements::{carrier_payload, is_nominal_type};
+use crate::static_observations::StaticObservation;
 
 /// Materialize checked carrier and text conversions at a concrete call, return, or collection boundary.
 ///
@@ -55,6 +56,7 @@ pub fn typed_carrier_operand(
     }
     if let SourceOperand::Place(read) = operand
         && read.fact == OwnershipFact::Copy
+        && read.place.global().is_none()
         && native_copy_type(builder, ty)
         && !is_element_place(builder, &read.place)?
     {
@@ -298,13 +300,37 @@ pub fn lower_carrier_method(
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
+    let option_method = method.builtin_option();
+    let result_method = method.builtin_result();
+    if matches!(option_method, Some(OptionMethodId::IsSome | OptionMethodId::IsNone))
+        || matches!(result_method, Some(ResultMethodId::IsOk | ResultMethodId::IsErr))
+    {
+        if let [ArgumentElement::One(SourceOperand::Place(read))] = arguments
+            && let Some(observation) = StaticObservation::for_place(builder, &read.place, span)?
+        {
+            let (_, declaration) = carrier_layout(builder, &observation.selected)?;
+            if method.intrinsic_carrier != carrier_name(&declaration.carrier) {
+                return Err("invalid Body IR intrinsic carrier method identity".into());
+            }
+            let output = observation.emit(builder, PlanType::Bool, Vec::new(), span, |frame, source| {
+                let target = temporary(frame, PlanType::Bool, span);
+                lower_carrier_method_plan(frame, option_method, result_method, source, target.clone(), None, span)?;
+                Ok(read_place(target, false, span))
+            })?;
+            let target = call_destination(builder, destination, PlanType::Bool, span)?;
+            builder.emit(plan_assign(
+                target,
+                RvalueKind::Use(read_place(output, false, span)),
+                span,
+            ));
+            return Ok(());
+        }
+    }
     let source = carrier_receiver(builder, arguments, span)?;
     let (_, declaration) = carrier_layout(builder, &place_type(&builder.locals, &source))?;
     if method.intrinsic_carrier != carrier_name(&declaration.carrier) {
         return Err("invalid Body IR intrinsic carrier method identity".into());
     }
-    let option_method = method.builtin_option();
-    let result_method = method.builtin_result();
     if (declaration.carrier == Carrier::Option && option_method.is_none())
         || (declaration.carrier == Carrier::Result && result_method.is_none())
     {

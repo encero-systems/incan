@@ -1,7 +1,7 @@
 //! Class declaration checking and native class trait adoption.
 
 use super::{
-    CallableMarkerOwner, CanonicalSymbolId, ClassDecl, DerivedKind, DerivedMember, FieldDecl, FieldInfo, Program,
+    CallableMarkerOwner, CanonicalSymbolId, ClassDecl, DerivedKind, DerivedMember, FieldDecl, Program,
     ResolvedTraitAdoption, RustItemKind, RustItemMetadata, RustTraitAssoc, ScopeKind, SemanticSourceTargetKind, Span,
     Spanned, Symbol, SymbolKind, TraitBound, TypeChecker, TypeInfo, Visibility, derives, errors,
 };
@@ -13,7 +13,6 @@ impl TypeChecker {
         class: &ClassDecl,
     ) -> (crate::symbols::PreparedScope, Vec<ResolvedTraitAdoption>) {
         self.symbols.enter_scope(ScopeKind::Class);
-        self.refuse_unbounded_class_members(class);
 
         // ---- Generic scope and derives ----
         for param in &class.type_params {
@@ -27,6 +26,8 @@ impl TypeChecker {
                 SemanticSourceTargetKind::GenericBinder,
             );
         }
+        self.check_declaration_type_param_bounds(&class.type_params);
+        self.enter_owner_bound_scope(&class.type_params);
         self.refuse_unsupported_callable_markers(
             &class.type_params,
             CallableMarkerOwner::Nominal {
@@ -38,12 +39,7 @@ impl TypeChecker {
         let derives = self.check_class_derives(class);
         self.validate_made_private_decorators(&class.decorators, class.visibility, &format!("class '{}'", class.name));
 
-        // Check base class exists
-        if let Some(base) = &class.extends
-            && self.symbols.lookup(base).is_none()
-        {
-            self.errors.push(errors::unknown_symbol(base, Span::default()));
-        }
+        self.check_class_parent(class);
 
         // ---- Trait and field validation ----
         let resolved_trait_adoptions = self.check_class_trait_adoptions(class, &derives);
@@ -52,6 +48,7 @@ impl TypeChecker {
             .iter()
             .filter(|field| self.member_binding_is_active(field.span))
             .collect::<Vec<_>>();
+        self.refuse_inherited_field_redeclarations(class, &active_class_fields);
         self.refuse_awaitable_adoptions(&class.name, &resolved_trait_adoptions);
         self.refuse_pub_on_trait_implementations(&class.name, &class.traits, &class.methods);
 
@@ -99,7 +96,49 @@ impl TypeChecker {
 
         self.check_class_fields(class, active_class_fields);
 
+        self.current_type_param_bound_details.pop();
         (self.symbols.suspend_scope(), resolved_trait_adoptions)
+    }
+
+    /// A bare generic base binds only when each parent parameter has a child parameter in the same position.
+    fn check_class_parent(&mut self, class: &ClassDecl) {
+        let Some(base) = &class.extends else { return };
+        let span = class.extends_span.unwrap_or_default();
+        match self.lookup_type_info(base) {
+            Some(TypeInfo::Class(parent))
+                if !parent.type_params.is_empty() && parent.type_params.len() != class.type_params.len() =>
+            {
+                self.errors.push(errors::bare_generic_parent_arity(
+                    base,
+                    parent.type_params.len(),
+                    class.type_params.len(),
+                    span,
+                ));
+            }
+            None if self.symbols.lookup(base).is_none() => self.errors.push(errors::unknown_symbol(base, span)),
+            _ => {}
+        }
+    }
+
+    /// A child keeps the ancestor's storage identity, even when the inherited field is private.
+    fn refuse_inherited_field_redeclarations(&mut self, class: &ClassDecl, fields: &[&Spanned<FieldDecl>]) {
+        let Some(TypeInfo::Class(parent)) = class.extends.as_deref().and_then(|name| self.lookup_type_info(name))
+        else {
+            return;
+        };
+        let errors = fields
+            .iter()
+            .filter_map(|field| {
+                let inherited = parent.fields.get(&field.node.name)?;
+                Some(errors::inherited_field_redeclaration(
+                    &class.name,
+                    &field.node.name,
+                    field.span,
+                    inherited.identity.as_ref(),
+                ))
+            })
+            .collect::<Vec<_>>();
+        self.errors.extend(errors);
     }
 
     /// Check class members after its field/default producer returns, then complete its declaration-only surface
@@ -156,12 +195,12 @@ impl TypeChecker {
         resolved_trait_adoptions: &[ResolvedTraitAdoption],
     ) {
         if let Some(TypeInfo::Class(info)) = self.lookup_type_info(&class.name).cloned() {
-            let method_spans = Self::method_decl_spans_by_name(&class.methods);
             self.validate_multi_instantiation_trait_surface(
                 &class.name,
                 resolved_trait_adoptions,
                 &info.method_overloads,
-                &method_spans,
+                &class.fields,
+                &class.methods,
             );
         }
         let member_spans = class
@@ -393,6 +432,9 @@ impl TypeChecker {
 
     /// Consume active class fields in source order, retaining checked types and defaults before JSON-form checks.
     /// Class field metadata refusals run first in the coordinator and do not suppress these independent checks.
+    ///
+    /// A field is a member, reached through a value of the class, never a lexical binding: a name in a default,
+    /// a method or a method's parameter default means what it means in the declaring module.
     pub(super) fn check_class_fields(&mut self, class: &ClassDecl, fields: Vec<&Spanned<FieldDecl>>) {
         let mut json_members = Vec::new();
         for field in fields {
@@ -406,41 +448,7 @@ impl TypeChecker {
                 &ty,
                 field.span,
             );
-            json_members.push((DerivedMember::Field(&field.node.name), ty.clone(), field.span));
-            self.symbols.define(Symbol {
-                name: field.node.name.clone(),
-                kind: SymbolKind::Field(FieldInfo {
-                    identity: Some(self.symbols.member_declaration_identity(
-                        &field.node.name,
-                        SemanticSourceTargetKind::Field,
-                        field.span,
-                    )),
-                    record_identity: crate::symbols::field_record_identity(&field.node),
-                    record_canonical: crate::symbols::field_record_canonical(&field.node),
-                    renamed_from: crate::symbols::field_renamed_from(&field.node),
-                    renamed_from_lifecycle: crate::symbols::field_renamed_from_lifecycle(&field.node),
-                    default_is_empty: crate::symbols::field_default_is_empty(&field.node),
-                    surface_type_name: Some(crate::symbols::field_surface_type_name(&field.node.ty.node, &ty)),
-                    ty,
-                    visibility: field.node.visibility,
-                    is_type_private: crate::symbols::field_is_type_private(
-                        &field.node,
-                        crate::symbols::members_are_type_private(true, class.visibility),
-                    ),
-                    owner: Some(class.name.clone()),
-                    has_default: field.node.default.is_some(),
-                    alias: field.node.metadata.alias.clone(),
-                    description: field.node.metadata.description.clone(),
-                    made_private: field
-                        .node
-                        .metadata
-                        .made_private
-                        .as_ref()
-                        .map(crate::symbols::MadePrivateInfo::from_field),
-                }),
-                span: field.span,
-                scope: 0,
-            });
+            json_members.push((DerivedMember::Field(&field.node.name), ty, field.span));
             if let Some(default) = &field.node.default {
                 let field_ty = self.resolve_stored_type_checked(&field.node.ty);
                 self.check_work.field_defaults += 1;
@@ -449,8 +457,8 @@ impl TypeChecker {
                     && !self.record_validated_newtype_coercion_if_possible(&default_ty, &field_ty, default.span)
                 {
                     self.errors.push(errors::type_mismatch(
-                        &field_ty.to_string(),
-                        &default_ty.to_string(),
+                        &self.diagnostic_type(&field_ty),
+                        &self.diagnostic_type(&default_ty),
                         default.span,
                     ));
                 }

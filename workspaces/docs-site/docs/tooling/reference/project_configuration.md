@@ -63,15 +63,19 @@ pricing = { path = "../producer" }
 
 Accepted local-edge fields are `path`, `optional` (default `false`), `default-features` (default `true`) and `features` (default empty). A local edge with `loaf` names a sibling Rust facet. An Incan dependency's alias is its `pub::ALIAS` namespace.
 
+A path dependency that is not a member of the root project's workspace is admitted by copy when the project is resolved: Oven copies what the dependency's source archive would hold for a registry user, which is its `loaf.toml`, the sources its facets select, its `oven.lock`, and a license and README at its root when present, into the bakery under the digest of that archive, and the root's `oven.lock` records the digest. Admission does not require a license or a README; publication does. Files no facet selects, such as notes or tests outside the source root, are not copied, and a selected link or a file that is not a regular file is refused by name. A workspace member is not admitted.
+
+A consumer builds an admitted dependency from its admitted copy, with or without an `oven.lock`, and never admits it again on its own. Later edits to the dependency's directory reach the consumer only after `oven update NAME` admits it again, and the consumer still builds when that directory is gone. The root's `oven.lock` pins the admitted digest; without a lock, the bakery remembers the admission for every consumer that uses it. A workspace member builds from its sources, so its edits reach the other members at once.
+
 A registry dependency requires `loaf` and `version`. It also accepts `features` (default empty), `default-features` (default `true`), `optional` (default `false`) and `target`.
 
 ```toml
 [dependencies]
 regex = { loaf = "crates-io/regex", version = "1" }
-json = { loaf = "crates-io/serde_json", version = "1", features = ["preserve_order"] }
+serde = { loaf = "crates-io/serde", version = "1", features = ["derive"] }
 ```
 
-The dependency key is the code-facing alias. `package`, `crate`, bare string values and the `[rust-dependencies]` table are refused with the corresponding `loaf` form. A requirement must match an available toolchain registry unit. Declaration does not download a Loaf. `target` accepts an exact target triple or a supported `cfg(...)` predicate. A Cargo manifest is not a dependency source: a `Cargo.toml` beside `loaf.toml` is never read, and `run`, `build`, `test`, `lint` and `check` warn that it was ignored, naming it.
+The dependency key is the code-facing alias. `package`, `crate`, bare string values and the `[rust-dependencies]` table are refused with the corresponding `loaf` form. A registry request needs an installed declaration that names the package, offers a compatible version and covers the requested features. Declaration does not download a Loaf. `target` accepts an exact target triple or a supported `cfg(...)` predicate. A Cargo manifest is not a dependency source: a `Cargo.toml` beside `loaf.toml` is never read, and `run`, `build`, `test`, `lint` and `check` warn that it was ignored, naming it.
 
 A Git dependency names a Loaf that is not on a registry by its repository's URL, `git`, and exactly one revision: `rev`, a full commit id, `tag` or `branch`. `loaf` names the Loaf when the repository holds more than one, and `version` is a requirement the Loaf's version must satisfy. It also accepts `features` (default empty), `default-features` (default `true`) and `optional` (default `false`), and its alias is its `pub::ALIAS` namespace, as for a local edge. A Loaf whose library is its Rust crate, with a `[rust]` table or a conventional `src/lib.rs` and no Incan library, is linked as that crate, as `loaf` beside `path` links a local one. `oven dependency list` prints the entry as `KEY: git URL KIND REVISION`, followed by `, Loaf NAME` when it names one.
 
@@ -166,7 +170,7 @@ Accepts a required nonempty string `entry`; `crate` and other keys are refused. 
 
 ## `[workspace]`
 
-A manifest with a `[workspace]` table is a workspace root. `members`, `default-members` and `exclude` are arrays of member directories relative to the root. An entry of `members` or `exclude` may be a glob pattern (`*`, `?`, `[abc]`): it names every directory it matches that holds a `loaf.toml`, a wildcard never crosses a `/`, and a `members` pattern that matches nothing names no member; `oven workspace inspect --format json` lists it under `warnings` as `{"kind": "unmatched_glob", "pattern": PATTERN}`. [Workspaces](../../language/how-to/workspaces.md) covers member selection.
+A manifest with a `[workspace]` table is a workspace root. `members`, `default-members` and `exclude` are arrays of member directories relative to the root. In the tree of a virtual workspace (a root without `[project]`), a file or project that lies in no member stands alone: it gets nothing from the workspace, neither its shared dependencies nor its lock. An entry of `members` or `exclude` may be a glob pattern (`*`, `?`, `[abc]`): it names every directory it matches that holds a `loaf.toml`, a wildcard never crosses a `/`, and a `members` pattern that matches nothing names no member; `oven workspace inspect --format json` lists it under `warnings` as `{"kind": "unmatched_glob", "pattern": PATTERN}`. [Workspaces](../../language/how-to/workspaces.md) covers member selection.
 
 `[workspace.dependencies]` declares dependencies the members share. Each entry names a local `path`, relative to the root, or a registry `loaf` with its `version`, and accepts the fields of a `[dependencies]` entry. A member inherits one with `NAME = { workspace = true }` in its own `[dependencies]`, optionally with `features`, added to the entry's, and `optional`. The member must be the root or one of its `members`; a local `path` is rebased from the root onto the member. `[workspace.rust-dependencies]` is refused with the corresponding `[workspace.dependencies]` Loaf form. `[workspace.rust-dev-dependencies]` is refused with that form too, and with `NAME = { workspace = true }` for each member's `[envs.test.dependencies]`, which inherits a shared entry as `[dependencies]` does.
 

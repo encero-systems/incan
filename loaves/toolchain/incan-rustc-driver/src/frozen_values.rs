@@ -3,7 +3,7 @@
 use crate::error::PlanError;
 use crate::plan::{Constant, FrozenValue, PlanType};
 use crate::types::native_type;
-use rustc_abi::{FieldIdx, Size, VariantIdx};
+use rustc_abi::{FieldIdx, Size, TagEncoding, VariantIdx, Variants};
 use rustc_index::IndexVec;
 use rustc_middle::mir::{
     self,
@@ -27,7 +27,7 @@ pub fn construct<'tcx>(
 ) -> Result<mir::Rvalue<'tcx>, PlanError> {
     let carrier = native_type(tcx, ty)?;
     let (definition, args, field, element) = storage(tcx, carrier)?;
-    let (alloc_id, meta) = allocate(tcx, element, values)?;
+    let (alloc_id, meta) = allocate(tcx, element, collection_width(ty)?, values)?;
     let literal = mir::Operand::Constant(Box::new(mir::ConstOperand {
         span: rustc_span::DUMMY_SP,
         user_ty: None,
@@ -71,13 +71,24 @@ fn storage<'tcx>(
     Ok((*definition, *args, field, *element))
 }
 
-/// Allocate source-ordered scalar, pair, or nested frozen elements with target-derived stride and alignment.
-fn allocate<'tcx>(tcx: TyCtxt<'tcx>, element: Ty<'tcx>, values: &[FrozenValue]) -> Result<(AllocId, u64), PlanError> {
+/// A dictionary row has two logical storage arguments. A list item or set item is one value, even if it is a pair.
+fn collection_width(ty: &PlanType) -> Result<usize, PlanError> {
+    match ty {
+        PlanType::FrozenCollection(_, elements) if matches!(elements.len(), 1 | 2) => Ok(elements.len()),
+        _ => Err(invalid("unexpected collection arity")),
+    }
+}
+
+/// Allocate source-ordered rows at their target-derived stride and alignment.
+fn allocate<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    element: Ty<'tcx>,
+    width: usize,
+    values: &[FrozenValue],
+) -> Result<(AllocId, u64), PlanError> {
     let layout = tcx
         .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(element))
         .map_err(|error| invalid(format!("element layout: {error:?}")))?;
-    let pair = matches!(element.kind(), ty::Tuple(fields) if fields.len() == 2);
-    let width = if pair { 2 } else { 1 };
     if !values.len().is_multiple_of(width) {
         return Err(invalid("dictionary data is incomplete"));
     }
@@ -90,25 +101,46 @@ fn allocate<'tcx>(tcx: TyCtxt<'tcx>, element: Ty<'tcx>, values: &[FrozenValue]) 
     for (index, entries) in values.chunks(width).enumerate() {
         let index = u64::try_from(index).map_err(|_| invalid("literal index"))?;
         let offset = layout.size * index;
-        if let ty::Tuple(fields) = element.kind() {
-            for (slot, entry) in entries.iter().enumerate() {
-                write(
-                    tcx,
-                    &mut allocation,
-                    offset + layout.fields.offset(slot),
-                    fields[slot],
-                    entry,
-                )?;
-            }
+        if width == 2 {
+            write_fields(tcx, &mut allocation, offset, element, entries)?;
         } else {
             write(tcx, &mut allocation, offset, element, &entries[0])?;
         }
     }
     allocation.mutability = rustc_hir::Mutability::Not;
-    Ok((tcx.reserve_and_set_memory_alloc(tcx.mk_const_alloc(allocation)), count))
+    let id = tcx.reserve_and_set_memory_dedup(tcx.mk_const_alloc(allocation), mir::interpret::CTFE_ALLOC_SALT);
+    Ok((id, count))
 }
 
-/// Write one literal according to its exact native type, including pointer provenance for static strings and slices.
+/// Write a tuple or a model in declaration order, using only the linked type's offsets and field types.
+fn write_fields<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    allocation: &mut Allocation,
+    offset: Size,
+    aggregate: Ty<'tcx>,
+    values: &[FrozenValue],
+) -> Result<(), PlanError> {
+    let layout = tcx
+        .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(aggregate))
+        .map_err(|error| invalid(format!("aggregate layout: {error:?}")))?;
+    if layout.fields.count() != values.len() {
+        return Err(invalid("aggregate field arity"));
+    }
+    for (slot, value) in values.iter().enumerate() {
+        let field = match aggregate.kind() {
+            ty::Tuple(fields) => fields[slot],
+            ty::Adt(definition, args) if definition.is_struct() => definition.non_enum_variant().fields
+                [FieldIdx::from_usize(slot)]
+            .ty(tcx, *args)
+            .skip_normalization(),
+            _ => return Err(invalid("literal field layout")),
+        };
+        write(tcx, allocation, offset + layout.fields.offset(slot), field, value)?;
+    }
+    Ok(())
+}
+
+/// Write a value using its exact native type, including pointer provenance for static strings and slices.
 fn write<'tcx>(
     tcx: TyCtxt<'tcx>,
     allocation: &mut Allocation,
@@ -116,16 +148,35 @@ fn write<'tcx>(
     ty: Ty<'tcx>,
     value: &FrozenValue,
 ) -> Result<(), PlanError> {
+    if let FrozenValue::Collection(carrier, fields) = value
+        && matches!(carrier, PlanType::Tuple(_) | PlanType::Model(..))
+        && native_type(tcx, carrier)? == ty
+    {
+        return write_fields(tcx, allocation, offset, ty, fields);
+    }
     let layout = tcx
         .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(ty))
         .map_err(|error| invalid(format!("value layout: {error:?}")))?;
     match (ty.kind(), value) {
+        (ty::Adt(definition, _), FrozenValue::Collection(carrier @ PlanType::Enum(..), fields))
+            if fields.is_empty() && native_type(tcx, carrier)? == ty =>
+        {
+            write_empty_variant(tcx, allocation, offset, layout, *definition)
+        }
         (ty::Int(ty::IntTy::I64), FrozenValue::Scalar(Constant::Int(value))) => {
             put(tcx, allocation, offset, layout.size, Scalar::from_i64(*value))
+        }
+        (ty::Float(ty::FloatTy::F64), FrozenValue::Scalar(Constant::Float(value))) => {
+            put(tcx, allocation, offset, layout.size, Scalar::from_u64(value.to_bits()))
+        }
+        (_, FrozenValue::Scalar(Constant::Numeric(value, carrier))) if native_type(tcx, carrier)? == ty => {
+            let scalar = crate::values::numeric_constant_scalar(tcx, value, carrier)?;
+            put(tcx, allocation, offset, layout.size, scalar)
         }
         (ty::Bool, FrozenValue::Scalar(Constant::Bool(value))) => {
             put(tcx, allocation, offset, layout.size, Scalar::from_bool(*value))
         }
+        (ty::Tuple(fields), FrozenValue::Scalar(Constant::Unit)) if fields.is_empty() => Ok(()),
         (ty::Adt(definition, args), FrozenValue::Scalar(Constant::Text(value)))
             if native_type(tcx, &PlanType::FrozenStr)? == ty =>
         {
@@ -186,11 +237,56 @@ fn write<'tcx>(
         }
         (ty::Adt(..), FrozenValue::Collection(carrier, values)) if native_type(tcx, carrier)? == ty => {
             let (_, _, _, element) = storage(tcx, ty)?;
-            let (id, count) = allocate(tcx, element, values)?;
+            let (id, count) = allocate(tcx, element, collection_width(carrier)?, values)?;
             fat_pointer(tcx, allocation, offset + layout.fields.offset(0), id, count)
         }
         _ => Err(invalid("literal does not match its checked storage type")),
     }
+}
+
+/// Write the verified empty Option variant using the target layout's direct or niche tag.
+fn write_empty_variant<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    allocation: &mut Allocation,
+    offset: Size,
+    layout: rustc_middle::ty::layout::TyAndLayout<'tcx>,
+    definition: ty::AdtDef<'tcx>,
+) -> Result<(), PlanError> {
+    let variant = VariantIdx::from_usize(0);
+    if !definition.is_enum() || !definition.variant(variant).fields.is_empty() {
+        return Err(invalid("empty option carrier"));
+    }
+    let Variants::Multiple {
+        tag,
+        ref tag_encoding,
+        tag_field,
+        ..
+    } = layout.variants
+    else {
+        return match layout.variants {
+            Variants::Single { index } if index == variant => Ok(()),
+            _ => Err(invalid("uninhabited empty option carrier")),
+        };
+    };
+    let value = match tag_encoding {
+        TagEncoding::Direct => definition.discriminant_for_variant(tcx, variant).val,
+        TagEncoding::Niche {
+            niche_variants,
+            niche_start,
+            ..
+        } if niche_variants.contains(&variant) => {
+            niche_start.wrapping_add(u128::from(variant.as_u32() - niche_variants.start.as_u32()))
+        }
+        _ => return Err(invalid("empty option has no storage tag")),
+    };
+    let size = tag.size(&tcx);
+    put(
+        tcx,
+        allocation,
+        offset + layout.fields.offset(tag_field.as_usize()),
+        size,
+        Scalar::from_uint(size.truncate(value), size),
+    )
 }
 
 /// Store the allocation pointer and element count using the target's pointer width, without erasing provenance.

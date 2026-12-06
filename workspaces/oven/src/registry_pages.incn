@@ -10,8 +10,9 @@ from files import json_text
 from home_paths import bakery
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
-from observation import Observation, SETTLE_SECONDS, now_seconds, observe
-from registry_codec import Catalog, decode, encode
+from observation import PROVEN_STAMP_PREFIX, Observation, ObservationClock, observe
+from registry_codec import Catalog, REGISTRY_PAGE_SCHEMA as PROFILE, decode, encode
+from pub::incan_registry_contract.declared_supply import RegistryOffer
 from registry_units import RegistryUnit, sole_library
 from sealed_set import Profile, Record, SetSpec, admit, export_set, mapped_value
 from pub::incan_platform.store import begin, commit, get, put
@@ -19,12 +20,12 @@ from store_path_conversion import ClientStoreAdmission, snapshot
 from frozen_inputs import admit_observations
 from pub::incan_platform.error_text import store_result
 
-const PROFILE: str = "incan.registry-page/2"
-
-
 pub def question(path: Path, observed: Observation, compiler: str) -> Result[str, str]:
     """Name an observed closure and compiler generation; locators are observations, never native unit identity."""
-    return page_fingerprint([PROFILE, path.0, observed.stamp, compiler])
+    mut parts = [PROFILE, path.0, observed.stamp, compiler]
+    if observed.metadata is not None:
+        parts.append(str(PROVEN_STAMP_PREFIX))
+    return page_fingerprint(parts)
 
 
 def page_fingerprint(inputs: list[str]) -> Result[str, str]:
@@ -61,20 +62,25 @@ pub def recall_catalog_with_admission(key: str, mut admission: BorrowedMut[Clien
             spec = specification(key, digest)
             mapped = store_result(mapped_value(view, spec, spec.records[0], digest))?
             catalog = decode(mapped).map_err((detail) => f"registry page {digest}: {detail}")?
-            mut paths: list[str] = []
-            for unit in catalog.units:
-                paths.append(unit.directory)
-                if unit.artifact != "":
-                    paths.append(unit.artifact)
-                else:
-                    paths.append(sole_library(unit).map_err((error) => error)?)
-            mut stamps: list[str] = []
-            for index in range(len(catalog.units)):
-                stamps.extend([catalog.listings[index], catalog.artifacts[index]])
-            admit_observations(paths, stamps)
             # 3. The caller validates observations within its separately measured completion boundary.
             record_work(Operation.RegistryPage, key, clock, mapped.len())
             return Ok(Some(catalog))
+
+
+pub def admit_catalog(catalog: Catalog) -> Result[None, str]:
+    """Share the product observations of a catalog already admitted as part of the frozen installation."""
+    mut paths: list[str] = []
+    mut stamps: list[str] = []
+    for index in range(len(catalog.units)):
+        paths.append(catalog.units[index].directory)
+        stamps.append(catalog.listings[index])
+        artifact = match catalog.units[index].artifact:
+            "" => sole_library(catalog.units[index]).map_err((error) => error)?
+            found => found
+        paths.append(artifact)
+        stamps.append(catalog.artifacts[index])
+    admit_observations(paths, stamps)
+    return Ok(None)
 
 
 pub def retain_catalog(
@@ -82,8 +88,8 @@ pub def retain_catalog(
     path: Path,
     observed: Observation,
     units: list[RegistryUnit],
-    listings: list[str],
-    artifacts: list[str],
+    products: CompletionObservations,
+    offers: list[RegistryOffer],
 ) -> Result[None, str]:
     """
     Admit a complete page only while the closure and producer observations still describe the inputs read.
@@ -95,9 +101,9 @@ pub def retain_catalog(
     3. Atomically bind this question to the admitted revision; equal repeated work writes nothing.
     """
     # 1. Directory observations bracket metadata completion; artifacts vouch for their own generations.
-    if now_seconds() < observed.newest + SETTLE_SECONDS or observe(path)?.stamp != observed.stamp:
+    if not products.proven or observe(path)?.stamp != observed.stamp:
         return Ok(None)
-    catalog = Catalog(units=units, listings=listings, artifacts=artifacts)
+    catalog = Catalog(units=units, listings=products.listings, artifacts=products.artifacts, offers=offers)
     if not current(catalog):
         return Ok(None)
     data = encode(catalog)?
@@ -118,14 +124,33 @@ pub def retain_catalog(
     return Ok(None)
 
 
-pub def directory_stamps(units: list[RegistryUnit]) -> list[str]:
-    """The directory generations that must bracket completion, in exact closure row order."""
-    return [stamp(unit.directory) for unit in units]
+pub model CompletionObservations:
+    """The registry inputs observed before completion and whether all editable stamps can vouch for it."""
 
+    pub listings: list[str] = []
+    pub artifacts: list[str] = []
+    pub proven: bool
 
-pub def artifact_stamps(units: list[RegistryUnit]) -> list[str]:
-    """Capture artifact generations before completion as well as after it, including legacy implicit artifacts."""
-    return [artifact_stamp(unit) for unit in units]
+    pub def observe_units(
+        mut self, units: list[RegistryUnit], mut clock: BorrowedMut[ObservationClock],
+    ) -> None:
+        """Observe each directory before selecting artifacts from it, in closure row order."""
+        for unit in units:
+            directory = self.observed(unit.directory, clock)
+            self.listings.append(directory)
+            match artifact_path(unit):
+                Some(path) =>
+                    artifact = self.observed(path, clock)
+                    self.artifacts.append(artifact)
+                None => self.artifacts.append("")
+
+    def observed(mut self, path: str, mut clock: BorrowedMut[ObservationClock]) -> str:
+        """Keep the original stamp and record whether it can authorize the retained catalog."""
+        match observe(Path(path)):
+            Err(_) => return ""
+            Ok(found) =>
+                self.proven = self.proven and found.retained(clock) != ""
+                return found.stamp
 
 
 pub def current(catalog: Catalog) -> bool:
@@ -139,11 +164,18 @@ pub def current(catalog: Catalog) -> bool:
 
 def artifact_stamp(unit: RegistryUnit) -> str:
     """A completed artifact's generation, or empty for a producer with no available artifact."""
-    if unit.artifact == "":
-        match sole_library(unit):
-            Ok(path) => return stamp(path)
-            Err(_) => return ""
-    return stamp(unit.artifact)
+    match artifact_path(unit):
+        Some(path) => return stamp(path)
+        None => return ""
+
+
+def artifact_path(unit: RegistryUnit) -> Option[str]:
+    """Select the concrete artifact, including the sole library of a legacy producer."""
+    if unit.artifact != "":
+        return Some(unit.artifact)
+    match sole_library(unit):
+        Ok(found) => return Some(found)
+        Err(_) => return None
 
 
 def stamp(path: str) -> str:

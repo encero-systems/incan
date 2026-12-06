@@ -168,6 +168,7 @@ impl TypeChecker {
             let previous_native_result = self.enter_native_result_body(ownership_source);
             self.check_callable_body_in_frame(body, is_async, context);
             self.native_result_reach = previous_native_result;
+            self.settle_appended_bindings(body);
             self.record_explicit_input_flow(ownership_source, span);
             self.record_mutation_flow(span);
             return None;
@@ -178,6 +179,7 @@ impl TypeChecker {
         let previous_native_result = self.enter_native_result_body(ownership_source);
         self.check_callable_body_in_frame(body, is_async, context);
         self.native_result_reach = previous_native_result;
+        self.settle_appended_bindings(body);
         self.record_explicit_input_flow(ownership_source, span);
         self.record_mutation_flow(span);
         if let Some(layout) = records::CallableScopeLayout::capture(&self.symbols, first_child) {
@@ -214,10 +216,12 @@ impl TypeChecker {
         #[cfg(test)]
         if self.legacy_body_checking {
             self.check_property_body_in_frame(body);
+            self.settle_appended_bindings(body);
             return;
         }
         let scope = BodyCheckScope::enter(self);
         self.check_property_body_in_frame(body);
+        self.settle_appended_bindings(body);
         let mut local = scope.finish(self);
         local.owner = span;
         self.body_checks.push(BodyCheckInput::Local(local));

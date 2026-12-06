@@ -1,6 +1,4 @@
 //! Const-eval helpers shared across the typechecker.
-use crate::ast::Span;
-use crate::diagnostics::{CompileError, errors};
 use crate::symbols::ResolvedType;
 
 use super::{collection_type_id, frozen_bytes_ty, frozen_str_ty, tuple_generic_ty};
@@ -67,16 +65,4 @@ pub fn is_mutable_collection_const_annotation(ty: &ResolvedType) -> bool {
         collection_type_id(name.as_str()),
         Some(CollectionTypeId::List | CollectionTypeId::Dict | CollectionTypeId::Set)
     )
-}
-
-/// Validate that a condition type is compatible with `bool`.
-pub fn ensure_bool_condition(
-    cond_ty: &ResolvedType,
-    span: Span,
-    is_compatible: bool,
-    errors_out: &mut Vec<CompileError>,
-) {
-    if !is_compatible {
-        errors_out.push(errors::type_mismatch("bool", &cond_ty.to_string(), span));
-    }
 }

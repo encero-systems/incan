@@ -1,8 +1,6 @@
 //! The editor document a check returns for its unit's root module: what that module's checker established, completed
 //! with the session's active features and parse context and with the files its identities point into.
 
-use std::path::{Path, PathBuf};
-
 use incan_frontend::checked_document::editor_loaves::{editor_loaves as loaf_index, loaves_digest};
 use incan_frontend::editor_document::{DeclarationSource, EditorDocument, ParseContext};
 use incan_frontend::editor_loaves::EditorLoaves;
@@ -11,6 +9,7 @@ use incan_semantics_core::SymbolOrigin;
 
 use crate::error::{CliError, CliResult};
 use crate::session::CompilationSession;
+use crate::sources::package_source_path;
 use crate::unit::UnitDescription;
 
 /// Complete a captured document from the session that checked it. `failed` says the module's own check reported an
@@ -92,22 +91,4 @@ fn declaration_sources(session: &CompilationSession, modules: &[ParsedModule]) -
     sources.sort();
     sources.dedup();
     sources
-}
-
-/// The source file of a published module below a Loaf's source root, when it is there.
-fn package_source_path(root: &Path, module_path: &[String]) -> Option<PathBuf> {
-    if module_path == ["main"] && root.join("lib.incn").is_file() {
-        return root.join("lib.incn").canonicalize().ok();
-    }
-    let joined = module_path
-        .iter()
-        .fold(root.to_path_buf(), |path, segment| path.join(segment));
-    [
-        joined.with_extension("incn"),
-        joined.join("mod.incn"),
-        joined.join("__init__.incn"),
-    ]
-    .into_iter()
-    .find(|candidate| candidate.is_file())
-    .map(|path| path.canonicalize().unwrap_or(path))
 }

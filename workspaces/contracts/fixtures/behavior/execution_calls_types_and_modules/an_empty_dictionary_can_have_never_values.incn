@@ -1,0 +1,17 @@
+# behavior: an empty dictionary with inferred Never values is a usable dictionary (#3987)
+# expect-stdout:
+#   0
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+def empty[T](witness: () -> T) -> dict[int, T]:
+    """Return an empty collection specialized to the witness return type."""
+    return {}
+
+def main() -> None:
+    """Observe the empty dictionary before exiting independently of its witness."""
+    held = empty(() => exit(9))
+    println(len(held))
+    exit(3)

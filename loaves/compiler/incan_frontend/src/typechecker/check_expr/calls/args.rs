@@ -798,15 +798,9 @@ impl TypeChecker {
             if self.record_validated_newtype_coercion_if_possible(actual, expected, span) {
                 return false;
             }
-            let expected_display = expected_display
-                .map(str::to_owned)
-                .unwrap_or_else(|| expected.to_string());
+            let (expected, actual) = self.diagnostic_argument_types(expected, actual, expected_display);
             self.errors.push(errors::call_argument_type_mismatch(
-                callee,
-                parameter,
-                &expected_display,
-                &actual.to_string(),
-                span,
+                callee, parameter, &expected, &actual, span,
             ));
         }
         lends

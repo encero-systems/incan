@@ -705,12 +705,18 @@ fn numeric_constant<'tcx>(
     ty: &PlanType,
     span: Span,
 ) -> Result<mir::Operand<'tcx>, PlanError> {
+    let native = native_type(tcx, ty)?;
+    let scalar = numeric_constant_scalar(tcx, text, ty)?;
+    Ok(mir::Operand::const_from_scalar(tcx, native, scalar, span))
+}
+
+/// Decode the exact carrier for immediate MIR values and scalar fields of baked allocations.
+pub(crate) fn numeric_constant_scalar(tcx: TyCtxt<'_>, text: &str, ty: &PlanType) -> Result<Scalar, PlanError> {
     let invalid = || PlanError::Invalid {
         function: "numeric constant".into(),
         reason: format!("invalid payload {text}"),
     };
-    let native = native_type(tcx, ty)?;
-    let scalar = match ty {
+    Ok(match ty {
         PlanType::ISize => Scalar::from_int(
             text.parse::<i128>().map_err(|_| invalid())?,
             tcx.data_layout.pointer_size(),
@@ -732,6 +738,5 @@ fn numeric_constant<'tcx>(
         PlanType::U64 => Scalar::from_u64(text.parse::<u64>().map_err(|_| invalid())?),
         PlanType::U128 => Scalar::from_u128(text.parse::<u128>().map_err(|_| invalid())?),
         _ => return Err(invalid()),
-    };
-    Ok(mir::Operand::const_from_scalar(tcx, native, scalar, span))
+    })
 }

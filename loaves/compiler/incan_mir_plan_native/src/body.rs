@@ -185,7 +185,7 @@ pub enum RvalueKind {
     PointerAddress(Operand),
 }
 
-/// Effect-free static data: scalars, raw bytes, and nested frozen collections in source order.
+/// Effect-free static data in source order. A nested aggregate retains its exact plan carrier.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum FrozenValue {
     Scalar(Constant),

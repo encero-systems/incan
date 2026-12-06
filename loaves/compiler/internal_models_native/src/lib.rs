@@ -71,8 +71,8 @@ pub use activation_envelopes::{
 pub use body_ir_declarations::{
     BODY_IR_ADAPTER_GENERATION, BODY_IR_ADAPTER_PROFILE, BODY_IR_ADAPTER_REMOVAL_GATE, BODY_IR_ADAPTER_SOURCE,
     CompilerBody, CompilerBodyCoverage, CompilerBodyIrModule, CompilerDeclarationSet, CompilerLoafCallable,
-    CompilerNominalDeclaration, CompilerTraitAdoption, CompilerValidatedConstructor, NamedTypeIdentity,
-    TraitDefaultInstantiation, TraitFieldWitness, TraitTypeArgument, covered_body_count,
+    CompilerNominalDeclaration, CompilerTraitAdoption, CompilerValidatedConstructor, ImplementedTrait,
+    NamedTypeIdentity, TraitDefaultInstantiation, TraitFieldWitness, TraitTypeArgument, covered_body_count,
     invalidate_owned_callable_fields, valid_compiler_body, valid_invocation_view, valid_loaf_callable,
     valid_nominal_declaration, valid_optional_body, valid_published_expanded_body,
 };
@@ -185,7 +185,7 @@ pub use source_value_records::{
 pub use store_record_source::{StoreRecordSource, encode_record_key, selected_record_bytes};
 pub use toolchain_search::{decode_search_paths, encode_search_paths};
 pub use unit_admission::{PayloadAdmission, decode_unit_admission, encode_unit_admission};
-pub use unit_document::{decode_unit_document, encode_unit_document};
+pub use unit_document::{decode_unit_document, encode_unit_document, unit_schema, unit_schema_fields};
 
 #[cfg(test)]
 mod namespace_header_tests;

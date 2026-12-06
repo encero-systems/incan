@@ -33,15 +33,19 @@ pub struct Instance {
     pub original_callable: bool,
 }
 
+/// A request's local declarations and, for a trait default, the adoption it was instantiated for: one default of one
+/// adopter at `Tag[int]` and at `Tag[str]` can declare the same locals and still be two frames.
+type InstanceShape = (Vec<LocalDecl>, Option<TraitDefaultInstantiation>);
+
 /// Drain executable requests while retaining only their exact checked equivalence shapes after processing.
 #[derive(Default)]
 pub struct InstanceQueue {
     pub pending: VecDeque<Instance>,
-    pub seen: BTreeMap<InstanceKey, Vec<Vec<LocalDecl>>>,
+    pub seen: BTreeMap<InstanceKey, Vec<InstanceShape>>,
 }
 
 impl InstanceQueue {
-    /// Preserve the first request with the same canonical arguments, local declarations, storage and role.
+    /// Preserve the first request with the same canonical arguments, local declarations, adoption, storage and role.
     pub fn add(&mut self, request: Instance) {
         let key = (
             request.body.canonical.clone(),
@@ -49,12 +53,16 @@ impl InstanceQueue {
             request.owned_callable_slots.clone(),
             request.original_callable,
         );
+        let shape = (
+            request.body.locals.clone(),
+            request.body.trait_default_instantiation.clone(),
+        );
         if let Some(shapes) = self.seen.get(&key)
-            && shapes.iter().any(|shape| *shape == request.body.locals)
+            && shapes.contains(&shape)
         {
             return;
         }
-        self.seen.entry(key).or_default().push(request.body.locals.clone());
+        self.seen.entry(key).or_default().push(shape);
         self.pending.push_back(request);
     }
 }
@@ -115,6 +123,7 @@ fn instance_matches(
     original_callable: bool,
 ) -> bool {
     retained.body.canonical == body.canonical
+        && retained.body.trait_default_instantiation == body.trait_default_instantiation
         && retained.arguments == arguments
         && retained.body.locals == body.locals
         && retained.owned_callable_slots == owned_callable_slots
@@ -178,39 +187,8 @@ pub fn list_text(names: &[String]) -> String {
 
 /// Close structural types and references with declared arguments; names never infer new type bindings.
 pub fn substitute(ty: &IncanType, names: &[String], arguments: &[IncanType]) -> Result<IncanType, String> {
-    let close = |inner: &IncanType| substitute(inner, names, arguments);
-    match ty {
-        IncanType::TypeVar(name) => {
-            for (index, candidate) in names.iter().enumerate() {
-                if candidate == name {
-                    return Ok(arguments[index].clone());
-                }
-            }
-            Err(format!(
-                "{UNBOUND_TYPE_PARAMETER} {name} in binding scope {}",
-                list_text(names)
-            ))
-        }
-        IncanType::Named(_) => Ok(ty.clone()),
-        IncanType::Ref(inner) => Ok(IncanType::Ref(Box::new(close(inner)?))),
-        IncanType::RefMut(inner) => Ok(IncanType::RefMut(Box::new(close(inner)?))),
-        IncanType::NativeArray { element, length } => Ok(native_array_type(close(element)?, *length)),
-        IncanType::Generic { base, args } => {
-            let concrete = args.iter().map(close).collect::<Result<Vec<_>, _>>()?;
-            Ok(generic(base.clone(), concrete))
-        }
-        IncanType::Tuple(elements) => Ok(IncanType::Tuple(elements.iter().map(close).collect::<Result<_, _>>()?)),
-        IncanType::Function { params, return_type } => {
-            let mut closed = Vec::with_capacity(params.len());
-            for parameter in params {
-                let mut parameter = parameter.clone();
-                parameter.ty = close(&parameter.ty)?;
-                closed.push(parameter);
-            }
-            Ok(function_type(closed, close(return_type)?))
-        }
-        _ => Ok(ty.clone()),
-    }
+    incan_semantics_core::substitute_type_parameters(ty, names, arguments)
+        .map_err(|name| format!("{UNBOUND_TYPE_PARAMETER} {name} in binding scope {}", list_text(names)))
 }
 
 /// Close a derived default scope with the same owner or method instance as its frame.

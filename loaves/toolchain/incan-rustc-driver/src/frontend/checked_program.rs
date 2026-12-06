@@ -5,15 +5,21 @@ use super::{
     BTreeMap, BTreeSet, BodyIrModule, CanonicalSymbolId, CheckedProgram, CliDiagnosticFailure, CompilationAnalysis,
     CompilationSession, LibraryManifest, LoafCallable, LoafIndex, NominalDeclaration, ParsedModule, Path, PathBuf,
     PublicationFacts, RefusalReceipt, RootOrigin, RuntimeRequirement, RustFactsSetup, SemanticSourceTargetKind,
-    SymbolOrigin, UnitDescription, UnitKind, callable_products, collect_library_modules_detailed_with_session,
-    collect_modules_detailed_with_session, graph_body_output, load_loaf_modules, lower_authored_modules,
-    required_loaf_identities, validate_module_declarations,
+    SymbolOrigin, UnitDescription, UnitKind, callable_products, collect_modules_detailed_with_session,
+    graph_body_output, load_loaf_modules, lower_authored_modules, required_loaf_identities,
+    validate_module_declarations,
 };
+use incan_driver::diagnostics::{capture_warning_output, emit_warning_output};
 
 mod attempt;
+pub(super) mod executable_diagnostics;
+mod inheritance;
+mod library_sources;
 mod resident_layouts;
+mod source_metadata;
 use attempt::{AttemptRequest, CheckedAttempt, checked_attempt};
 use resident_layouts::{AuthoredRustLayouts, ReturnedRustLayouts, take_rust_layouts};
+pub(super) use source_metadata::{CheckedSourceMetadata, checked_source_metadata};
 
 /// Recover the declaration that supplies each generated member reachable from the program.
 ///
@@ -73,96 +79,22 @@ fn retained_body_call_requirements(
     generated_member_owners: &BTreeMap<CanonicalSymbolId, &CanonicalSymbolId>,
 ) -> BTreeSet<CanonicalSymbolId> {
     let mut requirements = BTreeSet::new();
+    use incan_semantics_core::body_ir::{CallableTarget, Callee};
+
     for body in modules.iter().flat_map(|module| &module.bodies) {
-        collect_retained_body_calls(
-            &body.block.stmts,
-            package_identity,
-            generated_member_owners,
-            &mut requirements,
-        );
+        let _ = executable_diagnostics::find_checked_call(&body.block.stmts, &mut |callee, _| {
+            if let Callee::Function(CallableTarget::Named(target)) = callee
+                && let Some(identity) = &target.canonical
+            {
+                let requirement = generated_member_owners.get(identity).copied().unwrap_or(identity);
+                if matches!(&requirement.origin, SymbolOrigin::Package { library, .. } if library != package_identity) {
+                    requirements.insert(requirement.clone());
+                }
+            }
+            None::<()>
+        });
     }
     requirements
-}
-
-/// Recover package execution roots from canonical calls in the body and its nested statement sequences.
-fn collect_retained_body_calls(
-    statements: &[incan_semantics_core::body_ir::Statement],
-    package_identity: &str,
-    generated_member_owners: &BTreeMap<CanonicalSymbolId, &CanonicalSymbolId>,
-    requirements: &mut BTreeSet<CanonicalSymbolId>,
-) {
-    use incan_semantics_core::body_ir::{CallableTarget, Callee, Rvalue, StatementKind};
-
-    for statement in statements {
-        match &statement.kind {
-            StatementKind::Call {
-                callee: Callee::Function(CallableTarget::Named(target)),
-                ..
-            } => {
-                if let Some(identity) = &target.canonical {
-                    let requirement = generated_member_owners.get(identity).copied().unwrap_or(identity);
-                    if matches!(&requirement.origin, SymbolOrigin::Package { library, .. } if library != package_identity)
-                    {
-                        requirements.insert(requirement.clone());
-                    }
-                }
-            }
-            StatementKind::Assign {
-                rvalue: Rvalue::Match { arms, .. },
-                ..
-            } => {
-                for arm in arms {
-                    collect_retained_body_calls(
-                        &arm.guard_stmts,
-                        package_identity,
-                        generated_member_owners,
-                        requirements,
-                    );
-                    collect_retained_body_calls(
-                        &arm.body_stmts,
-                        package_identity,
-                        generated_member_owners,
-                        requirements,
-                    );
-                }
-            }
-            StatementKind::Assign {
-                rvalue: Rvalue::Closure { body, .. },
-                ..
-            } => collect_retained_body_calls(&body.stmts, package_identity, generated_member_owners, requirements),
-            StatementKind::Assign {
-                rvalue: Rvalue::Generator { body, .. },
-                ..
-            } => collect_retained_body_calls(&body.stmts, package_identity, generated_member_owners, requirements),
-            StatementKind::If {
-                then_block, else_block, ..
-            } => {
-                collect_retained_body_calls(
-                    &then_block.stmts,
-                    package_identity,
-                    generated_member_owners,
-                    requirements,
-                );
-                if let Some(block) = else_block {
-                    collect_retained_body_calls(&block.stmts, package_identity, generated_member_owners, requirements);
-                }
-            }
-            StatementKind::Loop { body } | StatementKind::UnsafeRegion { body, .. } => {
-                collect_retained_body_calls(&body.stmts, package_identity, generated_member_owners, requirements);
-            }
-            StatementKind::Race { arms, .. } => {
-                for arm in arms {
-                    collect_retained_body_calls(
-                        &arm.body.stmts,
-                        package_identity,
-                        generated_member_owners,
-                        requirements,
-                    );
-                }
-            }
-            _ => {}
-        }
-    }
 }
 
 /// Carry checker-selected native nominal identities into governed source bodies before publication drops held layouts.
@@ -365,10 +297,17 @@ pub(super) fn checked_modules(
         graph_body_output,
         collect_codegraph,
         inspection,
+        checked_metadata: false,
     };
     let mut prior_body_evaluations = 0usize;
     loop {
-        match checked_attempt(&request, &graph_body_records)? {
+        let (attempt, warnings) = capture_warning_output(|| checked_attempt(&request, &graph_body_records));
+        if !matches!(&attempt, Ok(CheckedAttempt::Reopen(..))) {
+            for warning in warnings {
+                emit_warning_output(warning);
+            }
+        }
+        match attempt? {
             CheckedAttempt::Complete(mut program) => {
                 program.body_evaluations = program.body_evaluations.saturating_add(prior_body_evaluations);
                 return Ok(program);
@@ -871,6 +810,7 @@ mod tests {
                 origins: Default::default(),
                 checked_local: Default::default(),
                 package_versions: Default::default(),
+                diagnostics: Default::default(),
                 layout_admissions: Default::default(),
                 package: String::new(),
                 layout_modules: Vec::new(),

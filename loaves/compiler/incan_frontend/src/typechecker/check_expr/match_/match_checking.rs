@@ -134,6 +134,9 @@ impl TypeChecker {
     ) -> ResolvedType {
         let subject_ty = self.check_expr(subject);
         let mut subject_ty = self.settle_open_constructor_sides_in_place(subject, subject_ty);
+        if arms.iter().any(|arm| arm.node.guard.is_some()) {
+            self.require_copyable_static_value(subject, &subject_ty);
+        }
         if matches!(subject_ty, ResolvedType::TypeToken(_)) {
             self.errors.push(errors::type_token_operation_not_supported(
                 "pattern matching",
@@ -211,6 +214,9 @@ impl TypeChecker {
         }
         self.check_match_exhaustiveness(&subject_ty, arms, _span);
         self.note_dictionary_pattern_lookup(subject);
+        if let Some(never) = Self::never_after_operands([&subject_ty]) {
+            return never;
+        }
         let arm_destination = expected
             .map(|expected| self.expand_type_aliases(expected.clone()))
             .filter(|expected| {
@@ -404,7 +410,7 @@ impl TypeChecker {
                     );
                 }
             }
-            let mut missing = remaining.iter().map(ToString::to_string).collect::<Vec<_>>();
+            let mut missing = remaining.iter().map(|ty| self.diagnostic_type(ty)).collect::<Vec<_>>();
             let none = constructors::as_str(ConstructorId::None);
             if subject_ty.is_option() && !has_wildcard && !option_variants.contains(none) {
                 missing.push(none.to_string());

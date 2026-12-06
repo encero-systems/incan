@@ -813,6 +813,7 @@ pub(super) fn validate_array(
 
 /// Integer arithmetic retains its exact carrier unless an explicit pair destination requests checked arithmetic.
 /// Lowering selects that destination from the unit policy or an explicit helper, independently of rustc defaults.
+/// Primitive boolean comparisons use the same ordering as a derived comparison of a boolean field.
 pub(super) fn binary_result(
     function: &Function,
     op: &BinaryOp,
@@ -856,7 +857,7 @@ pub(super) fn binary_result(
             Ok(Scalar::Bool)
         }
         BinaryOp::Less | BinaryOp::LessEqual | BinaryOp::Greater | BinaryOp::GreaterEqual
-            if matches!(ty, Scalar::Int | Scalar::Float) =>
+            if matches!(ty, Scalar::Int | Scalar::Float | Scalar::Bool) =>
         {
             Ok(Scalar::Bool)
         }

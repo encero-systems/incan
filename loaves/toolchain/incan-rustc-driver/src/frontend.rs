@@ -11,11 +11,12 @@ use crate::rustc_process::PlanRecordProducts;
 use incan_driver::body_ir::{load_loaf_modules, required_loaf_identities};
 use incan_driver::diagnostics::{CliDiagnosticFailure, capture_warning_output};
 use incan_driver::loaf_publication::{
-    PublicationFacts, prepare_executable_surface, prepare_loaf_publication, publish_native_unions, write_loaf,
+    LoafSurfaceFragments, PublicationFacts, prepare_executable_fragments, prepare_loaf_publication,
+    publish_native_unions, report_uncovered_declarations, write_loaf,
 };
-use incan_driver::modules::{collect_library_modules_detailed_with_session, collect_modules_detailed_with_session};
+use incan_driver::modules::collect_modules_detailed_with_session;
 use incan_driver::session::{CompilationAnalysis, CompilationSession, RustFactsSetup};
-use incan_driver::unit::{UnitDescription, UnitKind};
+use incan_driver::unit::{UnitDescription, UnitKind, UnitLoaf};
 use incan_frontend::ast::{DecoratorArg, DecoratorArgValue, Expr, Literal};
 use incan_frontend::library_manifest::LibraryManifest;
 use incan_frontend::loaf_index::{LoafIndex, LoafNativeClosure, NativeAnchors};
@@ -91,8 +92,8 @@ impl RefusalReceipt {
         failure.render_human()
     }
 
-    /// Publish only warnings earned by source checking beside this invocation's private certificate. An empty
-    /// companion certifies a silent check. The caller admits it only after normal compilation and input validation.
+    /// Append the warnings of a successful stage to this invocation's private companion. An empty companion
+    /// certifies silent stages. The caller admits it only after normal compilation and input validation.
     fn checked_warnings<T, E>(&self, check: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
         let Some(certificate) = self.0.as_ref().filter(|path| {
             path.extension()
@@ -106,7 +107,11 @@ impl RefusalReceipt {
         if result.is_ok() {
             let mut companion = certificate.as_os_str().to_os_string();
             companion.push(".warnings");
-            let _ = std::fs::write(companion, warnings);
+            let _ = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(companion)
+                .and_then(|mut file| std::io::Write::write_all(&mut file, warnings.as_bytes()));
         }
         result
     }
@@ -660,13 +665,52 @@ fn check_compilation_source(
 }
 
 /// Select the same executable publication for a library build and its dependency report.
-fn prepare_native_executable_surface(program: &CheckedProgram) -> Result<Option<PreparedSurface>, String> {
+/// Only a checked inheritance request with authenticated receiver bodies lends dependency frames to publication.
+fn prepare_native_executable_surface(program: &CheckedProgram) -> Result<Option<LoafSurfaceFragments>, String> {
     program
         .manifest
         .as_ref()
-        .map(|manifest| prepare_executable_surface(manifest, &program.modules[program.own..], true))
+        .map(|manifest| {
+            let (dependencies, authored) = program.modules.split_at(program.own);
+            let retained = if dependencies
+                .iter()
+                .any(|module| !module.inherited_receiver_bodies.is_empty())
+            {
+                program.modules.as_slice()
+            } else {
+                authored
+            };
+            prepare_executable_fragments(manifest, retained, true)
+        })
         .transpose()
         .map_err(|error| error.to_string())
+}
+
+/// Lend each publishing fragment the exact source that the check retained for its module.
+fn publication_sources<'a>(
+    program: &'a CheckedProgram,
+    project_root: &Path,
+) -> BTreeMap<&'a str, incan_semantics_core::executable_representation::PublicationSource<'a>> {
+    use incan_semantics_core::executable_representation::PublicationSource;
+
+    program.modules[program.own..]
+        .iter()
+        .zip(program.files[program.own..].iter().zip(&program.sources[program.own..]))
+        .filter_map(|(module, (file, text))| {
+            let file = Path::new(file);
+            let relative = file
+                .strip_prefix(project_root)
+                .ok()
+                .or_else(|| file.is_relative().then_some(file))?;
+            Some((
+                module.module_id.path(),
+                PublicationSource {
+                    file: relative.to_str()?,
+                    text,
+                },
+            ))
+        })
+        .collect()
 }
 
 /// Preserve ordinary-frame lowering while resolving only the authenticated runtime declarations it selects. A
@@ -677,6 +721,7 @@ fn lower_compilation_plan(
     overflow_checks: bool,
     source: &Path,
     receipt: &RefusalReceipt,
+    loaves: &[UnitLoaf],
     published_unions: &mut Vec<NativeUnionDeclaration>,
     linked_static_exports: &Arc<BTreeMap<CanonicalSymbolId, LinkedStaticAccessors>>,
     native_products: Option<String>,
@@ -708,12 +753,14 @@ fn lower_compilation_plan(
         native_products,
         recorded_layouts,
         receipt,
+        loaves,
     };
     let completion = RuntimeCompletion {
         kind: &kind_name,
         tests: &tests,
         linked_static_exports,
         receipt,
+        loaves,
     };
     loop {
         let prepared = runtime_records.next().and_then(|requirements| {
@@ -786,6 +833,7 @@ struct LoweringRequest<'a> {
     native_products: Option<String>,
     recorded_layouts: Arc<RecordedLayouts>,
     receipt: &'a RefusalReceipt,
+    loaves: &'a [UnitLoaf],
 }
 
 /// One lowering attempt: resume a preserved continuation over the modules its runtime requirements changed, or plan
@@ -810,6 +858,7 @@ fn plan_lowering_attempt(
                 files: retry.files,
                 tests: program.tests.iter().map(|test| test.entry.clone()).collect(),
                 package_versions: program.dependencies.package_versions.clone(),
+                dependency_diagnostics: Arc::clone(&program.dependencies.diagnostics),
                 overflow_checks: request.overflow_checks,
                 record_report: request.plan_record_report.clone(),
                 linked_static_exports: Arc::clone(request.linked_static_exports),
@@ -836,6 +885,7 @@ fn plan_lowering_attempt(
                 files: std::mem::take(&mut program.files),
                 tests: program.tests.iter().map(|test| test.entry.clone()).collect(),
                 package_versions: std::mem::take(&mut program.dependencies.package_versions),
+                dependency_diagnostics: Arc::clone(&program.dependencies.diagnostics),
                 overflow_checks: request.overflow_checks,
                 record_report: request.plan_record_report.clone(),
                 linked_static_exports: Arc::clone(request.linked_static_exports),
@@ -855,7 +905,10 @@ fn plan_lowering_attempt(
             planned
         }
     };
-    Ok(planned.inspect_err(|_| request.receipt.deterministic())?)
+    planned.map_err(|error| {
+        request.receipt.deterministic();
+        checked_program::executable_diagnostics::lowering_refusal(error, program, request.loaves).into()
+    })
 }
 
 /// Name each Body IR module one lowering attempt holds, with its body count, for an invocation trace.
@@ -953,6 +1006,7 @@ fn census_complete(
                 files: program.files.clone(),
                 tests: Vec::new(),
                 package_versions: program.dependencies.package_versions.clone(),
+                dependency_diagnostics: Arc::clone(&program.dependencies.diagnostics),
                 overflow_checks,
                 record_report: None,
                 linked_static_exports: Arc::default(),
@@ -982,6 +1036,7 @@ fn census_complete(
                 files: program.files.clone(),
                 tests: Vec::new(),
                 package_versions: program.dependencies.package_versions.clone(),
+                dependency_diagnostics: Arc::clone(&program.dependencies.diagnostics),
                 overflow_checks,
                 record_report: None,
                 linked_static_exports: Arc::default(),

@@ -1,0 +1,21 @@
+# behavior: an enum variant field can specialize to Never through a constructor witness (#3987)
+# expect-stdout:
+#   first
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+enum Record[T]:
+    """A variant with a payload of the witness type."""
+    Item(T)
+
+def build[T](witness: () -> T) -> Record[T]:
+    """Call the witness to produce the specialized payload."""
+    return Record.Item(witness())
+
+def main() -> None:
+    """Specialize the enum and exit while evaluating its payload."""
+    println("first")
+    _item = build(() => exit(3))
+    println("after")

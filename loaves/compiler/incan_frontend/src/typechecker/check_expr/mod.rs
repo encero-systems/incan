@@ -32,8 +32,8 @@ mod body_ir_closure_parameters;
 mod body_ir_empty_lists;
 mod body_ir_nominals;
 mod body_ir_reexports;
-mod body_ir_string_slices;
 mod body_ir_values;
+mod bracket_calls;
 mod builtin_method_args;
 mod calls;
 mod collections;
@@ -46,10 +46,13 @@ mod list_methods;
 mod literal_carriers;
 mod match_;
 mod match_coverage;
+mod never_operands;
 mod numeric_literals;
 mod ops;
+pub(super) use ops::binary_operator_dunder;
 mod partials;
 mod printed_form;
+mod uncallable_values;
 
 pub(in crate::typechecker) use collections::fill_open_result_parts;
 

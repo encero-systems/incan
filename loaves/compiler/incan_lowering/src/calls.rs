@@ -127,6 +127,11 @@ pub fn lower_loaf_call(
         }
         return lower_delegated_call(module, builder, callable, target, arguments, destination, span);
     }
+    if let Some(identity) = &target.canonical
+        && let Some(refusal) = crate::method_refusals::missing_loaf_callable(&builder.program, identity)
+    {
+        return Err(refusal);
+    }
     Err(format!(
         "unsupported Body IR imported or unresolved canonical call target {} in {}: {mismatch}",
         target.name, builder.name

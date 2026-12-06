@@ -1,0 +1,97 @@
+"""Produce the checked registry offer from authored requests and pinned feature evidence."""
+
+from std.json import JsonValue
+from pub::incan_registry_contract import RegistryRequest
+from pub::incan_registry_contract.declared_supply import RegistryOffer
+from check_support import json_result, required_items
+
+pub const DEFAULT_EVIDENCE: str = "feature_defaults"
+
+pub def build_supply(
+    requests: list[RegistryRequest], closure: JsonValue, pins: JsonValue, evidence: JsonValue,
+) -> Result[list[RegistryOffer], str]:
+    """
+    Prepare the same declared offer on every host and require this host's compiled products to cover it.
+
+    1. Bind each declaration to versions named by the release pins.
+    2. Require the authenticated default-feature fact for each offered version.
+    3. Refuse an offer without a compiled unit that covers its full request.
+    """
+    if len(requests) == 0:
+        return Ok([])
+    checksums = json_result(pins.require("checksums"))?
+    units = compiled_versions(closure)?
+    mut defaults: Dict[str, bool] = {}
+    mut offers: list[RegistryOffer] = []
+    for request in requests:
+        versions = pinned_versions(checksums, request)?
+        for version in versions:
+            coordinate = f"{request.loaf}@{version}"
+            if coordinate not in defaults:
+                defaults[coordinate] = package_default(pins, evidence, request.loaf, version)?
+            defines_default = defaults[coordinate]
+            offer = RegistryOffer(request=request, version=version, defines_default=defines_default)
+            label = f"{request.loaf} {version} ({request.description()})"
+            candidates = units.get(coordinate, [])
+            covered = [features for features in candidates if request.features_covered_by(features, defines_default)]
+            if len(covered) == 0:
+                return Err(f"declared registry supply has no compiled unit covering {label}")
+            offers.append(offer)
+    return Ok(offers)
+
+
+pub def pinned_versions(checksums: JsonValue, request: RegistryRequest) -> Result[list[str], str]:
+    """Name every pinned version this authored requirement covers, with a refusal for missing coverage."""
+    unavailable = f"declared registry supply has no release pin for {request.loaf} {request.description()}"
+    available = match checksums.get(request.loaf):
+        Some(versions) => sorted([key for key in versions.keys()])
+        None => return Err(unavailable)
+    selected = [version for version in available if request.accepts_version(version)?]
+    if len(selected) == 0:
+        return Err(unavailable)
+    return Ok(selected)
+
+
+pub def package_default(pins: JsonValue, evidence: JsonValue, loaf: str, version: str) -> Result[bool, str]:
+    """Require the generated fact at the exact upstream and issued pins selected by the qualified source."""
+    for section in ["checksums", "source_archives"]:
+        if serialized_pin(pins, section, loaf, version)? != serialized_pin(evidence, section, loaf, version)?:
+            return Err(f"registry feature evidence for {loaf} {version}: qualified {section} pin differs")
+    source = pin_value(pins, "source_archives", loaf, version)?
+    checksum = text(source, "checksum").map_err((error) => f"registry feature evidence for {loaf} {version}: {error}")?
+    return evidence.require(DEFAULT_EVIDENCE)
+        .and_then((facts) => facts.require(checksum))
+        .and_then((flag) => flag.expect_bool())
+        .map_err((error) => f"registry feature evidence for {loaf} {version}: {error.message()}")
+
+
+def serialized_pin(document: JsonValue, section: str, loaf: str, version: str) -> Result[str, str]:
+    """Compare exact policies through their canonical JSON spelling."""
+    return json_result(pin_value(document, section, loaf, version)?.to_json())
+
+
+def pin_value(document: JsonValue, section: str, loaf: str, version: str) -> Result[JsonValue, str]:
+    """Select the policy row without discarding its digest domain or publisher provenance."""
+    return document.require(section)
+        .and_then((packages) => packages.require(loaf))
+        .and_then((versions) => versions.require(version))
+        .map_err((error) => f"registry feature evidence for {loaf} {version}: {error.message()}")
+
+
+def compiled_versions(closure: JsonValue) -> Result[Dict[str, list[list[str]]], str]:
+    """Index the recorded compiled features by exact package version, independent of domain and profile."""
+    mut versions: Dict[str, list[list[str]]] = {}
+    for unit in required_items(closure, "units")?:
+        loaf = text(unit, "loaf")?
+        version = text(unit, "version")?
+        features = [json_result(feature.expect_str())? for feature in required_items(unit, "features")?]
+        key = f"{loaf}@{version}"
+        if key not in versions:
+            versions[key] = []
+        versions[key].append(features)
+    return Ok(versions)
+
+
+def text(value: JsonValue, field: str) -> Result[str, str]:
+    """Read one required closure string."""
+    return json_result(value.require(field).and_then((entry) => entry.expect_str()))

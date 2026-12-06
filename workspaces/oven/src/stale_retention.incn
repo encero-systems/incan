@@ -1,0 +1,49 @@
+"""
+A retained record that no longer satisfies what a build demands is a miss, not a refusal.
+
+An edit's cutoff trusts every selected evaluation that reads nothing the request changed: it is valid by the snapshot
+it is selected from. A record an earlier request changed or removed without retiring its readers breaks that trust.
+When publication meets such a reader, it reports a stale retention instead of refusing, and the engine runs the request
+once more with every retained evaluation validated, so the stale ones drop out and are compiled fresh. Each retry is
+named in the trace, counted in the engine report and recorded in the home's stale-retry journal, which a release's
+installed verification refuses to find. A stale retention after full validation is a damaged store.
+"""
+
+from std.fs import Path
+from observation import trace
+from home_journal import STALE_RETRY_JOURNAL, home_journal
+
+
+pub enum StaleKind(str):
+    """Why a retained record did not satisfy the build."""
+
+    # A retained owner's witnessed input is gone from the selected graph.
+    AbsentInput = "absent-input"
+    # The compile demanded a checked owner it restored, and the selected graph holds no valid record of it.
+    UnrescuedOwner = "unrescued-owner"
+
+
+pub model StaleRetention:
+    """One retained record the build was handed that full validation would have refused."""
+
+    pub kind: StaleKind
+    pub owner: str
+    # The absent input's key, or the other demanded owners that were not rescued.
+    pub detail: str = ""
+
+    pub def message(self) -> str:
+        """The stale record, in words."""
+        match self.kind:
+            StaleKind.AbsentInput => return f"the retained record of {self.owner} reads {self.detail}, which is gone"
+            StaleKind.UnrescuedOwner =>
+                return f"the compile restored {self.owner}{self.detail}, and no valid record of it is selected"
+
+    pub def retried(self, store: Path) -> Result[None, str]:
+        """Name the retry in the trace and record it in the home's stale-retry journal."""
+        message = f"stale record retry in {store.0}: {self.message()}; the request runs again, every record validated"
+        trace(message)
+        return home_journal(STALE_RETRY_JOURNAL)?.record(store, f"{self.kind.value()}: {self.message()}")
+
+    pub def damaged(self, store: Path) -> str:
+        """The refusal when full validation still hands the build a stale record: the store itself is damaged."""
+        return f"the Bakery at {store.0} is damaged: with every record validated, {self.message()}"

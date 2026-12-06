@@ -2,10 +2,10 @@
 
 use super::{
     AliasDecl, CanonicalSymbolId, CheckedAliasExport, CheckedExportIdentity, CheckedExportKind, CheckedFunctionExport,
-    CheckedNamedExport, Declaration, DefaultPathContext, FunctionInfo, ImportDecl, ImportItem, ImportKind, Program,
-    ResolvedType, SemanticSourceTargetKind, Span, SymbolKind, TypeChecker, VariableInfo, Visibility,
+    CheckedNamedExport, Declaration, DefaultPathContext, ImportDecl, ImportItem, ImportKind, Program, ResolvedType,
+    SemanticSourceTargetKind, Span, SymbolKind, TypeChecker, VariableInfo, Visibility,
     canonicalize_source_module_segments, checked_class_export, checked_const_export, checked_enum_export,
-    checked_function_export, checked_function_type_params, checked_model_export, checked_newtype_export,
+    checked_function_export, checked_function_export_from_info, checked_model_export, checked_newtype_export,
     checked_partial_export, checked_static_export, checked_trait_export, checked_type_alias_export,
     decorator_resolution,
 };
@@ -84,11 +84,13 @@ fn declaration_exports(decl: &crate::ast::Spanned<Declaration>, checker: &TypeCh
             }
         }
         Declaration::TypeAlias(alias) if matches!(alias.visibility, Visibility::Public) => {
-            exports.push(CheckedNamedExport {
-                name: alias.name.clone(),
-                identity: checked_direct_identity(checker, &alias.name),
-                kind: CheckedExportKind::TypeAlias(checked_type_alias_export(alias, checker)),
-            });
+            if let Some(export) = checked_type_alias_export(alias, checker) {
+                exports.push(CheckedNamedExport {
+                    name: export.name.clone(),
+                    identity: checked_direct_identity(checker, &export.name),
+                    kind: CheckedExportKind::TypeAlias(export),
+                });
+            }
         }
         Declaration::Model(model) if matches!(model.visibility, Visibility::Public) => {
             if let Some(export) = checked_model_export(model, checker) {
@@ -400,7 +402,7 @@ pub(super) fn checked_overload_function_exports(
     overloads
         .iter()
         .map(|overload| {
-            let export = checked_alias_function_export(&exported_name, &overload.info);
+            let export = checked_function_export_from_info(&exported_name, &overload.info);
             CheckedNamedExport {
                 name: export.name.clone(),
                 identity: identity
@@ -412,27 +414,10 @@ pub(super) fn checked_overload_function_exports(
         .collect()
 }
 
-/// Build manifest-ready callable metadata for an alias that projects a function.
-pub(super) fn checked_alias_function_export(name: &str, info: &FunctionInfo) -> CheckedFunctionExport {
-    CheckedFunctionExport {
-        ownership: None,
-        name: name.to_string(),
-        emitted_name: info.emitted_name.clone(),
-        type_params: checked_function_type_params(info),
-        params: info.params.clone(),
-        // Alias projections do not own the provider's default expressions. An empty default vector tells manifest
-        // conversion to retain the checked parameters' `has_default` flags instead of treating same-length `None`
-        // entries as proof that every parameter is required.
-        param_defaults: Vec::new(),
-        return_type: info.return_type.clone(),
-        is_async: info.is_async,
-    }
-}
-
 /// Return the checked export for a projected callable alias.
 pub(super) fn checked_projected_function_export(name: &str, kind: &SymbolKind) -> Option<CheckedFunctionExport> {
     match kind {
-        SymbolKind::Function(info) => Some(checked_alias_function_export(name, info)),
+        SymbolKind::Function(info) => Some(checked_function_export_from_info(name, info)),
         SymbolKind::Variable(VariableInfo {
             ty: ResolvedType::Function(params, return_type),
             ..

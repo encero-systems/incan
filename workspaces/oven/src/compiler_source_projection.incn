@@ -43,8 +43,10 @@ pub enum SourceFamily(str):
 
     The plans read the compiler generation, a module's header, declaration index, census, scope names and feature
     selection, every owner's semantic source and signature, and the spans another unit's checked bodies name. They do
-    not read the raw text, comments, documentation or capture marker. Provider call shapes are read, but a hit whose
-    shapes reach checked callers rechecks them and republishes what those callers need, so it keeps its hit.
+    not read the raw text, comments, documentation, capture marker or a pinned dependency's capture root, which only
+    names the pin its modules were projected from: a pin that moves projects each module again, and a module whose
+    records change reaches the plans through those records. Provider call shapes are read, but a hit whose shapes
+    reach checked callers rechecks them and republishes what those callers need, so it keeps its hit.
 
     `source-positioned` digests a module's whole text and `owner-placement` an owner's byte offset and raw bytes,
     comments included, so a comment that moves no code changes both. A plan places each span by line and character
@@ -69,6 +71,7 @@ pub enum SourceFamily(str):
     Comments = "source-comments"
     Documentation = "source-documentation"
     Capture = "source-capture"
+    CaptureRoot = "source-capture-root"
 
     pub def plan_reading(self) -> PlanReading:
         """What the retained plans make of a change in this family; every family answers here and nowhere else."""
@@ -89,6 +92,7 @@ pub enum SourceFamily(str):
             SourceFamily.Comments => return PlanReading.Unread
             SourceFamily.Documentation => return PlanReading.Unread
             SourceFamily.Capture => return PlanReading.Unread
+            SourceFamily.CaptureRoot => return PlanReading.Unread
 
 
 pub def source_family(key: Borrowed[RecordKey]) -> Result[SourceFamily, str]:
@@ -399,13 +403,13 @@ pub def owner_span_key(origin: str, path: str, name: str) -> RecordKey:
     return source_key(SourceFamily.OwnerSpan, origin, path, name)
 
 
-pub def compiler_generation_record(origin: str, compiler: str) -> SourceProjectionRecord:
+pub def compiler_generation_record(origin: str, compiler: str, rust_facts: str = "") -> SourceProjectionRecord:
     """
-    The compiler generation every checked record of `origin` is read under. A record another compiler wrote is
-    withdrawn the first time a request names a different generation, and the new compiler's records are reused after.
+    The checking generation for this origin: its compiler and the admitted Rust facts context. The same key lets
+    the first request with Rust evidence reach and retire receipts that witnessed only the compiler.
     """
     key = source_key(SourceFamily.CompilerGeneration, origin, "toolchain", "compiler")
-    return SourceProjectionRecord(key=key, text=compiler, start=0, end=0)
+    return SourceProjectionRecord(key=key, text=f"{compiler}\nrust-facts {rust_facts}", start=0, end=0)
 
 
 pub def project_source(
@@ -463,16 +467,8 @@ pub def compiled_owner_source(
     A stable identity that names a declaration kind selects that kind's owner of the name first, so a field or
     default that shares a type's name never stands in for the type.
     """
-    if identity.startswith("member/method:"):
-        enclosing = stable_member_declaration(identity)
-        context = identity.split("#in(")
-        if len(context) == 2 and enclosing != "":
-            kind = context[1].split(":")[0]
-            if nominal_kind(kind):
-                for owner in projection.owners:
-                    if owner.key.facet == kind + ":" + enclosing:
-                        return Ok(owner)
-        return Err(f"compiled method has no enclosing declaration source: {module}:{name}; identity={identity}")
+    if identity.startswith("member/"):
+        return compiled_member_source(projection, module, name, identity)
     kind = identity.split(":")[0]
     if nominal_kind(kind) or kind in ["type_alias", "const", "static", "capability"]:
         for owner in projection.owners:
@@ -516,19 +512,35 @@ pub def compiled_owner_source(
     return Err(f"compiled body output has no matching owner source: {module}:{name}; identity={identity}")
 
 
+def compiled_member_source(
+    projection: Borrowed[SourceProjection], module: str, name: str, identity: str,
+) -> Result[SourceProjectionRecord, str]:
+    """Resolve the compiler's enclosing declaration and select its most specific projected source facet."""
+    context = identity.split("#in(")
+    if len(context) == 2:
+        enclosing = context[1].split(")")[0]
+        kind = enclosing.split(":")[0]
+        path = enclosing.split("::")
+        if nominal_kind(kind) and len(path) >= 2:
+            facet = kind + ":" + path[len(path) - 1]
+            mut facets = [facet]
+            if identity.startswith("member/field:"):
+                field = facet + ":" + name
+                facets = ["default:" + field, "field:" + field, facet]
+            for candidate in facets:
+                for owner in projection.owners:
+                    if owner.key.facet == candidate:
+                        return Ok(owner)
+    return Err(f"compiled body output has no matching owner source: {module}:{name}; identity={identity}")
+
+
 def nominal_kind(kind: str) -> bool:
     """Whether a stable identity's kind names a declaration that can enclose members, as a member's `#in(...)` does."""
     return kind in ["model", "class", "trait", "enum", "newtype", "rusttype"]
 
 
 def stable_member_declaration(identity: str) -> str:
-    """Recover the enclosing nominal declaration name from one compiler-owned stable identity."""
-    nested = identity.split("#in(")
-    if len(nested) >= 2:
-        owner = nested[len(nested) - 1].split(")")[0]
-        parts = owner.split(":")
-        if len(parts) >= 2 and parts[len(parts) - 1] != "":
-            return parts[len(parts) - 1]
+    """Recover the enclosing nominal from an older declaration-qualified field or default identity."""
     compact = identity.split("|")[0].split("::")
     if len(compact) >= 2:
         return compact[len(compact) - 2]
@@ -569,7 +581,10 @@ pub def signature_record(owner: Borrowed[SourceProjectionRecord]) -> SourceProje
     """Project one declaration's header without its implementation, preserving its kind-qualified source owner."""
     mut key = owner.key
     key.family = SourceFamily.DeclarationSignature.value()
-    return SourceProjectionRecord(key=key, text=declaration_surface(owner.text), start=owner.start, end=owner.end)
+    surface = match key.facet.startswith("class:"):
+        true => class_declaration_surface(owner.text)
+        false => declaration_surface(owner.text)
+    return SourceProjectionRecord(key=key, text=surface, start=owner.start, end=owner.end)
 
 
 def semantic_record(record: SourceProjectionRecord, text: str) -> SourceProjectionRecord:
@@ -630,6 +645,38 @@ def declaration_surface(source: str) -> str:
         if callable and not continuing and content.endswith(":"):
             return surface
     return source
+
+
+def class_declaration_surface(source: str) -> str:
+    """Keep class headers, fields, decorators, and member signatures in the declaration witness."""
+    mut base_indent = -1
+    mut member_indent = -1
+    mut keep = true
+    mut member_callable = false
+    mut continuing = false
+    mut statement = StatementContinuation()
+    mut surface: list[str] = []
+    for line in source.split("\n"):
+        content = line.strip()
+        indent = leading_whitespace(line)
+        if base_indent < 0:
+            base_indent = indent
+        elif indent > base_indent and not continuing:
+            if member_indent < 0:
+                member_indent = indent
+            if indent == member_indent:
+                keep = true
+                member = match content.startswith("pub "):
+                    true => content[4:]
+                    false => content
+                member_callable = callable_declaration(content) or member.startswith("property ")
+        if keep:
+            surface.append(line)
+        continuing = statement.after_line(line)
+        if member_callable and not continuing and content.endswith(":"):
+            keep = false
+            member_callable = false
+    return "\n".join(surface)
 
 
 def callable_declaration(line: str) -> bool:
@@ -868,6 +915,11 @@ def source_key(family: SourceFamily, origin: str, path: str, facet: str) -> Reco
 pub def captured_source_key(origin: str, file: str) -> RecordKey:
     """What one module's selected projection was made from: its captured bytes, features and projecting engine."""
     return source_key(SourceFamily.Capture, origin, file, "module")
+
+
+pub def captured_root_key(origin: str) -> RecordKey:
+    """Which pin a pinned dependency's modules were projected from, by the store record that names its digest."""
+    return source_key(SourceFamily.CaptureRoot, origin, "", "package")
 
 
 pub def raw_source_key(origin: str, file: str) -> RecordKey:

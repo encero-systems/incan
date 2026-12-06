@@ -871,7 +871,7 @@ def verify_crlf_source_record(
     assert "\r\n" in source, "the fixture must contain physical CRLF terminators"
     publish_binary(physical, expected)?
     request = CaptureRequest(roots=[physical.0], selection=InputSelection(command="run"))
-    captured_source = capture(request, None, admitted_home()?, 0)?
+    captured_source = capture(request, None, admitted_home()?)?
     assert captured_source.outcome == CaptureOutcome.Changed
     epoch = match captured_source.epoch:
         Some(value) => value

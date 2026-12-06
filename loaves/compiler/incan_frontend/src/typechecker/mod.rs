@@ -92,6 +92,7 @@ mod ownership_contracts;
 mod program_check;
 mod rust_metadata;
 mod rust_signatures;
+mod signature_bounds;
 mod static_dependencies;
 mod static_initializer_writes;
 mod symbol_lookup;
@@ -111,12 +112,15 @@ mod trait_bound_relations;
 mod transitive_layouts;
 pub use transitive_layouts::TransitiveLayout;
 mod type_info;
+pub(crate) use type_info::CheckedCallTarget;
 pub(crate) use type_info::{ClassLayoutInfo, RustCheckedCall, rust_field_default_function};
 mod undetermined_type_params;
 mod union_member_identity;
+mod untyped_expressions;
 mod web_routes;
 
 pub use const_eval::ConstValue;
+pub(crate) use const_eval::{BakedConst, ConstKind};
 pub use native_call_state::{
     CAbiRawCallResult, CAbiSpanLocal, OpenRustGenericBinding, OpenRustGenericCall, OpenRustPassiveUse,
     PendingCAbiOutputSlot,
@@ -263,9 +267,7 @@ enum MemberBindingKind {
 /// Type-owned methods have no instance receiver and are selected only through a type expression. Fields, properties,
 /// and receiver-bearing methods are selected through an instance. Keeping those surfaces distinct lets a model expose
 /// `TimeDelta.days(value)` while retaining `delta.days` as ordinary stored data without weakening collision checks
-/// within either surface. Within the instance surface, Rust and Incan also distinguish a stored field selection
-/// (`value.name`) from an authored method call (`value.name()`); the collision registry preserves that distinction
-/// explicitly when it encounters those two declaration kinds.
+/// within either surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum MemberBindingSurface {
     Type,
@@ -619,6 +621,8 @@ pub struct TypeChecker {
     loop_item_bodies: HashSet<CanonicalSymbolId>,
     /// Candidate loop-item transfers retained until the active callable's ownership graph is built.
     loop_item_candidates: std::collections::BTreeMap<Span, ownership_contracts::loop_items::Candidate>,
+    /// Appends of a local binding whose type cannot be copied, retained until the end of their body (#3894).
+    appended_bindings: std::collections::BTreeMap<Span, ownership_contracts::appended_values::AppendedBinding>,
     /// Active loop-item roots, used only to retain the lexical parent relation of nested candidate loops.
     active_loop_items: std::collections::BTreeMap<CanonicalSymbolId, Span>,
     /// Local declarations whose explicit ownership bodies were refused before callers were checked. The marker
@@ -728,8 +732,19 @@ pub struct TypeChecker {
     pub unsafe_depth: usize,
     /// Expression spans where type-like identifiers are valid namespace/type owners.
     pub type_receiver_spans: Vec<crate::ast::Span>,
+    /// Receiver already checked while selecting a bracketed member. Consumed on the ordinary subscript path.
+    prepared_bracket_receiver: Option<(crate::ast::Span, ResolvedType)>,
     /// Expression spans where type-like identifiers are valid value-level `Type[T]` tokens.
     pub type_token_value_spans: Vec<crate::ast::Span>,
+    /// Expression spans where a name that denotes a namespace is read as one: the head and base of a qualified access
+    /// and a callee. Anywhere else a namespace name is a value use and is refused.
+    pub(in crate::typechecker) namespace_position_spans: Vec<crate::ast::Span>,
+    /// Spans of the namespace names read in a namespace position. Their one fact is the namespace they denote; they
+    /// are not expressions without a type.
+    pub(in crate::typechecker) namespace_name_spans: std::collections::HashSet<crate::ast::Span>,
+    /// Spans of the vocabulary expressions the check does not type: a block left unexpanded because no vocabulary
+    /// runtime or trust is available, and an embedded fragment, which its vocabulary's lowering hook types.
+    pub(in crate::typechecker) unchecked_vocabulary_spans: std::collections::HashSet<crate::ast::Span>,
     /// The target span of the local partial expression being checked, where a generic function may be named as a value
     /// so the partial can instantiate it (RFC 084).
     pub(in crate::typechecker) generic_partial_target_span: Option<crate::ast::Span>,
@@ -757,9 +772,13 @@ pub struct TypeChecker {
     pub warned_public_c_abi_raw_call_owners: HashSet<(String, crate::ast::Span)>,
     /// In-scope generic type-parameter trait bounds, preserving generic arguments for RFC 025 dispatch.
     pub current_type_param_bound_details: Vec<HashMap<String, Vec<TypeBoundInfo>>>,
-    /// Declared plain trait bounds of the bounded nominals visible to the checked module, keyed by the declaring
+    /// Declared trait bounds of the bounded nominals visible to the checked module, keyed by the declaring
     /// module and declaration name: `(type parameter, bounds)` in declaration order (#1280).
     pub(in crate::typechecker) nominal_type_param_bounds: nominal_type_param_bounds::NominalBoundTable,
+    /// Bounds supplied by parameter and result annotations, keyed by the current callable's declaration span.
+    callable_signature_bounds: HashMap<Span, signature_bounds::SignatureBounds>,
+    /// Checked declaration bounds for the current source module, keyed by the written binder span.
+    checked_declaration_type_param_bounds: HashMap<Span, Vec<TypeBoundInfo>>,
     /// Deduplicate missing-`@requires` diagnostics within a single trait default method body.
     pub current_trait_missing_requires_emitted: Option<HashSet<String>>,
     /// Collected module-level const declarations (for rich const-eval + cycle detection).
@@ -828,12 +847,6 @@ pub struct TypeChecker {
     /// RFC 113 admits `Registry.entry(...)` only in this declaration context. Keeping the context explicit prevents a
     /// runtime call from masquerading as a complete compiler-checked catalog entry.
     pub checking_registry_entry_static_initializer: bool,
-    /// Whether the active expression is a callable parameter default before an invocation frame exists.
-    ///
-    /// Method defaults are checked inside their enclosing nominal declaration scope, where fields and properties are
-    /// otherwise visible as bare names. The flag keeps those instance-only symbols out of default lookup while
-    /// preserving module declarations and active generic type parameters.
-    pub checking_callable_default: bool,
     /// Const evaluation state machine.
     pub const_eval_state: HashMap<String, const_eval::ConstEvalState>,
     /// Cached const evaluation results.
@@ -882,6 +895,10 @@ pub struct TypeChecker {
     /// The digest of each dependency source module's const declarations, keyed by each `pub const` it declares. A
     /// program checked with its dependency semantics publishes it in its const facts (#3617).
     pub dependency_const_witnesses: HashMap<CanonicalSymbolId, [u8; 32]>,
+    /// The key each dependency method's declaring module published for it: the stable identity, signature included,
+    /// that module's own check gave the method. A body record names an imported method by this key, so overloads of
+    /// one name stay apart and a restored interface reads the same key a fresh check of its provider published.
+    pub dependency_member_keys: std::collections::BTreeMap<CanonicalSymbolId, String>,
     /// Exact source-module partial projection metadata collected from dependencies, keyed by canonical module name.
     ///
     /// Source imports must preserve the callable projection, not only the callable signature, so const evaluation and
@@ -1213,6 +1230,10 @@ pub fn check(program: &Program) -> Result<(), Vec<CompileError>> {
     TypeChecker::new().check_program(program)
 }
 
+#[cfg(test)]
+mod appended_value_tests;
+#[cfg(test)]
+mod diagnostic_test_support;
 #[cfg(test)]
 mod diagnostic_types_tests;
 #[cfg(test)]

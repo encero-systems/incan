@@ -113,7 +113,7 @@ impl TypeChecker {
                 .type_info
                 .expr_type(value.span)
                 .filter(|ty| self.value_type_cannot_be_copied(ty))
-                .map(ToString::to_string);
+                .map(|ty| self.diagnostic_type(ty));
             let shared_native_field = self.shared_native_field_argument(value);
             self.mutation.pending.push(PendingMutArgument {
                 order: self.check_work.mutation_arguments,

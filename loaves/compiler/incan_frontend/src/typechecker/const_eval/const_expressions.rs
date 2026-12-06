@@ -1,9 +1,9 @@
 //! Const declaration checking, numeric expectations, and const names, expressions, identifiers and tuples.
 
 use super::{
-    CompileError, ConstDecl, ConstEvalResult, ConstEvalState, ConstKind, Expr, IntegerBounds, NumericTypeId,
-    ResolvedType, Span, Spanned, SymbolKind, Type, TypeChecker, const_float, const_int, errors, freeze_const_type,
-    integer_bounds, is_mutable_collection_const_annotation,
+    Arc, BakedConst, CompileError, ConstDecl, ConstEvalResult, ConstEvalState, ConstKind, Expr, IntegerBounds, Literal,
+    NumericTypeId, ResolvedType, Span, Spanned, SymbolKind, Type, TypeChecker, UnaryOp, const_float, const_int, errors,
+    freeze_const_type, integer_bounds, is_mutable_collection_const_annotation,
 };
 use crate::typechecker::ResolvedNamespaceMemberKind;
 
@@ -25,7 +25,7 @@ impl TypeChecker {
             self.errors.push(errors::const_mutable_collection_annotation(
                 &konst.name,
                 &ann.node.to_string(),
-                &frozen.to_string(),
+                &self.diagnostic_type(&frozen),
                 ann.span,
             ));
         }
@@ -51,17 +51,23 @@ impl TypeChecker {
         if let Some(val) = result.value.clone() {
             self.type_info.consts.const_values.insert(konst.name.clone(), val);
         }
+        if let Some(value) = &result.baked {
+            self.type_info
+                .consts
+                .baked_values
+                .insert(konst.name.clone(), Arc::clone(value));
+        }
 
         // If an annotation exists, require compatibility.
         if let Some(expected) = annotation {
-            match self.const_numeric_value_checked_against_numeric_expected(&result, &expected, konst.value.span) {
+            match self.const_numeric_value_checked_against_numeric_expected(&result, &expected, &konst.value) {
                 Some(true) => result.ty = expected,
                 Some(false) => {}
                 None if self.types_compatible(&result.ty, &expected) => result.ty = expected,
                 None => {
                     self.errors.push(errors::type_mismatch(
-                        &expected.to_string(),
-                        &result.ty.to_string(),
+                        &self.diagnostic_type(&expected),
+                        &self.diagnostic_type(&result.ty),
                         konst.value.span,
                     ));
                 }
@@ -88,13 +94,25 @@ impl TypeChecker {
         }
     }
 
-    /// Validate a numeric const literal against an exact-width annotation without widening its declared type.
+    /// Validate a contextual numeric constant. Suffixed tokens and existing exact-width values follow ordinary
+    /// assignment compatibility instead of being retyped by their destination.
     pub(super) fn const_numeric_value_checked_against_numeric_expected(
         &mut self,
         result: &ConstEvalResult,
         expected: &ResolvedType,
-        span: Span,
+        expression: &Spanned<Expr>,
     ) -> Option<bool> {
+        let literal = match &expression.node {
+            Expr::Unary(UnaryOp::Neg, inner) => &inner.node,
+            other => other,
+        };
+        if matches!(result.ty, ResolvedType::Numeric(_))
+            || matches!(literal, Expr::Literal(Literal::Int(value)) if value.suffix.is_some())
+            || matches!(literal, Expr::Literal(Literal::Float(value)) if value.suffix.is_some())
+        {
+            return None;
+        }
+        let span = expression.span;
         let target = super::numeric_type_id_for_compat(expected)?;
         if let Some(value) = result.value.as_ref().and_then(const_int) {
             if matches!(target, NumericTypeId::F32 | NumericTypeId::F64) {
@@ -106,7 +124,8 @@ impl TypeChecker {
                 {
                     self.errors.push(CompileError::type_error(
                         format!(
-                            "Integer literal {value} does not fit in {expected}; valid range is {minimum}..={maximum}"
+                            "Integer literal {value} does not fit in {}; valid range is {minimum}..={maximum}",
+                            self.diagnostic_type(expected),
                         ),
                         span,
                     ));
@@ -114,7 +133,10 @@ impl TypeChecker {
                 }
                 IntegerBounds::Unsigned { maximum } if !u128::try_from(value).is_ok_and(|value| value <= maximum) => {
                     self.errors.push(CompileError::type_error(
-                        format!("Integer literal {value} does not fit in {expected}; valid range is 0..={maximum}"),
+                        format!(
+                            "Integer literal {value} does not fit in {}; valid range is 0..={maximum}",
+                            self.diagnostic_type(expected),
+                        ),
                         span,
                     ));
                     return Some(false);
@@ -131,7 +153,10 @@ impl TypeChecker {
         };
         if !fits {
             self.errors.push(CompileError::type_error(
-                format!("Constant value {value} does not fit in {expected}"),
+                format!(
+                    "Constant value {value} does not fit in {}",
+                    self.diagnostic_type(expected)
+                ),
                 span,
             ));
         }
@@ -203,7 +228,7 @@ impl TypeChecker {
         decl_span: Span,
     ) -> Option<ConstEvalResult> {
         match &expr.node {
-            Expr::Literal(lit) => Some(self.eval_const_literal(lit, expected, expr.span, decl_span)),
+            Expr::Literal(lit) => self.eval_const_literal(lit, expected, expr.span),
             Expr::Ident(name) => self.eval_const_ident(name, expected, stack, expr.span),
             Expr::Field(_, _) => self.eval_const_qualified_name(expr, expected),
             Expr::Tuple(items) => self.eval_const_tuple(items, stack, decl_span),
@@ -240,6 +265,7 @@ impl TypeChecker {
             | Expr::Embedded(_)
             | Expr::Try(_)
             | Expr::Paren(_)
+            | Expr::BracketCallee(_)
             | Expr::Constructor(_, _)
             | Expr::FString(_) => {
                 self.errors.push(errors::const_expression_not_allowed(expr.span));
@@ -286,6 +312,7 @@ impl TypeChecker {
             ty: expected.cloned().unwrap_or(ty),
             kind: ConstKind::RustNative,
             value: None,
+            baked: None,
         })
     }
 
@@ -308,6 +335,7 @@ impl TypeChecker {
                 ty: expected.cloned().unwrap_or(ResolvedType::Unknown),
                 kind: ConstKind::RustNative,
                 value: None,
+                baked: None,
             });
         }
         self.errors.push(errors::const_non_const_name(name, span));
@@ -322,9 +350,11 @@ impl TypeChecker {
         decl_span: Span,
     ) -> Option<ConstEvalResult> {
         let mut types = Vec::with_capacity(items.len());
+        let mut baked = Some(Vec::with_capacity(items.len()));
         let mut kind = ConstKind::RustNative;
         for item in items {
-            let result = self.eval_const_expr(item, None, stack, decl_span)?;
+            let mut result = self.eval_const_expr(item, None, stack, decl_span)?;
+            result.retain_baked(&mut baked);
             types.push(result.ty);
             if result.kind == ConstKind::Frozen {
                 kind = ConstKind::Frozen;
@@ -334,6 +364,7 @@ impl TypeChecker {
             ty: ResolvedType::Tuple(types),
             kind,
             value: None,
+            baked: baked.map(|values| Arc::new(BakedConst::Sequence(values))),
         })
     }
 }

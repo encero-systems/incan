@@ -4,10 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::body_ir::{
     AggregateKind, ArgumentElement, AssertionKind, Body, BodyIrModule, CallableParam, CallableParamDefault,
-    CallableTarget, Callee, DictEntry, FieldlessEnumVariantTarget, FormatPart, MethodTarget, Operand, Pattern, Place,
-    PlaceElem, PlaceRoot, Rvalue, Statement, StatementKind, TryErrorRouting,
+    CallableTarget, Callee, DictEntry, FieldlessEnumVariantTarget, FormatPart, LocalOrigin, MethodTarget, Operand,
+    Pattern, Place, PlaceElem, PlaceRoot, Rvalue, Statement, StatementKind, TryErrorRouting,
 };
-use crate::{CanonicalSymbolId, CompilerNodeId, IncanType, SymbolOrigin};
+use crate::{CanonicalSymbolId, CompilerNodeId, HirSourceSpan, IncanType, SymbolOrigin};
 
 use super::{CoverageReason, ExecutableDeclaration};
 use crate::canonical_module_identity;
@@ -50,19 +50,28 @@ pub(super) fn project_callable(
     library: &str,
     eligible: &BTreeSet<CanonicalSymbolId>,
     native_callables: &[&crate::body_ir::LoafCallable],
+    refusal_site: &mut Option<HirSourceSpan>,
 ) -> Result<(ExecutableDeclaration, BTreeSet<CanonicalSymbolId>), CoverageReason> {
     if let Some(binding) = module.decorated_bindings.iter().find(|binding| {
         binding.original_body.canonical == source.canonical
             && binding.initialization == crate::body_ir::DecoratedInitialization::PerInstantiation
     }) {
-        return project_generic_decorated_body(source, binding, module, library, eligible, native_callables);
+        return project_generic_decorated_body(
+            source,
+            binding,
+            module,
+            library,
+            eligible,
+            native_callables,
+            refusal_site,
+        );
     }
     let decorated = module
         .static_declarations
         .iter()
         .any(|storage| Some(&storage.canonical) == source.canonical.as_ref());
     if decorated {
-        let value = project_decorated_body(source, module, library, eligible)?;
+        let value = project_decorated_body(source, module, library, eligible, refusal_site)?;
         return Ok((
             ExecutableDeclaration::DecoratedBody {
                 body: Box::new(value.wrapper),
@@ -72,7 +81,7 @@ pub(super) fn project_callable(
             value.requirements,
         ));
     }
-    let value = project_body(source, module, library, eligible)?;
+    let value = project_body_at(source, module, library, eligible, refusal_site)?;
     let callables = selected_native_calls(&value.native_calls, native_callables)?;
     let declaration = if callables.is_empty() {
         ExecutableDeclaration::Body(Box::new(value.body))
@@ -95,6 +104,7 @@ fn project_generic_decorated_body(
     library: &str,
     eligible: &BTreeSet<CanonicalSymbolId>,
     native_callables: &[&crate::body_ir::LoafCallable],
+    refusal_site: &mut Option<HirSourceSpan>,
 ) -> Result<(ExecutableDeclaration, BTreeSet<CanonicalSymbolId>), CoverageReason> {
     if module
         .decorated_bindings
@@ -110,9 +120,9 @@ fn project_generic_decorated_body(
         .initializer
         .as_ref()
         .ok_or(CoverageReason::UnresolvedReference)?;
-    let wrapper = project_body(source, module, library, eligible)?;
-    let original = project_body(&binding.original_body, module, library, eligible)?;
-    let initializer = project_body(initializer, module, library, eligible)?;
+    let wrapper = project_body_at(source, module, library, eligible, refusal_site)?;
+    let original = project_body_at(&binding.original_body, module, library, eligible, refusal_site)?;
+    let initializer = project_body_at(initializer, module, library, eligible, refusal_site)?;
     let mut requirements = wrapper.requirements;
     requirements.extend(original.requirements);
     requirements.extend(initializer.requirements);
@@ -186,6 +196,15 @@ pub(super) fn project_compiled_frame(
         }
         locals.push(local);
     }
+    // The implemented traits name the frame and its key; a private trait does not keep its implementer's frame
+    // unpublished. Their arguments are audited like the frame's own types, so the key reads their declarations.
+    let mut implements = source.implements.clone();
+    for implemented in &mut implements {
+        audit.rebase(&mut implemented.trait_identity);
+        for argument in &implemented.arguments {
+            audit.ty(argument)?;
+        }
+    }
     let frame = Body {
         nominal_instantiation: source.nominal_instantiation.clone(),
         trait_default_instantiation: source.trait_default_instantiation.clone(),
@@ -193,6 +212,7 @@ pub(super) fn project_compiled_frame(
         decl_id: identity.clone(),
         direct_call_id: identity,
         canonical: Some(canonical),
+        implements,
         name: source.name.clone(),
         span: source.span,
         return_type: source.return_type.clone(),
@@ -281,8 +301,9 @@ pub(super) fn declaration_id(identity: &CanonicalSymbolId) -> Result<CompilerNod
 
 /// Project one eligible body onto package-owned addresses and audit every retained computation and type.
 ///
-/// Local slots and scope ordinals are fragment-local, not compiler-session symbol IDs. Their optional checker
-/// identities are removed because execution uses the slots and a local identity may contain a session discriminant.
+/// Receiver locals keep their checked identities, rebased with their declarations so native admission can validate
+/// member bodies. Other locals use fragment-local slots and scopes during execution.
+///
 /// Declaration references keep the canonical identity minted by the declaring compilation.
 /// Generated generic metadata retains its authenticated binder ancestry inside this fragment; it is never an
 /// independently addressable package declaration.
@@ -294,6 +315,17 @@ pub(super) fn project_body(
     module: &BodyIrModule,
     library: &str,
     eligible: &BTreeSet<CanonicalSymbolId>,
+) -> Result<ProjectedBody, CoverageReason> {
+    project_body_at(source, module, library, eligible, &mut None)
+}
+
+/// Audit the portable body and keep the innermost refusing statement for the declaring compilation.
+fn project_body_at(
+    source: &Body,
+    module: &BodyIrModule,
+    library: &str,
+    eligible: &BTreeSet<CanonicalSymbolId>,
+    refusal_site: &mut Option<HirSourceSpan>,
 ) -> Result<ProjectedBody, CoverageReason> {
     if source.input_profile_gap().is_some()
         || source
@@ -312,7 +344,7 @@ pub(super) fn project_body(
         .and_then(|member| module.trait_declarations.iter().find(|owner| encloses(owner, member)));
     audit.trait_self = trait_owner.is_some()
         || source.locals.first().is_some_and(|local| {
-            local.ty == IncanType::SelfType && matches!(local.origin, crate::body_ir::LocalOrigin::Receiver { .. })
+            local.ty == IncanType::SelfType && matches!(local.origin, LocalOrigin::Receiver { .. })
         });
     audit.type_parameters.extend(source.type_parameters.iter().cloned());
     if let Some(member) = &source.canonical {
@@ -338,14 +370,19 @@ pub(super) fn project_body(
     body.direct_call_id = body.decl_id.clone();
     audit.ty(&body.return_type)?;
     for local in &mut body.locals {
-        local.identity = None;
+        match (local.origin, &mut local.identity) {
+            (LocalOrigin::Receiver { .. }, Some(identity)) => audit.rebase(identity),
+            _ => local.identity = None,
+        }
         audit.ty(&local.ty)?;
     }
     for binding in &mut body.explicit_input_bindings {
         binding.identity = None;
     }
-    audit.parameters(&mut body.params)?;
-    audit.statements(&mut body.block.stmts)?;
+    audit
+        .parameters(&mut body.params)
+        .and_then(|()| audit.statements(&mut body.block.stmts))
+        .inspect_err(|_| *refusal_site = audit.refusal_site)?;
     body.named_type_identities = std::sync::Arc::new(audit.used_nominal_types);
     require_module_initialization(module, &mut audit.requirements);
     Ok(ProjectedBody {
@@ -376,14 +413,10 @@ pub(super) fn project_nominal(
     eligible: &BTreeSet<CanonicalSymbolId>,
     native_callables: &[&crate::body_ir::LoafCallable],
 ) -> Result<ProjectedNominal, CoverageReason> {
-    // Local inheritance is executable only with the validated full source module; package closure is not admitted.
-    if source.class_inheritance.is_some() {
-        return Err(CoverageReason::UnsupportedConstruct);
-    }
     if source.fields.len() != source.field_types.len() || source.fields.len() != source.field_identities.len() {
         return Err(CoverageReason::UnresolvedReference);
     }
-    if !source.field_identities.iter().all(|field| eligible.contains(field)) {
+    if source.class_inheritance.is_none() && !source.field_identities.iter().all(|field| eligible.contains(field)) {
         return Err(CoverageReason::UnresolvedReference);
     }
     let mut nominal = source.clone();
@@ -393,6 +426,13 @@ pub(super) fn project_nominal(
     audit.type_parameters.extend(source.type_parameters.iter().cloned());
     audit.identity(&mut nominal.canonical, false)?;
     nominal.direct_declaration_id = declaration_id(&nominal.canonical)?;
+    if let Some(inheritance) = &mut nominal.class_inheritance {
+        audit.identity(&mut inheritance.parent, true)?;
+        for member in &mut inheritance.methods {
+            audit.rebase(&mut member.method);
+            audit.rebase(&mut member.implementation);
+        }
+    }
     if let Some(contract) = &mut nominal.validated_constructor {
         if contract.constructor
             != source.canonical.generated_member(
@@ -634,6 +674,8 @@ fn owns_default_frame(owner: &crate::body_ir::NominalDeclaration, frame: &Body) 
 
 /// One exhaustive pass owns publication's type/reference checks and artifact-local address projection.
 struct PublicationAudit<'a> {
+    /// Innermost source form that refused the current audit.
+    refusal_site: Option<HirSourceSpan>,
     /// Validated declarations whose explicit original-callable reads can retain their source implementation.
     original_callables: BTreeSet<CanonicalSymbolId>,
     /// The audited source declaration before package projection; original reads must belong to this exact frame.
@@ -670,11 +712,12 @@ pub(super) struct ProjectedDecoratedBody {
 
 /// Retain the visible wrapper, original callable and checked replacement as one indivisible execution fragment.
 /// The caller publishes this only under the visible canonical identity; the original never becomes a public root.
-pub(super) fn project_decorated_body(
+fn project_decorated_body(
     source: &Body,
     module: &BodyIrModule,
     library: &str,
     eligible: &BTreeSet<CanonicalSymbolId>,
+    refusal_site: &mut Option<HirSourceSpan>,
 ) -> Result<ProjectedDecoratedBody, CoverageReason> {
     let identity = source.canonical.as_ref().ok_or(CoverageReason::UnresolvedReference)?;
     let mut bindings = module
@@ -693,9 +736,9 @@ pub(super) fn project_decorated_body(
     let crate::body_ir::StaticInitializer::Computed(initializer) = &storage.initial else {
         return Err(CoverageReason::UnresolvedReference);
     };
-    let wrapper = project_body(source, module, library, eligible)?;
-    let original = project_body(&binding.original_body, module, library, eligible)?;
-    let replacement = project_body(initializer, module, library, eligible)?;
+    let wrapper = project_body_at(source, module, library, eligible, refusal_site)?;
+    let original = project_body_at(&binding.original_body, module, library, eligible, refusal_site)?;
+    let replacement = project_body_at(initializer, module, library, eligible, refusal_site)?;
     let mut storage = storage.clone();
     storage.canonical = wrapper
         .body

@@ -128,7 +128,6 @@ impl TypeChecker {
             .and_then(|key| self.lookup_semantic_type_info(key))
             .or_else(|| self.lookup_semantic_type_info(owner))?;
         let (parameters, declared) = match info {
-            TypeInfo::Newtype(info) if field == "0" => (&info.type_params, &info.underlying),
             TypeInfo::Model(info) => (
                 &info.type_params,
                 &self.resolve_field_info(&info.fields, field, true, false)?.1.ty,

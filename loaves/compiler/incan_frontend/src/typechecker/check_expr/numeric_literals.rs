@@ -9,7 +9,7 @@ use crate::numeric_conversions::{nearest_f32, nearest_f64};
 
 impl TypeChecker {
     /// Typecheck an explicitly suffixed integer token, preserving its named type and validating its signed value.
-    pub(in crate::typechecker::check_expr) fn check_suffixed_int_literal(
+    pub(in crate::typechecker) fn check_suffixed_int_literal(
         &mut self,
         value: &IntLiteral,
         negative: bool,
@@ -40,7 +40,10 @@ impl TypeChecker {
                 value.repr.clone()
             };
             self.errors.push(CompileError::type_error(
-                format!("Numeric literal {spelling} does not fit in {target_ty}"),
+                format!(
+                    "Numeric literal {spelling} does not fit in {}",
+                    self.diagnostic_type(&target_ty)
+                ),
                 span,
             ));
         }
@@ -51,7 +54,11 @@ impl TypeChecker {
     ///
     /// An `f32` literal must be finite in `f32`. An `f64` literal is a `float`, which holds IEEE infinity, so it takes
     /// every value an unsuffixed float literal takes.
-    pub(super) fn check_suffixed_float_literal(&mut self, value: &FloatLiteral, span: Span) -> ResolvedType {
+    pub(in crate::typechecker) fn check_suffixed_float_literal(
+        &mut self,
+        value: &FloatLiteral,
+        span: Span,
+    ) -> ResolvedType {
         let Some(target) = value.suffix else {
             return ResolvedType::Float;
         };
@@ -63,7 +70,11 @@ impl TypeChecker {
         };
         if !fits {
             self.errors.push(CompileError::type_error(
-                format!("Float literal {} does not fit in {target_ty}", value.repr),
+                format!(
+                    "Float literal {} does not fit in {}",
+                    value.repr,
+                    self.diagnostic_type(&target_ty)
+                ),
                 span,
             ));
         }
@@ -85,7 +96,8 @@ impl TypeChecker {
             }
             self.errors.push(CompileError::type_error(
                 format!(
-                    "Integer literal does not fit in {expected_ty}; valid range is 0..={}",
+                    "Integer literal does not fit in {}; valid range is 0..={}",
+                    self.diagnostic_type(expected_ty),
                     u128::MAX
                 ),
                 expr.span,
@@ -115,7 +127,7 @@ impl TypeChecker {
             };
             if !finite {
                 self.errors.push(CompileError::type_error(
-                    format!("Integer literal does not fit in {expected_ty}"),
+                    format!("Integer literal does not fit in {}", self.diagnostic_type(expected_ty)),
                     expr.span,
                 ));
             }
@@ -128,14 +140,18 @@ impl TypeChecker {
             Some(IntegerBounds::Signed { minimum, maximum }) if value < minimum || value > maximum => {
                 self.errors.push(CompileError::type_error(
                     format!(
-                        "Integer literal {value} does not fit in {expected_ty}; valid range is {minimum}..={maximum}"
+                        "Integer literal {value} does not fit in {}; valid range is {minimum}..={maximum}",
+                        self.diagnostic_type(expected_ty),
                     ),
                     expr.span,
                 ));
             }
             Some(IntegerBounds::Unsigned { maximum }) if !u128::try_from(value).is_ok_and(|value| value <= maximum) => {
                 self.errors.push(CompileError::type_error(
-                    format!("Integer literal {value} does not fit in {expected_ty}; valid range is 0..={maximum}"),
+                    format!(
+                        "Integer literal {value} does not fit in {}; valid range is 0..={maximum}",
+                        self.diagnostic_type(expected_ty)
+                    ),
                     expr.span,
                 ));
             }
@@ -216,7 +232,11 @@ impl TypeChecker {
         };
         if !fits {
             self.errors.push(CompileError::type_error(
-                format!("Float literal {} does not fit in {expected_ty}", value.repr),
+                format!(
+                    "Float literal {} does not fit in {}",
+                    value.repr,
+                    self.diagnostic_type(expected_ty)
+                ),
                 expr.span,
             ));
         }
@@ -243,7 +263,11 @@ impl TypeChecker {
                 };
                 if !fits {
                     self.errors.push(CompileError::type_error(
-                        format!("Float literal {} does not fit in {expected_ty}", value.repr),
+                        format!(
+                            "Float literal {} does not fit in {}",
+                            value.repr,
+                            self.diagnostic_type(expected_ty)
+                        ),
                         expr.span,
                     ));
                 }
@@ -289,8 +313,8 @@ impl TypeChecker {
         if integer_digits > max_integer_digits {
             self.errors.push(CompileError::type_error(
                 format!(
-                    "Decimal literal {} has {integer_digits} integer digit(s), but {expected_ty} allows at most {max_integer_digits}"
-                    , value.repr
+                    "Decimal literal {} has {integer_digits} integer digit(s), but {} allows at most {max_integer_digits}",
+                    value.repr, self.diagnostic_type(expected_ty)
                 ),
                 expr.span,
             ));
@@ -298,8 +322,9 @@ impl TypeChecker {
         if fractional_digits > scale {
             self.errors.push(CompileError::type_error(
                 format!(
-                    "Decimal literal {} has {fractional_digits} fractional digit(s), but {expected_ty} allows at most {scale}"
-                    , value.repr
+                    "Decimal literal {} has {fractional_digits} fractional digit(s), but {} allows at most {scale}",
+                    value.repr,
+                    self.diagnostic_type(expected_ty)
                 ),
                 expr.span,
             ));
@@ -307,8 +332,9 @@ impl TypeChecker {
         if total_digits > precision {
             self.errors.push(CompileError::type_error(
                 format!(
-                    "Decimal literal {} has {total_digits} total digit(s), but {expected_ty} allows at most {precision}",
-                    value.repr
+                    "Decimal literal {} has {total_digits} total digit(s), but {} allows at most {precision}",
+                    value.repr,
+                    self.diagnostic_type(expected_ty)
                 ),
                 expr.span,
             ));

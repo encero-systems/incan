@@ -2,7 +2,7 @@
 
 from rust::std::process import Command, Output, Stdio
 from bakery import fact_member, find, lookup
-from codegen import native_arguments, rust_arguments
+from codegen import native_arguments, rust_arguments, unit_metadata
 from std.environ import get_or
 from std.fs import Path
 from files import read, read_bytes, read_json, remove
@@ -20,8 +20,8 @@ from rust_units import (
     publish_native_inputs,
     require_coherent_installed_producer,
     rust_library_graph_key,
-    rust_library_producer_key,
 )
+from rust_library_identity import rust_library_producer_key
 from rust_build import (
     BuiltUnit,
     RustBuild,
@@ -29,6 +29,7 @@ from rust_build import (
     facet_slot,
     linker_compiler_identity,
     linking,
+    materialized_arguments,
     native_artifacts,
     rust_library_compiler_identity,
     rust_output,
@@ -335,7 +336,7 @@ def run_binary_pair(project: Path, store: Path, trace_native: bool = false) -> R
     command.args(["build", project.0, "--profile", "release"]).current_dir(project.0)
     command.env("INCAN_BAKERY", store.0).stdin(Stdio.null())
     if trace_native:
-        command.env("OVEN_TRACE", "-").env("INCAN_NATIVE_TIMING", "1")
+        command.env("OVEN_TRACE", "-").env("INCAN_NATIVE_TIMING", "1").env_remove("INCAN_ENGINE_TRACE")
     return command.output().map_err((error) => f"cannot run {binary}: {error}")
 
 
@@ -564,6 +565,7 @@ def verify_installed_rust_producer(scratch: Path) -> Result[None, str]:
         package="data",
         version="0.1.0",
     )
+    write(Path(declared.library), f"pub mod json;\n// {scratch.parent().name()}\n")?
     installed = scratch.joinpath("generation")
     artifact = installed.joinpath(f"libdata-{artifact_context(facet, declared, "release")?}.rlib")
     graph = installed.joinpath("data.incngraph")
@@ -590,7 +592,7 @@ def verify_installed_rust_producer(scratch: Path) -> Result[None, str]:
     built = {"native-core@target": BuiltUnit(crate_name="core", artifact=setup.dependency.0, directory=scratch.0)}
     arguments = library_compile_arguments(facet, declared, installed, request, built, [], false)?
     environment = package_environment(facet.project, declared, declared.crate_name)
-    key = rust_library_producer_key(facet, installed, arguments, environment, request, toolchain)?
+    key = rust_library_producer_key(facet, installed, arguments, environment, request, toolchain, false)?
     stamp = installed.joinpath("library.oven-inputs")
     record(stamp, key, [artifact, graph, dependencies])?
     record(installed.joinpath("library.graph-inputs"), rust_library_graph_key(key, toolchain.driver)?, [graph])?
@@ -616,6 +618,7 @@ def verify_installed_rust_producer(scratch: Path) -> Result[None, str]:
     retained = compile_rust_library(facet, declared, output, request, built, [])?
     assert retained.reused and retained.artifact == artifact.0
     assert not output.is_dir()
+    verify_changed_dependency_symbols(facet, declared, request, built, toolchain, installed)?
     closure = installed.joinpath("native.json")
     write(closure, "immutable installed closure")?
     publish_native_inputs(facet, request, built, [], retained)?
@@ -651,6 +654,32 @@ def verify_installed_rust_producer(scratch: Path) -> Result[None, str]:
     require_installed_refusal(facet, declared, output, request, built, "replaced")?
     write(artifact, "one installed library")?
     record(stamp, key, [artifact, graph, dependencies])?
+    return Ok(None)
+
+
+def verify_changed_dependency_symbols(
+    facet: LocalFacet,
+    declared: RustFacet,
+    request: RustBuild,
+    built: Dict[str, BuiltUnit],
+    toolchain: Toolchain,
+    directory: Path,
+) -> Result[None, str]:
+    """Unchanged source and alias can link two distinct Rust producers, so their namespaces must differ."""
+    environment = package_environment(facet.project, declared, declared.crate_name)
+    original = library_compile_arguments(facet, declared, directory, request, built, [], false)?
+    first = rust_library_producer_key(facet, directory, original, environment, request, toolchain)?
+    replacement = directory.joinpath("libcore-replacement.rlib")
+    write(replacement, f"another core producer for {directory.0}")?
+    record_payload(replacement, fingerprint([read(replacement)?])?)?
+    mut changed = built
+    changed["native-core@target"] = BuiltUnit(crate_name="core", artifact=replacement.0, directory=directory.0)
+    linked = library_compile_arguments(facet, declared, directory, request, changed, [], false)?
+    second = rust_library_producer_key(facet, directory, linked, environment, request, toolchain)?
+    assert [part.split(" ")[0] for part in second.parts if part not in first.parts] == ["artifacts"]
+    assert first.digest != second.digest and first.codegen != second.codegen
+    assert unit_metadata(first.digest) in materialized_arguments(original, first)
+    assert unit_metadata(second.digest) in materialized_arguments(linked, second)
     return Ok(None)
 
 
@@ -840,7 +869,7 @@ def rust_pass(setup: RustCrate, compiler: str, feature: str) -> Result[Pass, str
     """Key the crate as a new process would, built with `feature`: load the ledger, reconcile, save it."""
     described = ["crate data lib", "--cfg", f"feature=\"{feature}\""]
     sources = setup.facet.joinpath("rust").joinpath("src")
-    mut crates = load_ledger(setup.ledger, 0, "")
+    mut crates = load_ledger(setup.ledger, "")
     paths = crates.sources(sources, true)?
     key = reconciled_rust_key(setup.facet, setup.facet, paths, [], described, {}, [setup.dependency.0], compiler, crates)?
     crates.save()?
@@ -860,6 +889,8 @@ pub def test_other_sources_than_the_installed_generation_are_refused_up_front() 
     probe = scratch.path().joinpath("probe")
     write(probe.joinpath("loaf.toml"), probe_manifest())?
     write(probe.joinpath("src/main.incn"), "def main() -> None:\n    println(\"probe\")\n")?
+    # The probe and the runtime copy are members of one workspace, so the probe reads the runtime from its sources.
+    write(scratch.path().joinpath("loaf.toml"), "[workspace]\nmembers = [\"probe\", \"kernel/incan_lang\"]\n")?
     output = probe_build(probe)?
     text = decoded(output.stdout) + decoded(output.stderr)
     assert output.status.code() == Some(1i32), text
@@ -929,7 +960,7 @@ def probe_build(probe: Path) -> Result[Output, str]:
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     mut command = Command.new(binary)
     command.arg("build").arg(probe.joinpath("src/main.incn").0).arg("--profile").arg("release").current_dir(probe.0)
-    command.env("OVEN_TRACE", "-").stdin(Stdio.null())
+    command.env("OVEN_TRACE", "-").env_remove("INCAN_ENGINE_TRACE").stdin(Stdio.null())
     return command.output().map_err((error) => f"cannot run {binary}: {error}")
 
 
@@ -938,5 +969,5 @@ def standard_build(project: Path, stdlib: Path) -> Result[Output, str]:
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     mut command = Command.new(binary)
     command.arg("build").arg(project.0).arg("--profile").arg("release").current_dir(project.0)
-    command.env("INCAN_STDLIB", stdlib.0).env("OVEN_TRACE", "-").stdin(Stdio.null())
+    command.env("INCAN_STDLIB", stdlib.0).env("OVEN_TRACE", "-").env_remove("INCAN_ENGINE_TRACE").stdin(Stdio.null())
     return command.output().map_err((error) => f"cannot run {binary}: {error}")

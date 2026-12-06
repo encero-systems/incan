@@ -196,7 +196,8 @@ const ARITY_AND_CALLBACKS_FRESH_CHECKER_CASES: &[MutRow<TypeChecker, String>] = 
     MutRow {
         name: "rust_callable_bound_rejects_by_value_function_for_borrowed_fnmut",
         check: |mut checker| {
-            let span = Span::new(10, 22);
+            let call_span = Span::new(0, 23);
+            let callback_span = Span::new(10, 22);
             let data = ResolvedType::RustPath("demo::Data".to_string());
             let info = ResolvedType::RustPath("demo::OutputCallbackInfo".to_string());
             checker.symbols.define(Symbol {
@@ -209,10 +210,10 @@ const ARITY_AND_CALLBACKS_FRESH_CHECKER_CASES: &[MutRow<TypeChecker, String>] = 
                     is_mutable: false,
                     is_used: false,
                 }),
-                span,
+                span: callback_span,
                 scope: 0,
             });
-            let arg_expr = Spanned::new(Expr::Ident("write_output".to_string()), span);
+            let arg_expr = Spanned::new(Expr::Ident("write_output".to_string()), callback_span);
             let args = [CallArg::Positional(arg_expr)];
             let sig = RustFunctionSig {
                 receiver_contract: None,
@@ -227,14 +228,17 @@ const ARITY_AND_CALLBACKS_FRESH_CHECKER_CASES: &[MutRow<TypeChecker, String>] = 
                 is_unsafe: false,
             };
 
-            let _ = checker.validate_rust_function_call("rust::demo::use_callback", &sig, &args, span);
+            let _ = checker.validate_rust_function_call("rust::demo::use_callback", &sig, &args, call_span);
 
+            let diagnostic = concat!(
+                "Type mismatch: expected '(BorrowedMut[rust::demo::Data], Borrowed[rust::demo::OutputCallbackInfo]) ",
+                "-> Unit', found '(rust::demo::Data, rust::demo::OutputCallbackInfo) -> Unit'",
+            );
             assert!(
-                checker.errors.iter().any(|error| {
-                    error.message.contains("FnMut")
-                        || (error.message.contains("&mut demo::Data")
-                            && error.message.contains("demo::OutputCallbackInfo"))
-                }),
+                checker
+                    .errors
+                    .iter()
+                    .any(|error| error.span == callback_span && error.message == diagnostic),
                 "expected a borrowed callback diagnostic before codegen, got {:?}",
                 checker.errors
             );

@@ -1,0 +1,424 @@
+# behavior: Builtin comparisons agree directly and through type parameters with and without declared bounds (#3980).
+# expect-stdout:
+#   true
+#   true
+#   comparisons passed
+
+const RAW: FrozenBytes = b"a"
+const OTHER: FrozenBytes = b"b"
+const FIRST_TEXT: FrozenStr = "a"
+const SECOND_TEXT: FrozenStr = "b"
+const FIRST_LIST: FrozenList[int] = [1]
+const SECOND_LIST: FrozenList[int] = [2]
+const FIRST_SET: FrozenSet[int] = {1}
+const SECOND_SET: FrozenSet[int] = {2}
+const FIRST_DICT: FrozenDict[int, str] = {1: "a"}
+const SECOND_DICT: FrozenDict[int, str] = {2: "b"}
+
+
+def equality[T](a: T, b: T) -> tuple[bool, bool]:
+    return (a == a and not (a == b), a != b and not (a != a))
+
+
+def equality_bound[T with PartialEq](a: T, b: T) -> tuple[bool, bool]:
+    return (a == a and not (a == b), a != b and not (a != a))
+
+
+def order[T](a: T, b: T) -> tuple[bool, bool, bool, bool]:
+    return (a < b and not (b < a), a <= a and a <= b, b > a and not (a > b), b >= b and b >= a)
+
+
+def order_bound[T with PartialOrd](a: T, b: T) -> tuple[bool, bool, bool, bool]:
+    return (a < b and not (b < a), a <= a and a <= b, b > a and not (a > b), b >= b and b >= a)
+
+
+def compare_bool() -> None:
+    a: bool = false
+    b: bool = true
+    direct_eq = (a == a and not (a == b), a != b and not (a != a))
+    assert direct_eq == (true, true)
+    assert equality(a, b) == direct_eq
+    assert equality_bound(a, b) == direct_eq
+    direct_order = (a < b and not (b < a), a <= a and a <= b, b > a and not (a > b), b >= b and b >= a)
+    assert direct_order == (true, true, true, true)
+    assert order(a, b) == direct_order
+    assert order_bound(a, b) == direct_order
+
+
+def compare_str() -> None:
+    a: str = "a"
+    b: str = "b"
+    direct_eq = (a == a and not (a == b), a != b and not (a != a))
+    assert direct_eq == (true, true)
+    assert equality(a, b) == direct_eq
+    assert equality_bound(a, b) == direct_eq
+    direct_order = (a < b and not (b < a), a <= a and a <= b, b > a and not (a > b), b >= b and b >= a)
+    assert direct_order == (true, true, true, true)
+    assert order(a, b) == direct_order
+    assert order_bound(a, b) == direct_order
+
+
+def compare_bytes() -> None:
+    a: bytes = b"a"
+    b: bytes = b"b"
+    direct_eq = (a == a and not (a == b), a != b and not (a != a))
+    assert direct_eq == (true, true)
+    assert equality(a, b) == direct_eq
+    assert equality_bound(a, b) == direct_eq
+    direct_order = (a < b and not (b < a), a <= a and a <= b, b > a and not (a > b), b >= b and b >= a)
+    assert direct_order == (true, true, true, true)
+    assert order(a, b) == direct_order
+    assert order_bound(a, b) == direct_order
+
+
+def compare_frozen_str() -> None:
+    a: FrozenStr = FIRST_TEXT
+    b: FrozenStr = SECOND_TEXT
+    direct_eq = (a == a and not (a == b), a != b and not (a != a))
+    assert direct_eq == (true, true)
+    assert equality(a, b) == direct_eq
+    assert equality_bound(a, b) == direct_eq
+    direct_order = (a < b and not (b < a), a <= a and a <= b, b > a and not (a > b), b >= b and b >= a)
+    assert direct_order == (true, true, true, true)
+    assert order(a, b) == direct_order
+    assert order_bound(a, b) == direct_order
+
+
+def compare_frozen_bytes() -> None:
+    a: FrozenBytes = RAW
+    b: FrozenBytes = OTHER
+    direct_eq = (a == a and not (a == b), a != b and not (a != a))
+    assert direct_eq == (true, true)
+    assert equality(a, b) == direct_eq
+    assert equality_bound(a, b) == direct_eq
+    direct_order = (a < b and not (b < a), a <= a and a <= b, b > a and not (a > b), b >= b and b >= a)
+    assert direct_order == (true, true, true, true)
+    assert order(a, b) == direct_order
+    assert order_bound(a, b) == direct_order
+
+
+def compare_decimal() -> None:
+    a: decimal[8, 2] = 1.25d
+    b: decimal[8, 2] = 2.50d
+    direct_eq = (a == a and not (a == b), a != b and not (a != a))
+    assert direct_eq == (true, true)
+    assert equality(a, b) == direct_eq
+    assert equality_bound(a, b) == direct_eq
+    direct_order = (a < b and not (b < a), a <= a and a <= b, b > a and not (a > b), b >= b and b >= a)
+    assert direct_order == (true, true, true, true)
+    assert order(a, b) == direct_order
+    assert order_bound(a, b) == direct_order
+
+
+def compare_float() -> None:
+    a: float = 1.25
+    b: float = 2.5
+    direct_eq = (a == a and not (a == b), a != b and not (a != a))
+    assert direct_eq == (true, true)
+    assert equality(a, b) == direct_eq
+    assert equality_bound(a, b) == direct_eq
+    direct_order = (a < b and not (b < a), a <= a and a <= b, b > a and not (a > b), b >= b and b >= a)
+    assert direct_order == (true, true, true, true)
+    assert order(a, b) == direct_order
+    assert order_bound(a, b) == direct_order
+
+
+def compare_f32() -> None:
+    a: f32 = 1.25f32
+    b: f32 = 2.5f32
+    direct_eq = (a == a and not (a == b), a != b and not (a != a))
+    assert direct_eq == (true, true)
+    assert equality(a, b) == direct_eq
+    assert equality_bound(a, b) == direct_eq
+    direct_order = (a < b and not (b < a), a <= a and a <= b, b > a and not (a > b), b >= b and b >= a)
+    assert direct_order == (true, true, true, true)
+    assert order(a, b) == direct_order
+    assert order_bound(a, b) == direct_order
+
+
+def compare_i8() -> None:
+    a: i8 = 1i8
+    b: i8 = 2i8
+    direct_eq = (a == a and not (a == b), a != b and not (a != a))
+    assert direct_eq == (true, true)
+    assert equality(a, b) == direct_eq
+    assert equality_bound(a, b) == direct_eq
+    direct_order = (a < b and not (b < a), a <= a and a <= b, b > a and not (a > b), b >= b and b >= a)
+    assert direct_order == (true, true, true, true)
+    assert order(a, b) == direct_order
+    assert order_bound(a, b) == direct_order
+
+
+def compare_i16() -> None:
+    a: i16 = 1i16
+    b: i16 = 2i16
+    direct_eq = (a == a and not (a == b), a != b and not (a != a))
+    assert direct_eq == (true, true)
+    assert equality(a, b) == direct_eq
+    assert equality_bound(a, b) == direct_eq
+    direct_order = (a < b and not (b < a), a <= a and a <= b, b > a and not (a > b), b >= b and b >= a)
+    assert direct_order == (true, true, true, true)
+    assert order(a, b) == direct_order
+    assert order_bound(a, b) == direct_order
+
+
+def compare_i32() -> None:
+    a: i32 = 1i32
+    b: i32 = 2i32
+    direct_eq = (a == a and not (a == b), a != b and not (a != a))
+    assert direct_eq == (true, true)
+    assert equality(a, b) == direct_eq
+    assert equality_bound(a, b) == direct_eq
+    direct_order = (a < b and not (b < a), a <= a and a <= b, b > a and not (a > b), b >= b and b >= a)
+    assert direct_order == (true, true, true, true)
+    assert order(a, b) == direct_order
+    assert order_bound(a, b) == direct_order
+
+
+def compare_i64() -> None:
+    a: i64 = 1i64
+    b: i64 = 2i64
+    direct_eq = (a == a and not (a == b), a != b and not (a != a))
+    assert direct_eq == (true, true)
+    assert equality(a, b) == direct_eq
+    assert equality_bound(a, b) == direct_eq
+    direct_order = (a < b and not (b < a), a <= a and a <= b, b > a and not (a > b), b >= b and b >= a)
+    assert direct_order == (true, true, true, true)
+    assert order(a, b) == direct_order
+    assert order_bound(a, b) == direct_order
+
+
+def compare_i128() -> None:
+    a: i128 = 1i128
+    b: i128 = 2i128
+    direct_eq = (a == a and not (a == b), a != b and not (a != a))
+    assert direct_eq == (true, true)
+    assert equality(a, b) == direct_eq
+    assert equality_bound(a, b) == direct_eq
+    direct_order = (a < b and not (b < a), a <= a and a <= b, b > a and not (a > b), b >= b and b >= a)
+    assert direct_order == (true, true, true, true)
+    assert order(a, b) == direct_order
+    assert order_bound(a, b) == direct_order
+
+
+def compare_isize() -> None:
+    a: isize = 1isize
+    b: isize = 2isize
+    direct_eq = (a == a and not (a == b), a != b and not (a != a))
+    assert direct_eq == (true, true)
+    assert equality(a, b) == direct_eq
+    assert equality_bound(a, b) == direct_eq
+    direct_order = (a < b and not (b < a), a <= a and a <= b, b > a and not (a > b), b >= b and b >= a)
+    assert direct_order == (true, true, true, true)
+    assert order(a, b) == direct_order
+    assert order_bound(a, b) == direct_order
+
+
+def compare_u8() -> None:
+    a: u8 = 1u8
+    b: u8 = 2u8
+    direct_eq = (a == a and not (a == b), a != b and not (a != a))
+    assert direct_eq == (true, true)
+    assert equality(a, b) == direct_eq
+    assert equality_bound(a, b) == direct_eq
+    direct_order = (a < b and not (b < a), a <= a and a <= b, b > a and not (a > b), b >= b and b >= a)
+    assert direct_order == (true, true, true, true)
+    assert order(a, b) == direct_order
+    assert order_bound(a, b) == direct_order
+
+
+def compare_u16() -> None:
+    a: u16 = 1u16
+    b: u16 = 2u16
+    direct_eq = (a == a and not (a == b), a != b and not (a != a))
+    assert direct_eq == (true, true)
+    assert equality(a, b) == direct_eq
+    assert equality_bound(a, b) == direct_eq
+    direct_order = (a < b and not (b < a), a <= a and a <= b, b > a and not (a > b), b >= b and b >= a)
+    assert direct_order == (true, true, true, true)
+    assert order(a, b) == direct_order
+    assert order_bound(a, b) == direct_order
+
+
+def compare_u32() -> None:
+    a: u32 = 1u32
+    b: u32 = 2u32
+    direct_eq = (a == a and not (a == b), a != b and not (a != a))
+    assert direct_eq == (true, true)
+    assert equality(a, b) == direct_eq
+    assert equality_bound(a, b) == direct_eq
+    direct_order = (a < b and not (b < a), a <= a and a <= b, b > a and not (a > b), b >= b and b >= a)
+    assert direct_order == (true, true, true, true)
+    assert order(a, b) == direct_order
+    assert order_bound(a, b) == direct_order
+
+
+def compare_u64() -> None:
+    a: u64 = 1u64
+    b: u64 = 2u64
+    direct_eq = (a == a and not (a == b), a != b and not (a != a))
+    assert direct_eq == (true, true)
+    assert equality(a, b) == direct_eq
+    assert equality_bound(a, b) == direct_eq
+    direct_order = (a < b and not (b < a), a <= a and a <= b, b > a and not (a > b), b >= b and b >= a)
+    assert direct_order == (true, true, true, true)
+    assert order(a, b) == direct_order
+    assert order_bound(a, b) == direct_order
+
+
+def compare_u128() -> None:
+    a: u128 = 1u128
+    b: u128 = 2u128
+    direct_eq = (a == a and not (a == b), a != b and not (a != a))
+    assert direct_eq == (true, true)
+    assert equality(a, b) == direct_eq
+    assert equality_bound(a, b) == direct_eq
+    direct_order = (a < b and not (b < a), a <= a and a <= b, b > a and not (a > b), b >= b and b >= a)
+    assert direct_order == (true, true, true, true)
+    assert order(a, b) == direct_order
+    assert order_bound(a, b) == direct_order
+
+
+def compare_usize() -> None:
+    a: usize = 1usize
+    b: usize = 2usize
+    direct_eq = (a == a and not (a == b), a != b and not (a != a))
+    assert direct_eq == (true, true)
+    assert equality(a, b) == direct_eq
+    assert equality_bound(a, b) == direct_eq
+    direct_order = (a < b and not (b < a), a <= a and a <= b, b > a and not (a > b), b >= b and b >= a)
+    assert direct_order == (true, true, true, true)
+    assert order(a, b) == direct_order
+    assert order_bound(a, b) == direct_order
+
+
+def compare_tuple() -> None:
+    a: tuple[int, str] = (1, "a")
+    b: tuple[int, str] = (2, "b")
+    direct_eq = (a == a and not (a == b), a != b and not (a != a))
+    assert direct_eq == (true, true)
+    assert equality(a, b) == direct_eq
+    assert equality_bound(a, b) == direct_eq
+    direct_order = (a < b and not (b < a), a <= a and a <= b, b > a and not (a > b), b >= b and b >= a)
+    assert direct_order == (true, true, true, true)
+    assert order(a, b) == direct_order
+    assert order_bound(a, b) == direct_order
+
+
+def compare_list() -> None:
+    a: list[int] = [1]
+    b: list[int] = [2]
+    direct_eq = (a == a and not (a == b), a != b and not (a != a))
+    assert direct_eq == (true, true)
+    assert equality(a, b) == direct_eq
+    assert equality_bound(a, b) == direct_eq
+    direct_order = (a < b and not (b < a), a <= a and a <= b, b > a and not (a > b), b >= b and b >= a)
+    assert direct_order == (true, true, true, true)
+    assert order(a, b) == direct_order
+    assert order_bound(a, b) == direct_order
+
+
+def compare_option() -> None:
+    a: Option[int] = Some(1)
+    b: Option[int] = Some(2)
+    direct_eq = (a == a and not (a == b), a != b and not (a != a))
+    assert direct_eq == (true, true)
+    assert equality(a, b) == direct_eq
+    assert equality_bound(a, b) == direct_eq
+    direct_order = (a < b and not (b < a), a <= a and a <= b, b > a and not (a > b), b >= b and b >= a)
+    assert direct_order == (true, true, true, true)
+    assert order(a, b) == direct_order
+    assert order_bound(a, b) == direct_order
+
+
+def compare_result() -> None:
+    a: Result[int, str] = Ok(1)
+    b: Result[int, str] = Ok(2)
+    direct_eq = (a == a and not (a == b), a != b and not (a != a))
+    assert direct_eq == (true, true)
+    assert equality(a, b) == direct_eq
+    assert equality_bound(a, b) == direct_eq
+    direct_order = (a < b and not (b < a), a <= a and a <= b, b > a and not (a > b), b >= b and b >= a)
+    assert direct_order == (true, true, true, true)
+    assert order(a, b) == direct_order
+    assert order_bound(a, b) == direct_order
+
+
+def compare_set() -> None:
+    a: set[int] = {1}
+    b: set[int] = {2}
+    direct_eq = (a == a and not (a == b), a != b and not (a != a))
+    assert direct_eq == (true, true)
+    assert equality(a, b) == direct_eq
+    assert equality_bound(a, b) == direct_eq
+
+
+def compare_dict() -> None:
+    a: dict[int, str] = {1: "a"}
+    b: dict[int, str] = {2: "b"}
+    direct_eq = (a == a and not (a == b), a != b and not (a != a))
+    assert direct_eq == (true, true)
+    assert equality(a, b) == direct_eq
+    assert equality_bound(a, b) == direct_eq
+
+
+def compare_frozen_list() -> None:
+    a: FrozenList[int] = FIRST_LIST
+    b: FrozenList[int] = SECOND_LIST
+    direct_eq = (a == a and not (a == b), a != b and not (a != a))
+    assert direct_eq == (true, true)
+    assert equality(a, b) == direct_eq
+    assert equality_bound(a, b) == direct_eq
+
+
+def compare_frozen_set() -> None:
+    a: FrozenSet[int] = FIRST_SET
+    b: FrozenSet[int] = SECOND_SET
+    direct_eq = (a == a and not (a == b), a != b and not (a != a))
+    assert direct_eq == (true, true)
+    assert equality(a, b) == direct_eq
+    assert equality_bound(a, b) == direct_eq
+
+
+def compare_frozen_dict() -> None:
+    a: FrozenDict[int, str] = FIRST_DICT
+    b: FrozenDict[int, str] = SECOND_DICT
+    direct_eq = (a == a and not (a == b), a != b and not (a != a))
+    assert direct_eq == (true, true)
+    assert equality(a, b) == direct_eq
+    assert equality_bound(a, b) == direct_eq
+
+
+def main() -> None:
+    println(RAW == RAW)
+    println(false < true)
+    compare_bool()
+    compare_str()
+    compare_bytes()
+    compare_frozen_str()
+    compare_frozen_bytes()
+    compare_decimal()
+    compare_float()
+    compare_f32()
+    compare_i8()
+    compare_i16()
+    compare_i32()
+    compare_i64()
+    compare_i128()
+    compare_isize()
+    compare_u8()
+    compare_u16()
+    compare_u32()
+    compare_u64()
+    compare_u128()
+    compare_usize()
+    compare_tuple()
+    compare_list()
+    compare_option()
+    compare_result()
+    compare_set()
+    compare_dict()
+    compare_frozen_list()
+    compare_frozen_set()
+    compare_frozen_dict()
+    println("comparisons passed")

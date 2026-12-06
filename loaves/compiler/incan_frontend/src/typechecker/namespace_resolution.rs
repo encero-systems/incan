@@ -25,6 +25,8 @@ pub(super) struct ResolvedNamespaceMember {
     pub kind: ResolvedNamespaceMemberKind,
     /// Canonical declaration identity, when the namespace authority proves one.
     pub canonical: Option<CanonicalSymbolId>,
+    /// Checked nominal receiver for a member selected through a type or value namespace.
+    pub nominal_receiver: Option<String>,
     /// Namespace path that answered the lookup.
     pub namespace_path: Vec<String>,
     /// Authored module that declares the selected member, when it is module-owned.
@@ -56,6 +58,22 @@ pub(super) enum NamespaceResolutionFailure {
 }
 
 impl TypeChecker {
+    /// Record the selected namespace target and use the nominal member recorder for fields, methods and variants.
+    pub(super) fn record_namespace_member_reference(&mut self, span: Span, resolved: &ResolvedNamespaceMember) {
+        let Some(identity) = resolved.canonical.clone() else {
+            return;
+        };
+        let receiver = resolved.nominal_receiver.as_deref().or(match &resolved.kind {
+            ResolvedNamespaceMemberKind::Symbol(SymbolKind::Variant(info)) => Some(info.enum_name.as_str()),
+            _ => None,
+        });
+        if let Some(receiver) = receiver {
+            self.record_nominal_member_identity(receiver, span, identity);
+        } else {
+            self.type_info.record_resolved_identity(span, identity);
+        }
+    }
+
     /// Return the Incan module namespace bound by `name`, excluding Rust and unsupported Python imports.
     ///
     /// This is the only typechecker decision that inspects [`SymbolKind::Module`] for name resolution. Every qualified
@@ -132,6 +150,7 @@ impl TypeChecker {
         let existing = ResolvedNamespaceMember {
             kind: ResolvedNamespaceMemberKind::Symbol(symbol.kind.clone()),
             canonical: self.symbols.identity_of(symbol_id).cloned(),
+            nominal_receiver: None,
             namespace_path: Vec::new(),
             source_module_path: None,
             source_name: head.to_string(),
@@ -174,6 +193,7 @@ impl TypeChecker {
         Ok(ResolvedNamespaceMember {
             kind: ResolvedNamespaceMemberKind::Symbol(kind),
             canonical: Some(resolved.identity),
+            nominal_receiver: None,
             namespace_path: module_path.to_vec(),
             source_module_path: None,
             source_name,
@@ -281,6 +301,7 @@ impl TypeChecker {
         })?;
         Ok(ResolvedNamespaceMember {
             canonical: Self::namespace_member_identity(&resolved),
+            nominal_receiver: Some(type_name.to_owned()),
             kind: resolved,
             namespace_path,
             source_module_path: None,
@@ -305,6 +326,7 @@ impl TypeChecker {
             return Ok(ResolvedNamespaceMember {
                 kind: ResolvedNamespaceMemberKind::SurfaceType(surface),
                 canonical: Some(Self::surface_namespace_identity(surface)),
+                nominal_receiver: None,
                 namespace_path: module_path.to_vec(),
                 source_module_path: Some(module_path.to_vec()),
                 source_name: member.to_string(),
@@ -321,6 +343,7 @@ impl TypeChecker {
                     is_python: false,
                 })),
                 canonical: SymbolTable::module_path_identity(&child_path),
+                nominal_receiver: None,
                 namespace_path: module_path.to_vec(),
                 source_module_path: Some(child_path),
                 source_name: member.to_string(),
@@ -363,6 +386,7 @@ impl TypeChecker {
         Ok(ResolvedNamespaceMember {
             kind: ResolvedNamespaceMemberKind::Symbol(kind),
             canonical,
+            nominal_receiver: None,
             namespace_path: module_path.to_vec(),
             source_module_path,
             source_name: member.to_string(),
@@ -400,6 +424,7 @@ impl TypeChecker {
                     ResolvedNamespaceMemberKind::SurfaceType,
                 ),
                 canonical: resolved.canonical,
+                nominal_receiver: None,
                 namespace_path: module_path.to_vec(),
                 source_module_path: Some(resolved.source_module_path),
                 source_name: resolved.source_name,
@@ -413,6 +438,7 @@ impl TypeChecker {
             return Ok(ResolvedNamespaceMember {
                 kind: ResolvedNamespaceMemberKind::SurfaceType(surface),
                 canonical: Some(Self::surface_namespace_identity(surface)),
+                nominal_receiver: None,
                 namespace_path: module_path.to_vec(),
                 source_module_path: Some(module_path.to_vec()),
                 source_name: member.to_string(),
@@ -435,6 +461,7 @@ impl TypeChecker {
                     is_python: false,
                 })),
                 canonical: SymbolTable::module_path_identity(&child_path),
+                nominal_receiver: None,
                 namespace_path: module_path.to_vec(),
                 source_module_path: Some(child_path),
                 source_name: member.to_string(),

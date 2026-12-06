@@ -97,6 +97,7 @@ fn a_named_carrier_demand_visits_only_its_ordered_signatures() -> Result<(), Str
         binding: ArgumentBinding::resolved_positional(1),
         canonical: Some(selected.clone()),
         receiver_type: None,
+        trait_arguments: None,
     };
     let mut module = carrier_fixture_module(&selected, &text, &boolean);
 

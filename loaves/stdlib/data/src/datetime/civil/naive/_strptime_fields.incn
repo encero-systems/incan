@@ -121,7 +121,6 @@ pub model _StrptimeFields:
                 if number.value < 1 or number.value > _DAYS_PER_WEEK:
                     return Err(DateTimeError(detail="ISO weekday must be in 1..7"))
                 self.iso_weekday = number.value
-                self.saw_iso = true
                 self.saw_weekday = true
             "w" =>
                 if number.value < 0 or number.value > 6:

@@ -81,6 +81,7 @@ pub(crate) struct Schema {
     shapes: &'static [&'static Shape],
     encoded: OnceLock<Vec<Vec<u8>>>,
     revisions: &'static [ShapeRevision],
+    scoped_revisions: &'static [ShapeRevision],
     revised: OnceLock<Vec<Vec<u8>>>,
 }
 
@@ -91,6 +92,7 @@ impl Schema {
             shapes,
             encoded: OnceLock::new(),
             revisions: &[],
+            scoped_revisions: &[],
             revised: OnceLock::new(),
         }
     }
@@ -99,6 +101,20 @@ impl Schema {
     pub(crate) const fn with_revisions(mut self, revisions: &'static [ShapeRevision]) -> Self {
         self.revisions = revisions;
         self
+    }
+
+    /// Add description extensions whose member identities also occur in other enums.
+    pub(crate) const fn with_scoped_revisions(mut self, revisions: &'static [ShapeRevision]) -> Self {
+        self.scoped_revisions = revisions;
+        self
+    }
+
+    /// Report whether an admitted dictionary used a shape whose alternatives need their scope restored on projection.
+    pub(crate) fn has_scoped_revision(&self, supplied_slots: &[i64]) -> bool {
+        let first = self.shapes.len() + self.revisions.len();
+        supplied_slots
+            .iter()
+            .any(|slot| usize::try_from(*slot).is_ok_and(|index| index >= first))
     }
 
     /// Resolve each encoded K/D in one admission. Alternate supplied descriptions do not change the row's slot count.
@@ -113,12 +129,21 @@ impl Schema {
         self.revised.get_or_init(|| {
             self.revisions
                 .iter()
+                .chain(self.scoped_revisions)
                 .map(|revision| encode_shape_variants(revision.shape, revision.alternatives))
                 .collect()
         })
     }
 
-    /// Return the schema revision demanded by the concrete wire alternative, if any.
+    /// Select the added description by its enum selector, since different enums can share an alternative identity.
+    fn scoped_revision_mask(&self, selector: &[u8]) -> usize {
+        self.scoped_revisions
+            .iter()
+            .position(|revision| revision.shape.selector == selector)
+            .map_or(0, |index| 1 << (self.revisions.len() + index))
+    }
+
+    /// Match an existing revision whose new alternatives have globally unique member identities.
     fn revision_mask(&self, alternative: &[u8]) -> usize {
         self.revisions
             .iter()
@@ -133,11 +158,19 @@ impl Schema {
 
     /// Keep the legacy descriptions unless an actual value selected the corresponding revised form.
     fn write_descriptions(&self, request: &mut RowWriteRequest, revisions: usize) {
+        if revisions == 0 {
+            for description in self.descriptions() {
+                request.description(description.clone(), false);
+            }
+            return;
+        }
         for (shape, description) in self.shapes.iter().zip(self.descriptions()) {
-            let selected =
-                self.revisions.iter().enumerate().find(|(index, revision)| {
-                    revisions & (1 << index) != 0 && revision.shape.selector == shape.selector
-                });
+            let selected = self
+                .revisions
+                .iter()
+                .chain(self.scoped_revisions)
+                .enumerate()
+                .find(|(index, revision)| revisions & (1 << index) != 0 && revision.shape.selector == shape.selector);
             let encoded = selected.map_or(description, |(index, _)| &self.revised_descriptions()[index]);
             request.description(encoded.clone(), false);
         }
@@ -289,6 +322,8 @@ pub(crate) enum Wire {
     Tuple(Vec<Wire>),
     Record(Vec<WireField>),
     Enum(Vec<u8>, Vec<WireField>),
+    /// A writer-side alternative whose enum needs an extended description.
+    RevisedEnum(&'static [u8], &'static &'static [u8], Vec<WireField>),
     /// A value of a kind this profile never declares; every accessor refuses it.
     Other,
 }
@@ -339,12 +374,21 @@ pub(crate) fn unit(identity: &[u8]) -> Wire {
 
 /// An alternative whose payload values take the positional field identities in order.
 pub(crate) fn alternative(identity: &[u8], values: Vec<Wire>) -> Wire {
-    let fields = values
+    Wire::Enum(identity.to_vec(), positional_fields(values))
+}
+
+/// Mark a new alternative with its owning enum so only that description changes when a row uses it.
+pub(crate) fn revised_alternative(shape: &'static Shape, identity: &'static [u8], values: Vec<Wire>) -> Wire {
+    Wire::RevisedEnum(identity, &shape.selector, positional_fields(values))
+}
+
+/// Bind payload values to the identities of the positional fields in declaration order.
+fn positional_fields(values: Vec<Wire>) -> Vec<WireField> {
+    values
         .into_iter()
         .zip(POSITIONAL)
         .map(|(value, position)| required(position, value))
-        .collect();
-    Wire::Enum(identity.to_vec(), fields)
+        .collect()
 }
 
 /// A list of projected elements, refusing the first element that does not project.
@@ -383,6 +427,7 @@ pub(crate) fn wire_fields(value: &Wire, count: usize) -> Result<&[WireField], St
 pub(crate) fn wire_variant(value: &Wire) -> Result<(&[u8], &[WireField]), String> {
     match value {
         Wire::Enum(identity, fields) => Ok((identity, fields)),
+        Wire::RevisedEnum(identity, _, fields) => Ok((identity, fields)),
         _ => Err("invalid native plan alternative".to_owned()),
     }
 }
@@ -680,12 +725,27 @@ fn append(request: &mut RowWriteRequest, value: Wire, schema: &Schema, revisions
         }
         Wire::Enum(identity, fields) => {
             *revisions |= schema.revision_mask(&identity);
-            let count = i64::try_from(fields.len()).unwrap_or(i64::MAX);
-            request.node(15, count, false, 0, 0, 0, 0, identity, Vec::new(), String::new());
-            append_fields(request, fields, schema, revisions);
+            append_alternative(request, identity, fields, schema, revisions);
+        }
+        Wire::RevisedEnum(identity, selector, fields) => {
+            *revisions |= schema.scoped_revision_mask(selector);
+            append_alternative(request, identity.to_vec(), fields, schema, revisions);
         }
         Wire::Other => request.node(-1, 0, false, 0, 0, 0, 0, Vec::new(), Vec::new(), String::new()),
     }
+}
+
+/// Write the same row node for original and extended alternatives. Only the description selection differs.
+fn append_alternative(
+    request: &mut RowWriteRequest,
+    identity: Vec<u8>,
+    fields: Vec<WireField>,
+    schema: &Schema,
+    revisions: &mut usize,
+) {
+    let count = i64::try_from(fields.len()).unwrap_or(i64::MAX);
+    request.node(15, count, false, 0, 0, 0, 0, identity, Vec::new(), String::new());
+    append_fields(request, fields, schema, revisions);
 }
 
 /// Append each field node and its value.

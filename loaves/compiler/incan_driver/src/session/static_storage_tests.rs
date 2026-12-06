@@ -84,6 +84,7 @@ fn selected_native_loaf_requires_producer_owned_static_storage() -> Result<(), B
         manifest.contract_metadata.executable_representation = Some(ExecutableRepresentationExport {
             representation_version: representation_version(&surface.bytes)?,
             content_digest: hex::encode(Sha256::digest(&surface.bytes)),
+            receiver_section: None,
         });
         fs::write(dir.join("producer.incnbody"), &surface.bytes)?;
         fs::write(dir.join("producer.incnlib"), manifest.to_json_string()?)?;

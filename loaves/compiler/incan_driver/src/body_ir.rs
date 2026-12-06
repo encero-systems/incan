@@ -52,7 +52,7 @@ pub enum BodyIrError {
     #[error("restored namespace supplied a non-dependency package root")]
     NonDependencyRoot,
     /// The dependency Loaves cannot supply a requested declaration's executable module.
-    #[error("unsupported Body IR Loaf declaration: {0}")]
+    #[error("{0}")]
     LoafDeclaration(#[source] incan_frontend::executable_resolution::ExecutableResolutionError),
 }
 

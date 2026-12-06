@@ -1,0 +1,10 @@
+# behavior: A concrete method refuses an unknown trait in its own generic signature (#3866)
+# expect-diagnostic: INCAN-T0001
+
+import std.derives.comparison as comparison
+
+pub model Holder:
+    pub value: int
+
+    pub def item[T with comparison.DefinitelyMissing](self, value: T) -> None:
+        pass

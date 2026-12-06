@@ -31,11 +31,12 @@ use crate::list_values::value_operand;
 use crate::list_values::{checked_list_argument, cloned_list, list_borrow};
 use crate::lists::exclusive_reference;
 use crate::lists::{is_list, is_mutable_list_reference};
-use crate::mutable_parameters::mutable_argument;
+use crate::mutable_parameters::{exclusive_referent, mutable_argument};
 use crate::numerics::numeric_carrier;
 use crate::operand_borrows::{borrow_scalar_operand, borrow_slice_operand, borrow_str_operand, borrow_text_operand};
 use crate::slice_inputs::{read_only_list_slot, slice_element, vector_input_item};
 use crate::statements::is_nominal_type;
+use crate::static_storage::computed_static_root;
 use crate::text_plan::owned_literal;
 use crate::validation_errors::validation_error_reference;
 
@@ -290,6 +291,9 @@ pub fn call_argument_operand(
     if input_access != IncanInputAccess::Inferred {
         return explicit_argument_operand(builder, value, ty, span, input_access);
     }
+    if matches!(value, SourceOperand::Constant(_)) && exclusive_referent(ty).is_some() {
+        return mutable_argument(builder, value, ty, span);
+    }
     match ty {
         PlanType::ClosureRef(signature) => return callable_argument(builder, value, signature, span, false),
         PlanType::ExclusiveClosure(signature) => {
@@ -391,7 +395,7 @@ pub fn function_argument(
     Ok(value)
 }
 
-/// Borrow a checked nominal or enum, preserving shared list element loans and existing frame references.
+/// Borrow a checked nominal or enum, preserving existing loans and lending the copy an ordinary static read takes.
 pub fn shared_nominal_argument(
     builder: &mut Builder,
     value: &SourceOperand,
@@ -401,7 +405,10 @@ pub fn shared_nominal_argument(
     let SourceOperand::Place(read) = value else {
         return Err("unsupported Body IR shared receiver without a place".into());
     };
-    let receiver = if is_element_place(builder, &read.place)? {
+    let receiver = if read.place.global().is_some() {
+        computed_static_root(builder, &read.place, span)?
+            .ok_or("invalid checked static with a nominal input carrier")?
+    } else if is_element_place(builder, &read.place)? {
         let shared = if read.fact == OwnershipFact::Borrow {
             shared_element_place(builder, &read.place, span)?
         } else {

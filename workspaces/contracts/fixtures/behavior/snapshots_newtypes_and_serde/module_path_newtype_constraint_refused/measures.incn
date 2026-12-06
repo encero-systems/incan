@@ -1,0 +1,21 @@
+"""Newtypes with each kind of construction fact, constructed through their module path."""
+
+
+pub type Positive = newtype int[gt=0]
+
+
+pub type Percent = newtype float:
+    """A fraction checked by its constructor hook."""
+
+    def from_underlying(value: float) -> Result[Percent, ValidationError]:
+        """Reject fractions outside the closed unit interval."""
+        if value < 0.0 or value > 1.0:
+            return Err(ValidationError("percent out of range"))
+        return Ok(Percent(value))
+
+
+@derive(Eq)
+pub type Tag = newtype str
+
+
+pub type Code = newtype str

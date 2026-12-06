@@ -8,11 +8,12 @@ use super::{
     EnumDecl, EnumValueExport, EnumValueTypeExport, FieldExport, FunctionDecl, ImportDecl, ImportItem, ImportKind,
     ModelDecl, NewtypeConstraintExport, NewtypeDecl, PartialPresetExport, PartialTargetKindExport,
     PresetDictEntryExport, PresetModelFieldExport, PresetValueExport, Span, SymbolOrigin, TraitDecl, TypeAliasDecl,
-    TypeAliasExport, TypeChecker, TypeRef, anchor, canonical_identity_export, canonicalize_source_module_segments,
+    TypeAliasExport, TypeChecker, anchor, canonical_identity_export, canonicalize_source_module_segments,
     decorator_resolution, decorators_metadata, field, fields_in_source_order, function_docstring, methods,
     params_from_checked, parse_docstring, properties, public, safe_value_from_const, type_bound, type_params,
     type_ref_from_resolved,
 };
+use crate::typechecker::FunctionBindingInfo;
 
 /// Convert checked partial export metadata into the checked API package shape.
 pub(super) fn api_partial(export: &CheckedPartialExport, span: Span, module_path: &[String]) -> ApiPartial {
@@ -85,16 +86,32 @@ pub(super) fn api_preset_value(value: &CheckedPresetValue) -> PresetValueExport 
     }
 }
 
-/// Convert a source function declaration into API metadata.
+/// Project the checked source signature and its authored documentation, including when a decorator rebinds the
+/// function to a different callable. Checked export metadata supplies defaults and the ownership contract.
 pub(super) fn api_function(
     function: &FunctionDecl,
     span: Span,
     export: &CheckedFunctionExport,
+    signature: &FunctionBindingInfo,
     checker: &TypeChecker,
     module_path: &[String],
 ) -> ApiFunction {
     let docstring = function_docstring(&function.body);
-    let callable = api_callable_for_function(function, span, export, checker, module_path);
+    let mut callable = ApiCallableMetadata {
+        ownership: checked_api_ownership(export.ownership.as_ref(), checker),
+        name: export.name.clone(),
+        anchor: anchor(module_path, &export.name, span),
+        type_params: type_params(&export.type_params),
+        receiver: None,
+        params: params_from_checked(&signature.params, &export.param_defaults),
+        return_type: type_ref_from_resolved(&signature.return_type),
+        is_async: signature.is_async,
+    };
+    crate::library_manifest::ownership::mark_types(
+        callable.ownership.as_ref(),
+        &mut callable.params,
+        &mut callable.return_type,
+    );
     ApiFunction {
         ownership: callable.ownership.clone(),
         name: callable.name.clone(),
@@ -107,61 +124,6 @@ pub(super) fn api_function(
         return_type: callable.return_type,
         is_async: callable.is_async,
     }
-}
-
-/// Convert a source function declaration into callable API metadata.
-pub(super) fn api_callable_for_function(
-    function: &FunctionDecl,
-    span: Span,
-    export: &CheckedFunctionExport,
-    checker: &TypeChecker,
-    module_path: &[String],
-) -> ApiCallableMetadata {
-    let mut callable = ApiCallableMetadata {
-        ownership: checked_api_ownership(export.ownership.as_ref(), checker),
-        name: export.name.clone(),
-        anchor: anchor(module_path, &export.name, span),
-        type_params: type_params(&export.type_params),
-        receiver: None,
-        params: params_from_checked(&source_function_params(function, checker), &export.param_defaults),
-        return_type: source_function_return_type(function, checker),
-        is_async: function.is_async(),
-    };
-    crate::library_manifest::ownership::mark_types(
-        callable.ownership.as_ref(),
-        &mut callable.params,
-        &mut callable.return_type,
-    );
-    callable
-}
-
-/// Resolve the source return type used by function API metadata, as the checked signature routes it (RFC 164).
-pub(super) fn source_function_return_type(function: &FunctionDecl, checker: &TypeChecker) -> TypeRef {
-    let (_, result) = checker.canonical_function_annotations(function);
-    type_ref_from_resolved(&crate::symbols::resolve_type(&result.node, &checker.symbols))
-}
-
-/// Resolve source-declared callable parameters, including caller-visible mutation, for checked API metadata. Each
-/// annotation is the one the checked signature resolves, so a borrow is published the same way in both spellings.
-pub(super) fn source_function_params(
-    function: &FunctionDecl,
-    checker: &TypeChecker,
-) -> Vec<crate::symbols::CallableParam> {
-    let (annotations, _) = checker.canonical_function_annotations(function);
-    function
-        .params
-        .iter()
-        .zip(annotations)
-        .map(|(param, annotation)| {
-            crate::symbols::CallableParam::named_with_default(
-                param.node.name.clone(),
-                crate::symbols::resolve_type(&annotation.node, &checker.symbols),
-                param.node.kind,
-                param.node.default.is_some(),
-            )
-            .with_mut(param.node.is_mut)
-        })
-        .collect()
 }
 
 /// Convert a source model declaration into API metadata.
@@ -261,7 +223,10 @@ pub(super) fn api_trait(
                 renamed_from_lifecycle: None,
                 default_is_empty: false,
                 ty: type_ref_from_resolved(ty),
-                surface_type_name: Some(ty.to_string()),
+                surface_type_name: Some(
+                    ty.for_diagnostic(&checker.type_info().declarations.named_type_identities, None)
+                        .to_string(),
+                ),
                 visibility: crate::library_manifest::MemberVisibilityExport::Public,
                 has_default: false,
                 default: None,

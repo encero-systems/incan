@@ -9,7 +9,7 @@ use incan_semantics_core::body_ir::{
     DecoratedBinding, EnumDeclaration as SourceEnumDeclaration, LocalId, NominalDeclaration, TraitDefaultInstantiation,
     ValueEnumDeclaration,
 };
-use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess, IncanType};
+use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanInputAccess, IncanType};
 
 use crate::models::PlaceTables;
 use crate::native_type_identity::ConstructorIndex;
@@ -41,10 +41,16 @@ pub struct Builder {
     pub file: String,
     /// Each line's starting byte offset in `source`, read once per frame so each span maps by binary search.
     pub line_starts: Vec<i64>,
+    /// The innermost refusing statement, in checked source coordinates rather than native plan positions.
+    pub refusal_span: Option<HirSourceSpan>,
     pub module_identity: String,
     pub callable_identity: Option<CanonicalSymbolId>,
     pub loops: Vec<(i64, i64)>,
     pub loop_owners: Vec<Vec<i64>>,
+    /// String slots and their loop-owned scalar checkpoints, scoped through nested loop lowering.
+    pub text_positions: Vec<(i64, i64)>,
+    /// An enclosing unsafe region can mutate storage without a checked exclusive lend.
+    pub in_unsafe_region: bool,
     pub externals: Vec<ExternalFunction>,
     pub owned: Vec<i64>,
     pub cleanup_chains: Vec<CleanupChain>,

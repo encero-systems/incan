@@ -1,10 +1,10 @@
 //! Const unary, binary, numeric, bitwise, comparison and logical operators, collections, indexing and slicing.
 
 use super::{
-    BinaryOp, ConstEvalResult, ConstKind, ConstValue, DictEntry, Expr, ListEntry, Literal, NumericTy, ResolvedType,
-    SliceExpr, Span, Spanned, StringAccessError, TypeChecker, UnaryOp, const_int, const_str, errors, frozen_str_ty,
-    is_frozen_str, is_intlike_for_index, is_str_like, numeric_op_from_ast, numeric_ty_from_resolved,
-    pow_exponent_kind_from_ast, result_numeric_type, strings,
+    Arc, BakedConst, BinaryOp, ConstEvalResult, ConstKind, ConstValue, DictEntry, Expr, ListEntry, Literal, NumericTy,
+    NumericTypeId, ResolvedType, SliceExpr, Span, Spanned, StringAccessError, TypeChecker, UnaryOp, baked_operators,
+    const_int, const_str, errors, frozen_str_ty, is_frozen_str, is_intlike_for_index, is_str_like, numeric_op_from_ast,
+    numeric_ty_from_resolved, pow_exponent_kind_from_ast, result_numeric_type, strings,
 };
 
 impl TypeChecker {
@@ -21,12 +21,15 @@ impl TypeChecker {
         if *op == UnaryOp::Neg
             && let Expr::Literal(Literal::Int(literal)) = &inner.node
         {
-            return Some(Self::eval_const_integer_literal(literal, true, expected));
+            return self.eval_const_integer_literal(literal, true, expected, inner.span);
         }
         let result = self.eval_const_expr(inner, None, stack, decl_span)?;
         match op {
             UnaryOp::Neg => {
-                if matches!(result.ty, ResolvedType::Int | ResolvedType::Float) {
+                if matches!(
+                    result.ty,
+                    ResolvedType::Int | ResolvedType::Float | ResolvedType::Numeric(NumericTypeId::F32)
+                ) {
                     let value = match result.value.as_ref() {
                         Some(ConstValue::Int(number)) => number.checked_neg().map(ConstValue::Int),
                         Some(ConstValue::Float(number)) => Some(ConstValue::Float(-number)),
@@ -36,10 +39,14 @@ impl TypeChecker {
                         ty: result.ty,
                         kind: result.kind,
                         value,
+                        baked: None,
                     })
                 } else {
-                    self.errors
-                        .push(errors::const_unary_op_not_supported("-", &result.ty.to_string(), span));
+                    self.errors.push(errors::const_unary_op_not_supported(
+                        "-",
+                        &self.diagnostic_type(&result.ty),
+                        span,
+                    ));
                     None
                 }
             }
@@ -53,18 +60,19 @@ impl TypeChecker {
                         ty: ResolvedType::Bool,
                         kind: result.kind,
                         value,
+                        baked: None,
                     })
                 } else {
                     self.errors.push(errors::const_unary_op_not_supported(
                         "not",
-                        &result.ty.to_string(),
+                        &self.diagnostic_type(&result.ty),
                         span,
                     ));
                     None
                 }
             }
             UnaryOp::Invert => {
-                if matches!(result.ty, ResolvedType::Int) {
+                if matches!(numeric_ty_from_resolved(&result.ty), Some(NumericTy::Int)) {
                     let value = match result.value.as_ref() {
                         Some(ConstValue::Int(number)) => Some(ConstValue::Int(!number)),
                         _ => None,
@@ -73,10 +81,14 @@ impl TypeChecker {
                         ty: ResolvedType::Int,
                         kind: result.kind,
                         value,
+                        baked: None,
                     })
                 } else {
-                    self.errors
-                        .push(errors::const_unary_op_not_supported("~", &result.ty.to_string(), span));
+                    self.errors.push(errors::const_unary_op_not_supported(
+                        "~",
+                        &self.diagnostic_type(&result.ty),
+                        span,
+                    ));
                     None
                 }
             }
@@ -122,6 +134,7 @@ impl TypeChecker {
                 ty: frozen_str_ty(),
                 kind: ConstKind::Frozen,
                 value,
+                baked: None,
             });
         }
         if matches!(
@@ -134,6 +147,7 @@ impl TypeChecker {
                 ty: ResolvedType::Bool,
                 kind: ConstKind::RustNative,
                 value: None,
+                baked: baked_operators::comparison(op, &left, &right).map(|value| Arc::new(BakedConst::Scalar(value))),
             });
         }
         if matches!(op, BinaryOp::In | BinaryOp::NotIn) && is_str_like(&left.ty) && is_str_like(&right.ty) {
@@ -156,6 +170,7 @@ impl TypeChecker {
                 ty: ResolvedType::Bool,
                 kind: ConstKind::RustNative,
                 value,
+                baked: None,
             });
         }
         self.eval_const_binary_operands(op, &left, &right, right_expr, span)
@@ -185,18 +200,21 @@ impl TypeChecker {
             }
             _ => None,
         });
+        let mut baked = Some(Vec::with_capacity(items.len()));
         let elem_ty = if items.is_empty() {
             elem_expected.cloned().unwrap_or(ResolvedType::Unknown)
         } else {
             let ListEntry::Element(first) = &items[0] else {
                 unreachable!("list spreads were rejected before const list evaluation");
             };
-            let first = self.eval_const_expr(first, elem_expected, stack, decl_span)?;
+            let mut first = self.eval_const_expr(first, elem_expected, stack, decl_span)?;
+            first.retain_baked(&mut baked);
             for item in items.iter().skip(1) {
                 let ListEntry::Element(value) = item else {
                     unreachable!("list spreads were rejected before const list evaluation");
                 };
-                self.eval_const_expr(value, elem_expected, stack, decl_span)?;
+                self.eval_const_expr(value, elem_expected, stack, decl_span)?
+                    .retain_baked(&mut baked);
             }
             first.ty
         };
@@ -207,6 +225,7 @@ impl TypeChecker {
             ty: ResolvedType::FrozenList(Box::new(elem_ty)),
             kind: ConstKind::Frozen,
             value: None,
+            baked: baked.map(|values| Arc::new(BakedConst::Sequence(values))),
         })
     }
 
@@ -230,12 +249,15 @@ impl TypeChecker {
             }
             _ => None,
         });
+        let mut baked = Some(Vec::with_capacity(items.len()));
         let elem_ty = if items.is_empty() {
             elem_expected.cloned().unwrap_or(ResolvedType::Unknown)
         } else {
-            let first = self.eval_const_expr(&items[0], elem_expected, stack, decl_span)?;
+            let mut first = self.eval_const_expr(&items[0], elem_expected, stack, decl_span)?;
+            first.retain_baked(&mut baked);
             for item in items.iter().skip(1) {
-                self.eval_const_expr(item, elem_expected, stack, decl_span)?;
+                self.eval_const_expr(item, elem_expected, stack, decl_span)?
+                    .retain_baked(&mut baked);
             }
             first.ty
         };
@@ -246,6 +268,7 @@ impl TypeChecker {
             ty: ResolvedType::FrozenSet(Box::new(elem_ty)),
             kind: ConstKind::Frozen,
             value: None,
+            baked: baked.map(|values| Arc::new(BakedConst::Sequence(values))),
         })
     }
 
@@ -269,6 +292,7 @@ impl TypeChecker {
             }
             _ => (None, None),
         };
+        let mut baked = Some(Vec::with_capacity(pairs.len().saturating_mul(2)));
         let (key_ty, value_ty) = if pairs.is_empty() {
             (
                 key_expected.cloned().unwrap_or(ResolvedType::Unknown),
@@ -279,15 +303,19 @@ impl TypeChecker {
                 self.errors.push(errors::const_expression_not_allowed(span));
                 return None;
             };
-            let key = self.eval_const_expr(first_key, key_expected, stack, decl_span)?;
-            let value = self.eval_const_expr(first_value, value_expected, stack, decl_span)?;
+            let mut key = self.eval_const_expr(first_key, key_expected, stack, decl_span)?;
+            key.retain_baked(&mut baked);
+            let mut value = self.eval_const_expr(first_value, value_expected, stack, decl_span)?;
+            value.retain_baked(&mut baked);
             for entry in pairs.iter().skip(1) {
                 let DictEntry::Pair(key, value) = entry else {
                     self.errors.push(errors::const_expression_not_allowed(span));
                     return None;
                 };
-                self.eval_const_expr(key, key_expected, stack, decl_span)?;
-                self.eval_const_expr(value, value_expected, stack, decl_span)?;
+                self.eval_const_expr(key, key_expected, stack, decl_span)?
+                    .retain_baked(&mut baked);
+                self.eval_const_expr(value, value_expected, stack, decl_span)?
+                    .retain_baked(&mut baked);
             }
             (key.ty, value.ty)
         };
@@ -298,6 +326,7 @@ impl TypeChecker {
             ty: ResolvedType::FrozenDict(Box::new(key_ty), Box::new(value_ty)),
             kind: ConstKind::Frozen,
             value: None,
+            baked: baked.map(|values| Arc::new(BakedConst::Sequence(values))),
         })
     }
 
@@ -322,7 +351,7 @@ impl TypeChecker {
                 self.eval_const_bitwise_binary(op, left, right, span)
             }
             BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::Lt | BinaryOp::Gt | BinaryOp::LtEq | BinaryOp::GtEq => {
-                self.eval_const_comparison(left, right, span)
+                self.eval_const_comparison(op, left, right, span)
             }
             BinaryOp::And | BinaryOp::Or => self.eval_const_logical_binary(op, left, right, span),
             BinaryOp::MatMul
@@ -339,7 +368,7 @@ impl TypeChecker {
         }
     }
 
-    /// Select an arithmetic constant's numeric type without taking evaluation away from rustc.
+    /// Select an arithmetic constant's type and retain a known result for enclosing baked data.
     pub(super) fn eval_const_numeric_binary(
         &mut self,
         op: &BinaryOp,
@@ -355,8 +384,8 @@ impl TypeChecker {
                 let Some(numeric_op) = numeric_op_from_ast(op) else {
                     self.errors.push(errors::const_binary_op_not_supported(
                         &op.to_string(),
-                        &left.ty.to_string(),
-                        &right.ty.to_string(),
+                        &self.diagnostic_type(&left.ty),
+                        &self.diagnostic_type(&right.ty),
                         span,
                     ));
                     return None;
@@ -366,7 +395,8 @@ impl TypeChecker {
                 } else {
                     None
                 };
-                let ty = match result_numeric_type(numeric_op, lhs, rhs, exponent) {
+                let result = result_numeric_type(numeric_op, lhs, rhs, exponent);
+                let ty = match result {
                     NumericTy::Int => ResolvedType::Int,
                     NumericTy::Float => ResolvedType::Float,
                 };
@@ -374,13 +404,15 @@ impl TypeChecker {
                     ty,
                     kind: ConstKind::RustNative,
                     value: None,
+                    baked: baked_operators::arithmetic(op, result, left, right)
+                        .map(|value| Arc::new(BakedConst::Scalar(value))),
                 })
             }
             _ => {
                 self.errors.push(errors::const_binary_op_not_supported(
                     &op.to_string(),
-                    &left.ty.to_string(),
-                    &right.ty.to_string(),
+                    &self.diagnostic_type(&left.ty),
+                    &self.diagnostic_type(&right.ty),
                     span,
                 ));
                 None
@@ -388,7 +420,8 @@ impl TypeChecker {
         }
     }
 
-    /// Validate integer bitwise operands and retain only values supported by the existing checked-shift policy.
+    /// Validate operands by numeric family. A suffix changes the operand's type independently of the const
+    /// evaluator's existing integer fold and checked-shift policy.
     pub(super) fn eval_const_bitwise_binary(
         &mut self,
         op: &BinaryOp,
@@ -396,11 +429,14 @@ impl TypeChecker {
         right: &ConstEvalResult,
         span: Span,
     ) -> Option<ConstEvalResult> {
-        if !matches!((&left.ty, &right.ty), (ResolvedType::Int, ResolvedType::Int)) {
+        if !matches!(
+            (numeric_ty_from_resolved(&left.ty), numeric_ty_from_resolved(&right.ty)),
+            (Some(NumericTy::Int), Some(NumericTy::Int))
+        ) {
             self.errors.push(errors::const_binary_op_not_supported(
                 &op.to_string(),
-                &left.ty.to_string(),
-                &right.ty.to_string(),
+                &self.diagnostic_type(&left.ty),
+                &self.diagnostic_type(&right.ty),
                 span,
             ));
             return None;
@@ -429,12 +465,14 @@ impl TypeChecker {
             ty: ResolvedType::Int,
             kind: ConstKind::RustNative,
             value,
+            baked: None,
         })
     }
 
-    /// Validate comparison compatibility, admitting mixed numeric types and leaving the value to rustc.
+    /// Validate comparison compatibility and retain a known result for aggregate storage.
     pub(super) fn eval_const_comparison(
         &mut self,
+        op: &BinaryOp,
         left: &ConstEvalResult,
         right: &ConstEvalResult,
         span: Span,
@@ -443,8 +481,8 @@ impl TypeChecker {
         let right_numeric = numeric_ty_from_resolved(&right.ty);
         if !(left_numeric.is_some() && right_numeric.is_some()) && !self.types_compatible(&left.ty, &right.ty) {
             self.errors.push(errors::const_compare_incompatible(
-                &left.ty.to_string(),
-                &right.ty.to_string(),
+                &self.diagnostic_type(&left.ty),
+                &self.diagnostic_type(&right.ty),
                 span,
             ));
             return None;
@@ -453,6 +491,7 @@ impl TypeChecker {
             ty: ResolvedType::Bool,
             kind: ConstKind::RustNative,
             value: None,
+            baked: baked_operators::comparison(op, left, right).map(|value| Arc::new(BakedConst::Scalar(value))),
         })
     }
 
@@ -467,8 +506,8 @@ impl TypeChecker {
         if !matches!(left.ty, ResolvedType::Bool) || !matches!(right.ty, ResolvedType::Bool) {
             self.errors.push(errors::const_logical_op_requires_bool(
                 &op.to_string(),
-                &left.ty.to_string(),
-                &right.ty.to_string(),
+                &self.diagnostic_type(&left.ty),
+                &self.diagnostic_type(&right.ty),
                 span,
             ));
             return None;
@@ -487,6 +526,7 @@ impl TypeChecker {
             ty: ResolvedType::Bool,
             kind: ConstKind::RustNative,
             value,
+            baked: None,
         })
     }
 
@@ -507,7 +547,7 @@ impl TypeChecker {
         }
         if !is_intlike_for_index(&index_result.ty) {
             self.errors.push(errors::const_string_index_requires_int(
-                &index_result.ty.to_string(),
+                &self.diagnostic_type(&index_result.ty),
                 index.span,
             ));
             return None;
@@ -530,6 +570,7 @@ impl TypeChecker {
             ty: frozen_str_ty(),
             kind: ConstKind::Frozen,
             value,
+            baked: None,
         })
     }
 
@@ -553,7 +594,7 @@ impl TypeChecker {
             if !is_intlike_for_index(&result.ty) {
                 self.errors.push(errors::const_slice_component_requires_int(
                     "start",
-                    &result.ty.to_string(),
+                    &self.diagnostic_type(&result.ty),
                     start.span,
                 ));
                 return None;
@@ -566,7 +607,7 @@ impl TypeChecker {
             if !is_intlike_for_index(&result.ty) {
                 self.errors.push(errors::const_slice_component_requires_int(
                     "end",
-                    &result.ty.to_string(),
+                    &self.diagnostic_type(&result.ty),
                     end.span,
                 ));
                 return None;
@@ -579,7 +620,7 @@ impl TypeChecker {
             if !is_intlike_for_index(&result.ty) {
                 self.errors.push(errors::const_slice_component_requires_int(
                     "step",
-                    &result.ty.to_string(),
+                    &self.diagnostic_type(&result.ty),
                     step.span,
                 ));
                 return None;
@@ -605,6 +646,7 @@ impl TypeChecker {
             ty: frozen_str_ty(),
             kind: ConstKind::Frozen,
             value,
+            baked: None,
         })
     }
 }

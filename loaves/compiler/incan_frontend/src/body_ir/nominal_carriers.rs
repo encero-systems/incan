@@ -560,19 +560,14 @@ fn retain_statements(statements: &mut [bir::Statement], identities: &Identities)
 
 /// Carry canonical nominal leaves through explicit function and method instantiations already selected by checking.
 fn retain_callee(callee: &mut bir::Callee, identities: &Identities) {
-    let arguments = match callee {
+    let (arguments, trait_arguments) = match callee {
         bir::Callee::Function(bir::CallableTarget::Named(target)) => {
             if let Some(receiver) = &mut target.receiver_type {
                 qualify_type(receiver, None, identities);
             }
-            &mut target.type_args
+            (&mut target.type_args, target.trait_arguments.as_deref_mut())
         }
         bir::Callee::Method(target) => {
-            if let Some(arguments) = &mut target.trait_arguments {
-                for argument in arguments {
-                    qualify_type(argument, None, identities);
-                }
-            }
             if let Some(selection) = &mut target.native_trait_delegation {
                 for ty in selection
                     .parameters
@@ -583,11 +578,11 @@ fn retain_callee(callee: &mut bir::Callee, identities: &Identities) {
                     qualify_type(ty, None, identities);
                 }
             }
-            &mut target.type_args
+            (&mut target.type_args, target.trait_arguments.as_deref_mut())
         }
         _ => return,
     };
-    for argument in arguments {
+    for argument in arguments.iter_mut().chain(trait_arguments.into_iter().flatten()) {
         qualify_type(argument, None, identities);
     }
 }

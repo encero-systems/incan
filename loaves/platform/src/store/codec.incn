@@ -1,5 +1,6 @@
 """Encode a segment's frames and the index entries that locate them."""
 
+from rust::std::rc import Rc
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from crate.store.bytes import append_bytes, append_u64
@@ -12,10 +13,15 @@ const ENTRY_BYTES: int = 88
 const HEADER_BYTES: int = 16
 pub const KIND_VALUE: int = 0
 pub const KIND_TOMBSTONE: int = 1
+# Preconditions carried by a staged write.
+pub const EXPECT_ANY: int = 0
+pub const EXPECT_ABSENT: int = 1
+pub const EXPECT_ABSENT_OR_DAMAGED: int = 2
+pub const EXPECT_REPAIR: int = 3
 
 
 pub model Write:
-    """One staged write: a value or a tombstone under a full key, with its precondition."""
+    """One immutable staged value or tombstone and its precondition, shared until its publication finishes."""
 
     pub key: str
     pub kind: int
@@ -28,7 +34,7 @@ pub def fingerprint(data: bytes) -> str:
     return hexlify(sha256.digest(data))[:LOCATOR_BYTES]
 
 
-pub def encode_segment(writes: list[Write]) -> Result[bytes, StoreError]:
+pub def encode_segment(writes: list[Rc[Write]]) -> Result[bytes, StoreError]:
     """
     The canonical bytes of a segment holding `writes`, one frame per distinct key and value.
 
@@ -57,17 +63,18 @@ model SegmentEntry:
     length: int
 
 
-pub def encoded_frames(writes: Borrowed[list[Write]]) -> Result[Encoded, StoreError]:
+pub def encoded_frames(writes: Borrowed[list[Rc[Write]]]) -> Result[Encoded, StoreError]:
     """Index each distinct frame and copy its payload once into the final, canonical segment."""
     mut entries: Dict[str, SegmentEntry] = {}
     for position in range(len(writes)):
-        key = writes[position].key.encode("utf-8")
+        let write: Borrowed[Write] = writes[position].as_ref()
+        key = write.key.encode("utf-8")
         prefix = frame_prefix(key)?
-        digest = frame_digest(prefix, writes[position])
-        order = fingerprint(key) + "\t" + writes[position].key + "\t" + hexlify(digest)
+        digest = frame_digest(prefix, write)
+        order = fingerprint(key) + "\t" + write.key + "\t" + hexlify(digest)
         mut length = len(prefix)
-        if writes[position].kind == KIND_VALUE:
-            length += len(writes[position].value)
+        if write.kind == KIND_VALUE:
+            length += len(write.value)
         entries[order] = SegmentEntry(position=position, prefix=prefix, digest=digest, length=length)
 
     ordered = sorted([order for order in entries.keys()])
@@ -78,23 +85,27 @@ pub def encoded_frames(writes: Borrowed[list[Write]]) -> Result[Encoded, StoreEr
     mut result = Encoded(data=b"", keys=[], offsets=[], lengths=[], digests=[], tombstones=[])
     for order in ordered:
         entry = entries[order]
-        kind = writes[entry.position].kind
+        let write: Borrowed[Write] = writes[entry.position].as_ref()
+        kind = write.kind
         append(buffer, order[:LOCATOR_BYTES].encode("utf-8"))
         write_u64(buffer, offset)?
         write_u64(buffer, entry.length)?
         append(buffer, entry.digest)
         append(buffer, entry_tail(kind))
-        result.keys.append(writes[entry.position].key)
+        result.keys.append(write.key)
         result.offsets.append(offset)
         result.lengths.append(entry.length)
         result.digests.append(entry.digest)
         result.tombstones.append(kind == KIND_TOMBSTONE)
         offset += entry.length
+    # The directory declares the final extent, so appending frames can fill a single allocation.
+    buffer.reserve_exact(offset - len(buffer))
     for order in ordered:
         entry = entries[order]
+        let write: Borrowed[Write] = writes[entry.position].as_ref()
         append(buffer, entry.prefix)
-        if writes[entry.position].kind == KIND_VALUE:
-            append(buffer, writes[entry.position].value)
+        if write.kind == KIND_VALUE:
+            append(buffer, write.value)
     result.data = buffer
     return Ok(result)
 

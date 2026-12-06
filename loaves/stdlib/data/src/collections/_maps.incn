@@ -254,7 +254,7 @@ pub model Counter[T with (Clone, Eq)]:
             n: Maximum number of pairs to return. A negative value returns every pair.
 
         Returns:
-            `(value, count)` pairs sorted from highest count to lowest count.
+            `(value, count)` pairs sorted from highest count to lowest count, with ties in first-seen order.
         """
         return _counter_most_common(self.entries, n)
 
@@ -860,17 +860,6 @@ pub model SortedDict[K with (Clone, Ord), V with Clone]:
         while index > 0 and self.entries[index].key < self.entries[index - 1].key:
             self.entries.swap(index, index - 1)
             index -= 1
-
-
-def _highest_count_index[T with (Clone, Eq)](entries: list[_MapEntry[T, int]]) -> int:
-    """Return the index of the first entry with the highest count; `entries` must not be empty."""
-    mut best_index = 0
-    mut best_count = entries[0].value
-    for index in range(len(entries)):
-        if entries[index].value > best_count:
-            best_count = entries[index].value
-            best_index = index
-    return best_index
 
 
 def _counter_elements[T with (Clone, Eq)](entries: list[_MapEntry[T, int]]) -> list[T]:

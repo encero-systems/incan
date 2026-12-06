@@ -505,6 +505,10 @@ Checking cache applicability is itself indexed. Do not recursively revalidate ev
 
 An unchanged build can skip graph activation when its selected inputs have a valid unchanged witness. This does not prove that arbitrary edited filesystem sources are unchanged without observation: source hashes, reliable change notifications with overflow recovery, or another explicit freshness contract are still required. mtimes alone cannot become the authority merely to claim O(1).
 
+For editable files and directories, Oven reuses an equal filesystem stamp only when it proved that the stamp was older than the retained observation. A temporary witness on the same filesystem is sampled before the file read or directory listing. The stamp must precede the witness in filesystem time, which puts the observation beyond the stamp's granule without guessing its duration from timestamp digits or the host clock. Oven observes the input again when the clocks cannot be compared or the input's time does not advance, including zero timestamps and the root inode of a FAT volume on Linux. Content identities and the admission of immutable objects are independent of this freshness rule.
+
+The filesystem's stamps define the boundary. On ext4, a write through a shared mapping can change the bytes visible to a reader before the kernel advances the inode's stamps, even after the writer unmaps the file and closes it. Changes that the filesystem leaves invisible to the stamp, including tools that restore the entire observed stamp, are outside this contract.
+
 For dependencies, Loaf namespace roots are already frozen and admitted. Resolve a binding, read the requested slot/signature, and load a body only for operations that actually require it, such as generic instantiation. Do not hydrate the Loaf to discover that a single export exists.
 
 ### 8.2 Replace these loads in order

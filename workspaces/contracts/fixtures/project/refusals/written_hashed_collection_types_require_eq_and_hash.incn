@@ -1,0 +1,97 @@
+# behavior: Written set elements and dictionary keys must implement Eq and Hash in every annotation position
+# cli-commands:
+#   check src/main.incn --profile release
+# expect-stdout:
+# expect-stderr-contains:
+#   error[INCAN-T0114]: 'Generator[Int]' cannot be a set element: it does not implement Eq and Hash
+#   error[INCAN-T0114]: 'Generator[Int]' cannot be a dict key: it does not implement Eq and Hash
+#   error[INCAN-T0114]: 'Float' cannot be a dict key: it does not implement Eq and Hash
+#   cannot be a set element: it does not implement Hash
+#   --> <project>/src/main.incn:43:17
+#   --> <project>/src/main.incn:44:19
+#   --> <project>/src/main.incn:45:21
+#   --> <project>/src/main.incn:47:22
+#   --> <project>/src/main.incn:48:24
+#   --> <project>/src/main.incn:49:26
+#   --> <project>/src/main.incn:52:24
+#   --> <project>/src/main.incn:53:26
+#   --> <project>/src/main.incn:54:28
+#   --> <project>/src/main.incn:57:20
+#   --> <project>/src/main.incn:58:22
+#   --> <project>/src/main.incn:59:24
+#   --> <project>/src/main.incn:63:25
+#   --> <project>/src/main.incn:66:27
+#   --> <project>/src/main.incn:69:29
+#   --> <project>/src/main.incn:73:20
+#   --> <project>/src/main.incn:74:22
+#   --> <project>/src/main.incn:75:24
+#   --> <project>/src/main.incn:81:17
+#   --> <project>/src/main.incn:82:18
+#   --> <project>/src/main.incn:83:21
+#   --> <project>/src/main.incn:85:21
+#   --> <project>/src/main.incn:86:23
+#   --> <project>/src/main.incn:87:25
+#   --> <project>/src/main.incn:89:34
+#   --> <project>/src/main.incn:92:21
+#   --> <project>/src/main.incn:93:35
+#   --> <project>/src/main.incn:94:35
+# expect-exit: 1
+
+from rust::std::collections import HashMap
+from rust::std::collections import HashMap as NativeMap
+
+static SET: set[Generator[int]] = set()
+static DICT: dict[Generator[int], int] = {}
+static MAP: HashMap[Generator[int], int] = HashMap.new()
+
+const CONST_SET: set[Generator[int]] = set()
+const CONST_DICT: dict[Generator[int], int] = {}
+const CONST_MAP: HashMap[Generator[int], int] = {}
+
+class Fields:
+    pub set_items: set[Generator[int]]
+    pub dict_items: dict[Generator[int], int]
+    pub map_items: HashMap[Generator[int], int]
+
+def parameters(
+    set_items: set[Generator[int]],
+    dict_items: dict[Generator[int], int],
+    map_items: HashMap[Generator[int], int],
+) -> None:
+    pass
+
+def return_set() -> set[Generator[int]]:
+    return set()
+
+def return_dict() -> dict[Generator[int], int]:
+    return {}
+
+def return_map() -> HashMap[Generator[int], int]:
+    return HashMap.new()
+
+def local_annotations() -> None:
+    set_items: set[Generator[int]] = set()
+    dict_items: dict[Generator[int], int] = {}
+    map_items: HashMap[Generator[int], int] = HashMap.new()
+
+def witness[T]() -> None:
+    pass
+
+def type_arguments() -> None:
+    witness[set[Generator[int]]]()
+    witness[dict[Generator[int], int]]()
+    witness[HashMap[Generator[int], int]]()
+
+type SetAlias = set[Generator[int]]
+type DictAlias = dict[Generator[int], int]
+type MapAlias = HashMap[Generator[int], int]
+
+def borrowed(items: Borrowed[set[float]]) -> None:
+    pass
+
+type Hashless = set[set[int]]
+type NestedMap = Option[NativeMap[float, int]]
+type NestedSet = HashMap[str, set[float]]
+
+def main() -> None:
+    pass

@@ -310,13 +310,12 @@ fn frozen_collection_type(
     let native = constructor.starts_with('$');
     let mut elements = Vec::with_capacity(arguments.len());
     for argument in arguments {
-        let mut element = native_source_type(constructors, nominals, enums, unions, argument, intrinsics, "")?;
-        if !native && element == PlanType::String {
-            element = PlanType::StaticText;
-        } else if !native && element == PlanType::List(ListLeaf::U8, 1) {
-            element = PlanType::StaticBytes;
-        }
-        elements.push(element);
+        let element = native_source_type(constructors, nominals, enums, unions, argument, intrinsics, "")?;
+        elements.push(if native {
+            element
+        } else {
+            crate::frozen_plan::frozen_storage_type(element)
+        });
     }
     if native {
         return Ok(PlanType::FrozenCollection(constructor[1..].to_owned(), elements));
@@ -703,6 +702,7 @@ pub fn collection_leaf(ty: &PlanType) -> Result<ListLeaf, String> {
         PlanType::U8 => ListLeaf::U8,
         PlanType::USize => ListLeaf::USize,
         PlanType::Unit => ListLeaf::Unit,
+        PlanType::Never => ListLeaf::Never,
         PlanType::Decimal => ListLeaf::Decimal,
         PlanType::Tuple(elements) => ListLeaf::Tuple(elements.clone()),
         PlanType::Model(owner, name) => ListLeaf::Model(*owner, name.clone()),

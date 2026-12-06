@@ -3,24 +3,35 @@
 from rust::std::str import from_utf8
 from std.primitives.crumb.descriptions import Description
 from std.primitives.crumb.values import Value
-from pub::incan_platform.store import Snapshot, get
+from rust::std::rc import Rc
+from std.primitives.locking import LockGuard
+from pub::incan_platform.store import FrameRead, Snapshot, Transaction, get
 from pub::internal_models.crumb_rows import ModelField, model_description, required_value
+from pub::internal_models.records import RecordKey
 from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, text
+from bakery_records import Fact
+from compiler_graph_records import InputReaders
+from compiler_refusals import PreparedWarnings
+from engine_lowering_evidence import LoweringWork
+from graph_read_demands import GraphDemand
 from json_fields import required_text
+from stale_retention import StaleRetention
 from files import parse_json
 from pub::incan_platform.error_text import store_result
 
-const DESCRIPTOR_ROW: bytes = b"natun3\x00"
+const DESCRIPTOR_ROW: bytes = b"natun4\x00"
+const ROOT_WARNINGS_ROW: bytes = b"natun3\x00"
 const OLD_DESCRIPTOR_ROW: bytes = b"natuni\x00"
 const SELECTION_ROW: bytes = b"natsel\x00"
 pub const SELECTION_KEY: str = "incan.engine.selected-native-unit/2"
-# Where each field of a decoded native descriptor sits, in both of its versions: Crumb orders a record's fields by
-# identity, and the earlier version has no warnings.
+# Where fields of the decoded native descriptor sit. Crumb orders the fields by identity.
 const DESCRIPTOR_BINARY_FIELD: int = 0
 const DESCRIPTOR_IDENTITY_FIELD: int = 1
 const DESCRIPTOR_KEY_FIELD: int = 2
 const DESCRIPTOR_PAYLOAD_FIELD: int = 3
 const DESCRIPTOR_WARNINGS_FIELD: int = 4
+const DESCRIPTOR_PREPARATION_FIELD: int = 4
+const DESCRIPTOR_COMPLETE_WARNINGS_FIELD: int = 5
 # Where each field of a decoded native selection sits.
 const SELECTION_HANDLE_FIELD: int = 0
 const SELECTION_KEY_FIELD: int = 1
@@ -35,16 +46,22 @@ pub model NativeUnit:
     pub payload: str
     pub binary: str
     pub warnings: str = ""
+    # Diagnostics emitted by dependency preparation for this exact request view.
+    pub preparation: bytes = b""
 
     pub def encoded(self, key: str) -> Result[bytes, str]:
         """Bind the descriptor to the exact program handle or standalone selector used to retrieve it."""
-        return encode_graph_row(DESCRIPTOR_ROW, descriptor_description(), [
+        mut fields = [
             required_value(b"binary", Value.Text(self.binary)),
             required_value(b"ident_", Value.Text(self.identity)),
             required_value(b"key___", Value.Text(key)),
             required_value(b"paylod", Value.Text(self.payload)),
             required_value(b"warn__", Value.Text(self.warnings)),
-        ])
+        ]
+        if len(self.preparation) == 0:
+            return encode_graph_row(ROOT_WARNINGS_ROW, descriptor_description(false), fields)
+        fields.append(required_value(b"prepar", Value.Binary(self.preparation)))
+        return encode_graph_row(DESCRIPTOR_ROW, descriptor_description(true), fields)
 
 
 pub model RestoredProgramSelection:
@@ -64,15 +81,19 @@ pub model RestoredProgramSelection:
         )
 
 
-def descriptor_description() -> Description:
-    """The current native descriptor: its binary, unit identity, retrieval key, payload and checked warnings."""
-    return model_description(DESCRIPTOR_ROW, "incan.engine.native-unit/3", [
+def descriptor_description(prepared: bool) -> Description:
+    """The selected native unit and its root warnings, with a preparation stream when one was delivered."""
+    mut fields = [
         ModelField(identity=b"binary", name="binary", storage="string"),
         ModelField(identity=b"ident_", name="identity", storage="string"),
         ModelField(identity=b"key___", name="key", storage="string"),
         ModelField(identity=b"paylod", name="payload", storage="string"),
         ModelField(identity=b"warn__", name="warnings", storage="string"),
-    ])
+    ]
+    if prepared:
+        fields.append(ModelField(identity=b"prepar", name="preparation", storage="binary"))
+        return model_description(DESCRIPTOR_ROW, "incan.engine.native-unit/4", fields)
+    return model_description(ROOT_WARNINGS_ROW, "incan.engine.native-unit/3", fields)
 
 
 def old_descriptor_description() -> Description:
@@ -88,7 +109,20 @@ def old_descriptor_description() -> Description:
 pub def decode_program(key: str, data: bytes) -> Result[NativeUnit, str]:
     """Open a keyed descriptor or validate the predecessor's native-unit JSON schema."""
     if data[:4] == b"CRMB":
-        if let Ok(fields) = decode_graph_row(data, DESCRIPTOR_ROW, descriptor_description(), 5):
+        if let Ok(fields) = decode_graph_row(data, DESCRIPTOR_ROW, descriptor_description(true), 6):
+            if text(fields[DESCRIPTOR_KEY_FIELD].value)? != key:
+                return Err("native descriptor was stored under a different key")
+            match fields[DESCRIPTOR_PREPARATION_FIELD].value:
+                Value.Binary(preparation) =>
+                    return Ok(NativeUnit(
+                        binary=text(fields[DESCRIPTOR_BINARY_FIELD].value)?,
+                        identity=text(fields[DESCRIPTOR_IDENTITY_FIELD].value)?,
+                        payload=text(fields[DESCRIPTOR_PAYLOAD_FIELD].value)?,
+                        warnings=text(fields[DESCRIPTOR_COMPLETE_WARNINGS_FIELD].value)?,
+                        preparation=preparation,
+                    ))
+                _ => return Err("native descriptor preparation diagnostics are not bytes")
+        if let Ok(fields) = decode_graph_row(data, ROOT_WARNINGS_ROW, descriptor_description(false), 5):
             if text(fields[DESCRIPTOR_KEY_FIELD].value)? != key:
                 return Err("native descriptor was stored under a different key")
             return Ok(NativeUnit(
@@ -169,3 +203,87 @@ pub def program_view(handle: str) -> Result[str, str]:
 pub def program_key(handle: str) -> str:
     """The one record family that maps captured program inputs to a finalized native descriptor."""
     return f"incan.engine.native-unit\t{handle}"
+
+
+pub model SealedProgram:
+    """A baked executable's fact, the path of its view and whether it was linked against shared carriers."""
+
+    pub fact: Fact
+    pub binary: str
+    pub shared: bool
+
+
+pub model ProgramOutcome:
+    """One caller's selection and the whole-unit producer work performed for it."""
+
+    pub code: i32
+    pub unit: Option[NativeUnit] = None
+    pub evaluations: int = 0
+    pub body_evaluations: int = 0
+    pub incomplete_provider_proof: str = ""
+    # Checked bodies the compiler restored from the request view's records instead of checking them, as it reports.
+    pub body_reuses: int = 0
+    # Checked-body pages the request selected, encoded and wrote; and restored pages the compiler had to decode.
+    pub body_page_writes: int = 0
+    pub body_page_decodes: int = 0
+    pub body_ir_evaluations: int = 0
+    pub native_bakes: int = 0
+    pub plan_function_evaluations: int = 0
+    pub plan_function_reuses: int = 0
+    pub lowering_demand_evaluations: int = 0
+    pub lowering_demand_reuses: int = 0
+    pub native_interface_evaluations: int = 0
+    # Modules whose functions the compiler restored from their module plan records, lowering none of their bodies.
+    pub plan_module_reuses: int = 0
+    pub reusable_declarations: int = 0
+    pub all_declarations: int = 0
+    pub checker_reuse: str = "0/0 reusable declarations"
+    pub artifact_refusals: Dict[str, int] = {}
+    pub console: str = ""
+    pub epoch_reads: int = 0
+    # Index pages this engine read and keys it listed while producing the unit, before the request commits.
+    pub index_pages: int = 0
+    pub keys_listed: int = 0
+    pub store_frames_read: int = 0
+    pub store_frame_bytes: int = 0
+    pub store_decoded_bytes: int = 0
+    pub store_metadata_bytes_copied: int = 0
+    pub store_index_bytes_checked: int = 0
+    pub store_digest_only_payload_bytes: int = 0
+    pub store_digest_only_reads: int = 0
+    pub frame_reads: list[FrameRead] = []
+    pub graph_demands: list[GraphDemand] = []
+    # Present only when the reported activation can prove the complete lowering cohort.
+    pub lowering_work: Option[LoweringWork] = None
+    pub transaction: Option[Transaction] = None
+    # Source and checked-body records for an editor overlay or a library-linked executable in its own graph view.
+    pub view_transaction: Option[Transaction] = None
+    pub claim: Option[Rc[LockGuard]] = None
+    pub prepared_warnings: Option[PreparedWarnings] = None
+    # The executable this request baked, whose view waits for the request's commit: see `view_sealed`.
+    pub sealed: Option[SealedProgram] = None
+    # Why the records producer gave this unit no per-declaration records, when the engine compiled it whole.
+    pub whole_unit: str = ""
+    # A library build, which succeeds with no native descriptor to select.
+    pub library: bool = false
+    pub restored_selection: Option[RestoredProgramSelection] = None
+    # A retained record the compile was handed that no longer satisfied the build; the engine runs the request again.
+    pub stale: Option[StaleRetention] = None
+    # Requests run again because a retained record was stale: at most one, and never in a fresh home.
+    pub stale_retries: int = 0
+    # Evaluations of any unit that read a record this request changed or removed, retired with its publication.
+    pub stale_readers_retired: int = 0
+    # Whether this request validated its unit in full because no request had yet, which marks the unit trusted.
+    pub unit_validations: int = 0
+    # The shared graph view this request selected, the source records it changed there and the owners it kept, for a
+    # publication that finds the view moved on.
+    pub graph_base: Option[Snapshot] = None
+    pub changed_records: list[RecordKey] = []
+    pub kept_bodies: list[str] = []
+    # The direct readers selected during production, reusable while the shared graph stays at that revision.
+    pub graph_readers: list[InputReaders] = []
+    # Publications that found the shared graph view moved, the evaluations validated against it then, and the times
+    # the request ran again because one of them read a record that no longer held.
+    pub graph_view_moves: int = 0
+    pub graph_view_validations: int = 0
+    pub graph_conflict_reruns: int = 0

@@ -547,6 +547,8 @@ Claims are physical-store locks keyed by full computation or native identity:
 
 A producer holds at most one claim and never waits on an unfinished prerequisite while holding it. One caller's cancellation, refusal or superseded head never fails another caller's selection.
 
+A Rust-only Loaf build can prepare graph-ready dependencies in separate Oven processes. The worker runs the same library preparation as an in-process build, with the caller's environment. It returns a keyed receipt or the complete refusal through a private exchange whose lifetime ends with the build. The parent presents refusals in graph order and verifies the artifacts it selects for linking.
+
 ## Memory and disk discipline
 
 Workers follow `open snapshot → begin read scope → keyed reads → produce → drop views and decoded values → end scope`. After each activation the worker asserts zero live borrows, mapped windows, open scopes and retained decoded semantic bytes, and is retired if its footprint stays more than 16 MiB above baseline for two activations. Mapping the same canonical files lets processes share clean pages; reports show virtual, resident, private and proportional memory, never sums of maxima.
@@ -777,7 +779,7 @@ Baselines come from the baseline measurement of 2026-10-29 (#2481, bundle 0cb030
 | Frozen definitions never recomputed | Efficiency | Not measured | | | |
 | Two valid unequal payloads: both kept, unit machine-local, receipts pinned, unit-only reuse refused | Correctness | Not covered | | | |
 | Damaged or incomplete capabilities fail closed | Correctness | Not covered | | | |
-| Edits to a local Loaf reach consumers only after re-admission; workspace members need none | Correctness | Not covered | | | |
+| Edits to a local Loaf reach consumers only after re-admission; workspace members need none | Correctness | Not covered | Met: with and without `oven.lock`, an edit leaves the consumer on the admitted copy with no native work, also with the Loaf's directory moved away, until `oven update NAME`; a member's edit reaches the next build | #3530 | `test_local_edits.incn` (three tests) and `test_local_admission.incn::test_admission_through_the_lock` |
 | Rust body edit with equal interop facts re-checks no Incan caller | Efficiency | Not measured | | | |
 | Borrow-shape change re-checks every Incan caller and re-decides borrowing | Correctness | Not covered | | | |
 | Two-way Incan and Rust interop in one Loaf (RFC 097) builds with no cycle | Correctness | Not covered | | | |
@@ -1079,7 +1081,7 @@ Each direction has eight outstanding data-frame credits. Control messages have a
 | Message | Contract |
 | --- | --- |
 | `Hello` / `Welcome` | Negotiate profile and exact service/store identity before any work. |
-| `Submit` | Command kind, home/project view, input-selection descriptor, requested roots, run/test options, observation policy. No closures. |
+| `Submit` | Command kind, home/project view, input-selection descriptor, requested roots, run/test options, and observation policy. Once Rust preparation or its named witnesses require invocation values, the settlement requests bounded environment pages on the same connection. Source-only requests carry no values. The pages are transient, and the input epoch retains only the compiler-reported names and their value digests or unset state. |
 | `Accepted` | Request id, capture token, and interest token. Acceptance precedes capture and is not completion. |
 | `Captured` | Immutable input epoch and initial snapshot, after capture has succeeded. |
 | `Prepare` | Worker derives compiler-owned selectors/rank/demand descriptors for a stage. It does not run a second checker. |

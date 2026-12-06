@@ -16,8 +16,9 @@ from files import json_text, read_json
 from json_fields import required_text
 from home import unit_ledger
 from loaf_local_graph import unique
+from loaf_sources import unit_source_files
 from manifest_vocabulary import manifest_vocabulary
-from observation import Ledger, SETTLE_SECONDS, load_ledger, observe, trace
+from observation import Ledger, load_ledger, observe, trace
 from pub::incan_platform.trace import Operation
 from jec import begin, record as record_work
 from publication import place, publish
@@ -37,6 +38,7 @@ from source_identity import absent_inputs, entry_scope, source_inputs
 from standard_producers import stale_standard_refusal
 from unit_sources import SourceGraph, recorded_imports, source_graph
 from compiler_facts import admit_fact, fact_identity
+from compiler_observations import CompilerObservations
 from rust_target import compiler_version, deployment_target, inherited_deployment_selection
 from apple_sdk import selected_sdk
 from std.environ import get_or
@@ -158,6 +160,8 @@ pub model Key:
     pub replay: str = ""
     # Project-relative modules of an exact source-only program graph. This is request evidence outside its identity.
     pub source_modules: Option[list[str]] = None
+    # In a capture-producing activation, the Rust key can attest the actual inputs used for this result.
+    pub compiler_observations: Option[CompilerObservations] = None
 
     pub def replayed(self) -> str:
         """The identity of an outcome that renders source: the raw identity, or `digest` when they agree."""
@@ -194,7 +198,7 @@ pub def unit_key_and_reach(
 
 def source_ledger(unit: UnitDescription) -> Ledger:
     """Open retained observations and prefer the inputs already read and hashed for this activation."""
-    mut project = load_ledger(unit_ledger(unit.project_root, ledger_name(unit)), SETTLE_SECONDS)
+    mut project = load_ledger(unit_ledger(unit.project_root, ledger_name(unit)))
     project.readings = unit.source_readings
     return project
 
@@ -682,21 +686,9 @@ def assembled(compiler: str, described: str, sources: list[str], artifacts: list
 
 
 def unit_files(unit: UnitDescription, mut project: Ledger) -> Result[list[str], str]:
-    """
-    The source files and metadata inputs a unit's compilation reads; manifest facts already reach its invocation.
-
-    Modules resolve from the source root and from the entry's own directory, so an entry outside the source root (a
-    test beside `src`) brings its directory with it; an entry in the project root brings only its own siblings.
-    """
-    root = Path(unit.project_root)
-    mut paths = [unit.source]
-    paths = paths + project.sources(Path(unit.source_root), true)?
-    entry_directory = Path(unit.source).parent()
-    if not unit.source.startswith(unit.source_root + "/"):
-        paths = paths + project.sources(entry_directory, entry_directory.0 != unit.project_root)?
-    for extra in unit.contract_models + unit.c_headers:
-        paths.append(root.joinpath(extra).0)
-    return Ok(unique(paths))
+    """The source files and metadata inputs a unit's compilation reads, as a Loaf's admission names them too."""
+    declared = unit.contract_models + unit.c_headers
+    return unit_source_files(unit.source, unit.source_root, unit.project_root, declared, project)
 
 
 pub def fingerprint(inputs: list[str]) -> Result[str, str]:

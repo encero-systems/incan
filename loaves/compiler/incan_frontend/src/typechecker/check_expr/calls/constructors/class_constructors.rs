@@ -7,37 +7,6 @@ use super::{
 };
 
 impl TypeChecker {
-    /// Retain a checked newtype payload's nominal arguments, permitting only parameters owned by the active frame.
-    /// Concrete calls become closed carriers; a declaration's own parameter remains explicit for later specialization.
-    pub(super) fn retain_body_ir_newtype_payload(
-        &mut self,
-        name: &str,
-        declaration: &crate::symbols::NewtypeInfo,
-        value: &Spanned<Expr>,
-        bindings: &std::collections::HashMap<String, ResolvedType>,
-        span: Span,
-    ) {
-        let parameters = &declaration.type_params;
-        let mut bindings = bindings.clone();
-        if let Some(actual) = self.body_ir_checked_value_type(value.span) {
-            let expected = self.rust_inference_type(&declaration.underlying, parameters);
-            let actual = self.rust_inference_type(actual, &self.native_call_type_parameters());
-            self.infer_type_param_bindings(&expected, &actual, &mut bindings);
-        }
-        if parameters.is_empty()
-            || parameters.iter().any(|parameter| {
-                bindings
-                    .get(parameter)
-                    .is_none_or(|ty| !Self::is_settled_type_argument(ty) && self.active_type_param_name(ty).is_none())
-            })
-        {
-            return;
-        }
-        self.refuse_unsatisfied_nominal_type_arguments(name, &bindings, TypeArgumentOrigin::Inferred, span);
-        let carrier = self.constructor_result_type_with_bindings(name, &bindings);
-        self.type_info.calls.body_ir_constructor_types.insert(span, carrier);
-    }
-
     /// Retain an executable constructor binding without changing contextual types or legacy call facts.
     ///
     /// The constructor's original fields identify its own binders, whereas contextual checking can replace them
@@ -158,7 +127,7 @@ impl TypeChecker {
             };
 
             if let Some(identity) = field_info.identity.clone() {
-                self.type_info.record_resolved_identity(field_name.span, identity);
+                self.record_nominal_member_identity(type_name, field_name.span, identity);
             }
             self.record_body_ir_constructor_field_requirement(type_name, field_info, field_name.span);
 
@@ -170,7 +139,7 @@ impl TypeChecker {
 
             if provided.contains_key(&canonical_name) {
                 self.errors.push(errors::duplicate_field_in_call(
-                    type_name,
+                    self.diagnostic_nominal_name(type_name),
                     canonical_name.as_str(),
                     expr.span,
                 ));
@@ -200,8 +169,8 @@ impl TypeChecker {
             {
                 self.errors.push(errors::field_type_mismatch(
                     &field_name.node,
-                    &field_value_ty.to_string(),
-                    &value_ty.to_string(),
+                    &self.diagnostic_type(&field_value_ty),
+                    &self.diagnostic_type(&value_ty),
                     expr.span,
                 ));
             }
@@ -235,7 +204,7 @@ impl TypeChecker {
     ) -> crate::diagnostics::CompileError {
         if is_class {
             errors::private_class_constructor_field(
-                field_info.owner.as_deref().map_or(display_name, |owner| owner),
+                self.diagnostic_nominal_name(field_info.owner.as_deref().unwrap_or(display_name)),
                 &field_name.node,
                 field_name.span,
             )
@@ -296,6 +265,7 @@ impl TypeChecker {
             type_name,
             &type_bindings,
             TypeArgumentOrigin::Inferred,
+            &[],
             call_span,
         );
 

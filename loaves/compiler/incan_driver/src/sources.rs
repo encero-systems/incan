@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::diagnostics::CliDiagnosticFailure;
 use crate::error::{CliError, CliResult};
+use crate::unit::UnitLoaf;
 use incan_frontend::ast::Span;
 use incan_frontend::diagnostics;
 use sha2::{Digest, Sha256};
@@ -41,6 +42,72 @@ pub fn read_source_for_diagnostics(file_path: &str) -> Result<String, CliDiagnos
             diagnostics::DiagnosticPhase::Tooling,
         )
     })
+}
+
+/// Locate the source of a published module under its declared source root.
+pub(crate) fn package_source_path(root: &Path, module_path: &[String]) -> Option<PathBuf> {
+    if module_path == ["main"] && root.join("lib.incn").is_file() {
+        return root.join("lib.incn").canonicalize().ok();
+    }
+    let joined = module_path
+        .iter()
+        .fold(root.to_path_buf(), |path, segment| path.join(segment));
+    [
+        joined.with_extension("incn"),
+        joined.join("mod.incn"),
+        joined.join("__init__.incn"),
+    ]
+    .into_iter()
+    .find(|candidate| candidate.is_file())
+    .map(|path| path.canonicalize().unwrap_or(path))
+}
+
+/// Read a diagnostic excerpt's producer file from the workspace source root or selected standard installation.
+/// A producer-relative path is evidence of location only and cannot authorize reading an unrelated file.
+pub fn published_loaf_source(
+    loaf: &UnitLoaf,
+    version: &str,
+    module_path: &[String],
+    relative: &Path,
+) -> Option<String> {
+    if !relative
+        .components()
+        .all(|part| matches!(part, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    let (root, path) = if let Some(root) = &loaf.source_root {
+        let path = package_source_path(root, module_path)?;
+        (root.canonicalize().ok()?, path)
+    } else if loaf.standard {
+        let root = installed_standard_source_root(loaf, version)?.canonicalize().ok()?;
+        let path = root.join(relative).canonicalize().ok()?;
+        (root, path)
+    } else {
+        return None;
+    };
+    if !path.starts_with(root) || !path.ends_with(relative) {
+        return None;
+    }
+    read_source(path.to_str()?).ok()
+}
+
+/// Identify the standard Loaf's project directory by its manifest inside the generation that supplied its artifact.
+fn installed_standard_source_root(loaf: &UnitLoaf, version: &str) -> Option<PathBuf> {
+    let artifacts = loaf.dir.parent()?.parent()?;
+    if artifacts.file_name()? != "loaves" {
+        return None;
+    }
+    let stdlib = artifacts.parent()?.join("stdlib");
+    let mut matching = fs::read_dir(stdlib).ok()?.filter_map(|entry| {
+        let root = entry.ok()?.path();
+        let manifest = read_source(root.join("loaf.toml").to_str()?).ok()?;
+        let document = toml::from_str::<toml::Value>(&manifest).ok()?;
+        let project = document.get("project")?;
+        (project.get("name")?.as_str()? == loaf.name && project.get("version")?.as_str()? == version).then_some(root)
+    });
+    let root = matching.next()?;
+    matching.next().is_none().then_some(root)
 }
 
 /// Why an activation's `--captured-sources` option names no usable request directory.

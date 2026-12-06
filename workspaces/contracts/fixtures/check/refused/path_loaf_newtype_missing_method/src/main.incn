@@ -1,0 +1,9 @@
+# behavior: a newtype returned by a path Loaf refuses a method its declaration does not expose (#3840)
+# expect-diagnostic: INCAN-T0001
+
+from pub::labels import label
+
+
+def main() -> None:
+    println(label().text())
+    label().missing()

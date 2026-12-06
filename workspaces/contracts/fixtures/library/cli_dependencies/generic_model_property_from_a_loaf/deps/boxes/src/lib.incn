@@ -1,0 +1,6 @@
+pub model Box[T]:
+    pub item: T
+
+    pub property value -> T:
+        """Return the stored item using the receiver's type parameter."""
+        return self.item

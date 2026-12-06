@@ -1,0 +1,7 @@
+# behavior: An abstract trait method refuses an unknown trait in its generic signature (#3866)
+# expect-diagnostic: INCAN-T0001
+
+import std.derives.comparison as comparison
+
+pub trait Holder:
+    def item[T with comparison.DefinitelyMissing](self, value: T) -> None

@@ -5,11 +5,12 @@ use incan_lang::numeric_values::common_lossless_integer_type;
 
 use super::args::fixed_elements;
 use super::primitives::{
-    collection_equality_borrows, collection_helper_for_binop, is_string_like, lower_binary_op, string_helper_for_binop,
+    collection_comparison_borrows, collection_helper_for_binop, is_string_like, lower_binary_op,
+    string_helper_for_binop,
 };
 use super::{
-    AbiV0RuntimeRequirement, BodyBuilder, CollectionTypeId, HirSourceSpan, IncanPrimitiveType, IncanType,
-    ResolvedOperatorKind, SemanticSourceTargetKind, ast, bir, hir_span, numeric_destinations,
+    AbiV0RuntimeRequirement, BodyBuilder, CollectionTypeId, CompoundIndexRead, HirSourceSpan, IncanPrimitiveType,
+    IncanType, ResolvedOperatorKind, SemanticSourceTargetKind, ast, bir, hir_span, numeric_destinations,
 };
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
@@ -196,18 +197,18 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 self.lower_expr_to_operand(lhs, scope, out),
                 self.lower_binary_operand(rhs, scope, out),
             )
-        } else if collection_equality_borrows(op, &lhs_ty, &rhs_ty) {
+        } else if collection_comparison_borrows(op, &lhs_ty, &rhs_ty) {
             (
-                self.lower_collection_equality_operand(lhs, scope, out),
-                self.lower_collection_equality_operand(rhs, scope, out),
+                self.lower_collection_comparison_operand(lhs, scope, out),
+                self.lower_collection_comparison_operand(rhs, scope, out),
             )
         } else if is_string_like(&lhs_ty)
             && is_string_like(&rhs_ty)
             && matches!(string_helper_for_binop(op), Some(helper) if !matches!(helper, bir::HelperOp::StrConcat))
         {
             (
-                self.lower_text_comparison_operand(lhs, scope, out),
-                self.lower_text_comparison_operand(rhs, scope, out),
+                self.lower_text_comparison_operand(lhs, matches!(rhs.node, ast::Expr::Literal(_)), scope, out),
+                self.lower_text_comparison_operand(rhs, true, scope, out),
             )
         } else {
             (
@@ -229,19 +230,23 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         )
     }
 
-    /// Borrow local text for a non-consuming comparison while capturing global and projected values before later
-    /// effects. The read still decrements its ordinary countdown, but cannot mark the compared owner as transferred
-    /// along a short-circuit branch that falls through to another comparison.
+    /// Borrow local text and a static read with no later effect between the read and comparison. Other projected
+    /// values keep their evaluation-point snapshot. The comparison never transfers the compared owner.
     fn lower_text_comparison_operand(
         &mut self,
         expression: &ast::Spanned<ast::Expr>,
+        keep_static_place: bool,
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
         let mut value = self.lower_expr_to_operand(expression, scope, out);
         if let bir::Operand::Place(read) = &mut value
-            && read.place.global().is_none()
-            && read.place.projection.is_empty()
+            && (read.place.global().is_none() && read.place.projection.is_empty()
+                || keep_static_place
+                    && read
+                        .place
+                        .global()
+                        .is_some_and(|global| global.identity.kind == SemanticSourceTargetKind::Static))
         {
             self.retain_argument_borrow(read, false);
             return value;
@@ -253,7 +258,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     ///
     /// Both bare and projected comparisons count as source reads, so a subsequent final owner use can move.
     /// The comparison itself stays shared and cannot move a field out of its owner.
-    fn lower_collection_equality_operand(
+    fn lower_collection_comparison_operand(
         &mut self,
         expr: &ast::Spanned<ast::Expr>,
         scope: bir::ScopeId,
@@ -358,27 +363,51 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     ) -> bir::Operand {
         // Source evaluation observes the receiver before the arguments, exactly as for a written method call.
         let receiver_place = self.lower_expr_to_place(receiver, scope, out);
-        let mut elements = vec![bir::ArgumentElement::One(bir::Operand::place(
-            receiver_place,
-            bir::OwnershipFact::Borrow,
-            false,
-        ))];
+        let receiver = bir::Operand::place(receiver_place, bir::OwnershipFact::Borrow, false);
+        let mut elements = Vec::with_capacity(arguments.len() + 1);
+        elements.push(bir::ArgumentElement::One(receiver));
         for (index, argument) in arguments.iter().enumerate() {
-            let by_value = self
-                .type_info
-                .body_ir_newtypes
-                .callable_params(operator_span, self.type_info)
-                .or_else(|| self.type_info.body_ir_call_site_callable_params(operator_span))
-                .and_then(|parameters| parameters.get(index))
-                .is_some_and(|parameter| !parameter.is_mut);
-            let mut operand = self.lower_expr_to_operand(argument, scope, out);
-            if by_value {
-                operand = self.owned_parameter_operand(argument, operand);
-                operand = self.retain_evaluated_value_read(argument, operand, scope, out);
-            }
+            let operand = self.lower_operator_argument(argument, operator_span, index, scope, out);
             elements.push(bir::ArgumentElement::One(operand));
         }
-        let target = self.checked_operator_target(method, arguments.len(), operator_span);
+        self.emit_operator_dispatch(method, elements, result_ty, operator_span, scope, out)
+    }
+
+    /// Evaluate a positional operator argument using the ownership of the checked method's parameter slot.
+    pub(super) fn lower_operator_argument(
+        &mut self,
+        argument: &ast::Spanned<ast::Expr>,
+        operator_span: ast::Span,
+        index: usize,
+        scope: bir::ScopeId,
+        out: &mut Vec<bir::Statement>,
+    ) -> bir::Operand {
+        let by_value = self
+            .type_info
+            .body_ir_newtypes
+            .callable_params(operator_span, self.type_info)
+            .or_else(|| self.type_info.body_ir_call_site_callable_params(operator_span))
+            .and_then(|parameters| parameters.get(index))
+            .is_some_and(|parameter| !parameter.is_mut);
+        let operand = self.lower_expr_to_operand(argument, scope, out);
+        if by_value {
+            let operand = self.owned_parameter_operand(argument, operand);
+            return self.retain_evaluated_value_read(argument, operand, scope, out);
+        }
+        operand
+    }
+
+    /// Emit the selected operator call with its already evaluated receiver and arguments, in positional order.
+    pub(super) fn emit_operator_dispatch(
+        &mut self,
+        method: &str,
+        elements: Vec<bir::ArgumentElement>,
+        result_ty: IncanType,
+        operator_span: ast::Span,
+        scope: bir::ScopeId,
+        out: &mut Vec<bir::Statement>,
+    ) -> bir::Operand {
+        let target = self.checked_operator_target(method, elements.len() - 1, operator_span);
         self.push_call_temp(
             bir::Callee::Method(target),
             elements,
@@ -511,6 +540,10 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 Some(self.lower_operator_dispatch(&method, operand, &[], ty, expr.span, scope, out))
             }
             (ast::Expr::Index(base, index), ResolvedOperatorKind::Index) => {
+                if let Some(CompoundIndexRead::Hook(receiver, index)) = self.take_compound_index_read(expr.span) {
+                    let elements = vec![bir::ArgumentElement::One(receiver), bir::ArgumentElement::One(index)];
+                    return Some(self.emit_operator_dispatch(&method, elements, ty, expr.span, scope, out));
+                }
                 Some(self.lower_operator_dispatch(&method, base, &[&**index], ty, expr.span, scope, out))
             }
             (ast::Expr::Slice(base, slice), ResolvedOperatorKind::Slice) => {

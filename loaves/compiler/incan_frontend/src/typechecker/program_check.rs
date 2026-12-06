@@ -1,5 +1,7 @@
 //! The program check pipeline from declaration collection to the finished result.
 
+use std::collections::{HashMap, HashSet};
+
 use super::{
     CheckWork, CompileError, Declaration, ErrorKind, Program, Span, Spanned, SurfaceContext, TypeCheckInfo,
     TypeChecker, VisibilityPoint, declaration_name, is_public_decl, native_newtype_facts,
@@ -13,10 +15,30 @@ impl TypeChecker {
     /// Anything still unresolved after a no-progress pass is collected once so the normal unknown-target diagnostics
     /// remain authoritative (and the declaration validator can additionally report cycles).
     pub(super) fn collect_declarations_for_check(&mut self, declarations: &[Spanned<Declaration>]) {
+        let mut classes = None;
+        let mut collected_forward = HashSet::new();
         for decl in declarations {
-            if !matches!(decl.node, Declaration::Alias(_) | Declaration::Partial(_)) {
-                self.collect_declaration(decl);
+            if matches!(decl.node, Declaration::Alias(_) | Declaration::Partial(_))
+                || collected_forward.contains(&decl.span)
+            {
+                continue;
             }
+            if let Declaration::Class(class) = &decl.node
+                && let Some(parent) = class.extends.as_deref()
+                && self.lookup_type_info(parent).is_none()
+            {
+                let classes = classes.get_or_insert_with(|| {
+                    declarations
+                        .iter()
+                        .filter_map(|decl| match &decl.node {
+                            Declaration::Class(class) => Some((class.name.as_str(), decl)),
+                            _ => None,
+                        })
+                        .collect()
+                });
+                self.collect_forward_class_parents(decl, parent, classes, &mut collected_forward);
+            }
+            self.collect_declaration(decl);
         }
 
         let mut pending = declarations
@@ -46,6 +68,35 @@ impl TypeChecker {
                 break;
             }
             pending = deferred;
+        }
+    }
+
+    /// Collect unvisited local bases from oldest to nearest before collecting their derived class. A cycle provides
+    /// no usable layout here and remains subject to ordinary declaration checking.
+    fn collect_forward_class_parents<'source>(
+        &mut self,
+        child: &Spanned<Declaration>,
+        mut parent: &'source str,
+        classes: &HashMap<&str, &'source Spanned<Declaration>>,
+        collected: &mut HashSet<Span>,
+    ) {
+        let mut chain = Vec::new();
+        let mut seen = HashSet::from([child.span]);
+        while let Some(decl) = classes.get(parent) {
+            if !seen.insert(decl.span) {
+                return;
+            }
+            if self.lookup_type_info(parent).is_some() {
+                break;
+            }
+            chain.push(*decl);
+            let Declaration::Class(class) = &decl.node else { break };
+            let Some(base) = class.extends.as_deref() else { break };
+            parent = base;
+        }
+        for decl in chain.into_iter().rev() {
+            self.collect_declaration(decl);
+            collected.insert(decl.span);
         }
     }
 
@@ -223,6 +274,8 @@ impl TypeChecker {
         self.checking_nominal_scope.get_mut().take();
         self.validate_source_type_names = false;
         self.unknown_source_type_names_emitted.clear();
+        self.checked_declaration_type_param_bounds.clear();
+        self.callable_signature_bounds.clear();
         self.source_type_declaration_names = Self::collect_source_type_declaration_names(&program.declarations);
         self.source_type_alias_names = Self::collect_source_type_alias_names(&program.declarations);
         self.const_decls.clear();
@@ -461,7 +514,10 @@ impl TypeChecker {
                     )
                 {
                     self.errors.push(CompileError::type_error(
-                        format!("compiled nominal `{name}` has no unique admitted declaring artifact"),
+                        format!(
+                            "compiled nominal `{}` has no unique admitted declaring artifact",
+                            self.diagnostic_nominal_name(name)
+                        ),
                         Span::default(),
                     ));
                 }
@@ -473,6 +529,7 @@ impl TypeChecker {
             self.errors
                 .push(CompileError::type_error(error.to_string(), Span::default()));
         }
+        self.refuse_untyped_values();
         // Split fatal errors from non-fatal diagnostics.
         let all = std::mem::take(&mut self.errors);
         let (fatal, non_fatal): (Vec<_>, Vec<_>) = all

@@ -1,0 +1,52 @@
+# behavior: A compiled ancestor's inherited methods and getter call private helpers and dispatch on the child's receiver (#4021)
+# expect-stdout:
+#   17
+#   18
+#   18
+#   18
+#   20
+#   11
+#   12
+#   11
+#   12
+#   17
+#   18
+#   18
+
+from pub::parents import Middle, Parent, Score
+
+class Plain extends Parent:
+    pub tag: int
+
+class Child extends Parent with Score:
+    pub tag: int
+
+    pub def hook(self) -> int:
+        return self.value + self.tag
+
+class Leaf extends Middle:
+    pub extra: int
+
+    pub def hook(self) -> int:
+        return self.value + self.tag + self.extra
+
+
+def score[T with Score](value: T) -> int:
+    return value.score()
+
+
+def main() -> None:
+    println(Parent(value=7).read())
+    child = Child(value=7, tag=1)
+    println(child.reported)
+    println(child.read())
+    println(Middle(value=7, tag=1).read())
+    println(Leaf(value=7, tag=1, extra=2).read())
+    println(child.with_offset(3))
+    println(child.with_offset("four"))
+    middle = Middle(value=7, tag=1)
+    println(middle.with_offset(3))
+    println(middle.with_offset("four"))
+    println(Plain(value=7, tag=1).read())
+    println(score(child))
+    println(score(middle))

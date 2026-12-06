@@ -1,0 +1,19 @@
+# behavior: associated calls select the bounded instantiation in both consumer and published generic bodies (#3844)
+# expect-stdout:
+#   1
+#   2
+
+"""Select two adoptions of the same trait."""
+
+from pub::tags import Boxed, Tag, make_text
+
+
+def make_of[T with Tag[int]]() -> T:
+    """Make a value using the checked integer adoption."""
+    return T.make()
+
+
+def main() -> None:
+    """Observe the two different makers."""
+    println(make_of[Boxed]().n)
+    println(make_text[Boxed]().n)

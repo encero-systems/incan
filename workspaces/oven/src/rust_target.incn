@@ -5,9 +5,8 @@ from rust::std::process import Command
 from rust::std::string import String as RustString
 from std.fs import Path
 from std.json import JsonValue
-from observation import observe
 from retained_reading_records import ReadingKind
-from retained_readings import recall, retain
+from retained_readings import file_reading
 from rust_activation import CfgSnapshot, TargetConfiguration
 from target_selection import build_host, cross_target, toolchain_host
 
@@ -79,13 +78,14 @@ def probed(rustc: str, arguments: list[str], settings: list[tuple[str, str]] = [
     its environment names those `settings`; rustc runs with them, and they are part of the retained question.
     """
     program = Path(rustc)
-    observed = observe(program)?
     selection = " ".join(arguments + deployment_configuration(settings))
-    if let Some(value) = recall(program, selection, observed.stamp, ReadingKind.RustProbe):
+    mut receipt = file_reading(program, selection, ReadingKind.RustProbe)?
+    if let Some(value) = receipt.recalled():
         if let Some(printed) = value.as_str():
             return Ok(printed)
+    receipt.before_read()
     printed = run_text(rustc, arguments, settings)?
-    retain(program, selection, observed, JsonValue.string(printed), ReadingKind.RustProbe)
+    receipt.retain(JsonValue.string(printed))
     return Ok(printed)
 
 

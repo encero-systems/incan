@@ -1,0 +1,17 @@
+# behavior: a dictionary literal evaluates its first key and stops at its diverging value (#3987)
+# expect-stdout:
+#   first
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+def note(label: str) -> int:
+    """Print the argument label and return a value for its slot."""
+    println(label)
+    return 7
+
+def main() -> None:
+    """Exit before evaluating the second entry."""
+    value = {note("first"): exit(3), note("last"): 9}
+    println(value)

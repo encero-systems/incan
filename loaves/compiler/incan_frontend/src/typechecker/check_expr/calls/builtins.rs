@@ -1,9 +1,9 @@
 //! Builtin, surface-function, and stdlib-module call dispatch.
 
 use super::TypeChecker;
-use crate::ast::{CallArg, Expr, ParamKind, Span, Spanned, Type};
+use crate::ast::{CallArg, Expr, Span, Spanned, Type};
 use crate::diagnostics::errors::{self, HashedCollectionRole};
-use crate::symbols::{CallableParam, FunctionInfo, ResolvedType};
+use crate::symbols::{CallableParam, ResolvedType};
 use crate::typechecker::derive_requirements::DeriveSupport;
 use crate::typechecker::helpers::{collection_type_id, dict_ty, is_frozen_str, list_ty, option_ty, result_ty, set_ty};
 use incan_lang::lang::builtins::{self as core_builtins, BuiltinFnId};
@@ -70,52 +70,6 @@ impl TypeChecker {
             .unwrap_or(ResolvedType::Unknown)
     }
 
-    /// Validate call arity for a stdlib module helper.
-    fn validate_stdlib_module_call_arity(
-        &mut self,
-        callable: &str,
-        params: &[CallableParam],
-        args: &[CallArg],
-        span: Span,
-    ) -> bool {
-        let normal_params = params
-            .iter()
-            .filter(|param| param.kind == ParamKind::Normal)
-            .collect::<Vec<_>>();
-        let required = normal_params.iter().filter(|param| !param.has_default).count();
-        let max = normal_params.len();
-        let accepts_extra_args = params
-            .iter()
-            .any(|param| matches!(param.kind, ParamKind::RestPositional | ParamKind::RestKeyword));
-        let supplied = args.len();
-
-        if supplied < required || (!accepts_extra_args && supplied > max) {
-            self.errors.push(errors::builtin_arity(callable, max, supplied, span));
-            return false;
-        }
-        true
-    }
-
-    /// Type-check a stdlib module function call with an explicit arity gate.
-    ///
-    /// This always delegates to [`Self::validate_function_call`] so type-related diagnostics are still emitted, but if
-    /// arity validation fails the returned type is forced to [`ResolvedType::Unknown`] to avoid propagating a
-    /// misleading inferred result.
-    pub(in crate::typechecker::check_expr) fn validate_stdlib_module_function_call(
-        &mut self,
-        callable: &str,
-        info: &FunctionInfo,
-        explicit_type_args: &[Spanned<Type>],
-        args: &[CallArg],
-        call_span: Span,
-        expected_return_ty: Option<&ResolvedType>,
-    ) -> ResolvedType {
-        let arity_ok = self.validate_stdlib_module_call_arity(callable, &info.params, args, call_span);
-        let resolved =
-            self.validate_function_call(callable, info, explicit_type_args, args, call_span, expected_return_ty);
-        if arity_ok { resolved } else { ResolvedType::Unknown }
-    }
-
     /// Return the union a `Some(payload)` checked against `Option[expected_inner]` injects its payload into.
     ///
     /// The destination's inner type, with source aliases expanded, must be an anonymous union that admits the
@@ -179,13 +133,19 @@ impl TypeChecker {
     ///
     /// This is deliberately stricter than ordinary compatibility: an empty `Set()` or `Dict()` can adopt a
     /// destination's arguments only when the canonical collection identity and arity already agree. Other calls retain
-    /// their existing argument-derived inference so a contextual type never reclassifies the constructor.
+    /// their existing argument-derived inference so a contextual type never reclassifies the constructor. A borrowed
+    /// destination is matched by its referent, as for a collection literal: the call builds the referent and the use
+    /// site takes the borrow.
     fn matching_collection_constructor_args(
         expected_return_ty: Option<&ResolvedType>,
         collection: CollectionTypeId,
         arity: usize,
     ) -> Option<&[ResolvedType]> {
-        let Some(ResolvedType::Generic(name, type_args)) = expected_return_ty else {
+        let referent = match expected_return_ty {
+            Some(ResolvedType::Ref(inner) | ResolvedType::RefMut(inner)) => Some(inner.as_ref()),
+            other => other,
+        };
+        let Some(ResolvedType::Generic(name, type_args)) = referent else {
             return None;
         };
         (collection_type_id(name) == Some(collection) && type_args.len() == arity).then_some(type_args)
@@ -529,7 +489,7 @@ impl TypeChecker {
         ) {
             self.errors.push(errors::type_mismatch(
                 "value with a length",
-                &arg_ty.to_string(),
+                &self.diagnostic_type(&arg_ty),
                 arg_expr.span,
             ));
         }
@@ -546,8 +506,11 @@ impl TypeChecker {
         let inner = Self::builtin_ordering_list_element(&arg_ty);
 
         if matches!(inner, ResolvedType::Unknown) {
-            self.errors
-                .push(errors::builtin_expects_list(name, &arg_ty.to_string(), call_span));
+            self.errors.push(errors::builtin_expects_list(
+                name,
+                &self.diagnostic_type(&arg_ty),
+                call_span,
+            ));
             return ResolvedType::Unknown;
         }
 
@@ -561,7 +524,7 @@ impl TypeChecker {
             other => {
                 self.errors.push(errors::builtin_list_element_type_not_supported(
                     name,
-                    &other.to_string(),
+                    &self.diagnostic_type(&other),
                     call_span,
                 ));
                 ResolvedType::Unknown
@@ -623,8 +586,10 @@ impl TypeChecker {
         );
 
         if !ok {
-            self.errors
-                .push(errors::builtin_bool_type_not_supported(&arg_ty.to_string(), call_span));
+            self.errors.push(errors::builtin_bool_type_not_supported(
+                &self.diagnostic_type(&arg_ty),
+                call_span,
+            ));
         }
         ResolvedType::Bool
     }
@@ -681,7 +646,7 @@ impl TypeChecker {
             } else {
                 self.errors.push(errors::builtin_zip_argument_not_supported(
                     index + 1,
-                    &arg_type.to_string(),
+                    &self.diagnostic_type(arg_type),
                     Self::call_arg_expr(&args[index]).span,
                 ));
                 item_types.push(ResolvedType::Unknown);
@@ -702,8 +667,11 @@ impl TypeChecker {
         let inner = Self::builtin_ordering_list_element(&arg_ty);
 
         if matches!(inner, ResolvedType::Unknown) {
-            self.errors
-                .push(errors::builtin_expects_list(name, &arg_ty.to_string(), call_span));
+            self.errors.push(errors::builtin_expects_list(
+                name,
+                &self.diagnostic_type(&arg_ty),
+                call_span,
+            ));
             return ResolvedType::Unknown;
         }
 
@@ -722,7 +690,7 @@ impl TypeChecker {
         if self.generic_placeholder_name(&inner).is_some() {
             self.errors.push(errors::builtin_list_element_type_not_supported(
                 name,
-                &inner.to_string(),
+                &self.diagnostic_type(&inner),
                 call_span,
             ));
             return ResolvedType::Unknown;
@@ -733,8 +701,8 @@ impl TypeChecker {
         };
         let holder_is_declared = self.is_user_operator_receiver(&holder);
         self.errors.push(errors::sorted_element_not_ordered(
-            &inner.to_string(),
-            &holder.to_string(),
+            &self.diagnostic_type(&inner),
+            &self.diagnostic_type(&holder),
             holder_is_declared,
             call_span,
         ));
@@ -757,8 +725,8 @@ impl TypeChecker {
         }
         if let Some(holder) = self.value_type_without_serialize_form(&arg_ty) {
             self.errors.push(errors::json_stringify_value_lacks_serialize(
-                &arg_ty.to_string(),
-                &holder,
+                &self.diagnostic_type(&arg_ty),
+                self.diagnostic_nominal_name(&holder),
                 arg_expr.span,
             ));
         }
@@ -865,7 +833,7 @@ impl TypeChecker {
                 other => {
                     self.errors.push(errors::type_mismatch(
                         &format!("{}[K, V]", collections::as_str(cid)),
-                        &other.to_string(),
+                        &self.diagnostic_type(other),
                         arg_expr.span,
                     ));
                     return ResolvedType::Unknown;
@@ -901,8 +869,11 @@ impl TypeChecker {
                 _ => self.list_constructor_item_type(&arg_ty),
             };
             let Some(elem_ty) = item_ty else {
-                self.errors
-                    .push(errors::builtin_expects_iterable(name, &arg_ty.to_string(), call_span));
+                self.errors.push(errors::builtin_expects_iterable(
+                    name,
+                    &self.diagnostic_type(&arg_ty),
+                    call_span,
+                ));
                 return ResolvedType::Unknown;
             };
             elem_ty
@@ -954,5 +925,64 @@ impl TypeChecker {
         };
         self.type_info.record_resolved_collection_constructor(call_span, cid);
         set_ty(elem_ty)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TypeChecker;
+    use crate::symbols::ResolvedType;
+    use crate::typechecker::helpers::{dict_ty, list_ty, set_ty};
+
+    /// A function that counts the items it takes as `parameter`, and a `main` that passes it `constructor`.
+    fn counting(parameter: &str, constructor: &str) -> String {
+        format!(
+            "def count(items: {parameter}) -> int:\n    return len(items)\n\n\ndef main() -> None:\n    \
+             println(count({constructor}))\n"
+        )
+    }
+
+    /// The type the checker publishes for the last `constructor` call of `source`, which it must accept.
+    fn published_type(source: &str, constructor: &str) -> Result<Option<ResolvedType>, Box<dyn std::error::Error>> {
+        let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+        let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+        let mut checker = TypeChecker::new();
+        checker
+            .check_test_program(&program)
+            .map_err(|errors| format!("{errors:?}"))?;
+        let start = source
+            .rfind(constructor)
+            .ok_or_else(|| format!("the source has no `{constructor}` call"))?;
+        let published = &checker.type_info.expressions.expr_types;
+        Ok(published
+            .iter()
+            .find(|(span, _)| span.start == start && span.end == start + constructor.len())
+            .map(|(_, ty)| ty.clone()))
+    }
+
+    /// An empty constructor passed to a borrowed parameter takes its type arguments from the referent, as for an
+    /// owned parameter.
+    #[test]
+    fn an_empty_constructor_passed_to_a_borrowed_parameter_takes_the_referent_s_type_arguments()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cases = [
+            ("set()", "set[str]", set_ty(ResolvedType::Str)),
+            ("list()", "list[str]", list_ty(ResolvedType::Str)),
+            (
+                "dict()",
+                "dict[str, int]",
+                dict_ty(ResolvedType::Str, ResolvedType::Int),
+            ),
+        ];
+        for (constructor, owned, expected) in cases {
+            for parameter in [owned.to_string(), format!("Borrowed[{owned}]")] {
+                assert_eq!(
+                    published_type(&counting(&parameter, constructor), constructor)?,
+                    Some(expected.clone()),
+                    "`{constructor}` passed as `{parameter}`"
+                );
+            }
+        }
+        Ok(())
     }
 }

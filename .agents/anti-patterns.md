@@ -17,28 +17,28 @@ Every anti-pattern the repository's own rules name, with the rule's source, one 
 | RS3 | `panic!` control flow (tests and production) | 284 | 0 | 7 |
 | RS4 | Wildcard `use …::*;` | 644 | 0 | 0 |
 | RS5 | `&String`, `&Vec<T>`, `&Box<T>` parameters | 6 | 0 | 80 |
-| RS6 | Numeric `as` casts | 290 | 0 | 9 |
+| RS6 | Numeric `as` casts | 290 | 0 | 10 |
 | RS7 | `pub fn … -> Result<_, String>` | 32 | 0 | 399 |
 | RS8 | `Rc<RefCell<_>>` | 0 | 0 | 0 |
 | RS9 | `macro_rules!` outside `incan_derive` | 22 | 0 | 36 |
 | RS10 | `collect::<Vec<_>>()` only to iterate again | 0 | 0 | 0 |
 | RS11 | Builtin trait names as string literals in compiler layers | 3 | 0 | 2 |
 | RS12 | `Err(_) =>` arms that drop the error (Rust) | 47 | 0 | 63 |
-| RS13 | `map_err(\|e\| e.to_string())` that drops the operation | 106 | 0 | 127 |
+| RS13 | `map_err(\|e\| e.to_string())` that drops the operation | 106 | 0 | 131 |
 | IN1 | Inline `.map_err((error) => error.message())` plumbing | 2589 | 0 | 4 |
-| IN2 | String-literal `match` arms where an `Enum(str)` belongs | 172 | 0 | 169 |
+| IN2 | String-literal `match` arms where an `Enum(str)` belongs | 172 | 0 | 186 |
 | IN3 | Repeated `kind == "a" or kind == "b"` chains | 46 | 0 | 37 |
 | IN4 | Imports after the first declaration | 1 | 0 | 0 |
-| IN5 | Incan lines over 120 characters | 1252 | 1883 | 1883 |
+| IN5 | Incan lines over 120 characters | 1252 | 1869 | 1869 |
 | IN6 | `Err(e) => return Err(e)` where `?` reads directly | 32 | 0 | 0 |
 | IN7 | `str("literal")` wrappers | 8 | 0 | 0 |
 | IN8 | `== true` / `== false` comparisons | 0 | 0 | 0 |
 | IN9 | Ceremony helpers `empty_*` / `clone_*` | 26 | 0 | 6 |
-| IN10 | `Err(_) =>` arms that drop the error (Incan) | 407 | 0 | 319 |
+| IN10 | `Err(_) =>` arms that drop the error (Incan) | 407 | 0 | 340 |
 | IN11 | Stale Python script names in Incan programs | 13 | 0 | 1 |
 | IN12 | Declarations without a docstring | 529 | 0 | 0 |
 | IN13 | Helpers nested inside function bodies | 0 | 0 | 0 |
-| IN14 | Positional magic numbers (`parts[3]`) | 257 | 0 | 80 |
+| IN14 | Positional magic numbers (`parts[3]`) | 257 | 0 | 82 |
 | IN15 | The toolchain version spelled again where its constant exists | 11 | 0 | 6 |
 | IN16 | Failure messages that name no subject | 341 | 0 | 41 |
 | IN17 | Rust `&` borrows spelled in Incan code | 2337 | 0 | 104 |
@@ -90,7 +90,7 @@ Every remaining hit was reviewed. IN5 is the one rule with real hits; #3575 trac
 
 - Source: `AGENTS.md`, "Rust Anti-Patterns to Avoid".
 - Search: `rg -n -P '^\s*[^/\s].*\bas (u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize|f32|f64)\b' -g '*.rs' -g '!**/fixtures/**'`
-- Review: all 9. Real: none. Not real: conversions that cannot lose a value or that define the conversion: `int` to `float` in the primitives `num.rs` and `incan_native_runtime/src/numerics.rs`, the `f64` to `f32` narrowing that the Crumb `f32` encoding defines (`semantic_row_set.rs`, `semantic_row_write.rs` twice), the saturating float-to-integer conversions in `numerics.rs` (2), and two `#[repr(u32)]` discriminants in `loaves/toolchain/incan-lsp/src/semantic_tokens.rs`. Every other cast is a checked conversion or a typed index.
+- Review: all 10. Real: none. Not real: conversions that cannot lose a value or that define the conversion: `int` to `float` in the primitives `num.rs` and `incan_native_runtime/src/numerics.rs`, the `f64` to `f32` narrowing that the Crumb `f32` encoding defines (`semantic_row_set.rs`, `semantic_row_write.rs` twice), the saturating float-to-integer conversions in `numerics.rs` (2), the top 63 bits of a hash taken into an `i64` in `incan_lowering/src/callable_values.rs`, and two `#[repr(u32)]` discriminants in `loaves/toolchain/incan-lsp/src/semantic_tokens.rs`. Every other cast is a checked conversion or a typed index.
 - Fix: Judgment per site: a checked conversion or a typed index. A checked conversion changes behavior only on overflow, from wrapping to an error.
 
 ### RS7 `Result<_, String>` in public functions
@@ -136,7 +136,7 @@ Every remaining hit was reviewed. IN5 is the one rule with real hits; #3575 trac
 
 - Source: `readable-maintainable-rust.md`, "Clear error handling" and "Error taxonomy".
 - Search: `rg -n -P 'map_err\(\|\w*\|\s*\w+\.to_string\(\)\)' -g '*.rs' -g '!**/fixtures/**'`
-- Review: all 127. Real: none; filesystem and I/O failures name their operation and path, in Lowering through its `file_access` module. Not real: typed project errors whose text already names the failure (`LibraryManifestError`, `LoafIndexError`, `DigestError`, receipt and driver errors among them), static refusal strings, test helpers whose boxed error carries its message, the primitives `file.rs` and `mapping.rs` host boundary, where `std.fs` adds the operation and path itself, and 4 native runtime builtins whose contract promises the native error's display text.
+- Review: all 131. Real: none; filesystem and I/O failures name their operation and path, in Lowering through its `file_access` module. Not real: typed project errors whose text already names the failure (`LibraryManifestError`, `LoafIndexError`, `GraphArtifactError`, `DigestError`, receipt and driver errors among them), static refusal strings, test helpers whose boxed error carries its message, the primitives `file.rs` and `mapping.rs` host boundary, where `std.fs` adds the operation and path itself, and 4 native runtime builtins whose contract promises the native error's display text.
 - Fix: Mechanical per site: name the operation and the path. Changes only error text.
 - `std::io::Error` text carries no path, so each hit loses the file and the operation.
 
@@ -154,7 +154,7 @@ Every remaining hit was reviewed. IN5 is the one rule with real hits; #3575 trac
 
 - Source: `readable-maintainable-rust.md`, "Stringly-typed APIs"; `.agents/skills/review-incan-source-quality/SKILL.md` ("stringly or byte-twiddling logic without named intent"); repository rule: closed sets are `Enum(str)`.
 - Search: `rg -n -P '^\s+"[^"]*"(\s*\|\s*"[^"]*")*\s*=>' -g '*.incn' -g '!**/fixtures/**'`
-- Review: all 169. Real: none; internal closed sets are `Enum(str)` and the `""` sentinels are `Option`s. Not real: arms that parse external text at a boundary (datetime format and `strptime` directives, hex digits, wire kinds into enums, semver prefixes, TOML keys), generated Rust source inside a string, and test data keyed by text.
+- Review: all 186. Real: none; internal closed sets are `Enum(str)` and the `""` sentinels are `Option`s. Not real: arms that parse external text at a boundary (datetime format and `strptime` directives, hex digits, wire kinds into enums, among them the node kinds, submodes and clause kinds the checked vocabulary reader takes from the compiler's checked records, semver prefixes, TOML keys), generated Rust source inside a string, and test data keyed by text.
 - Fix: Judgment per site: an `Enum(str)` or an `Option`. No behavior change.
 
 ### IN3 Repeated kind checks
@@ -175,7 +175,7 @@ Every remaining hit was reviewed. IN5 is the one rule with real hits; #3575 trac
 
 - Source: `readable-incan.md`, "Lines and names".
 - Search: `rg -n '^.{121,}' -g '*.incn' -g '!**/fixtures/**'`
-- Real: all 1,883. #3575 tracks wrapping them, with the Rust lines over 120 that rustfmt leaves.
+- Real: all 1,869. #3575 tracks wrapping them, with the Rust lines over 120 that rustfmt leaves.
 
 ### IN6 Rewrapping an error that `?` would propagate
 
@@ -207,7 +207,7 @@ Every remaining hit was reviewed. IN5 is the one rule with real hits; #3575 trac
 
 - Source: `.agents/skills/review-incan-source-quality/SKILL.md` ("safety over silence"); `readable-maintainable-rust.md`, "Clear error handling".
 - Search: `rg -n 'Err\(_\)\s*=>' -g '*.incn' -g '!**/fixtures/**'`
-- Review: all 319. Real: none. Not real: tests that assert a rejection or count until one, UTF-8 decode errors that only locate a byte while the caller names the subject, integer parse fallbacks, errors that carry nothing (a missing key, an unknown id, a poisoned lock that the next read or write reports), the COMIC text reader's typed refusals, manifest reads that intake already validated, shape probes whose next step reports, versioned or legacy read fallbacks, protocol and security replies, and deliberate recoveries (cache, view and receipt misses that redo the work, documented lossy reads), each with a comment that says why.
+- Review: all 340. Real: none. Not real: tests that assert a rejection or count until one, UTF-8 decode errors that only locate a byte while the caller names the subject, integer parse fallbacks, errors that carry nothing (a missing key, an unknown id, a poisoned lock that the next read or write reports), the COMIC text reader's typed refusals, manifest reads that intake already validated, shape probes whose next step reports, versioned or legacy read fallbacks, protocol and security replies, and deliberate recoveries (cache, view and receipt misses that redo the work, documented lossy reads), each with a comment that says why. Also not real: path-dependency and workspace walks that leave an unreadable manifest or an unresolved path to the lock or the graph that names why, unit descriptions an earlier Oven wrote, which bind nothing admitted, the crash matrix's switch when it is not armed, the probe of whether a directory is installed when no home is set, and test thread joins whose panic carries no message.
 - Fix: Judgment per site. Can change behavior, since failures surface.
 
 ### IN11 Stale Python script names
@@ -233,7 +233,7 @@ Every remaining hit was reviewed. IN5 is the one rule with real hits; #3575 trac
 
 - Source: `readable-incan.md`, "Helpers" ("A decision gets a name … a constant named after the rule, not an inline expression"); `.agents/skills/review/SKILL.md`, Checklist 3 ("magic constants").
 - Search: `rg -n '\w\[([2-9]|[1-9][0-9]+)\]' -g '*.incn' -g '!**/fixtures/**'`
-- Review: all 80. Real: none; record fields, split text and `argv` are read through named positions or decoded models. Not real: tests that check a fixture-list element or a produced layout (argv, output lines, spans, frame bytes), a contract harness's replies keyed by request id, dicts keyed by pid or build ordinal, generated source inside strings, a docstring, place-value digits and byte order, benchmarks that print the first sorted elements, and examples that index their own literal lists.
+- Review: all 82. Real: none; record fields, split text and `argv` are read through named positions or decoded models. Not real: the operands of a standard builder call, read once its arity is checked, tests that check a fixture-list element or a produced layout (argv, output lines, spans, frame bytes), a contract harness's replies keyed by request id, dicts keyed by pid or build ordinal, generated source inside strings, a docstring, place-value digits and byte order, benchmarks that print the first sorted elements, and examples that index their own literal lists.
 - Fix: Judgment per record shape: named constants or a decoded model. No behavior change.
 
 ### IN15 One fact, one home: the toolchain version

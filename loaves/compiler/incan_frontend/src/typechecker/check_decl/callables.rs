@@ -7,9 +7,9 @@ use super::{
     SemanticRegistrySubjectKind, SemanticSourceTargetKind, Span, Spanned, Statement, SurfaceModifier,
     SurfaceModifierTypeCheck, Symbol, SymbolKind, TestingFixtureMarkerArgs, TestingMarkerSemantics, Type,
     TypeBoundInfo, TypeChecker, TypeInfo, TypeParam, VariableInfo, YieldContext, any_expr_in_body,
-    body_has_return_value, builtin_traits, declarations_may_contain_testing_fixture, decorators, errors,
-    fixture_function_span, is_possible_testing_fixture_decorator, local_type_for_param,
-    resolve_testing_fixture_marker_args, validate_async_fixture_yield_shape,
+    body_has_return_value, declarations_may_contain_testing_fixture, decorators, errors, fixture_function_span,
+    is_possible_testing_fixture_decorator, local_type_for_param, resolve_testing_fixture_marker_args,
+    validate_async_fixture_yield_shape,
 };
 
 impl TypeChecker {
@@ -215,7 +215,7 @@ impl TypeChecker {
         let fixture_args = self.check_function_fixture_marker(func);
         self.validate_surface_modifier_typecheck_actions(&func.surface_modifiers, &func.return_type);
 
-        let previous_annotation_owner = self.prepare_function_generic_context(func);
+        let previous_annotation_owner = self.prepare_function_generic_context(func, decl_span);
 
         // ---- Signature defaults and frame bindings ----
         self.refuse_rust_borrow_spellings(&func.return_type);
@@ -363,7 +363,11 @@ impl TypeChecker {
     }
 
     /// Bind a function's declared generic parameters and bounds before checking its defaults or frame.
-    pub(super) fn prepare_function_generic_context(&mut self, func: &FunctionDecl) -> Option<super::AnnotationOwner> {
+    pub(super) fn prepare_function_generic_context(
+        &mut self,
+        func: &FunctionDecl,
+        span: Span,
+    ) -> Option<super::AnnotationOwner> {
         // Define type parameters so explicit generic bounds are visible in function-level type resolution.
         for param in &func.type_params {
             self.symbols.define_with_target_kind(
@@ -377,8 +381,8 @@ impl TypeChecker {
             );
         }
         self.refuse_unsupported_callable_markers(&func.type_params, CallableMarkerOwner::Callable);
-        self.validate_type_param_bound_type_names(&func.type_params);
-        let active_bounds = self.type_param_bound_details_from_type_params(&func.type_params);
+        let mut active_bounds = self.type_param_bound_details_from_type_params(&func.type_params);
+        self.activate_signature_bounds(span, &mut active_bounds);
         self.current_type_param_bound_details.push(active_bounds);
         self.enter_annotation_owner(&func.name, &func.type_params)
     }
@@ -667,7 +671,6 @@ impl TypeChecker {
             |mode| has_source || mode == incan_lang::lang::types::ownership::OwnershipMode::Owned,
             has_source,
         );
-        self.refuse_unbounded_nominal_type_arguments(&ty, annotation.span);
         self.refuse_trait_type_nested_in_annotation(&ty, annotation.span);
         let retained_native_result = has_source
             && self
@@ -700,7 +703,6 @@ impl TypeChecker {
                 let annotation = self.parameter_annotation(param, explicit_borrows);
                 let param_ty = self.resolve_type_checked_for_input(&annotation, defer_inputs);
                 let param_ty = self.canonical_borrow_type(param_ty, explicit_borrows);
-                self.refuse_unbounded_nominal_type_arguments(&param_ty, param.node.ty.span);
                 self.refuse_trait_type_nested_in_annotation(&param_ty, param.node.ty.span);
                 if param.node.kind != ParamKind::Normal {
                     return param_ty;
@@ -714,16 +716,14 @@ impl TypeChecker {
                 let value_ty = self
                     .explicit_ownership_value_type(&param_ty)
                     .unwrap_or_else(|| param_ty.clone());
-                let previous_callable_default_context = std::mem::replace(&mut self.checking_callable_default, true);
                 self.check_work.callable_defaults += 1;
                 let default_ty = self.check_expr_with_expected(default, Some(&value_ty));
-                self.checking_callable_default = previous_callable_default_context;
                 if !self.types_compatible(&default_ty, &value_ty)
                     && !self.record_validated_newtype_coercion_if_possible(&default_ty, &value_ty, default.span)
                 {
                     self.errors.push(errors::type_mismatch(
-                        &value_ty.to_string(),
-                        &default_ty.to_string(),
+                        &self.diagnostic_type(&value_ty),
+                        &self.diagnostic_type(&default_ty),
                         default.span,
                     ));
                 }
@@ -739,55 +739,8 @@ impl TypeChecker {
     ) -> HashMap<String, Vec<TypeBoundInfo>> {
         type_params
             .iter()
-            .map(|tp| {
-                (
-                    tp.name.clone(),
-                    tp.bounds
-                        .iter()
-                        .map(|bound| {
-                            let name = self.resolve_generic_bound_name(&bound.name, Span::default());
-                            let module_path = self.trait_bound_module_path(&bound.name);
-                            TypeBoundInfo {
-                                name,
-                                source_name: self.trait_bound_source_name(&bound.name),
-                                type_args: bound
-                                    .type_args
-                                    .iter()
-                                    .map(|type_arg| self.resolve_type_checked(type_arg))
-                                    .collect(),
-                                module_path,
-                                implementation_type_params: Vec::new(),
-                                inferred: false,
-                            }
-                        })
-                        .collect(),
-                )
-            })
+            .map(|param| (param.name.clone(), self.resolve_written_type_param_bounds(param)))
             .collect()
-    }
-
-    /// Validate bound names and type arguments for declarations whose collected signatures otherwise have no semantic
-    /// body pass.
-    ///
-    /// A bound name resolves as a builtin trait (`Eq`, `Ord`, `Awaitable`, ...), a builtin derive bound (`Copy`
-    /// included, which names no builtin trait of its own; see [`Self::builtin_derive_bound`]) or a builtin type in
-    /// either spelling (`int` or `Int`, #1033), none of which appears in the symbol table under every spelling, or as
-    /// a trait or type the program declares or imports.
-    pub(super) fn validate_type_param_bound_type_names(&mut self, type_params: &[TypeParam]) {
-        for type_param in type_params {
-            for bound in &type_param.bounds {
-                let resolved_name = self.resolve_trait_bound_name(&bound.name, type_param.span);
-                let is_builtin = builtin_traits::from_str(&resolved_name).is_some()
-                    || self.builtin_derive_bound(&resolved_name).is_some()
-                    || ResolvedType::builtin_simple(&resolved_name).is_some();
-                if !is_builtin && self.lookup_symbol(&resolved_name).is_none() {
-                    self.errors.push(errors::unknown_symbol(&bound.name, type_param.span));
-                }
-                for type_arg in &bound.type_args {
-                    let _ = self.resolve_type_checked(type_arg);
-                }
-            }
-        }
     }
 
     /// Return the first trait leaf stored inside a field annotation, including nested collection positions.

@@ -1,0 +1,99 @@
+"""Read the registry requests in the qualified workspace's own manifests and seed projections."""
+
+from std.fs import Path
+from std.toml import TomlError, TomlKind, TomlValue
+from pub::incan_registry_contract import RegistryRequest
+from check_support import read
+from release_helpers import command_text
+
+const WORKSPACE_MANIFEST: str = "loaf.toml"
+const SEED_MANIFESTS: FrozenList[str] = [
+    "scripts/archive-writer-bootstrap.toml",
+    "workspaces/oven/loaf.seed.toml",
+]
+
+
+pub def declarations(source: Path) -> Result[list[RegistryRequest], str]:
+    """
+    Return each distinct authored registry request in a qualified source tree.
+
+    1. Select the workspace's tracked project manifests and its two seed projections.
+    2. Read the base and named-environment dependency declarations in each.
+    3. Deduplicate equivalent requests in stable order.
+    """
+    root = source.joinpath(WORKSPACE_MANIFEST)
+    workspace = manifest(root)?
+    paths = tracked_manifests(source, root, workspace)?
+    mut requests: Dict[str, RegistryRequest] = {}
+    for request in manifest_declarations(workspace, root)?:
+        requests[f"{request.loaf}:{request.description()}"] = request
+    for path in paths:
+        file = source.joinpath(path)
+        for request in manifest_declarations(manifest(file)?, file)?:
+            requests[f"{request.loaf}:{request.description()}"] = request
+    return Ok([requests[key] for key in sorted([key for key in requests.keys()])])
+
+
+def tracked_manifests(source: Path, path: Path, workspace: TomlValue) -> Result[list[str], str]:
+    """Expand workspace member patterns against the qualified checkout's tracked manifests."""
+    members = workspace.get[list[str]]("workspace.members").map_err((error) => manifest_error(path, error))?
+    excluded = workspace.get_optional[list[str]]("workspace.exclude").map_err(
+        (error) => manifest_error(path, error),
+    )?.unwrap_or([])
+    arguments = ["-C", source.0, "ls-files", "--"]
+    patterns = [f":(glob){member}/loaf.toml" for member in members]
+    exclusions = [f":(glob,exclude){member}/loaf.toml" for member in excluded]
+    listing = command_text("git", arguments + patterns + list(SEED_MANIFESTS) + exclusions)?
+    return Ok([name for name in listing.split("\n") if name != ""])
+
+
+def manifest_declarations(document: TomlValue, path: Path) -> Result[list[RegistryRequest], str]:
+    """Read each dependency section of a single project, including every authored named environment."""
+    fields = document.as_table().map_err((error) => manifest_error(path, error))?
+    if "project" not in fields:
+        return Ok([])
+    mut requests = scope_declarations(fields, path)?
+    if "envs" in fields:
+        environments = fields["envs"].as_table().map_err((error) => manifest_error(path, error))?
+        for name in sorted([key for key in environments.keys()]):
+            scope = environments[name].as_table().map_err((error) => manifest_error(path, error))?
+            requests.extend(scope_declarations(scope, path)?)
+    return Ok(requests)
+
+
+def scope_declarations(scope: Dict[str, TomlValue], path: Path) -> Result[list[RegistryRequest], str]:
+    """Collect the versioned registry requests in one manifest scope, ignoring local and provider dependencies."""
+    mut requests: list[RegistryRequest] = []
+    for section in ["dependencies", "rust-dependencies"]:
+        if section not in scope:
+            continue
+        dependencies = scope[section].as_table().map_err((error) => manifest_error(path, error))?
+        for alias in sorted([name for name in dependencies.keys()]):
+            value = dependencies[alias]
+            if value.kind() != TomlKind.Table:
+                continue
+            fields = value.as_table().map_err((error) => manifest_error(path, error))?
+            if "loaf" not in fields or "path" in fields or "git" in fields:
+                continue
+            loaf = value.get[str]("loaf").map_err((error) => manifest_error(path, error))?
+            requirement = value.get[str]("version").map_err((error) => manifest_error(path, error))?
+            features = value.get_optional[list[str]]("features").map_err(
+                (error) => manifest_error(path, error),
+            )?.unwrap_or([])
+            defaults = value.get_optional[bool]("default-features").map_err(
+                (error) => manifest_error(path, error),
+            )?.unwrap_or(true)
+            requests.append(RegistryRequest(
+                loaf=loaf, requirement=requirement, features=sorted(features), default_features=defaults,
+            ))
+    return Ok(requests)
+
+
+def manifest(path: Path) -> Result[TomlValue, str]:
+    """Read the exact tracked manifest and name it if its document fails to parse."""
+    return TomlValue.parse(read(path)?).map_err((error) => manifest_error(path, error))
+
+
+def manifest_error(path: Path, error: TomlError) -> str:
+    """Attach the owning project to malformed declaration evidence."""
+    return f"{path.0}: {error.message()}"

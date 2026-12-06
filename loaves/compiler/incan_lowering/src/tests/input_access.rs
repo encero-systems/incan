@@ -309,6 +309,7 @@ fn required_body(name: &str, ty: IncanType, identities: BTreeMap<String, Canonic
         decl_id: CompilerNodeId::declaration("result_requirements", name),
         direct_call_id: CompilerNodeId::declaration_span("result_requirements", 0, 10),
         canonical: None,
+        implements: Vec::new(),
         name: name.into(),
         span: HirSourceSpan::new(0, 10),
         return_type: IncanType::Primitive(Primitive::Unit),

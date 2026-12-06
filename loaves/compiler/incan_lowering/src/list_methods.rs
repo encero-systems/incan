@@ -27,12 +27,13 @@ use crate::frame::{
     Builder, drop_owned, external_call, literal, place_type, read_place, temporary, terminate_call, value_type,
 };
 use crate::frozen_equality::{borrow_frozen_argument, frozen_reference_type};
+use crate::frozen_key_probes::frozen_sequence_contains;
 use crate::generator_adapters::is_generator_adapter;
 use crate::generator_consumers::is_generator_consumer;
 use crate::generators::{generator_collect, generator_runtime_call, generator_shape};
 use crate::hashed_collections::collection_length;
 use crate::layout_types::shared_receiver_type;
-use crate::list_iteration::{frozen_text_membership, list_root_place, shared_sequence_receiver};
+use crate::list_iteration::{list_root_place, shared_sequence_receiver};
 use crate::list_values::{
     checked_list_argument, element_read, list_base_place, list_borrow, list_index_operand, value_operand,
 };
@@ -675,13 +676,13 @@ pub fn lower_list_helper(
     if arguments.len() != 2 {
         return Err("unsupported Body IR list membership arity".into());
     }
-    if frozen_text_membership(builder, negated, arguments, destination, span)? {
+    if frozen_sequence_contains(builder, negated, arguments, destination, span)? {
         return Ok(());
     }
     // A lent slice is probed in place.
     let receiver = match slice_argument(builder, arguments, 0, span)? {
         Some(place) => place,
-        None => shared_sequence_receiver(builder, arguments, span, true)?,
+        None => shared_sequence_receiver(builder, arguments, span)?,
     };
     let (leaf, depth) = viewed_list_shape(&place_type(&builder.locals, &receiver))
         .ok_or("unsupported Body IR membership on non-list")?;
@@ -729,7 +730,7 @@ pub fn lower_list_helper(
 /// Admit elements whose native PartialEq is Incan's structural equality: scalars, text, enums, tuples, lists,
 /// dictionaries, sets, opaque native records and source models with derived equality. A source model with its own
 /// `__eq__` has no native PartialEq to call, and a callable has no equality.
-fn admit_membership_equality(builder: &Builder, leaf: &ListLeaf) -> Result<(), String> {
+pub(crate) fn admit_membership_equality(builder: &Builder, leaf: &ListLeaf) -> Result<(), String> {
     match leaf {
         ListLeaf::Model(owner, _) => {
             let declaration = &builder.nominals()[table_position(*owner)];
@@ -784,6 +785,22 @@ pub fn indexed_assignment_at(
         _ => element_plan_operand(builder, assigned, &element, span)?,
     };
     let subscript = list_index_operand(builder, destination, destination.projection.len() - 1, span)?;
+    set_list_element(builder, receiver, subscript, argument, span)
+}
+
+/// Replace one evaluated element through the shared native list mutation operation.
+pub fn set_list_element(
+    builder: &mut Builder,
+    receiver: Place,
+    subscript: Operand,
+    argument: Operand,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    let (leaf, depth) = require_list_shape(
+        &place_type(&builder.locals, &receiver),
+        "unsupported Body IR indexed assignment on non-list",
+    )?;
+    let element = list_element(&leaf, depth);
     let reference = list_borrow(builder, receiver, true, span)?;
     let unit = temporary(builder, PlanType::Unit, span);
     list_call(

@@ -1,0 +1,24 @@
+"""Read the default-feature definition from the manifest of a checksum-verified source Loaf."""
+
+from std.fs import Path
+from std.toml import TomlValue
+from pub::incan_registry_contract import DEFAULT_FEATURE
+from release_helpers import command_text
+
+
+pub def source_defines_default(archive: Path, label: str) -> Result[bool, str]:
+    """Read the authored project feature table from an admitted source archive."""
+    raw = command_text("tar", ["-xOf", archive.0, "loaf.toml"]).map_err(
+        (error) => f"registry feature evidence for {label}: {error}",
+    )?
+    return manifest_defines_default(raw).map_err((error) => f"registry feature evidence for {label}: {error}")
+
+
+pub def manifest_defines_default(raw: str) -> Result[bool, str]:
+    """Distinguish a valid manifest without a default feature from missing or malformed source evidence."""
+    document = TomlValue.parse(raw).map_err((error) => error.message())?
+    project = document.get_value("project").and_then((entry) => entry.as_table()).map_err((error) => error.message())?
+    if "features" not in project:
+        return Ok(false)
+    features = project["features"].as_table().map_err((error) => error.message())?
+    return Ok(DEFAULT_FEATURE in features)

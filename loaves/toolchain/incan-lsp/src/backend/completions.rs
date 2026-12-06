@@ -295,6 +295,9 @@ pub(super) fn specific_completion_items(
     }
     if let Some(offset) = position_to_offset(&doc.source, position)
         && call_site_type_args::offset_in_call_site_type_argument_list(&doc.source, offset)
+        && !doc.ast.as_ref().is_some_and(|ast| {
+            call_site_type_args::checked_index_at_offset(ast, &doc.checked_identities.occurrences, offset)
+        })
     {
         return Some(call_site_type_args::call_site_type_argument_completion_items(
             doc.ast.as_ref(),

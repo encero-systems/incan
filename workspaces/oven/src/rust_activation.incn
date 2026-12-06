@@ -14,6 +14,7 @@ from std.collections import Deque, OrderedSet
 from rust_source import RustDependencyCatalog, RustDependencyDeclaration
 from manifest_errors import IntakeError, IntakeErrorKind
 from pub::incan_platform.trace import Operation
+from pub::incan_registry_contract import DEFAULT_FEATURE, requests_default_feature
 from jec import begin, record
 
 
@@ -306,8 +307,9 @@ def expand_features(
 ) -> Result[FeatureClosure, IntakeError]:
     """Compute a finite local feature closure and preserve weak forwarding until slot activation is known."""
     mut pending = Deque[str].from_iter(unique(context.requested_features))
-    if context.default_features and "default" in features.names and "default" not in context.requested_features:
-        pending.append("default")
+    if requests_default_feature(context.default_features, DEFAULT_FEATURE in features.names):
+        if DEFAULT_FEATURE not in context.requested_features:
+            pending.append(str(DEFAULT_FEATURE))
     mut enabled = OrderedSet[str]()
     mut activated = OrderedSet[str]()
     mut forwarding: list[FeatureSymbol] = []

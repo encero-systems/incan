@@ -99,35 +99,18 @@ pub(super) fn source_signature_type(ty: &Scalar) -> bool {
     }
     if let Scalar::Tuple(elements) = ty {
         return elements.iter().all(|element| {
-            matches!(
-                element,
-                Scalar::Int
-                    | Scalar::Float
-                    | Scalar::Bool
-                    | Scalar::Unit
-                    | Scalar::String
-                    | Scalar::FrozenStr
-                    | Scalar::List(_, _)
-                    | Scalar::Dict(_, _)
-                    | Scalar::Set(_)
-                    | Scalar::Model(_)
-                    | Scalar::Enum(_)
-            ) || (matches!(
-                element,
-                Scalar::ScalarRef(_)
-                    | Scalar::ScalarMutRef(_)
-                    | Scalar::StrRef
-                    | Scalar::StringRef
-                    | Scalar::StringMutRef
-                    | Scalar::EnumRef(_)
-                    | Scalar::EnumMutRef(_)
-                    | Scalar::ModelRef(_)
-                    | Scalar::ModelMutRef(_)
-                    | Scalar::SliceRef(_)
-                    | Scalar::SliceMutRef(_)
-            ) && external_signature_type(element))
-                || (matches!(element, Scalar::Tuple(_)) && source_signature_type(element))
-                || (matches!(element, Scalar::FunctionPointer(_)) && source_signature_type(element))
+            source_signature_type(element)
+                || (matches!(
+                    element,
+                    Scalar::ScalarRef(_)
+                        | Scalar::ScalarMutRef(_)
+                        | Scalar::StrRef
+                        | Scalar::EnumRef(_)
+                        | Scalar::ModelRef(_)
+                        | Scalar::ModelMutRef(_)
+                        | Scalar::SliceRef(_)
+                        | Scalar::SliceMutRef(_)
+                ) && external_signature_type(element))
         });
     }
     sized_numeric(ty).is_some()
@@ -271,6 +254,7 @@ pub(super) fn callable_object_signature(signature: &[Scalar]) -> bool {
         && inputs.iter().all(|ty| {
             callable_object_value(ty)
                 || (matches!(ty, Scalar::Tuple(_)) && source_signature_type(ty))
+                || (shared_reference(ty) && external_signature_type(ty))
                 || matches!(
                     ty,
                     Scalar::ListRef(_, _)
@@ -289,7 +273,7 @@ pub(super) fn callable_object_signature(signature: &[Scalar]) -> bool {
         })
 }
 
-/// Report whether a value crosses a boxed closure's call boundary by value: a scalar of any numeric carrier, or text.
+/// Admit numeric carriers, bool, unit, text and uninhabited slots at a boxed closure's by-value boundary.
 pub(super) fn callable_object_value(ty: &Scalar) -> bool {
     matches!(
         ty,
@@ -311,5 +295,6 @@ pub(super) fn callable_object_value(ty: &Scalar) -> bool {
             | Scalar::Bool
             | Scalar::Unit
             | Scalar::String
+            | Scalar::Never
     )
 }

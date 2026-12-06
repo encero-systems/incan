@@ -284,7 +284,7 @@ pub fn closure_arguments(signature: &[PlanType]) -> Result<Vec<PlanType>, String
         return Err("invalid Body IR callable signature without return type".into());
     };
     for input in inputs {
-        if !closure_value_type(input) && !owned_nominal_input(input) {
+        if !closure_value_type(input) && !owned_nominal_input(input) && !borrowed_capture(input) {
             match input {
                 PlanType::ListRef(..)
                 | PlanType::SetRef(_)
@@ -331,9 +331,9 @@ fn owned_nominal_result(ty: &PlanType) -> bool {
     matches!(ty, PlanType::Model(..) | PlanType::Enum(..))
 }
 
-/// Report whether a value crosses a boxed closure's call boundary by value: a scalar of any numeric carrier, or text.
+/// Admit numeric carriers, bool, unit, text and uninhabited slots at a boxed closure's by-value boundary.
 pub fn closure_value_type(ty: &PlanType) -> bool {
-    numeric_carrier(ty) || matches!(ty, PlanType::Bool | PlanType::Unit | PlanType::String)
+    numeric_carrier(ty) || matches!(ty, PlanType::Bool | PlanType::Unit | PlanType::String | PlanType::Never)
 }
 
 /// Admit captures according to the retained reusable or consuming environment contract.

@@ -1,4 +1,5 @@
-# Installs the immutable release bundle pinned in build-toolchain.json and exports its commands for later steps.
+# Installs the immutable release bundle pinned in build-toolchain.comic and exports its commands, and the checkout's
+# standard library, for later steps.
 name: Install the build toolchain
 description: Pulls and installs the checked-in host pin with Rust 1.98.0, then optionally runs Incan verification.
 inputs:
@@ -12,24 +13,36 @@ inputs:
     description: Run installed verification after the bootstrap installation.
     required: false
     default: 'false'
+outputs:
+  bundle:
+    description: Directory of the pulled bundle the pin names, with its toolchain.tar.zst, incan and incan-lsp.
+    value: ${{ steps.pull.outputs.bundle }}
 runs:
   using: composite
   steps:
     - name: Read the checked-in immutable pin
       id: pin
-      uses: actions/github-script@v8
+      shell: bash
       env:
         BUILD_TARGET: ${{ inputs.target }}
-      with:
-        script: |
-          const fs = require('fs');
-          const pins = JSON.parse(fs.readFileSync('build-toolchain.json', 'utf8'));
-          const reference = pins[process.env.BUILD_TARGET];
-          if (!reference) {
-            core.setFailed(`build-toolchain.json has no pin for ${process.env.BUILD_TARGET}`);
-            return;
-          }
-          core.setOutput('reference', reference);
+      run: |
+        # No Incan exists on the machine yet, so this step does not parse COMIC: it matches the one canonical line the
+        # standard library's printer writes for this host's field. The Incan reader accepts the pin only in that
+        # canonical text, and scripts/test_build_toolchain_pin.incn checks this pattern against the printer.
+        field="${BUILD_TARGET//-/_}"
+        if ! [[ "$field" =~ ^[a-z0-9_]+$ ]]; then
+          echo "::error::the build toolchain target must be a Rust target triple, got: $BUILD_TARGET"
+          exit 1
+        fi
+        pattern="^    ${field}=\"([a-z0-9./_-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64})\",\$"
+        if [ "$(grep -c -E "$pattern" build-toolchain.comic || true)" != 1 ]; then
+          echo "::error::build-toolchain.comic has no single canonical line for $BUILD_TARGET: '    $field=\"<ref>\",'"
+          exit 1
+        fi
+        line="$(grep -E "$pattern" build-toolchain.comic)"
+        reference="${line#    $field=\"}"
+        reference="${reference%\",}"
+        printf 'reference=%s\n' "$reference" >> "$GITHUB_OUTPUT"
     - name: Install oras
       uses: oras-project/setup-oras@v1
       with:
@@ -42,12 +55,17 @@ runs:
       run: printf '%s' "$GHCR_TOKEN" | oras login ghcr.io --username "$GHCR_USER" --password-stdin
     - name: Install pinned Rust
       shell: bash
-      run: rustup toolchain install 1.98.0 --profile minimal --component rustc-dev
+      # `incan toolchain install` copies this Rust into the home, so every component its commands use must be here
+      # first: rustc-dev for the compiler driver, clippy for `incan lint`.
+      run: rustup toolchain install 1.98.0 --profile minimal --component rustc-dev --component clippy
     - name: Pull the pinned bundle
+      id: pull
       shell: bash
       env:
         TOOLCHAIN_REF: ${{ steps.pin.outputs.reference }}
-      run: oras pull "$TOOLCHAIN_REF" --output "$RUNNER_TEMP/build-toolchain-bundle"
+      run: |
+        oras pull "$TOOLCHAIN_REF" --output "$RUNNER_TEMP/build-toolchain-bundle"
+        printf 'bundle=%s\n' "$RUNNER_TEMP/build-toolchain-bundle" >> "$GITHUB_OUTPUT"
     - name: Install the build toolchain
       shell: bash
       run: |
@@ -58,7 +76,13 @@ runs:
         INCAN_HOME="$RUNNER_TEMP/incan-build-toolchain" \
           "$RUNNER_TEMP/incan-build-toolchain/bin/incan" toolchain install \
           "$RUNNER_TEMP/build-toolchain-bundle/toolchain.tar.zst"
+        if [ ! -d "$GITHUB_WORKSPACE/loaves/stdlib" ]; then
+          echo "::error::the checkout has no loaves/stdlib; check the repository out before installing the build toolchain"
+          exit 1
+        fi
         {
+          # The repository's programs are written against this checkout's standard library.
+          printf 'INCAN_STDLIB=%s\n' "$GITHUB_WORKSPACE/loaves/stdlib"
           printf 'INCAN_HOME=%s\n' "$RUNNER_TEMP/incan-build-toolchain"
           printf 'INCAN_LSP=%s\n' "$RUNNER_TEMP/incan-build-toolchain/bin/incan-lsp"
           printf 'INCAN_SYSROOT=%s\n' "$(rustup run 1.98.0 rustc --print sysroot)"

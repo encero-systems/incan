@@ -1,0 +1,18 @@
+# behavior: a generic function call stops at an argument inferred as Never (#3987)
+# expect-stdout:
+#   first
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+def pick[T](value: T) -> T:
+    """Return the supplied value and mark entry into the body."""
+    println("called")
+    return value
+
+def main() -> None:
+    """Exit before the generic function body can run."""
+    println("first")
+    result = pick(exit(3))
+    println(result)

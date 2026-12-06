@@ -76,6 +76,7 @@ mod generated_members;
 mod indexing;
 mod iterator_calls;
 mod member_access;
+mod method_ambiguity;
 mod method_call_targets;
 mod method_calls;
 mod method_resolution;
@@ -121,6 +122,9 @@ struct EnumVariantInstantiation {
 struct MethodCandidate {
     info: MethodInfo,
     dispatch: Option<crate::typechecker::ResolvedMethodDispatch>,
+    /// The position, among the receiver's adoptions or bounds, of the trait instantiation the method comes from; an
+    /// ambiguity names its candidates in that order.
+    adoption: Option<usize>,
 }
 
 /// Source method lookup context; shared borrowed receivers exclude mutable declarations before arguments are checked.
@@ -230,11 +234,6 @@ struct CompilerBuiltinMethodSelection {
     operation: Option<BuiltinMethodId>,
 }
 
-/// Diagnostic label for a Rust path receiver in type errors (`rust::{path}`).
-fn rust_receiver_display(path: &str) -> String {
-    format!("rust::{path}")
-}
-
 impl TypeChecker {
     /// Record `settled`, the type a `match` or `loop:` value's open `Result` sides were settled to, as the type of the
     /// value and, with its open parts filled from it, of each of its arm and `break` values, at any depth (#1561).
@@ -313,11 +312,17 @@ impl TypeChecker {
                     )
                 }
             }
-            ResolvedType::Str => (
-                incan_lang::lang::types::stringlike::as_str(incan_lang::lang::types::stringlike::StringLikeId::Str),
-                string_methods::from_str(method).map(string_methods::as_str)?,
-                string_methods::from_str(method).map(BuiltinMethodId::Str),
-            ),
+            // `str` owns the primitive text slice as a member beside its public methods, so `value.__slice__(a, b)`
+            // selects the operation `value[a:b]` does (#3893).
+            ResolvedType::Str => {
+                let owner =
+                    incan_lang::lang::types::stringlike::as_str(incan_lang::lang::types::stringlike::StringLikeId::Str);
+                let Some(BuiltinMethodId::Str(id)) = incan_lang::lang::builtins::method_from_parts(owner, method)
+                else {
+                    return None;
+                };
+                (owner, string_methods::as_str(id), Some(BuiltinMethodId::Str(id)))
+            }
             ResolvedType::FrozenStr => {
                 let method = string_methods::from_str(method)?;
                 (
@@ -514,7 +519,7 @@ impl TypeChecker {
                 Some(found) if explicit_target.is_none() => {
                     self.errors.push(errors::type_mismatch(
                         "contextual Option[numeric] target",
-                        &found.to_string(),
+                        &self.diagnostic_type(&found),
                         span,
                     ));
                     return Some(ResolvedType::Unknown);
@@ -546,15 +551,21 @@ impl TypeChecker {
                 _ => contextual_target,
             };
             self.errors.push(errors::type_mismatch(
-                &format!("explicit resize target compatible with {contextual_result}"),
-                &target_ty.to_string(),
+                &format!(
+                    "explicit resize target compatible with {}",
+                    self.diagnostic_type(&contextual_result)
+                ),
+                &self.diagnostic_type(&target_ty),
                 span,
             ));
             return Some(ResolvedType::Unknown);
         }
         let Some(target) = super::super::numeric_type_id_for_compat(&target_ty) else {
-            self.errors
-                .push(errors::type_mismatch("numeric target", &target_ty.to_string(), span));
+            self.errors.push(errors::type_mismatch(
+                "numeric target",
+                &self.diagnostic_type(&target_ty),
+                span,
+            ));
             return Some(ResolvedType::Unknown);
         };
 
@@ -594,7 +605,7 @@ impl TypeChecker {
             NumericResizeMethodId::Lossless => {
                 if !incan_lang::numeric_values::numeric_type_losslessly_widens_to(source, target) {
                     self.errors.push(
-                        errors::type_mismatch("lossless numeric resize target", &target_ty.to_string(), span)
+                        errors::type_mismatch("lossless numeric resize target", &self.diagnostic_type(&target_ty), span)
                             .with_hint(
                                 "Use try_resize(), wrapping_resize(), or saturating_resize() for explicit lossy integer resizing.",
                             ),
@@ -607,7 +618,7 @@ impl TypeChecker {
                 if !integer_to_integer {
                     self.errors.push(errors::type_mismatch(
                         "integer resize target",
-                        &target_ty.to_string(),
+                        &self.diagnostic_type(&target_ty),
                         span,
                     ));
                     return None;
@@ -653,7 +664,7 @@ impl TypeChecker {
         if super::super::numeric_type_id_for_compat(&arg_types[0]) != Some(expected_operand) {
             self.errors.push(errors::type_mismatch(
                 numerics::as_str(expected_operand),
-                &arg_types[0].to_string(),
+                &self.diagnostic_type(&arg_types[0]),
                 span,
             ));
             return Some(ResolvedType::Unknown);
@@ -740,12 +751,14 @@ impl TypeChecker {
         }
     }
 
-    /// Try a final native numeric member and diagnose missing methods only after external/generic fallback declined.
+    /// Try the remaining numeric and stored-callable members, then diagnose a missing method on a closed receiver.
+    /// A checked nominal declaration closes its surface even when its layout key has no source symbol binding.
     fn check_missing_method(
         &mut self,
         call: &MethodCallSite<'_>,
         base_ty: &ResolvedType,
         arg_types: &[ResolvedType],
+        declaration: Option<&TypeInfo>,
     ) -> ResolvedType {
         if let Some(numeric) = super::super::numeric_type_id_for_compat(base_ty) {
             let errors_before = self.errors.len();
@@ -769,17 +782,26 @@ impl TypeChecker {
         if let Some(result) = self.check_stored_callable_call(call, base_ty, arg_types) {
             return result;
         }
-        let display = base_ty.to_string();
-        let surface = surface_types::from_str(display.as_str());
-        let open_runtime = surface.is_some_and(surface_accepts_unknown_methods);
-        let unresolved_external = matches!(
-            base_ty,
-            ResolvedType::Named(name) if self.symbols.lookup(name).is_none() && surface.is_none()
-        );
-        if !(unresolved_external || open_runtime) {
-            self.errors
-                .push(errors::missing_method(&base_ty.to_string(), call.method, call.span));
+        if !matches!(
+            declaration,
+            Some(TypeInfo::Model(_) | TypeInfo::Class(_) | TypeInfo::Enum(_) | TypeInfo::Newtype(_))
+        ) {
+            let display = base_ty.to_string();
+            let surface = surface_types::from_str(display.as_str());
+            let open_runtime = surface.is_some_and(surface_accepts_unknown_methods);
+            let unresolved_external = matches!(
+                base_ty,
+                ResolvedType::Named(name) if self.symbols.lookup(name).is_none() && surface.is_none()
+            );
+            if unresolved_external || open_runtime {
+                return ResolvedType::Unknown;
+            }
         }
+        self.errors.push(errors::missing_method(
+            &self.diagnostic_type(base_ty),
+            call.method,
+            call.span,
+        ));
         ResolvedType::Unknown
     }
 }

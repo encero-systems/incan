@@ -3,34 +3,21 @@
 use incan_mir_plan_native::{Constant, Local, Operand, OperandKind, PlanType, SourceSpan};
 use incan_semantics_core::IncanInputAccess;
 use incan_semantics_core::body_ir::{
-    ArgumentBinding, ArgumentElement, Body, BodyIrModule, CallableParamDefault, LoafCallable, Operand as SourceOperand,
+    ArgumentBinding, ArgumentElement, Body, BodyIrModule, CallableParamDefault, LoafCallable, NominalDeclaration,
+    Operand as SourceOperand,
 };
 
 use crate::call_arguments::call_argument_operand;
 use crate::collections::is_collection;
 use crate::explicit_arguments::{argument_access, parameter_accesses};
-use crate::frame::{Builder, drop_owned, literal};
+use crate::frame::{Builder, drop_owned, literal, read_place, temporary};
 use crate::layout_types::native_source_type;
 use crate::list_iteration::list_root_place;
 use crate::lists::is_list;
-use crate::numerics::numeric_carrier;
 use crate::plan_indices::plan_index;
 use crate::statements::lower_statement;
 
-/// Admit default representations a call slot owns or borrows: scalars of any numeric carrier, text, borrowed lists and
-/// hashed collections, and owned models, enums (including `Option`, `Result` and unions) and tuples.
-pub fn default_type(ty: &PlanType) -> Result<(), String> {
-    if is_list(ty) || is_collection(ty) || numeric_carrier(ty) {
-        return Ok(());
-    }
-    match ty {
-        // Models, Option, Result, source enum and tuple values move out of the default's frame like any owned result.
-        PlanType::Bool | PlanType::String | PlanType::Model(..) | PlanType::Enum(..) | PlanType::Tuple(_) => Ok(()),
-        _ => Err("unsupported Body IR defaulted parameter type".into()),
-    }
-}
-
-/// Use the retained constructor frame only when checked field slots are omitted.
+/// Evaluate each omitted field in the frame that declares it. Parent-first layout preserves the slot on that frame.
 pub fn model_default_arguments(
     module: &BodyIrModule,
     builder: &mut Builder,
@@ -41,15 +28,6 @@ pub fn model_default_arguments(
 ) -> Result<Vec<Operand>, String> {
     let program = builder.program.clone();
     let declaration = &program.nominals[index];
-    let Some(body) = &declaration.field_default_body else {
-        return Err(format!(
-            "unsupported Body IR unavailable field defaults on {}",
-            declaration.name
-        ));
-    };
-    if body.canonical.as_ref() != Some(&declaration.canonical) || body.params.len() != declaration.fields.len() {
-        return Err("invalid Body IR model default frame".into());
-    }
     let mut types = Vec::with_capacity(declaration.field_types.len());
     for ty in &declaration.field_types {
         types.push(native_source_type(
@@ -62,12 +40,46 @@ pub fn model_default_arguments(
             "",
         )?);
     }
-    let call = DefaultCall {
-        body,
-        parameter_offset: 0,
-        owned: true,
+    let mut operands = written_operands(builder, binding, elements, &types, span, true, &[])?;
+    for slot in omitted_slots(binding, types.len())? {
+        let body = field_default_frame(program.nominals.as_slice(), declaration, slot)?
+            .ok_or_else(|| format!("unsupported Body IR unavailable field default on {}", declaration.name))?;
+        operands[slot] = evaluate_default(module, builder, body, slot, &types[slot], span, true)?;
+    }
+    Ok(operands)
+}
+
+/// Find the original declaration that owns a defaulted storage slot. Only the checked parent edge and matching
+/// canonical field identity admit a parent frame. The parent slot stays at the same index throughout the chain.
+pub(crate) fn field_default_frame<'a>(
+    declarations: &'a [NominalDeclaration],
+    mut owner: &'a NominalDeclaration,
+    slot: usize,
+) -> Result<Option<&'a Body>, String> {
+    let field = owner
+        .field_identities
+        .get(slot)
+        .ok_or("invalid Body IR field default slot")?;
+    while let Some(inheritance) = &owner.class_inheritance {
+        let parent = declarations
+            .iter()
+            .find(|parent| {
+                parent.canonical == inheritance.parent
+                    && (parent.type_parameter_count == 0 || parent.native_type_arguments == owner.native_type_arguments)
+            })
+            .ok_or("invalid Body IR parent field default owner")?;
+        if parent.field_identities.get(slot) != Some(field) {
+            break;
+        }
+        owner = parent;
+    }
+    let Some(body) = owner.field_default_body.as_deref() else {
+        return Ok(None);
     };
-    default_arguments(module, builder, binding, elements, &types, &call, span)
+    if body.canonical.as_ref() != Some(&owner.canonical) || body.params.len() != owner.fields.len() {
+        return Err("invalid Body IR model default frame".into());
+    }
+    Ok((!matches!(body.params[slot].default, CallableParamDefault::Required)).then_some(body))
 }
 
 /// The declaration frame that owns a call's defaults, the slots its receiver takes, and the passing policy.
@@ -222,7 +234,6 @@ fn library_default(
     ty: &PlanType,
     span: &SourceSpan,
 ) -> Result<Operand, String> {
-    default_type(ty)?;
     match default {
         CallableParamDefault::Source(computation) => {
             if !computation.stmts.is_empty() {
@@ -235,6 +246,17 @@ fn library_default(
         }
         _ => Err("unsupported Body IR unavailable defaulted parameter".into()),
     }
+}
+
+/// The slot of a default that does not return: its type is Never, so its call ended the block (#3848).
+///
+/// As after any statement of type Never, what follows is unreachable: the construction or call that omitted the
+/// argument is never completed. What lowering still emits for it goes to a new block that no edge reaches, and the
+/// slot is a place of the slot's own type that no reachable code reads.
+fn unreachable_slot(builder: &mut Builder, ty: &PlanType, span: &SourceSpan) -> Operand {
+    let unreachable = builder.new_block(span);
+    builder.select(unreachable);
+    read_place(temporary(builder, ty.clone(), span), true, span)
 }
 
 /// Isolate default-local identities from caller locals and drop temporary owners after extracting the result.
@@ -257,7 +279,6 @@ pub fn evaluate_default(
     ) {
         return Err("unsupported Body IR borrowed default requires retained invocation owner".into());
     }
-    default_type(ty)?;
     let computation = match &body.params[index].default {
         CallableParamDefault::Source(computation) => computation,
         CallableParamDefault::Unsupported { description, .. } => {
@@ -290,6 +311,12 @@ pub fn evaluate_default(
     let anchor = builder.anchor.replace(span.clone());
     for statement in &computation.stmts {
         lower_statement(module, builder, statement)?;
+        if builder.closed[builder.current] {
+            builder.anchor = anchor;
+            builder.local_offset = saved;
+            builder.owned = incoming;
+            return Ok(unreachable_slot(builder, ty, span));
+        }
     }
     builder.anchor = anchor;
     let before = builder.owned.clone();

@@ -1,0 +1,35 @@
+# behavior: Frozen collections hold tuples, floats, models, and nested constant data (#4027, #4030, #4031)
+# expect-stdout:
+#   20
+#   30
+#   7
+#   10
+#   7
+#   1.5
+
+model Point:
+    x: int
+
+
+const PAIRS: FrozenList[tuple[int, int]] = [(10, 20)]
+const TRIPLES = [(10, 20, 30)]
+const POINTS: FrozenDict[str, Point] = {"first": Point(x=7)}
+const ROWS: FrozenList[FrozenList[tuple[int, int]]] = [PAIRS]
+const BASE = 5
+const COMPUTED: FrozenList[int] = [BASE + 2]
+const RATIOS: FrozenList[float] = [1.5]
+
+
+def second(records: FrozenList[tuple[int, int]]) -> int:
+    """Read the second component of the list's first pair."""
+    return records[0][1]
+
+
+pub def main() -> None:
+    """Read each checked carrier after construction and through a parameter."""
+    println(second(PAIRS))
+    println(TRIPLES[0][2])
+    println(POINTS["first"].x)
+    println(ROWS[0][0][0])
+    println(COMPUTED[0])
+    println(RATIOS[0])

@@ -1,11 +1,11 @@
-# behavior: associated functions and types of imported Rust items are usable: a random Uuid renders as 36 characters, a typed HashMap starts empty and Instant.now() is taken; a variable spelled in TitleCase holding an imported Rust value is a value, so a method call on it renders the value; and a function returning an imported Rust HashMap keyed by Rust String builds an empty map while borrowed Path receivers keep their own storage (RFC 041)
+# behavior: Rust associated calls, a TitleCase value receiver, map return types, and borrowed paths work (RFC 041).
 # expect-stdout:
-#   36
+#   1.2.3
 #   0
-#   36
+#   4.5.6
 #   0
 
-from rust::uuid import Uuid
+from rust::semver import Version
 from rust::std::collections import HashMap
 from rust::std::path import Path
 from rust::std::string import String
@@ -23,19 +23,18 @@ def location_exists(directory: str) -> bool:
 
 
 def show_associated_functions() -> None:
-    _id = Uuid.new_v4().to_string()
+    rendered = Version.new(1u64, 2u64, 3u64).to_string()
     mut _typed = HashMap.new[str, int]()
     _start = Instant.now()
-    println(len(_id))
+    println(rendered)
     println(_typed.len())
 
 
 def show_titlecase_value() -> None:
-    # A runtime variable named `TitleCase` with Unknown type (external interop result).
-    # This should stay a *value* method call (`TitleCase.to_string()`), NOT be rewritten to `TitleCase::to_string()`.
-    mut TitleCase = Uuid.new_v4()
+    # A runtime variable named `TitleCase` still receives an instance method call.
+    mut TitleCase = Version.new(4u64, 5u64, 6u64)
     rendered = TitleCase.to_string()
-    println(len(rendered))
+    println(rendered)
 
 
 def show_path_type_return() -> None:

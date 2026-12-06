@@ -354,6 +354,24 @@ const fn hir_span(span: ast::Span) -> HirSourceSpan {
     span
 }
 
+/// The evaluated element an augmented index assignment writes, which the element read in its value reuses.
+struct CompoundIndexTarget {
+    /// The span of the element read the parser repeated into the assigned value.
+    read: ast::Span,
+    /// The evaluated receiver and index in the form required by the selected element read.
+    target: CompoundIndexRead,
+    /// Each local's reads in the repeated text that the reuse does not lower, consumed when the read takes the place.
+    unlowered_reads: Vec<(bir::LocalId, usize)>,
+}
+
+/// Invocation-local inputs shared by the read and write of a compound index assignment.
+enum CompoundIndexRead {
+    /// A builtin index projects the evaluated place.
+    Projection(bir::Place),
+    /// A checked index hook receives the evaluated receiver and index as arguments.
+    Hook(bir::Operand, bir::Operand),
+}
+
 /// Source reads still available for one local, including whether projections shortened the legacy countdown.
 #[derive(Clone, Copy)]
 struct ReadCountdown {
@@ -505,6 +523,10 @@ struct BodyBuilder<'type_info, 'source> {
     /// Local owners whose earlier operands remain unread until a call, dictionary write, or comprehension insertion.
     /// Nested evaluation cannot move one of these owners out from under the pending outer operand.
     pending_argument_reads: Vec<bir::LocalId>,
+    /// The element an augmented index assignment (`items[i] += value`) writes, already evaluated, keyed by the span of
+    /// the element read its value repeats, with the reads of that repeated text the reuse leaves unlowered. Both
+    /// builtin and user-defined indexes reuse their inputs in written order (#3886, #3897).
+    compound_index_target: Option<CompoundIndexTarget>,
     /// Active normalized loop scopes. Reads of enclosing owners must survive the next iteration even at their last
     /// textual use.
     loop_scopes: Vec<bir::ScopeId>,
@@ -616,6 +638,8 @@ mod trait_partials;
 
 mod async_;
 
+mod class_inheritance;
+pub use class_inheritance::retained_receiver_argument_call;
 mod literals;
 mod liveness;
 mod nominal_carriers;

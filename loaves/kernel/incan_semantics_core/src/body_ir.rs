@@ -48,6 +48,7 @@ use incan_lang::lang::surface::string_methods::StringMethodId;
 use incan_lang::lang::types::collections::CollectionTypeId;
 use incan_lang::lang::types::numerics::NumericTypeId;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{
     AbiV0RuntimeRequirement, CanonicalSymbolId, CompilerNodeId, HirSourceSpan, IncanCallableParamKind, IncanType,
@@ -102,11 +103,11 @@ pub use module_declarations::{
 };
 use nominal_declarations::is_rust_identifier;
 pub use nominal_declarations::{
-    ClassInheritance, FieldMetadata, LifecycleMetadata, NOMINAL_CARRIER_KEY_PREFIX, NominalDeclaration,
-    PrimitiveTraitAdapter, TraitAdoption, TraitFieldImplementation, TraitImplementation, TraitTypeArgument,
-    ValidatedConstructor, constructed_rust_field_items, held_rust_items, native_carrier_nominal, native_nominal_item,
-    native_nominal_module, native_opaque_name, native_opaque_nominal, nominal_carrier_key, record_held_rust_items,
-    rust_item_identity,
+    ClassInheritance, FieldMetadata, ImplementedTrait, LifecycleMetadata, NOMINAL_CARRIER_KEY_PREFIX,
+    NominalDeclaration, PrimitiveTraitAdapter, TraitAdoption, TraitFieldImplementation, TraitImplementation,
+    TraitTypeArgument, ValidatedConstructor, constructed_rust_field_items, held_rust_items, native_carrier_nominal,
+    native_nominal_item, native_nominal_module, native_opaque_name, native_opaque_nominal, nominal_carrier_key,
+    record_held_rust_items, rust_item_identity,
 };
 use operations::render_type_arguments;
 pub use operations::{
@@ -220,6 +221,32 @@ pub struct BodyIrModule {
     pub published_callables: Vec<CanonicalSymbolId>,
     /// One [`Body`] per lowered function/method declaration in the module.
     pub bodies: Vec<Body>,
+    /// Authenticated receiver templates admitted for subclassing this provider, separate from ordinary executable
+    /// bodies because the provider's original receiver still calls its compiled item.
+    #[serde(skip)]
+    pub inherited_receiver_bodies: Vec<std::sync::Arc<Body>>,
+}
+
+/// A compiled class publishes an inherited member under its own receiver ABI. Its original implementation keeps
+/// its source identity and ABI on its declaring class, while an authored override already owns the child's ABI.
+/// The generated member carries the original slot as provenance, so inherited overloads keep separate ABI entries.
+pub fn class_callable_identity(owner: &CanonicalSymbolId, implementation: &CanonicalSymbolId) -> CanonicalSymbolId {
+    if owner.origin == implementation.origin
+        && owner.declaration_span.start <= implementation.declaration_span.start
+        && implementation.declaration_span.end <= owner.declaration_span.end
+    {
+        return implementation.clone();
+    }
+    let mut member = owner.generated_member(implementation.declaration_name.clone(), implementation.kind.clone());
+    let mut digest = Sha256::new();
+    digest.update(b"incan.class-receiver-abi/1\0");
+    digest.update(crate::encode_incan_symbol_identity(implementation));
+    if let Some(expansion) = owner.declaration_span.expansion {
+        digest.update(b"\0owner-expansion\0");
+        digest.update(expansion);
+    }
+    member.declaration_span = member.declaration_span.with_expansion(Some(digest.finalize().into()));
+    member
 }
 
 impl BodyIrModule {
@@ -247,6 +274,7 @@ impl BodyIrModule {
             fieldless_enum_declarations: Vec::new(),
             value_enum_declarations: Vec::new(),
             bodies: Vec::new(),
+            inherited_receiver_bodies: Vec::new(),
         }
     }
 

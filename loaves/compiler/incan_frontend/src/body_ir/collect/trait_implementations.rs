@@ -1,10 +1,11 @@
 //! Local and imported trait implementations, slot implementations and trait argument witnesses.
 
 use super::{
-    AdoptedTrait, CanonicalSymbolId, HashMap, HashSet, IncanType, ResolvedType, TypeCheckInfo, ast, bir,
-    is_direct_native_enum, is_direct_replacement_checked_class, is_direct_replacement_checked_model,
-    is_direct_replacement_checked_newtype, parameter_types, semantic_type_from_resolved,
+    AdoptedTrait, CanonicalSymbolId, HashSet, IncanType, ResolvedType, TypeCheckInfo, ast, bir, is_direct_native_enum,
+    is_direct_replacement_checked_class, is_direct_replacement_checked_model, is_direct_replacement_checked_newtype,
+    parameter_types, semantic_type_from_resolved,
 };
+use crate::body_ir::bodies::{close_self_type, owner_self_type};
 
 /// Find the trait this module declares under `name`.
 pub(super) fn local_trait<'program>(program: &'program ast::Program, name: &str) -> Option<&'program ast::TraitDecl> {
@@ -108,7 +109,8 @@ pub(super) fn adopted_local_traits<'program>(
 ///
 /// The adopter's own method wins, then the slot trait's default, then the default a directly adopted subtrait of the
 /// slot trait declares, taking those subtraits by name: the order legacy trait expansion fills a slot in. A targeted
-/// method answers only the checker-recorded slot of its target, never another trait's same-named slot.
+/// method answers only the checker-recorded slot of its target, never another trait's same-named slot, and of several
+/// methods of the slot's name only the one the checker paired with this instantiation fills it.
 pub(super) fn slot_implementation(
     type_info: &TypeCheckInfo,
     adopted: &[AdoptedTrait<'_>],
@@ -122,28 +124,19 @@ pub(super) fn slot_implementation(
         .method_identities
         .get(&(slot_trait.declaration.name.clone(), slot.node.name.clone()))?;
     let selected_name = checked_slot_method_name(type_info, owner, &slot.node.name);
-    let mut candidates = methods
+    let arguments = slot_trait
+        .arguments
         .iter()
-        .filter(|candidate| {
-            candidate.node.name == selected_name && method_fills_trait_slot(type_info, &candidate.node, identity)
-        })
+        .map(semantic_type_from_resolved)
         .collect::<Vec<_>>();
-    if candidates.len() > 1 {
-        candidates.retain(|candidate| instantiated_slot_signature_matches(type_info, slot_trait, slot, candidate));
-    }
-    match candidates.as_slice() {
-        [candidate] => type_info
-            .declarations
-            .method_bindings_by_span
-            .get(&candidate.span)
-            .and_then(|binding| binding.identity.clone())
-            .map(|identity| (identity, Vec::new())),
-        [] if slot.node.body.is_some() => type_info
+    match checked_slot_override(type_info, identity, &arguments, methods, selected_name, owner) {
+        SlotOverride::Selected(candidate) => Some((candidate, Vec::new())),
+        SlotOverride::Missing if slot.node.body.is_some() => type_info
             .traits
             .method_identities
             .get(&(slot_trait.declaration.name.clone(), slot.node.name.clone()))
             .map(|identity| (identity.clone(), slot_trait.type_arguments())),
-        [] => {
+        SlotOverride::Missing => {
             let mut subtraits = adopted
                 .iter()
                 .filter(|candidate| {
@@ -170,67 +163,132 @@ pub(super) fn slot_implementation(
                     .map(|identity| (identity.clone(), subtrait.type_arguments()))
             })
         }
-        _ => None,
+        SlotOverride::Ambiguous => None,
     }
 }
 
-/// Select among checked overloads using the slot's instantiated signature contract. The checker already proved
-/// adoption compatibility; Body IR consumes its resolved signatures instead of resolving annotations again.
-pub(super) fn instantiated_slot_signature_matches(
-    facts: &TypeCheckInfo,
-    adopted: &AdoptedTrait<'_>,
-    slot: &ast::Spanned<ast::MethodDecl>,
-    candidate: &ast::Spanned<ast::MethodDecl>,
-) -> bool {
-    let bindings = &facts.declarations.method_bindings_by_span;
-    let Some(expected) = bindings.get(&slot.span) else {
-        return false;
-    };
-    let Some(actual) = bindings.get(&candidate.span) else {
-        return false;
-    };
-    let parameters = adopted
-        .declaration
-        .type_params
-        .iter()
-        .map(|parameter| parameter.name.clone())
-        .collect::<Vec<_>>();
-    let substitution = crate::resolved_type_subst::type_param_subst_map(&parameters, &adopted.arguments);
-    expected.params.len() == actual.params.len()
-        && instantiate_declared_slot_type(&expected.return_type, &substitution) == actual.return_type
-        && expected.params.iter().zip(&actual.params).all(|(expected, actual)| {
-            expected.kind == actual.kind && instantiate_declared_slot_type(&expected.ty, &substitution) == actual.ty
-        })
+/// The adopter member selected by a checked slot, or the absence or ambiguity of an override.
+enum SlotOverride {
+    Selected(CanonicalSymbolId),
+    Missing,
+    Ambiguous,
 }
 
-/// Substitute only the declaring trait's binders, including legacy Named placeholders retained by checked abstract
-/// signatures. A same-spelled nominal outside that declaration's parameter map never becomes a binder.
-pub(super) fn instantiate_declared_slot_type(
-    ty: &ResolvedType,
-    bindings: &HashMap<String, ResolvedType>,
-) -> ResolvedType {
-    crate::resolved_type_subst::map_resolved_type_leaves(ty, &|leaf| match leaf {
-        ResolvedType::Named(name) | ResolvedType::TypeVar(name) => bindings.get(name).cloned(),
-        _ => None,
-    })
-}
-
-/// Match an explicit method target through its checked slot identity; unqualified methods can fill any compatible
-/// slot. Explicit target arguments still refuse because no checked target instantiation is retained for that clause.
-pub(super) fn method_fills_trait_slot(
+/// Use the checker's pairing to distinguish overloads of a trait method from ordinary same-named members.
+///
+/// Conformance already proves a sole eligible declaration, including adoptions whose inferred arguments are
+/// recorded after source keys are frozen. Inherited methods and overloads need a positive pairing for this exact
+/// instantiation to preserve targeted slots across receiver specialization.
+fn checked_slot_override(
     type_info: &TypeCheckInfo,
-    method: &ast::MethodDecl,
     slot: &CanonicalSymbolId,
-) -> bool {
+    arguments: &[IncanType],
+    methods: &[ast::Spanned<ast::MethodDecl>],
+    name: &str,
+    owner: &CanonicalSymbolId,
+) -> SlotOverride {
+    let mut candidates = methods
+        .iter()
+        .filter(|candidate| candidate.node.name == name && method_fills_trait_slot(type_info, &candidate.node, slot));
+    let Some(first) = candidates.next() else {
+        return inherited_slot_override(type_info, slot, arguments, name, owner);
+    };
+    let mut remaining = candidates.peekable();
+    let overloaded = remaining.peek().is_some();
+    let mut selected = std::iter::once(first).chain(remaining).filter_map(|candidate| {
+        let identity = type_info
+            .declarations
+            .method_bindings_by_span
+            .get(&candidate.span)?
+            .identity
+            .as_ref()?;
+        let needs_pairing = overloaded
+            || candidate
+                .node
+                .trait_target
+                .as_ref()
+                .is_some_and(|target| !target.node.type_args.is_empty());
+        paired_slot(type_info, identity, slot, arguments)
+            .unwrap_or(!needs_pairing)
+            .then_some(identity)
+    });
+    match (selected.next(), selected.next()) {
+        (Some(identity), None) => SlotOverride::Selected(identity.clone()),
+        (None, _) => SlotOverride::Missing,
+        _ => SlotOverride::Ambiguous,
+    }
+}
+
+/// Project the checked effective member into trait dispatch through the same receiver edge used by direct calls.
+/// Several ancestor slots can select one implementation. Distinct implementations must still resolve to one
+/// checker-paired target before a body can be retained for this adoption.
+fn inherited_slot_override(
+    type_info: &TypeCheckInfo,
+    slot: &CanonicalSymbolId,
+    arguments: &[IncanType],
+    name: &str,
+    owner: &CanonicalSymbolId,
+) -> SlotOverride {
+    let Some(edge) = type_info
+        .declarations
+        .body_ir_class_inheritance
+        .get(&owner.declaration_name)
+    else {
+        return SlotOverride::Missing;
+    };
+    let mut matched = edge
+        .inheritance
+        .methods
+        .iter()
+        .map(|member| &member.implementation)
+        .filter(|member| {
+            member.kind == incan_semantics_core::SemanticSourceTargetKind::Method
+                && member.declaration_name == name
+                && paired_slot(type_info, member, slot, arguments) == Some(true)
+        });
+    match matched.next() {
+        Some(identity) if matched.all(|other| other == identity) => SlotOverride::Selected(identity.clone()),
+        Some(_) => SlotOverride::Ambiguous,
+        None => SlotOverride::Missing,
+    }
+}
+
+/// Whether the checker's pairing for this declaration and trait selects these particular arguments.
+///
+/// A checked declaration may implement several instantiations of the same trait. An absent pairing grants no
+/// information about which instantiation an overloaded declaration implements.
+fn paired_slot(
+    type_info: &TypeCheckInfo,
+    candidate: &CanonicalSymbolId,
+    slot: &CanonicalSymbolId,
+    arguments: &[IncanType],
+) -> Option<bool> {
+    let implemented = type_info.declarations.implemented_traits.get(candidate)?;
+    let mut named = implemented
+        .iter()
+        .filter(|instantiation| declares_slot(&instantiation.trait_identity, slot))
+        .peekable();
+    named.peek()?;
+    Some(named.any(|instantiation| instantiation.arguments == arguments))
+}
+
+/// Whether a trait declaration declares a method slot: the slot's identity lies inside the trait's.
+fn declares_slot(trait_identity: &CanonicalSymbolId, slot: &CanonicalSymbolId) -> bool {
+    trait_identity.origin == slot.origin
+        && trait_identity.declaration_span.start <= slot.declaration_span.start
+        && slot.declaration_span.end <= trait_identity.declaration_span.end
+}
+
+/// Restrict explicitly targeted methods to their checked slot; the pairing proves any written instantiation.
+fn method_fills_trait_slot(type_info: &TypeCheckInfo, method: &ast::MethodDecl, slot: &CanonicalSymbolId) -> bool {
     let Some(target) = &method.trait_target else {
         return true;
     };
-    target.node.type_args.is_empty()
-        && type_info
-            .traits
-            .method_identities
-            .get(&(target.node.name.clone(), method.name.clone()))
-            == Some(slot)
+    type_info
+        .traits
+        .method_identities
+        .get(&(target.node.name.clone(), method.name.clone()))
+        == Some(slot)
 }
 
 /// Retain checked source derive slots, selecting a unique local override or the retained default body identity.
@@ -336,9 +394,9 @@ pub(in crate::body_ir) fn collect_trait_argument_witnesses(
 /// it and the type arguments that body's trait was adopted at. Imported traits without type parameters keep their own
 /// slots under the checked provider identities (see [`imported_trait_implementations`]). A class's Rust trait slots
 /// keep the methods checking bound to them; the native compiler, not this registry, proves that implementation.
-/// Unrecorded instantiations and overloaded implementations never gain a guessed target. A refused checked newtype
-/// constructor cannot contribute an implementation without its owner layout, nor can an enum whose layout was not
-/// retained.
+/// Unrecorded instantiations and overloaded implementations never gain a guessed target. Bind an adoption's
+/// written `Self` to its checked owner after pairing the declaration. An adopter without a retained layout
+/// cannot contribute an implementation.
 pub(in crate::body_ir) fn collect_local_trait_implementations(
     program: &ast::Program,
     type_info: &TypeCheckInfo,
@@ -347,22 +405,31 @@ pub(in crate::body_ir) fn collect_local_trait_implementations(
 ) -> Vec<bir::TraitImplementation> {
     let mut implementations = Vec::new();
     for declaration in &program.declarations {
-        let (adoptions, methods, properties) = match &declaration.node {
+        let (parameters, adoptions, methods, properties) = match &declaration.node {
             ast::Declaration::Model(model) if is_direct_replacement_checked_model(model, type_info) => (
+                model.type_params.as_slice(),
                 model.traits.as_slice(),
                 model.methods.as_slice(),
                 model.properties.as_slice(),
             ),
             ast::Declaration::Class(class) if is_direct_replacement_checked_class(class, type_info) => (
+                class.type_params.as_slice(),
                 class.traits.as_slice(),
                 class.methods.as_slice(),
                 class.properties.as_slice(),
             ),
-            ast::Declaration::Newtype(newtype) if is_direct_replacement_checked_newtype(newtype, type_info) => {
-                (newtype.traits.as_slice(), newtype.methods.as_slice(), &[][..])
+            ast::Declaration::Newtype(newtype)
+                if is_direct_replacement_checked_newtype(declaration.span, newtype, type_info) =>
+            {
+                (
+                    newtype.type_params.as_slice(),
+                    newtype.traits.as_slice(),
+                    newtype.methods.as_slice(),
+                    &[][..],
+                )
             }
             ast::Declaration::Enum(value) if is_direct_native_enum(value) => {
-                (value.traits.as_slice(), value.methods.as_slice(), &[][..])
+                (&[][..], value.traits.as_slice(), value.methods.as_slice(), &[][..])
             }
             _ => continue,
         };
@@ -378,6 +445,7 @@ pub(in crate::body_ir) fn collect_local_trait_implementations(
         if !retained {
             continue;
         }
+        let first = implementations.len();
         implementations.extend(imported_trait_implementations(
             program, type_info, adoptions, methods, owner,
         ));
@@ -427,8 +495,33 @@ pub(in crate::body_ir) fn collect_local_trait_implementations(
                 });
             }
         }
+        project_adoption_arguments(&mut implementations[first..], owner, parameters, type_info);
     }
     implementations
+}
+
+/// Close Self and use the accepting checker's storage for both dispatch and the default's specialization frame.
+fn project_adoption_arguments(
+    implementations: &mut [bir::TraitImplementation],
+    owner: &CanonicalSymbolId,
+    parameters: &[ast::TypeParam],
+    type_info: &TypeCheckInfo,
+) {
+    if implementations.is_empty() {
+        return;
+    }
+    let receiver = owner_self_type(&owner.declaration_name, parameters);
+    for implementation in implementations {
+        for argument in implementation.slot_arguments.iter_mut().chain(
+            implementation
+                .type_arguments
+                .iter_mut()
+                .map(|binding| &mut binding.argument),
+        ) {
+            let checked = std::mem::replace(argument, IncanType::SelfType);
+            *argument = super::super::runtime_nominals::project_type(close_self_type(checked, &receiver), type_info);
+        }
+    }
 }
 
 /// Retain a concrete getter filling a checked local trait property requirement, including local supertraits.
@@ -514,12 +607,9 @@ pub(super) fn imported_trait_implementations(
             .any(|(_, slot_name, method)| {
                 matches!(slot_name, "__eq__" | "__lt__")
                     && super::source_comparison::is_standard_slot(method, slot_name)
-                    && imported_slot_implementation(type_info, method, slot_name, methods, false, owner).is_some()
+                    && imported_slot_implementation(type_info, method, slot_name, &[], methods, false, owner).is_some()
             });
         for (trait_key, slot_name, method) in adopted_slots(type_info, name) {
-            if implementations.iter().any(|existing| &existing.method == method) {
-                continue;
-            }
             let protocol = type_info.traits.is_standard_slot(method);
             if !protocol && !is_executable_source_trait_slot(method) {
                 continue;
@@ -527,18 +617,35 @@ pub(super) fn imported_trait_implementations(
             let Some(type_arguments) = imported_slot_arguments(type_info, adoption, trait_key) else {
                 continue;
             };
+            let slot_arguments = type_arguments
+                .iter()
+                .map(|binding| binding.argument.clone())
+                .collect::<Vec<_>>();
+            // Each instantiation of one trait is its own adoption; a slot two adoptions reach at one instantiation,
+            // such as a shared standard supertrait's, is retained once.
+            if implementations
+                .iter()
+                .any(|existing| &existing.method == method && existing.slot_arguments == slot_arguments)
+            {
+                continue;
+            }
             // Source comparison bridges retain the defaults they must forward; derive-only protocols leave those slots
             // on the native derive.
             let defaults = source_comparison || !(protocol && derive_backed_protocol(type_info, trait_key, method));
             if let Some(implementation) =
-                imported_slot_implementation(type_info, method, slot_name, methods, defaults, owner)
+                imported_slot_implementation(type_info, method, slot_name, &slot_arguments, methods, defaults, owner)
             {
+                let default_arguments = if &implementation == method {
+                    type_arguments
+                } else {
+                    Vec::new()
+                };
                 implementations.push(bir::TraitImplementation {
                     owner: owner.clone(),
                     method: method.clone(),
                     implementation,
-                    slot_arguments: type_arguments.iter().map(|binding| binding.argument.clone()).collect(),
-                    type_arguments,
+                    slot_arguments,
+                    type_arguments: default_arguments,
                 });
             }
         }
@@ -701,30 +808,23 @@ pub(super) fn retained_standard_trait_key(
     None
 }
 
-/// Select the body that fills one imported slot: the adopter's only method of that name, else the slot's default when
-/// `defaults` admits it.
+/// Select the body that fills one imported slot at one instantiation of its trait: an authored or inherited
+/// implementation paired by the checker, else the slot's default when `defaults` admits it.
 pub(super) fn imported_slot_implementation(
     type_info: &TypeCheckInfo,
     method: &CanonicalSymbolId,
     slot_name: &str,
+    arguments: &[IncanType],
     methods: &[ast::Spanned<ast::MethodDecl>],
     defaults: bool,
     owner: &CanonicalSymbolId,
 ) -> Option<CanonicalSymbolId> {
     let selected_name = checked_slot_method_name(type_info, owner, slot_name);
-    let candidates = methods
-        .iter()
-        .filter(|candidate| {
-            candidate.node.name == selected_name && method_fills_trait_slot(type_info, &candidate.node, method)
-        })
-        .collect::<Vec<_>>();
-    match candidates.as_slice() {
-        [candidate] => type_info
-            .declarations
-            .method_bindings_by_span
-            .get(&candidate.span)
-            .and_then(|binding| binding.identity.clone()),
-        [] if defaults && type_info.traits.default_method_identities.contains(method) => Some(method.clone()),
+    match checked_slot_override(type_info, method, arguments, methods, selected_name, owner) {
+        SlotOverride::Selected(candidate) => Some(candidate),
+        SlotOverride::Missing if defaults && type_info.traits.default_method_identities.contains(method) => {
+            Some(method.clone())
+        }
         _ => None,
     }
 }

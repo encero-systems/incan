@@ -122,7 +122,7 @@ impl BodyBuilder<'_, '_> {
                 })
                 .ok_or("partial callable without a retained same-module constructor")?;
             if declaration.canonical.kind == SemanticSourceTargetKind::Newtype
-                && !super::partials::plain_newtype_partial(&declaration.name, self.type_info)
+                && !super::partials::plain_newtype_partial(&declaration.canonical, self.type_info)
             {
                 return Err("partial newtype constructor requiring validation".to_owned());
             }
@@ -331,6 +331,7 @@ impl BodyBuilder<'_, '_> {
         self.push_call_temp(
             bir::Callee::Function(bir::CallableTarget::Named(bir::NamedCallableTarget {
                 receiver_type: None,
+                trait_arguments: None,
                 name: target.name,
                 direct_call_id: target.direct_call_id,
                 builtin: None,

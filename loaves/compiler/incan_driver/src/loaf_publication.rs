@@ -7,6 +7,8 @@
 mod exports;
 pub(crate) mod vocab;
 
+pub use vocab::{CheckedVocabularyReport, checked_source_vocab_exports};
+
 use incan_loaf_names::artifact_stem;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -16,13 +18,14 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 
 use crate::error::{CliError, CliResult};
+use crate::session::CompilationAnalysis;
 use crate::unit::UnitDescription;
 
 use exports::{LibraryReexportResolver, module_key};
 use incan_frontend::api_metadata::{
     CHECKED_API_METADATA_SCHEMA_VERSION, CheckedApiMetadata, CheckedApiMetadataPackage, CheckedApiPackageIdentity,
     collect_checked_api_alias_metadata, collect_checked_api_metadata, materialize_api_alias_projections,
-    materialize_checked_api_public_namespaces, validate_checked_api_docstrings,
+    materialize_checked_api_public_namespaces, present_checked_api_type_names, validate_checked_api_docstrings,
 };
 use incan_frontend::ast::{Declaration, ImportKind, Visibility};
 use incan_frontend::contract_metadata::{CanonicalModelBundle, ContractMetadataPackage};
@@ -36,20 +39,21 @@ use incan_frontend::library_manifest::{
     ExecutableRepresentationExport, LibraryManifest, LibraryRustAbi, MadePrivateTypeExport, NativeUnionExport,
     NativeUnionOwnerExport, PackageInternalExports, TypeRef,
 };
-use incan_frontend::loaf_index::{LoafNativeClosure, NativeAnchors};
+use incan_frontend::loaf_index::{LoafIndex, LoafNativeClosure, NativeAnchors};
 use incan_frontend::parsed_module::ParsedModule;
 use incan_frontend::registry_metadata::{
     CHECKED_REGISTRY_METADATA_SCHEMA_VERSION, CheckedRegistryMetadataModule, CheckedRegistryMetadataPackage,
     CheckedRegistryPackageIdentity, collect_checked_registry_metadata, materialize_registry_reexport_projections,
 };
-use incan_frontend::typechecker::TypeChecker;
+use incan_frontend::typechecker::{TypeCheckInfo, TypeChecker};
 use incan_lang::interop::{RustItemKind, RustItemMetadata};
-use incan_semantics_core::IncanType;
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::body_ir::NativeUnionDeclaration;
 use incan_semantics_core::executable_representation::{
-    EXECUTABLE_REPRESENTATION_VERSION, PreparedSurface, SurfaceReader, prepare_surface,
+    EXECUTABLE_REPRESENTATION_VERSION, PreparedSurface, PublicationSource, SurfaceFragments, SurfaceReader,
+    prepare_surface_fragments,
 };
+use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind};
 
 /// Encoded Loaf artifacts retained across native compilation without retaining checked modules or Body IR.
 ///
@@ -98,6 +102,14 @@ impl PreparedLoafPublication {
     }
 }
 
+/// The common checked library manifest and any explicitly requested vocabulary report.
+pub struct LibraryPublication {
+    /// Checked declarations, exports and package metadata.
+    pub manifest: LibraryManifest,
+    /// The reporter's invocation-local vocabulary, when requested.
+    pub checked_vocabulary: Option<CheckedVocabularyReport>,
+}
+
 /// What a library unit's checking pass collects for its publication, one module at a time.
 pub struct PublicationFacts {
     /// The package identity every declaration of the unit carries.
@@ -118,6 +130,7 @@ pub struct PublicationFacts {
     /// unit's non-public registries and names the entry module's registries by its source file (`lib` for `lib.incn`,
     /// `main` for `main.incn`), as RFC 113's source-package inspection does.
     inspection: bool,
+    checked_vocabulary: Option<vocab::CheckedVocabularyCapture>,
     /// First inspected fact per exact canonical query path, shared across module visits until ABI publication.
     rust_items: BTreeMap<String, Arc<RustItemMetadata>>,
 }
@@ -135,6 +148,7 @@ impl PublicationFacts {
             registry_modules: Vec::new(),
             rust_items: BTreeMap::new(),
             inspection: false,
+            checked_vocabulary: None,
         }
     }
 
@@ -144,12 +158,26 @@ impl PublicationFacts {
         self
     }
 
+    /// Select the one canonical source that collection and checked publication will share.
+    pub fn checked_vocabulary_source(unit: &UnitDescription) -> CliResult<Option<std::path::PathBuf>> {
+        vocab::checked_vocabulary_source(unit)
+    }
+
+    /// Request checked vocabulary from the same selected source the collector was given.
+    pub fn for_checked_metadata(mut self, source: Option<std::path::PathBuf>, loaves: &Arc<LoafIndex>) -> Self {
+        self.checked_vocabulary = Some(vocab::CheckedVocabularyCapture::new(source, loaves));
+        self
+    }
+
     /// Collect one checked module's public exports, API metadata and registries.
     ///
     /// A registry declared in the unit's entry module is published under the module path `lib`, or under its source
     /// file's name for an inspection; a migration tombstone from that same module is published at the package root
     /// because that is where consumers import its former name.
     pub fn visit(&mut self, module: &ParsedModule, checker: &TypeChecker, entry: bool) {
+        if let Some(vocabulary) = &mut self.checked_vocabulary {
+            vocabulary.visit(module, checker.type_info());
+        }
         self.collect_native_rust_items(module, checker);
         let exports = collect_checked_public_exports(&module.ast, checker);
         let published_module_path = if entry {
@@ -243,14 +271,33 @@ impl PublicationFacts {
 
     /// Build the Loaf's library manifest: the entry module's public names, its checked API and identity graph, its
     /// public registries, prepared vocabulary and publishable contract models. `modules` are the unit's checked
-    /// modules, for diagnostics.
+    /// modules, for diagnostics. Their analysis identifies the declarations named by checked API type carriers.
     pub fn library_manifest(
+        self,
+        modules: &[ParsedModule],
+        entry: &ParsedModule,
+        unit: &UnitDescription,
+        analysis: &CompilationAnalysis,
+        model_bundles: &[CanonicalModelBundle],
+    ) -> CliResult<LibraryManifest> {
+        self.library_publication(modules, entry, unit, analysis, model_bundles)
+            .map(|publication| publication.manifest)
+    }
+
+    /// Finish the library manifest and, for a checked source inspection, make its API readable after deriving
+    /// semantic identities. Ordinary publication keeps the checked type keys needed by library consumers.
+    pub fn library_publication(
         mut self,
         modules: &[ParsedModule],
         entry: &ParsedModule,
         unit: &UnitDescription,
+        analysis: &CompilationAnalysis,
         model_bundles: &[CanonicalModelBundle],
-    ) -> CliResult<LibraryManifest> {
+    ) -> CliResult<LibraryPublication> {
+        let checked_vocabulary = self
+            .checked_vocabulary
+            .map(vocab::CheckedVocabularyCapture::finish)
+            .transpose()?;
         materialize_api_alias_projections(&mut self.api_modules);
         // A project's shared library is checked as its program is: it publishes no API, so its docstrings are free.
         let documented = if unit.program_checks {
@@ -258,7 +305,7 @@ impl PublicationFacts {
         } else {
             &self.api_modules[..]
         };
-        let docstring_errors = rendered_docstring_errors(documented, modules);
+        let docstring_errors = rendered_docstring_errors(documented, modules, analysis)?;
         if !docstring_errors.is_empty() {
             return Err(CliError::failure(docstring_errors.trim_end()));
         }
@@ -283,7 +330,9 @@ impl PublicationFacts {
                 .then_with(|| left.name.cmp(&right.name))
         });
         manifest.made_private_types = self.made_private_types;
-        manifest.vocab = vocab::prepared_registration(unit)?;
+        if checked_vocabulary.is_none() {
+            manifest.vocab = vocab::prepared_registration(unit)?;
+        }
         manifest.rust_abi =
             LibraryRustAbi::from_items(self.rust_items.into_values().map(Arc::unwrap_or_clone).collect());
         // A project's shared library publishes its package-internal section; no other Loaf does (DD-0007). It lists
@@ -328,6 +377,12 @@ impl PublicationFacts {
             .identity_graph
             .extend_checked_api_exports(&self.package, &api, &self.exports_by_source_module)
             .map_err(|error| CliError::failure(format!("failed to publish checked module identities: {error}")))?;
+        if self.inspection && checked_vocabulary.is_some() {
+            for module in &mut api.modules {
+                let checked = checked_api_module(analysis, &module.module_path)?;
+                present_checked_api_type_names(module, checked);
+            }
+        }
         manifest.contract_metadata.api = Some(api);
 
         // ---- Public registries ----
@@ -349,7 +404,10 @@ impl PublicationFacts {
             }),
             modules: self.registry_modules,
         });
-        Ok(manifest)
+        Ok(LibraryPublication {
+            manifest,
+            checked_vocabulary,
+        })
     }
 }
 
@@ -377,6 +435,68 @@ pub fn prepare_executable_surface(
     bodies: &[BodyIrModule],
     native_storage: bool,
 ) -> CliResult<PreparedSurface> {
+    let surface = prepare_executable_fragments(manifest, bodies, native_storage)?;
+    surface.encode(manifest, native_storage, |_| false, &BTreeMap::new())
+}
+
+/// Checked Loaf fragments and the exact public identities used to select them.
+pub struct LoafSurfaceFragments {
+    public: BTreeSet<CanonicalSymbolId>,
+    /// Checked declarations that remain owned by the producer until its plan is ready.
+    pub fragments: SurfaceFragments,
+}
+
+impl LoafSurfaceFragments {
+    /// Encode checked fragments and bind a generic newtype to its native item only when the plan exports it.
+    pub fn encode(
+        self,
+        manifest: &LibraryManifest,
+        native_storage: bool,
+        native_export: impl Fn(&CanonicalSymbolId) -> bool,
+        sources: &BTreeMap<&str, PublicationSource<'_>>,
+    ) -> CliResult<PreparedSurface> {
+        let linked_layout = |fragment: &mut incan_semantics_core::executable_representation::ExecutableDeclaration| {
+            if let Some(model) = fragment.nominal_mut()
+                && model.canonical.kind == SemanticSourceTargetKind::Newtype
+                && !model.type_parameters.is_empty()
+                && native_export(&model.canonical)
+                && let Some(path) = incan_semantics_core::body_ir::loaf_item_path(&model.canonical)
+            {
+                model.native_item = path;
+            }
+            incan_frontend::body_ir::publish_linked_layout(fragment)
+        };
+        let surface = self
+            .fragments
+            .encode(
+                &manifest.name,
+                &manifest.version,
+                &self.public,
+                native_storage.then_some(&linked_layout),
+                sources,
+            )
+            .map_err(|error| {
+                CliError::failure(format!(
+                    "failed to encode the executable representation of {}: {error}",
+                    manifest.name
+                ))
+            })?;
+        if tracing::enabled!(target: "incan::invocation", tracing::Level::DEBUG) {
+            let reader = SurfaceReader::open(&surface.bytes).map_err(|error| CliError::failure(error.to_string()))?;
+            tracing::debug!(target: "incan::invocation", package = %manifest.name, coverage = ?reader.index().declarations, "published governed coverage");
+        }
+        Ok(surface)
+    }
+}
+
+/// Select the checked fragments and native static bindings before the Loaf's plan is built.
+/// Dependency modules contribute receiver frames selected by checked class edges. Publication still limits its
+/// declaration inventory to the package that owns the manifest.
+pub fn prepare_executable_fragments(
+    manifest: &LibraryManifest,
+    bodies: &[BodyIrModule],
+    native_storage: bool,
+) -> CliResult<LoafSurfaceFragments> {
     // A Body IR gap refuses publication of that executable body. A compiled export can independently publish its
     // declaration frame, because consumers call its rlib item rather than instantiate its implementation.
     let public = public_executable_identities(manifest);
@@ -386,26 +506,58 @@ pub fn prepare_executable_surface(
         .filter(|body| body.first_representation_gap().is_some())
         .filter_map(|body| body.canonical.clone())
         .collect::<BTreeSet<_>>();
-    let surface = prepare_surface(
-        bodies,
-        &manifest.name,
-        &manifest.version,
-        &public,
-        &unrepresentable,
-        native_storage,
-        native_storage.then_some(incan_frontend::body_ir::publish_linked_layout),
-    )
-    .map_err(|error| {
-        CliError::failure(format!(
-            "failed to produce the executable representation of {}: {error}",
-            manifest.name
-        ))
-    })?;
-    if tracing::enabled!(target: "incan::invocation", tracing::Level::DEBUG) {
-        let reader = SurfaceReader::open(&surface.bytes).map_err(|error| CliError::failure(error.to_string()))?;
-        tracing::debug!(target: "incan::invocation", package = %manifest.name, coverage = ?reader.index().declarations, "published governed coverage");
+    let fragments = prepare_surface_fragments(bodies, &manifest.name, &public, &unrepresentable, native_storage)
+        .map_err(|error| {
+            CliError::failure(format!(
+                "failed to produce the executable representation of {}: {error}",
+                manifest.name
+            ))
+        })?;
+    Ok(LoafSurfaceFragments { public, fragments })
+}
+
+/// Report each unavailable public declaration once, using the same audit that selected the published surface.
+pub fn report_uncovered_declarations(
+    manifest: &LibraryManifest,
+    surface: &PreparedSurface,
+    sources: &BTreeMap<&str, PublicationSource<'_>>,
+) {
+    use incan_frontend::{ast::Span, diagnostics::CompileError};
+    use incan_semantics_core::{SemanticSourceTargetKind, canonical_module_identity};
+
+    for refusal in &surface.uncovered {
+        let Some(owner) = canonical_module_identity(&refusal.identity) else {
+            continue;
+        };
+        let Some(source) = sources.get(owner.as_str()) else {
+            continue;
+        };
+        let detail = refusal
+            .form
+            .as_deref()
+            .map_or_else(|| refusal.reason.to_string(), str::to_owned);
+        let hint = match refusal.identity.kind {
+            SemanticSourceTargetKind::Function
+            | SemanticSourceTargetKind::Method
+            | SemanticSourceTargetKind::Partial => {
+                "Programs cannot call this declaration until its body compiles. Fix the form here and rebuild the Loaf."
+            }
+            _ => {
+                "Programs that need this declaration's executable representation cannot use it until the Loaf can publish it."
+            }
+        };
+        let warning = CompileError::warning(
+            format!(
+                "Loaf `{}` version {} could not publish `{}`: {detail}",
+                manifest.name, manifest.version, refusal.identity.declaration_name,
+            ),
+            Span::new(refusal.span.start, refusal.span.end),
+        )
+        .with_stable_code("INCAN-N0101")
+        .with_primary_label("publication stopped here")
+        .with_hint(hint);
+        crate::diagnostics::render_module_warnings(source.file, source.text, &[warning]);
     }
-    Ok(surface)
 }
 
 /// Prepare a Loaf's artifact set using the same executable surface that selected its native bindings.
@@ -414,16 +566,36 @@ pub fn prepare_executable_surface(
 pub fn prepare_loaf_publication(
     dir: &Path,
     mut manifest: LibraryManifest,
-    surface: Vec<u8>,
+    prepared_surface: PreparedSurface,
     closure: &LoafNativeClosure,
     anchors: &NativeAnchors,
     graph: Option<&[u8]>,
     install: Option<&LoafInstallRecord>,
 ) -> CliResult<PreparedLoafPublication> {
     let name = manifest.name.clone();
+    let PreparedSurface {
+        mut bytes,
+        receiver_bytes,
+        ..
+    } = prepared_surface;
+    let receiver_section = if receiver_bytes.is_empty() {
+        None
+    } else {
+        let offset = u64::try_from(bytes.len())
+            .map_err(|error| CliError::failure(format!("executable declaration section is too large: {error}")))?;
+        let section = incan_frontend::library_manifest::ClassReceiverSectionExport {
+            offset,
+            declaration_digest: hex::encode(Sha256::digest(&bytes)),
+            receiver_digest: hex::encode(Sha256::digest(&receiver_bytes)),
+        };
+        bytes.extend(receiver_bytes);
+        Some(section)
+    };
+    let surface = bytes;
     manifest.contract_metadata.executable_representation = Some(ExecutableRepresentationExport {
         representation_version: EXECUTABLE_REPRESENTATION_VERSION,
         content_digest: hex::encode(Sha256::digest(&surface)),
+        receiver_section,
     });
     let index_reexports = install.is_some();
     let rust_abi = prepare_rust_abi_cache(&mut manifest, index_reexports)?;
@@ -465,7 +637,7 @@ pub fn write_loaf(
     graph: Option<&[u8]>,
 ) -> CliResult<()> {
     let surface = prepare_executable_surface(&manifest, bodies, false)?;
-    prepare_loaf_publication(dir, manifest, surface.bytes, closure, anchors, graph, None)?.write(dir)
+    prepare_loaf_publication(dir, manifest, surface, closure, anchors, graph, None)?.write(dir)
 }
 
 /// Publish native facts through the indexed ABI codec. An install sidecar lets a consumer select explicit Rust
@@ -555,10 +727,24 @@ fn native_union_member(ty: &IncanType) -> CliResult<TypeRef> {
     })
 }
 
-/// Render each checked API docstring refusal against the source of the module it names, or as its bare message when
-/// that module is not among the unit's checked modules.
-fn rendered_docstring_errors(documented: &[CheckedApiMetadata], modules: &[ParsedModule]) -> String {
-    validate_checked_api_docstrings(documented)
+/// Borrow the exact module's nominal facts for the type references its checker projected into the API.
+fn checked_api_module<'a>(analysis: &'a CompilationAnalysis, module_path: &[String]) -> CliResult<&'a TypeCheckInfo> {
+    analysis.type_info_for_module_path(module_path).ok_or_else(|| {
+        CliError::failure(format!(
+            "missing checked type facts for API module `{}`",
+            module_key(module_path)
+        ))
+    })
+}
+
+/// Render checked API docstring refusals with their source spans and the declaring module's type names.
+fn rendered_docstring_errors(
+    documented: &[CheckedApiMetadata],
+    modules: &[ParsedModule],
+    analysis: &CompilationAnalysis,
+) -> CliResult<String> {
+    let diagnostics = validate_checked_api_docstrings(documented, |path| checked_api_module(analysis, path))?;
+    Ok(diagnostics
         .into_iter()
         .map(|diagnostic| {
             match modules
@@ -573,5 +759,5 @@ fn rendered_docstring_errors(documented: &[CheckedApiMetadata], modules: &[Parse
                 None => format!("{}\n", diagnostic.error.message),
             }
         })
-        .collect::<String>()
+        .collect::<String>())
 }

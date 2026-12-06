@@ -96,6 +96,7 @@ fn check(source: &str, info: &RustTypeInfo) -> Result<(TypeChecker, Span), Box<d
     let (program, span) = constructor_call(source)?;
     let mut checker = TypeChecker::new();
     let result = checker.check_rust_named_field_constructor_call(OWNER, info, arguments(&program)?, span);
+    checker.assert_retained_test_diagnostics();
     if checker.errors.is_empty() {
         assert_eq!(result, ResolvedType::RustPath(OWNER.into()));
     }

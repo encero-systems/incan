@@ -1,19 +1,19 @@
 // Settle runtime dependencies against preserved ordinary frames. Included by `lowering.rs`.
 
-/// Resume preserved ordinary frames against the exact runtime declaration closure the frontend resolved.
+/// Resume preserved ordinary frames against the exact runtime declaration closure the frontend resolved. The shared
+/// completion validates the introduced declarations after it narrows both invocation paths to their new facts.
 pub fn resume_unit_plan(
     continuation: UnitContinuation,
     modules: &[BodyIrModule],
     inputs: &UnitInputs<'_>,
     published: &mut Vec<NativeUnionDeclaration>,
-) -> Result<UnitPlanning, String> {
-    let entry = validate_plan_inputs(
-        modules,
-        inputs.sources,
-        inputs.files,
-        inputs.entry,
-        &continuation.context,
-    )?;
+) -> Result<UnitPlanning, crate::LoweringError> {
+    let entry = checked_entry(modules, inputs.entry)?;
+    if inputs.sources.len() != modules.len() || inputs.files.len() != modules.len() {
+        return Err("invalid Body IR project source provenance".into());
+    }
+    validate_program_entry_selection(modules, entry, &continuation.context)?;
+    validate_conversion_placement(modules, entry)?;
     let modules: Vec<_> = modules
         .iter()
         .zip(inputs.sources.iter().zip(inputs.files))
@@ -27,6 +27,7 @@ pub fn resume_unit_plan(
         inputs.tests,
         inputs.package_versions,
         inputs.linked_static_exports,
+        inputs.dependency_diagnostics,
         published,
     )
 }
@@ -37,7 +38,7 @@ pub fn complete_recorded_runtime_plan(
     continuation: UnitContinuation,
     inputs: &crate::RecordedRuntimeInputs<'_>,
     published: &mut Vec<NativeUnionDeclaration>,
-) -> Result<UnitPlanning, String> {
+) -> Result<UnitPlanning, crate::LoweringError> {
     let mut modules = Vec::with_capacity(inputs.selected.len());
     let mut entry = None;
     for &index in inputs.selected {
@@ -57,6 +58,7 @@ pub fn complete_recorded_runtime_plan(
         inputs.tests,
         inputs.package_versions,
         inputs.linked_static_exports,
+        inputs.dependency_diagnostics,
         published,
     )
 }
@@ -71,8 +73,9 @@ fn complete_runtime_plan(
     tests: &[String],
     package_versions: &BTreeMap<String, String>,
     linked_static_exports: &BTreeMap<CanonicalSymbolId, LinkedStaticAccessors>,
+    dependency_diagnostics: &Arc<incan_semantics_core::executable_representation::ExecutableDiagnosticFacts>,
     published: &mut Vec<NativeUnionDeclaration>,
-) -> Result<UnitPlanning, String> {
+) -> Result<UnitPlanning, crate::LoweringError> {
     let trace = traced("INCAN_TRACE_LOWERING");
     let source_files = runtime_source_files(modules)?;
     let previous_nominal_count = continuation.context.nominal_declarations.len();
@@ -87,6 +90,7 @@ fn complete_runtime_plan(
         added_context || callables_changed,
     )?;
     let c = &mut continuation;
+    c.program.dependency_diagnostics = Arc::clone(dependency_diagnostics);
     let mut inventories = Inventories {
         models: std::mem::take(&mut c.models),
         enums: std::mem::take(&mut c.enums),

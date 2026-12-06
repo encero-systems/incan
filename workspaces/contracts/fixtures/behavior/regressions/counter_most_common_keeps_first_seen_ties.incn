@@ -1,0 +1,20 @@
+# behavior: Counter.most_common returns highest counts first with ties in first-seen order (#3610)
+# expect-stdout:
+#   0
+#   green 3
+#   red 2
+#   blue 2
+#   green 3
+#   red 2
+
+from std.collections import Counter
+
+
+def main() -> None:
+    """Check all counts, a bounded prefix, and the empty selection."""
+    counter = Counter.from_iter(["red", "blue", "green", "blue", "red", "green", "green"])
+    println(len(counter.most_common(0)))
+    for key, count in counter.most_common():
+        println(f"{key} {count}")
+    for key, count in counter.most_common(2):
+        println(f"{key} {count}")

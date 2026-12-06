@@ -192,20 +192,12 @@ impl TypeCheckInfo {
         let stable_contexts = self.stable_declaration_contexts(declarations);
         for (&span, identity) in &self.references.resolved_identities {
             let subject = CompilerNodeId::expression_at(module_identity, span);
-            Self::record_semantic_reference(facts, &subject, span, identity, declarations);
             let stable_context = self
                 .references
                 .stable_declaration_contexts
                 .get(&span)
-                .cloned()
-                .or_else(|| stable_contexts.get(identity).cloned());
-            if let Some(context) = stable_context {
-                facts.push(SemanticFact::new(
-                    subject.clone(),
-                    SemanticFactKind::StableDeclarationContext,
-                    SemanticFactValue::stable_declaration_context(context),
-                ));
-            }
+                .or_else(|| stable_contexts.get(identity));
+            Self::record_semantic_reference(facts, &subject, span, identity, stable_context, declarations);
             if let Some(owner) = self.body_ir_reference_requirement(span, identity) {
                 facts.push(SemanticFact::new(
                     subject.clone(),
@@ -219,13 +211,13 @@ impl TypeCheckInfo {
             let source_span = span;
             for (indices, identity) in identities {
                 let subject = CompilerNodeId::expression_type_component_at(module_identity, span, indices);
-                Self::record_semantic_reference(facts, &subject, source_span, identity, declarations);
+                Self::record_semantic_reference(facts, &subject, source_span, identity, None, declarations);
             }
         }
     }
 
-    /// Keep each synthetic iteration call's canonical target separate from the written iterable's call facts.
-    /// Dependency loading must see the selected defaults before Body IR lowers the loop into calls.
+    /// Publish each hook's checked target and enclosing declaration under its own protocol-call role.
+    /// Dependency loading needs the member and owner before Body IR lowers the loop into calls.
     pub(super) fn record_semantic_iteration_facts(
         &self,
         module_identity: &str,
@@ -241,17 +233,25 @@ impl TypeCheckInfo {
                     continue;
                 };
                 let subject = CompilerNodeId::protocol_call_at(module_identity, span, role);
-                Self::record_semantic_reference(facts, &subject, span, identity, declarations);
+                Self::record_semantic_reference(
+                    facts,
+                    &subject,
+                    span,
+                    identity,
+                    hook.declaration_context.as_ref(),
+                    declarations,
+                );
             }
         }
     }
 
-    /// Attach one exact canonical target and its unique nearest owner, shared by written and synthetic references.
+    /// Attach the resolved target, its checked declaring context, and the nearest declaration that reads it.
     pub(super) fn record_semantic_reference(
         facts: &mut Vec<SemanticFact>,
         subject: &CompilerNodeId,
         span: incan_semantics_core::HirSourceSpan,
         identity: &CanonicalSymbolId,
+        context: Option<&CanonicalStableDeclarationContext>,
         declarations: &BTreeSet<&CanonicalSymbolId>,
     ) {
         facts.push(SemanticFact::new(
@@ -264,6 +264,13 @@ impl TypeCheckInfo {
             SemanticFactKind::SymbolIdentity,
             SemanticFactValue::canonical_identity(identity.clone()),
         ));
+        if let Some(context) = context {
+            facts.push(SemanticFact::new(
+                subject.clone(),
+                SemanticFactKind::StableDeclarationContext,
+                SemanticFactValue::stable_declaration_context(context.clone()),
+            ));
+        }
         if let Some(owner) =
             incan_semantics_core::dependencies::closest_declaring_owner(declarations.iter().copied(), span)
         {
@@ -427,13 +434,17 @@ impl TypeCheckInfo {
             },
             IncanType::RefMut(inner) => IncanType::RefMut(Box::new(self.qualify_semantic_type(*inner))),
             IncanType::TypeToken(inner) => IncanType::TypeToken(Box::new(self.qualify_semantic_type(*inner))),
-            IncanType::Function {
-                mut params,
-                return_type,
-            } => {
-                for parameter in &mut params {
-                    parameter.ty = self.qualify_semantic_type(parameter.ty.clone());
-                }
+            IncanType::Function { params, return_type } => {
+                let params = params
+                    .into_iter()
+                    .map(|mut parameter| {
+                        parameter.ty = self.qualify_semantic_type(parameter.ty);
+                        if parameter.input_access == incan_semantics_core::IncanInputAccess::Inferred {
+                            (parameter.ty, parameter.input_access) = self.project_function_input(parameter.ty);
+                        }
+                        parameter
+                    })
+                    .collect();
                 IncanType::Function {
                     params,
                     return_type: Box::new(self.qualify_semantic_type(*return_type)),

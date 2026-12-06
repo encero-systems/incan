@@ -1,0 +1,61 @@
+# behavior: Civil arithmetic preserves dates and differences and refuses shifts outside the supported years (#3610)
+# expect-stdout-contains:
+#   test_civil_date_boundaries.incn::test_day_numbers_distinguish_gregorian_century_boundaries PASSED
+#   test_civil_date_boundaries.incn::test_day_and_month_shifts_refuse_out_of_range_years PASSED
+
+"""Calendar arithmetic at the ends of the civil year range."""
+
+from std.datetime import Date, DateTimeError, TimeDelta
+
+
+pub def test_day_numbers_distinguish_gregorian_century_boundaries() -> Result[None, DateTimeError]:
+    """Keep weekday and day differences correct across leap and common centuries."""
+    first = Date.from_fields(1, 1, 1)?
+    last = Date.from_fields(9999, 12, 31)?
+    assert first.weekday() == 1
+    assert last.weekday() == 5
+
+    common_february = Date.from_fields(1900, 2, 28)?
+    common_march = Date.from_fields(1900, 3, 1)?
+    leap_february = Date.from_fields(2000, 2, 28)?
+    leap_march = Date.from_fields(2000, 3, 1)?
+    assert common_february < common_march
+    assert leap_february < leap_march
+    common_days = common_march - common_february
+    leap_days = leap_march - leap_february
+    if isinstance(common_days, TimeDelta):
+        assert common_days.days == 1
+    else:
+        assert false, "date subtraction must return a day interval"
+    if isinstance(leap_days, TimeDelta):
+        assert leap_days.days == 2
+    else:
+        assert false, "date subtraction must return a day interval"
+    return Ok(None)
+
+
+pub def test_day_and_month_shifts_refuse_out_of_range_years() -> Result[None, DateTimeError]:
+    """Preserve the extreme dates and reject offsets that cross either endpoint."""
+    first = Date.from_fields(1, 1, 1)?
+    last = Date.from_fields(9999, 12, 31)?
+    assert first.add_days(0) == first
+    assert last.add_months(0) == last
+    assert shift_day_past_last_date() raises ValueError
+    assert shift_month_before_first_date() raises ValueError
+    assert shift_month_past_last_date() raises ValueError
+    return Ok(None)
+
+
+def shift_day_past_last_date() -> None:
+    """Try advancing by one day from the final valid date."""
+    _ = Date(year=9999, month=12, day=31).add_days(1)
+
+
+def shift_month_before_first_date() -> None:
+    """Try moving into the month before January of year one."""
+    _ = Date(year=1, month=1, day=1).add_months(-1)
+
+
+def shift_month_past_last_date() -> None:
+    """Try moving into the month after December of year 9999."""
+    _ = Date(year=9999, month=12, day=31).add_months(1)

@@ -165,6 +165,23 @@ impl TypeCheckInfo {
         self.references.resolved_identities.insert(span, identity);
     }
 
+    /// Retain the checked member and its enclosing source declaration together for stable dependency reads.
+    pub(in crate::typechecker) fn record_resolved_member_identity(
+        &mut self,
+        span: Span,
+        identity: CanonicalSymbolId,
+        owner: CanonicalSymbolId,
+    ) {
+        self.record_resolved_identity(span, identity);
+        self.references.stable_declaration_contexts.insert(
+            span,
+            incan_semantics_core::CanonicalStableDeclarationContext {
+                owner,
+                binding_ordinal: 0,
+            },
+        );
+    }
+
     /// Return the canonical binding selected for a statement-owned write target.
     pub fn resolved_write_identity(&self, span: Span, name: &str) -> Option<&CanonicalSymbolId> {
         self.references.resolved_write_identities.get(&(span, name.to_string()))
@@ -559,6 +576,7 @@ impl TypeCheckInfo {
             callable_params: self.calls.call_site_callable_params.remove(&key),
             monomorph_type_args: self.calls.call_site_monomorph_type_args.remove(&key),
             body_ir_constructor_type: self.calls.body_ir_constructor_types.remove(&key),
+            body_ir_generic_newtype_constructor: self.calls.body_ir_generic_newtype_constructors.remove(&key),
             body_ir_call_type_arguments: self.calls.body_ir_call_type_arguments.remove(&key),
             body_ir_call_result_type: self.calls.body_ir_call_result_types.remove(&key),
             body_ir_factory_owner_type: self.calls.body_ir_factory_owner_types.remove(&key),
@@ -571,7 +589,7 @@ impl TypeCheckInfo {
         }
     }
 
-    /// Clear only direct-route hook facts between two synthetic resolutions, leaving legacy's probe state unchanged.
+    /// Clear the hook's reference and direct call facts before the next synthetic resolution uses the same span.
     pub(crate) fn clear_body_ir_call_site_facts(&mut self, span: Span) {
         let key = span;
         self.protocols.explicit_input_calls.remove(&key);
@@ -580,11 +598,14 @@ impl TypeCheckInfo {
         self.calls.body_ir_reexport_calls.remove(&key);
         self.calls.body_ir_string_slice_members.remove(&key);
         self.calls.body_ir_constructor_types.remove(&key);
+        self.calls.body_ir_generic_newtype_constructors.remove(&key);
         self.calls.body_ir_call_type_arguments.remove(&key);
         self.calls.body_ir_call_result_types.remove(&key);
         self.calls.body_ir_factory_owner_types.remove(&key);
         self.calls.body_ir_async_call_targets.remove(&key);
         self.calls.body_ir_self_result_methods.remove(&key);
+        self.references.resolved_identities.remove(&key);
+        self.references.stable_declaration_contexts.remove(&key);
         self.traits.self_method_identities.remove(&key);
         self.traits.self_method_result_types.remove(&key);
         self.traits.self_method_params.remove(&key);
@@ -654,6 +675,11 @@ impl TypeCheckInfo {
             &mut self.calls.body_ir_constructor_types,
             key,
             facts.body_ir_constructor_type,
+        );
+        put(
+            &mut self.calls.body_ir_generic_newtype_constructors,
+            key,
+            facts.body_ir_generic_newtype_constructor,
         );
         put(
             &mut self.calls.body_ir_call_type_arguments,

@@ -235,7 +235,11 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         out: &mut Vec<bir::Statement>,
     ) {
         let value_ty = self.resolve_ty(tuple_unpack.value.span);
-        if let Some(reason) = unsupported_tuple_destructure(&value_ty, tuple_unpack.names.len()) {
+        if let Some(reason) = unsupported_tuple_destructure(
+            &value_ty,
+            tuple_unpack.names.len(),
+            &self.type_info.declarations.named_type_identities,
+        ) {
             self.push_unsupported_stmt(reason, span, out);
             return;
         }
@@ -328,7 +332,11 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         out: &mut Vec<bir::Statement>,
     ) {
         let value_ty = self.resolve_ty(tuple_assign.value.span);
-        if let Some(reason) = unsupported_tuple_destructure(&value_ty, tuple_assign.targets.len()) {
+        if let Some(reason) = unsupported_tuple_destructure(
+            &value_ty,
+            tuple_assign.targets.len(),
+            &self.type_info.declarations.named_type_identities,
+        ) {
             self.push_unsupported_stmt(reason, span, out);
             return;
         }

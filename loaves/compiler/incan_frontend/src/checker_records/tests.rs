@@ -23,7 +23,9 @@ fn scalar_scope_requires_checked_types_and_a_closed_return() -> Result<(), Box<d
     let mut checker = TypeChecker::new();
     checker.set_current_module_path(Some(vec!["main".into()]));
     assert!(super::closed_scalar_scopes(&parsed, &checker).is_empty());
-    checker.check_program(&parsed).map_err(|errors| format!("{errors:?}"))?;
+    checker
+        .check_test_program(&parsed)
+        .map_err(|errors| format!("{errors:?}"))?;
     let scopes = super::closed_scalar_scopes(&parsed, &checker);
     let slots = parsed
         .declarations
@@ -77,7 +79,7 @@ fn provider_index_with_identities(
     checker.set_current_package_identity(Some("provider".into()));
     checker.set_current_module_path(Some(vec!["lib".into()]));
     checker
-        .check_program(&provider)
+        .check_test_program(&provider)
         .map_err(|errors| format!("{errors:?}"))?;
     let exports = collect_checked_public_exports(&provider, &checker);
     let identities = exports
@@ -109,7 +111,7 @@ fn program_owner_publishes_exact_package_declaration_read() -> Result<(), Box<dy
     checker.set_current_module_path(Some(vec!["main".into()]));
     checker.set_loaves(loaves);
     checker
-        .check_program(&consumer)
+        .check_test_program(&consumer)
         .map_err(|errors| format!("{errors:?}"))?;
 
     let owner = consumer
@@ -180,18 +182,18 @@ fn program_owner_publishes_exact_package_declaration_read() -> Result<(), Box<dy
     Ok(())
 }
 
-/// Public-package fields with the same spelling retain the selected model in each dependency identity.
+/// Public-package members retain the selected model, including fields bound through a module-qualified constructor.
 #[test]
 fn public_package_member_reads_keep_their_selected_nominal() -> Result<(), Box<dyn std::error::Error>> {
-    let provider = "pub model First:\n    pub pin: Option[int] = None\n\n    pub def message(self) -> str:\n        return \"first\"\n\npub model Second:\n    pub pin: Option[int] = None\n\n    pub def message(self) -> str:\n        return \"second\"\n";
+    let provider = "pub model First:\n    pub pin: Option[int] = None\n\n    pub def message(self) -> str:\n        return \"first\"\n\npub model Second:\n    pub pin: Option[int] = None\n\n    pub def message(self) -> str:\n        return \"second\"\n\npub model Constructed:\n    pub pin: int\n";
     let (loaves, _directory) = provider_index(provider)?;
-    let source = "from pub::provider import First, Second\n\ndef first(value: First) -> Option[int]:\n    return value.pin\n\ndef second(value: Second) -> Option[int]:\n    return value.pin\n\ndef first_message(value: First) -> str:\n    return value.message()\n\ndef second_message(value: Second) -> str:\n    return value.message()\n";
+    let source = "from pub::provider import First, Second\nimport pub::provider as dep\n\ndef first(value: First) -> Option[int]:\n    return value.pin\n\ndef second(value: Second) -> Option[int]:\n    return value.pin\n\ndef first_message(value: First) -> str:\n    return value.message()\n\ndef second_message(value: Second) -> str:\n    return value.message()\n\ndef construct() -> None:\n    _value = dep.Constructed(pin=1)\n";
     let consumer = program(source)?;
     let mut checker = TypeChecker::new();
     checker.set_current_module_path(Some(vec!["main".into()]));
     checker.set_loaves(loaves);
     checker
-        .check_program(&consumer)
+        .check_test_program(&consumer)
         .map_err(|errors| format!("{errors:?}"))?;
     let facts = checker.type_info().semantic_fact_store(&["main".into()]);
     let contexts = stable_dependency_contexts(&facts);
@@ -208,12 +210,51 @@ fn public_package_member_reads_keep_their_selected_nominal() -> Result<(), Box<d
     assert_eq!(
         reads,
         vec![
+            "member/field:pub::provider::lib::pin#in(model:pub::provider::lib::Constructed)[0]",
             "member/field:pub::provider::lib::pin#in(model:pub::provider::lib::First)[0]",
             "member/field:pub::provider::lib::pin#in(model:pub::provider::lib::Second)[0]",
             "member/method:pub::provider::lib::message#in(model:pub::provider::lib::First)[0]",
             "member/method:pub::provider::lib::message#in(model:pub::provider::lib::Second)[0]",
         ]
     );
+    Ok(())
+}
+
+/// Direct and inherited calls publish the same declaring trait for a compiled generic method.
+#[test]
+fn public_generic_trait_methods_keep_their_declaring_trait() -> Result<(), Box<dyn std::error::Error>> {
+    let provider = "pub trait Catalog[T with Clone]:\n    def item(self) -> T\n\npub trait OrderedCatalog[T with Clone] with Catalog[T]:\n    def ordered(self) -> Self\n";
+    let (loaves, _directory) = provider_index(provider)?;
+    let consumer = program(
+        "from pub::provider import Catalog, OrderedCatalog\n\ndef direct(catalog: Catalog[int]) -> int:\n    return catalog.item()\n\ndef inherited(catalog: OrderedCatalog[int]) -> int:\n    return catalog.item()\n",
+    )?;
+    let module = vec!["main".into()];
+    let mut checker = TypeChecker::new();
+    checker.set_current_module_path(Some(module.clone()));
+    checker.set_loaves(loaves);
+    checker
+        .check_test_program(&consumer)
+        .map_err(|errors| format!("{errors:?}"))?;
+
+    let facts = checker.type_info().semantic_fact_store(&module);
+    let contexts = stable_dependency_contexts(&facts);
+    let references = checker
+        .type_info()
+        .references
+        .resolved_identities
+        .values()
+        .filter(|identity| identity.declaration_name == "item")
+        .collect::<Vec<_>>();
+    assert_eq!(references.len(), 2);
+    for member in references {
+        assert_eq!(
+            checker
+                .stable_dependency_identity_with_context(member, contexts.get(member))
+                .map(|stable| stable.render_compact())
+                .as_deref(),
+            Some("member/method:pub::provider::lib::item#in(trait:pub::provider::lib::Catalog)[0]")
+        );
+    }
     Ok(())
 }
 
@@ -249,7 +290,7 @@ fn sibling_nominal_member_stable_dependency_identity_keeps_owner() -> Result<(),
     checker.register_dependency_module_path_segments("engine_messages", module_path);
     checker.select_dependency_interfaces(vec![interface]);
     checker
-        .check_with_imports(&consumer, &[("engine_messages", &provider)])
+        .check_test_program_with_imports(&consumer, &[("engine_messages", &provider)])
         .map_err(|errors| format!("{errors:?}"))?;
 
     let mut reads = checker
@@ -321,7 +362,7 @@ fn local_field_reads_keep_their_stable_declaration_owner() -> Result<(), Box<dyn
     let mut checker = TypeChecker::new();
     checker.set_current_module_path(Some(vec!["engine_programs".into()]));
     checker
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
     let owner = checker
         .symbols
@@ -360,7 +401,7 @@ fn body_parameter_reads_stay_inside_their_owner() -> Result<(), Box<dyn std::err
     let mut checker = TypeChecker::new();
     checker.set_current_module_path(Some(vec!["apple_sdk".into()]));
     checker
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
     let outputs = checked_owner_record_outputs(&program, &checker, &["apple_sdk".into()])?;
     let CheckedOwnerRecordOutput::Value(owner) = &outputs[0] else {
@@ -379,7 +420,9 @@ fn local_callee_identity(source: &str) -> Result<String, Box<dyn std::error::Err
     let parsed = program(source)?;
     let mut checker = TypeChecker::new();
     checker.set_current_module_path(Some(vec!["main".into()]));
-    checker.check_program(&parsed).map_err(|errors| format!("{errors:?}"))?;
+    checker
+        .check_test_program(&parsed)
+        .map_err(|errors| format!("{errors:?}"))?;
     let outputs = checked_owner_record_outputs(&parsed, &checker, &["main".into()])?;
     let mut values = BTreeMap::new();
     for output in outputs {
@@ -404,7 +447,9 @@ fn checked_owner_records_publish_only_direct_dependencies() -> Result<(), Box<dy
     let parsed = program(source)?;
     let mut checker = TypeChecker::new();
     checker.set_current_module_path(Some(vec!["main".into()]));
-    checker.check_program(&parsed).map_err(|errors| format!("{errors:?}"))?;
+    checker
+        .check_test_program(&parsed)
+        .map_err(|errors| format!("{errors:?}"))?;
     let outputs = checked_owner_record_outputs(&parsed, &checker, &["main".into()])?;
     let mut reads = BTreeMap::new();
     for output in outputs {
@@ -446,7 +491,9 @@ fn checked_overload_reader_names_the_candidates_it_consulted() -> Result<(), Box
         let parsed = program(&source)?;
         let mut checker = TypeChecker::new();
         checker.set_current_module_path(Some(vec!["main".to_owned()]));
-        checker.check_program(&parsed).map_err(|errors| format!("{errors:?}"))?;
+        checker
+            .check_test_program(&parsed)
+            .map_err(|errors| format!("{errors:?}"))?;
         let span = parsed.declarations.last().ok_or("missing reader")?.span;
         let reads = checker
             .checked_method_lookups(span)
@@ -495,7 +542,8 @@ fn ranked_reader_counts_actual_statement_entries() -> Result<(), Box<dyn std::er
     let module = vec!["main".to_owned()];
     let mut cold = TypeChecker::new();
     cold.set_current_module_path(Some(module.clone()));
-    cold.check_program(&source).map_err(|errors| format!("{errors:?}"))?;
+    cold.check_test_program(&source)
+        .map_err(|errors| format!("{errors:?}"))?;
     assert_eq!(cold.check_work().method_bodies, 1);
     assert_eq!(cold.check_work().property_bodies, 1);
     let mut prior = Vec::new();
@@ -515,7 +563,7 @@ fn ranked_reader_counts_actual_statement_entries() -> Result<(), Box<dyn std::er
         let mut checker = TypeChecker::new();
         checker.set_current_module_path(Some(module.clone()));
         checker.set_graph_body_records(scope.clone());
-        let result = checker.check_program(&source);
+        let result = checker.check_test_program(&source);
         assert_eq!(result.is_err(), missing, "{result:?}");
         assert_eq!(checker.check_work().body_local_checks, 1);
         assert_eq!(checker.check_work().method_bodies, 0);
@@ -532,7 +580,7 @@ fn reusable_ordinary_calls(source: &str) -> Result<(), Box<dyn std::error::Error
     let mut checker = TypeChecker::new();
     checker.set_current_module_path(Some(vec!["main".into()]));
     checker
-        .check_program(&consumer)
+        .check_test_program(&consumer)
         .map_err(|errors| format!("{errors:?}"))?;
     let mut records = Vec::new();
     for owner in checked_owner_record_outputs(&consumer, &checker, &["main".into()])? {
@@ -548,12 +596,15 @@ fn reusable_ordinary_calls(source: &str) -> Result<(), Box<dyn std::error::Error
     let mut selected = TypeChecker::new();
     selected.set_current_module_path(Some(vec!["main".into()]));
     selected.set_graph_body_records(super::GraphBodyRecords::new(records)?);
-    selected.check_program(&moved).map_err(|errors| format!("{errors:?}"))?;
+    selected
+        .check_test_program(&moved)
+        .map_err(|errors| format!("{errors:?}"))?;
     assert_eq!(selected.check_work().function_bodies, 0);
     assert_eq!(selected.check_work().local_record_evaluations, 0);
     let mut cold = TypeChecker::new();
     cold.set_current_module_path(Some(vec!["main".into()]));
-    cold.check_program(&moved).map_err(|errors| format!("{errors:?}"))?;
+    cold.check_test_program(&moved)
+        .map_err(|errors| format!("{errors:?}"))?;
     assert_eq!(
         selected.type_info().c_abi.function_calls,
         cold.type_info().c_abi.function_calls
@@ -581,7 +632,9 @@ fn registered_rust_item_reads_require_the_current_import() -> Result<(), Box<dyn
         let mut checker = TypeChecker::new();
         checker.set_current_module_path(Some(module.clone()));
         checker.set_graph_body_records(super::GraphBodyRecords::new(records).map_err(|error| error.to_string())?);
-        checker.check_program(program).map_err(|errors| format!("{errors:?}"))?;
+        checker
+            .check_test_program(program)
+            .map_err(|errors| format!("{errors:?}"))?;
         Ok(checker)
     };
     let original = program(source)?;
@@ -652,7 +705,7 @@ fn nominal_expression_type_identities_publish_reusable_owner() -> Result<(), Box
     checker.set_current_module_path(Some(vec!["main".into()]));
     checker.set_loaves(loaves.clone());
     checker
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
 
     let outputs = checked_owner_record_outputs(&program, &checker, &["main".into()])?;
@@ -679,7 +732,9 @@ fn scoped_producers_recompute_a_qualified_project_owner() -> Result<(), Box<dyn 
     let parsed = program(source)?;
     let mut checker = TypeChecker::new();
     checker.set_current_module_path(Some(module.clone()));
-    checker.check_program(&parsed).map_err(|errors| format!("{errors:?}"))?;
+    checker
+        .check_test_program(&parsed)
+        .map_err(|errors| format!("{errors:?}"))?;
     let outputs = checked_owner_record_outputs(&parsed, &checker, &module)?;
     let [CheckedOwnerRecordOutput::Value(owner)] = outputs.as_slice() else {
         return Err("expected one reusable project owner".into());
@@ -698,7 +753,9 @@ fn scoped_producers_recompute_a_qualified_project_owner() -> Result<(), Box<dyn 
         let parsed = program(source)?;
         let mut checker = TypeChecker::new();
         checker.set_current_module_path(Some(module.clone()));
-        checker.check_program(&parsed).map_err(|errors| format!("{errors:?}"))?;
+        checker
+            .check_test_program(&parsed)
+            .map_err(|errors| format!("{errors:?}"))?;
         let outputs = checked_owner_record_outputs(&parsed, &checker, &module)?;
         let [CheckedOwnerRecordOutput::Value(output)] = outputs.as_slice() else {
             return Err("missing closed owner".into());
@@ -731,7 +788,7 @@ fn restored_enum_member_uses_the_current_provider_anchor() -> Result<(), Box<dyn
     checker.set_current_module_path(Some(vec!["main".into()]));
     checker.set_loaves(original);
     checker
-        .check_program(&consumer)
+        .check_test_program(&consumer)
         .map_err(|errors| format!("{errors:?}"))?;
     let outputs = checked_owner_record_outputs(&consumer, &checker, &["main".into()])?;
     let [CheckedOwnerRecordOutput::Value(owner)] = outputs.as_slice() else {
@@ -764,7 +821,7 @@ fn restored_method_uses_its_declaration_inside_the_current_nominal() -> Result<(
     checker.set_current_module_path(Some(vec!["main".into()]));
     checker.set_loaves(original);
     checker
-        .check_program(&consumer)
+        .check_test_program(&consumer)
         .map_err(|errors| format!("{errors:?}"))?;
     let outputs = checked_owner_record_outputs(&consumer, &checker, &["main".into()])?;
     let [CheckedOwnerRecordOutput::Value(owner)] = outputs.as_slice() else {
@@ -796,7 +853,9 @@ fn restored_repeated_method_on_an_imported_return_type_skips_statements() -> Res
     let mut prior = TypeChecker::new();
     prior.set_current_module_path(Some(vec!["main".into()]));
     prior.set_loaves(original);
-    prior.check_program(&consumer).map_err(|errors| format!("{errors:?}"))?;
+    prior
+        .check_test_program(&consumer)
+        .map_err(|errors| format!("{errors:?}"))?;
     let outputs = checked_owner_record_outputs(&consumer, &prior, &["main".into()])?;
     let [CheckedOwnerRecordOutput::Value(owner)] = outputs.as_slice() else {
         return Err("expected the indirect package method caller to publish records".into());
@@ -806,14 +865,17 @@ fn restored_repeated_method_on_an_imported_return_type_skips_statements() -> Res
     let mut fresh = TypeChecker::new();
     fresh.set_current_module_path(Some(vec!["main".into()]));
     fresh.set_loaves(current.clone());
-    fresh.check_program(&consumer).map_err(|errors| format!("{errors:?}"))?;
+    fresh
+        .check_test_program(&consumer)
+        .map_err(|errors| format!("{errors:?}"))?;
     let mut warm = TypeChecker::new();
     warm.set_current_module_path(Some(vec!["main".into()]));
     warm.set_loaves(current);
     warm.set_graph_body_records(super::GraphBodyRecords::new(vec![selected_graph_record(
         owner.clone(),
     )?])?);
-    warm.check_program(&consumer).map_err(|errors| format!("{errors:?}"))?;
+    warm.check_test_program(&consumer)
+        .map_err(|errors| format!("{errors:?}"))?;
     assert_eq!(warm.check_work().function_bodies, 0);
     assert_eq!(
         warm.type_info().references.resolved_identities,

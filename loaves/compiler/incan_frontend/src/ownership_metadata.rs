@@ -46,8 +46,8 @@ pub struct ResultDependency<I> {
     pub slot: SourceSlot,
     /// Ordered stored-field declarations. Computed properties and opaque projections cannot stand in for fields.
     pub fields: Vec<I>,
-    /// Whether the returned access sits inside a user-defined or nested aggregate rather than one builtin carrier
-    /// payload. Aggregate values retain their own storage while carrying the source dependency.
+    /// Whether the result stores the reference in its own aggregate storage. This includes a builtin carrier
+    /// returning a reference whose referent is distinct from the source place.
     #[serde(default)]
     pub aggregate: bool,
 }
@@ -192,8 +192,8 @@ pub(crate) struct ReturnedView<'a> {
     pub source: &'a ResultDependency<incan_semantics_core::CanonicalSymbolId>,
     /// Complete structural path from the result root to the explicit access mode.
     pub component: &'a [usize],
-    /// The result component holding the view: `0` for `Ok` or `Some`, `1` for `Err`, or a tuple element's index;
-    /// `None` for a view returned whole.
+    /// The result component that aliases the source place: `0` for `Ok` or `Some`, `1` for `Err`, or a tuple
+    /// element's index. Stored references use the full component path instead.
     pub carried: Option<usize>,
 }
 
@@ -307,9 +307,8 @@ pub(crate) fn result_value_type(
     replace_result_component(result, view.component, &underlying)
 }
 
-/// Expose the checker-visible result of a returned view. Generic aggregates preserve their instantiated ownership
-/// argument so nominal assignment compares the authored type; direct and builtin carried views remain source-place
-/// aliases and expose their value type.
+/// Expose the checker-visible result of a returned view. Nominal aggregates keep their authored argument. Builtin
+/// carriers that store a returned reference expose that reference to pattern and try checking.
 pub(crate) fn result_expression_type(
     contract: Option<&CheckedOwnershipContract>,
     result: &crate::symbols::ResolvedType,
@@ -321,16 +320,27 @@ pub(crate) fn result_expression_type(
     let Some(view) = returned_view(contract)? else {
         return Ok(result.clone());
     };
-    if view.source.aggregate {
+    if !view.source.aggregate {
+        return result_value_type(contract, result);
+    }
+    if builtin_carrier_payload(result, view.component).is_none() {
         return Ok(result.clone());
     }
-    replace_result_component(result, view.component, &|view_type| match view_type {
-        ResolvedType::Generic(_, arguments) => match arguments.as_slice() {
-            [underlying] => Ok(underlying.clone()),
-            _ => Err("selected returned access requires exactly one value type"),
-        },
-        _ => Err("selected ownership contract does not match its result metadata"),
+    let value = result_value_type(contract, result)?;
+    replace_result_component(&value, view.component, &|inner| {
+        let inner = Box::new(inner.clone());
+        Ok(if view.access == incan_semantics_core::IncanInputAccess::Shared {
+            crate::symbols::ResolvedType::Ref(inner)
+        } else {
+            crate::symbols::ResolvedType::RefMut(inner)
+        })
     })
+}
+
+/// Identify the checked component for a single reference stored in a builtin result or option.
+pub(crate) fn builtin_carrier_payload(result: &crate::symbols::ResolvedType, component: &[usize]) -> Option<usize> {
+    let &[slot] = component else { return None };
+    ((result.is_option() && slot == 0) || (result.is_result() && slot < 2)).then_some(slot)
 }
 
 /// Replace one checked ownership wrapper at its structural result path while preserving every enclosing carrier.

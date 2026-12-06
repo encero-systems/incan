@@ -33,6 +33,10 @@ impl Formatter {
                 self.fluent_tail = tail;
                 self.format_call_expression(callee, type_args, args);
             }
+            Expr::BracketCallee(subscript) => {
+                self.fluent_tail = tail;
+                self.format_spanned_expr(subscript);
+            }
             Expr::Index(base, index) => {
                 self.fluent_tail = tail;
                 self.format_spanned_expr(base);
@@ -128,7 +132,9 @@ impl Formatter {
         args: &[CallArg],
     ) {
         self.format_spanned_expr(callee);
-        self.format_call_type_args(type_args);
+        if !matches!(callee.node, Expr::BracketCallee(_)) {
+            self.format_call_type_args(type_args);
+        }
         self.writer.write("(");
         self.format_call_args_with_wrapping(args);
         self.writer.write(")");

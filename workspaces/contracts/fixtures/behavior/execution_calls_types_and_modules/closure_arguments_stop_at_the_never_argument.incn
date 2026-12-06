@@ -1,0 +1,17 @@
+# behavior: a closure call evaluates its arguments in order up to a diverging argument (#3987)
+# expect-stdout:
+#   first
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+def note(label: str) -> int:
+    """Print the argument label and return a value for its slot."""
+    println(label)
+    return 7
+
+def main() -> None:
+    """Evaluate a call whose third argument must never run."""
+    result: str = ((first, stopped, last) => first)(note("first"), exit(3), note("last"))
+    println(result)

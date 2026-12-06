@@ -2,6 +2,7 @@
 
 from pub::incan_platform.ipc import dial, listen
 from engine_channel import Channel, SendOutcome
+from engine_environment import decode_entries, encode_entries
 from engine_messages import (
     BindingOutcome,
     CompletionStatus,
@@ -26,9 +27,14 @@ from engine_messages import (
     Stop,
     Ack,
     Refused,
+    EnvironmentPage,
+    EnvironmentRequest,
 )
-from engine_wire import Header, Refusal, RefusalKind, zero_id, decode_header, encode_header, joined, scalar
+from engine_wire import ENVIRONMENT_PAGE_BYTES, Header, Refusal, RefusalKind
+from engine_wire import zero_id, decode_header, encode_header, joined, scalar
 from engine_settlement import Settlement
+from request_environment import EnvironmentEntry
+from engine_socket_fixtures import socket_directory
 from scratch import scratch_directory
 
 
@@ -64,7 +70,8 @@ pub def test_header_round_trip_and_malformed_frames() -> Result[None, str]:
 pub def test_credit_back_pressure_and_control_lane() -> Result[None, str]:
     """The ninth data frame stays with its caller; cancellation and exact acknowledgments still pass."""
     scratch = scratch_directory()?
-    path = scratch.path().joinpath("e.sock").0
+    endpoints = socket_directory(scratch.path())?
+    path = endpoints.path().joinpath("e.sock").0
     mut listener = listen(path, true)?
     mut client = Channel(transport=dial(path)?)
     mut server = Channel(transport=listener.accept()?)
@@ -107,6 +114,34 @@ pub def test_credit_back_pressure_and_control_lane() -> Result[None, str]:
         Err(reason) =>
             assert reason.kind == RefusalKind.Credit
     assert client.retired
+    return Ok(None)
+
+
+pub def test_environment_pages_keep_unusual_entries_and_validate_byte_bounds() -> Result[None, str]:
+    """A page can cut through a large value without losing order, duplicate names, or non-Unicode bytes."""
+    large: bytes = list.repeat(90u8, 100000)
+    entries = [
+        EnvironmentEntry(name=b"DUPLICATE", value=b"first"),
+        EnvironmentEntry(name=b"=ODD", value=b""),
+        EnvironmentEntry(name=b"DUPLICATE", value=large),
+        EnvironmentEntry(name=b"BYTES", value=b"\xff"),
+    ]
+    encoded = encode_entries(entries)
+    first = EnvironmentPage(offset=0, last=false, data=encoded[:ENVIRONMENT_PAGE_BYTES])
+    tag, body = Message.EnvironmentPage(first).encode().map_err(detail)?
+    assert len(body) == 65536
+    decoded = Message.decode(tag, body).map_err(detail)?
+    match decoded:
+        Message.EnvironmentPage(page) =>
+            final = encoded[ENVIRONMENT_PAGE_BYTES:]
+            recovered = decode_entries(joined([page.data, final])).map_err(detail)?
+            assert encode_entries(recovered) == encoded
+        _ => return Err("wrong wire tag for an invocation environment page")
+    assert Message.EnvironmentPage(
+        EnvironmentPage(offset=0, last=true, data=encoded[:ENVIRONMENT_PAGE_BYTES + 1]),
+    ).encode().is_err()
+    assert decode_entries(encoded[:len(encoded) - 1]).is_err()
+    assert decode_entries(encode_entries([EnvironmentEntry(name=b"KEY", value=b"\x00")])).is_err()
     return Ok(None)
 
 
@@ -176,6 +211,8 @@ def check_bodies() -> Result[None, str]:
         Message.Stop(Stop(reason="descriptor")),
         Message.Ack(Ack(sequence=1u64)),
         Message.Refused(Refused(code=1, command="descriptor", detail="descriptor")),
+        Message.EnvironmentRequest(EnvironmentRequest(offset=65525)),
+        Message.EnvironmentPage(EnvironmentPage(offset=65525, last=true, data=b"\xff")),
     ]
     for message in messages:
         tag, raw = message.encode().map_err(detail)?
@@ -191,6 +228,8 @@ def check_bodies() -> Result[None, str]:
         assert refused_body(Message.decode(worker_record_tag, scalar(1, 2)))
     assert refused_body(Message.decode(65535, scalar(1, 2)))
     assert refused_body(Message.decode(1, scalar(2, 2)))
+    assert refused_body(Message.decode(3, scalar(1, 2)))
+    assert refused_body(Message.decode(3, scalar(2, 2)))
     assert refused_body(Message.decode(1, joined([scalar(1, 2), scalar(4294967295, 4)])))
     return Ok(None)
 
@@ -205,7 +244,8 @@ def refused_body(decoded: Result[Message, Refusal]) -> bool:
 def check_short_transport() -> Result[None, str]:
     """A peer disconnecting during the fixed header yields ShortRead and retires only its connection."""
     scratch = scratch_directory()?
-    path = scratch.path().joinpath("short.sock").0
+    endpoints = socket_directory(scratch.path())?
+    path = endpoints.path().joinpath("short.sock").0
     mut listener = listen(path, true)?
     mut broken = dial(path)?
     broken.write_part("INCENG01".encode(), "truncated header")?
@@ -231,7 +271,8 @@ pub def test_a_settlement_worker_ends_only_on_a_closed_stream() -> Result[None, 
     4. A command out of order is returned as its refusal, never taken as the end of the stream.
     """
     scratch = scratch_directory()?
-    path = scratch.path().joinpath("settlement.sock").0
+    endpoints = socket_directory(scratch.path())?
+    path = endpoints.path().joinpath("settlement.sock").0
     mut listener = listen(path, true)?
     # 1. The coordinator closes the stream.
     mut closing = dial(path)?

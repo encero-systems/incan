@@ -1,0 +1,11 @@
+# behavior: indexing a Rust `Vec[int]` by a `str` is refused at the index: the index's own `SliceIndex` facts give no element type for it (#3918)
+# expect-diagnostic: INCAN-T0001
+
+from rust::std::vec import Vec
+
+
+def main() -> None:
+    mut values: Vec[int] = Vec.new()
+    values.push(7)
+    value = values["a"]
+    println("after")

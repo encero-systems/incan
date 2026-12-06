@@ -3,11 +3,15 @@
 //! This module defines [`CompileError`] — the single error type threaded through the lexer, parser, and typechecker —
 //! along with its severity ([`ErrorKind`]) and plain-text rendering helpers.
 
-use crate::ast::Span;
+use std::io::IsTerminal;
+
 use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin};
+use serde::{Deserialize, Serialize};
+
+use crate::ast::Span;
 
 /// A secondary source location that explains one compiler diagnostic.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelatedSpan {
     /// Source range associated with the diagnostic.
     pub span: Span,
@@ -19,10 +23,12 @@ pub struct RelatedSpan {
 ///
 /// Unlike [`RelatedSpan`], this never implies that the declaration's byte offsets belong to the diagnostic's
 /// primary file. Tooling may project it to another file only after resolving [`CanonicalSymbolId::origin`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelatedDeclaration {
     /// Canonical identity carrying the declaration origin and provider-local source span.
     pub identity: CanonicalSymbolId,
+    /// A more specific source site inside the declaring file, when the annotation is about a use.
+    pub site_span: Option<Span>,
     /// Compiler-owned explanation of why this declaration is related.
     pub label: String,
 }
@@ -32,7 +38,7 @@ pub struct RelatedDeclaration {
 /// Keeping this payload out of the common [`CompileError`] layout matters because parser APIs return `Result<_,
 /// CompileError>` pervasively. The indirection preserves a compact error variant for ordinary syntax and type errors
 /// while still retaining rich facts when a producer supplies them.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 struct StructuredDiagnosticDetails {
     primary_label: Option<String>,
     notes: Vec<String>,
@@ -41,7 +47,22 @@ struct StructuredDiagnosticDetails {
     related_declarations: Vec<RelatedDeclaration>,
     expected: Option<String>,
     actual: Option<String>,
-    stable_code: Option<&'static str>,
+    stable_code: Option<DiagnosticCode>,
+}
+
+/// A catalog-owned code whose serialized string has no lifetime relationship with the catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+struct DiagnosticCode(&'static str);
+
+impl<'de> Deserialize<'de> for DiagnosticCode {
+    /// Resolve a stored code through the same catalog selection used by live diagnostics.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let code = String::deserialize(deserializer)?;
+        super::explain(&code)
+            .map(|entry| Self(entry.code))
+            .ok_or_else(|| serde::de::Error::custom(format!("unknown diagnostic code {code}")))
+    }
 }
 
 /// A compile-time error with location information.
@@ -49,7 +70,7 @@ struct StructuredDiagnosticDetails {
 /// Every diagnostic produced by the Incan compiler is represented as a `CompileError`. The [`errors`](super::errors)
 /// and [`lints`](super::lints) catalog modules provide constructor functions that build well-formatted instances with
 /// appropriate hints and notes.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompileError {
     /// Human-readable error message (the main line shown to the user).
     pub message: String,
@@ -148,6 +169,24 @@ impl CompileError {
             .related_declarations
             .push(RelatedDeclaration {
                 identity,
+                site_span: None,
+                label: label.into(),
+            });
+        self
+    }
+
+    /// Attach a checked site in the file that owns the supplied declaration without changing its identity.
+    pub fn with_related_declaration_at(
+        mut self,
+        identity: CanonicalSymbolId,
+        site_span: Span,
+        label: impl Into<String>,
+    ) -> Self {
+        self.structured_details_mut()
+            .related_declarations
+            .push(RelatedDeclaration {
+                identity,
+                site_span: Some(site_span),
                 label: label.into(),
             });
         self
@@ -163,7 +202,7 @@ impl CompileError {
 
     /// Select a narrow catalog code for a diagnostic with a stable public problem class.
     pub fn with_stable_code(mut self, code: &'static str) -> Self {
-        self.structured_details_mut().stable_code = Some(code);
+        self.structured_details_mut().stable_code = Some(DiagnosticCode(code));
         self
     }
 
@@ -210,7 +249,9 @@ impl CompileError {
 
     /// Return the narrow stable catalog code selected by the diagnostic producer, when present.
     pub fn stable_code(&self) -> Option<&'static str> {
-        self.details.as_deref().and_then(|details| details.stable_code)
+        self.details
+            .as_deref()
+            .and_then(|details| details.stable_code.map(|code| code.0))
     }
 
     /// Return the optional structured payload, allocating it only for a rich diagnostic.
@@ -284,7 +325,7 @@ struct RecipeDetails {
     related_declarations: Vec<RelatedDeclaration>,
     expected: Option<String>,
     actual: Option<String>,
-    stable_code: Option<&'static str>,
+    stable_code: Option<DiagnosticCode>,
 }
 
 /// The source ranges of one diagnostic in one revision, in the order its producer attached them.
@@ -366,7 +407,7 @@ impl DiagnosticRecipe {
 }
 
 /// Severity level for a [`CompileError`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ErrorKind {
     /// General compilation error.
     Error,
@@ -394,7 +435,7 @@ impl std::fmt::Display for ErrorKind {
 
 /// Format an error with source context and return as a `String`.
 ///
-/// Produces a rustc-style diagnostic with colored header, source line, underline caret, notes and hints. Useful for
+/// Produces a rustc-style diagnostic with a header, source line, underline caret, notes and hints. Useful for
 /// CLI error handling where errors are collected into a `Result` instead of printed immediately.
 pub fn format_error(file_name: &str, source: &str, error: &CompileError) -> String {
     format_error_with_related_sources(file_name, source, error, |_| None)
@@ -408,13 +449,61 @@ pub fn format_error_with_related_sources<'a>(
     file_name: &str,
     source: &str,
     error: &CompileError,
-    mut source_for_origin: impl FnMut(&SymbolOrigin) -> Option<(&'a str, &'a str)>,
+    source_for_origin: impl FnMut(&SymbolOrigin) -> Option<(&'a str, &'a str)>,
 ) -> String {
-    let red = "\x1b[31m";
-    let cyan = "\x1b[36m";
-    let yellow = "\x1b[33m";
-    let bold = "\x1b[1m";
-    let reset = "\x1b[0m";
+    format_error_at_sources(file_name, source, error, source_for_origin, None)
+}
+
+/// One external annotation, in its own source coordinate system.
+pub enum SourceExcerpt<'a> {
+    /// Checked offsets and available text from the same file.
+    Text {
+        /// Display name of the related file.
+        file: &'a str,
+        /// Exact authored text.
+        source: &'a str,
+        /// Checked byte range in that text.
+        span: Span,
+        /// Reader-facing role of the related location.
+        label: &'a str,
+    },
+    /// Recorded producer coordinates when the source itself is unavailable.
+    Coordinates {
+        /// Display name of the unavailable related file.
+        file: &'a str,
+        /// Recorded one-based line.
+        line: i64,
+        /// Recorded one-based column.
+        column: i64,
+        /// Reader-facing role of the related location.
+        label: &'a str,
+    },
+}
+
+/// Render a diagnostic with a related source place beside the checked use, using the same gutter as check.
+pub fn format_error_with_excerpt(
+    file_name: &str,
+    source: &str,
+    error: &CompileError,
+    excerpt: Option<SourceExcerpt<'_>>,
+) -> String {
+    format_error_at_sources(file_name, source, error, |_| None, excerpt)
+}
+
+/// Use the same heading, annotations and help for every diagnostic, including cross-file and coordinate-only sites.
+fn format_error_at_sources<'a>(
+    file_name: &str,
+    source: &str,
+    error: &CompileError,
+    mut source_for_origin: impl FnMut(&SymbolOrigin) -> Option<(&'a str, &'a str)>,
+    excerpt: Option<SourceExcerpt<'_>>,
+) -> String {
+    let style = if std::env::var_os("NO_COLOR").is_none() && std::io::stderr().is_terminal() {
+        ["\x1b[31m", "\x1b[36m", "\x1b[33m", "\x1b[1m", "\x1b[0m"]
+    } else {
+        [""; 5]
+    };
+    let [red, cyan, yellow, bold, reset] = style;
     let kind_color = match error.kind {
         ErrorKind::Error | ErrorKind::Syntax | ErrorKind::Type => red,
         ErrorKind::Warning | ErrorKind::Lint => yellow,
@@ -427,6 +516,36 @@ pub fn format_error_with_related_sources<'a>(
         "{bold}{kind_color}{heading}{reset}{bold}: {message}{reset}\n",
         message = crate::source_security::escape_bidirectional_controls(&error.message),
     );
+    if let Some(excerpt) = excerpt {
+        match excerpt {
+            SourceExcerpt::Text {
+                file,
+                source,
+                span,
+                label,
+            } => render_source_annotations(
+                &mut out,
+                file,
+                source,
+                &mut [SourceAnnotation {
+                    span,
+                    label: Some(label),
+                    style: SourceAnnotationStyle::Related,
+                }],
+                kind_color,
+                cyan,
+                reset,
+            ),
+            SourceExcerpt::Coordinates {
+                file,
+                line,
+                column,
+                label,
+            } => {
+                out.push_str(&format!("  {cyan}-->{reset} {file}:{line}:{column}: {label}\n"));
+            }
+        }
+    }
     let mut unresolved = Vec::new();
     for related in error.related_declarations() {
         match source_for_origin(&related.identity.origin) {
@@ -435,7 +554,7 @@ pub fn format_error_with_related_sources<'a>(
                 related_file,
                 related_source,
                 &mut [SourceAnnotation {
-                    span: related.identity.declaration_span,
+                    span: related.site_span.unwrap_or(related.identity.declaration_span),
                     label: Some(&related.label),
                     style: SourceAnnotationStyle::Related,
                 }],
@@ -477,11 +596,12 @@ pub fn format_error_with_related_sources<'a>(
         ));
     }
     for related in unresolved {
-        out.push_str(&format!(
-            "  {cyan}= note:{reset} {} ({})\n",
-            related.label,
-            display_origin(&related.identity.origin),
-        ));
+        let origin = display_origin(&related.identity.origin);
+        let location = match related.site_span {
+            Some(span) => format!("{origin}, bytes {}..{}", span.start, span.end),
+            None => origin,
+        };
+        out.push_str(&format!("  {cyan}= note:{reset} {} ({location})\n", related.label));
     }
     for hint in error.hints() {
         out.push_str(&format!(

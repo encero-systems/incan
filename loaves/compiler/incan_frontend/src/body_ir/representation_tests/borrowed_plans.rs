@@ -41,7 +41,7 @@ fn body_ir_module(source: &str) -> Result<bir::BodyIrModule, Box<dyn std::error:
     let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut checker = TypeChecker::new();
-    if let Err(errors) = checker.check_program(&program) {
+    if let Err(errors) = checker.check_test_program(&program) {
         let errors: Vec<_> = errors
             .iter()
             .filter(|error| !error.message.contains("in Incan, not `&"))
@@ -68,7 +68,7 @@ fn planned(source: &str) -> Result<BTreeMap<String, String>, Box<dyn std::error:
 }
 
 /// Check, build and lower one library module into its unit plan.
-fn lowered(source: &str) -> Result<incan_lowering::Plan, Box<dyn std::error::Error>> {
+pub(super) fn lowered(source: &str) -> Result<incan_lowering::Plan, Box<dyn std::error::Error>> {
     let module = body_ir_module(source)?;
     let inputs = incan_lowering::SourceInputs {
         sources: vec![source.to_owned()],
@@ -544,6 +544,20 @@ fn slice_lending_items_reach_vector_pointers_through_forwarders() -> Result<(), 
     assert!(forwarder.contains("Planned(\"size__incan_original\")"), "{forwarder}");
     let original = function(&plans, "size__incan_original")?;
     assert!(original.contains("Local(ty=SliceRef([Int])"), "{original}");
+    Ok(())
+}
+
+/// A function read as a value inside a loop registers its name behind its unit's registration cell, so only the first
+/// read pays for the owned strings and the name table; every later read costs the cell's lookup.
+#[test]
+fn a_function_read_as_a_value_registers_its_name_once() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "def describe(text: str) -> str:\n    return text\n\ndef described(texts: list[str]) -> int:\n    mut total = 0\n    for text in texts:\n        show = describe\n        total += len(show(text))\n    return total\n";
+    let plans = planned(source)?;
+    let plan = function(&plans, "described")?;
+    assert_eq!(plan.matches("register_callable_name").count(), 1, "{plan}");
+    assert_eq!(plan.matches("read_static_bool_in_unit").count(), 1, "{plan}");
+    assert_eq!(plan.matches("write_static_bool_in_unit").count(), 1, "{plan}");
+    assert!(plan.contains("SwitchBool") && plan.contains("Int(-"), "{plan}");
     Ok(())
 }
 

@@ -69,7 +69,7 @@ pub def compare_graph(incan: str, selected: Path, header: Header) -> Result[list
         if outcome.code != Some(0):
             code = outcome.code
     # 2. The answers together, with the project path removed, meet the header's expectations.
-    for failure in compare("graph", header, Outcome(stdout=stdout, stderr=stderr, code=code)):
+    for failure in compare("graph", header, Outcome(stdout=stdout, stderr=stderr, code=code), project):
         failures.append(failure)
     if len(failures) > 0 and stderr.strip() != "":
         failures.append(stderr)
@@ -196,10 +196,15 @@ def check_documents(incan: str, project: Path, existing: list[str]) -> Result[li
     package = string_field(original_records[0].get("package").unwrap_or(JsonValue.null()), "name")
     coverage = match package:
         "relationships" => Some(CoverageFixture(covered="src/main.incn", unreported="src/provider.incn"))
-        "rust_relationships" => Some(CoverageFixture(
-            covered="src/lib.rs", unreported="deps/provider/src/lib.rs", provider_root=Some("deps/provider"),
-        ))
+        "rust_relationships" => Some(
+            CoverageFixture(
+                covered="src/lib.rs",
+                unreported="deps/provider/src/lib.rs",
+                provider_root=Some("deps/provider"),
+            ),
+        )
         _ => None
+
     check_process(incan, project, coverage)?
     check_relocation(incan, project)?
     return Ok(failures)
@@ -591,6 +596,8 @@ def check_published_graph(incan: str, project: Path) -> Result[None, str]:
     3. A corrupt view is restored; stored damage refuses lookup until exact bytes are explicitly re-admitted.
     4. A provider with no published graph is exported once, and the export is stable.
     5. A linked directory view is replaced without modifying its referent.
+
+    A provider admitted by copy is read from the copy, so steps 3 to 5 act on the consumer's view of the copy's graph.
     """
     provider = project.joinpath("deps").joinpath("checked")
     source = provider.joinpath("src").joinpath("lib.incn")
@@ -619,13 +626,19 @@ def check_published_graph(incan: str, project: Path) -> Result[None, str]:
     consumer = invoke(incan, ["build", "src/main.incn"], project, environment)?
     if consumer.code != Some(0):
         return Err(f"consumer preparation failed: {consumer.stderr}")
-    publications = published_graphs(project, provider)
+    mut publications = published_graphs(project, provider)
     if len(publications) == 0:
         return Err("provider build published no graph")
     check_binary_graph(read_bytes(publications[0])?, project)?
     compiled = invoke(incan, ["inspect", "codegraph", "."] + selection, project, environment)?
     if compiled.code != Some(0) or helper_digest(compiled.stdout)? != checked_digest:
         return Err("the inspected cross-module library body differs from its compiled publication")
+    # A provider that is no workspace member is admitted by copy, and the consumer reads the copy's graph, which its
+    # inspection published into the consumer's own view; the provider's publication is no longer one it reads.
+    if "admitted the local Loaf graph_checked" in consumer.stderr:
+        publications = [graph for graph in published_graphs(project, provider) if not graph.0.startswith(provider.0)]
+        if len(publications) == 0:
+            return Err("inspection published no graph of the admitted provider in the consumer's view")
     # 2. A consumer reads the published graph, though the provider's source has since become invalid.
     arguments = ["inspect", "codegraph", ".", "--query", "defs", "checked_helper"]
     original = invoke(incan, arguments, project, environment)?

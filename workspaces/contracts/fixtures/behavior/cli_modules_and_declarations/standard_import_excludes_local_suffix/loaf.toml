@@ -1,0 +1,6 @@
+[project]
+name = "standard_import_excludes_local_suffix"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"

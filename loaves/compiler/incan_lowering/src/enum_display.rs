@@ -12,36 +12,25 @@ use crate::formatting::native_format_text;
 use crate::frame::{Builder, place_type, read_place, temporary};
 use crate::plan_indices::table_position;
 
-/// Use native Display for foreign layouts and retained derived Display for whole source enums.
-pub fn display_enum_operand(
+/// Use native Display for foreign layouts and retained derived Display for source enum storage.
+pub fn display_enum_place(
     builder: &mut Builder,
-    value: &SourceOperand,
+    place: &Place,
+    owner: i64,
+    name: &str,
     span: &SourceSpan,
 ) -> Result<Option<Place>, String> {
-    if let Some(text) = native_enum_text(builder, value, false, span)? {
-        return Ok(Some(text));
-    }
-    let SourceOperand::Place(read) = value else {
-        return Ok(None);
-    };
-    if !read.place.projection.is_empty() || read.place.local_id().is_none() {
-        return Ok(None);
-    }
-    let place = scalar_place(builder, &read.place, span)?;
-    let PlanType::Enum(owner, name) = place_type(&builder.locals, &place) else {
-        return Ok(None);
-    };
     let Some(declaration) = builder.enums().get(table_position(owner)) else {
         return Ok(None);
     };
     if !library_enum_item(declaration).is_empty() {
-        let argument = enum_reference(builder, place, owner, &name, span);
+        let argument = enum_reference(builder, place.clone(), owner, name, span);
         return Ok(Some(native_format_text(builder, argument, false, span)?));
     }
     if !has_derive(&declaration.derives, DeriveId::Display) {
         return Ok(None);
     }
-    Ok(Some(borrowed_enum_debug(builder, place, owner, &name, span)?))
+    Ok(Some(borrowed_enum_debug(builder, place.clone(), owner, name, span)?))
 }
 
 /// Borrow an exact native enum local or structural field for Rust Display or Debug; trait validation stays in rustc.

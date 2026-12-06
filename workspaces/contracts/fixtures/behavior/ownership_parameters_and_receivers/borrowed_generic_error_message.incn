@@ -1,0 +1,16 @@
+# behavior: A generic borrowed error can call the shared Error.message method (#2947).
+# expect-exit: 0
+
+from std.primitives.errors import Error
+
+model Original with Error:
+    pub detail: str
+
+    def message(self) -> str:
+        return self.detail
+
+def render[E with Error](value: Borrowed[E]) -> str:
+    return value.message()
+
+def main() -> None:
+    assert render(Original(detail="kept")) == "kept"

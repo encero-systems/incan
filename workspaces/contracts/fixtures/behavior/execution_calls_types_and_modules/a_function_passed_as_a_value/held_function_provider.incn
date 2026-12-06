@@ -1,0 +1,30 @@
+"""Publish a type with a static method, a static function value, and a Rust function."""
+
+pub from rust::std::process import id
+
+
+pub def three() -> int:
+    return 3
+
+
+pub static MAKE: () -> int = three
+
+
+pub model Counter:
+    pub value: int
+
+    @staticmethod
+    pub def start() -> Counter:
+        return Counter(value=1)
+
+
+pub static HANDLERS: list[() -> int] = [three]
+
+
+pub def select[T](value: T) -> T:
+    return value
+
+
+pub async def select_async[T](value: T) -> T:
+    """Return the chosen value when the call is awaited."""
+    return value

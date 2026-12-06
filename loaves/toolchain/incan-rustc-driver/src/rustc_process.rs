@@ -674,7 +674,7 @@ mod tests {
         prepare_loaf_publication(
             directory,
             manifest,
-            surface.bytes,
+            surface,
             &LoafNativeClosure::default(),
             &NativeAnchors::default(),
             None,

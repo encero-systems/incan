@@ -2,6 +2,7 @@
 
 use incan_lang::lang::surface::dict_methods::DictMethodId;
 use incan_lang::lang::surface::set_methods::SetMethodId;
+use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_mir_plan_native::{
     Carrier, Constant, Operand, Place, PlanType, Projection, RvalueKind, SourceSpan, UnaryOp, assign as plan_assign,
 };
@@ -198,8 +199,10 @@ pub fn collection_contains(
     if arguments.len() != 2 {
         return Err("unsupported Body IR collection membership arity".into());
     }
-    if let PlanType::FrozenCollection(name, _) = argument_type(builder, arguments, 0, span)? {
-        if name == "FrozenDict" {
+    if let PlanType::FrozenCollection(name, _) | PlanType::FrozenCollectionRef(name, _) =
+        argument_type(builder, arguments, 0, span)?
+    {
+        if collections::from_str(&name) == Some(CollectionTypeId::FrozenDict) {
             return frozen_dictionary_contains(builder, arguments, destination, negated, span);
         }
         return lower_list_helper(builder, negated, arguments, destination, span);
