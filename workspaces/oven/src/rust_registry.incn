@@ -360,9 +360,34 @@ pub def selected_registry(
     return Ok(selected)
 
 
+pub def selected_source_registry(
+    registry: RegistryUnits,
+    root: Path,
+    facets: list[LocalFacet],
+    profile: str,
+    readings: NativeClosureInput,
+) -> Result[RegistryUnits, str]:
+    """Resolve and import source registry inputs after binding the selected standard generation."""
+    mut registry = registry
+    bind_installed_standard_registry(registry, root, facets, readings)?
+    return selected_registry(registry, facets, profile)
+
+
 pub def bind_installed_standard_registry(
     mut registry: BorrowedMut[RegistryUnits],
     root: Path,
+    facets: Borrowed[list[LocalFacet]],
+    readings: NativeClosureInput,
+) -> Result[None, str]:
+    """Use installed registry bindings for a source graph rooted at a selected standard Loaf."""
+    if len(registry.units) == 0 or not standard_source_root(root)?:
+        return Ok(None)
+    return bind_standard_registry_facets(registry, root.parent(), facets, readings)
+
+
+pub def bind_standard_registry_facets(
+    mut registry: BorrowedMut[RegistryUnits],
+    stdlib: Path,
     facets: Borrowed[list[LocalFacet]],
     readings: NativeClosureInput,
 ) -> Result[None, str]:
@@ -372,19 +397,23 @@ pub def bind_installed_standard_registry(
     1. Find the installed standard providers for the selected source graph.
     2. Bind their declared registry aliases to the exact catalog entries recorded at publication.
     """
-    # 1. The source root selects standard ownership and release providers carry the native support bindings.
-    if len(registry.units) == 0 or not standard_source_root(root)?:
+    # 1. Release providers carry the native support bindings for both profiles.
+    if len(registry.units) == 0:
+        return Ok(None)
+    roots = set(
+        [facet.project for facet in facets if len(facet.registry) > 0 and Path(facet.project).parent().0 == stdlib.0],
+    )
+    if len(roots) == 0:
         return Ok(None)
     entries = {
         registry.units[index].artifact: index
         for index in range(len(registry.units)) if registry.units[index].artifact != ""
     }
     anchors = native_anchors()?
-    stdlib = root.parent().0
 
     # 2. An existing alias is part of the installed runtime's native closure and takes precedence over version modes.
     for facet in facets:
-        if len(facet.registry) == 0 or Path(facet.project).parent().0 != stdlib:
+        if len(facet.registry) == 0 or facet.project not in roots:
             continue
         directory = standard_artifact_dir(facet.package, "release")?
         closure = directory.joinpath(f"{artifact_stem(facet.package)}.native.json")
