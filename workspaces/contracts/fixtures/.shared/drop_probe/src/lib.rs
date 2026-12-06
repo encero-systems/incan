@@ -1,44 +1,15 @@
 //! Test-only observation of drops and heap use, for programs that bind owned values through patterns.
 //!
-//! A `Probe` is live from its construction or clone until its drop, and its drop prints its name, so a program shows
-//! that each value it bound was dropped exactly once. `live_heap_bytes` reads the bytes the process's heap holds, so a
-//! loop shows that its iterations leave the heap as they found it. On macOS that is the C allocator's bytes in use,
-//! every linked library included. On Linux it is the bytes the program's Rust allocations hold: glibc's own totals
-//! count the chunks its per-thread cache keeps after a free as still in use, so they read a freed value as held.
-//! Reading the allocator is unsafe code, which RFC 005 keeps out of Incan source; the bindings, the loops and the drops
-//! under test stay in Incan.
+//! A `Probe` is live from construction or clone until drop, and its drop prints its name so the program can show that
+//! each bound value was dropped exactly once. On every host, `live_heap_bytes` counts the requested bytes currently
+//! live through the program's Rust global allocator. It excludes allocator overhead, freed blocks the system allocator
+//! caches, and memory a linked C library allocates directly. RFC 005 keeps the unsafe allocator wrapper in Rust. The
+//! bindings, loops and drops under test stay in Incan.
 
 use std::sync::atomic::{AtomicI64, Ordering};
 
 static LIVE_PROBES: AtomicI64 = AtomicI64::new(0);
 
-#[cfg(target_os = "macos")]
-mod allocator {
-    /// `malloc_statistics_t` from `<malloc/malloc.h>`.
-    #[repr(C)]
-    #[derive(Default)]
-    struct MallocStatistics {
-        blocks_in_use: u32,
-        size_in_use: usize,
-        max_size_in_use: usize,
-        size_allocated: usize,
-    }
-
-    unsafe extern "C" {
-        /// Write allocator totals for the selected zone, or every zone when `zone` is null.
-        fn malloc_zone_statistics(zone: *mut std::ffi::c_void, statistics: *mut MallocStatistics);
-    }
-
-    /// Bytes in use across every malloc zone of this process.
-    pub fn bytes_in_use() -> i64 {
-        let mut statistics = MallocStatistics::default();
-        // SAFETY: a null zone asks for every zone's totals, written into the record this call owns.
-        unsafe { malloc_zone_statistics(std::ptr::null_mut(), &mut statistics) };
-        statistics.size_in_use as i64
-    }
-}
-
-#[cfg(target_os = "linux")]
 mod allocator {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::sync::atomic::{AtomicI64, Ordering};
@@ -94,7 +65,7 @@ mod allocator {
     }
 }
 
-/// Bytes the process's heap holds right now.
+/// Requested bytes currently live through the program's Rust global allocator.
 pub fn live_heap_bytes() -> i64 {
     allocator::bytes_in_use()
 }
