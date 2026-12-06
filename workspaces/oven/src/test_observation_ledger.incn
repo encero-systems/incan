@@ -133,6 +133,11 @@ def verify_unproved_receipt(source: Path, ledger: Path) -> Result[None, str]:
     future = SystemTime.now().checked_add(Duration.from_secs(3600)).ok_or("cannot place a future stamp")?
     file = File.open(source.0).map_err((error) => str(error))?
     file.set_times(FileTimes.new().set_modified(future)).map_err((error) => str(error))?
+    match file_metadata(source)?:
+        Some(info) =>
+            mut publisher = ObservationClock.for_publication(source, info)
+            assert not publisher.proves(source, info), "a publication retained a future stamp"
+        None => return Err("the future-stamped fixture is missing")
     mut first = load_ledger(ledger)
     digest = first.digest(source)?
     first.save()?

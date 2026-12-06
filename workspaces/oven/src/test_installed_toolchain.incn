@@ -8,12 +8,13 @@ from rust::std::process import Command
 from std.environ import get_or
 from std.fs import Path
 from archive_decompression import plain_archive
+from bakery_views import FILE_VIEW_SUFFIX
 from files import make_directory, write as write_file
 from freshness_fixtures import make_executable, write
 from home_paths import TOOLCHAIN
 from rust_target import decoded
 from scratch import scratch_directory
-from toolchain_archive import archive, install_toolchain
+from toolchain_archive import archive, install_toolchain, stage_loaves
 from toolchain import load_toolchain_at, prepare_installation
 from unit_publication import record_path, record_payload
 from pub::incan_platform.error_text import io_result
@@ -106,7 +107,14 @@ pub def test_a_pack_publishes_its_archive_whole_or_not_at_all() -> Result[None, 
     scratch = scratch_directory()?
     stage = scratch.path().joinpath("stage")
     make_directory(stage)?
-    write_file(stage.joinpath("member.txt"), "alpha\n")?
+    loaves = scratch.path().joinpath("loaves")
+    member = loaves.joinpath("fixture/debug/libfixture.rlib")
+    write(member, "alpha\n")?
+    write(Path(member.0 + FILE_VIEW_SUFFIX), "local receipt")?
+    stage_loaves(loaves, stage)?
+    staged_member = stage.joinpath("loaves/fixture/debug/libfixture.rlib")
+    assert staged_member.is_file()
+    assert not Path(staged_member.0 + FILE_VIEW_SUFFIX).exists(), "a local view receipt was staged for transport"
     output = scratch.path().joinpath("archives/toolchain.tar.zst")
     archive(stage, output)?
     assert output.is_file()

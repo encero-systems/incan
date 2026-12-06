@@ -337,6 +337,13 @@ pub def test_view_replaces_a_different_payload_with_the_same_size_and_timestamp(
     assert read(destination)? == "one"
     view(store, second, "payload", destination)?
     assert read(destination)? == "two"
+    directory = scratch.path().joinpath("unit-view")
+    assert view_directory(store, second, directory)?
+    count_work(directory.0)
+    replaced = view_directory(store, second, directory)?
+    work = finish_counting()
+    assert not replaced
+    assert work.hashes == 0, "an unchanged directory view hashed a published member"
     return Ok(None)
 
 

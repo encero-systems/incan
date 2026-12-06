@@ -20,7 +20,8 @@ from rust::std::env import temp_dir
 from rust::std::env::consts import OS
 from rust::std::rc import Rc
 from rust::std::sync import Arc
-from rust::std::time import SystemTime, UNIX_EPOCH
+from rust::std::thread import sleep
+from rust::std::time import Duration, Instant, SystemTime, UNIX_EPOCH
 from std.encoding.hex import hexlify, unhexlify
 from std.environ import get_optional, get_or
 from std.fs import Path
@@ -43,6 +44,7 @@ from files import read_bytes
 # How old a file's last change must be before its metadata can vouch for its bytes.
 pub const SETTLE_SECONDS: int = 2
 pub const PROVEN_STAMP_PREFIX: str = "observed-after-tick/1:"
+const PUBLICATION_CLOCK_BUDGET_MS: int = 16
 const OBSERVATION_LEDGER: bytes = b"obsled\x00"
 const NANOSECONDS: int = 1000000000
 # The file type bits of a mode (`S_IFMT`), and the types of a regular file and a directory.
@@ -196,6 +198,20 @@ pub model ObservationClock:
     system_sampled: bool = false
     unavailable_volumes: set[str] = set()
     attempted_directories: set[str] = set()
+
+    pub def for_publication(path: Path, input: FileMetadata) -> Self:
+        """Sample past a new output's tick, with one short monotonic budget for the filesystem to advance."""
+        started = Instant.now()
+        filesystem = input.filesystem()
+        mut clock = ObservationClock()
+        while (
+            not clock.proves(path, input)
+            and filesystem in clock.times
+            and int(started.elapsed().as_millis()) < PUBLICATION_CLOCK_BUDGET_MS
+        ):
+            sleep(Duration.from_millis(1))
+            clock = ObservationClock()
+        return clock
 
     pub def proves(mut self, path: Path, input: FileMetadata) -> bool:
         """Keep an immutable generation or put the read beyond the stamp's tick on its own filesystem."""
@@ -701,8 +717,8 @@ pub def file_metadata(path: Path, marker_only: bool = false) -> Result[Option[Fi
     return Ok(found)
 
 
-def query_status(path: Path, required: bool = false) -> Result[Option[FileMetadata], str]:
-    """Read the stamp together with its physical filesystem, and attribute the status query."""
+pub def query_status(path: Path, required: bool = false) -> Result[Option[FileMetadata], str]:
+    """Read and trace physical status for clock scratch, private outputs, and the input watch."""
     clock = begin()
     result = followed_status(path.0, required)
     record(Operation.FileStat, path.0, clock)
