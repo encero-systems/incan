@@ -580,7 +580,7 @@ fn frame_locals(
 fn iterator_storage(ty: PlanType) -> Result<PlanType, String> {
     let mut ty = ty;
     if let PlanType::FrozenCollection(..) = ty {
-        ty = frozen_list_snapshot_type(&ty, false)?;
+        ty = frozen_list_snapshot_type(&ty)?;
     }
     if let Some((left, right)) = zip_shape(&ty) {
         ty = PlanType::ZipIteratorMutRef(left, right);

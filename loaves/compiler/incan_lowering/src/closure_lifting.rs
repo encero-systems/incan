@@ -690,7 +690,7 @@ pub fn lower_generator_expression(
         return Err("unsupported Body IR consuming closure generator source outside canonical zip".into());
     }
     if let PlanType::FrozenCollection(..) = value_type(builder, &evaluated)? {
-        let snapshot = frozen_list_snapshot(builder, evaluated, span, false)?;
+        let snapshot = frozen_list_snapshot(builder, evaluated, span)?;
         evaluated = read_place(snapshot, true, span);
     }
     let first = source_generator(builder, evaluated, span)?;
