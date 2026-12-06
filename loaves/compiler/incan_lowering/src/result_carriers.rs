@@ -8,6 +8,7 @@ use incan_mir_plan_native::{
     Carrier, Operand, OperandKind, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign, carrier_position,
     place as plan_place,
 };
+use incan_semantics_core::IncanInputAccess;
 use incan_semantics_core::body_ir::{
     ArgumentElement, Constant as SourceConstant, MethodTarget, Operand as SourceOperand, OwnershipFact,
     Place as SourcePlace, PlaceElem, ResultVariant, ResultVariantKind, TryErrorRouting,
@@ -16,6 +17,7 @@ use incan_semantics_core::body_ir::{
 use crate::assignments::assignment_place;
 use crate::carrier_operands::boundary_operand;
 use crate::checked_values::{scalar_place, target_read};
+use crate::element_borrows::indexed_reference_operand;
 use crate::element_places::is_element_place;
 use crate::enums::enum_owner;
 use crate::explicit_arguments::reference_contract;
@@ -87,14 +89,27 @@ pub fn frozen_operand(builder: &mut Builder, value: &SourceOperand, span: &Sourc
     }
 }
 
-/// Transfer or reborrow an exact exclusive reference, copy a shared reference, or borrow a checked local or structural
-/// field.
+/// Transfer or reborrow an exact exclusive reference, copy a shared reference, or borrow a checked stored place.
 pub fn retained_reference_value(
     builder: &mut Builder,
     value: &SourceOperand,
     expected: &PlanType,
     span: &SourceSpan,
 ) -> Result<Option<Operand>, String> {
+    let SourceOperand::Place(read) = value else {
+        return Ok(None);
+    };
+    if matches!(read.fact, OwnershipFact::Borrow | OwnershipFact::MutBorrow)
+        && is_element_place(builder, &read.place)?
+        && let Ok((_, writable)) = reference_contract(expected)
+        && let Some(access) = match (read.fact, writable) {
+            (OwnershipFact::Borrow, false) => Some(IncanInputAccess::Shared),
+            (OwnershipFact::MutBorrow, true) => Some(IncanInputAccess::Exclusive),
+            _ => None,
+        }
+    {
+        return indexed_reference_operand(builder, read, expected, access, span).map(Some);
+    }
     let exclusive = is_exclusive_borrow(expected);
     if !exclusive
         && !matches!(
@@ -110,9 +125,6 @@ pub fn retained_reference_value(
     {
         return Ok(None);
     }
-    let SourceOperand::Place(read) = value else {
-        return Ok(None);
-    };
     let Some(place) = retained_reference_place(builder, &read.place, span)? else {
         return Ok(None);
     };

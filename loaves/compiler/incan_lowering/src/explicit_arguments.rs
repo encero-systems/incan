@@ -175,7 +175,7 @@ pub fn explicit_input_operation(
 }
 
 /// Check each dereferenced layer, including a shared reference stored inside an otherwise writable model.
-fn require_writable_path(locals: &[Local], source: &Place) -> Result<(), String> {
+pub(crate) fn require_writable_path(locals: &[Local], source: &Place) -> Result<(), String> {
     let mut current = locals[table_position(source.local)].ty.clone();
     let fields = match &source.projection {
         Projection::Deref(_) | Projection::DerefField(..) => {
@@ -198,8 +198,13 @@ fn require_writable_path(locals: &[Local], source: &Place) -> Result<(), String>
     Ok(())
 }
 
-/// Refuse a mutable projection through any shared reference even when later fields are themselves mutable.
+/// Follow owned boxes or exclusive references, refusing a projection through any shared reference.
 fn writable_referent(ty: &PlanType) -> Result<PlanType, String> {
+    if let PlanType::Boxed(elements) = ty
+        && let [owned] = elements.as_slice()
+    {
+        return Ok(owned.clone());
+    }
     let (referent, writable) = reference_contract(ty)?;
     if !writable {
         return Err("unsupported Body IR exclusive argument through shared storage".into());
