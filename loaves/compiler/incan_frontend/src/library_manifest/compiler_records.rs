@@ -626,7 +626,7 @@ fn digests(
     })
 }
 
-/// The bytes a record's canonical hash covers: its value without source positions.
+/// The bytes a record's canonical hash covers, excluding source positions and publication fields.
 ///
 /// Spans locate a declaration in its producer's source, and a declaration's canonical identity carries its span; a
 /// docstring that changes length moves every later one. What a declaration is stays in its identity's namespace,
@@ -642,7 +642,16 @@ fn canonical_value(family: RecordFamily, value: &[u8]) -> Result<Vec<u8>, Librar
     without_positions(&mut decoded);
     let descriptor = match family {
         RecordFamily::ExecutableDescriptor => Some(&mut decoded),
-        RecordFamily::ContractMetadata => decoded.get_mut("executable_representation"),
+        RecordFamily::ContractMetadata => {
+            // These are two views of the publishing package. Dependency versions elsewhere still identify the
+            // selected dependencies that the checker observed.
+            for path in ["/api/package", "/registry/package"] {
+                if let Some(Value::Object(package)) = decoded.pointer_mut(path) {
+                    package.remove("version");
+                }
+            }
+            decoded.get_mut("executable_representation")
+        }
         _ => None,
     };
     if let Some(Value::Object(descriptor)) = descriptor {

@@ -2,13 +2,16 @@
 
 use super::{FactDigests, RecordFamily, sha256_hex};
 use crate::api_metadata::{
-    CHECKED_API_METADATA_SCHEMA_VERSION, CheckedApiMetadataPackage, collect_checked_api_metadata,
-    materialize_checked_api_public_namespaces,
+    CHECKED_API_METADATA_SCHEMA_VERSION, CheckedApiMetadataPackage, CheckedApiPackageIdentity,
+    collect_checked_api_metadata, materialize_checked_api_public_namespaces,
 };
 use crate::library_exports::collect_checked_public_exports;
 use crate::library_manifest::LibraryManifest;
 use crate::library_manifest::install_record::read_published_install_record;
 use crate::loaf_index::LoafIndex;
+use crate::registry_metadata::{
+    CHECKED_REGISTRY_METADATA_SCHEMA_VERSION, CheckedRegistryMetadataPackage, CheckedRegistryPackageIdentity,
+};
 use crate::{lexer, parser, typechecker};
 use std::{fs, sync::Arc};
 
@@ -24,13 +27,24 @@ fn manifest(source: &str, version: &str) -> Result<LibraryManifest, String> {
     let mut manifest = LibraryManifest::from_checked_exports("prices", version, &exports);
     manifest.contract_metadata.api = Some(CheckedApiMetadataPackage {
         schema_version: CHECKED_API_METADATA_SCHEMA_VERSION,
-        package: None,
+        package: Some(CheckedApiPackageIdentity {
+            name: manifest.name.clone(),
+            version: Some(version.to_owned()),
+        }),
         modules: vec![collect_checked_api_metadata(
             &program,
             &checker,
             vec!["prices".to_owned()],
         )],
         public_namespaces: Vec::new(),
+    });
+    manifest.contract_metadata.registry = Some(CheckedRegistryMetadataPackage {
+        schema_version: CHECKED_REGISTRY_METADATA_SCHEMA_VERSION,
+        package: Some(CheckedRegistryPackageIdentity {
+            name: manifest.name.clone(),
+            version: Some(version.to_owned()),
+        }),
+        modules: Vec::new(),
     });
     Ok(manifest)
 }
@@ -145,6 +159,7 @@ fn a_documentation_only_change_keeps_the_semantic_facts_digest() -> Result<(), S
     Ok(())
 }
 
+/// The checked API and registry package identities contain the version supplied by normal Loaf publication.
 #[test]
 fn republishing_under_another_version_keeps_the_semantic_facts_digest() -> Result<(), String> {
     let before = digests(PRICE, "0.1.0", FIRST_FILE)?;
