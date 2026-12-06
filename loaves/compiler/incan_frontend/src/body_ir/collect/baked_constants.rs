@@ -5,6 +5,7 @@ use incan_lang::lang::types::numerics::{NumericFamily, NumericTypeId, info_for};
 use incan_semantics_core::body_ir::{self as bir, TypedNumericConstant};
 use incan_semantics_core::{CanonicalSymbolId, IncanPrimitiveType, IncanType};
 
+use crate::symbols::ResolvedType;
 use crate::typechecker::{BakedConst, ConstValue, TypeCheckInfo};
 
 /// Retain a checked tuple or frozen collection without evaluating its expressions a second time.
@@ -113,10 +114,26 @@ fn scalar(value: &ConstValue, ty: &IncanType) -> Option<bir::Constant> {
             IncanType::Primitive(IncanPrimitiveType::Float) => Some(bir::Constant::Float(value.to_string())),
             _ => Some(bir::Constant::Int(*value)),
         },
-        ConstValue::Float(value) => Some(bir::Constant::Float(value.to_string())),
+        ConstValue::Float(value) => {
+            let numeric = match ty {
+                IncanType::Primitive(IncanPrimitiveType::Numeric(kind)) => Some(ResolvedType::from_numeric_id(*kind)),
+                _ => None,
+            };
+            Some(evaluated_float(*value, numeric.as_ref()))
+        }
         ConstValue::Bool(value) => Some(bir::Constant::Bool(*value)),
         ConstValue::FrozenStr(value) => Some(bir::Constant::FrozenStr(value.clone())),
         ConstValue::FrozenBytes(value) => Some(bir::Constant::Bytes(value.clone())),
+    }
+}
+
+/// Keep an evaluated float in the checked IEEE carrier when publishing either a scalar or a baked element.
+pub(super) fn evaluated_float(value: f64, ty: Option<&ResolvedType>) -> bir::Constant {
+    match ty {
+        Some(ResolvedType::Numeric(NumericTypeId::F32)) => bir::Constant::TypedNumeric(TypedNumericConstant::F32 {
+            bits: (value as f32).to_bits(),
+        }),
+        _ => bir::Constant::Float(value.to_string()),
     }
 }
 

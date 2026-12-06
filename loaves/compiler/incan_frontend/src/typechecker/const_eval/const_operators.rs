@@ -2,8 +2,8 @@
 
 use super::{
     Arc, BakedConst, BinaryOp, ConstEvalResult, ConstKind, ConstValue, DictEntry, Expr, ListEntry, Literal, NumericTy,
-    ResolvedType, SliceExpr, Span, Spanned, StringAccessError, TypeChecker, UnaryOp, baked_operators, const_int,
-    const_str, errors, frozen_str_ty, is_frozen_str, is_intlike_for_index, is_str_like, numeric_op_from_ast,
+    NumericTypeId, ResolvedType, SliceExpr, Span, Spanned, StringAccessError, TypeChecker, UnaryOp, baked_operators,
+    const_int, const_str, errors, frozen_str_ty, is_frozen_str, is_intlike_for_index, is_str_like, numeric_op_from_ast,
     numeric_ty_from_resolved, pow_exponent_kind_from_ast, result_numeric_type, strings,
 };
 
@@ -21,12 +21,15 @@ impl TypeChecker {
         if *op == UnaryOp::Neg
             && let Expr::Literal(Literal::Int(literal)) = &inner.node
         {
-            return Some(Self::eval_const_integer_literal(literal, true, expected));
+            return self.eval_const_integer_literal(literal, true, expected, inner.span);
         }
         let result = self.eval_const_expr(inner, None, stack, decl_span)?;
         match op {
             UnaryOp::Neg => {
-                if matches!(result.ty, ResolvedType::Int | ResolvedType::Float) {
+                if matches!(
+                    result.ty,
+                    ResolvedType::Int | ResolvedType::Float | ResolvedType::Numeric(NumericTypeId::F32)
+                ) {
                     let value = match result.value.as_ref() {
                         Some(ConstValue::Int(number)) => number.checked_neg().map(ConstValue::Int),
                         Some(ConstValue::Float(number)) => Some(ConstValue::Float(-number)),
@@ -69,7 +72,7 @@ impl TypeChecker {
                 }
             }
             UnaryOp::Invert => {
-                if matches!(result.ty, ResolvedType::Int) {
+                if matches!(numeric_ty_from_resolved(&result.ty), Some(NumericTy::Int)) {
                     let value = match result.value.as_ref() {
                         Some(ConstValue::Int(number)) => Some(ConstValue::Int(!number)),
                         _ => None,
@@ -417,7 +420,8 @@ impl TypeChecker {
         }
     }
 
-    /// Validate integer bitwise operands and retain only values supported by the existing checked-shift policy.
+    /// Validate operands by numeric family. A suffix changes the operand's type independently of the const
+    /// evaluator's existing integer fold and checked-shift policy.
     pub(super) fn eval_const_bitwise_binary(
         &mut self,
         op: &BinaryOp,
@@ -425,7 +429,10 @@ impl TypeChecker {
         right: &ConstEvalResult,
         span: Span,
     ) -> Option<ConstEvalResult> {
-        if !matches!((&left.ty, &right.ty), (ResolvedType::Int, ResolvedType::Int)) {
+        if !matches!(
+            (numeric_ty_from_resolved(&left.ty), numeric_ty_from_resolved(&right.ty)),
+            (Some(NumericTy::Int), Some(NumericTy::Int))
+        ) {
             self.errors.push(errors::const_binary_op_not_supported(
                 &op.to_string(),
                 &self.diagnostic_type(&left.ty),
