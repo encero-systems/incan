@@ -12,6 +12,7 @@ from registry_declarations import declarations
 from registry_supply import declared_offers, offer_coverage, require_compiled_offers
 from release_support import write_json
 from check_support import io_result, json_result, make_directory, required_items
+from release_helpers import command_text, require_commit
 
 pub const REGISTRY_CHECKSUMS: str = "scripts/registry-checksums.json"
 
@@ -50,11 +51,11 @@ pub def read_registry_supply(source: Path, policy: Path) -> Result[PreparedRegis
 
 pub def prepare_seed_registry(
     toolchain: Path, pins: JsonValue, offers: list[RegistryOffer], target: str,
-) -> Result[None, str]:
+) -> Result[JsonValue, str]:
     """
     Give the candidate a private copy of the seed's registry closure with the demands it can already satisfy.
 
-    1. Validate the complete selected seed closure and release pins before touching the candidate registry.
+    1. Validate the complete selected seed closure against the seed's own pins before writing the candidate registry.
     2. Link the admitted compiled entries and producer records beside the new closure.
     3. Write that closure and make its manifest path relative. The seed's own closure is never written.
     """
@@ -83,7 +84,36 @@ pub def prepare_seed_registry(
 
     # 3. Publish the checked closure before naming it from the candidate manifest.
     write_json(registry.joinpath("closure.json"), admitted)?
-    return write_json(manifest, JsonValue.object(fields))
+    write_json(manifest, JsonValue.object(fields))?
+    return Ok(admitted)
+
+
+pub def seed_registry_pins(repository: Path, seed_source: str) -> Result[Option[JsonValue], str]:
+    """Read the policy at the seed receipt's source commit, or use the candidate policy when no source is named."""
+    if seed_source == "":
+        return Ok(None)
+    seed = require_commit(repository, seed_source, "--seed-source")?
+    text = command_text("git", ["-C", repository.0, "show", f"{seed}:{REGISTRY_CHECKSUMS}"])?
+    pins = JsonValue.parse(text).map_err((error) => f"{seed}:{REGISTRY_CHECKSUMS}: {error.message()}")?
+    return Ok(Some(pins))
+
+
+pub def moved_registry_source(unit: JsonValue, pins: JsonValue, checksums: JsonValue) -> Result[bool, str]:
+    """Compare an admitted unit with the candidate pin in the same source domain."""
+    loaf = optional_text(unit, "loaf")?
+    version = optional_text(unit, "version")?
+    upstream = pinned_checksum(checksums, loaf, version)?
+    if upstream == "":
+        return Err(f"{REGISTRY_CHECKSUMS} pins no checksum for {loaf} {version}")
+    issuer = optional_text(unit, "registry")?
+    recorded = optional_text(unit, "checksum")?
+    if issuer == "":
+        return Ok(recorded != upstream)
+    archive = pinned_source_archive(pins, loaf, version)?
+    return Ok(
+        issuer != archive.issuer or optional_text(unit, "revision")? != archive.revision
+        or recorded != archive.checksum,
+    )
 
 
 pub def checked_offer_document(
@@ -152,9 +182,15 @@ def unit_source_checksum(item: JsonValue, pins: JsonValue, loaf: str, version: s
         return Err(f"the registry unit of {loaf} {version} needs a decimal-string revision")
     archive = pinned_source_archive(pins, loaf, version)?
     if issuer != archive.issuer:
-        return Err(f"{loaf} {version} records registry {issuer}; source archive pins {archive.issuer}")
+        return Err(
+            f"{loaf} {version} records registry {issuer} and checksum {recorded}; "
+            + f"source archive pins {archive.issuer} and {archive.checksum}",
+        )
     if revision != archive.revision:
-        return Err(f"{loaf} {version} records revision {revision}; source archive pins {archive.revision}")
+        return Err(
+            f"{loaf} {version} records revision {revision} and checksum {recorded}; "
+            + f"source archive pins {archive.revision} and {archive.checksum}",
+        )
     if recorded != archive.checksum:
         return Err(f"{loaf} {version} records source archive checksum {recorded}; pins {archive.checksum}")
     return Ok(recorded)

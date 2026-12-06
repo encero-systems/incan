@@ -69,6 +69,7 @@ from release_support import (
 )
 from reference_cache import census_inputs
 from release_helpers import install_program
+from release_registry_fixture import assert_stage_registry_pin_transition
 from release_verification_fixture import assert_installed_verification_retention
 from release_verifier_teardown import finish_installed_verifier
 from relocated_sysroot import RelocatedRust, shared_relocated_sysroot
@@ -1200,7 +1201,8 @@ def test_the_release_s_registry_closure_records_each_unit_s_pinned_checksum() ->
             assert is_sha256(value), f"{REGISTRY_CHECKSUMS} pins {loaf} {version} to `{value}`"
             count += 1
     assert count > 0, f"{REGISTRY_CHECKSUMS} pins nothing"
-    return require_repacked_registry_archive(temporary.path())
+    require_repacked_registry_archive(temporary.path())?
+    return assert_stage_registry_pin_transition(temporary.path().joinpath("pin-transition"))
 
 
 def require_repacked_registry_archive(root: Path) -> Result[None, str]:

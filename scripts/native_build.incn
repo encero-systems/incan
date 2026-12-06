@@ -189,8 +189,6 @@ pub def readmit_build_home(
         arguments = arguments + [
             "--retain-driver-facts", selected.compiler_home.0, selected.driver.0, selected.linker.0, selected.destination.0,
         ]
-    mut environment = common_environment(context)
-    environment["SELFBUILD_SEED_DRIVER_HOME"] = context.seed_driver_home
     return require_native_step(
         context,
         step(
@@ -198,7 +196,7 @@ pub def readmit_build_home(
             phase,
             helper.0,
             arguments,
-            environment,
+            common_environment(context),
             context.repo,
             context.evidence.joinpath(f"{phase}.log"),
         ),
@@ -736,7 +734,7 @@ pub def require_native_step(context: NativeContext, child: Step) -> Result[None,
 
 
 pub def common_environment(context: NativeContext) -> Dict[str, str]:
-    """Pair the selected builder and its Rust workers with the same release home."""
+    """Pair the selected builder and its workers with the release home and its admitted driver authority."""
     mut environment = {
         "INCAN_HOME": context.home.0,
         "INCAN_STDLIB": context.stdlib,
@@ -750,6 +748,7 @@ pub def common_environment(context: NativeContext) -> Dict[str, str]:
         "SELFBUILD_HOME": context.home.0,
         "SELFBUILD_OVEN": context.builder,
         "SELFBUILD_STDLIB": context.stdlib,
+        "SELFBUILD_SEED_DRIVER_HOME": context.seed_driver_home,
     }
     if context.target != "":
         environment["INCAN_TARGET"] = context.target

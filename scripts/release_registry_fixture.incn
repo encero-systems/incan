@@ -1,0 +1,203 @@
+"""Exercise a release registry handoff across a moved source archive pin."""
+
+from std.fs import Path
+from std.json import JsonValue
+from std.toml import TomlValue
+from archive_registry_generation import (
+    RegistryProducerSelection, prepare_registry_generation, select_registry_generation,
+)
+from check_support import make_directory, read, required_items, required_text, write
+from native_build import NativeContext, common_environment, require_native_step, step
+from registry_checksums import PreparedRegistrySupply
+from registry_pin_transition import prepare_registry_transition, registry_pin_transition
+from release_helpers import read_json
+from release_registry_supply import refresh_carriers
+from release_support import digest, write_json
+
+const ISSUER: str = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+const OLD_ARCHIVE: str = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+const NEW_ARCHIVE: str = "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+const OTHER_ARCHIVE: str = "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+const UPSTREAM: str = "sha256:5555555555555555555555555555555555555555555555555555555555555555"
+const TARGET: str = "x86_64-unknown-linux-gnu"
+const SCHEMA: str = "incan.oven.closure/1"
+const VERSION: str = "1.0.0"
+const MOVED: str = "crates-io/typenum"
+const LINKED: str = "crates-io/sha2"
+const UNCHANGED: str = "crates-io/hex"
+
+
+pub def assert_stage_registry_pin_transition(root: Path) -> Result[None, str]:
+    """
+    Admit an older stage, replace its affected graph and retain unchanged producers.
+
+    1. Check both profiles against their own pins and refuse a stage whose archive disagrees with that policy.
+    2. Give the conductor's registry children the stage home that authenticated the driver.
+    3. Carry only the unaffected bindings into the candidate and keep both stage documents byte-for-byte.
+    """
+    # 1. The source archive moves at the same issuer, revision and upstream checksum.
+    registry = root.joinpath("stage")
+    candidate = root.joinpath("candidate")
+    make_directory(candidate)?
+    unchanged = registry_row(UNCHANGED, "debug", "", "stage", [])?
+    reused_entry = required_text(unchanged, "entry")?
+    old_debug = registry_rows("debug", OLD_ARCHIVE, "stage", reused_entry)?
+    old_release = registry_rows("release", OLD_ARCHIVE, "stage", reused_entry)?
+    stage_rows = old_debug + old_release + [unchanged]
+    write_registry(registry, stage_rows, "release")?
+    stage_closure = registry.joinpath("closure.json")
+    stage_bytes = read(stage_closure)?
+    stage_selection = registry.joinpath("selected.json")
+    stage_selection_bytes = read(stage_selection)?
+    manifest = candidate.joinpath("toolchain.json")
+    write_json(manifest, JsonValue.object({
+        "registry_units": JsonValue.string(stage_closure.0),
+        "registry_lock": JsonValue.string("registry/selected.json"),
+    }))?
+    stage_pins = registry_policy(OLD_ARCHIVE)
+    candidate_pins = registry_policy(NEW_ARCHIVE)
+    supply = PreparedRegistrySupply(pins=candidate_pins, evidence=candidate_pins, offers=[])
+    match prepare_registry_transition(candidate, Some(candidate_pins), supply, TARGET):
+        Ok(_) => return Err("the stage's old archive agreed with the moved pin")
+        Err(reason) => assert MOVED in reason and OLD_ARCHIVE in reason and NEW_ARCHIVE in reason, reason
+    transition = prepare_registry_transition(candidate, Some(stage_pins), supply, TARGET)?
+    stage = read_json(candidate.joinpath("registry/closure.json"))?
+    assert not registry_pin_transition(stage, stage_pins)?.needed()
+    assert len(transition.entries) == 4 and len(transition.roots) == 4
+    assert reused_entry not in transition.entries
+
+    # 2. Observe the actual child environment supplied by the release's process runner.
+    assert_registry_driver_home(root, registry, candidate)?
+
+    # 3. Exercise the same registry-generation selector used by the release publisher.
+    mut producers: list[RegistryProducerSelection] = []
+    mut expected = [reused_entry]
+    for profile in ["debug", "release"]:
+        carriers = refresh_carriers(transition.roots, profile)?
+        assert len(carriers) == 1
+        carrier = TomlValue.parse(carriers[0]).map_err((error) => error.message())?
+        assert carrier.get[str]("dependencies.published_0.loaf").map_err((error) => error.message())? == LINKED
+        assert carrier.get[str]("dependencies.published_1.loaf").map_err((error) => error.message())? == MOVED
+        output = root.joinpath(profile)
+        rows = registry_rows(profile, NEW_ARCHIVE, "candidate", reused_entry)?
+        write_registry(output, rows, profile)?
+        expected.extend([required_text(row, "entry")? for row in rows])
+        producers.append(RegistryProducerSelection(
+            closure=output.joinpath("closure.json"), lock_sha256=[UPSTREAM[7:]],
+            compiler="fixture", rustc="fixture", target=TARGET, profile=profile,
+        ))
+    generation = "candidate-registry"
+    prepared = prepare_registry_generation(
+        candidate, generation, producers, candidate_pins, retired_entries=Some(set(list(transition.entries.keys()))),
+    )?
+    transition.require_replacements(prepared.issued_entries)?
+    select_registry_generation(candidate, generation, prepared)?
+    for document in ["closure.json", "selected.json"]:
+        selected = read_json(candidate.joinpath(generation).joinpath(document))?
+        entries = [required_text(row, "entry")? for row in required_items(selected, "units")?]
+        assert sorted(entries) == sorted(expected), document
+    installed = candidate.joinpath(generation).joinpath("entries")
+    assert installed.joinpath(f"sha256-{reused_entry[7:]}").is_symlink()
+    for entry in transition.entries.keys():
+        assert not installed.joinpath(f"sha256-{entry[7:]}").exists(), entry
+    assert read(stage_closure)? == stage_bytes
+    assert read(stage_selection)? == stage_selection_bytes
+    return Ok(None)
+
+
+def assert_registry_driver_home(root: Path, stage: Path, candidate: Path) -> Result[None, str]:
+    """The conductor's child must open the candidate home with the stage driver's proof authority."""
+    context = NativeContext(
+        repo=root, lane=root, home=candidate, builder="conductor", stdlib="", evidence=root,
+        timings=root.joinpath("timings.tsv"), jobs=1, memory=0, timeout_seconds=10, seed_driver_home=stage.0,
+    )
+    log = root.joinpath("registry-child-environment.log")
+    environment = common_environment(context)
+    assert environment["INCAN_HOME"] == candidate.0
+    child = step(
+        context, "registry-child-environment", "/usr/bin/printenv", ["SELFBUILD_SEED_DRIVER_HOME"],
+        environment, root, log,
+    )
+    require_native_step(context, child)?
+    observed = read(log)?
+    assert observed == f"{stage.0}\n", f"expected the stage driver home in the child environment: {observed}"
+    return Ok(None)
+
+
+def registry_rows(profile: str, archive: str, source: str, reused: str) -> Result[list[JsonValue], str]:
+    """Keep the parent archive unchanged while changing the exact compiled entry it links."""
+    child = registry_row(MOVED, profile, archive, source, [])?
+    parent = registry_row(LINKED, profile, OTHER_ARCHIVE, source, [required_text(child, "entry")?, reused])?
+    return Ok([child, parent])
+
+
+def registry_row(loaf: str, profile: str, archive: str, source: str, dependencies: list[str]) -> Result[JsonValue, str]:
+    """Build the portable registry row and derive a distinct fixture identity for its native generation."""
+    label = loaf.split("/")[-1]
+    entry = fixture_entry(label, profile, source)
+    artifact = f"entries/sha256-{entry[7:]}/artifacts/lib{label}.rlib"
+    issuer, checksum, revision = match archive == "":
+        true => ("", str(UPSTREAM), "")
+        false => (str(ISSUER), archive, "1")
+    mut fields = {key: JsonValue.string(value) for key, value in [
+        ("loaf", loaf), ("version", VERSION), ("entry", entry), ("profile", profile), ("registry", issuer),
+        ("revision", revision), ("checksum", checksum), ("artifact", artifact), ("domain", "target"),
+        ("target", TARGET), ("name", label), ("crate_hash", entry[7:]),
+    ]}
+    fields["features"] = JsonValue.array([])
+    fields["dependencies"] = JsonValue.array([
+        JsonValue.object({"entry": JsonValue.string(link)}) for link in dependencies
+    ])
+    return Ok(JsonValue.object(fields))
+
+
+def fixture_entry(label: str, profile: str, source: str) -> str:
+    """Assign one complete entry identity to each package, profile and fixture generation."""
+    digits = {"typenum": "1", "sha2": "2", "hex": "3"}
+    profiles = {"debug": "a", "release": "b"}
+    generations = {"stage": "c", "candidate": "d"}
+    return "sha256:" + "".join(["0" for _ in range(61)]) + digits[label] + profiles[profile] + generations[source]
+
+
+def registry_policy(archive: str) -> JsonValue:
+    """Pin upstream packages and issued archives independently."""
+    version = str(VERSION)
+    versions = JsonValue.object({version: JsonValue.string(UPSTREAM)})
+    mut archives: Dict[str, JsonValue] = {}
+    for loaf, checksum in [(str(MOVED), archive), (str(LINKED), str(OTHER_ARCHIVE))]:
+        archives[loaf] = JsonValue.object({version: JsonValue.object({
+            "registry": JsonValue.string(ISSUER), "revision": JsonValue.string("1"),
+            "checksum": JsonValue.string(checksum),
+        })})
+    return JsonValue.object({
+        "checksums": JsonValue.object({loaf: versions for loaf in [str(MOVED), str(LINKED), str(UNCHANGED)]}),
+        "source_archives": JsonValue.object(archives),
+    })
+
+
+def write_registry(root: Path, units: list[JsonValue], profile: str) -> Result[None, str]:
+    """Place portable fixture payloads, the compiled result and its exact selection."""
+    mut externs: Dict[str, JsonValue] = {}
+    mut selected: list[JsonValue] = []
+    for unit in units:
+        entry = required_text(unit, "entry")?
+        location = required_text(unit, "artifact")?
+        artifact = root.joinpath(location)
+        make_directory(artifact.parent())?
+        write(artifact, entry)?
+        externs[entry] = JsonValue.object({
+            "path": JsonValue.string(location), "payload_digest": JsonValue.string(digest(artifact)?),
+        })
+        selected.append(JsonValue.object({"entry": JsonValue.string(entry), "domain": JsonValue.string("target")}))
+    schema = JsonValue.string(SCHEMA)
+    selection = JsonValue.object({"schema": schema, "units": JsonValue.array(selected)})
+    write_json(root.joinpath("selected.json"), selection)?
+    return write_json(root.joinpath("closure.json"), JsonValue.object({
+        "schema": schema, "units": JsonValue.array(units), "externs": JsonValue.object(externs),
+        "profile": JsonValue.string(profile), "refused": JsonValue.array([]),
+        "locks": JsonValue.array([JsonValue.string(UPSTREAM)]),
+        "toolchain": JsonValue.object({
+            "compiler": JsonValue.string("fixture"), "rustc": JsonValue.string("fixture"),
+            "target": JsonValue.string(TARGET),
+        }),
+    }))

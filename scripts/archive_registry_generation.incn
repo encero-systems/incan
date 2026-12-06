@@ -50,10 +50,12 @@ pub def prepare_registry_generation(
     pins: JsonValue,
     offers: Option[list[RegistryOffer]] = None,
     modes: Option[Dict[str, set[str]]] = None,
+    retired_entries: Option[set[str]] = None,
 ) -> Result[PreparedRegistryGeneration, str]:
     """Stage a full checked generation before the release names it in its toolchain manifest."""
     if len(producers) == 0:
         return Err("a registry generation requires at least one publisher result")
+    retired = retired_entries.unwrap_or(set())
     manifest = toolchain.joinpath("toolchain.json")
     manifest_digest = digest(manifest)?
     current = read_json(manifest)?
@@ -61,16 +63,20 @@ pub def prepare_registry_generation(
     old = read_json(old_closure)?
     prior_entries = registry_entries(old, old_closure.parent())?
     mut additions: Dict[str, RegistryEntry] = {}
-    mut carried = closure_rows(old, "units")?
+    mut carried = [row for row in closure_rows(old, "units")? if manifest_string(row, "entry")? not in retired]
     mut products: Dict[str, JsonValue] = {}
     for key in prior_entries.keys():
-        products[key] = prior_entries[key].external
+        if key not in retired:
+            products[key] = prior_entries[key].external
     for producer in producers:
-        new = read_json(producer.closure)?
-        require_compiled_selection(new, producer)?
+        result = read_json(producer.closure)?
+        require_compiled_selection(result, producer)?
+        new = checksummed_closure(result, pins)?
         entries = registry_entries(new, producer.closure.parent())?
         for unit in closure_rows(new, "units")?:
             entry = manifest_string(unit, "entry")?
+            if entry in retired:
+                return Err(f"the candidate publisher reused the retired registry entry {entry}")
             active = entries[entry]
             require_new_payload(active)?
             if entry in prior_entries:
@@ -82,15 +88,20 @@ pub def prepare_registry_generation(
                 products[entry] = active.external
             if entry not in additions:
                 additions[entry] = active
+    require_selected_links(additions, products)?
     mut closure_fields = json_result(old.expect_object())?
     closure_fields["units"] = JsonValue.array(carried)
     closure_fields["externs"] = JsonValue.object(products)
-    mut closure = checksummed_closure(JsonValue.object(closure_fields), pins)?
+    # Prior entries were admitted with their own policy. The archive-writer generation can still hold stage
+    # bindings until the release replaces them, while every ordinary publisher result above uses the candidate pins.
+    mut closure = JsonValue.object(closure_fields)
     if let Some(declared) = offers:
         if let Some(entries) = modes:
             closure = qualify_registry_modes(closure, declared, entries, producers[0].target)?
         closure = checked_offer_document(closure, declared, producers[0].target)?
-    selection = merge_registry_selection(registry_selection(toolchain, current)?, prior_entries, additions)?
+    if len(retired) != 0 or offers is not None:
+        closure = checksummed_closure(closure, pins)?
+    selection = merge_registry_selection(registry_selection(toolchain, current)?, prior_entries, additions, retired)?
     issued_entries = issued_entry_receipts(additions)?
 
     # The combined documents and both entry sets are checked before creating a new registry namespace.
@@ -98,7 +109,7 @@ pub def prepare_registry_generation(
         return Err("the private toolchain manifest changed before preparing the registry generation")
     root = toolchain.joinpath(generation)
     io_result(root.mkdir(false, false))?
-    place_registry_entries(root, old_closure.parent(), additions, prior_entries)?
+    place_registry_entries(root, old_closure.parent(), additions, prior_entries, retired)?
     new_closure = root.joinpath("closure.json")
     new_selection = root.joinpath("selected.json")
     write_json(new_closure, closure)?
@@ -109,6 +120,16 @@ pub def prepare_registry_generation(
         selected_sha256=digest(new_selection)?,
         issued_entries=issued_entries,
     ))
+
+
+def require_selected_links(added: Dict[str, RegistryEntry], externs: Dict[str, JsonValue]) -> Result[None, str]:
+    """Every published edge must resolve in the new selection, including edges to borrowed artifacts."""
+    for entry in added.keys():
+        for edge in closure_rows(added[entry].row, "dependencies")?:
+            linked = manifest_string(edge, "entry")?
+            if linked not in externs:
+                return Err(f"published registry entry {entry} links unselected entry {linked}")
+    return Ok(None)
 
 
 pub def select_registry_generation(
@@ -219,7 +240,7 @@ def require_same_entry(prior: RegistryEntry, current: RegistryEntry) -> Result[N
 
 
 def merge_registry_selection(
-    prior: JsonValue, old_entries: Dict[str, RegistryEntry], new_entries: Dict[str, RegistryEntry],
+    prior: JsonValue, old_entries: Dict[str, RegistryEntry], new_entries: Dict[str, RegistryEntry], retired: set[str],
 ) -> Result[JsonValue, str]:
     """Carry original producer rows and replace only the bindings compiled by these publisher commands."""
     if manifest_string(prior, "schema")? != CLOSURE_SCHEMA:
@@ -229,7 +250,7 @@ def merge_registry_selection(
         entry = manifest_string(row, "entry")?
         if entry not in old_entries:
             return Err(f"the admitted seed registry selects absent entry {entry}")
-        if not replaces_binding(old_entries[entry].row, new_entries)?:
+        if entry not in retired and not replaces_binding(old_entries[entry].row, new_entries)?:
             selected.append(row)
     for entry in sorted([entry for entry in new_entries.keys()]):
         domain = manifest_string(new_entries[entry].row, "domain")?
@@ -265,11 +286,12 @@ def closure_features(row: JsonValue) -> Result[list[str], str]:
 
 def place_registry_entries(
     generation: Path, prior: Path, additions: Dict[str, RegistryEntry], old_entries: Dict[str, RegistryEntry],
+    retired: set[str],
 ) -> Result[None, str]:
     """Keep old entries immutable and move verified new producer directories within this release."""
     root = generation.joinpath("entries")
     io_result(root.mkdir(false, false))?
-    for key in sorted([key for key in old_entries.keys()]):
+    for key in sorted([key for key in old_entries.keys() if key not in retired]):
         source = old_entries[key].directory
         io_result(root.joinpath(source.name()).symlink_to(source))?
     for key in sorted([key for key in additions.keys() if key not in old_entries]):

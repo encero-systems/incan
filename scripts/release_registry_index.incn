@@ -95,16 +95,19 @@ pub def enroll_index(home: Path, index: RegistryIndex) -> Result[None, str]:
     root = read_json(index.root.joinpath("keys/root.json"))?
     key = manifest_string(root, "root")?
     config = home.joinpath("config.toml")
-    if config.exists() or config.is_symlink():
-        return Err(f"{config.0}: registry preparation requires a private candidate home without operator configuration")
-    return write(config, (
+    expected = (
         "[registries.release]\n"
         + "kind = \"loaf\"\n"
         + "trust = \"require-signature\"\n"
         + f"id = \"{index.issuer}\"\n"
         + f"root-keys = [{quoted(key)?}]\n"
         + "endpoints = [\"https://loaves.pub\"]\n"
-    ))
+    )
+    if config.exists() or config.is_symlink():
+        if config.is_symlink() or not config.is_file() or read(config)? != expected:
+            return Err(f"{config.0}: registry preparation requires its exact private operator configuration")
+        return Ok(None)
+    return write(config, expected)
 
 
 def source_plan(index: RegistryIndex, packages: Dict[str, JsonValue], checksums: JsonValue) -> Result[JsonValue, str]:

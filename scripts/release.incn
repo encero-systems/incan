@@ -24,6 +24,7 @@ from native_build import (
     StandardGeneration,
     StandardProfile,
     beside_project,
+    build_tool,
     build_shipped_tools,
     finish_tool_build,
     overlapping_project_capacity,
@@ -39,7 +40,8 @@ from native_build import (
 )
 from oven_tests import host_memory, shared_memory
 from release_archive_writer import (
-    admit_archive_writer, archive_writer_plan, project_writerless_launcher, verify_source_defaults,
+    admit_archive_writer, archive_writer_plan, project_writerless_launcher, restore_publisher_launcher,
+    verify_source_defaults,
 )
 from portable_driver_pair import DriverReceipts, PortableDriverPair, driver_receipts, read_driver_pair
 from release_support import (
@@ -78,8 +80,10 @@ from release_support import (
 )
 from reference_cache import CensusInputs, CensusOrigin, census_inputs, reference_cache_root, store_census, stored_census
 from relocated_sysroot import RelocatedRust, shared_relocated_sysroot
-from registry_checksums import PreparedRegistrySupply, prepare_seed_registry, read_registry_supply
-from release_registry_supply import complete_registry_supply
+from registry_checksums import PreparedRegistrySupply, read_registry_supply, seed_registry_pins
+from registry_pin_transition import RegistryPinTransition, prepare_registry_transition
+from release_registry_index import RegistryIndex
+from release_registry_supply import complete_registry_supply, refresh_registry_pins
 from relink_source import record_oven_source, require_oven_sources
 from release_helpers import (
     SEED_GENERATION_SOURCES,
@@ -203,7 +207,7 @@ def qualify(run: ReleaseRun) -> Result[Path, str]:
         _ = require_pinned_source(
             run.root, run.paths.source, run.options.source_sha, run.target, bundle, run.paths.output, run.seed_home,
         )?
-    mut supply: Option[PreparedRegistrySupply] = None
+    mut supply: Option[tuple[PreparedRegistrySupply, RegistryPinTransition]] = None
     if not adopted:
         phase(run, "seed-home")?
         supply = Some(prepare_candidate_home(run)?)
@@ -284,7 +288,9 @@ def refuse_candidate_after_cancellation(reference: BackgroundStep, message: str)
         Err(cancel_message) => return Err(f"{message}; release cancellation failed: {cancel_message}")
 
 
-def produce_candidate(run: ReleaseRun, supply: Option[PreparedRegistrySupply]) -> Result[Candidate, str]:
+def produce_candidate(
+    run: ReleaseRun, registry: Option[tuple[PreparedRegistrySupply, RegistryPinTransition]],
+) -> Result[Candidate, str]:
     """Phases 2 to 4: build and pack the candidate, or take the signed or pinned bundle without building anything."""
     if run.options.verified_bundle != "":
         phase(run, "bundle")?
@@ -295,18 +301,19 @@ def produce_candidate(run: ReleaseRun, supply: Option[PreparedRegistrySupply]) -
         oven = run.paths.bundle.joinpath("incan")
         lsp = run.paths.bundle.joinpath("incan-lsp")
         return Ok(Candidate(context=native_context(run, oven, run.paths.home), oven=oven, lsp=lsp))
+    supply, transition = match registry:
+        Some(prepared) => prepared
+        None => return Err("candidate production has no declared registry supply")
     # 2. Source closure, then 3. the compiler that produces the runtime and standard Loaves, then 4. the shipped tools.
     phase(run, "source-closure")?
-    mut candidate = build_source_closure(run)?
+    source, index = build_source_closure(run, supply, transition)?
     phase(run, "candidate-compiler")?
-    candidate = build_candidate_compiler(run, candidate)?
+    candidate = build_candidate_compiler(run, source)?
     if let Some(plan) = archive_writer_plan(run.paths.source, run.paths.toolchain, run.target)?:
         phase(run, "archive-writer")?
         admit_archive_writer(candidate.context, run.paths.lane.joinpath("out/native-builds/toolchain-native"), plan)?
     phase(run, "bundle")?
-    match supply:
-        Some(declared) => return build_bundle(run, candidate, declared)
-        None => return Err("candidate production has no declared registry supply")
+    return build_bundle(run, candidate, supply, index)
 
 
 def start_reference_census(run: ReleaseRun) -> Result[BackgroundStep, str]:
@@ -480,7 +487,7 @@ def materialize_source(run: ReleaseRun) -> Result[None, str]:
     return Ok(None)
 
 
-def prepare_candidate_home(run: ReleaseRun) -> Result[PreparedRegistrySupply, str]:
+def prepare_candidate_home(run: ReleaseRun) -> Result[tuple[PreparedRegistrySupply, RegistryPinTransition], str]:
     """Select immutable seed artifacts by absolute identity inside a fresh writable candidate home."""
     seed_directory = seed_toolchain_directory(run.seed_home)?
     seed = run.seed_home.joinpath(seed_directory)
@@ -494,9 +501,9 @@ def prepare_candidate_home(run: ReleaseRun) -> Result[PreparedRegistrySupply, st
         io_result(alias.symlink_to(Path(run.paths.toolchain.name())))?
     seed_candidate_toolchain(seed, run.paths.toolchain)?
     apply_release_trust(run.paths.source, run.paths.toolchain)?
-    # The candidate ships its own registry closure, each unit with the source checksum the release pins.
     supply = read_registry_supply(run.paths.source, run.root)?
-    prepare_seed_registry(run.paths.toolchain, supply.pins, supply.offers, run.target)?
+    stage_pins = seed_registry_pins(run.root, run.options.seed_source)?
+    transition = prepare_registry_transition(run.paths.toolchain, stage_pins, supply, run.target)?
     context = native_context(run, run.seed_oven, run.paths.home)
     verify_source_defaults(context, supply.pins, supply.evidence, supply.coordinates())?
     preserve_registry_lock(run.paths.toolchain)?
@@ -515,7 +522,7 @@ def prepare_candidate_home(run: ReleaseRun) -> Result[PreparedRegistrySupply, st
         {"RUSTUP_TOOLCHAIN": "1.98.0"},
     )
     require_release_step(run, rust_step)?
-    return Ok(supply)
+    return Ok((supply, transition))
 
 
 def apply_release_trust(source: Path, toolchain: Path) -> Result[None, str]:
@@ -528,7 +535,9 @@ def apply_release_trust(source: Path, toolchain: Path) -> Result[None, str]:
     return replace_json(path, JsonValue.object(fields))
 
 
-def build_source_closure(run: ReleaseRun) -> Result[Candidate, str]:
+def build_source_closure(
+    run: ReleaseRun, supply: PreparedRegistrySupply, transition: RegistryPinTransition,
+) -> Result[tuple[Candidate, Option[RegistryIndex]], str]:
     """
     Build the conductor and the fresh support (the Rust runtime included) and standard source closure with the seed.
 
@@ -536,36 +545,56 @@ def build_source_closure(run: ReleaseRun) -> Result[Candidate, str]:
     background while the helper and the seed driver produce the support closure and standard providers.
     """
     seed_context = seed_tool_context(run)?
+    if transition.needed():
+        return refresh_source_closure(run, seed_context, supply, transition)
     if overlapping_project_capacity(seed_context.jobs, seed_context.memory) is None:
         conductor, helper = build_source_tools(seed_context, run.seed_home)?
-        context = native_context(run, conductor, run.paths.home)
+        context = stage_driver_context(run, conductor)
         source_providers(run, context, helper)?
-        return Ok(Candidate(context=context, oven=conductor, lsp=Path("")))
+        return Ok((Candidate(context=context, oven=conductor, lsp=Path("")), None))
     pending = start_conductor(seed_context)?
     beside = beside_project(seed_context)
     match source_providers_beside(run, beside, pending.plan.destination):
         Ok(_) =>
             conductor = finish_tool_build(seed_context, pending)?
-            return Ok(Candidate(context=native_context(run, conductor, run.paths.home), oven=conductor, lsp=Path("")))
+            context = stage_driver_context(run, conductor)
+            return Ok((Candidate(context=context, oven=conductor, lsp=Path("")), None))
         Err(message) => return Err(refused_after(Some(pending.worker), message))
+
+
+def refresh_source_closure(
+    run: ReleaseRun, seed: NativeContext, supply: PreparedRegistrySupply, transition: RegistryPinTransition,
+) -> Result[tuple[Candidate, Option[RegistryIndex]], str]:
+    """Finish the registry generation before any candidate provider can link a retired seed entry."""
+    conductor, helper = build_source_tools(seed, run.seed_home)?
+    context = stage_driver_context(run, conductor)
+    if let Some(plan) = archive_writer_plan(run.paths.source, run.paths.toolchain, run.target)?:
+        phase(run, "archive-writer")?
+        admit_archive_writer(context, helper, plan)?
+        restore_publisher_launcher(seed.repo, run.paths.source)?
+        publisher = stage_driver_context(run, run.seed_oven).with_repo(seed.repo)
+        _ = build_tool(publisher, "oven", false, "conductor-publisher-build")?
+    phase(run, "registry-pin-refresh")?
+    index = refresh_registry_pins(context, run.target, supply, transition)?
+    phase(run, "source-providers")?
+    source_providers(run, context, helper)?
+    return Ok((Candidate(context=context, oven=conductor, lsp=Path("")), Some(index)))
 
 
 def source_providers_beside(run: ReleaseRun, seed_context: NativeContext, conductor: Path) -> Result[None, str]:
     """Build the support helper, then the source providers, in the capacity a running conductor build leaves."""
     helper = build_support_tool(seed_context, run.seed_home)?
-    context = beside_project(native_context(run, conductor, run.paths.home))
+    context = beside_project(stage_driver_context(run, conductor))
     return source_providers(run, context, helper)
 
 
 def source_providers(run: ReleaseRun, context: NativeContext, helper: Path) -> Result[None, str]:
     """Replace the seed's providers in the candidate home with the support closure and the standard Loaves."""
-    mut seed_context = context
-    seed_context.seed_driver_home = run.seed_home.0
     withdraw_seed_providers(run.paths.home)?
-    readmit_build_home(seed_context, helper, "source-home-readmit")?
-    publish_support(seed_context, helper)?
-    require_unique_runtime_root(seed_context)?
-    return build_standard_packages(seed_context, helper, "", standard_profiles(StandardGeneration.SourceClosure))
+    readmit_build_home(context, helper, "source-home-readmit")?
+    publish_support(context, helper)?
+    require_unique_runtime_root(context)?
+    return build_standard_packages(context, helper, "", standard_profiles(StandardGeneration.SourceClosure))
 
 
 def seed_tool_context(run: ReleaseRun) -> Result[NativeContext, str]:
@@ -737,13 +766,15 @@ def build_candidate_providers(context: NativeContext, helper: Path, built: Drive
     return read_driver_pair(result)
 
 
-def build_bundle(run: ReleaseRun, candidate: Candidate, supply: PreparedRegistrySupply) -> Result[Candidate, str]:
+def build_bundle(
+    run: ReleaseRun, candidate: Candidate, supply: PreparedRegistrySupply, index: Option[RegistryIndex],
+) -> Result[Candidate, str]:
     """Build the shipped tools, complete their declared registry supply, and pack the candidate toolchain."""
     _ = stamp_release_signer(run.paths.source, run.paths.toolchain, run.options.stamp_signer)?
     helper = run.paths.lane.joinpath("out/native-builds/toolchain-native")
     tools = build_shipped_tools(candidate.context, helper, "candidate-")?
     context = native_context(run, tools.oven, run.paths.home)
-    complete_registry_supply(context, helper, run.target, supply)?
+    complete_registry_supply(context, helper, run.target, supply, index)?
     bundle_oven, bundle_lsp = pack_bundle(run, tools.oven, tools.lsp)?
     return Ok(Candidate(
         context=native_context(run, bundle_oven, run.paths.home),
@@ -1058,6 +1089,13 @@ def census_step(
         timeout_seconds=run.options.timeout_seconds * 20,
         trace=Some(run.trace),
     )
+
+
+def stage_driver_context(run: ReleaseRun, builder: Path) -> NativeContext:
+    """Use the candidate home with the stage's proof while its selected driver still belongs to the stage."""
+    mut context = native_context(run, builder, run.paths.home)
+    context.seed_driver_home = run.seed_home.0
+    return context
 
 
 def native_context(run: ReleaseRun, builder: Path, home: Path) -> NativeContext:
