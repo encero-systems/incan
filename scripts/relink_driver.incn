@@ -37,6 +37,7 @@ from oven_tests import default_jobs, host_memory, shared_memory
 from registry_checksums import prepare_seed_registry, read_registry_supply
 from release_helpers import SEED_GENERATION_SOURCES, command_text, host_target, require_commit
 from release_registry_supply import complete_registry_supply
+from release_residents import ReleaseResidents
 from release_support import TOOLCHAIN_DIRECTORY, TOOLCHAIN_VERSION, digest, installed_toolchain
 from relink_home import (
     build_conductor,
@@ -91,6 +92,16 @@ pub model Relink:
     # the release's own archive of it. A changed or unavailable source identity requires this tree's Oven first.
     # A release installs its bundle itself, so only a standalone standard relink asks.
     pub install: bool = false
+
+    pub def compiler_builder(self) -> str:
+        """Select the Oven that builds the driver from the previously admitted generation."""
+        if self.seed_builder == "":
+            return self.builder
+        return self.seed_builder
+
+    pub def compiler_home(self) -> Path:
+        """The separate installed home selected by the native driver build."""
+        return self.toolchain_home.joinpath("compiler-build")
 
     pub def built_by(self, builder: Path) -> Relink:
         """This relink with every later step run by `builder`."""
@@ -191,6 +202,15 @@ pub def relink_arguments(arguments: list[str], installs: bool) -> Result[tuple[s
     return Ok((profile, standard))
 
 
+pub def release_relink(relink: Relink) -> Result[DriverBuild, str]:
+    """Relink a release driver and retire the private compiler build home before the caller starts its next phase."""
+    compiler = ReleaseResidents.build(Path(relink.compiler_builder()), relink.compiler_home())
+    outcome = run(relink)
+    if not compiler.home.is_dir():
+        return outcome
+    return compiler.finish(outcome)
+
+
 pub def run(relink: Relink) -> Result[DriverBuild, str]:
     """
     Build and install one selected driver and linker pair, then return both producer views.
@@ -220,15 +240,13 @@ pub def run(relink: Relink) -> Result[DriverBuild, str]:
         source = Some(oven_source_decision(manifest, answer))
     mut tools: Option[NativeContext] = None
     mut helper: Option[Path] = None
-    builder = match relink.seed_builder == "":
-        true => relink.builder
-        false => relink.seed_builder
+    builder = relink.compiler_builder()
     if relink.standard:
         # As a release builds it with its seed: the relinked compiler would read the standard Loaves it replaces.
         context = helper_context(relink.built_by(Path(builder)))?
         helper = Some(build_support_tool(context, Path(relink.helper_home))?)
         tools = Some(context)
-    compiler_home = relink.toolchain_home.joinpath("compiler-build")
+    compiler_home = relink.compiler_home()
     # The compiler home selects the installation's current driver; its admitted page may still name the earlier one.
     refresh_compiler_home(builder, relink.toolchain_home, compiler_home, relink.seed_driver_home)?
     prepared = started.elapsed().as_secs_f64()

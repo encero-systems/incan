@@ -327,6 +327,9 @@ def test_completed_installed_verification_releases_its_engines_and_unit_lease() 
     make_directory(oven.parent())?
     installed = Path(get_or("INCAN", get_or("INCAN_HOME", "") + "/bin/incan"))
     _ = io_result(installed.copy(oven, true, true))?
+    home = oven.parent().parent()
+    toolchains = Path(get_or("INCAN_HOME", "")).joinpath("toolchains")
+    io_result(home.joinpath("toolchains").symlink_to(toolchains))?
     outer = verifier_program(root.joinpath("outer/main.incn"), NESTED_VERIFICATION)?
     inner = verifier_program(root.joinpath("inner/main.incn"), "def main() -> None:\n    println(\"nested\")\n")?
     warm = start_warm_engine_control(installed, root, inner)?
@@ -339,6 +342,7 @@ def test_completed_installed_verification_releases_its_engines_and_unit_lease() 
             executable=oven.0,
             arguments=["run", outer.0],
             environment={
+                "INCAN_HOME": home.0,
                 "INCAN_BAKERY": bakery.0,
                 "PROOF_OVEN": oven.0,
                 "PROOF_INNER": inner.0,
@@ -395,14 +399,18 @@ def verifier_program(path: Path, content: str) -> Result[Path, str]:
 
 
 def start_warm_engine_control(installed: Path, root: Path, program: Path) -> Result[Path, str]:
-    """Use the same Oven bytes under a sibling executable path and retain its ordinary idle worker as a control."""
-    executable = root.joinpath("private  verification/verification-home/bin/incan-editor")
+    """Keep the same Oven bytes and ordinary idle workers in an independent home as a control."""
+    home = root.joinpath("control-home")
+    executable = home.joinpath("bin/incan")
+    make_directory(executable.parent())?
+    toolchains = Path(get_or("INCAN_HOME", "")).joinpath("toolchains")
+    io_result(home.joinpath("toolchains").symlink_to(toolchains))?
     _ = io_result(installed.copy(executable, true, true))?
     status = run_step(Step(
         name="warm-engine-control",
         executable=executable.0,
         arguments=["run", program.0],
-        environment={"INCAN_BAKERY": root.joinpath("editor-bakery").0},
+        environment={"INCAN_HOME": home.0, "INCAN_BAKERY": root.joinpath("editor-bakery").0},
         remove_environment=[],
         directory=Some(program.parent()),
         log=root.joinpath("editor.log"),
