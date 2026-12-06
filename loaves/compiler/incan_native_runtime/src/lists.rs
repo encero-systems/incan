@@ -138,9 +138,8 @@ pub fn slice_list<T: Clone>(
     slice_list_view(values, has_start, start, has_end, end, has_step, step)
 }
 
-/// Copy a slice of a slice view, such as a read-only list parameter lent as its caller's elements, with the bounds,
-/// steps and errors of [`slice_list`]: only the selected elements are copied, never the whole view first. Lowering
-/// can call it only once the runtime of every seed that builds a release has it, so it has no caller yet.
+/// Copy only the selected elements of a shared list view into a fresh list, with the bounds, steps and errors of
+/// [`slice_list`]. Read-only list parameters can pass their caller's elements directly to this helper.
 pub fn slice_list_view<T: Clone>(
     values: &[T],
     has_start: bool,

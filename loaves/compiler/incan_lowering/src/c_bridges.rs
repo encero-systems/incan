@@ -14,7 +14,7 @@ use crate::checked_values::{scalar_operand, scalar_place};
 use crate::enums::enum_owner;
 use crate::frame::{Builder, drop_owned, external_call, forget_owned, literal, place_type, read_place, temporary};
 use crate::layout_types::native_source_type;
-use crate::list_values::{append_list_value, list_borrow, value_operand};
+use crate::list_values::{append_list_value, copy_list_range, list_borrow, value_operand};
 use crate::lists::{list_element, require_list_shape};
 use crate::operand_borrows::borrow_slice_operand;
 use crate::options::assign_carrier;
@@ -684,11 +684,7 @@ fn within_capacity(
 
 /// Copy the first `written` elements of the span vector into a new owned vector.
 fn written_prefix(builder: &mut Builder, buffer: Place, written: &Place, span: &SourceSpan) -> Result<Place, String> {
-    let (leaf, depth) = require_list_shape(&place_type(&builder.locals, &buffer), "invalid checked C span storage")?;
-    let reference = list_borrow(builder, buffer, false, span)?;
-    let kept = temporary(builder, PlanType::List(leaf.clone(), depth), span);
-    let operands = vec![
-        reference,
+    let bounds = vec![
         literal(Constant::Bool(true), span),
         literal(Constant::Int(0), span),
         literal(Constant::Bool(true), span),
@@ -696,26 +692,5 @@ fn written_prefix(builder: &mut Builder, buffer: Place, written: &Place, span: &
         literal(Constant::Bool(false), span),
         literal(Constant::Int(1), span),
     ];
-    let parameters = vec![
-        PlanType::ListRef(leaf.clone(), depth),
-        PlanType::Bool,
-        PlanType::Int,
-        PlanType::Bool,
-        PlanType::Int,
-        PlanType::Bool,
-        PlanType::Int,
-    ];
-    let element = list_element(&leaf, depth);
-    let result = PlanType::List(leaf, depth);
-    list_call(
-        builder,
-        "slice_list",
-        element,
-        parameters,
-        result,
-        operands,
-        kept.clone(),
-        span,
-    );
-    Ok(kept)
+    copy_list_range(builder, buffer, bounds, span)
 }
