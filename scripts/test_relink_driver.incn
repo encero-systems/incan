@@ -30,7 +30,7 @@ from relink_driver import (
     withdraw_seed_providers,
 )
 from relink_home import require_one_generation
-from relink_seed import select_seed_source
+from relink_seed import native_sources_changed, select_seed_source
 from relink_source import OVEN_SOURCE, oven_source_answer, oven_source_decision
 from release_support import TOOLCHAIN_DIRECTORY, TOOLCHAIN_VERSION, digest, installed_toolchain
 from check_support import io_result, json_result, make_directory, read, required_items, required_text, write
@@ -893,6 +893,25 @@ def test_a_version_step_authenticates_the_seed_before_building_its_helper() -> R
     actual = read(requests)?
     assert actual == "source\nhelper:seed:installed\n", actual
     assert installation_state(home)? == seed_state, "the helper build changed the installation"
+    return Ok(None)
+
+
+def test_same_version_relink_detects_installed_support_source_changes() -> Result[None, str]:
+    """Source bytes select the rebuild, even when the version and committed tree stay the same."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    repo, _ = seeded_repository(root)?
+    toolchain = observed_home(root, true)?.joinpath(TOOLCHAIN_DIRECTORY)
+    manifest = toolchain.joinpath("toolchain.json")
+    externs = "\"externs\":[{\"name\":\"incan_lang\",\"path\":\"native/lang/libincan_lang.rlib\"}]"
+    write(manifest, read(manifest)?.replace("\"externs\":[]", externs))?
+    producer = toolchain.joinpath("native/lang")
+    make_directory(producer)?
+    write(producer.joinpath("library.d"), "libincan_lang.rlib: relink-marker\n")?
+    write(producer.joinpath("library.portable-inputs"), "sources 8a0b89ee9767cf3d6adc04625c71bdbced13fa403cee9bf3a14d2313d3fd31cf\n")?
+    assert native_sources_changed(repo, toolchain)?, "different support bytes must select the rebuild"
+    write(repo.joinpath("loaves/kernel/incan_lang/relink-marker"), "seed")?
+    assert not native_sources_changed(repo, toolchain)?, "matching support bytes must keep the short route"
     return Ok(None)
 
 
