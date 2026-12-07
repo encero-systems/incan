@@ -2,13 +2,15 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
+use incan_lang::lang::operators::OperatorId;
 use incan_lang::lang::surface::clone_methods;
 use incan_lang::lang::traits::{self, TraitId};
+use incan_lang::lang::types::collections::CollectionTypeId;
 use incan_semantics_core::CanonicalSymbolId;
 
 use super::operators::{inferred_operator, operator_requirement_bound, scanned_operator};
 use super::{HashKeyCallable, ScanTarget, TypeChecker, collection_type_id};
-use crate::ast::{CallArg, Expr, FStringFormat, FStringPart, ImportPath, ParamKind, Spanned, Type};
+use crate::ast::{BinaryOp, CallArg, Expr, FStringFormat, FStringPart, ImportPath, ParamKind, Spanned, Type};
 use crate::symbols::{FunctionInfo, ResolvedType, SymbolKind, TypeBoundInfo, resolve_type};
 use crate::typechecker::nominal_type_param_bounds::builtin_bound;
 use crate::typechecker::signature_bounds::SignatureBounds;
@@ -234,6 +236,7 @@ impl BodyScan<'_, '_> {
     /// Observe operations and calls whose receiver and argument types are available to the influence walk.
     pub(super) fn observe(&mut self, expr: &Expr, env: &HashMap<String, ResolvedType>, owner: Option<&str>) {
         match expr {
+            Expr::Binary(_, BinaryOp::In | BinaryOp::NotIn, right) => self.observe_membership(right, env),
             Expr::Binary(left, op, right) => self.observe_operator(left, *op, right, env),
             Expr::Call(callee, explicit, args) => {
                 let head = match callee.bracket_callee() {
@@ -286,7 +289,7 @@ impl BodyScan<'_, '_> {
     fn observe_operator(
         &mut self,
         left: &Spanned<Expr>,
-        op: crate::ast::BinaryOp,
+        op: BinaryOp,
         right: &Spanned<Expr>,
         env: &HashMap<String, ResolvedType>,
     ) {
@@ -308,6 +311,22 @@ impl BodyScan<'_, '_> {
                     .insert((binder, BodyBounds::operator_capability(operator)));
             }
         }
+    }
+
+    /// A list probe compares elements with boolean equality, which the eventual element type supplies.
+    fn observe_membership(&mut self, right: &Spanned<Expr>, env: &HashMap<String, ResolvedType>) {
+        let Some(ResolvedType::Generic(name, args)) = TypeChecker::scan_type(right, env) else {
+            return;
+        };
+        if collection_type_id(&name) != Some(CollectionTypeId::List) {
+            return;
+        }
+        let Some(binder) = args.first().and_then(|element| self.binder(element)) else {
+            return;
+        };
+        self.bounds
+            .direct
+            .insert((binder, BodyBounds::operator_capability(OperatorId::In)));
     }
 
     /// Resolve the declaration behind a named head. A local value keeps call brackets on the value path.

@@ -731,6 +731,7 @@ impl TypeChecker {
                     &op.to_string(),
                     span,
                 );
+                self.note_membership_operand(member_ty, span);
             } else if !text_probe_for_text_member && !matches!(left_ty, ResolvedType::Unknown) {
                 self.errors.push(errors::type_mismatch(
                     &self.diagnostic_type(member_ty),
@@ -757,8 +758,10 @@ impl TypeChecker {
                         self.record_read_destination_if_compatible(left.span, &left_ty, elem_ty);
                         // A list finds its item by equality, which the element type must implement (#1870); a
                         // set's element type is held to `Eq` and `Hash` where the set type is written.
-                        if collection_type_id(name.as_str()) == Some(CollectionTypeId::List) {
-                            self.refuse_comparison_without_derive(elem_ty, op, span);
+                        if collection_type_id(name.as_str()) == Some(CollectionTypeId::List)
+                            && !self.refuse_comparison_without_derive(elem_ty, op, span)
+                        {
+                            self.note_membership_operand(elem_ty, span);
                         }
                         return ResolvedType::Bool;
                     }

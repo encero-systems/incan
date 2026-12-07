@@ -104,6 +104,7 @@ pub(super) fn checked_attempt(
         &session,
         &mut program.bodies,
         &mut program.files,
+        request.receipt,
     )?;
     program.reach_retained_calls(
         &modules,

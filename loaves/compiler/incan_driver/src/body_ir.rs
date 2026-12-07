@@ -2,6 +2,7 @@
 
 use crate::session::{CompilationAnalysis, CompilationSession};
 use crate::unit::UnitKind;
+use crate::{diagnostics::CliDiagnosticFailure, error::CliError};
 use incan_frontend::body_ir::{ContextModules, DependencyCallTargets, ProviderCatalogError, ProviderOperationCatalog};
 use incan_frontend::loaf_index::LoafIndex;
 use incan_frontend::parsed_module::ParsedModule;
@@ -12,6 +13,9 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::thread;
+
+mod callable_inputs;
+pub(crate) use callable_inputs::CallableInputChecks;
 
 /// Maximum source components lowered at once inside one compiler invocation.
 ///
@@ -54,6 +58,9 @@ pub enum BodyIrError {
     /// The dependency Loaves cannot supply a requested declaration's executable module.
     #[error("{0}")]
     LoafDeclaration(#[source] incan_frontend::executable_resolution::ExecutableResolutionError),
+    /// A source use requires a callable's input to lend a value that the selected frame cannot lend.
+    #[error("source callable input check refused")]
+    CallableInputs(Box<crate::diagnostics::CliDiagnosticFailure>),
 }
 
 impl From<BodyIrError> for String {
@@ -183,6 +190,10 @@ fn lower_with_namespaces(
         .collect::<HashSet<_>>();
     let (context, authored_bodies) = bodies.split_at_mut(authored_start);
     incan_frontend::body_ir::settle_shared_reads_with_namespaces(authored_bodies, context, &selected, &restored);
+    analysis
+        .callable_inputs
+        .validate(modules, bodies)
+        .map_err(|failure| BodyIrError::CallableInputs(Box::new(failure)))?;
     Ok(rebound)
 }
 
@@ -555,6 +566,29 @@ pub fn checked_modules(
     Ok(bodies)
 }
 
+/// A diagnostic-only request with unsettled input checks goes through the same source settlement as compilation.
+/// The request ends at this boundary, where the source checks read the settled frames.
+pub(crate) fn check_callable_inputs(
+    modules: &[ParsedModule],
+    analysis: &CompilationAnalysis,
+    session: &CompilationSession,
+) -> Result<(), CliDiagnosticFailure> {
+    let package = &session.unit().package;
+    let refusal = |error: BodyIrError| match error {
+        BodyIrError::CallableInputs(failure) => *failure,
+        error => CliError::failure(error.to_string()).into(),
+    };
+    let requested = required_loaf_identities(modules, analysis, package).map_err(refusal)?;
+    let mut dependencies = incan_frontend::executable_resolution::resolve_loaf_declarations(
+        session.loaves(),
+        &requested,
+        &BTreeSet::new(),
+    )
+    .map_err(BodyIrError::LoafDeclaration)
+    .map_err(refusal)?;
+    lower_authored_modules(modules, analysis, session, &mut dependencies.modules).map_err(refusal)
+}
+
 /// Project exact public package requirements reachable from accepted module facts, including private re-export calls.
 /// The current package's declarations compile from this unit and never resolve through a dependency artifact.
 /// Trait-wide default inventories are not execution roots: unused adaptor bodies must not instantiate for every
@@ -575,6 +609,9 @@ pub fn required_loaf_identities(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let mut requested = checked_package_roots(&checked, package_identity);
+    requested.extend(analysis.callable_inputs.targets().filter(|identity| {
+        matches!(&identity.origin, SymbolOrigin::Package { library, .. } if library != package_identity)
+    }).cloned());
     for identity in &analysis.namespace_package_roots {
         if !matches!(&identity.origin, SymbolOrigin::Package { library, .. } if library != package_identity) {
             return Err(BodyIrError::NonDependencyRoot);

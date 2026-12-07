@@ -13,7 +13,7 @@ use incan_semantics_core::{IncanInputAccess, IncanType};
 
 use crate::call_arguments::{SlotPolicy, call_parameter_type, has_defaulted_slots, ordered_slot_operands};
 use crate::callable_calls::{emit_selected_body_call, lower_callable_result};
-use crate::classes::frame_type;
+use crate::classes::{frame_type, function_name};
 use crate::closure_lifting::synthesize;
 use crate::closures::return_representation;
 use crate::computed_statics::{guarded_static_call, initialize_module_statics, is_computed_static, static_owner};
@@ -22,9 +22,7 @@ use crate::defaults::library_default_arguments;
 use crate::frame::{Builder, read_place, value_type};
 use crate::layout_types::{native_source_type, shared_receiver_type};
 use crate::list_methods::call_destination;
-use crate::method_calls::{
-    instantiated_method_body, method_ordinary_operands, owner_method_index, source_method_symbol,
-};
+use crate::method_calls::{instantiated_method_body, method_ordinary_operands, owner_method_index};
 use crate::models::field_path;
 use crate::nominal_instances::instance_arguments;
 use crate::plan_indices::{plan_index, table_position};
@@ -360,7 +358,7 @@ pub fn lower_static_method_body(
     let operands = method_ordinary_operands(module, builder, target, arguments, &body, span)?;
     let owner_module = static_owner(&builder.program.statics[slot]);
     initialize_module_statics(builder, &owner_module, span);
-    let mut symbol = source_method_symbol(module, builder, target, &body, span)?;
+    let mut symbol = function_name(module, &body);
     if !read.place.projection.is_empty() {
         let fields = field_path(
             builder.tables(),

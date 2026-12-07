@@ -1,6 +1,5 @@
 //! Lower checked list arguments, list methods and builtins, and indexed list mutation.
 
-use incan_lang::lang::derives::DeriveId;
 use incan_lang::lang::surface::iterator_methods::IteratorMethodId;
 use incan_lang::lang::surface::list_methods::ListMethodId;
 use incan_mir_plan_native::{
@@ -20,7 +19,6 @@ use crate::calls::instantiated_external_call;
 use crate::carrier_operands::{boundary_operand, element_plan_operand};
 use crate::checked_values::{scalar_operand, scalar_place};
 use crate::collections::is_collection;
-use crate::decls::{has_derive, library_item};
 use crate::element_borrows::{borrow_element_mut, shared_element_place};
 use crate::element_places::is_element_place;
 use crate::frame::{
@@ -665,7 +663,7 @@ fn list_length(
 
 /// Borrow both operands for native PartialEq, retaining haystack-first order and explicit negation.
 ///
-/// `x in xs`, `x not in xs` and `xs.contains(x)` all lower here, so one admission policy serves every spelling.
+/// `x in xs`, `x not in xs` and `xs.contains(x)` all lower here with the same native element equality as list count.
 pub fn lower_list_helper(
     builder: &mut Builder,
     negated: bool,
@@ -686,7 +684,6 @@ pub fn lower_list_helper(
     };
     let (leaf, depth) = viewed_list_shape(&place_type(&builder.locals, &receiver))
         .ok_or("unsupported Body IR membership on non-list")?;
-    admit_membership_equality(builder, &leaf)?;
     let element = list_element(&leaf, depth);
     let needle_type = match shared_receiver_type(element.clone()) {
         Ok(reference_type) => reference_type,
@@ -725,23 +722,6 @@ pub fn lower_list_helper(
         builder.emit(plan_assign(output, RvalueKind::Unary(UnaryOp::Not, value), span));
     }
     Ok(())
-}
-
-/// Admit elements whose native PartialEq is Incan's structural equality: scalars, text, enums, tuples, lists,
-/// dictionaries, sets, opaque native records and source models with derived equality. A source model with its own
-/// `__eq__` has no native PartialEq to call, and a callable has no equality.
-pub(crate) fn admit_membership_equality(builder: &Builder, leaf: &ListLeaf) -> Result<(), String> {
-    match leaf {
-        ListLeaf::Model(owner, _) => {
-            let declaration = &builder.nominals()[table_position(*owner)];
-            if library_item(declaration).is_empty() && !has_derive(&declaration.derives, DeriveId::PartialEq) {
-                return Err("unsupported Body IR list membership nominal equality".into());
-            }
-            Ok(())
-        }
-        ListLeaf::FunctionPointer(_) => Err("unsupported Body IR list membership callable equality".into()),
-        _ => Ok(()),
-    }
 }
 
 /// Write one checked list element through the legacy mutable indexing helper.

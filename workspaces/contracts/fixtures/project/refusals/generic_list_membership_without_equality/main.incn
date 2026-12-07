@@ -1,0 +1,22 @@
+# behavior: A call that supplies an element without boolean equality to a generic list probe is refused (#4160)
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   Call to `search`
+#   Column
+
+model Column:
+    name: str
+
+
+def has[T](key: T, values: list[T]) -> bool:
+    return key in values
+
+
+def search[T](key: T, values: list[T]) -> bool:
+    return has(key, values)
+
+
+def main() -> None:
+    println(search(Column(name="status"), [Column(name="amount")]))

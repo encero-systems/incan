@@ -457,6 +457,9 @@ impl TypeChecker {
                     } else {
                         self.type_argument_satisfies_declared_bound_info(actual_ty, bound, bindings)
                     };
+                    if satisfies && inferred_operator(bound) == Some(incan_lang::lang::operators::OperatorId::In) {
+                        self.note_membership_operand(actual_ty, call_span);
+                    }
                     if !satisfies {
                         if let Some(operator) = inferred_operator(bound) {
                             let error = operator_requirement_refusal(

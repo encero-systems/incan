@@ -104,6 +104,7 @@ pub(super) fn call_artifacts(value: &CallArtifacts) -> Result<(), NodeBindingErr
         resolved_builtin_method_calls: _,
         fixed_unpack_plans: _,
         call_site_monomorph_type_args: _,
+        membership_operand_checks: _,
         isinstance_targets: _,
         call_site_callable_params: _,
         race_arm_binding_types: _,
