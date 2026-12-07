@@ -225,6 +225,20 @@ pub model ObservationClock:
             self.times[filesystem] = later.times[filesystem]
         return self.proves(path, input)
 
+    pub def settle_publication(mut self, written: list[tuple[Path, FileMetadata]]) -> None:
+        """Settle a writer's newest usable stamp on each filesystem, covering the whole batch with one wait each."""
+        mut newest: Dict[str, tuple[int, int]] = {}
+        for index in range(len(written)):
+            _path, info = written[index]
+            if not info.immutable() and info.advances():
+                volume = info.filesystem()
+                tick = max([info.modified_ns, info.changed_ns])
+                if volume not in newest or tick > newest[volume][1]:
+                    newest[volume] = (index, tick)
+        for index, _tick in newest.values():
+            path, info = written[index]
+            _ = self.settle(path, info)
+
     pub def proves(mut self, path: Path, input: FileMetadata) -> bool:
         """Keep an immutable generation or put the read beyond the stamp's tick on its own filesystem."""
         if input.immutable():
@@ -422,6 +436,10 @@ pub model Ledger:
     files: Dict[str, FileEntry] = {}
     directories: Dict[str, DirectoryEntry] = {}
 
+    pub def settle_publication(mut self, written: list[tuple[Path, FileMetadata]]) -> None:
+        """Put the ledger's read clock past a caller's completed writes before recording their content."""
+        self.clock.settle_publication(written)
+
     pub def digest(mut self, path: Path) -> Result[str, str]:
         """The digest of `path`'s bytes, read only when its metadata differs from the retained observation."""
         if let Some(readings) = self.readings:
@@ -429,10 +447,9 @@ pub model Ledger:
             if path.0 in captured:
                 return Ok(captured[path.0].raw_digest)
         metadata = observed_metadata(path)?
-        observed = Observation.editable(path, metadata)
         found = match self.captured_digest(path.0, metadata):
             Some(captured) => captured
-            None => self.digest_observed(path, observed, metadata)?
+            None => self.digest_observed(path, metadata)?
         if self.retain_file_digests:
             self.file_digests[path.0] = found
         return Ok(found.digest)
@@ -445,8 +462,9 @@ pub model Ledger:
                 return Some(captured[path])
         return None
 
-    def digest_observed(mut self, path: Path, observed: Observation, metadata: FileMetadata) -> Result[FileDigest, str]:
-        """Reuse matching ledger bytes or hash the exact file selected by the observation."""
+    pub def digest_observed(mut self, path: Path, metadata: FileMetadata) -> Result[FileDigest, str]:
+        """Digest a caller-observed generation using the ledger's clock. The caller rechecks any multi-file proof."""
+        observed = Observation.editable(path, metadata)
         if path.0 in self.files and self.files[path.0].stamp == observed.stamp:
             return Ok(FileDigest(metadata=metadata, digest=self.files[path.0].digest, settled=true))
         trace(f"hashing {path.0}")
@@ -713,7 +731,7 @@ pub def observe(path: Path) -> Result[Observation, str]:
     return Ok(Observation.editable(path, info))
 
 
-def observed_metadata(path: Path) -> Result[FileMetadata, str]:
+pub def observed_metadata(path: Path) -> Result[FileMetadata, str]:
     """Read metadata for an existing input and notify the diagnostic watch."""
     found = query_status(path, required=true)?
     if let Some(info) = found:
@@ -769,6 +787,13 @@ model Watched:
     def watching(self) -> bool:
         """Whether a request is watching its inputs."""
         return self.active
+
+    def settle_publication(mut self, path: Path) -> Result[None, str]:
+        """Advance the watch clock before reading a just-written output, preserving every first observation."""
+        if self.active:
+            if let Some(info) = query_status(path, required=true)?:
+                _ = self.clock.settle(path, info)
+        return Ok(None)
 
     def note(mut self, path: str, info: Option[FileMetadata], marker_only: bool = false) -> None:
         """
@@ -838,6 +863,10 @@ pub def watch_inputs() -> None:
 pub def watched_inputs() -> WatchedInputs:
     """End the watch: each path observed since `watch_inputs`, with its first metadata (empty when absent)."""
     return WATCHED.finish()
+
+pub def settle_watched_publication(path: Path) -> Result[None, str]:
+    """Settle a completed writer output while a request is watching, before its ordinary observation."""
+    return WATCHED.settle_publication(path)
 
 
 pub def note_directory(path: Path) -> Result[None, str]:

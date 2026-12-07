@@ -756,12 +756,12 @@ def installed_rust_library(
         # the producer's original checkout.
         record(directory.joinpath("library.graph-inputs"), rust_library_graph_key(key, toolchain.driver)?, [graph])?
         relocation = Some(portable)
-    retain_rust_library_graph(facet, declared, artifact, arguments, environment, request, toolchain, key)?
+    written = retain_rust_library_graph(facet, declared, artifact, arguments, environment, request, toolchain, key)?
     portable = match relocation:
         Some(selected) => selected
         None => key
 
-    record_portable(directory, portable, outputs)?
+    record_portable(directory, portable, outputs, Some(written))?
     # 3. Consumers search the same graph-selected native closure as the installed producer.
     select_compiler_observations(key.compiler_observations)?
     trace(f"unit {declared.crate_name} rust: reused installed producer identity={key.digest}")
@@ -856,13 +856,12 @@ def retain_rust_library_graph(
     request: RustBuild,
     toolchain: Toolchain,
     native: Key,
-) -> Result[None, str]:
-    """
-    Refresh a stale checked graph only after the native producer's full input/output proof was validated.
+) -> Result[list[str], str]:
+    """Keep a current graph or return the graph written by a refresh of a validated native producer.
 
     1. Reuse a graph from the current driver generation.
     2. Analyze unchanged native inputs without code generation or dependency-file replacement.
-    3. Require unchanged native outputs, inputs and graph producer before replacing the graph and both proofs.
+    3. Require unchanged native outputs, inputs and graph producer before replacing the graph and reporting the write.
     """
     # 1. The caller holds the producer directory lock across validation and graph publication.
     directory = artifact.parent()
@@ -870,7 +869,7 @@ def retain_rust_library_graph(
     graph_stamp = directory.joinpath("library.graph-inputs")
     selected = rust_library_graph_key(native, toolchain.driver)?
     if reusable([graph], graph_stamp, selected)?:
-        return Ok(None)
+        return Ok([])
     # 2. Graph observation stops after analysis; only its pending graph may be written.
     dependencies = directory.joinpath("library.d")
     native_output = artifact_identity(artifact)?
@@ -902,7 +901,8 @@ def retain_rust_library_graph(
         return Err(f"Rust graph producer changed while refreshing {declared.crate_name}")
     place(pending, graph)?
     record(directory.joinpath("library.oven-inputs"), native, [artifact, graph, dependencies])?
-    return record(graph_stamp, selected, [graph])
+    record(graph_stamp, selected, [graph])?
+    return Ok([graph.0])
 
 
 def compile_local_rust_library(
@@ -1049,11 +1049,11 @@ def refresh_baked_rust_graph(
     if native.refusal != "" or not portable_reusable(directory, native, outputs)?:
         return Ok(None)
 
-    retain_rust_library_graph(facet, declared, artifact, arguments, environment, request, toolchain, native)?
+    written = retain_rust_library_graph(facet, declared, artifact, arguments, environment, request, toolchain, native)?
     current = rust_library_producer_key(facet, directory, arguments, environment, request, toolchain)?
     if current.digest != native.digest:
         return Err(f"Rust producer inputs changed while refreshing {declared.crate_name}'s baked graph")
-    record_portable(directory, native, outputs)?
+    record_portable(directory, native, outputs, Some(written))?
     identity = rust_library_graph_key(native, toolchain.driver)?.digest
     portable = directory.joinpath("library.portable-inputs")
     seal_rust(
