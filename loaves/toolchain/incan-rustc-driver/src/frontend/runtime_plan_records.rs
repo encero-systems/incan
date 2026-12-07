@@ -1,14 +1,12 @@
 //! Carry the ordered runtime demands of a successful plan between records requests.
 
-use std::collections::BTreeMap;
 use std::path::Path;
 
 use incan_lowering::{
-    RuntimeInputs, RuntimeRequirement, UnitContinuation, UnitPlanning, complete_recorded_runtime_plan,
+    RuntimeInputs, RuntimeRequirement, UnitAttempt, UnitContinuation, complete_recorded_runtime_plan,
 };
 use incan_mir_plan_native::source_span;
-use incan_semantics_core::body_ir::{LinkedStaticAccessors, NativeUnionDeclaration};
-use incan_semantics_core::{CanonicalSymbolId, decode_incan_symbol_identity, encode_incan_symbol_identity};
+use incan_semantics_core::{decode_incan_symbol_identity, encode_incan_symbol_identity};
 use internal_models_native::PlanSourceSpanRecord;
 use internal_models_native::runtime_requirement_rows::{
     RuntimeRequirementRow, decode_runtime_requirement_batches, encode_runtime_requirement_batches,
@@ -30,8 +28,6 @@ pub(super) struct RuntimePlanRecords {
 /// Unit options the recorded and ordinary completion routes share with the original request.
 pub(super) struct RuntimeCompletion<'a> {
     pub kind: &'a str,
-    pub tests: &'a [String],
-    pub linked_static_exports: &'a BTreeMap<CanonicalSymbolId, LinkedStaticAccessors>,
     pub receipt: &'a RefusalReceipt,
     pub loaves: &'a [incan_driver::unit::UnitLoaf],
 }
@@ -75,8 +71,7 @@ impl RuntimePlanRecords {
         mut requirements: Vec<RuntimeRequirement>,
         mut prepared: PreparedRuntimeRequirements,
         options: &RuntimeCompletion<'_>,
-        published: &mut Vec<NativeUnionDeclaration>,
-    ) -> Result<UnitPlanning, Box<dyn std::error::Error>> {
+    ) -> Result<UnitAttempt, Box<dyn std::error::Error>> {
         loop {
             let selected = apply_runtime_requirements(program, &requirements, prepared)?;
             self.record(requirements);
@@ -87,16 +82,14 @@ impl RuntimePlanRecords {
                 selected: Some(&selected),
                 entry: program.entry,
                 kind: options.kind,
-                tests: options.tests,
                 package_versions: &program.dependencies.package_versions,
-                linked_static_exports: options.linked_static_exports,
                 dependency_diagnostics: &program.dependencies.diagnostics,
             };
-            let planning = complete_recorded_runtime_plan(preserved, &inputs, published).map_err(|error| {
+            let planning = complete_recorded_runtime_plan(preserved, &inputs).map_err(|error| {
                 options.receipt.deterministic();
                 super::checked_program::executable_diagnostics::lowering_refusal(error, program, options.loaves)
             })?;
-            let UnitPlanning::NeedsRuntime(next, live) = planning else {
+            let UnitAttempt::NeedsRuntime(next, live) = planning else {
                 return Ok(planning);
             };
             // These are already live demands, so use the current index without a speculative copy.
@@ -105,7 +98,7 @@ impl RuntimePlanRecords {
             tracing::trace!(target: "incan::invocation", phase = "recorded_runtime_batch", batch = self.selected.len() + 1,
                 offered = saved.is_some(), matched, demands = live.len());
             if !matched {
-                return Ok(UnitPlanning::NeedsRuntime(next, live));
+                return Ok(UnitAttempt::NeedsRuntime(next, live));
             }
             prepared = prepare_runtime_requirements(program, &program.dependencies.loaves, &live)?;
             program.dependencies.loaves.validate_demands()?;

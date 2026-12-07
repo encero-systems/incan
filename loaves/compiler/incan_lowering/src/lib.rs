@@ -197,7 +197,7 @@ mod value_enums;
 
 pub use explicit_arguments::reference_contract;
 pub use incan_mir_plan_native::{Plan, PlanType, SourceSpan};
-pub use lowering::{UnitContinuation, UnitPlanning};
+pub use lowering::{ReadyUnit, UnitAttempt, UnitContinuation, UnitPlanning};
 pub use method_refusals::{LoafDiagnosticSite, LoafLoweringRefusal, LoafProducerSite};
 pub use nominal_records::RecordedLayouts;
 pub use plan_modules::{AuthenticatedWholeAdmission, PlanAdmissions, PlanModuleSelection};
@@ -276,10 +276,7 @@ pub struct RuntimeInputs<'a> {
     pub selected: Option<&'a [usize]>,
     pub entry: usize,
     pub kind: &'a str,
-    pub tests: &'a [String],
     pub package_versions: &'a BTreeMap<String, String>,
-    /// The producer-owned static bindings selected for this unit before lowering.
-    pub linked_static_exports: &'a BTreeMap<CanonicalSymbolId, LinkedStaticAccessors>,
     /// Current diagnostic facts for every reached dependency, including this runtime selection.
     pub dependency_diagnostics: &'a Arc<incan_semantics_core::executable_representation::ExecutableDiagnosticFacts>,
 }
@@ -299,7 +296,6 @@ impl SourceInputs {
             scalar_bodies: &self.scalar_bodies,
             member_owners: &self.member_owners,
             record_report: self.record_report.clone(),
-            linked_static_exports: &self.linked_static_exports,
             recorded_layouts: &self.recorded_layouts,
             dependency_diagnostics: &self.dependency_diagnostics,
         }
@@ -315,7 +311,22 @@ pub fn unit_plan(
     published: &mut Vec<NativeUnionDeclaration>,
     admissions: &mut PlanAdmissions,
 ) -> Result<UnitPlanning, LoweringError> {
-    lowering::unit_plan(modules, &inputs.unit(entry, kind), published, admissions)
+    start_unit_plan(modules, inputs, entry, kind, admissions)?.finish(
+        &inputs.tests,
+        &inputs.linked_static_exports,
+        published,
+    )
+}
+
+/// Lower frames and resolve their demands before the driver releases checked modules and completes native layouts.
+pub fn start_unit_plan(
+    modules: &[BodyIrModule],
+    inputs: &SourceInputs,
+    entry: i64,
+    kind: &str,
+    admissions: &mut PlanAdmissions,
+) -> Result<UnitAttempt, LoweringError> {
+    lowering::start_unit_plan(modules, &inputs.unit(entry, kind), admissions)
 }
 
 /// Resume retained work against the exact runtime declarations the driver resolved.
@@ -340,22 +351,19 @@ pub fn resume_unit_plan(
             selected: None,
             entry,
             kind,
-            tests: &inputs.tests,
             package_versions: &inputs.package_versions,
-            linked_static_exports: &inputs.linked_static_exports,
             dependency_diagnostics: &inputs.dependency_diagnostics,
         },
-        published,
-    )
+    )?
+    .finish(&inputs.tests, &inputs.linked_static_exports, published)
 }
 
 /// Validate the ordinary retry selection and resume its preserved frames over borrowed checked modules.
 pub fn resume_selected_runtime_plan(
     continuation: UnitContinuation,
     inputs: &RuntimeInputs<'_>,
-    published: &mut Vec<NativeUnionDeclaration>,
-) -> Result<UnitPlanning, LoweringError> {
-    lowering::resume_runtime_selection(continuation, inputs, true, published)
+) -> Result<UnitAttempt, LoweringError> {
+    lowering::resume_runtime_selection(continuation, inputs, true)
 }
 
 /// Complete a recorded runtime batch within the current request's lowering attempt. The driver authenticated
@@ -363,9 +371,8 @@ pub fn resume_selected_runtime_plan(
 pub fn complete_recorded_runtime_plan(
     continuation: UnitContinuation,
     inputs: &RuntimeInputs<'_>,
-    published: &mut Vec<NativeUnionDeclaration>,
-) -> Result<UnitPlanning, LoweringError> {
-    lowering::resume_runtime_selection(continuation, inputs, false, published)
+) -> Result<UnitAttempt, LoweringError> {
+    lowering::resume_runtime_selection(continuation, inputs, false)
 }
 
 /// Collect every body's first refusal, or all of one selected body's, for the refusal census.
