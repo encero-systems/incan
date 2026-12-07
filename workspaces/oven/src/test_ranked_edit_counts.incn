@@ -9,6 +9,7 @@ from pub::internal_models.checker_records import CHECKER_PROFILE
 from pub::internal_models.records import encode_record_key
 from pub::incan_platform.error_text import io_result, store_result
 from pub::incan_platform.resident_processes import remove_resident_scratch
+from json_fields import required_items, required_text
 from compiler_graph_records import OutputSlots, reusable_family_records
 from compiler_plan_values import LOWERING_PROFILE
 from compiler_source_projection import project_source
@@ -30,7 +31,7 @@ def main() -> None:
 
 pub def test_ranked_body_edit_evaluates_only_greeting() -> Result[None, str]:
     """A same-length body edit settles its owner and the native interface."""
-    return verify_edit(HELLO, HELLO.replace('"hello"', '"hullo"'), "hullo", [1, 1, 1, 1, 1])
+    return verify_edit(HELLO, HELLO.replace('"hello"', '"hullo"'), "hullo", [1, 1, 1, 1, 1], verify_reads=true)
 
 
 pub def test_ranked_longer_body_keeps_its_positioned_reader() -> Result[None, str]:
@@ -155,7 +156,9 @@ def check_ranked_output(executable: Path) -> Result[None, str]:
     return Ok(None)
 
 
-def verify_edit(before: str, after: str, printed: str, expected: list[int]) -> Result[None, str]:
+def verify_edit(
+    before: str, after: str, printed: str, expected: list[int], verify_reads: bool = false,
+) -> Result[None, str]:
     """Exercise both native profiles, giving each row and profile source the home has never seen."""
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     for profile in ["debug", "release"]:
@@ -164,13 +167,14 @@ def verify_edit(before: str, after: str, printed: str, expected: list[int]) -> R
         marker = root.name() + "-" + profile
         verify_profile(
             binary, root, profile, before.replace("MARKER", marker), after.replace("MARKER", marker),
-            printed + marker, expected,
+            printed + marker, expected, verify_reads,
         )?
     return Ok(None)
 
 
 def verify_profile(
     binary: str, root: Path, profile: str, before: str, after: str, printed: str, expected: list[int],
+    verify_reads: bool,
 ) -> Result[None, str]:
     """Read the cold pair's selected values and compare them with the same warm edit and its proof counters."""
     source = root.joinpath("main.incn")
@@ -181,6 +185,8 @@ def verify_profile(
 
     write(source, after)?
     warm_proof, warm_output = run_edit(binary, source, store, profile)?
+    if verify_reads:
+        require_carried_demand_read(warm_proof)?
     warm = selected_products(store)?
     executable = root.joinpath("target/incan").joinpath(profile).joinpath("bin/main")
     warm_payload = read_bytes(executable)?
@@ -224,6 +230,17 @@ def verify_profile(
     observed = [proof_count(warm_proof, name)? for name in names]
     assert observed == dirty, f"{profile}: warm evaluations {observed}, cold pair's dirty counts {dirty}"
     assert proof_count(warm_proof, "native_bakes")? == interface_dirty, f"{profile}: native bake count differs"
+    return Ok(None)
+
+
+def require_carried_demand_read(proof: JsonValue) -> Result[None, str]:
+    """The reused main plan's demand is authenticated once across selection and publication."""
+    mut found = 0
+    for frame in required_items(proof, "store_reads")?:
+        key = required_text(frame, "key")?.split("\t")
+        if len(key) == 6 and key[0] == "lowering-demand" and key[4] == "main":
+            found += proof_count(frame, "reads")?
+    assert found == 1, f"main lowering demand read {found} times"
     return Ok(None)
 
 

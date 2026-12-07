@@ -3,8 +3,9 @@
 from rust::std::rc import Rc
 from cfg_predicate import identifier
 from compiler_body_keys import EXECUTABLE_BODY_PROFILE
+from compiler_plan_reads import PlanReads
 from pub::internal_models.executable_scope import EXECUTABLE_SCOPE_FAMILY
-from graph_read_demands import note_graph_demand, note_graph_witness_demand
+from graph_read_demands import note_graph_demand
 from pub::internal_models.namespace_order import decode_namespace_order
 from pub::internal_models.record_scope import checked_row_family, checked_row_request
 from pub::internal_models.source_value_records import SOURCE_PROFILE
@@ -34,20 +35,18 @@ from pub::incan_platform.store.index import Location, entries_with_prefix
 from pub::internal_models import (
     ProducerRank,
     ProducerStage,
-    StoreRecordSource,
     decode_read_receipt_view,
     encode_read_receipt,
 )
 from pub::internal_models.records import (
     ReadReceipt,
-    ReadScope,
     ReadWitness,
-    RecordRead,
     READ_SCHEMA,
     RecordKey,
     RecordRequest,
     encode_record_key,
 )
+pub from compiler_graph_witnesses import witness_request, witnesses_validate
 pub from compiler_receipt_projections import ReceiptProjectionCache
 from compiler_receipt_projections import authenticated_receipt, validate_receipt_authority
 from compiler_graph_rows import (
@@ -284,6 +283,7 @@ pub def reusable_evaluation(
     output: RecordKey,
     profile: str,
     cutoff: EditCutoff = EditCutoff(),
+    plan_reads: PlanReads = PlanReads(),
 ) -> Result[Option[ReusableEvaluation], str]:
     """
     Read one selected evaluation and admit its value only while every recorded dependency still witnesses the input.
@@ -293,7 +293,7 @@ pub def reusable_evaluation(
     recomputing through a second authority.
     """
     mut selected_witnesses: Dict[str, tuple[RecordRequest, str]] = {}
-    return select_evaluation(selected, output, profile, selected_witnesses, cutoff=cutoff)
+    return select_evaluation(selected, output, profile, selected_witnesses, cutoff=cutoff, plan_reads=plan_reads)
 
 
 pub def matching_plan_evaluation(
@@ -368,6 +368,7 @@ def select_evaluation(
     defer_payload: bool = false,
     cutoff: EditCutoff = EditCutoff(),
     plan_reach: Option[PlanImportReach] = None,
+    plan_reads: PlanReads = PlanReads(),
 ) -> Result[Option[ReusableEvaluation], str]:
     """
     Validate an output, unless the edit's `cutoff` leaves it valid by the snapshot, and share only successful
@@ -393,7 +394,7 @@ def select_evaluation(
         value = required_value(selected, value_key)?
     # Outside a transaction, no read is left to another writer.
     if cutoff.revalidates(value_key) and not witnesses_validate(
-        selected, evaluation.receipt_root, receipt, selected_witnesses, set(),
+        selected, evaluation.receipt_root, receipt, selected_witnesses, set(), plan_reads,
     )?:
         return Ok(None)
     # A checked row is already authenticated by this snapshot and the evaluation digest. Its complete
@@ -495,7 +496,7 @@ pub model OutputSlots:
 
 pub def reusable_family_records(
     selected: Snapshot, family: str, profile: str, slots: Option[OutputSlots] = None, defer_payload: bool = false,
-    cutoff: EditCutoff = EditCutoff(),
+    cutoff: EditCutoff = EditCutoff(), plan_reads: PlanReads = PlanReads(),
 ) -> Result[list[ReusableRecord], str]:
     """
     Select every witnessed value in one family/profile from the graph's engine-owned output index, reading only that
@@ -503,7 +504,7 @@ pub def reusable_family_records(
     `cutoff`, only the values the edit can have made stale read their witnesses back.
     """
     mut verified: Dict[str, tuple[RecordRequest, str]] = {}
-    return select_family_records(selected, family, profile, slots, verified, defer_payload, cutoff)
+    return select_family_records(selected, family, profile, slots, verified, defer_payload, cutoff, plan_reads)
 
 
 pub model NamespaceRecord:
@@ -576,7 +577,7 @@ pub def reusable_checker_records(
 
 def select_family_records(
     selected: Snapshot, family: str, profile: str, slots: Option[OutputSlots], mut verified: Dict[str, tuple[RecordRequest, str]],
-    defer_payload: bool = false, cutoff: EditCutoff = EditCutoff(),
+    defer_payload: bool = false, cutoff: EditCutoff = EditCutoff(), plan_reads: PlanReads = PlanReads(),
 ) -> Result[list[ReusableRecord], str]:
     """Read one family under the snapshot and profile that own the verified selections."""
     mut reach: Option[PlanImportReach] = None
@@ -587,7 +588,7 @@ def select_family_records(
         key = decode_record_key(output)?
         if family == "body-ir" and key.identity_profile != EXECUTABLE_BODY_PROFILE:
             continue
-        match select_evaluation(selected, key, profile, verified, defer_payload, cutoff, reach)?:
+        match select_evaluation(selected, key, profile, verified, defer_payload, cutoff, reach, plan_reads)?:
             Some(reused) =>
                 records.append(ReusableRecord(key=key, value=reused.value, value_digest=reused.value_digest,
                     receipt=reused.receipt, namespace=reused.namespace, location=reused.location))
@@ -771,11 +772,13 @@ pub def evaluation_revision(selected: Snapshot, profile: str, output: str) -> Re
         None => return Ok("")
 
 
-pub def select_slot_record(selected: Snapshot, output: str, profile: str, cutoff: EditCutoff) -> Result[Option[ReusableRecord], str]:
+pub def select_slot_record(
+    selected: Snapshot, output: str, profile: str, cutoff: EditCutoff, plan_reads: PlanReads,
+) -> Result[Option[ReusableRecord], str]:
     """Select one slot's current output as `select_family_records` selects each of a family's."""
     key = decode_record_key(output)?
     mut verified: Dict[str, tuple[RecordRequest, str]] = {}
-    match select_evaluation(selected, key, profile, verified, false, cutoff)?:
+    match select_evaluation(selected, key, profile, verified, false, cutoff, plan_reads=plan_reads)?:
         Some(reused) =>
             return Ok(Some(ReusableRecord(key=key, value=reused.value, value_digest=reused.value_digest,
                 receipt=reused.receipt, namespace=reused.namespace, location=reused.location)))
@@ -1181,80 +1184,6 @@ def current_reader(selected: Snapshot, profile: str, reader: str) -> Result[Opti
         Some(output) =>
             return Ok(Some(read_pointer(output)?))
         None => return Ok(None)
-
-
-pub def witnesses_validate(
-    selected: Snapshot,
-    receipt_root: str,
-    receipt: ReadReceipt,
-    mut verified: Dict[str, tuple[RecordRequest, str]],
-    outside: Borrowed[set[str]],
-) -> Result[bool, str]:
-    """
-    Authenticate each exact dependency request in the pinned view and compare its invalidation meaning. A read of a
-    record whose key `outside` holds is left to the transaction that writes that record; a validation outside any
-    transaction passes an empty set. The set is read where it is, never copied, since one transaction validates each
-    of its evaluations against the same set.
-    """
-    scope = ReadScope(snapshot=selected.digest, profile=receipt.scope.profile)
-    mut roots: list[str] = []
-    for witness in receipt.witnesses:
-        roots.append(encode_record_key(witness_request(witness).key)?)
-    source = StoreRecordSource.open(selected, scope, roots)
-    for index in range(len(receipt.witnesses)):
-        witness = receipt.witnesses[index]
-        request = witness_request(witness)
-        key = roots[index]
-        if key in outside:
-            continue
-        if let ReadWitness.Found(expected, _) = witness:
-            if key in verified:
-                known = verified[key]
-                if known[0] == request:
-                    if known[1] != expected.semantic_digest:
-                        return Ok(false)
-                    continue
-        note_graph_witness_demand(selected, receipt_root, index, key)
-        current = source.read(scope, request)
-        match witness:
-            ReadWitness.Found(expected, _) =>
-                match current:
-                    RecordRead.Found(found) =>
-                        if found.evidence.semantic_digest != expected.semantic_digest:
-                            return Ok(false)
-                        # The selection retains its one leased snapshot and producer profile for the whole loop.
-                        # Keep no selected bytes, and retry any different range, field or allowance through the owner.
-                        if len(verified) < 8192 and len(key) <= 4096:
-                            verified[key] = (request, found.evidence.semantic_digest)
-                    RecordRead.Failed(_) => return Err("compiler evaluation witness could not be validated")
-                    _ => return Ok(false)
-            ReadWitness.Deleted(_) =>
-                match current:
-                    RecordRead.Deleted(_) | RecordRead.Absent(_) => pass
-                    RecordRead.Failed(_) => return Err("compiler evaluation witness could not be validated")
-                    _ => return Ok(false)
-            ReadWitness.Absent(_) =>
-                match current:
-                    RecordRead.Absent(_) => pass
-                    RecordRead.Failed(_) => return Err("compiler evaluation witness could not be validated")
-                    _ => return Ok(false)
-            ReadWitness.Members(_, _, membership, continuation) =>
-                match current:
-                    RecordRead.Members(found) =>
-                        if found.membership_digest != membership or found.continuation != continuation:
-                            return Ok(false)
-                    RecordRead.Failed(_) => return Err("compiler evaluation witness could not be validated")
-                    _ => return Ok(false)
-    return Ok(true)
-
-
-pub def witness_request(witness: ReadWitness) -> RecordRequest:
-    """Return the exact request retained by one typed witness."""
-    match witness:
-        ReadWitness.Found(found, _) => return found.request
-        ReadWitness.Deleted(deleted) => return deleted.request
-        ReadWitness.Absent(absent) => return absent.request
-        ReadWitness.Members(_, request, _, _) => return request
 
 
 def required_value(selected: Snapshot, key: str) -> Result[bytes, str]:
