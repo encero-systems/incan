@@ -8,6 +8,7 @@ from compiler_captured_sources import PreparedSourceInputs, prepare_captured_sou
 from compiler_graph_records import EditReaders, select_edit_readers
 from compiler_plan_values import LOWERING_PROFILE
 from engine_capture import CapturedInput
+from graph_read_demands import note_graph_demand
 from engine_overlay import is_editor_view
 from jec import begin as begin_work, record as record_work
 from selected_provider_call_shapes import (
@@ -66,7 +67,9 @@ pub def body_reading(
     record_work(Operation.EngineSelect, "graph-snapshot", reading)
     mut unmarked = false
     if trust_mark and not validated:
-        unmarked = store_result(get(graph, trust_mark_key(source_origin(ready), ready.source)))? is None
+        mark = trust_mark_key(source_origin(ready), ready.source)
+        note_graph_demand("cutoff-trust", graph, mark)
+        unmarked = store_result(get(graph, mark))? is None
     projecting = begin_work()
     projected = prepare_captured_source_inputs(
         graph, begin(graph), ready, inputs, record_writer, retain_projections, validated or unmarked,

@@ -1,0 +1,34 @@
+"""Retain the compiler's installed-record evidence with the build's Bakery observations."""
+
+from std.fs import Path
+from files import read_json, write
+from graph_read_demands import GraphDemand
+from json_fields import required_int, required_items, required_text
+from pub::incan_platform.store import FrameRead
+
+
+pub def ask_installed_read_report(report: Path) -> Result[None, str]:
+    """Request a proof within the compiler's existing private report directory."""
+    return write(report.joinpath("installed-record-reads.request"), "")
+
+
+pub def installed_read_report(report: Path) -> Result[tuple[list[FrameRead], list[GraphDemand]], str]:
+    """Convert exact installed payload witnesses to the proof's common read and demand rows."""
+    path = report.joinpath("installed-record-reads.json")
+    if not path.is_file():
+        return Ok(([], []))
+    evidence = read_json(path)?
+    mut demands: list[GraphDemand] = []
+    for row in required_items(evidence, "demands")?:
+        demands.append(GraphDemand(
+            role="installed-record", store=required_text(row, "store")?, generation=0,
+            manifest=required_text(row, "pin")?, view="installed", key=required_text(row, "key")?,
+        ))
+    mut reads: list[FrameRead] = []
+    for row in required_items(evidence, "reads")?:
+        size = required_int(row, "bytes")?
+        reads.append(FrameRead(
+            key=required_text(row, "key")?, revision=required_text(row, "revision")?,
+            reads=1, frame_bytes=size, value_bytes=size,
+        ))
+    return Ok((reads, demands))
