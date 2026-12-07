@@ -145,7 +145,7 @@ def verify_independent_admissions(sandbox: Path) -> Result[None, str]:
         handle,
         console.0,
         receipts,
-        Some(captured.epoch),
+        captured.epoch,
         producer,
         Some(captured.selected),
         source_readings=captured.readings,

@@ -503,7 +503,7 @@ def captured_link(
         handle,
         "",
         receipts,
-        Some(captured.epoch),
+        captured.epoch,
         producer,
         Some(captured.selected),
         prepared=Some(preparation),
