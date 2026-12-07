@@ -24,8 +24,8 @@ use incan_frontend::parsed_module::ParsedModule;
 use incan_lang::lang::derives::{self, DeriveId};
 use incan_loaf_names::native_crate_name;
 use incan_lowering::{
-    PlanAdmissions, RecordedLayouts, RefusalPlanning, RuntimeRequirement, SourceInputs, UnitPlanning,
-    layout_runtime_requirements, program_refusals, resume_unit_plan, unit_plan,
+    PlanAdmissions, RecordedLayouts, RefusalPlanning, RuntimeInputs, RuntimeRequirement, SourceInputs, UnitPlanning,
+    layout_runtime_requirements, program_refusals, resume_selected_runtime_plan, unit_plan,
 };
 use incan_semantics_core::body_ir::{
     BodyIrModule, LinkedStaticAccessors, LoafCallable, NativeUnionDeclaration, NominalDeclaration,
@@ -184,14 +184,6 @@ struct CheckedProgram {
     graph: Option<Vec<u8>>,
     /// Session-collected test cases; lowering receives their entries and Oven receives their outcome policy.
     tests: Vec<crate::test_unit::CollectedTest>,
-}
-
-/// The changed checked-module slice passed across the Incan boundary for one lowering continuation.
-struct LoweringRetryInputs {
-    modules: Vec<BodyIrModule>,
-    sources: Vec<String>,
-    files: Vec<String>,
-    entry: usize,
 }
 
 /// Exact caller-declared native libraries and their dependency search directories.
@@ -747,6 +739,7 @@ fn lower_compilation_plan(
     let tests: Vec<_> = program.tests.iter().map(|test| test.entry.clone()).collect();
     let request = LoweringRequest {
         kind_name: &kind_name,
+        tests: &tests,
         overflow_checks,
         plan_record_report,
         linked_static_exports,
@@ -827,6 +820,7 @@ fn lower_compilation_plan(
 /// The inputs every lowering attempt of one unit shares.
 struct LoweringRequest<'a> {
     kind_name: &'a str,
+    tests: &'a [String],
     overflow_checks: bool,
     plan_record_report: Option<String>,
     linked_static_exports: &'a Arc<BTreeMap<CanonicalSymbolId, LinkedStaticAccessors>>,
@@ -849,30 +843,19 @@ fn plan_lowering_attempt(
     let planned = match continuation {
         Some(preserved) => {
             let selected = retry_indices.ok_or("lowering continuation has no resolved module delta")?;
-            let retry = lowering_retry_inputs(program, &selected)?;
-            let inputs = SourceInputs {
-                scalar_products: None,
-                scalar_bodies: Vec::new(),
-                member_owners: Arc::default(),
-                sources: retry.sources,
-                files: retry.files,
-                tests: program.tests.iter().map(|test| test.entry.clone()).collect(),
-                package_versions: program.dependencies.package_versions.clone(),
-                dependency_diagnostics: Arc::clone(&program.dependencies.diagnostics),
-                overflow_checks: request.overflow_checks,
-                record_report: request.plan_record_report.clone(),
-                linked_static_exports: Arc::clone(request.linked_static_exports),
-                recorded_layouts: Arc::default(),
+            let inputs = RuntimeInputs {
+                modules: &program.modules,
+                sources: &program.sources,
+                files: &program.files,
+                selected: Some(&selected),
+                entry: program.entry,
+                kind: request.kind_name,
+                tests: request.tests,
+                package_versions: &program.dependencies.package_versions,
+                linked_static_exports: request.linked_static_exports,
+                dependency_diagnostics: &program.dependencies.diagnostics,
             };
-            resume_unit_plan(
-                preserved,
-                &retry.modules,
-                // #3022: remove this borrow when an owned model field can transfer through the Incan wrapper.
-                &inputs,
-                retry.entry.try_into()?,
-                request.kind_name,
-                attempt_unions,
-            )
+            resume_selected_runtime_plan(preserved, &inputs, attempt_unions)
         }
         None => {
             let entry = program.entry.try_into()?;
@@ -883,7 +866,7 @@ fn plan_lowering_attempt(
                 member_owners: Arc::new(std::mem::take(&mut program.member_owners)),
                 sources: std::mem::take(&mut program.sources),
                 files: std::mem::take(&mut program.files),
-                tests: program.tests.iter().map(|test| test.entry.clone()).collect(),
+                tests: request.tests.to_vec(),
                 package_versions: std::mem::take(&mut program.dependencies.package_versions),
                 dependency_diagnostics: Arc::clone(&program.dependencies.diagnostics),
                 overflow_checks: request.overflow_checks,
@@ -918,46 +901,6 @@ fn held_modules(modules: &[BodyIrModule]) -> String {
         .map(|module| format!("{}:{}", module.module_id.path(), module.bodies.len()))
         .collect::<Vec<_>>()
         .join(",")
-}
-
-/// Copy only the changed runtime modules and aligned provenance into one continuation boundary value.
-fn lowering_retry_inputs(program: &CheckedProgram, selected: &[usize]) -> Result<LoweringRetryInputs, String> {
-    let mut modules = Vec::with_capacity(selected.len());
-    let mut sources = Vec::with_capacity(selected.len());
-    let mut files = Vec::with_capacity(selected.len());
-    let mut entry = None;
-    for (retry_index, &program_index) in selected.iter().enumerate() {
-        modules.push(
-            program
-                .modules
-                .get(program_index)
-                .ok_or("lowering continuation selected a missing Body IR module")?
-                .clone(),
-        );
-        sources.push(
-            program
-                .sources
-                .get(program_index)
-                .ok_or("lowering continuation selected missing source provenance")?
-                .clone(),
-        );
-        files.push(
-            program
-                .files
-                .get(program_index)
-                .ok_or("lowering continuation selected missing file provenance")?
-                .clone(),
-        );
-        if program_index == program.entry {
-            entry = Some(retry_index);
-        }
-    }
-    Ok(LoweringRetryInputs {
-        modules,
-        sources,
-        files,
-        entry: entry.ok_or("lowering continuation omitted the entry module")?,
-    })
 }
 
 /// Lower authored modules from their checked facts and the canonical provider catalog. Dependency bodies already

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use incan_lowering::{
-    RecordedRuntimeInputs, RuntimeRequirement, UnitContinuation, UnitPlanning, complete_recorded_runtime_plan,
+    RuntimeInputs, RuntimeRequirement, UnitContinuation, UnitPlanning, complete_recorded_runtime_plan,
 };
 use incan_mir_plan_native::source_span;
 use incan_semantics_core::body_ir::{LinkedStaticAccessors, NativeUnionDeclaration};
@@ -80,11 +80,11 @@ impl RuntimePlanRecords {
         loop {
             let selected = apply_runtime_requirements(program, &requirements, prepared)?;
             self.record(requirements);
-            let inputs = RecordedRuntimeInputs {
+            let inputs = RuntimeInputs {
                 modules: &program.modules,
                 sources: &program.sources,
                 files: &program.files,
-                selected: &selected,
+                selected: Some(&selected),
                 entry: program.entry,
                 kind: options.kind,
                 tests: options.tests,
