@@ -10793,6 +10793,7 @@
 <p><code>Date</code>, <code>Time</code>, and <code>DateTime</code> represent calendar dates, wall-clock times, and naive datetimes. <code>Date.utc_today()</code> and <code>DateTime.utc_now()</code> read the host clock through <code>SystemTime</code> and convert the Unix timestamp to UTC civil fields in Incan.</p>
 <p><code>Date</code>, <code>Time</code>, and <code>DateTime</code> support <code>isoformat()</code>, <code>fromisoformat(...)</code>, <code>strftime(...)</code>, and <code>strptime(...)</code>. <code>%f</code> formats and parses nanoseconds as 9 fractional digits.</p>
 <p><code>Date</code> also supports <code>weekday()</code>, <code>iso_week()</code>, <code>day_of_year()</code>, <code>quarter()</code>, and ISO calendar construction with <code>fromisocalendar(...)</code>.</p>
+<p>The civil year range is 1 through 9999 inclusive. The field constructor <code>Date(year=..., month=..., day=...)</code> requires valid fields. <code>Date.from_fields(year: int, month: int, day: int) -&gt; Result[Date, DateTimeError]</code> returns <code>Err(DateTimeError)</code> for out-of-range fields. ISO text and week-calendar constructors also return <code>Err(DateTimeError)</code> when the date falls outside that range. <code>Date.add_days(days: int) -&gt; Date</code> and <code>Date.add_months(months: int) -&gt; Date</code> raise <code>ValueError</code> if the shifted date falls outside that range. Interval arithmetic on <code>Date</code>, <code>DateTime</code>, and <code>DateTimeOffset</code> uses the same bounds.</p>
 <h2 id="format-directives">Format directives<a class="headerlink" href="#format-directives" title="Permanent link">&para;</a></h2>
 <p><code>strftime(...)</code> and <code>strptime(...)</code> format strings are ordinary text plus percent directives. In <code>%Y-%m-%dT%H:%M:%S.%f%z</code>, <code>%Y</code>, <code>%m</code>, <code>%d</code>, <code>%H</code>, <code>%M</code>, <code>%S</code>, <code>%f</code>, and <code>%z</code> are directives; <code>-</code>, <code>T</code>, <code>:</code>, and <code>.</code> are literal characters that must appear exactly when parsing.</p>
 <p>Date, time, and offset support depends on the receiver: <code>Date</code> accepts date directives only; <code>Time</code> accepts time directives only; <code>DateTime</code> accepts date and time directives; <code>DateTimeOffset</code> accepts date, time, and fixed-offset directives. Named timezone directive <code>%Z</code> is rejected by <code>std.datetime</code>.</p>
@@ -10898,6 +10899,7 @@
 </tr>
 </tbody>
 </table>
+<p>Both <code>%u</code> and <code>%w</code> supply the weekday when parsing with <code>%U</code>, <code>%W</code>, or <code>%V</code>. A weekday directive by itself does not select ISO week parsing. ISO week directives <code>%G</code>, <code>%g</code>, and <code>%V</code> cannot be combined with <code>%U</code> or <code>%W</code>.</p>
 <h3 id="time-directives">Time directives<a class="headerlink" href="#time-directives" title="Permanent link">&para;</a></h3>
 <table>
 <thead>
@@ -11030,7 +11032,7 @@
 </tr>
 </tbody>
 </table>
-<p>Numeric formatting directives accept padding modifiers: <code>%-d</code> disables padding, <code>%_d</code> uses spaces, and <code>%0d</code> uses zeroes. Modifiers are not supported on compound aliases such as <code>%F</code>, <code>%T</code>, or <code>%c</code>; <code>%:z</code> uses <code>:</code> for the offset separator rather than numeric padding.</p>
+<p>Numeric formatting directives accept padding modifiers. <code>%-d</code> disables padding, <code>%_d</code> uses spaces, and <code>%0d</code> uses zeroes. Compound aliases such as <code>%F</code>, <code>%T</code>, and <code>%c</code> reject modifiers. <code>%z</code> is the only directive that accepts the colon modifier. Formatting with <code>%:z</code> includes the offset separator, and formatting or parsing with a colon on any other directive returns <code>Err(DateTimeError)</code>.</p>
 <h2 id="fixed-offsets">Fixed offsets<a class="headerlink" href="#fixed-offsets" title="Permanent link">&para;</a></h2>
 <p><code>FixedOffset</code> stores a concrete UTC offset in whole minutes. <code>DateTimeOffset</code> pairs a naive <code>DateTime</code> with that offset and supports ISO text, <code>%z</code>, and <code>%:z</code>.</p>
 <p>Named timezone lookup is not part of <code>std.datetime</code>. Timezone-aware <code>today</code> / <code>now</code> helpers and named-zone rule data belong in separately versioned packages such as <code>pub.timezones</code>.</p>

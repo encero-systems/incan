@@ -2286,6 +2286,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#expression-or-binding-without-a-type" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Expression or Binding Without a Type
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -10784,6 +10795,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#expression-or-binding-without-a-type" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Expression or Binding Without a Type
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -11086,6 +11108,12 @@
 <span class="k">pub</span> <span class="k">def</span><span class="w"> </span><span class="nf">original_target</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>  <span class="c1"># ✅</span>
     <span class="k">return</span> <span class="mi">2</span>
 </code></pre></div>
+<h3 id="expression-or-binding-without-a-type">Expression or Binding Without a Type<a class="headerlink" href="#expression-or-binding-without-a-type" title="Permanent link">&para;</a></h3>
+<p><strong>Error:</strong></p>
+<div class="language-text highlight"><pre><span></span><code>the compiler could not determine the type of this expression
+</code></pre></div>
+<p><strong>Problem:</strong> The check could not determine the type of an expression or a binding (<code>INCAN-T0139</code>).</p>
+<p><strong>Solution:</strong> If the diagnostic names a binding, write an annotation that determines its type. For example, write <code>predicate: (int) -&gt; bool = (item) =&gt; item == 7</code> to give the closure parameter <code>item</code> a type. For an expression the checker cannot type, report the expression with the program that contains it.</p>
 <h2 id="philosophy-explicit-is-better">Philosophy: Explicit is Better<a class="headerlink" href="#philosophy-explicit-is-better" title="Permanent link">&para;</a></h2>
 <p>Incan intentionally requires explicit handling of:</p>
 <ol>

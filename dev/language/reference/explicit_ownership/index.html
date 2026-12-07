@@ -3168,6 +3168,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#function-types" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Function types
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#trait-implementations" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -10725,6 +10736,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#function-types" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Function types
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#trait-implementations" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -10965,6 +10987,11 @@
 </code></pre></div>
 <p>A call borrows each borrowed argument from existing storage for the invocation. A fresh expression supplies temporary storage for that call. Borrowing a variable through parentheses preserves that variable's permissions; it does not create a fresh writable owner. Assigning to a writable borrowed parameter replaces the caller's value; assigning to a mutable owned parameter replaces the callee's own value. Immutable, static and interop access restrictions still apply: an annotation cannot grant permission to change a source that is otherwise read-only.</p>
 <p>Each call takes its declared access for the invocation, whether the callee reads or writes the argument. Calls to ordinary functions from a body with explicit annotations keep the callee's inferred parameter contract. Such a body may otherwise use ordinary checked expressions, constructors, calls, matches, assignments, branches and loops; those operations retain their ordinary value and access contracts.</p>
+<h3 id="function-types">Function types<a class="headerlink" href="#function-types" title="Permanent link">&para;</a></h3>
+<p><code>(Owned[T]) -&gt; R</code> and <code>Callable[Owned[T], R]</code> describe the same input contract. A call through this type transfers a non-Copy <code>T</code> and copies a Copy <code>T</code>. <code>(Borrowed[T]) -&gt; R</code> and <code>Callable[Borrowed[T], R]</code> lend shared access for the call, including when <code>T</code> is Copy. An unannotated <code>(T) -&gt; R</code> retains its ordinary passing convention.</p>
+<p>The function type carries the mode through bindings, stored values, and Loaf interfaces. A lambda checked against the type receives each input with that mode. A named function with a matching input frame is used directly. An owned input may supply a shared parameter for the invocation. A shared input can supply a plain parameter that keeps its value when the referent is Copy or supports cloning. If the function needs its own value and the referent cannot be copied or cloned, the check refuses the conversion at the named function expression. An explicitly owned parameter is refused in a shared input slot.</p>
+<p>A function value read from a parameter, local, or field keeps its inputs when used at a matching function type. An owned input slot can use a held function with a shared input. The forwarding call lends the value for the invocation without cloning it. A plain input can satisfy an owned input slot directly when both take the value the same way.</p>
+<p>A held function with a plain input can satisfy a shared input slot if that input can read the borrow directly or can receive a copy or clone. The check refuses a conversion that needs an independent value when the referent cannot be copied or cloned. A held function with an owned input cannot satisfy a shared slot, and a slot with a plain input refuses a held function with an explicit input mode. A conversion that retains the original callable as a capture requires a slot that accepts capturing callables.</p>
 <h3 id="trait-implementations">Trait implementations<a class="headerlink" href="#trait-implementations" title="Permanent link">&para;</a></h3>
 <p>A trait method's explicit input contract also governs its implementations. An implementation may write the underlying type alone; it inherits the trait's mode for that parameter. Repeating the same mode is permitted. Writing a different mode, or implementing conflicting trait input contracts with one method, produces <code>INCAN-T0123</code>.</p>
 <div class="language-incan highlight"><pre><span></span><code><span class="k">trait</span> <span class="nc">Observer</span><span class="p">:</span>
@@ -11043,7 +11070,7 @@
     <span class="k">pub</span> <span class="k">def</span><span class="w"> </span><span class="nf">edit_address</span><span class="p">(</span><span class="k">mut</span> <span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nc">Reference</span><span class="p">[</span><span class="nc">Address</span><span class="p">]</span> <span class="kn">from</span><span class="w"> </span><span class="nn">self.address</span><span class="p">:</span>
         <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">address</span>
 </code></pre></div>
-<p>The source must be the receiver or a <code>Borrowed[T]</code> or <code>BorrowedMut[T]</code> parameter. <code>Reference[T]</code> requires exclusive access: a <code>mut self</code> receiver or a <code>BorrowedMut[T]</code> parameter. An <code>Owned[T]</code> parameter, an ordinary parameter and a shared source for <code>Reference[T]</code> produce <code>INCAN-T0124</code>. <code>T</code> must equal the type of the source place.</p>
+<p>The source must be the receiver or a <code>Borrowed[T]</code> or <code>BorrowedMut[T]</code> parameter. <code>Reference[T]</code> requires exclusive access from a <code>mut self</code> receiver or a <code>BorrowedMut[T]</code> parameter. An <code>Owned[T]</code> parameter, an ordinary parameter and a shared source for <code>Reference[T]</code> produce <code>INCAN-T0124</code>. A view of the source place uses that place's type as <code>T</code>. An <code>Option</code> or <code>Result</code> can also carry a native reference to a different type, as described below.</p>
 <p>Every <code>return</code> in the body must return exactly the source place, an alias of it, or a call that returns a view of exactly that place. Returning another place or a value created in the body produces <code>INCAN-T0124</code>. The body can use the whole source while it runs; only the declared place stays borrowed after the call.</p>
 <p>A call that returns a view borrows the source argument for as long as the view is used. The caller substitutes its argument's place into the declared path. Binding the result to a new local, using it as a receiver, passing it as an argument or discarding it in an expression statement uses that place directly; no copy or wrapper is made. A disjoint sibling field of the source can be edited while the view is used. Editing an overlapping place through its owner or replacing the owner before the view's last use produces <code>INCAN-T0126</code>. A view of a temporary ends with the statement that creates it; using it afterward is refused with <code>INCAN-T0123</code>.</p>
 <div class="language-incan highlight"><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">main</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
@@ -11092,12 +11119,13 @@
             <span class="bp">self</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">sample</span><span class="p">)</span><span class="o">?</span>
         <span class="k">return</span> <span class="nb">Ok</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span>
 </code></pre></div>
-<p>Every <code>Ok(...)</code> return must carry exactly the source place, an alias of it, or a view of that place taken out of a carried call with <code>?</code>. A value created in the body produces <code>INCAN-T0124</code>. Returning a call that carries a view of the same place passes its carrier on.</p>
-<p>At a call site, <code>?</code> takes the view out of the carrier. On success, the expression is a returned view of the caller's substituted place. On an error, the body leaves with the error, and the loan ends there; the caller's source is usable again after the call.</p>
-<p>A <code>match</code> on a carried call also takes the view out. In an <code>Ok(name)</code> or <code>Some(name)</code> arm, <code>name</code> is a view of the caller's substituted place for the arm, and the call's loan lasts while the arm uses it; like any pattern binding it follows the place it binds, so a <code>Reference[T]</code> view writes through it. An <code>Err</code> or <code>None</code> arm holds no view, so it can use or change the source. A carried call written as a statement runs for its effects and drops its carrier.</p>
+<p>For a view of the source place, every <code>Ok(...)</code> return must carry that place, an alias of it, or a view of that place taken out of a carried call with <code>?</code>. Returning a call that carries a view of the same place passes its carrier on.</p>
+<p>When the payload's referent type differs from the declared source place's type, the carrier stores the returned native reference. The Rust signature must tie the reference to the declared source, and the declared carrier must match the native result, including the reference's access and referent type. A fresh value or a reference to an unrelated source produces <code>INCAN-T0124</code> at the return.</p>
+<p>At a call site, <code>?</code> takes the view out of the carrier. On success, the expression uses the caller's substituted place for a view of that place and the stored reference for a native projection. On an error, the body leaves with the error and the success loan ends.</p>
+<p>A <code>match</code> on a carried call also takes the view out. In an <code>Ok(name)</code> or <code>Some(name)</code> arm, <code>name</code> uses the caller's substituted place for a view of that place and reads the stored reference for a native projection. The call's loan lasts through the arm's last dependent use. A <code>Reference[T]</code> view writes through the place it binds. An <code>Err</code> or <code>None</code> arm holds no success view and can use or change the source when it holds no other loan. A carried call written as a statement runs for its effects and drops its carrier.</p>
 <p>A carried call can be bound to a local. The local holds the call's loan until its last use, and a <code>?</code> or <code>match</code> on the local takes the view out, exactly as on the call, and consumes the local. Each branch of an <code>if</code> or a <code>match</code> can take the view out of the same local; after the branches join, the view counts as taken out if any continuing branch took it. Taking the view out of a local bound before a loop inside that loop is refused: every iteration would take it again. A carried call bound inside the loop body gives a fresh view on each iteration.</p>
 <p>An <code>Option[Borrowed[T]]</code> or <code>Option[Reference[T]]</code> result with a source clause is checked the same way, with <code>Some(...)</code> in place of <code>Ok(...)</code> and <code>None</code> carrying nothing.</p>
-<p>A <code>Result[T, Borrowed[E]]</code> or <code>Result[T, Reference[E]]</code> result with a source clause carries the view in its error payload. Every <code>Err(...)</code> return must carry exactly the source place, an alias of it, or a call that carries an error view of the same place; a value created in the body produces <code>INCAN-T0124</code>.</p>
+<p>A <code>Result[T, Borrowed[E]]</code> or <code>Result[T, Reference[E]]</code> result with a source clause carries the view in its error payload. The same source and referent rules apply to <code>Err</code>. The match arm that binds the error holds the loan through its last dependent use.</p>
 <div class="language-incan highlight"><pre><span></span><code><span class="k">class</span><span class="w"> </span><span class="nc">Account</span><span class="p">:</span>
     <span class="k">pub</span> <span class="n">name</span><span class="p">:</span> <span class="nb">str</span>
     <span class="k">pub</span> <span class="n">balance</span><span class="p">:</span> <span class="nb">int</span>

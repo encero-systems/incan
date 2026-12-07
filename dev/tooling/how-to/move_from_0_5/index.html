@@ -11095,7 +11095,7 @@
 <p>A dependency written as a bare version string is refused the same way:</p>
 <div class="language-text highlight"><pre><span></span><code>incan check: /path/to/app/loaf.toml: [&quot;dependencies&quot;, &quot;helper&quot;]: invalid: dependency must name its Loaf; use helper = { loaf = &quot;crates-io/helper&quot;, version = &quot;1.0&quot; }
 </code></pre></div>
-<p>A Rust crate must be in the installed toolchain's compiled registry closure. A crate that is not there is refused when the project builds, for example <code>crates-io/hound is not published in the compiled registry closure</code>.</p>
+<p>A Rust dependency must match a package, version and feature set in the installed toolchain's declared registry supply. A build that requests an undeclared package reports that it <code>is outside the toolchain's declared registry supply</code>.</p>
 <h3 id="a-local-cargo-crate-becomes-a-rust-facet-loaf">A local Cargo crate becomes a Rust-facet Loaf<a class="headerlink" href="#a-local-cargo-crate-becomes-a-rust-facet-loaf" title="Permanent link">&para;</a></h3>
 <p>A <code>[rust-dependencies]</code> entry with a <code>path</code> names a directory that gets its own <code>loaf.toml</code> with a <code>[rust]</code> table.</p>
 <div class="language-toml highlight"><pre><span></span><code><span class="k">[rust-dependencies]</span>
@@ -11306,12 +11306,15 @@
 </code></pre></div>
 <p><code>Dict</code> and <code>Set</code> annotations become <code>FrozenDict</code> and <code>FrozenSet</code> the same way.</p>
 <h3 id="a-rust-crate-import-names-its-version">A Rust crate import names its version<a class="headerlink" href="#a-rust-crate-import-names-its-version" title="Permanent link">&para;</a></h3>
-<p>An import from a crate outside the standard library names the crate's version, and the features it needs, in the import itself.</p>
-<div class="language-incan highlight"><pre><span></span><code><span class="kn">from</span><span class="w"> </span><span class="nn">rust</span><span class="p">::</span><span class="n">uuid</span> <span class="kn">import</span><span class="w"> </span><span class="nn">Uuid</span>
+<p>A Rust crate import in a standalone file names the crate's version when the installed standard packages supply no default. A project can supply its version and features through the dependency in <code>loaf.toml</code>.</p>
+<div class="language-incan highlight"><pre><span></span><code><span class="kn">from</span><span class="w"> </span><span class="nn">rust</span><span class="p">::</span><span class="n">semver</span> <span class="kn">import</span><span class="w"> </span><span class="nn">Version</span>
 </code></pre></div>
-<div class="language-text highlight"><pre><span></span><code>incan run: unknown Rust crate `uuid`: no version specified; add @ &quot;VERSION&quot; to its import
+<div class="language-text highlight"><pre><span></span><code>incan run: unknown Rust crate `semver`: no version specified; add @ &quot;VERSION&quot; to its import
 </code></pre></div>
-<div class="language-incan highlight"><pre><span></span><code><span class="kn">from</span><span class="w"> </span><span class="nn">rust</span><span class="p">::</span><span class="n">uuid</span> <span class="o">@</span> <span class="s2">&quot;1.0&quot;</span> <span class="k">with</span> <span class="p">[</span><span class="s2">&quot;v4&quot;</span><span class="p">]</span> <span class="kn">import</span><span class="w"> </span><span class="nn">Uuid</span>
+<div class="language-incan highlight"><pre><span></span><code><span class="kn">from</span><span class="w"> </span><span class="nn">rust</span><span class="p">::</span><span class="n">semver</span> <span class="o">@</span> <span class="s2">&quot;1.0.27&quot;</span> <span class="kn">import</span><span class="w"> </span><span class="nn">Version</span>
+</code></pre></div>
+<p>To request features in the import itself, add a <code>with</code> clause:</p>
+<div class="language-incan highlight"><pre><span></span><code><span class="kn">from</span><span class="w"> </span><span class="nn">rust</span><span class="p">::</span><span class="n">toml_edit</span> <span class="o">@</span> <span class="s2">&quot;0.25&quot;</span> <span class="k">with</span> <span class="p">[</span><span class="s2">&quot;parse&quot;</span><span class="p">,</span> <span class="s2">&quot;serde&quot;</span><span class="p">]</span> <span class="kn">import</span><span class="w"> </span><span class="nn">DocumentMut</span>
 </code></pre></div>
 <h3 id="a-rusttype-conversion-method-cannot-be-named-parse">A <code>rusttype</code> conversion method cannot be named <code>parse</code><a class="headerlink" href="#a-rusttype-conversion-method-cannot-be-named-parse" title="Permanent link">&para;</a></h3>
 <p>A conversion method named <code>parse</code> on a <code>rusttype</code> over <code>String</code> is refused:</p>

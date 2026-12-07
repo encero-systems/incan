@@ -12116,7 +12116,7 @@
 <td>Interop</td>
 <td style="text-align: right;">0.2</td>
 <td>Declare Rust dependencies in <code>loaf.toml</code>; import through <code>rust</code> / <code>rust::</code> paths.</td>
-<td><code>from rust::uuid import Uuid</code><br><code>from rust::std::time import Instant</code><br><code>type UserId = rusttype i64</code></td>
+<td><code>from rust::regex import Regex</code><br><code>from rust::std::time import Instant</code><br><code>type UserId = rusttype i64</code></td>
 <td>Incan can import Rust crates, bind Rust paths, declare <code>rusttype</code> wrappers, and model explicit interop edges.</td>
 <td>Custom Rust backend modules used when ordinary Rust imports or wrappers are sufficient.</td>
 <td><a href="../../how-to/rust_interop/">Rust interop</a>, <a href="../../how-to/rust_types_for_python_devs/">Rust types for Python developers</a>, <a href="../../../release_notes/0_2/">Release 0.2</a></td>
@@ -12715,8 +12715,8 @@
 <td>Build and test Oven observability</td>
 <td>Tooling</td>
 <td style="text-align: right;">0.5</td>
-<td>Set <code>OVEN_TRACE=-</code> for preparation traces or request a unit description.</td>
-<td><code>OVEN_TRACE=- incan run src/main.incn</code><br><code>oven describe-unit src/main.incn</code></td>
+<td>Set <code>INCAN_ENGINE_TRACE</code> to an existing directory for preparation traces or request a unit description.</td>
+<td><code>INCAN_ENGINE_TRACE=trace incan run src/main.incn</code><br><code>oven describe-unit src/main.incn</code></td>
 <td>Oven traces distinguish compilation, executable reuse and replayed refusals, with the reason for preparing a changed unit.</td>
 <td>Inferring compilation or reuse from timestamps and elapsed time alone.</td>
 <td><a href="../../../tooling/reference/cli_reference/">CLI reference</a>, <a href="../../../release_notes/0_5/">Release 0.5</a></td>
@@ -12806,7 +12806,7 @@
 <p>Incan can import Rust crates, bind Rust paths, declare <code>rusttype</code> wrappers, and model explicit interop edges.</p>
 <p>Canonical forms:</p>
 <ul>
-<li><code>from rust::uuid import Uuid</code></li>
+<li><code>from rust::regex import Regex</code></li>
 <li><code>from rust::std::time import Instant</code></li>
 <li><code>type UserId = rusttype i64</code></li>
 </ul>

@@ -10870,10 +10870,11 @@
 <li>simple unary/binary ops on const literals: <code>+</code>, <code>-</code>, <code>*</code>, <code>/</code>, <code>%</code>, comparisons, boolean ops, string concatenation</li>
 <li>tuple/list/dict/set literals whose elements/keys/values are themselves const-evaluable</li>
 <li>references to other <code>const</code> bindings</li>
+<li>model construction with every field supplied explicitly and initialized by a const-evaluable expression</li>
 </ul>
 <p><em>Disallowed</em>:</p>
 <ul>
-<li>function/method calls (including builtins)</li>
+<li>ordinary function and method calls, including builtins</li>
 <li>comprehensions, ranges, f-strings</li>
 <li>accessing non-const variables or runtime state</li>
 </ul>

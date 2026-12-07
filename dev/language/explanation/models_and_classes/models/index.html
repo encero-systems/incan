@@ -10959,6 +10959,7 @@
 </ul>
 </li>
 <li><strong>Type checking</strong>: default expressions must be compatible with the field type.</li>
+<li><strong>Names in a default</strong>: fields are not names in scope, in a default or in a method; a method reads them through <code>self</code>. A name in a default means what it means in the declaring module, so <code>stamp: str = stamp("default")</code> calls the module's <code>stamp</code> function.</li>
 <li><strong>Declaration order</strong>: a field type or a method signature may name a model, class, enum, trait or type alias declared further down the same module; a method returning a model declared after its owner gives callers that model's fields like any other.</li>
 </ul>
 <h3 id="field-visibility-on-a-public-model">Field visibility on a public model<a class="headerlink" href="#field-visibility-on-a-public-model" title="Permanent link">&para;</a></h3>

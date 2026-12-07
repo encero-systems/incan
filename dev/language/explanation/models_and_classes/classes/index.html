@@ -11054,6 +11054,9 @@
 <ul>
 <li>Inheritance is for behavior reuse and method overrides.</li>
 <li><code>extends</code> does <strong>not</strong> introduce subtyping: you cannot use a <code>Dog</code> value where an <code>Animal</code> value is required.</li>
+<li>A bare generic parent takes the child's type parameters in declaration order. The two classes must declare the same number of type parameters. For example, <code>class Child[A, B] extends Parent</code> binds the first parameter of <code>Parent</code> to <code>A</code> and the second to <code>B</code>.</li>
+<li>Inherited fields keep their original names and storage slots. Declaring a field with the same name in the child is a type error.</li>
+<li>A method that passes <code>self</code> to a parameter requiring its declaring class cannot be inherited as written. Change the parameter to a trait both classes adopt or override the method in the child.</li>
 <li>Overrides are explicit: if you define a method with the same name in a child class, it overrides the parent method.</li>
 </ul>
 <p>If you only need a larger data shape, prefer composition with models. See <a href="#using-models-inside-classes-common-pattern">Using models inside classes</a>.</p>

@@ -14292,6 +14292,7 @@ compile_native(native_descriptor, plan_reader, payload_directory)
 <li>complete each caller with its own outcome; release the shared lease once every caller has its own.</li>
 </ol>
 <p>A producer holds at most one claim and never waits on an unfinished prerequisite while holding it. One caller's cancellation, refusal or superseded head never fails another caller's selection.</p>
+<p>A Rust-only Loaf build can prepare graph-ready dependencies in separate Oven processes. The worker runs the same library preparation as an in-process build, with the caller's environment. It returns a keyed receipt or the complete refusal through a private exchange whose lifetime ends with the build. The parent presents refusals in graph order and verifies the artifacts it selects for linking.</p>
 <h2 id="memory-and-disk-discipline">Memory and disk discipline<a class="headerlink" href="#memory-and-disk-discipline" title="Permanent link">&para;</a></h2>
 <p>Workers follow <code>open snapshot → begin read scope → keyed reads → produce → drop views and decoded values → end scope</code>. After each activation the worker asserts zero live borrows, mapped windows, open scopes and retained decoded semantic bytes, and is retired if its footprint stays more than 16 MiB above baseline for two activations. Mapping the same canonical files lets processes share clean pages; reports show virtual, resident, private and proportional memory, never sums of maxima.</p>
 <p>An unchanged build adds zero retained objects and no manifest. Traces and queues live in transient arenas unless a root is requested. Compaction is deterministic: equal retained contents give a byte-identical base. Collection starts from explicit roots and live leases only; there is no age or capacity eviction. <code>target/</code> is a view: canonical payloads are used directly where the loader allows, otherwise cloned copy-on-write or explicitly copied and counted; never a writable hardlink.</p>
@@ -15301,9 +15302,9 @@ compile_native(native_descriptor, plan_reader, payload_directory)
 <td>Edits to a local Loaf reach consumers only after re-admission; workspace members need none</td>
 <td>Correctness</td>
 <td>Not covered</td>
-<td></td>
-<td></td>
-<td></td>
+<td>Met: with and without <code>oven.lock</code>, an edit leaves the consumer on the admitted copy with no native work, also with the Loaf's directory moved away, until <code>oven update NAME</code>; a member's edit reaches the next build</td>
+<td>#3530</td>
+<td><code>test_local_edits.incn</code> (three tests) and <code>test_local_admission.incn::test_admission_through_the_lock</code></td>
 </tr>
 <tr>
 <td>Rust body edit with equal interop facts re-checks no Incan caller</td>
@@ -16160,7 +16161,7 @@ compile_native(native_descriptor, plan_reader, payload_directory)
 </tr>
 <tr>
 <td><code>Submit</code></td>
-<td>Command kind, home/project view, input-selection descriptor, requested roots, run/test options, observation policy. No closures.</td>
+<td>Command kind, home/project view, input-selection descriptor, requested roots, run/test options, and observation policy. Once Rust preparation or its named witnesses require invocation values, the settlement requests bounded environment pages on the same connection. Source-only requests carry no values. The pages are transient, and the input epoch retains only the compiler-reported names and their value digests or unset state.</td>
 </tr>
 <tr>
 <td><code>Accepted</code></td>
@@ -16475,6 +16476,7 @@ compile_native(native_descriptor, plan_reader, payload_directory)
 <p>The engine completes the full RFC 124 native unit identity before claiming compilation: producer/toolchain/SDK identity, target/host domain, normalized profile and compiler flags, selected semantic/native input projections, exact dependency native identities, features, and applicable declared producer products. Paths that are only locators are excluded; paths or environment values observable by compilation are retained according to the compiler's identity contract.</p>
 <p>Command names, request ids, home/view ids, temporary output paths, and package version strings with no observed compilation effect do not enter the key. Program arguments and test case selection affect execution, not compilation unless they change a harness or compiled feature selection.</p>
 <p>For native dependencies passing through the pinned stock rustc route, <strong>external identity equals unit identity</strong> until the compiler provides a proven narrower compatibility contract. RFC 124 explicitly requires this fallback. Semantic signature stability alone cannot authorize relinking a changed rlib into an unchanged dependent. Identical units across projects still share fully.</p>
+<p>The freshness key includes the selected compiler and authorizes reuse of a build. A publication also records the exact payload digest, which identifies the bytes selected by a consumer. Qualified Rust library symbols derive from authored content, invocation facts, observed environment, and admitted linked payload digests bound to their aliases. Incan symbols use a compiler-independent invocation and source projection, including linked Clove archives and admitted vocabulary worker contents. A compiler change can invalidate freshness while reproducing the same payload. Consumers read its digest from the admitted publication, and a Rust iteration build retains its stable incremental namespace.</p>
 <p>The compiler owns stable native definition and instance identities. For a selected codegen profile with <code>N</code> partitions, group identities map deterministically to partitions using a versioned full-identity hash modulo fixed <code>N</code>. <code>N</code> is part of the profile and never changes automatically with source size or worker count. Required co-location groups are supplied by the compiler. Membership pages are sorted by full identity. A new function changes its partition membership, not every partition; a profile change legitimately creates a different partitioning and native unit.</p>
 <p><code>CguMembership</code> is not a promise that the engine can link arbitrary per-function rustc outputs. Native compilation remains one valid rustc unit with its ordinary metadata and linkage rules. Cross-unit ABI changes still invalidate dependent native units under the conservative external-identity rule.</p>
 <h4 id="54-tracked-native-inputs-and-incremental-state">5.4 Tracked native inputs and incremental state<a class="headerlink" href="#54-tracked-native-inputs-and-incremental-state" title="Permanent link">&para;</a></h4>

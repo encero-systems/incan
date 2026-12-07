@@ -3196,6 +3196,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#expressions-that-never-return" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Expressions that never return
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#callableparams-r" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -10808,6 +10819,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#expressions-that-never-return" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Expressions that never return
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#callableparams-r" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -11115,6 +11137,10 @@
     <span class="n">four</span> <span class="o">=</span> <span class="n">apply_twice</span><span class="p">((</span><span class="n">x</span><span class="p">)</span> <span class="o">=&gt;</span> <span class="n">x</span> <span class="o">+</span> <span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">)</span>                              <span class="c1"># accepted: x is int</span>
     <span class="n">bad</span> <span class="o">=</span> <span class="n">names</span><span class="o">.</span><span class="n">iter</span><span class="p">()</span><span class="o">.</span><span class="n">map</span><span class="p">((</span><span class="n">name</span><span class="p">)</span> <span class="o">=&gt;</span> <span class="n">name</span> <span class="o">+</span> <span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">collect</span><span class="p">()</span>           <span class="c1"># refused: str + int (INCAN-T0001)</span>
 </code></pre></div>
+<h3 id="expressions-that-never-return">Expressions that never return<a class="headerlink" href="#expressions-that-never-return" title="Permanent link">&para;</a></h3>
+<p>A call to <code>rust::std::process::exit</code> has the inferred type <code>Never</code> because control never returns to its caller. An expression that must evaluate a <code>Never</code> operand before performing its operation also has type <code>Never</code>. For a call, arguments are evaluated in written order until evaluation reaches a diverging argument. The remaining arguments and the call body are unreachable.</p>
+<p>An inferred slot of type <code>Never</code> can appear in a callable signature, binding or aggregate layout. Such a slot holds no value. An empty collection can still exist and be used when its inferred element or value type is <code>Never</code>.</p>
+<p>Writing <code>Never</code> in a type annotation reports an unknown symbol.</p>
 <h3 id="callableparams-r"><code>Callable[Params, R]</code><a class="headerlink" href="#callableparams-r" title="Permanent link">&para;</a></h3>
 <p><code>Callable[Params, R]</code> is another spelling of a function type; the two spellings are the same type.</p>
 <table>

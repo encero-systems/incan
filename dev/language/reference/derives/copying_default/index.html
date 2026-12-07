@@ -10729,6 +10729,7 @@
 <li>A field declares a default with <code>name: Type = value</code>.</li>
 <li>A construction may omit a field that declares a default; the field takes that default.</li>
 <li>A construction that omits a field without a default is refused (<code>INCAN-T0001</code>).</li>
+<li>A construction evaluates its supplied arguments first, each once, in the order written, and then the defaults of its omitted fields, each once, in declaration order.</li>
 </ul>
 <div class="language-incan highlight"><pre><span></span><code><span class="k">model</span> <span class="nc">Settings</span><span class="p">:</span>
     <span class="n">theme</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">&quot;dark&quot;</span>

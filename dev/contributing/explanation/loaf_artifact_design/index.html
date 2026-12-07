@@ -10686,7 +10686,7 @@
 </tr>
 <tr>
 <td><code>&lt;name&gt;.incnbody</code></td>
-<td>the governed bodies: the executable representation of every body a caller instantiates (functions with type parameters)</td>
+<td>checked declarations and the governed bodies that a caller instantiates</td>
 </tr>
 <tr>
 <td><code>lib&lt;name&gt;.rlib</code></td>
@@ -10709,7 +10709,7 @@
 <h3 id="calling-into-a-loaf">Calling into a Loaf<a class="headerlink" href="#calling-into-a-loaf" title="Permanent link">&para;</a></h3>
 <p>A consumer names declarations without redeclaring them; every type and compiled function/method is exported at the crate root under its encoded canonical identity, with the crate name lowercased and non-ASCII-alphanumeric characters replaced by <code>_</code>, eliminating per-call identity records.</p>
 <p>The checked, unambiguous nongeneric callable and nominal names at a package root also alias their canonical Loaf items for Rust consumers; these facade aliases add no layout or implementation. Explicit Rust item reexports retain their checked Rust targets, including target-owned type parameters.</p>
-<p>Every public callable's <code>.incnbody</code> declaration supplies parameters, default computations, and type parameters for consumer call checking and omitted arguments; the driver verifies calls against rlib metadata. Compiled callables publish declarations only: their implementation dependencies stay in the rlib, while functions with type parameters and open trait defaults retain governed bodies.</p>
+<p>Every public callable's <code>.incnbody</code> declaration supplies parameters, default computations, and type parameters for consumer call checking and omitted arguments. The driver verifies compiled calls against rlib metadata. Functions with type parameters, open trait defaults, and inheritable class members retain governed bodies. An inheritance edge selects the bodies the child can instantiate for its receiver, including private helpers those bodies reach on <code>self</code>. An ordinary call on the declaring class uses its compiled declaration frame and links the provider's implementation.</p>
 <p>Published unions retain checked semantic carriers, public native owners, canonical nominal payload identities, and physical variant order; consumers use that representation for construction, narrowing, and tests, refusing conflicting owners instead of inventing wrappers or import-dependent order.</p>
 <p>Source enum carriers retain their checked owner across module and artifact boundaries; equal source names do not merge owners.</p>
 <p>Each public model/class with type parameters has one native ADT preserving binders and authored field order; provider and consumer layouts alias its instantiations, with otherwise unused parameters retained by a private, validated zero-sized marker excluded from Debug output, which shows authored fields under the source name.</p>

@@ -7467,6 +7467,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#read-metadata-from-source" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Read metadata from source
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#package-and-namespaces" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -10536,6 +10547,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#read-metadata-from-source" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Read metadata from source
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#package-and-namespaces" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -10590,6 +10612,10 @@
 
 <h1 id="checked-api-metadata">Checked API metadata<a class="headerlink" href="#checked-api-metadata" title="Permanent link">&para;</a></h1>
 <p>Compiled libraries publish checked API metadata in the <code>contract_metadata.api</code> field of their <code>.incnlib</code> manifest. The package and each module use <code>schema_version: 2</code>.</p>
+<h2 id="read-metadata-from-source">Read metadata from source<a class="headerlink" href="#read-metadata-from-source" title="Permanent link">&para;</a></h2>
+<p>Run <code>incan tools metadata api PATH</code> to read the API of a project or source file. The command checks the source and reports ordinary source errors without building native artifacts.</p>
+<p>An item imported from a local Rust crate, such as a path dependency with a <code>[rust]</code> section, is checked from the facts the last build of the project admitted for that crate. Metadata compiles no Rust and runs no extraction. Before the project is built, or after the crate's sources, compile command, environment or linked libraries change, the import is refused with <code>INCAN-T0138</code>, which names the item and the crate and says what changed. The refusal names a changed library when the import reaches it through another crate. Build the project once, then read the metadata again.</p>
+<p>With <code>--format markdown</code>, a package's checked <a href="../vocabulary/#entry-exports">vocabulary registration</a> can add a <strong>Vocabulary</strong> section. It lists the declarations, clauses, embedded fragments, and scoped syntax the checker can recover from recognized standard vocabulary builder calls. Within each vocabulary surface, the declarations are followed by embedded fragment keys and lexical modes, then scoped glyphs and leading-dot paths. Each list preserves registration order. Leading-dot paths include their allowed segment counts. This uses the checked call identities and leaves the registration and its desugarer unexecuted.</p>
 <h2 id="package-and-namespaces">Package and namespaces<a class="headerlink" href="#package-and-namespaces" title="Permanent link">&para;</a></h2>
 <table>
 <thead>

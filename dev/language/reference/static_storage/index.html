@@ -10751,6 +10751,7 @@
 </code></pre></div>
 <h2 id="aliases">Aliases<a class="headerlink" href="#aliases" title="Permanent link">&para;</a></h2>
 <p>A new local bound directly to a static, <code>x = s</code>, <code>let x = s</code> or <code>mut x = s</code>, is an alias of the static's cell. The same holds when the binding is annotated with the static's type, spelled directly or through a type alias.</p>
+<p>Returning a static's value from a function or passing it as an ordinary value argument copies the cell's current value.</p>
 <ul>
 <li>A mutating method call and a field or index assignment through the alias change the static.</li>
 <li>A <code>for</code> loop, a comprehension or a pattern that changes the static's items through a name it binds, over the alias as over the static, is refused (<code>INCAN-T0001</code>; see <a href="../assignments/#refusals">Assignments</a>).</li>
@@ -10831,6 +10832,10 @@
 <tr>
 <td><code>get</code> on a static dict, or on a dict field of a static, whose value type cannot be copied, such as a <code>Generator</code> (see <a href="../language/#kept-and-in-place-dict-lookups">Kept and in-place dict lookups</a>)</td>
 <td><code>INCAN-T0118</code></td>
+</tr>
+<tr>
+<td>An ordinary value read from a static that needs a copy of a value whose type cannot be copied</td>
+<td><code>INCAN-T0140</code></td>
 </tr>
 </tbody>
 </table>
