@@ -36,7 +36,7 @@ from native_build import (
 )
 from oven_tests import default_jobs, host_memory, shared_memory
 from registry_checksums import prepare_seed_registry, read_registry_supply
-from release_helpers import SEED_GENERATION_SOURCES, command_text, host_target, require_commit
+from release_helpers import SEED_GENERATION_SOURCES, command_text, host_target
 from release_registry_supply import complete_registry_supply
 from release_residents import ReleaseResidents
 from rust_std_dispatch import build_rust_std_dispatch
@@ -50,6 +50,7 @@ from relink_home import (
     require_one_generation,
     stopped_before_commit,
 )
+from relink_seed import SEED_SOURCE_OPTION, select_seed_source
 from relink_source import (
     OvenSourceDecision, ask_oven_sources, oven_source_decision, record_oven_source, require_oven_sources,
 )
@@ -87,8 +88,7 @@ pub model Relink:
     # The home that builds the support helper before the driver changes; a relinked home's own shipped standard Loaves
     # may come from another compiler, so a lane names the pristine bundle home it copied.
     pub helper_home: str = ""
-    # The seed generation's commit. With one, a standard relink builds its support helper from the seed's tool source,
-    # as a release with `--seed-source` does; the driver and the standard Loaves still build the candidate's sources.
+    # An explicit seed commit overrides history selection for the first support helper.
     pub seed_source: str = ""
     # Leave the home what a release install holds, its Oven and compiler of one generation: the home is installed from
     # the release's own archive of it. A changed or unavailable source identity requires this tree's Oven first.
@@ -176,7 +176,7 @@ def options() -> Result[Relink, str]:
             readmit=true,
             standard=standard,
             helper_home=get_or("SELFBUILD_HELPER_HOME", home),
-            seed_source=get_or("SELFBUILD_SEED_SOURCE", ""),
+            seed_source=get_or(SEED_SOURCE_OPTION, ""),
             install=standard,
         ),
     )
@@ -220,9 +220,11 @@ pub def run(relink: Relink) -> Result[DriverBuild, str]:
     A home relink (`install`) leaves the home holding what a release install holds, its Oven and compiler of one
     generation, and writes nothing the home's installation holds before its commit:
 
-    1. Ask for this tree's Oven source identity, then build the driver with the home's own Oven.
-    2. When the home's Oven has a different or unavailable source identity, build this tree's Oven with the still
-       installed Oven and compiler, as a release's seed builds its first one.
+    1. Select the seed source for a version step and ask for this tree's Oven source identity. The seed builds the
+       support helper before it publishes new providers. On a version step, it builds the driver against those
+       candidate providers in a private home.
+    2. When the home's Oven has a different or unavailable source identity, build this tree's Oven. On a version
+       step it uses the same private provider home as the driver.
     3. Start a candidate home beside the installation, as a release starts its candidate home from its seed, with that
        Oven or the home's own, and install the driver there.
     4. Rebuild the support crates and the standard Loaves there with the relinked compiler.
@@ -235,44 +237,36 @@ pub def run(relink: Relink) -> Result[DriverBuild, str]:
     toolchain = installed_toolchain(relink.toolchain_home)?
     manifest = read_manifest(toolchain)?
     sysroot = absolute(manifest_text(manifest, "sysroot")?, toolchain.0)
+    mut seed_version: str = TOOLCHAIN_VERSION
+    if relink.install:
+        seed_version = manifest_text(manifest, "name")?
+    version_step = seed_version != TOOLCHAIN_VERSION
     mut source: Option[OvenSourceDecision] = None
+    builder = relink.compiler_builder()
+    context = standard_context(relink.built_by(Path(builder)))?
+    mut tools = context
+    if relink.standard:
+        seed = select_seed_source(relink.repo, Path(relink.helper_home), relink.seed_source, seed_version)?
+        if seed != "":
+            tools = context.with_repo(seed_tool_source(relink, seed)?)
     if relink.install and get_or("INCAN_DRIVER_INSTALL", "1") != "0":
-        context = standard_context(relink)?
         answer = ask_oven_sources(context, relink.toolchain_home.joinpath("bin/incan"))?
         source = Some(oven_source_decision(manifest, answer))
-    mut tools: Option[NativeContext] = None
     mut helper: Option[Path] = None
-    builder = relink.compiler_builder()
     if relink.standard:
-        # As a release builds it with its seed: the relinked compiler would read the standard Loaves it replaces.
-        context = helper_context(relink.built_by(Path(builder)))?
-        helper = Some(build_support_tool(context, Path(relink.helper_home))?)
-        tools = Some(context)
+        helper = Some(build_support_tool(tools, Path(relink.helper_home))?)
     compiler_home = relink.compiler_home()
-    # The compiler home selects the installation's current driver; its admitted page may still name the earlier one.
-    refresh_compiler_home(builder, relink.toolchain_home, compiler_home, relink.seed_driver_home)?
-    prepared = started.elapsed().as_secs_f64()
-    # 1. The driver, by the home's own Oven.
-    built = build_driver(relink, builder, sysroot, compiler_home, relink.log)?
-    compiled = started.elapsed().as_secs_f64()
-    println(f"{relink.profile} driver built: {built.executable.0}")
+    prepared = prepare_relink_build(relink, context, tools, toolchain, seed_version, helper)?
+    outcome = compile_relink(relink, prepared, sysroot, source, started)
+    if version_step:
+        remove_resident_scratch(Path(builder), prepared.home)?
+    built, before_compile, compiled, schema, conductor = outcome?
     if get_or("INCAN_DRIVER_INSTALL", "1") == "0":
         return Ok(built)
-    schema = driver_unit_schema(built.executable)?
     if relink.install:
         decision: OvenSourceDecision = match source:
             Some(found) => found
             None => return Err("the home relink did not ask for its Oven source identity")
-        # 2. A legacy Oven that cannot answer the question is replaced, then the new one supplies the record.
-        mut conductor: Option[Path] = None
-        if decision.keep:
-            println("kept the home's Oven: its source identity matches this tree")
-        else:
-            println("building this tree's Oven: the home's source identity differs or is unavailable")
-            context = match tools:
-                Some(selected) => selected
-                None => helper_context(relink)?
-            conductor = Some(build_conductor(context)?)
         relinked = InstalledRelink(
             built=built,
             sysroot=sysroot,
@@ -291,9 +285,72 @@ pub def run(relink: Relink) -> Result[DriverBuild, str]:
     ended = started.elapsed().as_secs_f64()
     report_relink_timing(
         relink.trace_directory,
-        [("setup", prepared), ("compilation", compiled - prepared), ("install", ended - compiled), ("total", ended)],
+        [
+            ("setup", before_compile), ("compilation", compiled - before_compile),
+            ("install", ended - compiled), ("total", ended),
+        ],
     )
     return Ok(built)
+
+
+def prepare_relink_build(
+    relink: Relink, context: NativeContext, tools: NativeContext, toolchain: Path, seed_version: str,
+    helper: Option[Path],
+) -> Result[NativeContext, str]:
+    """Prepare the selected compiler home, publishing the candidate source providers only on a version step."""
+    if seed_version == TOOLCHAIN_VERSION:
+        refresh_compiler_home(context.builder, relink.toolchain_home, relink.compiler_home(), relink.seed_driver_home)?
+        return Ok(tools)
+    match helper:
+        None => return Err("a relink across toolchain versions requires the native support builder")
+        Some(support) =>
+            temporary = io_result(TemporaryDirectory.try_new())?
+            scratch = io_result(temporary.persist())?
+            mut bootstrap = context
+            bootstrap.home = scratch
+            bootstrap.seed_driver_home = relink.toolchain_home.0
+            match publish_relink_providers(bootstrap, toolchain, seed_version, support):
+                Ok(_) => return Ok(bootstrap)
+                Err(reason) =>
+                    remove_resident_scratch(Path(context.builder), scratch)?
+                    return Err(reason)
+
+
+def publish_relink_providers(context: NativeContext, seed: Path, seed_version: str, helper: Path) -> Result[None, str]:
+    """Publish the candidate's source-matched native and standard providers in the private bootstrap home."""
+    toolchain = context.toolchain_directory()
+    seed_candidate_toolchain(seed, toolchain)?
+    bind_seed_version(toolchain, seed_version)?
+    withdraw_seed_providers(context.home)?
+    readmit_build_home(context, helper, "relink-bootstrap-readmit")?
+    publish_support(context, helper)?
+    require_unique_runtime_root(context)?
+    profiles = standard_profiles(StandardGeneration.SourceClosure)
+    return build_standard_packages(context, helper, "relink-bootstrap-", profiles)
+
+
+def compile_relink(
+    relink: Relink, tools: NativeContext, sysroot: str, source: Option[OvenSourceDecision], started: Instant,
+) -> Result[tuple[DriverBuild, float, float, str, Option[Path]], str]:
+    """Build the driver and any needed Oven while their selected providers are still available."""
+    mut compiler_home = relink.compiler_home()
+    if tools.home.0 != relink.toolchain_home.0:
+        compiler_home = tools.home
+    prepared = started.elapsed().as_secs_f64()
+    built = build_driver(relink, tools.builder, sysroot, compiler_home, relink.log)?
+    compiled = started.elapsed().as_secs_f64()
+    println(f"{relink.profile} driver built: {built.executable.0}")
+    if get_or("INCAN_DRIVER_INSTALL", "1") == "0":
+        return Ok((built, prepared, compiled, "", None))
+    schema = driver_unit_schema(built.executable)?
+    mut conductor: Option[Path] = None
+    if let Some(decision) = source:
+        if decision.keep:
+            println("kept the home's Oven: its source identity matches this tree")
+        else:
+            println("building this tree's Oven: the home's source identity differs or is unavailable")
+            conductor = Some(build_conductor(tools)?)
+    return Ok((built, prepared, compiled, schema, conductor))
 
 
 def finish_relink(relink: Relink, helper: Option[Path], compiler_home: Path) -> Result[None, str]:
@@ -430,6 +487,16 @@ pub def seed_candidate_toolchain(seed: Path, candidate: Path) -> Result[None, st
     return share_seed_generations(seed, candidate, "native")
 
 
+pub def bind_seed_version(candidate: Path, version: str) -> Result[None, str]:
+    """Give the seed Oven's version and the candidate's version one candidate toolchain directory."""
+    if version == candidate.name():
+        return Ok(None)
+    if version in ["", ".", ".."] or Path(version).name() != version:
+        return Err(f"the seed toolchain manifest has an invalid version: {version}")
+    alias = candidate.parent().joinpath(version)
+    return io_result(alias.symlink_to(Path(candidate.name())))
+
+
 pub def standard_context(relink: Relink) -> Result[NativeContext, str]:
     """
     The native context of a standard relink: the relinked home and its builder, the lane's helper and evidence beside
@@ -453,22 +520,13 @@ pub def standard_context(relink: Relink) -> Result[NativeContext, str]:
     )
 
 
-def helper_context(relink: Relink) -> Result[NativeContext, str]:
-    """The standard context, reading the seed's tool source when the relink names a seed generation."""
-    context = standard_context(relink)?
-    if relink.seed_source == "":
-        return Ok(context)
-    return Ok(context.with_repo(seed_tool_source(relink)?))
-
-
-def seed_tool_source(relink: Relink) -> Result[Path, str]:
+def seed_tool_source(relink: Relink, seed: str) -> Result[Path, str]:
     """
     Check out the candidate's commit with the seed generation's sources for the native crates the seed installs.
 
     The seed refuses a build whose sources for such a crate differ from those it was built from, so the helper takes
     them from the seed's commit, as a release's seed tool source does. Each relink checks the source out again.
     """
-    seed = require_commit(relink.repo, relink.seed_source, "SELFBUILD_SEED_SOURCE")?
     candidate = command_text("git", ["-C", relink.repo.0, "rev-parse", "--verify", "HEAD^{commit}"])?.strip()
     root = relink.bootstrap.parent().joinpath("seed-tool-source")
     if root.exists():

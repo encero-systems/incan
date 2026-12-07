@@ -49,7 +49,6 @@ from release_support import (
     REFERENCE_CACHE_ARGUMENT, REFERENCE_JOBS_ARGUMENT, REFERENCE_OUTPUT_ARGUMENT, REFERENCE_SEED_HOME_ARGUMENT,
     REFERENCE_SEED_LSP_ARGUMENT, REFERENCE_SOURCE_ARGUMENT, REFERENCE_TIMEOUT_ARGUMENT,
     TOOLCHAIN_DIRECTORY,
-    TOOLCHAIN_VERSION,
     BackgroundStep,
     BaselineReport,
     Counts,
@@ -116,7 +115,9 @@ from release_receipts import REFERENCE_ORIGIN, phase, refused, write_receipt
 from release_signer import adopt_signed_bundle, stamp_release_signer
 from release_verification import remove_passing_work_trees, verified_installation
 from release_verifier_teardown import finish_installed_verifier
-from relink_driver import DriverBuild, Relink, release_relink, seed_candidate_toolchain, withdraw_seed_providers
+from relink_driver import (
+    DriverBuild, Relink, bind_seed_version, release_relink, seed_candidate_toolchain, withdraw_seed_providers,
+)
 from verify_fixed_point import prove_fixed_point
 
 const SEED_BRIDGE_SOURCES: FrozenList[str] = [
@@ -473,11 +474,7 @@ def prepare_candidate_home(run: ReleaseRun) -> Result[tuple[PreparedRegistrySupp
     make_directory(run.paths.toolchain)?
     # A seed of the previous version reads the candidate home through its own version's directory name.
     seed_version = manifest_string(read_json(seed.joinpath("toolchain.json"))?, "name")?
-    if seed_version != TOOLCHAIN_VERSION:
-        if seed_version == "" or Path(seed_version).name() != seed_version or seed_version in [".", ".."]:
-            return Err(f"the seed toolchain manifest has an invalid version: {seed_version}")
-        alias = run.paths.home.joinpath(TOOLCHAINS).joinpath(seed_version)
-        io_result(alias.symlink_to(Path(run.paths.toolchain.name())))?
+    bind_seed_version(run.paths.toolchain, seed_version)?
     seed_candidate_toolchain(seed, run.paths.toolchain)?
     apply_release_trust(run.paths.source, run.paths.toolchain)?
     supply = read_registry_supply(run.paths.source, run.root)?

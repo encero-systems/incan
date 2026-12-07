@@ -20,6 +20,7 @@ from loaf_sources import unit_source_files
 from manifest_vocabulary import manifest_vocabulary
 from observation import Ledger, load_ledger, observe, trace
 from pub::incan_platform.trace import Operation
+pub from pub::incan_platform.native_source_evidence import fingerprint
 from jec import begin, record as record_work
 from publication import place, publish
 from toolchain import NativeCrate, Toolchain, rust_compiler
@@ -747,12 +748,6 @@ def unit_files(unit: UnitDescription, mut project: Ledger) -> Result[list[str], 
     """The source files and metadata inputs a unit's compilation reads, as a Loaf's admission names them too."""
     declared = unit.contract_models + unit.c_headers
     return unit_source_files(unit.source, unit.source_root, unit.project_root, declared, project)
-
-
-pub def fingerprint(inputs: list[str]) -> Result[str, str]:
-    """Frame every input independently before hashing so paths and contents cannot alias each other."""
-    text = json_text(JsonValue.array([JsonValue.string(value) for value in inputs]))?
-    return Ok(hexlify(sha256.digest(text.encode("utf-8"))))
 
 
 pub def reusable(outputs: list[Path], stamp: Path, key: Key) -> Result[bool, str]:
