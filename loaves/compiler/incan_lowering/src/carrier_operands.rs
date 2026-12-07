@@ -27,7 +27,7 @@ use crate::frozen_plan::frozen_bytes_literal;
 use crate::generators::generator_shape;
 use crate::layout_types::shared_receiver_type;
 use crate::layout_types::{native_alias_boundary, native_source_type};
-use crate::list_values::sequence_read_storage;
+use crate::list_values::{cloned_list, sequence_read_storage};
 use crate::lists::exclusive_reference;
 use crate::lists::is_exclusive_borrow;
 use crate::lists::is_list;
@@ -39,7 +39,7 @@ use crate::options::{assign_carrier, clone_tuple_operand, variant_condition};
 use crate::patterns::{carrier_pattern_slot, carrier_payload_types, pattern_binds};
 use crate::plan_indices::{plan_index, table_position};
 use crate::result_carriers::{frozen_operand, typed_carrier_operand};
-use crate::slice_inputs::vector_input_item;
+use crate::slice_inputs::{vector_input_item, viewed_list_shape};
 use crate::static_storage::snapshot_owns;
 use crate::text_plan::{clone_text_reference, owned_slice_text};
 use crate::tuples::{tuple_fields, tuple_has_owners};
@@ -103,6 +103,18 @@ pub fn boundary_plan_operand(
     let source = value_type(builder, &value)?;
     if let Some(copied) = copied_native_scalar_referent(&value, &source, target, span)? {
         return Ok(copied);
+    }
+    if let PlanType::List(leaf, depth) = target
+        && matches!(
+            source,
+            PlanType::ListRef(..) | PlanType::ListMutRef(..) | PlanType::SliceRef(_)
+        )
+        && viewed_list_shape(&source)
+            .is_some_and(|(source_leaf, source_depth)| &source_leaf == leaf && source_depth == *depth)
+        && let OperandKind::Copy(place) | OperandKind::Move(place) = value.kind
+    {
+        let owned = cloned_list(builder, place, span)?;
+        return Ok(read_place(owned, true, span));
     }
     if source == PlanType::FrozenBytes && *target == PlanType::List(ListLeaf::U8, 1) {
         let frozen = temporary(builder, source, span);

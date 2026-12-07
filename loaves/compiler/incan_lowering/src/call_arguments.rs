@@ -331,6 +331,9 @@ pub fn call_argument_operand(
     }
     if owned_collection(ty) {
         // The checked ABI distinguishes owned packs and SDK values from ordinary collection references.
+        if matches!(ty, PlanType::List(..)) {
+            return boundary_operand(builder, value, ty, span);
+        }
         return value_operand(builder, value, span);
     }
     if is_list(ty) || is_collection(ty) {
