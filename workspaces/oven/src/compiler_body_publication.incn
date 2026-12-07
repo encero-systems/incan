@@ -42,6 +42,7 @@ from compiler_namespace_layouts import stage_namespace_layout
 from pub::internal_models.overload_members import MethodLookup, MethodReads
 from compiler_method_lookups import method_inputs
 pub from compiler_captured_sources import (
+    CapturedPosition,
     PreparedSourceInputs,
     PublishedSourceInputs,
     prepare_captured_source_inputs,
@@ -186,7 +187,7 @@ pub def prepare_compiled_bodies(
     restored_body_ir: list[str] = [],
     covered: CoveredBodyOwners = CoveredBodyOwners(),
     changed_sources: list[RecordKey] = [],
-    captured_positions: Dict[str, bytes] = {},
+    captured_positions: Dict[str, CapturedPosition] = {},
     admission_report: Option[Path] = None,
     plan_reads: PlanReads = PlanReads(),
     cutoff: EditCutoff = EditCutoff(),
@@ -225,7 +226,9 @@ pub def prepare_compiled_bodies(
     for slot in provider_shapes.values.keys():
         staged.source.add(slot, provider_shapes.values[slot].digest)
     for positioned in captured_positions.keys():
-        staged.source.add(positioned, captured_positions[positioned])
+        match captured_positions[positioned]:
+            CapturedPosition.Carried(value) => staged.source.add(positioned, value)
+            CapturedPosition.Staged(write) => staged.source.add(positioned, write.as_ref().value)
 
     record_work(Operation.EngineGraphStaging, "compiled-source-staging", staging_sources)
     order = authenticated.order

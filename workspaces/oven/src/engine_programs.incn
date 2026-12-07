@@ -212,7 +212,7 @@ pub def obtain(
     handle: str,
     console: str,
     mut receipts: BorrowedMut[ReceiptProjectionCache],
-    captured: Option[BuildEpoch] = None,
+    epoch: Borrowed[BuildEpoch],
     producer: str = "",
     selected_home: Option[SelectedHome] = None,
     unit_options: str = "",
@@ -244,10 +244,10 @@ pub def obtain(
         selected = store_result(admission.open(request_view))?
         match selected_program(selected, handle)?:
             Some(unit) =>
-                standalone = manifest_free_capture(captured)
+                standalone = len(epoch.declarations) == 0
                 current = not standalone and selected_program_handle(selected)? == Some(handle)
-                entry = match captured:
-                    Some(epoch) if len(epoch.roots) == 1 => epoch.roots[0]
+                entry = match len(epoch.roots):
+                    1 => epoch.roots[0]
                     _ => ""
                 if (standalone or current) and restore_program(
                     store, unit, console, prepared is None, for_execution, entry,
@@ -260,12 +260,9 @@ pub def obtain(
                 view_retry = Some(unit)
             None => pass
         previous_view = Some(selected)
-    # 2. Unsupported roots refuse explicitly; this producer does not pretend to expose declaration records.
+    # 2. Settlement owns the capture through retries and the final input verification.
     opening = begin_work()
-    mut epoch_reads = 0
-    if captured is None:
-        epoch_reads = 1
-    epoch = request_epoch(store, revision, captured, handle)?
+    epoch_reads = 0
     record_work(Operation.EngineEpoch, revision, opening)
     if len(epoch.roots) != 1:
         return Err("unit records require exactly one program root")
@@ -302,11 +299,11 @@ pub def obtain(
         Some(key) => key
         None => return Err("prepared records program has no unit key")
     request = RecordProgramRequest(
-        store=store, view=request_view, epoch=epoch, unit=ready, toolchain=toolchain, compiled_key=compiled_key,
+        store=store, view=request_view, unit=ready, toolchain=toolchain, compiled_key=compiled_key,
         selector=selector, console=console, epoch_reads=epoch_reads, record_writer=record_writer,
         listing_refusals=listing_refusals, report_lowering=report_lowering, for_execution=for_execution,
     )
-    mut outcome = retried_record_program(request, admission, previous_view, view_retry, indexed_retry, receipts)?
+    mut outcome = retried_record_program(request, epoch, admission, previous_view, view_retry, indexed_retry, receipts)?
     return Ok(finish_prepared_program(outcome, preparation.provider_bodies, preparation.diagnostics))
 
 
@@ -324,15 +321,9 @@ def finish_prepared_program(
     return outcome
 
 
-def manifest_free_capture(captured: Borrowed[Option[BuildEpoch]]) -> bool:
-    """A manifest-free capture has no managed provider records to advance."""
-    match captured:
-        Some(epoch) => return len(epoch.declarations) == 0
-        None => return false
-
-
 def retried_record_program(
-    request: RecordProgramRequest, mut admission: SnapshotAdmission, previous_view: Option[Snapshot],
+    request: Borrowed[RecordProgramRequest], epoch: Borrowed[BuildEpoch],
+    mut admission: SnapshotAdmission, previous_view: Option[Snapshot],
     view_retry: Option[NativeUnit], indexed_retry: Option[NativeUnit],
     mut receipts: BorrowedMut[ReceiptProjectionCache],
 ) -> Result[ProgramOutcome, str]:
@@ -342,12 +333,12 @@ def retried_record_program(
     compiled fresh and their new records replace them. The retry is traced, journaled and counted; a
     stale record after full validation means the store itself is damaged.
     """
-    first = obtain_record_program(request.clone(), admission, previous_view, view_retry, indexed_retry, receipts)?
+    first = obtain_record_program(request, epoch, admission, previous_view, view_retry, indexed_retry, receipts)?
     match first.stale:
         None => return Ok(first)
         Some(stale) =>
             stale.retried(request.store)?
-            mut second = obtain_record_program(request.clone(), admission, None, None, None, receipts, validated=true)?
+            mut second = obtain_record_program(request, epoch, admission, None, None, None, receipts, validated=true)?
             if let Some(again) = second.stale:
                 return Err(again.damaged(request.store))
             second.stale_retries = 1
@@ -355,7 +346,8 @@ def retried_record_program(
 
 
 def obtain_record_program(
-    request: RecordProgramRequest, mut admission: SnapshotAdmission, previous_view: Option[Snapshot],
+    request: Borrowed[RecordProgramRequest], epoch: Borrowed[BuildEpoch],
+    mut admission: SnapshotAdmission, previous_view: Option[Snapshot],
     view_retry: Option[NativeUnit], indexed_retry: Option[NativeUnit],
     mut receipts: BorrowedMut[ReceiptProjectionCache], validated: bool = false,
 ) -> Result[ProgramOutcome, str]:
@@ -379,7 +371,7 @@ def obtain_record_program(
     binary = program_binary(ready)
     # 3. The native producer owns the payload claim. Checked records follow the graph that authorized them.
     mut selection = select_bodies(
-        admission, request.view, ready, request.epoch.inputs, request.listing_refusals, request.record_writer,
+        admission, request.view, ready, epoch.inputs, request.listing_refusals, request.record_writer,
         validated,
     )?
     recheck_provider_callers = selection.recheck_provider_callers
@@ -416,13 +408,16 @@ def obtain_record_program(
         ask_installed_read_report(plan_report)?
     selected_bodies = take(selected.pages)
     checking = take(selected.ranked)
+    recompile = projected.changes_plan_inputs()?
+    drop(take(projected.moved))
+    drop(take(projected.dependency_modules))
     produced = obtain_executable(
         ready, toolchain, binary, native_key, true, Some(request.store), true, Some(selected_bodies), checking, Some(records),
         report_directory=Some(plan_report),
         retry=program_retry(view_retry, indexed_retry, key.digest),
         checker_page_count=selected.checker_page_count,
         recheck_provider_callers=recheck_provider_callers,
-        recompile=projected.changes_plan_inputs()?,
+        recompile=recompile,
         plan_reads=selected.plan_reads,
         for_execution=request.for_execution,
     )?
@@ -443,7 +438,7 @@ def obtain_record_program(
     drop(previous_payload)
     drop(held_view)
     mut outcome = settle_record_program(
-        request, graph, projected, captured_sources, selection.reached, selection.reading.unmarked, selected,
+        request, epoch, graph, projected, captured_sources, selection.reached, selection.reading.unmarked, selected,
         produced, key, binary, body_output, records, plan_report, plan_counts, completed_plan_events, provider_shapes,
     )?
     if request.report_lowering:
@@ -454,7 +449,8 @@ def obtain_record_program(
 
 
 def settle_record_program(
-    request: RecordProgramRequest, graph: Snapshot, projected: PreparedSourceInputs,
+    request: Borrowed[RecordProgramRequest], epoch: Borrowed[BuildEpoch],
+    graph: Snapshot, projected: PreparedSourceInputs,
     mut captured_sources: Dict[str, SourceProjection], reached: EditReaders, unmarked: bool,
     mut selected: SelectedProgramRecords,
     produced: Made, key: Key, binary: Path, body_output: Path, records: Path, plan_report: Path, plan_counts: PlanRecordCounts,
@@ -467,7 +463,7 @@ def settle_record_program(
     """
     let cutoff: Borrowed[EditCutoff] = reached.cutoff
     origin = selected.origin
-    verify_captured_program(request)?
+    verify_captured_program(request, epoch)?
     shared_graph = graph.view == HOME_VIEW
     mut request_transaction = projected.transaction.clone()
     mut native = produced.transaction.clone()
@@ -570,9 +566,8 @@ def settle_record_program(
     )
 
 
-def verify_captured_program(request: Borrowed[RecordProgramRequest]) -> Result[None, str]:
+def verify_captured_program(request: Borrowed[RecordProgramRequest], epoch: Borrowed[BuildEpoch]) -> Result[None, str]:
     """Require the same captured source epoch before staging a native unit."""
-    let epoch: Borrowed[BuildEpoch] = request.epoch
     verifying_inputs = begin_work()
     installed = toolchain_directory()?.0
     for input in epoch.inputs:
@@ -605,7 +600,7 @@ def index_baked_program(
 
 
 pub def prepare_program(
-    epoch: BuildEpoch, view: str, console: str, selected_home: Option[SelectedHome], unit_options: str,
+    epoch: Borrowed[BuildEpoch], view: str, console: str, selected_home: Option[SelectedHome], unit_options: str,
     scheduled_origin: str, source_readings: Option[Rc[Dict[str, SourceReading]]], count_providers: bool = false,
 ) -> Result[PreparedProgram, str]:
     """Prepare the unit and collect its graph once under the pinned compiler and private source lease."""
@@ -975,7 +970,7 @@ def produced_fact(found: Option[Fact]) -> Result[Fact, str]:
         None => return Err("producer completed without a native fact")
 
 
-def standalone_selector(epoch: BuildEpoch, producer: str) -> Result[Option[str], str]:
+def standalone_selector(epoch: Borrowed[BuildEpoch], producer: str) -> Result[Option[str], str]:
     """
     Index an exact standalone input selection without redefining its native unit identity.
 
@@ -1022,7 +1017,7 @@ def program_retry(view: Option[NativeUnit], indexed: Option[NativeUnit], identit
 
 
 def indexed_program(
-    epoch: BuildEpoch, selector: Option[str], mut admission: SnapshotAdmission,
+    epoch: Borrowed[BuildEpoch], selector: Option[str], mut admission: SnapshotAdmission,
 ) -> Result[Option[NativeUnit], str]:
     """Resolve a finalized unit index and give its executable the requesting project's ordinary projection path."""
     match selector:

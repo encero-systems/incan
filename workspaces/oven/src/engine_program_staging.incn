@@ -25,7 +25,6 @@ from compiler_runtime_requirements import (
     RUNTIME_REQUIREMENTS, RUNTIME_REQUIREMENTS_REPORT, runtime_requirements_key, stage_runtime_recipe,
 )
 from compiler_source_projection import SourceProjection
-from engine_capture import BuildEpoch
 from engine_native_results import stored_program, unit_record
 from engine_overlay import is_editor_view
 from engine_program_records import NativeUnit, program_key, program_view, selected_program_handle
@@ -54,7 +53,6 @@ pub model RecordProgramRequest:
 
     pub store: Path
     pub view: str
-    pub epoch: BuildEpoch
     pub unit: UnitDescription
     pub toolchain: Toolchain
     pub compiled_key: Key
