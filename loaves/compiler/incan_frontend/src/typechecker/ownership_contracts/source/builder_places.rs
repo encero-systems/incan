@@ -1,5 +1,6 @@
 //! Source graph builder places, roots, events, branches, blocks and returned views.
 
+use super::super::flow::ReadOnlyIndex;
 use super::{
     Builder, CanonicalSymbolId, Condition, Event, Expr, IfStmt, Node, OwnershipMode, Param, Path, Permission, Place,
     Projection, ResolvedType, Root, SemanticSourceTargetKind, Span, Spanned, Statement, Unavailable, taken_carrier,
@@ -177,6 +178,11 @@ impl Builder<'_> {
             }
             Expr::Index(base, index) => {
                 let mut place = self.place(base)?;
+                if !self.place_binding_candidates.is_empty()
+                    && let Some(slot) = self.checked_read_only_index(base, index)
+                {
+                    self.graph.place_binding_read_only_indices.insert(index.span, slot);
+                }
                 place.place.projection.push(Projection::Element(index.span));
                 Ok(place)
             }
@@ -194,6 +200,25 @@ impl Builder<'_> {
                 reason: "expression is not a stored place".into(),
             }),
         }
+    }
+
+    /// Retain the receiver's immutable slot and, for tuples, its checked ordinal for disjointness.
+    fn checked_read_only_index(&self, base: &Spanned<Expr>, index: &Spanned<Expr>) -> Option<ReadOnlyIndex> {
+        let mut ty = self.checker.type_info.expr_type(base.span)?;
+        while let ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) = ty {
+            ty = inner;
+        }
+        if matches!(ty, ResolvedType::FrozenList(_) | ResolvedType::FrozenDict(..)) {
+            return Some(ReadOnlyIndex::FrozenElement);
+        }
+        let len = ty.tuple_elements()?.len();
+        let index = super::TypeChecker::constant_tuple_index(index)?;
+        let slot = if index < 0 {
+            len.checked_sub(usize::try_from(index.unsigned_abs()).ok()?)
+        } else {
+            usize::try_from(index).ok().filter(|slot| *slot < len)
+        }?;
+        Some(ReadOnlyIndex::TupleSlot(slot))
     }
 
     /// Index computations run before access, exactly once; projection lookup itself is not another read of the owner.

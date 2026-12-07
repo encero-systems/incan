@@ -133,6 +133,8 @@ struct Builder<'a> {
     /// Whether an ordinary iteration-only profile may evaluate fresh aggregate list elements. Explicit ownership
     /// profiles keep their established refusal until retained aggregate storage has a complete transfer proof.
     allow_fresh_aggregate_elements: bool,
+    /// Checked declaration initializers staged by statement checking in this body's diagnostic writer.
+    place_binding_candidates: &'a BTreeSet<Span>,
     graph: Graph,
     locals: BTreeMap<CanonicalSymbolId, Permission>,
     aliases: BTreeMap<CanonicalSymbolId, Path>,
@@ -187,7 +189,7 @@ pub(super) fn build(
     span: Span,
     identity: &CanonicalSymbolId,
 ) -> Result<Graph, Unavailable> {
-    build_reporting_views(checker, callable, span, identity, false).0
+    build_reporting_views(checker, callable, span, identity, false, &BTreeSet::new()).0
 }
 
 /// Build the body's graph and also return the diagnostics for returns that do not borrow the declared view.
@@ -197,6 +199,7 @@ pub(super) fn build_reporting_views(
     span: Span,
     identity: &CanonicalSymbolId,
     allow_fresh_aggregate_elements: bool,
+    place_bindings: &BTreeSet<Span>,
 ) -> (Result<Graph, Unavailable>, Vec<crate::diagnostics::CompileError>) {
     let mut view_errors = Vec::new();
     let graph = build_graph(
@@ -205,9 +208,35 @@ pub(super) fn build_reporting_views(
         span,
         identity,
         allow_fresh_aggregate_elements,
+        place_bindings,
         &mut view_errors,
     );
     (graph, view_errors)
+}
+
+/// Project a computed property's checked statements under its implicit read-only receiver. Properties use the
+/// same CFG and access rules as other bodies, with their own declaration identity.
+pub(super) fn build_property(
+    checker: &TypeChecker,
+    body: &[Spanned<Statement>],
+    span: Span,
+    place_bindings: &BTreeSet<Span>,
+) -> Result<Graph, Unavailable> {
+    let owner = checker
+        .type_info
+        .declarations
+        .body_ir_property_bindings
+        .get(&span)
+        .and_then(|property| property.callable.identity.as_ref())
+        .ok_or_else(|| Unavailable {
+            span,
+            reason: "property lacks its checked owner".into(),
+        })?;
+    let mut builder = Builder::new(checker, owner, false, span, place_bindings);
+    let receiver = Spanned::new("self".to_string(), span);
+    builder.receiver_root(Some((&receiver, Receiver::Immutable)))?;
+    builder.block(body, vec![0])?;
+    Ok(builder.graph)
 }
 
 /// Project one callable into its ownership graph while retaining returned-view diagnostics separately from structural
@@ -219,6 +248,7 @@ fn build_graph(
     span: Span,
     identity: &CanonicalSymbolId,
     allow_fresh_aggregate_elements: bool,
+    place_bindings: &BTreeSet<Span>,
     view_errors: &mut Vec<crate::diagnostics::CompileError>,
 ) -> Result<Graph, Unavailable> {
     let (parameters, body, receiver, name, kind) = match callable {
@@ -269,7 +299,7 @@ fn build_graph(
             reason: "escaping or nested ownership contract".into(),
         });
     }
-    let mut builder = Builder::new(checker, identity, allow_fresh_aggregate_elements, span);
+    let mut builder = Builder::new(checker, identity, allow_fresh_aggregate_elements, span, place_bindings);
     builder.inputs(parameters, identity)?;
     let receiver_root = builder.receiver_root(receiver)?;
     if let Some(view) = view {
@@ -347,6 +377,8 @@ fn empty_graph(owner: &CanonicalSymbolId, span: Span) -> Graph {
         taking_moves: BTreeMap::new(),
         dictionary_lookups: BTreeMap::new(),
         local_loans: BTreeMap::new(),
+        place_bindings: Vec::new(),
+        place_binding_read_only_indices: BTreeMap::new(),
         dependent_locals: BTreeMap::new(),
         dependent_values: BTreeSet::new(),
         owned_locals: BTreeMap::new(),
@@ -372,12 +404,14 @@ impl<'a> Builder<'a> {
         identity: &CanonicalSymbolId,
         allow_fresh_aggregate_elements: bool,
         span: Span,
+        place_binding_candidates: &'a BTreeSet<Span>,
     ) -> Self {
         Builder {
             checker,
             nominal_scope: checker.checked_nominal_type_identities(),
             owner: identity.clone(),
             allow_fresh_aggregate_elements,
+            place_binding_candidates,
             locals: checked_local_permissions(checker),
             graph: empty_graph(identity, span),
             constrained: BTreeSet::new(),

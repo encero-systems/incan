@@ -154,8 +154,8 @@ impl TypeChecker {
             ))
         .then(|| self.current_mut_parameter_field(&assign.value))
         .flatten();
-        let warning_slot = self.warnings.len();
-        if explicit_mode.is_none() && !local_borrow {
+        let warning_slot = self.place_binding_warnings.as_ref().map(Vec::len);
+        if new_local && explicit_mode.is_none() && !local_borrow {
             self.warn_place_binding_migration(assign);
         }
 
@@ -177,7 +177,9 @@ impl TypeChecker {
         self.declare_assignment_binding(assign, ty.clone(), is_mutable, introduces_binding, span);
         self.retain_qualified_assignment_storage(assign, span);
         self.record_explicit_local_mode(assign, explicit_mode, is_mutable);
-        if let Some(parameter) = inferred_field {
+        if let Some(parameter) = inferred_field
+            && let Some(warning_slot) = warning_slot
+        {
             self.stage_inferred_parameter_field(assign, span, warning_slot, parameter);
         }
         if local_borrow_of_value {

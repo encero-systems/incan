@@ -459,7 +459,9 @@ def main() -> None:
     title = "new"
 ```
 
-`INCAN-T0125` warns about recognized copies of existing locals, parameters, stored fields and list or dictionary elements in bare, `let` and `mut` declarations. An ordinary local initialized from `self.field` can still receive an independent value without this warning. Ordinary value-type annotations such as `int` do not suppress the warning. An explicit ownership annotation states its own access request and does not receive this warning. Calls, constructor results, computed properties and explicit clone results do not receive this warning. The warning does not alter runtime behavior. An explicit clone states an independent value.
+`INCAN-T0125` warns when borrowing the source of a bare, `let` or `mut` declaration would change an observable result or whether access is allowed. The diagnostic distinguishes a writable alias of a read-only place, a write that a later source read would observe, and overlapping access to storage while the loan is live. It identifies the source and the relevant operations. When the checker cannot finish the body's ownership graph, declarations retain the general migration warning and the diagnostic identifies where analysis stopped.
+
+Value-type annotations such as `int` participate in the same checks. Explicit ownership annotations state their own access contracts. Calls, constructor results, computed properties and explicit clones produce values outside this warning. An explicit clone requests an independent value.
 
 ## Related explanation
 

@@ -610,6 +610,8 @@ pub struct TypeChecker {
     native_local_borrows: std::collections::BTreeMap<CanonicalSymbolId, ownership_contracts::LocalMode>,
     /// Whether the ownership pass being built reports loan conflicts only; only then are native local borrows loans.
     native_borrow_pass: bool,
+    /// Pending RFC 129 diagnostics of the active body. A nested body owns a separate writer.
+    place_binding_warnings: Option<Vec<CompileError>>,
     /// While a native borrowed result's body is checked, what its returns must be reached from.
     native_result_reach: Option<borrowed_results::NativeResultReach>,
     /// Written annotations the checking pass has examined for a Rust reference spelling, by their root span.

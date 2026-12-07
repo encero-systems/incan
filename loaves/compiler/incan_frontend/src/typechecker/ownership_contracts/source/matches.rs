@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use incan_lang::lang::surface::constructors::{self, ConstructorId};
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind};
 
-use super::{Builder, Event, Path, Place, Root, Unavailable};
+use super::{Builder, Event, Path, Place, Projection, Root, Unavailable};
 use crate::ast::{
     BindingKind, CallArg, Expr, ListEntry, Literal, MatchArm, MatchBody, Pattern, PatternArg, Span, Spanned,
     TupleUnpackStmt,
@@ -609,13 +609,14 @@ impl Builder<'_> {
             .call_relation(&unpack.value)?
             .filter(|relation| relation.carried.is_some() || !relation.component.is_empty())
         else {
-            return self.write_multiple_names(
+            let incoming = self.write_multiple_names(
                 &unpack.value,
                 &unpack.names,
                 &unpack.name_spans,
                 unpack.binding,
                 incoming,
-            );
+            )?;
+            return Ok(self.retain_unpacked_place_bindings(unpack, incoming));
         };
         if !self.tuple_carrier(&unpack.value) {
             return Err(unavailable("tuple unpacking needs checked aggregate dependency facts"));
@@ -654,6 +655,47 @@ impl Builder<'_> {
             }
         }
         Ok(incoming)
+    }
+
+    /// Reserve component loan origins on the existing CFG. A split of an assignment into both owned replacements
+    /// and new loans still needs checked per-slot evaluation, so it leaves the prospective graph incomplete.
+    fn retain_unpacked_place_bindings(&mut self, unpack: &TupleUnpackStmt, mut incoming: Vec<usize>) -> Vec<usize> {
+        let candidates = self.place_binding_candidates;
+        if candidates.is_empty() || !unpack.name_spans.iter().any(|span| candidates.contains(span)) {
+            return incoming;
+        }
+        let source = if let &[node] = incoming.as_slice()
+            && unpack.name_spans.iter().all(|span| candidates.contains(span))
+            && let Event::Access { place, through, .. } = &self.graph.nodes[node].event
+        {
+            Some((node, place.clone(), *through))
+        } else {
+            None
+        };
+        for (index, (name, &span)) in unpack.names.iter().zip(&unpack.name_spans).enumerate() {
+            if !candidates.contains(&span) {
+                continue;
+            }
+            let Some(destination) = self.checker.type_info.resolved_write_identity(span, name).cloned() else {
+                continue;
+            };
+            let slot = source.as_ref().map(|(_, place, parent)| {
+                let mut place = place.clone();
+                place.projection.push(Projection::TupleSlot(index));
+                incoming = self.event(std::mem::take(&mut incoming), Event::Nothing, span);
+                (incoming[0], place, *parent)
+            });
+            self.graph
+                .place_bindings
+                .push(super::super::place_bindings::Binding::tuple_slot(
+                    destination,
+                    span,
+                    unpack.binding,
+                    slot,
+                    source.as_ref().map(|(node, ..)| *node),
+                ));
+        }
+        incoming
     }
 
     /// Whether a call's checked result is a tuple, so the payload carrying its view is one of its elements.

@@ -23,6 +23,7 @@ pub(in crate::typechecker) mod loop_items;
 pub(in crate::typechecker) mod mutation;
 pub(super) mod native;
 mod native_lifetimes;
+pub(super) mod place_bindings;
 pub(super) mod projection;
 mod report;
 mod source;
@@ -37,7 +38,7 @@ pub(super) use source::{CallableSource, Unavailable};
 use super::{TypeCheckInfo, TypeChecker};
 use crate::ast::{AssignmentStmt, BindingKind, Expr, Span, Spanned, Statement, Type};
 use crate::diagnostics::CompileError;
-use crate::symbols::{ResolvedType, TypeInfo};
+use crate::symbols::ResolvedType;
 
 /// One body-owned source analysis. Unsupported projection and malformed internal facts remain distinct from a
 /// completed analysis with user-program conflicts; none of these variants alone enables executable lowering.
@@ -237,7 +238,12 @@ impl TypeChecker {
 
     /// Capture explicit input flow while the checked lexical frame and body-owned expression facts are active.
     /// Statement output owns the result; it is never rediscovered by lowering or published as a valid empty graph.
-    pub(super) fn record_explicit_input_flow(&mut self, callable: CallableSource<'_>, span: Span) {
+    pub(super) fn record_explicit_input_flow(
+        &mut self,
+        callable: CallableSource<'_>,
+        span: Span,
+        warnings: &mut Vec<CompileError>,
+    ) {
         let Some(identity) = self.current_body_identity().cloned() else {
             return;
         };
@@ -274,16 +280,16 @@ impl TypeChecker {
         let may_take_loop_items = self.loop_item_bodies.remove(&identity);
         let may_conflict_through_borrows = self.native_borrow_bodies.remove(&identity);
         let retains_lazy_result = may_retain_lazy_result && body_retains_lazy_result(callable.body(), &self.type_info);
-        // Existing explicit bodies already need complete flow. Ordinary bodies are scanned only when expression
-        // checking observed a generator or authenticated lazy iterator member in that body, or when statement
-        // checking observed a replacement inside a direct borrowed list loop.
-        if !requires_explicit_flow
-            && !may_replace_borrowed_iteration
-            && !may_classify_dictionary_lookup
-            && !may_take_loop_items
-            && !retains_lazy_result
-            && !may_conflict_through_borrows
-        {
+        // These are the existing executable and conflict profiles. A body with only place declarations supplies
+        // prospective loans and produces no executable ownership inputs.
+        let needs_input_flow = requires_explicit_flow
+            || may_replace_borrowed_iteration
+            || may_classify_dictionary_lookup
+            || may_take_loop_items
+            || retains_lazy_result
+            || may_conflict_through_borrows;
+        let place_bindings = place_bindings::candidates(warnings);
+        if !needs_input_flow && place_bindings.is_empty() {
             self.drop_ordinary_input_calls(&identity);
             return;
         }
@@ -295,8 +301,10 @@ impl TypeChecker {
             && !may_classify_dictionary_lookup
             && !may_take_loop_items
             && !retains_lazy_result;
-        self.retain_input_copy_values(&identity, span);
-        if body.is_some() {
+        if needs_input_flow {
+            self.retain_input_copy_values(&identity, span);
+        }
+        if needs_input_flow && body.is_some() {
             native::retain_native_input_calls(&mut self.type_info.protocols, &self.type_info.rust, &identity, body);
         }
         self.native_borrow_pass = borrow_conflicts_only;
@@ -306,33 +314,48 @@ impl TypeChecker {
             span,
             &identity,
             may_replace_borrowed_iteration || may_take_loop_items,
+            &place_bindings,
         );
         self.native_borrow_pass = false;
+        if !needs_input_flow {
+            place_bindings::settle(warnings, span, graph, &view_errors, &self.type_info);
+            self.drop_ordinary_input_calls(&identity);
+            return;
+        }
         let view_refused = !view_errors.is_empty();
         self.errors.extend(view_errors);
-        let output = self.settled_input_flow(graph, view_refused, borrow_conflicts_only, span);
+        let mut output = self.settled_input_flow(graph, view_refused, borrow_conflicts_only, span);
+        if !place_bindings.is_empty() {
+            place_bindings::settle_input(warnings, span, &mut output, &self.type_info);
+        }
+        // A conflict-only profile does not make an otherwise ordinary body require executable admission.
+        if ((may_replace_borrowed_iteration || may_take_loop_items || borrow_conflicts_only) && !requires_declared_flow)
+            || (may_classify_dictionary_lookup
+                && !requires_explicit_flow
+                && !may_replace_borrowed_iteration
+                && !retains_lazy_result)
+        {
+            self.drop_ordinary_input_calls(&identity);
+            return;
+        }
+        self.publish_input_flow(callable, span, identity, output, view_refused);
+    }
+
+    /// Publish the existing executable input proof and report its own admission diagnostics.
+    fn publish_input_flow(
+        &mut self,
+        callable: CallableSource<'_>,
+        span: Span,
+        identity: CanonicalSymbolId,
+        output: InputFlow,
+        view_refused: bool,
+    ) {
         let has_source_conflicts =
             matches!(&output, InputFlow::Checked { analysis, .. } if !analysis.conflicts.is_empty());
         self.type_info
             .protocols
             .explicit_input_flow
             .insert(identity.clone(), output);
-        // Iteration-only activation reports graph conflicts but does not turn an unrelated unsupported construct or
-        // an otherwise ordinary body into an explicit-input admission requirement.
-        if (may_replace_borrowed_iteration || may_take_loop_items || borrow_conflicts_only) && !requires_declared_flow {
-            self.type_info.protocols.explicit_input_flow.remove(&identity);
-            self.drop_ordinary_input_calls(&identity);
-            return;
-        }
-        if may_classify_dictionary_lookup
-            && !requires_explicit_flow
-            && !may_replace_borrowed_iteration
-            && !retains_lazy_result
-        {
-            self.type_info.protocols.explicit_input_flow.remove(&identity);
-            self.drop_ordinary_input_calls(&identity);
-            return;
-        }
         // A validated conflict already produced its operation-owned diagnostic. The executable-body gate must still
         // reject that graph if lowering asks for it, but repeating the rejection here exposes an internal proof
         // consequence as a second source error.
@@ -443,58 +466,6 @@ impl TypeChecker {
                 _ => {}
             }
             self.errors.push(error);
-        }
-    }
-
-    /// Warn when a new local copies a place that a place binding borrows, without changing runtime behavior or
-    /// inferring a repair clone.
-    ///
-    /// An annotation does not opt out. Calls, constructed values, computed properties and explicit clone results are
-    /// not storage places; reassignment is handled before this new-binding hook.
-    pub(super) fn warn_place_binding_migration(&mut self, assignment: &AssignmentStmt) {
-        if assignment.binding == BindingKind::Reassign || !self.migration_place(&assignment.value) {
-            return;
-        }
-        let borrow = if assignment.binding == BindingKind::Mutable {
-            "with write-through replacement"
-        } else {
-            "read-only"
-        };
-        self.warnings.push(CompileError::warning(
-            format!("Local '{}' copies a place that a place binding borrows {borrow}", assignment.name),
-            assignment.value.span,
-        ).with_stable_code("INCAN-T0125")
-            .with_primary_label(format!("this place is copied into '{}'", assignment.name))
-            .with_note("This declaration receives an independent value; a type annotation does not request a copy")
-            .with_hint("Use an explicit clone for an independent snapshot, or preserve the source through the borrow's last use"));
-    }
-
-    /// Admit only existing storage roots and known projections, excluding property calls and temporary owners.
-    fn migration_place(&self, value: &Spanned<Expr>) -> bool {
-        match &value.node {
-            Expr::Ident(name) => self.lookup_variable_info_in_scope_chain(name).is_some(),
-            Expr::Paren(inner) => self.migration_place(inner),
-            Expr::Field(base, field) if self.migration_place(base) => {
-                if self
-                    .type_info
-                    .resolved_identity(value.span)
-                    .is_some_and(|identity| identity.kind == incan_semantics_core::SemanticSourceTargetKind::Field)
-                {
-                    return true;
-                }
-                let name = match self.type_info.expr_type(base.span) {
-                    Some(ResolvedType::Named(name) | ResolvedType::Generic(name, _)) => name,
-                    _ => return false,
-                };
-                match self.lookup_type_info(name) {
-                    Some(TypeInfo::Model(model)) => model.fields.contains_key(field),
-                    Some(TypeInfo::Class(class)) => class.fields.contains_key(field),
-                    _ => false,
-                }
-            }
-            Expr::Index(base, _) if self.migration_place(base) => matches!(self.type_info.expr_type(base.span),
-                Some(ResolvedType::Generic(name, _)) if name == "List" || name == "Dict"),
-            _ => false,
         }
     }
 

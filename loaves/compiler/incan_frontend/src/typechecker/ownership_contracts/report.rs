@@ -475,7 +475,7 @@ fn captured_shared_field_origin(
 
 /// Find one reachable dependent access that witnesses a conflicting loan's liveness. Traversal is restricted to
 /// live paths and terminates across loop back-edges; reborrow accesses also keep their ancestors live.
-fn dependent_use(graph: &Graph, analysis: &Analysis, conflict: usize, loan: LoanId) -> Option<DependentUse> {
+pub(super) fn dependent_use(graph: &Graph, analysis: &Analysis, conflict: usize, loan: LoanId) -> Option<DependentUse> {
     let mut pending: VecDeque<_> = graph.nodes[conflict].successors.iter().copied().collect();
     let mut visited = BTreeSet::new();
     while let Some(index) = pending.pop_front() {
@@ -504,7 +504,7 @@ fn dependent_use(graph: &Graph, analysis: &Analysis, conflict: usize, loan: Loan
 }
 
 /// One later access and the exact retained loan through which it reads.
-struct DependentUse {
-    span: Span,
+pub(super) struct DependentUse {
+    pub(super) span: Span,
     loan: LoanId,
 }

@@ -467,6 +467,8 @@ impl<'a> Reader<'a> {
             taking_moves: BTreeMap::new(),
             dictionary_lookups: BTreeMap::new(),
             local_loans: self.ordered_map(Self::identity, |reader| Ok(LoanId(reader.number()?)))?,
+            place_bindings: Vec::new(),
+            place_binding_read_only_indices: BTreeMap::new(),
             dependent_locals: self.ordered_map(Self::identity, Self::loan_ids)?,
             dependent_values: self.span_set()?,
             owned_locals: self.ordered_map(Self::identity, Self::owned_initialization)?,

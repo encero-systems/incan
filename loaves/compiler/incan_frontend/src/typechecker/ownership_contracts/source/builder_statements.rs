@@ -98,6 +98,16 @@ impl Builder<'_> {
         if mode.is_some_and(|mode| mode.mode == OwnershipMode::Owned) {
             self.retain_owned_initializer(assignment, &root, source.as_ref(), &incoming)?;
         }
+        if self.place_binding_candidates.contains(&assignment.value.span) {
+            let binding = super::super::place_bindings::Binding::new(
+                &self.graph,
+                assignment,
+                root.clone(),
+                source.as_ref().map(|path| (&path.place, path.through)),
+                &incoming,
+            );
+            self.graph.place_bindings.push(binding);
+        }
         if mode.is_some()
             || source.is_some_and(|source| source.through.is_some() || self.constrained.contains(&source.place.root))
         {

@@ -239,7 +239,6 @@ struct MutParamBody {
 
 #[derive(Debug, Clone)]
 struct InferredParameterFields {
-    warning_start: usize,
     child_start: usize,
     output_start: usize,
     locals: Vec<InferredParameterField>,

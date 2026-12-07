@@ -732,13 +732,15 @@ pub(super) const RESULT_SOURCE_INVALID: DiagnosticCatalogEntry = DiagnosticCatal
 
 pub(super) const PLACE_BINDING_MIGRATION: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
     code: "INCAN-T0125",
-    title: "Local binding copies a place that a place binding borrows",
+    title: "Place borrowing can change this local declaration",
     severity: "warning",
     phase: "typecheck",
-    summary: "This local receives an independent value from a place that a read-only or writable place binding borrows.",
-    explanation: "Under place bindings, bare and let declarations from a place borrow it read-only and mut declarations borrow it with write-through replacement. This declaration receives an independent value, and the warning does not change runtime behavior. Type annotations do not request copies; an explicit clone states an independent value.",
+    summary: "Borrowing the source can change which accesses are allowed or where a write is observed.",
+    explanation: "Under place bindings, bare and let declarations borrow a place read-only and mut declarations borrow it with write-through replacement. This warning names a read-only source, an observable write, or an overlapping access while the loan is live. When the source graph is incomplete, the checker keeps the general migration warning.",
     examples: &["mut title: str = page.title", "let saved = page.title"],
-    common_causes: &["Creating a local from an existing local, parameter, stored field or collection element."],
+    common_causes: &[
+        "Requesting writable access to a read-only place, reading a source after writing through its alias, or accessing the source while it is still borrowed.",
+    ],
     fixes: &[
         "Use an explicit clone for an independent snapshot, or preserve the source through the borrow's last use.",
     ],
