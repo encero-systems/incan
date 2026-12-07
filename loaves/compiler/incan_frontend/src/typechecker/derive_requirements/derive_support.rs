@@ -6,6 +6,8 @@ use super::{
     collection_type_id, derives, is_relation_derive, magic_methods, needs_total_comparison, numerics,
     payload_defaults_equality, surface_types,
 };
+use crate::typechecker::derive_contract::standard_comparison_signature;
+use incan_lang::lang::magic_methods::ComparisonDunderId;
 
 impl TypeChecker {
     // ========================================================================
@@ -313,14 +315,14 @@ impl TypeChecker {
         let own = match info {
             TypeInfo::Model(model) => self
                 .automatic_nominal_derive(name, &model.derives, &model.traits, derive, false)
-                .map(|derived| derived || Self::dunder_provides(&model.methods, derive)),
+                .map(|derived| derived || Self::dunder_provides(name, &model.type_params, &model.methods, derive)),
             TypeInfo::Class(class) => {
                 let opaque_debug = self.class_omits_automatic_debug(name, class);
                 self.automatic_nominal_derive(name, &class.derives, &class.traits, derive, opaque_debug)
-                    .map(|derived| derived || Self::dunder_provides(&class.methods, derive))
+                    .map(|derived| derived || Self::dunder_provides(name, &class.type_params, &class.methods, derive))
             }
             TypeInfo::Enum(en) => {
-                if Self::enum_supports_equality(en, derive) {
+                if Self::enum_supports_equality(name, en, derive) {
                     Some(true)
                 } else {
                     self.automatic_nominal_derive(name, &en.derives, &en.traits, derive, false)
@@ -329,12 +331,13 @@ impl TypeChecker {
             TypeInfo::Newtype(newtype) if newtype.is_rusttype => None,
             TypeInfo::Newtype(newtype) => self
                 .newtype_derive(name, newtype, derive, visiting)
-                .map(|derived| derived || Self::dunder_provides(&newtype.methods, derive)),
+                .map(|derived| derived || Self::dunder_provides(name, &newtype.type_params, &newtype.methods, derive)),
             TypeInfo::Builtin | TypeInfo::TypeAlias => None,
         };
         match own {
             Some(true) => self.all_derive_support(args, derive, assumed, visiting),
             Some(false) => DeriveSupport::Missing(ty.clone()),
+            None if self.operator_only_comparison(ty, derive).is_some() => DeriveSupport::Missing(ty.clone()),
             None => DeriveSupport::Unknown,
         }
     }
@@ -369,24 +372,44 @@ impl TypeChecker {
         }
     }
 
-    /// Whether a type's own dunder gives it `derive` in the generated program: `__eq__` is emitted as its
-    /// `PartialEq` implementation.
-    pub(super) fn dunder_provides(methods: &HashMap<String, MethodInfo>, derive: DeriveId) -> bool {
-        derive == DeriveId::PartialEq && methods.contains_key(magic_methods::as_str(MagicMethodId::Eq))
+    /// Whether the authored equality method can supply the native `PartialEq` slot.
+    fn dunder_provides(
+        owner: &str,
+        type_params: &[String],
+        methods: &HashMap<String, MethodInfo>,
+        derive: DeriveId,
+    ) -> bool {
+        derive == DeriveId::PartialEq
+            && methods
+                .get(magic_methods::comparison_as_str(ComparisonDunderId::Eq))
+                .is_some_and(|method| {
+                    standard_comparison_signature(method, method.owner.as_deref().unwrap_or(owner), type_params)
+                })
     }
 
     /// Decide enum equality conformance from the automatic payload shapes and the authored partial equality hook.
     ///
     /// An authored hook fills the equality slot. It does not change whether the payload shape qualifies for total
     /// equality. An authored hook independently gives an enum partial equality, regardless of its payload shape.
-    fn enum_supports_equality(info: &EnumInfo, derive: DeriveId) -> bool {
-        matches!(derive, DeriveId::Eq | DeriveId::PartialEq)
-            && (Self::dunder_provides(&info.methods, derive)
-                || info
-                    .variant_fields
-                    .values()
-                    .flatten()
-                    .all(|payload| payload_defaults_equality(payload, derive)))
+    fn enum_supports_equality(owner: &str, info: &EnumInfo, derive: DeriveId) -> bool {
+        if !matches!(derive, DeriveId::Eq | DeriveId::PartialEq) {
+            return false;
+        }
+        let authored = info
+            .methods
+            .get(magic_methods::comparison_as_str(ComparisonDunderId::Eq));
+        if authored.is_some_and(|method| !standard_comparison_signature(method, owner, &info.type_params)) {
+            return false;
+        }
+        (authored.is_some() && derive == DeriveId::PartialEq) || Self::enum_payloads_support_equality(info, derive)
+    }
+
+    /// Structural enum equality requires each payload to carry the requested equality capability.
+    fn enum_payloads_support_equality(info: &EnumInfo, derive: DeriveId) -> bool {
+        info.variant_fields
+            .values()
+            .flatten()
+            .all(|payload| payload_defaults_equality(payload, derive))
     }
 
     /// Return the structural derives lowering adds to an enum automatically.
@@ -402,7 +425,7 @@ impl TypeChecker {
         automatic.extend(
             [DeriveId::PartialEq, DeriveId::Eq]
                 .into_iter()
-                .filter(|derive| Self::enum_supports_equality(info, *derive)),
+                .filter(|derive| Self::enum_payloads_support_equality(info, *derive)),
         );
         automatic
     }

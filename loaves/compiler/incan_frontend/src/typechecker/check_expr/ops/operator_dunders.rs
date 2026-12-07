@@ -331,15 +331,18 @@ impl TypeChecker {
         let dunder = self
             .is_user_operator_receiver(&holder)
             .then(|| binary_operator_dunder(dunder_op))
-            .flatten();
-        self.errors.push(errors::operator_not_provided(
+            .flatten()
+            .filter(|_| self.operator_only_comparison(&holder, derive).is_none());
+        let error = errors::operator_not_provided(
             &self.diagnostic_type(&ty),
             &self.diagnostic_type(&holder),
             &op.to_string(),
             derives::as_str(providing_derive),
             dunder,
             span,
-        ));
+        );
+        self.errors
+            .push(self.explain_operator_only_comparison(error, &holder, derive));
         true
     }
 

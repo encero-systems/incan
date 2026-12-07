@@ -630,7 +630,7 @@ impl TypeChecker {
                         argument_span,
                     )
                 };
-                errors.push(error);
+                errors.push(self.explain_comparison_bound(error, argument, &bound.name));
             }
         }
         errors

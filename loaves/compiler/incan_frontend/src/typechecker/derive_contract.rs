@@ -28,12 +28,13 @@ use super::TypeChecker;
 use super::collect::decorators::{decorators_named, positional_derive_names};
 use super::derive_requirements::DeriveSupport;
 use crate::ast::{Decorator, MethodDecl, Receiver, Span, Spanned};
+use crate::diagnostics::CompileError;
 use crate::diagnostics::errors::{self, DerivedMember};
 use crate::symbols::{MethodInfo, ResolvedType, TypeInfo};
 use incan_lang::lang::decorators::DecoratorId;
 use incan_lang::lang::derives::{self, DeriveId};
 use incan_lang::lang::keywords::{self, KeywordId};
-use incan_lang::lang::magic_methods::{self, MagicMethodId};
+use incan_lang::lang::magic_methods::{self, ComparisonDunderId, MagicMethodId};
 
 /// The declaration kinds a derive is written on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,43 +88,22 @@ struct WrittenDerive {
     span: Span,
 }
 
-/// Each dunder that defines behavior a derive also provides, with those derives (#1872).
-const DUNDER_DERIVE_CONFLICTS: &[(&str, &[DeriveId])] = &[
-    ("__str__", &[DeriveId::Display]),
-    ("__eq__", &[DeriveId::Eq, DeriveId::PartialEq]),
-    ("__ne__", &[DeriveId::Eq, DeriveId::PartialEq]),
-    ("__lt__", &[DeriveId::Ord, DeriveId::PartialOrd]),
-    ("__le__", &[DeriveId::Ord, DeriveId::PartialOrd]),
-    ("__gt__", &[DeriveId::Ord, DeriveId::PartialOrd]),
-    ("__ge__", &[DeriveId::Ord, DeriveId::PartialOrd]),
-];
-
-/// The signature a dunder must have: its parameter count after `self` and its return type.
-struct DunderSignature {
-    /// Whether the dunder takes one `other: Self` parameter (a comparison) or none (`__str__`).
-    takes_other: bool,
-    /// The return type the operator or builtin reads: `bool` for a comparison, `str` for `__str__`.
-    returns: ResolvedType,
-    /// The signature as diagnostics spell it after the dunder's name.
-    display: &'static str,
+/// Return the partial comparison capability for the operator slot named by this dunder.
+pub(super) fn comparison_slot_derive(dunder: ComparisonDunderId) -> DeriveId {
+    match dunder {
+        ComparisonDunderId::Eq | ComparisonDunderId::Ne => DeriveId::PartialEq,
+        ComparisonDunderId::Lt | ComparisonDunderId::Le | ComparisonDunderId::Gt | ComparisonDunderId::Ge => {
+            DeriveId::PartialOrd
+        }
+    }
 }
 
-/// Return the signature the operator or builtin that calls `dunder` calls it with, when it is one the checker holds
-/// to a signature.
-fn dunder_signature(dunder: &str) -> Option<DunderSignature> {
-    match dunder {
-        "__eq__" | "__ne__" | "__lt__" | "__le__" | "__gt__" | "__ge__" => Some(DunderSignature {
-            takes_other: true,
-            returns: ResolvedType::Bool,
-            display: "(self, other: Self) -> bool",
-        }),
-        "__str__" => Some(DunderSignature {
-            takes_other: false,
-            returns: ResolvedType::Str,
-            display: "(self) -> str",
-        }),
-        _ => None,
+/// Return the behavior a derive and a custom dunder cannot both supply (#1872).
+fn conflicting_derive(dunder: &str) -> Option<DeriveId> {
+    if dunder == magic_methods::as_str(MagicMethodId::Str) {
+        return Some(DeriveId::Display);
     }
+    magic_methods::comparison_from_str(dunder).map(comparison_slot_derive)
 }
 
 impl TypeChecker {
@@ -164,6 +144,116 @@ impl TypeChecker {
         self.refuse_dunders_beside_their_derives(kind, name, &written, methods);
     }
 
+    /// Find a comparison method relevant to `derive` whose declared signature only supplies an operator.
+    /// The caller decides whether the capability is missing, since another method or derive may supply it.
+    pub(super) fn operator_only_comparison(
+        &self,
+        ty: &ResolvedType,
+        derive: DeriveId,
+    ) -> Option<(&'static str, &MethodInfo)> {
+        let ordering = matches!(derive, DeriveId::Ord | DeriveId::PartialOrd);
+        if !ordering && !matches!(derive, DeriveId::Eq | DeriveId::PartialEq) {
+            return None;
+        }
+        let (ResolvedType::Named(owner) | ResolvedType::Generic(owner, _)) = ty else {
+            return None;
+        };
+        let (methods, type_params) = match self.lookup_semantic_type_info(owner)? {
+            TypeInfo::Model(model) => (&model.methods, &model.type_params),
+            TypeInfo::Class(class) => (&class.methods, &class.type_params),
+            TypeInfo::Enum(en) => (&en.methods, &en.type_params),
+            TypeInfo::Newtype(newtype) if !newtype.is_rusttype => (&newtype.methods, &newtype.type_params),
+            TypeInfo::Newtype(_) | TypeInfo::Builtin | TypeInfo::TypeAlias => return None,
+        };
+        magic_methods::COMPARISON_DUNDERS.iter().find_map(|dunder| {
+            if comparison_slot_derive(dunder.id) == DeriveId::PartialOrd && !ordering {
+                return None;
+            }
+            let method = methods.get(dunder.canonical)?;
+            let declaring_owner = method.owner.as_deref().unwrap_or(owner);
+            (!standard_comparison_signature(method, declaring_owner, type_params)).then_some((dunder.canonical, method))
+        })
+    }
+
+    /// Explain why the failed trait operation cannot use an operator-only method, retaining the caller's diagnostic.
+    pub(super) fn explain_operator_only_comparison(
+        &self,
+        error: CompileError,
+        holder: &ResolvedType,
+        derive: DeriveId,
+    ) -> CompileError {
+        self.add_operator_comparison_context(error, holder, derive, None)
+    }
+
+    /// Reject a built-in consumer whose required trait cannot be supplied by an operator-only method.
+    /// Other types keep the consumer's existing checks.
+    pub(super) fn refuse_operator_only_comparison(
+        &mut self,
+        ty: &ResolvedType,
+        derive: DeriveId,
+        operation: &str,
+        span: Span,
+    ) {
+        let DeriveSupport::Missing(holder) = self.derive_support(ty, derive) else {
+            return;
+        };
+        if self.operator_only_comparison(&holder, derive).is_none() {
+            return;
+        }
+        let error = CompileError::type_error(
+            format!(
+                "`{operation}` requires `{}` to provide `{}`",
+                self.diagnostic_type(ty),
+                derives::as_str(derive)
+            ),
+            span,
+        );
+        self.errors
+            .push(self.explain_operator_only_comparison(error, &holder, derive));
+    }
+
+    /// Add the declared operator signature and the remedy for the source context that needs a comparison trait.
+    pub(super) fn add_operator_comparison_context(
+        &self,
+        error: CompileError,
+        holder: &ResolvedType,
+        derive: DeriveId,
+        hint: Option<&str>,
+    ) -> CompileError {
+        let Some((dunder, method)) = self.operator_only_comparison(holder, derive) else {
+            return error;
+        };
+        error
+            .with_note(format!(
+                "`{}` declares `{}`, which cannot supply `{}`",
+                self.diagnostic_type(holder),
+                self.method_sig_string_named(dunder, method),
+                derives::as_str(derive),
+            ))
+            .with_hint(hint.map(str::to_owned).unwrap_or_else(|| format!(
+                "Use a type that provides `{}`, or move the custom operation to a named method and supply `{dunder}(self, other: Self) -> bool`",
+                derives::as_str(derive),
+            )))
+    }
+
+    /// Add comparison signature context when a generic argument fails a standard comparison bound.
+    pub(super) fn explain_comparison_bound(
+        &self,
+        error: CompileError,
+        argument: &ResolvedType,
+        bound: &str,
+    ) -> CompileError {
+        let Some(derive @ (DeriveId::Eq | DeriveId::PartialEq | DeriveId::Ord | DeriveId::PartialOrd)) =
+            self.builtin_derive_bound(bound)
+        else {
+            return error;
+        };
+        match self.derive_support(argument, derive) {
+            DeriveSupport::Missing(holder) => self.explain_operator_only_comparison(error, &holder, derive),
+            DeriveSupport::Supported | DeriveSupport::Unknown => error,
+        }
+    }
+
     /// Refuse each dunder the type defines beside a derive that provides the same behavior (#1872).
     ///
     /// A written derive counts together with what it implies, so `__eq__` beside `@derive(Ord)` is refused; a builtin
@@ -187,16 +277,13 @@ impl TypeChecker {
             .collect::<Vec<_>>();
         for method in methods {
             let dunder = method.node.name.as_str();
-            let Some((_, conflicting)) = DUNDER_DERIVE_CONFLICTS
-                .iter()
-                .find(|(candidate, _)| *candidate == dunder)
-            else {
+            let Some(conflicting) = conflicting_derive(dunder) else {
                 continue;
             };
             let provider = providers.iter().find(|(_, id)| {
                 std::iter::once(*id)
                     .chain(derives::implied_derives(*id).iter().copied())
-                    .any(|provided| conflicting.contains(&provided))
+                    .any(|provided| provided == conflicting)
             });
             if let Some((spelling, _)) = provider {
                 self.errors.push(errors::dunder_conflicts_with_derive(
@@ -329,19 +416,21 @@ impl TypeChecker {
                 continue;
             }
             let mut holder = None;
+            let mut failed_requirement = None;
             let mut missing = Vec::new();
             for required in &required {
                 if let DeriveSupport::Missing(lacking) =
                     self.derive_support_assuming_type_params(&member.ty, *required, type_params)
                 {
                     holder.get_or_insert(lacking);
+                    failed_requirement.get_or_insert(*required);
                     missing.push(derives::as_str(*required));
                 }
             }
-            let Some(holder) = holder else {
+            let (Some(holder), Some(requirement)) = (holder, failed_requirement) else {
                 continue;
             };
-            self.errors.push(errors::derive_member_lacks_derive(
+            let error = errors::derive_member_lacks_derive(
                 derive.spelling.as_str(),
                 kind.keyword(),
                 name,
@@ -350,7 +439,9 @@ impl TypeChecker {
                 &self.diagnostic_type(&holder),
                 &missing,
                 member.span,
-            ));
+            );
+            self.errors
+                .push(self.explain_operator_only_comparison(error, &holder, requirement));
         }
     }
 
@@ -381,22 +472,19 @@ impl TypeChecker {
         ) {
             return;
         }
-        self.errors.push(errors::derive_requires_derive(
+        let error = errors::derive_requires_derive(
             partial_ord.spelling.as_str(),
             derives::as_str(DeriveId::PartialEq),
             kind.keyword(),
             name,
             partial_ord.span,
-        ));
+        );
+        self.errors
+            .push(self.explain_operator_only_comparison(error, &owner, DeriveId::PartialEq));
     }
 
-    /// Refuse a comparison dunder or `__str__` whose declaration does not have the signature its operator or builtin
-    /// calls it with.
-    ///
-    /// The generated program implements `==` through `__eq__` as `eq(&self, other: &Self)` and the display of
-    /// `str(value)` through `__str__(&self)`, and the other comparison operators call their dunder with one operand of
-    /// the same type, so each takes a `self` receiver, `other: Self` for a comparison, and returns `bool` or `str`.
-    /// `other` may be written as `Self` or as the declared type with its own type parameters.
+    /// Validate the shape used by operator and display calls. A nominal's standard comparison slots additionally
+    /// require the operand to be the declaring type and the result to be `bool`.
     fn refuse_mismatched_dunder_signatures(
         &mut self,
         name: &str,
@@ -411,12 +499,14 @@ impl TypeChecker {
             TypeInfo::Newtype(newtype) => (&newtype.methods, &newtype.method_overloads),
             TypeInfo::Builtin | TypeInfo::TypeAlias => return,
         };
+        let owner = ResolvedType::Named(name.to_owned());
         let mut seen: HashMap<&str, usize> = HashMap::new();
         for method in methods {
             let dunder = method.node.name.as_str();
-            let Some(signature) = dunder_signature(dunder) else {
+            let comparison = magic_methods::comparison_from_str(dunder);
+            if comparison.is_none() && dunder != magic_methods::as_str(MagicMethodId::Str) {
                 continue;
-            };
+            }
             let index = seen.entry(dunder).or_default();
             let checked = method_overloads
                 .get(dunder)
@@ -426,33 +516,40 @@ impl TypeChecker {
             let Some(checked) = checked else {
                 continue;
             };
-            if !Self::dunder_matches_signature(checked, &signature, name, type_params) {
-                self.errors.push(errors::dunder_signature_mismatch(
-                    name,
-                    dunder,
-                    signature.display,
-                    method.span,
-                ));
+            let expected = if let Some(comparison) = comparison {
+                let derive = comparison_slot_derive(comparison);
+                if self.comparison_is_derived(&owner, derive)
+                    && !standard_comparison_signature(checked, name, type_params)
+                {
+                    let error =
+                        errors::dunder_signature_mismatch(name, dunder, "(self, other: Self) -> bool", method.span);
+                    self.errors.push(error.with_note(format!(
+                        "Declared as `{}`",
+                        self.method_sig_string_named(dunder, checked),
+                    )));
+                    continue;
+                }
+                (checked.receiver != Some(Receiver::Immutable) || checked.params.len() != 1)
+                    .then_some("(self, other: Operand) -> Output")
+            } else {
+                (checked.receiver != Some(Receiver::Immutable)
+                    || !checked.params.is_empty()
+                    || checked.return_type != ResolvedType::Str)
+                    .then_some("(self) -> str")
+            };
+            if let Some(expected) = expected {
+                self.errors
+                    .push(errors::dunder_signature_mismatch(name, dunder, expected, method.span));
             }
         }
     }
+}
 
-    /// Whether a checked dunder has the signature its operator or builtin calls it with.
-    fn dunder_matches_signature(
-        checked: &MethodInfo,
-        signature: &DunderSignature,
-        owner: &str,
-        type_params: &[String],
-    ) -> bool {
-        if checked.receiver != Some(Receiver::Immutable) || checked.return_type != signature.returns {
-            return false;
-        }
-        match (signature.takes_other, checked.params.as_slice()) {
-            (false, []) => true,
-            (true, [other]) => is_owner_type(&other.ty, owner, type_params),
-            _ => false,
-        }
-    }
+/// Whether a checked comparison dunder has the shared receiver, owner operand and boolean result of a standard slot.
+pub(super) fn standard_comparison_signature(checked: &MethodInfo, owner: &str, type_params: &[String]) -> bool {
+    checked.receiver == Some(Receiver::Immutable)
+        && checked.return_type == ResolvedType::Bool
+        && matches!(checked.params.as_slice(), [other] if is_owner_type(&other.ty, owner, type_params))
 }
 
 /// Whether `ty` is the declaring type itself: `Self`, or the declared name with its own type parameters in order.

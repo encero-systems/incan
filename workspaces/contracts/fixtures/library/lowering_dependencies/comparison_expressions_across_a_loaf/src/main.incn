@@ -1,0 +1,14 @@
+# behavior: A query library's comparison dunders produce the provider's expression type in a separate consumer (#1371)
+# expect-stdout:
+#   status == paid
+#   net_amount > 100.0
+
+from pub::query import Expression, col
+
+
+def main() -> None:
+    """Build and print two query expressions using comparisons."""
+    paid: Expression = col("status") == "paid"
+    large: Expression = col("net_amount") > 100.0
+    println(paid.text)
+    println(large.text)

@@ -4,7 +4,7 @@ use super::{
     CallArg, CallableParam, CompileError, ParamKind, ResolvedType, Span, Spanned, TraitId, Type, TypeArgumentOrigin,
     TypeChecker, builtin_traits, callables, derives, errors, is_hash_key_bound, substitute_resolved_type,
 };
-use crate::typechecker::hash_key_inference::{inferred_operator, operator_requirement_refusal};
+use crate::typechecker::hash_key_inference::{comparison_requirement, inferred_operator, operator_requirement_refusal};
 
 impl TypeChecker {
     /// Project a generic `CallableN` bound into the contextual function type used to check a callback argument.
@@ -466,6 +466,11 @@ impl TypeChecker {
                                 operator,
                                 call_span,
                             );
+                            let error = if let Some(derive) = comparison_requirement(operator) {
+                                self.explain_comparison_bound(error, actual_ty, derives::as_str(derive))
+                            } else {
+                                error
+                            };
                             self.errors.push(error);
                             continue;
                         }
@@ -482,7 +487,8 @@ impl TypeChecker {
                                     call_span,
                                 )
                             });
-                        self.errors.push(error);
+                        self.errors
+                            .push(self.explain_comparison_bound(error, actual_ty, &bound.name));
                     }
                 }
                 continue;
@@ -502,7 +508,7 @@ impl TypeChecker {
                                 call_span,
                             )
                         });
-                    self.errors.push(error);
+                    self.errors.push(self.explain_comparison_bound(error, actual_ty, bound));
                 }
             }
         }

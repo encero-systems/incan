@@ -1,0 +1,17 @@
+# behavior: A non-boolean comparison is refused once when used as an if or while condition (#1371)
+# cli-commands:
+#   check src/main.incn
+#   check src/loop.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   Comparison method `__eq__` returns `Expression` where a condition requires `bool`
+#   Use a comparison that returns bool
+# expect-stderr-once:
+#   type error:
+
+from column import Column
+
+
+def main() -> None:
+    if Column(name="status") == "paid":
+        pass

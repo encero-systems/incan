@@ -1,0 +1,9 @@
+pub model Expression:
+    pub text: str
+
+
+pub model Column:
+    pub name: str
+
+    def __eq__(self, other: Self) -> Expression:
+        return Expression(text=f"{self.name} == {other.name}")
