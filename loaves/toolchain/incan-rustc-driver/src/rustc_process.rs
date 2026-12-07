@@ -94,7 +94,6 @@ impl RustcHandoff {
             .plan_record_products
             .as_ref()
             .map(|products| products.root.join(crate::adapter::PREDECESSOR_LOCATOR));
-        let _captured = crate::spans::captured_source_scope(self.captured_sources, self.captured_texts)?;
         crate::adapter::compile(
             self.plan,
             &self.crate_name,
@@ -112,6 +111,8 @@ impl RustcHandoff {
             self.plan_record_report.as_deref(),
             compact,
             previous_link.as_deref(),
+            self.captured_sources,
+            self.captured_texts,
         )
         .map_err(|error| error.to_string())?;
         drop(native);

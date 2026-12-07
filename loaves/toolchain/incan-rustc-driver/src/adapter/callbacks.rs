@@ -1,24 +1,24 @@
 //! The rustc driver callbacks that declare planned items and verify the compilation.
 
+use super::rustc_queries::active_plan;
 use super::{
-    Arc, Callbacks, FAILURE, FileName, Input, Plan, PlanError, SYNTHETIC_SOURCE_NAME, Sources, TyCtxt,
+    Arc, Callbacks, FAILURE, FileName, Input, Plan, PlanError, PlanReader, SYNTHETIC_SOURCE_NAME, Sources, TyCtxt,
     add_source_backed_declarations, ast, callees, completed_codegen, declarations, has_opaque_return_abi,
     install_active_plan, instantiate_generic_externals, interface, mir_built, native_alias_type, native_bridge_items,
     native_function_signature, native_roots, native_static_items, native_type_or_refuse, refuse, replace_active_plan,
     verify_library_argument_profiles, verify_library_enum, verify_library_layouts, verify_planned_clone_bounds,
 };
 
-impl Callbacks {
-    /// Replace the session's plan with one refined against native metadata; MIR building reads the replacement.
-    pub(super) fn replace_plan(&mut self, tcx: TyCtxt<'_>, plan: Plan) {
-        self.plan = Arc::new(plan);
-        let reader = Arc::new(self.reader.with_plan(Arc::clone(&self.plan)));
-        if let Err(error) = replace_active_plan(&self.reader, Arc::clone(&reader)) {
-            tcx.dcx().fatal(error.to_string());
-        }
-        self.reader = reader;
+/// Replace the session's plan with one refined against native metadata; MIR building reads the replacement.
+fn replace_plan(tcx: TyCtxt<'_>, active: &mut Arc<PlanReader>, plan: Plan) {
+    let reader = Arc::new(active.with_plan(Arc::new(plan)));
+    if let Err(error) = replace_active_plan(active, Arc::clone(&reader)) {
+        tcx.dcx().fatal(error.to_string());
     }
+    *active = reader;
+}
 
+impl Callbacks {
     /// Declare checked callables before their program entries, retaining typed function-span failures across fatal
     /// errors. A program groups callables into fixed modules by stable compiler definition identity: rustc forms
     /// codegen units per module without repartitioning unrelated definitions as files or declaration counts change.
@@ -27,9 +27,10 @@ impl Callbacks {
         compiler: &interface::Compiler,
         krate: &mut ast::Crate,
         sources: &Sources<'_>,
+        plan: &PlanReader,
     ) {
         let mut grouped: std::collections::BTreeMap<usize, Vec<Box<ast::Item>>> = std::collections::BTreeMap::new();
-        for function in &self.plan.functions {
+        for function in &plan.functions {
             let span = match sources.span(&function.span) {
                 Ok(span) => span,
                 Err(error) => {
@@ -40,11 +41,11 @@ impl Callbacks {
                     compiler.sess.dcx().fatal(message);
                 }
             };
-            let mut item = match declarations::function(&self.plan, function, span) {
+            let mut item = match declarations::function(plan, function, span) {
                 Ok(item) => item,
                 Err(error) => compiler.sess.dcx().fatal(error.to_string()),
             };
-            if let Some(input) = self.reader.function_input(&function.name) {
+            if let Some(input) = plan.function_input(&function.name) {
                 item.attrs.push(tracked_input_attribute(
                     &compiler.sess.psess.attr_id_generator,
                     input,
@@ -57,9 +58,9 @@ impl Callbacks {
                     function,
                     span,
                 ));
-                item.tokens = Some(crate::native_attributes::function_tokens(&self.plan, function, span));
+                item.tokens = Some(crate::native_attributes::function_tokens(plan, function, span));
             }
-            if self.plan.tests.contains(&function.name) {
+            if plan.tests.contains(&function.name) {
                 item.attrs.push(crate::test_unit::attribute(
                     &compiler.sess.psess.attr_id_generator,
                     span,
@@ -67,7 +68,7 @@ impl Callbacks {
             }
             if self.partition {
                 grouped
-                    .entry(self.reader.function_partition(&function.name))
+                    .entry(plan.function_partition(&function.name))
                     .or_default()
                     .push(item);
             } else {
@@ -79,25 +80,30 @@ impl Callbacks {
                 .items
                 .extend(declarations::partition_module(partition, items, krate.spans.inner_span));
         }
-        if !self.plan.programs.is_empty() {
-            krate.items.push(
-                match crate::program_entries::dispatcher(&self.plan, krate.spans.inner_span) {
+        if !plan.programs.is_empty() {
+            krate
+                .items
+                .push(match crate::program_entries::dispatcher(plan, krate.spans.inner_span) {
                     Ok(item) => item,
                     Err(error) => compiler.sess.dcx().fatal(error.to_string()),
-                },
-            );
+                });
         }
     }
 
     /// Declare compiler-owned bridges before publishing the library's public root names.
-    pub(super) fn declare_bridges_and_exports(&self, compiler: &interface::Compiler, krate: &mut ast::Crate) {
-        match native_bridge_items(&self.plan, krate.spans.inner_span) {
+    pub(super) fn declare_bridges_and_exports(
+        &self,
+        compiler: &interface::Compiler,
+        krate: &mut ast::Crate,
+        plan: &Plan,
+    ) {
+        match native_bridge_items(plan, krate.spans.inner_span) {
             Ok(items) => krate.items.extend(items),
             Err(error) => compiler.sess.dcx().fatal(error.to_string()),
         }
         // A library unit re-exports its public names at the crate root (see `library_exports`).
         match crate::library_exports::items(
-            &self.plan,
+            plan,
             &self.library_facades,
             &compiler.sess.psess.attr_id_generator,
             krate.spans.inner_span,
@@ -113,12 +119,13 @@ impl Callbacks {
         compiler: &interface::Compiler,
         krate: &mut ast::Crate,
         sources: &Sources<'_>,
+        plan: &Plan,
     ) {
-        match native_static_items(&self.plan, sources) {
+        match native_static_items(plan, sources) {
             Ok(items) => krate.items.extend(items),
             Err(error) => compiler.sess.dcx().fatal(error.to_string()),
         }
-        let mut roots = native_roots(&self.plan);
+        let mut roots = native_roots(plan);
         roots.extend(crate::native_crates::declaration_roots(krate));
         // A root re-export names its item's own crate, declared here as a callee's crate is (see `library_exports`).
         roots.extend(
@@ -154,8 +161,11 @@ impl rustc_driver::Callbacks for Callbacks {
             rustc_session::EarlyDiagCtxt::new(config.opts.error_format)
                 .early_fatal("Incan requires a serial native front end (-Z threads above 1 is unsupported)");
         }
-        let reader = Arc::clone(&self.reader);
+        let reader = self.reader.take();
         config.psess_created = Some(Box::new(move |session| {
+            let Some(reader) = reader else {
+                session.dcx().fatal("native session has no unclaimed plan reader");
+            };
             if let Err(error) = install_active_plan(reader) {
                 session.dcx().fatal(error.to_string());
             }
@@ -174,9 +184,7 @@ impl rustc_driver::Callbacks for Callbacks {
         }
         self.timing.configure(config);
         crate::cross_target::configure(config);
-        if self.development {
-            completed_codegen::install(config, self.completed_objects.take());
-        }
+        completed_codegen::install(config, self.completed_objects.take(), self.development);
         config.input = Input::Str {
             name: FileName::Custom(SYNTHETIC_SOURCE_NAME.to_owned()),
             input: String::new(),
@@ -198,22 +206,23 @@ impl rustc_driver::Callbacks for Callbacks {
     ) -> rustc_driver::Compilation {
         self.timing.mark("rustc_session");
         let sources = Sources::new(compiler.sess.source_map());
+        let plan = active_plan().unwrap_or_else(|error| compiler.sess.dcx().fatal(error.to_string()));
 
         // ---- Declared unstable features ----
-        for feature in &self.features {
+        for feature in std::mem::take(&mut self.features) {
             krate.attrs.push(ast::attr::mk_attr_nested_word(
                 &compiler.sess.psess.attr_id_generator,
                 ast::AttrStyle::Inner,
                 ast::Safety::Default,
                 rustc_span::sym::feature,
-                rustc_span::Symbol::intern(feature),
+                rustc_span::Symbol::intern(&feature),
                 krate.spans.inner_span,
             ));
         }
 
         // ---- Source-backed native declarations ----
         if let Err(error) =
-            add_source_backed_declarations(&self.plan, &sources, &compiler.sess.psess.attr_id_generator, krate)
+            add_source_backed_declarations(&plan, &sources, &compiler.sess.psess.attr_id_generator, krate)
         {
             compiler.sess.dcx().fatal(error.to_string());
         }
@@ -221,7 +230,7 @@ impl rustc_driver::Callbacks for Callbacks {
             let ast::ItemKind::TyAlias(alias) = &item.kind else {
                 continue;
             };
-            if let Some(input) = self.reader.alias_input(alias.ident.name.as_str()) {
+            if let Some(input) = plan.alias_input(alias.ident.name.as_str()) {
                 item.attrs.push(tracked_input_attribute(
                     &compiler.sess.psess.attr_id_generator,
                     input,
@@ -231,13 +240,15 @@ impl rustc_driver::Callbacks for Callbacks {
         }
 
         // ---- Callable declarations and canonical entries ----
-        self.declare_callables(compiler, krate, &sources);
+        self.declare_callables(compiler, krate, &sources, &plan);
 
         // ---- Compiler-owned bridges and public library names ----
-        self.declare_bridges_and_exports(compiler, krate);
+        self.declare_bridges_and_exports(compiler, krate, &plan);
 
         // ---- Computed storage and exact native crate roots ----
-        self.declare_storage_and_externs(compiler, krate, &sources);
+        self.declare_storage_and_externs(compiler, krate, &sources, &plan);
+        drop(std::mem::take(&mut self.library_facades));
+        drop(std::mem::take(&mut self.shared));
         self.timing.mark("incan_declarations");
         rustc_driver::Compilation::Continue
     }
@@ -246,34 +257,35 @@ impl rustc_driver::Callbacks for Callbacks {
     fn after_expansion(&mut self, _compiler: &interface::Compiler, tcx: TyCtxt<'_>) -> rustc_driver::Compilation {
         self.timing.mark("rustc_expansion");
         crate::native_crates::bind_extern_crates(tcx);
-        if let Err(error) = verify_library_argument_profiles(tcx, &self.plan) {
+        let mut plan = active_plan().unwrap_or_else(|error| tcx.dcx().fatal(error.to_string()));
+        if let Err(error) = verify_library_argument_profiles(tcx, &plan) {
             refuse(tcx, error);
         }
-        match instantiate_generic_externals(tcx, &self.plan) {
-            Ok(Some(plan)) => self.replace_plan(tcx, plan),
+        match instantiate_generic_externals(tcx, &plan) {
+            Ok(Some(refined)) => replace_plan(tcx, &mut plan, refined),
             Ok(None) => {}
             Err(error) => refuse(tcx, error),
         }
-        match verify_library_layouts(tcx, &self.plan) {
-            Ok(Some(plan)) => self.replace_plan(tcx, plan),
+        match verify_library_layouts(tcx, &plan) {
+            Ok(Some(refined)) => replace_plan(tcx, &mut plan, refined),
             Ok(None) => {}
             Err(error) => refuse(tcx, error),
         }
-        for value in self.plan.enums.iter().filter(|value| !value.library_item.is_empty()) {
+        for value in plan.enums.iter().filter(|value| !value.library_item.is_empty()) {
             if let Err(error) = verify_library_enum(tcx, value) {
                 refuse(tcx, error);
             }
         }
-        if let Err(error) = crate::cloneable_closures::verify_captures(tcx, &self.plan) {
+        if let Err(error) = crate::cloneable_closures::verify_captures(tcx, &plan) {
             refuse(tcx, error);
         }
-        if let Err(error) = crate::statics::verify_method_results(tcx, &self.plan) {
+        if let Err(error) = crate::statics::verify_method_results(tcx, &plan) {
             refuse(tcx, error);
         }
-        if let Err(error) = verify_planned_clone_bounds(tcx, &self.plan) {
+        if let Err(error) = verify_planned_clone_bounds(tcx, &plan) {
             refuse(tcx, error);
         }
-        for external in &self.plan.externals {
+        for external in &plan.externals {
             let def = match callees::planned_external(tcx, external) {
                 Ok(def) => def,
                 Err(error) => refuse(tcx, error),
@@ -338,7 +350,8 @@ impl rustc_driver::Callbacks for Callbacks {
     /// Snapshot dynamic library generations after analysis, before codegen and linking can publish an executable.
     fn after_analysis(&mut self, _compiler: &interface::Compiler, tcx: TyCtxt<'_>) -> rustc_driver::Compilation {
         self.timing.mark("rustc_analysis");
-        if let Err(error) = crate::native_plan_report::write(&self.plan, tcx) {
+        let plan = active_plan().unwrap_or_else(|error| tcx.dcx().fatal(error.to_string()));
+        if let Err(error) = crate::native_plan_report::write(&plan, tcx) {
             tcx.dcx().fatal(error);
         }
         if self.development {
