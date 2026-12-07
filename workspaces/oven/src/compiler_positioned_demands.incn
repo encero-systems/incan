@@ -1,7 +1,7 @@
 """Rebind a carried scalar lowering demand to a newly published frame of the same checked body."""
 
-from pub::incan_platform.store import Snapshot, Transaction, get
-from pub::incan_platform.error_text import store_result
+from pub::incan_platform.store import Snapshot, Transaction
+from compiler_plan_reads import PlanReads
 from pub::internal_models import ProducerRank, ProducerStage
 from pub::internal_models.records import ReadReceipt, ReadScope, ReadWitness, RecordKey, RecordRequest, encode_record_key
 from compiler_body_keys import body_key
@@ -12,7 +12,7 @@ from compiler_prepared_records import PreparedBodyRecordSource, prepared_product
 
 pub def refresh_positioned_demand(
     mut prepared: Transaction, mut source: PreparedBodyRecordSource, scope: ReadScope, graph: Snapshot,
-    plan: RecordKey, plan_digest: str,
+    plan: RecordKey, plan_digest: str, plan_reads: PlanReads,
 ) -> Result[None, str]:
     """Keep the plan's immutable demand, changing only the receipt when its same-key Body IR frame moved."""
     body = match source.positioned_body(plan.identity):
@@ -22,13 +22,13 @@ pub def refresh_positioned_demand(
     written = encode_record_key(demand)?
     if source.holds(written):
         return Ok(None)
-    selected_plan, plan_receipt = match evaluation_authority(graph, plan, LOWERING_PROFILE)?:
+    selected_plan, plan_receipt = match evaluation_authority(graph, plan, LOWERING_PROFILE, plan_reads)?:
         Some(value) => value
         None => return Err("positioned scalar lost its selected plan")
     if selected_plan.value_digest != plan_digest:
         return Err("positioned scalar differs from its admitted plan digest")
     expected = lowering_demand_digest(plan_receipt, demand)?
-    selected, prior = match evaluation_authority(graph, demand, LOWERING_PROFILE)?:
+    selected, prior = match evaluation_authority(graph, demand, LOWERING_PROFILE, plan_reads)?:
         Some(value) => value
         None => return Err("positioned scalar lost its selected lowering demand")
     if selected.value_digest != expected or selected.namespace != selected_plan.namespace:
@@ -42,7 +42,7 @@ pub def refresh_positioned_demand(
     receipt = source.receipt(scope, demand, requests, prior.preparation.rank_certificate)?
     if not frame_moved(prior, receipt, frame)?:
         return Ok(None)
-    value = match store_result(get(graph, written))?:
+    value = match plan_reads.value(graph, written, "positioned-lowering-demand")?:
         Some(bytes) => bytes
         None => return Err("positioned demand lost its selected bytes")
     _ = prepare_evaluation(

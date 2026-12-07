@@ -194,7 +194,10 @@ def verify_profile(
     # Debug linkage embeds the Bakery path. Clear that store before the cold build and use the same path again.
     remove_resident_scratch(Path(binary), store)?
 
-    _, cold_output = run_edit(binary, source, store, profile)?
+    cold_proof, cold_output = run_edit(binary, source, store, profile)?
+    if verify_reads:
+        require_plan_read_set(warm_proof)?
+        require_plan_read_set(cold_proof)?
     cold_after = selected_products(store)?
     stop_example_engine(binary, store)?
     assert warm_output == printed and cold_output == printed, f"{profile}: warm={warm_output}, cold={cold_output}"
@@ -242,6 +245,34 @@ def require_carried_demand_read(proof: JsonValue) -> Result[None, str]:
             found += proof_count(frame, "reads")?
     assert found == 1, f"main lowering demand read {found} times"
     return Ok(None)
+
+
+def require_plan_read_set(proof: JsonValue) -> Result[None, str]:
+    """Every selected Plan or demand payload must be physically read once."""
+    mut demands: set[str] = set()
+    for demand in required_items(proof, "graph_demands")?:
+        mut key = required_text(demand, "key")?
+        if required_text(demand, "role")? == "witness":
+            key = "\t".join(key.split("\t")[2:])
+        if plan_payload(key):
+            demands.add(key)
+    mut reads: set[str] = set()
+    for frame in required_items(proof, "store_reads")?:
+        key = required_text(frame, "key")?
+        if plan_payload(key):
+            assert key not in reads and proof_count(frame, "reads")? == 1, f"repeated Plan read: {key}"
+            reads.add(key)
+    if demands != reads:
+        missing = ", ".join(sorted([key for key in demands if key not in reads]))
+        excess = ", ".join(sorted([key for key in reads if key not in demands]))
+        return Err(f"Plan payload reads differ from demand (missing {missing}, excess {excess})")
+    return Ok(None)
+
+
+def plan_payload(key: str) -> bool:
+    """Identify an opaque Plan payload by the canonical six-part record key."""
+    parts = key.split("\t")
+    return len(parts) == 6 and parts[0] in ["lowering-demand", "plan-function", "plan-module"]
 
 
 def run_edit(binary: str, source: Path, store: Path, profile: str) -> Result[tuple[JsonValue, str], str]:

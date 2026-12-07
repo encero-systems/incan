@@ -27,6 +27,7 @@ from compiler_snapshot import StagedSnapshot, stage_selected_snapshot
 from compiler_worker import activate_record
 from compiler_reader_frontier import ReaderDisposition, ReaderFrontier, evaluate_reader
 from compiler_parameter_labels import parameter_label_edit
+from compiler_plan_reads import PlanReads
 from compiler_plan_values import select_plan_inventory_except
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
@@ -340,7 +341,8 @@ def evaluate(store: Path, view: str, toolchain: Toolchain, pending: BuildOwner, 
 
 
 pub def ranked_build_pages(store: Path, inputs: Borrowed[RankedBuildInputs], toolchain: Toolchain, unit: UnitDescription, key: Key,
-    retained: list[SelectedBodyPage]) -> Result[RankedBuildProducts, str]:
+    retained: list[SelectedBodyPage], plan_reads: PlanReads,
+) -> Result[RankedBuildProducts, str]:
     """Run only the source-changed certified frontier. Equal settled values retain the old Body IR frame."""
     if len(inputs.invalid) == 0:
         return Ok(RankedBuildProducts())
@@ -413,13 +415,13 @@ pub def ranked_build_pages(store: Path, inputs: Borrowed[RankedBuildInputs], too
         owner = owners[identity]
         if owner.label_edit and not owner.refused and len(owner.settled) > 0:
             label_inputs.append(owner.signature_input)
-    return settle_readers(inputs, toolchain, unit, key, retained, result, readers, label_inputs)
+    return settle_readers(inputs, toolchain, unit, key, retained, result, readers, label_inputs, plan_reads)
 
 
 def settle_readers(
     inputs: Borrowed[RankedBuildInputs], toolchain: Toolchain, unit: UnitDescription, key: Key,
     retained: list[SelectedBodyPage], initial: list[SelectedBodyRecord], work: ReaderFrontier,
-    label_inputs: list[RecordKey],
+    label_inputs: list[RecordKey], plan_reads: PlanReads,
 ) -> Result[RankedBuildProducts, str]:
     """Supply only demanded summaries from admitted namespaces and carry fresh products to native publication."""
     graph = inputs.graph
@@ -464,6 +466,8 @@ def settle_readers(
             + "\t" + reader.declaration_digest + "\t" + products.declaration_digest + "\t" + str(readers.remaining()), clock)
         refreshed.extend(encode_body_inventory([current])?)
     if len(keyed_readers) > 0:
-        inventory = select_plan_inventory_except(graph, origin, [], keyed_readers=Some(keyed_readers))?
-        refreshed.extend(inventory.pages)
+        inventory = select_plan_inventory_except(
+            graph, origin, [], keyed_readers=Some(keyed_readers), plan_reads=plan_reads,
+        )?
+        refreshed.extend(inventory)
     return Ok(RankedBuildProducts(pages=refreshed, methods=methods))

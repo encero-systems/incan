@@ -57,7 +57,7 @@ from compiler_plan_modules import (
     stage_plan_modules,
 )
 from compiler_plan_reads import PlanReads
-from compiler_plan_values import AdmittedPlanModule, RetainedPlanInputs
+from compiler_plan_values import AdmittedPlanModule
 from compiler_body_demand_settlement import stage_scalar_lowering
 from compiler_body_fallbacks import fallback_lowering_event, retained_namespace_event
 from compiler_body_projection import (
@@ -184,7 +184,6 @@ pub def prepare_compiled_bodies(
     changed_sources: list[RecordKey] = [],
     captured_positions: Dict[str, bytes] = {},
     admission_report: Option[Path] = None,
-    retained_plans: RetainedPlanInputs = RetainedPlanInputs(),
     plan_reads: PlanReads = PlanReads(),
     cutoff: EditCutoff = EditCutoff(),
     compiler: str = "",
@@ -263,7 +262,6 @@ pub def prepare_compiled_bodies(
         plan_modules,
         covered,
         admission_report,
-        retained_plans,
         plan_reads,
         cutoff,
         authenticated.scopes,
@@ -556,7 +554,6 @@ def prepare_optional_lowering_records(
     plan_modules: list[AdmittedPlanModule] = [],
     covered: CoveredBodyOwners = CoveredBodyOwners(),
     admission_report: Option[Path] = None,
-    retained_plans: RetainedPlanInputs = RetainedPlanInputs(),
     plan_reads: PlanReads = PlanReads(),
     cutoff: EditCutoff = EditCutoff(),
     scopes: Borrowed[ExecutableScopeInputs],
@@ -624,7 +621,6 @@ def prepare_optional_lowering_records(
             outputs.namespaces,
             plan_modules,
             [module for module in covered.module_owners.keys()],
-            retained_plans,
             plan_reads,
             cutoff,
             admissions, refusals,
@@ -1018,7 +1014,6 @@ def prepare_lowering_records(
     namespaces: list[CompiledNamespaceValue] = [],
     admitted: list[AdmittedPlanModule] = [],
     covered_modules: list[str] = [],
-    retained_plans: RetainedPlanInputs = RetainedPlanInputs(),
     plan_reads: PlanReads = PlanReads(),
     cutoff: EditCutoff = EditCutoff(),
     admissions: Borrowed[PlanModuleAdmissions], refusals: Option[PlanRefusalReport] = None,
@@ -1041,7 +1036,7 @@ def prepare_lowering_records(
         bodies[value.symbol] = value
     scalar = stage_scalar_lowering(
         prepared, source, orders, scope, selected, cutoff, unit, origin, events, bodies, rechecked, fallbacks,
-        namespaces, retained_plans, plan_reads,
+        namespaces, plan_reads,
     )?
     mut plan_keys = scalar.keys
     mut interface_namespace = scalar.namespace
@@ -1057,7 +1052,7 @@ def prepare_lowering_records(
         body = body_value(bodies, fallbacks, event_identity)?
         key = body_key("plan-function", origin, body.identity, "entry", event.key)
         product = event.product
-        check_reused_output(selected, event, key, product)?
+        check_reused_output(selected, event, key, product, plan_reads)?
         # The current entry producer admits one synchronous unit function named `main`.
         supplier = body_key("plan-function", origin, body.identity, "body:main", event.demand)
         request = prepared_product_request(supplier)
@@ -1082,7 +1077,7 @@ def prepare_lowering_records(
                     position = orders.selected_order(graph, body.module, origin, module.namespace, module.certificate)?
                 break
             if written not in witnessed:
-                prior = match reusable_evaluation(graph, supplier, LOWERING_PROFILE)?:
+                prior = match reusable_evaluation(graph, supplier, LOWERING_PROFILE, plan_reads=plan_reads)?:
                     Some(value) => value
                     None => return Err("a carried entry function has no selected evaluation")
                 witnessed[written] = prior.value_digest
@@ -1112,6 +1107,7 @@ def prepare_lowering_records(
         admissions,
         admitted,
         cutoff,
+        plan_reads,
     )?
     if not report.joinpath(INTERFACE_REPORT).is_file():
         require_plan_refusal(report, refusals)?
@@ -1142,6 +1138,7 @@ def check_reused_output(
     event: LoweringEvent,
     key: RecordKey,
     value: bytes,
+    plan_reads: PlanReads,
 ) -> Result[None, str]:
     """A compiler reuse event must reproduce the exact value previously selected from the graph."""
     if event.reused:
@@ -1149,7 +1146,10 @@ def check_reused_output(
             Some(value) => value
             None => return Err("a reused lowering record has no selected graph snapshot")
 
-        if store_result(get(prior, encode_record_key(key)?))? != Some(value):
+        frame = match plan_reads.frame(prior, encode_record_key(key)?, "reused-entry")?:
+            Some(found) => found
+            None => return Err("a reused lowering record differs from its selected graph authority")
+        if frame.len() != len(value) or not frame.0.as_bytes().starts_with(value):
             return Err("a reused lowering record differs from its selected graph authority")
     return Ok(None)
 
