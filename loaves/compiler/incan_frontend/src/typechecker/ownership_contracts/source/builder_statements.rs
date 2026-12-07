@@ -1,5 +1,6 @@
 //! Source graph builder assignments, compound assignments, loops and statements.
 
+use super::super::local_sources::ElementBorrowSource;
 use super::{
     Access, AssignmentStmt, BindingKind, Builder, CanonicalSymbolId, CompoundAssignmentStmt, Condition, Event, Expr,
     FieldAssignmentStmt, ForStmt, IndexAssignmentStmt, Loan, LoanId, LoanKind, LoopEdges, OwnedInitialization,
@@ -43,6 +44,21 @@ impl Builder<'_> {
             .flatten();
         if mode.is_none()
             && root.declaration_span == assignment.name_span
+            && self
+                .checker
+                .native_local_borrows
+                .get(&root)
+                .is_some_and(|mode| mode.mode == OwnershipMode::Borrowed)
+            && let Some(Ok(element)) = self.checker.type_info.element_borrow_source(&assignment.value)
+        {
+            let (incoming, source) = self.local_borrow_place(&assignment.value, incoming, Some(element))?;
+            let loan = self.call_loan(source, false, false, assignment.value.span);
+            self.root(&root, assignment.name_span)?;
+            self.retain_dependent_local(assignment, &root, vec![loan], "local element reference")?;
+            return Ok(self.event(incoming, Event::Borrow(loan), assignment.value.span));
+        }
+        if mode.is_none()
+            && root.declaration_span == assignment.name_span
             && root.kind == SemanticSourceTargetKind::Local
         {
             let (next, bound) = self.bind_unannotated_local(assignment, &root, incoming)?;
@@ -51,9 +67,15 @@ impl Builder<'_> {
                 return Ok(incoming);
             }
         }
-        let mut source = self.optional_place(&assignment.value)?;
+        let borrowed =
+            mode.is_some_and(|mode| matches!(mode.mode, OwnershipMode::Borrowed | OwnershipMode::BorrowedMut));
+        let source = if borrowed {
+            None
+        } else {
+            self.optional_place(&assignment.value)?
+        };
         if let Some(mode) = mode {
-            let (next, bound) = self.annotated_local(assignment, span, &root, mode, &mut source, incoming)?;
+            let (next, bound) = self.annotated_local(assignment, span, &root, mode, source.as_ref(), incoming)?;
             incoming = next;
             if bound {
                 return Ok(incoming);
@@ -117,7 +139,7 @@ impl Builder<'_> {
         span: Span,
         root: &CanonicalSymbolId,
         mode: &super::super::LocalMode,
-        source: &mut Option<Path>,
+        source: Option<&Path>,
         incoming: Vec<usize>,
     ) -> Result<(Vec<usize>, bool), Unavailable> {
         if root.kind != SemanticSourceTargetKind::Local || mode.owner != self.owner {
@@ -139,16 +161,21 @@ impl Builder<'_> {
             });
         }
         if mode.mode == OwnershipMode::Owned {
-            if let Some(source) = source.as_ref() {
+            if let Some(source) = source {
                 self.constrained.insert(source.place.root.clone());
             }
             return Ok((incoming, false));
         }
-        let source = source.take().ok_or(Unavailable {
-            span: assignment.value.span,
-            reason: "local borrow requires a checked owner place".into(),
-        })?;
-        let incoming = self.evaluate_place(&assignment.value, incoming)?;
+        let element = self
+            .checker
+            .type_info
+            .element_borrow_source(&assignment.value)
+            .transpose()
+            .map_err(|span| Unavailable {
+                span,
+                reason: "local element borrow requires existing storage".into(),
+            })?;
+        let (incoming, source) = self.local_borrow_place(&assignment.value, incoming, element)?;
         let loan = LoanId(self.graph.loans.len());
         self.graph.loans.push(Loan {
             source: source.place.clone(),
@@ -175,6 +202,26 @@ impl Builder<'_> {
             },
         );
         Ok((self.event(incoming, Event::Borrow(loan), assignment.value.span), true))
+    }
+
+    /// Evaluate a local borrow's exact source path, retaining the returned call's loan when it supplies the owner.
+    fn local_borrow_place(
+        &mut self,
+        source: &Spanned<Expr>,
+        incoming: Vec<usize>,
+        element: Option<ElementBorrowSource>,
+    ) -> Result<(Vec<usize>, Path), Unavailable> {
+        if matches!(element, Some(ElementBorrowSource::ReturnedView)) {
+            return self.projected_view_place(source, incoming)?.ok_or(Unavailable {
+                span: source.span,
+                reason: "local element borrow has no checked returned view".into(),
+            });
+        }
+        let place = self.optional_place(source)?.ok_or(Unavailable {
+            span: source.span,
+            reason: "local borrow requires a checked owner place".into(),
+        })?;
+        Ok((self.evaluate_place(source, incoming)?, place))
     }
 
     /// Classify how a fresh unannotated local's initializer is used: a match assignment, or a local initialized from

@@ -71,17 +71,33 @@ pub(crate) fn indexed_reference_operand(
     explicit_place_argument(builder, selected, read.fact, expected, access, span)
 }
 
-/// Reach a checked shared collection element loan without copying its owner or requiring Clone.
-///
-/// 1. Admit a list or dictionary indexing path before evaluating any index.
-/// 2. Borrow each indexed element and project any structural fields through that loan.
+/// Reach a checked shared list or dictionary element loan without copying its owner.
 pub fn shared_element_place(
     builder: &mut Builder,
     source: &SourcePlace,
     span: &SourceSpan,
 ) -> Result<Option<Place>, String> {
-    // 1. Other container reads retain their existing materialization path.
-    if !is_shared_element_path(builder, source)? {
+    shared_indexed_place(builder, source, true, span)
+}
+
+/// Reach list element storage for inferred iteration. A dictionary read supplies an independent iterable value,
+/// which lets the body mutate the dictionary's owner.
+pub(crate) fn shared_iteration_place(
+    builder: &mut Builder,
+    source: &SourcePlace,
+    span: &SourceSpan,
+) -> Result<Option<Place>, String> {
+    shared_indexed_place(builder, source, false, span)
+}
+
+/// Borrow each checked index and follow the stored fields, selecting the complete path before evaluating any key.
+fn shared_indexed_place(
+    builder: &mut Builder,
+    source: &SourcePlace,
+    lend_dictionary_values: bool,
+    span: &SourceSpan,
+) -> Result<Option<Place>, String> {
+    if !is_shared_element_path(builder, source, lend_dictionary_values)? {
         return Ok(None);
     }
     let start = element_start(builder, source)?;
@@ -89,7 +105,7 @@ pub fn shared_element_place(
     if start > 0 {
         place = prefix_place(builder, source, start, span)?;
     }
-    // 2. Evaluate each index once. The runtime owns bounds and missing-key checks.
+    // Evaluate each index once. The runtime owns bounds and missing-key checks.
     for projection in &source.projection[start..] {
         place = match projection {
             PlaceElem::Index(index) if is_collection(&place_type(&builder.locals, &place)) => {
@@ -105,8 +121,12 @@ pub fn shared_element_place(
     Ok(Some(place))
 }
 
-/// Admit only stored elements and structural fields before evaluating an index or key.
-fn is_shared_element_path(builder: &Builder, source: &SourcePlace) -> Result<bool, String> {
+/// Admit stored elements and structural fields under the requested loan before evaluating an index or key.
+fn is_shared_element_path(
+    builder: &Builder,
+    source: &SourcePlace,
+    lend_dictionary_values: bool,
+) -> Result<bool, String> {
     let mut indexed = false;
     for (position, projection) in source.projection.iter().enumerate() {
         match projection {
@@ -114,10 +134,11 @@ fn is_shared_element_path(builder: &Builder, source: &SourcePlace) -> Result<boo
                 let ty = element_prefix_type(builder, source, position)?;
                 let stored = is_list(&ty)
                     || slice_element(&ty).is_some()
-                    || matches!(
-                        ty,
-                        PlanType::Dict(..) | PlanType::DictRef(..) | PlanType::DictMutRef(..)
-                    );
+                    || lend_dictionary_values
+                        && matches!(
+                            ty,
+                            PlanType::Dict(..) | PlanType::DictRef(..) | PlanType::DictMutRef(..)
+                        );
                 if !stored && !is_tuple_type(&ty) {
                     return Ok(false);
                 }

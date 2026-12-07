@@ -4,7 +4,6 @@ use super::{
     AssignmentStmt, BindingKind, CollectionTypeId, DeriveId, DeriveSupport, Expr, ResolvedType, Span, Spanned, Symbol,
     SymbolKind, Type, TypeChecker, VariableInfo, collection_type_id, errors, module_qualified_nominal_name,
 };
-use crate::typechecker::helpers::{is_frozen_bytes, is_frozen_str};
 use incan_lang::lang::types::ownership::OwnershipMode;
 use incan_syntax::diagnostics::CompileError;
 
@@ -132,7 +131,12 @@ impl TypeChecker {
 
         // A local borrow takes a reference to the place rather than copying it, so it is not a place copy.
         let local_borrow = matches!(annotated_ty, Some(ResolvedType::Ref(_) | ResolvedType::RefMut(_)));
-        self.refuse_computed_local_borrow(assign, local_borrow, explicit_mode.as_ref().map(|mode| mode.mode));
+        self.check_local_element_borrow(
+            &assign.value,
+            annotated_ty.as_ref(),
+            explicit_mode.as_ref().map(|mode| mode.mode),
+            &value_ty,
+        );
         let inferred_field = (explicit_mode.is_none()
             && !local_borrow
             && new_local
@@ -179,41 +183,48 @@ impl TypeChecker {
         }
     }
 
-    /// A native or explicit local loan requires stored data at every subscript in its source path.
-    fn refuse_computed_local_borrow(&mut self, assign: &AssignmentStmt, native: bool, access: Option<OwnershipMode>) {
-        if (native || matches!(access, Some(OwnershipMode::Borrowed | OwnershipMode::BorrowedMut)))
-            && let Some(subscript) = self.value_producing_borrow_subscript(&assign.value)
-        {
-            self.errors.push(
-                CompileError::type_error(
-                    "This subscript produces a value. A local borrow needs a stored place".into(),
-                    subscript.span,
-                )
-                .with_stable_code("INCAN-T0123"),
-            );
-        }
-    }
-
-    /// Find a value-producing string index or slice within a local loan's source path.
-    fn value_producing_borrow_subscript<'a>(&self, source: &'a Spanned<Expr>) -> Option<&'a Spanned<Expr>> {
-        let base = match &source.node {
-            Expr::Paren(base) | Expr::Field(base, _) => return self.value_producing_borrow_subscript(base),
-            Expr::Index(base, _) | Expr::Slice(base, _) => base,
-            _ => return None,
+    /// An element loan must reach existing storage of its referent type without a value conversion.
+    fn check_local_element_borrow(
+        &mut self,
+        initializer: &Spanned<Expr>,
+        annotation: Option<&ResolvedType>,
+        access: Option<OwnershipMode>,
+        value: &ResolvedType,
+    ) {
+        let referent = match annotation {
+            Some(ResolvedType::Ref(ty) | ResolvedType::RefMut(ty)) => ty.as_ref(),
+            Some(ty) if matches!(access, Some(OwnershipMode::Borrowed | OwnershipMode::BorrowedMut)) => ty,
+            _ => return,
         };
-        let mut ty = self.type_info.expr_type(base.span)?;
-        while let ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) = ty {
-            ty = inner;
-        }
-        let text = *ty == ResolvedType::Str || is_frozen_str(ty);
-        let sliced_collection = matches!(source.node, Expr::Slice(..))
-            && (*ty == ResolvedType::Bytes
-                || is_frozen_bytes(ty)
-                || matches!(ty, ResolvedType::Generic(name, _) if collection_type_id(name) == Some(CollectionTypeId::List)));
-        if text || sliced_collection {
-            return Some(source);
-        }
-        self.value_producing_borrow_subscript(base)
+        let problem = match self.type_info.local_element_borrow(initializer) {
+            None => return,
+            Some(Err(span)) => (
+                "This expression produces a value. A local element borrow needs a stored place".into(),
+                span,
+            ),
+            Some(Ok(())) => {
+                let stored = match value {
+                    ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) if value != referent => inner.as_ref(),
+                    _ => value,
+                };
+                if self.nested_types_compatible(stored, referent) && self.nested_types_compatible(referent, stored) {
+                    return;
+                }
+                (
+                    format!(
+                        "A local element borrow needs a stored place of type '{}', but this element has type '{}'",
+                        self.diagnostic_type(referent),
+                        self.diagnostic_type(stored)
+                    ),
+                    initializer.span,
+                )
+            }
+        };
+        self.errors.push(
+            CompileError::type_error(problem.0, problem.1)
+                .with_stable_code("INCAN-T0123")
+                .with_hint("Bind the computed value to a local first, then borrow from it. To borrow the element in place, use its stored type"),
+        );
     }
 
     /// Check an assignment to an existing binding, returning whether it was handled.

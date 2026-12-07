@@ -14,6 +14,8 @@ use crate::ast::{
 use crate::typechecker::ownership_contracts::CallableSource;
 use crate::typechecker::type_info::CheckedCallTarget;
 
+mod local_borrows;
+
 impl CheckedInputBody<'_> {
     /// Every stored source read and write must exist with its canonical place, access kind and loan route. The
     /// index below accelerates validation only: it never invents an event or supplies missing lowering authority.
@@ -876,6 +878,9 @@ impl SourceAccesses<'_, '_> {
         if let Expr::Closure(params, body) = &assignment.value.node {
             return self.closure_binding(&root, &assignment.value, params, body);
         }
+        if mode.is_none() && self.local_element_reference(assignment, &root)? {
+            return Ok(());
+        }
         // A new unannotated local whose loan is its initializer call's result aliases a returned view: the call is
         // evaluated, and the binding takes a borrow rather than a value. `?` takes a carried view out of its call.
         if mode.is_none()
@@ -933,7 +938,7 @@ impl SourceAccesses<'_, '_> {
             {
                 return Err("source alias initializer differs from its checked storage");
             }
-            return Ok(());
+            return self.place_evaluation(&assignment.value);
         }
         if mode.is_some_and(|mode| mode.mode == OwnershipMode::Owned)
             && let Some((source, _)) = &source
