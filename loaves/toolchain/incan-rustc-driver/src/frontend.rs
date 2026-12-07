@@ -792,9 +792,11 @@ fn lower_compilation_plan(
                 continuation = Some(preserved);
             }
             UnitAttempt::Ready(ready) => {
+                program.dependencies.retire_runtime_resolver(program.manifest.is_some());
                 checked_program::return_retained_namespaces(program, records);
                 records.settle_namespace_retention();
                 drop(std::mem::take(&mut program.modules));
+                incan_platform::release_free_heap();
                 timing.mark("checked_namespaces_returned");
                 let plan = ready
                     .finish(&tests, linked_static_exports, published_unions)

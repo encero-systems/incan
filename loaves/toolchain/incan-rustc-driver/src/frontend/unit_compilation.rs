@@ -383,14 +383,13 @@ fn library_publication(
     publish_native_unions(&mut manifest, published_unions).map_err(|error| error.to_string())?;
     let directory = output.parent().ok_or("library output has no directory")?.to_path_buf();
     let closure = closure(&manifest);
+    let loaves = std::mem::take(&mut program.dependencies.loaves);
     let mut checker = incan_frontend::typechecker::TypeChecker::new();
-    checker.set_loaves(std::sync::Arc::clone(&program.dependencies.loaves));
+    checker.set_loaves(Arc::clone(&loaves));
     let install = checker.loaf_install_record(&manifest.name, &manifest);
-    program
-        .dependencies
-        .loaves
-        .validate_demands()
-        .map_err(|error| error.to_string())?;
+    drop(checker);
+    loaves.validate_demands().map_err(|error| error.to_string())?;
+    drop(loaves);
     let prepared = prepare_loaf_publication(
         &directory,
         manifest,
