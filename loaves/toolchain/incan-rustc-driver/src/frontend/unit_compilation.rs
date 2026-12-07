@@ -212,21 +212,22 @@ impl CheckedUnit<'_> {
             .transpose()?;
         self.timing.mark("plan_lowered");
         let tests = crate::test_unit::report(&program.tests, &plan.tests)?;
-        if let (Some(products), Some(report)) = (
-            &mut self.dependencies.plan_record_products,
-            &self.dependencies.plan_record_report,
-        ) {
-            let _publication = tracing::trace_span!(
-                target: "incan::invocation", "incan_rustc_driver::publish_plan_records",
-            )
-            .entered();
-            products.compact_notes = incan_lowering::publish_plan_records(
-                &plan,
-                &products.root.to_string_lossy(),
-                &report.to_string_lossy(),
-                &plan_admissions,
-            )?;
-            runtime_records.publish(&products.root)?;
+        if let Some(report) = &self.dependencies.plan_record_report {
+            if let Some(products) = &mut self.dependencies.plan_record_products {
+                let _publication = tracing::trace_span!(
+                    target: "incan::invocation", "incan_rustc_driver::publish_plan_records",
+                )
+                .entered();
+                products.compact_notes = incan_lowering::publish_plan_records(
+                    &plan,
+                    &products.root.to_string_lossy(),
+                    &report.to_string_lossy(),
+                    &plan_admissions,
+                )?;
+                runtime_records.publish(&products.root)?;
+            } else {
+                incan_lowering::publish_whole_plan_record(&plan, report)?;
+            }
         }
         Ok(LoweredUnit {
             plan,
@@ -309,7 +310,10 @@ impl CheckedUnit<'_> {
             kind,
             overflow_checks: self.overflow_checks,
             library_facades,
-            plan_record_report: dependencies.plan_record_report,
+            plan_record_report: dependencies
+                .plan_record_products
+                .as_ref()
+                .and(dependencies.plan_record_report),
             plan_record_products: dependencies.plan_record_products,
             tests: (kind == UnitKind::Test)
                 .then(|| serde_json::to_vec(&tests))

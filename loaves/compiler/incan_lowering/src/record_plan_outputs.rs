@@ -12,8 +12,8 @@ use incan_mir_plan_native::{
     INTERFACE_REPORT, LoweringEvent, NATIVE_DEFINITIONS, NativeInterface, NominalKind, NominalReference, Plan,
     PlanType, REPOSITION_MODULE_PAGE, carrier_position, compact_admission_pin, decode_lowering_event,
     decode_lowering_refusal, decode_plan_function_record, decode_plan_module, encode_admitted_definitions,
-    encode_entry_record, encode_lowering_event, encode_native_interface, encode_record_plan_products, is_carrier_index,
-    place_admitted_event, product_frame_names, verify_entry_record,
+    encode_entry_record, encode_lowering_event, encode_native_interface, encode_record_plan,
+    encode_record_plan_products, is_carrier_index, place_admitted_event, product_frame_names, verify_entry_record,
 };
 use incan_semantics_core::semantic_digest::semantic_digest;
 
@@ -30,6 +30,26 @@ use crate::scalar_store::{
 
 /// The identity a refusal of the whole-unit native interface is reported under.
 const INTERFACE_IDENTITY: &str = "native-interface";
+
+/// Publish the whole-source plan in the native-interface envelope. Only a keyed request has an entry product to bind.
+pub fn publish_whole_plan_record(plan: &Plan, report: &Path) -> Result<(), String> {
+    let report_text = report.to_string_lossy();
+    let encoded = match encode_record_plan(plan) {
+        Ok(encoded) => encoded,
+        Err(refusal) => {
+            report_scalar_refusal(Some(&report_text), INTERFACE_IDENTITY, INTERFACE_IDENTITY, &refusal)?;
+            return Ok(());
+        }
+    };
+    write_native_interface(report, String::new(), encoded)
+}
+
+/// Write the one native-interface envelope shared by whole-source and keyed reports.
+fn write_native_interface(report: &Path, entry: String, plan: Vec<u8>) -> Result<(), String> {
+    let encoded = encode_native_interface(&NativeInterface { entry, plan })?;
+    file_access::write_file(report.join(INTERFACE_REPORT), encoded)?;
+    Ok(())
+}
 
 #[cfg(test)]
 thread_local! {
@@ -122,14 +142,7 @@ pub fn publish_plan_records(
         .and_then(PublicationMember::event)
         .ok_or("plan-function(entry) has no unique witnessed main function")?;
     let key = publish_entry_record(plan, products, report_path, &main, selected)?;
-    let interface = NativeInterface {
-        entry: key,
-        plan: encoded,
-    };
-    file_access::write_file(
-        &report_path.join(INTERFACE_REPORT),
-        &encode_native_interface(&interface)?,
-    )?;
+    write_native_interface(report_path, key, encoded)?;
     Ok(publication.compact)
 }
 
