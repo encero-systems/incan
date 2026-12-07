@@ -132,13 +132,19 @@ fn plan(functions: Vec<Function>, programs: &[&str]) -> Plan {
     plan
 }
 
-/// A product captured before unit-level runtime resolution is replaced by the function the unit compiles.
+/// Finalization replaces the provisional product and assembles the interface in plan order regardless of file order.
 #[test]
 fn fresh_keyed_plan_retains_the_whole_program_function() -> Result<(), String> {
     let request = Request::new("fresh")?;
     let whole = unit_function("main", 1);
-    let unit = plan(vec![whole.clone()], &[]);
+    let other = unit_function("other", 3);
     let key = retain_product(&request, &unit_function("main", 2), false)?;
+    let other_key = retain_product(&request, &other, false)?;
+    let mut functions = vec![whole.clone(), other];
+    if key < other_key {
+        functions.swap(0, 1);
+    }
+    let unit = plan(functions, &[]);
     publish_plan_records(&unit, &request.products, &request.report, &request.admissions)?;
     assert_eq!(request.interface_plan()?, unit);
     let reported = decode_lowering_event(&file_access::read_file(&request.report(&format!("{key}.event")))?)?;
