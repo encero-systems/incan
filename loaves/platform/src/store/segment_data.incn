@@ -1,0 +1,93 @@
+"""Write the canonical bytes of a prepared segment without collecting its payloads again."""
+
+from rust::std::cell import RefCell
+from rust::std::fs import File
+from rust::std::io import BufWriter, Write as ByteWriter
+from rust::std::rc import Rc
+from rust::std::vec import Vec
+from std.primitives.hash import Sha256Hasher, sha256
+from std.primitives.hex import hexlify
+
+const SEGMENT_BUFFER_BYTES: usize = 1048576
+
+
+pub model Write:
+    """One immutable staged value or tombstone and its precondition, shared until its publication finishes."""
+
+    pub key: str
+    pub kind: int
+    pub value: bytes
+    pub expect: int
+
+
+pub model SegmentFrame:
+    """A frame header and, for a value frame, the staged write that owns its payload."""
+
+    pub prefix: bytes
+    pub payload: Option[Rc[Write]]
+
+
+pub model SegmentData:
+    """The directory and ordered frames of one segment, with the byte length declared by its directory."""
+
+    pub directory: bytes
+    pub frames: list[SegmentFrame]
+    pub length: int
+
+    pub def write_file(self, file: File) -> Result[str, str]:
+        """
+        1. Write the directory and frames in format order through a bounded host buffer.
+        2. Flush the file buffer before returning the content name.
+        """
+        # 1. Keep only the current frame and the buffered writes in addition to the staged writes.
+        output = Rc.new(RefCell.new(BufWriter.with_capacity(SEGMENT_BUFFER_BYTES, file)))
+        mut writer = SegmentWriter(file=Some(output.clone()), digest=sha256.new(), hash_bytes=true)
+        self.write_to(writer)?
+
+        # 2. A buffered write failure must be returned before the caller can install the segment.
+        mut buffered = output.borrow_mut()
+        buffered.flush().map_err((error) => str(error))?
+        return Ok(writer.content_name())
+
+    pub def materialize(self, hash_bytes: bool) -> Result[tuple[bytes, str], str]:
+        """Return one owned image for memory placement or export, with its content name if requested."""
+        mut writer = SegmentWriter(digest=sha256.new(), hash_bytes=hash_bytes)
+        writer.image.reserve_exact(self.length)
+        self.write_to(writer)?
+        name = writer.content_name()
+        return Ok((writer.image, name))
+
+    def write_to(self, mut writer: SegmentWriter) -> Result[None, str]:
+        """Visit the directory and each frame exactly once in their canonical byte order."""
+        writer.append(self.directory)?
+        for frame in self.frames:
+            writer.append(frame.prefix)?
+            if let Some(payload) = frame.payload:
+                writer.append(payload.as_ref().value)?
+        return Ok(None)
+
+
+class SegmentWriter:
+    """Write one segment to a buffered file or an owned image while accumulating its digest."""
+
+    pub file: Option[Rc[RefCell[BufWriter[File]]]] = None
+    pub image: list[u8] = []
+    pub digest: Sha256Hasher
+    pub hash_bytes: bool
+
+    pub def append(mut self, data: bytes) -> Result[None, str]:
+        """Write one part before passing its bytes to the incremental hasher."""
+        match self.file:
+            Some(file) =>
+                mut output = file.borrow_mut()
+                output.write_all(data).map_err((error) => str(error))?
+            None => Vec.extend_from_slice(self.image, data.as_slice())
+        if self.hash_bytes:
+            self.digest.update(data)
+        return Ok(None)
+
+    pub def content_name(mut self) -> str:
+        """Finish the requested digest after all segment parts were written."""
+        if self.hash_bytes:
+            return hexlify(self.digest.finalize_bytes())
+        return ""
