@@ -360,6 +360,8 @@ impl CheckedUnit<'_> {
             checked_program::return_retained_namespaces(program, &dependencies.graph_body_records);
         }
         dependencies.graph_body_records.settle_namespace_retention();
+        drop(std::mem::take(&mut dependencies.graph_body_records));
+        drop(dependencies.namespace_pages.take());
         drop(std::mem::take(&mut program.modules));
         incan_platform_clock::release_free_heap();
         dependencies.rustc_args.extend(crate::foreign::clove_link_arguments(
