@@ -36,11 +36,19 @@ pub fn executable_owner_scopes(module: &mut BodyIrModule) -> impl Iterator<Item 
         )
 }
 
-/// Collect exact shared scope handles and their first-use slots without changing the checked module.
+/// Collect first-use scope slots and give checked owners the same immutable maps that their namespace publishes.
+/// Equal maps reach the resident cache through one allocation, with unchanged bindings and wire order.
 pub fn executable_scope_directory(module: &mut BodyIrModule) -> (Vec<SharedIdentities>, Vec<usize>) {
     let mut directory = ScopeDirectory::default();
     let slots = executable_owner_scopes(module)
-        .map(|scope| directory.add(Arc::clone(scope)))
+        .map(|scope| {
+            let slot = directory.add(Arc::clone(scope));
+            let shared = &directory.maps[slot];
+            if !Arc::ptr_eq(scope, shared) {
+                *scope = Arc::clone(shared);
+            }
+            slot
+        })
         .collect();
     (directory.maps, slots)
 }
