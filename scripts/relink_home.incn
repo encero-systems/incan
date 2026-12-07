@@ -39,7 +39,7 @@ pub def stopped_before_commit(reason: str, candidate: Path) -> str:
     keeps its Oven and compiler; the next relink removes the candidate and builds it again.
     """
     stopped = f"relink stopped before its commit, and the home is unchanged: {reason}\n"
-    kept = f"Its candidate stays in {candidate.0} until the next relink removes it; relink the home again to finish."
+    kept = f"Its candidate stays in {candidate.0} until the next relink removes it."
     return stopped + kept
 
 

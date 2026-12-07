@@ -25,6 +25,14 @@ const GENERATION: str = "registry-release-supply"
 const REFRESH: str = "registry-pin-refresh"
 
 
+pub def clear_relink_registry_scratch(lane: Path) -> Result[None, str]:
+    """Clear the relink's transient index and publisher work, keeping the lane's authenticated source archives."""
+    scratch = lane.joinpath(GENERATION)
+    if not io_result(scratch.try_exists())? and not scratch.is_symlink():
+        return Ok(None)
+    return io_result(scratch.remove_tree())
+
+
 pub def complete_registry_supply(
     context: NativeContext, helper: Path, target: str, supply: PreparedRegistrySupply,
     staged_index: Option[RegistryIndex] = None,

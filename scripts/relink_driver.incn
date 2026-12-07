@@ -37,7 +37,7 @@ from native_build import (
 from oven_tests import default_jobs, host_memory, shared_memory
 from registry_checksums import prepare_seed_registry, read_registry_supply
 from release_helpers import SEED_GENERATION_SOURCES, command_text, host_target
-from release_registry_supply import complete_registry_supply
+from release_registry_supply import clear_relink_registry_scratch, complete_registry_supply
 from release_residents import ReleaseResidents
 from rust_std_dispatch import build_rust_std_dispatch
 from release_support import TOOLCHAIN_DIRECTORY, TOOLCHAIN_VERSION, digest, installed_toolchain
@@ -388,6 +388,19 @@ pub model InstalledRelink:
 
 
 def relink_installed_home(relink: Relink, relinked: InstalledRelink) -> Result[None, str]:
+    """Own the registry scratch until the home relink completes, preserving the original refusal if cleanup fails."""
+    lane = relink.bootstrap.parent()
+    clear_relink_registry_scratch(lane)?
+    outcome = commit_installed_relink(relink, relinked)
+    cleared = clear_relink_registry_scratch(lane)
+    if let Err(reason) = outcome:
+        if let Err(cleanup) = cleared:
+            return Err(f"{reason}\nCannot clear the relink's registry scratch: {cleanup}")
+        return Err(reason)
+    return cleared
+
+
+def commit_installed_relink(relink: Relink, relinked: InstalledRelink) -> Result[None, str]:
     """
     Build the home's next generation in a candidate home and commit it (steps 3 to 6 of `run`). A stop before the
     commit leaves the home's installation as it was, and the candidate stays until the next relink removes it.
