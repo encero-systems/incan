@@ -205,9 +205,11 @@ pub(super) fn append_calls(target: &mut CallArtifacts, local: CallArtifacts) {
 pub(super) fn append_protocols(target: &mut ProtocolArtifacts, local: ProtocolArtifacts) {
     let ProtocolArtifacts {
         explicit_input_calls,
+        call_input_overlaps,
         native_input_contracts,
         explicit_local_modes,
         explicit_input_flow,
+        pending_place_checks,
         mutation_flows,
         explicit_input_copy,
         body_ir_truthiness_receivers,
@@ -219,9 +221,11 @@ pub(super) fn append_protocols(target: &mut ProtocolArtifacts, local: ProtocolAr
         loan_free_scrutinees,
     } = local;
     target.explicit_input_calls.extend(explicit_input_calls);
+    target.call_input_overlaps.extend(call_input_overlaps);
     target.native_input_contracts.extend(native_input_contracts);
     target.explicit_local_modes.extend(explicit_local_modes);
     target.explicit_input_flow.extend(explicit_input_flow);
+    target.pending_place_checks.extend(pending_place_checks);
     target.mutation_flows.extend(mutation_flows);
     target.explicit_input_copy.extend(explicit_input_copy);
     target.body_ir_truthiness_receivers.extend(body_ir_truthiness_receivers);

@@ -10,7 +10,9 @@ use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOr
 mod admission;
 pub(in crate::typechecker) mod appended_values;
 mod builtins;
+mod call_overlap;
 mod callable_inputs;
+pub(crate) use call_overlap::{CallInputOverlap, CallInputOverlaps};
 pub use callable_inputs::CallableInputCheck;
 mod checked;
 mod copy;
@@ -24,6 +26,7 @@ pub(in crate::typechecker) mod mutation;
 pub(super) mod native;
 mod native_lifetimes;
 pub(super) mod place_bindings;
+pub use place_bindings::PendingPlaceChecks;
 pub(super) mod projection;
 mod report;
 mod source;
@@ -91,6 +94,8 @@ pub(super) struct InputCall {
     /// Complete call-site span anchoring independently retained selection and header facts.
     pub site: Span,
     pub kind: InputCallKind,
+    /// An authenticated source selection outside the current executable proof's admitted surface.
+    pub prospective_only: bool,
     pub owner: Option<incan_semantics_core::CanonicalSymbolId>,
     pub callee: incan_semantics_core::CanonicalSymbolId,
     pub parameters: Vec<crate::symbols::CallableParam>,
@@ -326,9 +331,10 @@ impl TypeChecker {
             && !may_take_loop_items
             && !retains_lazy_result;
         if needs_input_flow {
+            self.remove_prospective_call_headers(&identity);
             self.retain_input_copy_values(&identity, span);
         }
-        if needs_input_flow && body.is_some() {
+        if body.is_some() {
             native::retain_native_input_calls(&mut self.type_info.protocols, &self.type_info.rust, &identity, body);
         }
         self.native_borrow_pass = borrow_conflicts_only;
@@ -338,17 +344,19 @@ impl TypeChecker {
             span,
             &identity,
             may_replace_borrowed_iteration || may_take_loop_items,
-            &place_bindings,
+            Some((&place_bindings, !needs_input_flow)),
         );
         self.native_borrow_pass = false;
         if !needs_input_flow {
-            place_bindings::settle(warnings, span, graph, &reports.view_errors, &self.type_info);
+            let pending = place_bindings::settle(warnings, span, graph, &reports.view_errors, &self.type_info);
+            self.retain_pending_place_checks(span, pending);
             self.drop_ordinary_input_calls(&identity);
             return;
         }
         let prospective_only = reports.current_store_stop.is_some();
         if let Some((stop, view_error_count)) = reports.current_store_stop {
-            place_bindings::settle(warnings, span, graph, &reports.view_errors, &self.type_info);
+            let pending = place_bindings::settle(warnings, span, graph, &reports.view_errors, &self.type_info);
+            self.retain_pending_place_checks(span, pending);
             graph = Err(stop);
             reports.view_errors.truncate(view_error_count);
         }
@@ -410,12 +418,27 @@ impl TypeChecker {
         self.report_unproved_contract(callable, &identity, span, view_refused);
     }
 
-    /// Drop the ordinary input calls `identity` recorded, keeping its explicit ones, when its body records no flow.
+    /// Drop non-explicit call facts for a body without an executable proof, including native signature projections.
     fn drop_ordinary_input_calls(&mut self, identity: &CanonicalSymbolId) {
+        let protocols = &mut self.type_info.protocols;
+        protocols.explicit_input_calls.retain(|_, call| {
+            if call.owner.as_ref() != Some(identity) || call.kind == InputCallKind::Explicit {
+                return true;
+            }
+            if call.kind == InputCallKind::Native {
+                protocols.native_input_contracts.remove(&call.callee);
+            }
+            false
+        });
+    }
+
+    /// Preserve the source graph's established executable admission when a selected concrete instantiation adds
+    /// a prospective input fact outside the executable proof's admitted headers.
+    fn remove_prospective_call_headers(&mut self, identity: &CanonicalSymbolId) {
         self.type_info
             .protocols
             .explicit_input_calls
-            .retain(|_, call| call.owner.as_ref() != Some(identity) || call.kind == InputCallKind::Explicit);
+            .retain(|_, call| call.owner.as_ref() != Some(identity) || !call.prospective_only);
     }
 
     /// Settle a built source graph into its recorded flow. A graph whose returned view was refused has no proof; an

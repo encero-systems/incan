@@ -538,6 +538,9 @@ impl TypeChecker {
             })
         {
             self.record_compiler_generated_member_identity(enum_name, call.method, Some(call.base.span), call.span);
+            if !base_is_type_name && call.args.is_empty() {
+                self.record_prospective_receiver_input_call(call.span, crate::ast::Receiver::Immutable);
+            }
             return Some(result);
         }
         let (enum_name, identity) = match base_ty {

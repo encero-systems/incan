@@ -90,6 +90,7 @@ pub(crate) fn typecheck_modules(
     graph_body_records: &incan_frontend::checker_records::GraphBodyRecords,
     output: TypecheckOutput<'_>,
 ) -> Result<TypecheckedModules, CliDiagnosticFailure> {
+    let defer_warnings = matches!(&output, TypecheckOutput::Diagnostics { .. });
     let (verify_c_bindings, mut retained, observed) = match output {
         TypecheckOutput::Full => (true, None, None),
         TypecheckOutput::SourceMetadata => (false, None, None),
@@ -112,7 +113,7 @@ pub(crate) fn typecheck_modules(
         dependency_exports: modules.iter().map(|_| std::cell::OnceCell::new()).collect(),
         memory_trace: incan_frontend::trace_flags::enabled(incan_frontend::trace_flags::Category::TypecheckMemory),
     };
-    let mut products = CheckProducts::new(modules.len());
+    let mut products = CheckProducts::new(modules.len(), defer_warnings);
     let mut namespace_records = context.namespace_records().map_err(typecheck_failure)?;
     if let Some(record) = observed.and_then(|index| namespace_records.get_mut(index)) {
         *record = None;
@@ -161,7 +162,7 @@ pub(crate) fn typecheck_modules(
             && let Some(entry) = retained.as_deref().and_then(|cache| cache.get(idx))
         {
             tracing::trace!(target: "incan::invocation", module = %module.file_path.display(), "editor retained checked module");
-            products.reuse_retained(module, entry);
+            products.reuse_retained(idx, module, entry);
             continue;
         }
         context.check_module(&mut products, idx, dep_indexes, visit, retained.as_deref_mut());
@@ -246,6 +247,7 @@ struct CheckContext<'a> {
 
 /// What one typecheck pass produces, module by module.
 struct CheckProducts {
+    defer_warnings: bool,
     diagnostics: Vec<CliDiagnostic>,
     warnings: Vec<CliDiagnostic>,
     type_infos: Vec<Arc<TypeCheckInfo>>,
@@ -353,12 +355,17 @@ impl CheckContext<'_> {
                     self.build_component_interfaces(products, idx, dep_indexes, &deps_for_module);
                 }
                 visit(module, &checker, products.dependency_interfaces[idx].as_deref());
-                products.callable_inputs.record(idx, checker.callable_input_checks());
+                let mut input_checks = checker.callable_input_checks();
                 let receivers = (self.check_receivers || retained.is_some())
                     .then(|| SourceReceivers::checked(module, &checker))
                     .flatten();
                 products.source_receivers.push(receivers.clone());
                 let info = Arc::new(checker.into_type_info());
+                input_checks.extend(info.call_overlap_checks());
+                products.callable_inputs.record(idx, input_checks);
+                if products.defer_warnings {
+                    products.callable_inputs.record_migration(idx, &info);
+                }
                 if info.c_abi.bindings.is_empty()
                     && let (Some(cache), Some(interface), Some(warnings)) =
                         (retained, products.dependency_interfaces[idx].as_ref(), warnings)
@@ -485,9 +492,10 @@ impl CheckContext<'_> {
 
 impl CheckProducts {
     /// Empty products for `count` modules.
-    fn new(count: usize) -> Self {
+    fn new(count: usize, defer_warnings: bool) -> Self {
         Self {
             diagnostics: Vec::new(),
+            defer_warnings,
             warnings: Vec::new(),
             type_infos: Vec::with_capacity(count),
             callable_inputs: CallableInputChecks::default(),
@@ -527,18 +535,23 @@ impl CheckProducts {
     }
 
     /// A module an editor already checked: its retained warnings and facts for readers that need an input proof.
-    fn reuse_retained(&mut self, module: &ParsedModule, entry: &crate::check::RetainedModule) {
+    fn reuse_retained(&mut self, index: usize, module: &ParsedModule, entry: &crate::check::RetainedModule) {
         let warnings = &entry.warnings;
         self.source_receivers.push(entry.receivers.clone());
         self.warnings.extend(parser_warning_diagnostics(module));
         self.record_typecheck_warnings(module, warnings);
         self.type_infos.push(Arc::clone(&entry.type_info));
+        self.callable_inputs
+            .record(index, entry.type_info.call_overlap_checks().collect());
+        self.callable_inputs.record_migration(index, &entry.type_info);
         self.namespace_bodies.push(None);
     }
 
     /// Deliver the selected module warnings to the console and structured report using the current source path.
     fn record_typecheck_warnings(&mut self, module: &ParsedModule, warnings: &[diagnostics::CompileError]) {
-        render_module_warnings(module.file_path.to_string_lossy().as_ref(), &module.source, warnings);
+        if !self.defer_warnings {
+            render_module_warnings(module.file_path.to_string_lossy().as_ref(), &module.source, warnings);
+        }
         self.warnings.extend(typecheck_warning_diagnostics(module, warnings));
     }
 

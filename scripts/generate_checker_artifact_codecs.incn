@@ -102,9 +102,11 @@ def protocol_fields() -> list[ArtifactField]:
     """Declare every ProtocolArtifacts collection exactly once, in native declaration order."""
     return [
         ArtifactField(name="explicit_input_calls", codec="legacy"),
+        ArtifactField(name="call_input_overlaps", codec="legacy"),
         ArtifactField(name="native_input_contracts", codec="derived"),
         ArtifactField(name="explicit_local_modes", codec="legacy"),
         ArtifactField(name="explicit_input_flow", codec="legacy"),
+        ArtifactField(name="pending_place_checks", codec="legacy"),
         ArtifactField(name="mutation_flows", codec="derived"),
         ArtifactField(name="explicit_input_copy", codec="legacy"),
         ArtifactField(name="body_ir_truthiness_receivers", codec="span-identity"),

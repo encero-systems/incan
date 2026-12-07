@@ -12,7 +12,7 @@
 //! transfer here when nothing reads the owner afterward. Inside a loop the owner must be declared in that loop, so
 //! each round reads a value of its own.
 
-use super::{BodyBuilder, CanonicalSymbolId, HashSet, IncanType, bir};
+use super::{BodyBuilder, CanonicalSymbolId, HashSet, IncanType, TypeCheckInfo, bir, shared_reads};
 
 /// Locals some statement on some later path still reads.
 type Live = HashSet<bir::LocalId>;
@@ -33,6 +33,8 @@ struct Liveness<'a> {
     /// The body's locals and scopes, which place an owner inside or outside a loop.
     locals: &'a [bir::LocalDecl],
     scopes: &'a [bir::ScopeInfo],
+    /// Checked call inputs that may supply an independent value if a later phase settles an owning slot.
+    facts: &'a TypeCheckInfo,
     /// Enclosing loops of the statement being visited, innermost last.
     loops: Vec<LoopExits>,
     /// Locals still read after the frame returns: a closure's captures, since it may run again.
@@ -69,6 +71,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             fields: &self.field_transfer_candidates,
             locals: &self.locals,
             scopes: &self.scopes,
+            facts: self.type_info,
             loops: Vec::new(),
             exit: Live::new(),
             apply: true,
@@ -112,7 +115,7 @@ impl Liveness<'_> {
         }
         self.write(&statement.kind, live);
         self.nested(&mut statement.kind, live);
-        self.reads(&mut statement.kind, live);
+        self.reads(statement, live);
     }
 
     /// A whole-local destination ends the value it replaces. A projected write keeps its owner read: the owner must
@@ -195,6 +198,7 @@ impl Liveness<'_> {
             fields: self.fields,
             locals: self.locals,
             scopes: self.scopes,
+            facts: self.facts,
             loops: Vec::new(),
             exit,
             apply: self.apply,
@@ -259,7 +263,25 @@ impl Liveness<'_> {
     ///
     /// An owner another operand of the same statement borrows stays copied: the loan is still held when the statement
     /// runs. A local callable is read before its arguments.
-    fn reads(&mut self, kind: &mut bir::StatementKind, live: &mut Live) {
+    fn reads(&mut self, statement: &mut bir::Statement, live: &mut Live) {
+        let kind = &mut statement.kind;
+        let taking_slots = if let bir::StatementKind::Call { callee, args, .. } = &*kind
+            && let Some(overlaps) = self.facts.call_input_overlaps(statement.span)
+        {
+            (0..args.len())
+                .filter(|&index| {
+                    shared_reads::call_argument_slot(callee, index).is_some_and(|(target, _, slot)| {
+                        target == &overlaps.target
+                            && overlaps
+                                .pairs
+                                .iter()
+                                .any(|pair| pair.owner_slot == slot && pair.uncloneable.is_none())
+                    })
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let callable = match kind {
             bir::StatementKind::Call {
                 callee: bir::Callee::Function(bir::CallableTarget::Local(target)),
@@ -282,10 +304,23 @@ impl Liveness<'_> {
             })
             .collect::<Live>();
         lent.extend(callable.as_ref().and_then(bir::Place::local_id));
-        for operand in operands.into_iter().rev() {
+        for (index, operand) in operands.into_iter().enumerate().rev() {
             if iterates {
                 read_operand(operand, live);
             } else {
+                if self.apply
+                    && taking_slots.contains(&index)
+                    && let bir::Operand::Place(read) = &mut *operand
+                    && read.fact == bir::OwnershipFact::Clone
+                    && let Some(local) = read.place.local_id()
+                    && lent.contains(&local)
+                    && !live.contains(&local)
+                    && self.transfers_owner(local, &read.place)
+                {
+                    // This call is the owner's last use. Keep the copy until the settled call can lend a
+                    // separate value for the overlapping input.
+                    read.last_use = true;
+                }
                 self.read(operand, live, &lent);
             }
         }

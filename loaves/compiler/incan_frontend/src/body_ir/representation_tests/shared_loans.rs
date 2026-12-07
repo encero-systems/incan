@@ -21,6 +21,7 @@ fn restored_namespace_access_guides_fresh_calls() -> Result<(), Box<dyn std::err
             &[],
             &std::collections::HashSet::new(),
             &[true, false],
+            &[],
         );
         assert_eq!(modules[0].bodies, provider.bodies);
         let caller = modules[1].bodies.first().ok_or("missing fresh caller")?;
@@ -75,6 +76,54 @@ fn only_direct_readers_see_a_changed_settled_input() -> Result<(), Box<dyn std::
         .find(|b| b.name == "invoke")
         .ok_or("missing invoke")?;
     assert_eq!(stale[0].reader, invoke.direct_call_id.path());
+    Ok(())
+}
+
+/// An edit inside an observing callee keeps the caller's access witness valid. Changing the same callee to
+/// retain the owner invalidates the caller's witness without changing either source signature.
+#[test]
+fn owner_consumption_changes_the_callers_passing_mode_witness() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "
+model Item:
+    value: int
+
+model Holder:
+    item: Item
+    revision: int
+
+pub def inspect(item: Item, owner: Holder) -> None:
+    println(item.value)
+    {implementation}
+
+def caller(owner: Holder) -> None:
+    inspect(owner.item, owner)
+";
+    let settled = |implementation| {
+        let (_, facts, mut module) = checked_seed(&source.replace("{implementation}", implementation))?;
+        crate::body_ir::settle_shared_reads_with_namespaces(
+            std::slice::from_mut(&mut module),
+            &[],
+            &std::collections::HashSet::new(),
+            &[false],
+            &[&facts],
+        );
+        Ok::<_, Box<dyn std::error::Error>>(module)
+    };
+    let mut origin = settled("println(owner.revision)")?;
+    let equal = settled("println(owner.revision + 1)")?;
+    let changed = settled("retained = Some(owner)\n    println(retained.is_some())")?;
+    let prior = crate::body_ir::SettledCallInputs::from_modules(std::slice::from_ref(&origin))?.reads(&mut origin);
+    let caller = origin
+        .bodies
+        .iter()
+        .find(|body| body.name == "caller")
+        .ok_or("missing caller")?;
+    let witness = prior
+        .iter()
+        .find(|read| read.reader == caller.direct_call_id.path())
+        .ok_or("missing call witness")?;
+    assert!(crate::body_ir::SettledCallInputs::from_modules(&[equal])?.matches(witness));
+    assert!(!crate::body_ir::SettledCallInputs::from_modules(&[changed])?.matches(witness));
     Ok(())
 }
 

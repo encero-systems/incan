@@ -308,17 +308,17 @@ pub(crate) fn input_field_end(field: &CanonicalField) -> Checked<usize> {
         max_node: 0,
         tuple_slots: false,
     };
-    let version = r.tag(&["1", "2", "5", "6"])?;
+    let version = r.tag(&["1", "2", "5", "6", "7"])?;
     let family = (field.family.as_str(), field.selector.as_str());
     let input_flow = family == ("input-flow", "graph");
     let input_copy = family == ("input-copy", "types");
-    if (input_copy && version != "2") || (input_flow && !matches!(version, "5" | "6")) {
+    if (input_copy && version != "2") || (input_flow && !matches!(version, "5" | "6" | "7")) {
         return Err(Malformed);
     }
     if !input_copy && !input_flow && version != "1" {
         return Err(Malformed);
     }
-    r.tuple_slots = version == "6";
+    r.tuple_slots = matches!(version, "6" | "7");
     match family {
         ("input-copy", "types") => {
             r.handle()?;
@@ -333,6 +333,18 @@ pub(crate) fn input_field_end(field: &CanonicalField) -> Checked<usize> {
             r.tag(&["none", "shared", "exclusive"])?;
             r.pos = parameters_end(r.tokens, r.pos, 0)?;
         }
+        ("input-call", "overlap") => {
+            r.handle()?;
+            for _ in 0..r.count()? {
+                r.number()?;
+                r.number()?;
+                r.handle()?;
+                r.handle()?;
+                if r.present()? {
+                    r.take()?;
+                }
+            }
+        }
         ("input-local", "mode") => {
             r.handle()?;
             r.handle()?;
@@ -340,6 +352,25 @@ pub(crate) fn input_field_end(field: &CanonicalField) -> Checked<usize> {
             r.flag()?;
             r.handle()?;
             r.value_type()?;
+        }
+        ("input-flow", "graph") if version == "7" => {
+            r.tag(&["prospective"])?;
+            r.graph(false, true, true, true)?;
+            r.node()?;
+            for _ in 0..r.count()? {
+                r.handle()?;
+                r.node()?;
+                r.node()?;
+            }
+            for _ in 0..r.count()? {
+                r.handle()?;
+            }
+            for _ in 0..r.count()? {
+                r.handle()?;
+                if r.tag(&["frozen", "tuple-slot"])? == "tuple-slot" {
+                    r.number()?;
+                }
+            }
         }
         ("input-flow", "graph") => match r.tag(&["checked", "invalid", "unavailable"])? {
             "unavailable" => {

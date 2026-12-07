@@ -121,10 +121,13 @@ pub(super) fn checked_attempt(
     )
     .ok_or("unsupported Body IR string conversion contract identity")?;
     let own = program.loaf_modules;
+    let (providers, own_bodies) = program.bodies.split_at_mut(own);
     let settled = settle_call_reads(
         unit,
         &modules,
-        &mut program.bodies[own..],
+        own_bodies,
+        providers,
+        &analysis,
         &restored,
         graph_body_records,
         &observers.graph_body_output,
@@ -687,6 +690,8 @@ fn settle_call_reads(
     unit: &UnitDescription,
     modules: &[incan_frontend::ParsedModule],
     own_bodies: &mut [BodyIrModule],
+    providers: &[BodyIrModule],
+    analysis: &CompilationAnalysis,
     restored: &BTreeSet<String>,
     graph_body_records: &incan_frontend::checker_records::GraphBodyRecords,
     graph_body_output: &graph_body_output::GraphBodyOutput,
@@ -698,29 +703,49 @@ fn settle_call_reads(
     }
     let _invocation =
         tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::settle_checked_call_inputs").entered();
-    let access = incan_frontend::body_ir::SettledCallInputs::from_modules(own_bodies)?;
+    let previous = modules
+        .iter()
+        .map(|module| {
+            let Ok(relative) = module.file_path.strip_prefix(&unit.project_root) else {
+                return Ok(None);
+            };
+            let source = relative.to_string_lossy().into_owned();
+            let replayed = restored.contains(&source);
+            let reads = if replayed {
+                graph_body_records.settled_call_reads(&source)?
+            } else {
+                graph_body_records.selected_call_reads(&source)?
+            };
+            Ok(Some((source, replayed, reads)))
+        })
+        .collect::<Result<Vec<_>, incan_frontend::body_ir::SettledCallError>>()?;
+    let demanded = modules
+        .iter()
+        .filter_map(|module| analysis.type_info_for_path(&module.file_path))
+        .flat_map(incan_frontend::typechecker::TypeCheckInfo::call_overlap_targets)
+        .filter(|target| {
+            matches!(&target.origin, incan_semantics_core::SymbolOrigin::Package { library, .. } if library != &unit.package)
+        })
+        .collect();
+    let retained = previous
+        .iter()
+        .flatten()
+        .flat_map(|(_, _, reads)| reads.iter().map(|read| read.target.as_str()))
+        .filter(|target| incan_frontend::body_ir::SettledCallInputs::is_loaf_target(target))
+        .collect();
+    let access =
+        incan_frontend::body_ir::SettledCallInputs::with_loaf_suppliers(own_bodies, providers, &demanded, &retained)?;
     let mut changed: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (module, lowered) in modules.iter().zip(own_bodies.iter_mut()) {
-        let Ok(relative) = module.file_path.strip_prefix(&unit.project_root) else {
+    for (previous, lowered) in previous.into_iter().zip(own_bodies) {
+        let Some((source, replayed, reads)) = previous else {
             continue;
         };
-        let source = relative.to_string_lossy().into_owned();
-        let reads = if restored.contains(&source) {
-            let reads = graph_body_records.settled_call_reads(&source)?;
-            for read in &reads {
-                if !access.matches(read) {
-                    changed.entry(source.clone()).or_default().insert(read.reader.clone());
-                }
+        for read in &reads {
+            if !access.matches(read) {
+                changed.entry(source.clone()).or_default().insert(read.reader.clone());
             }
-            reads
-        } else {
-            for read in graph_body_records.selected_call_reads(&source)? {
-                if !access.matches(&read) {
-                    changed.entry(source.clone()).or_default().insert(read.reader);
-                }
-            }
-            access.reads(lowered)
-        };
+        }
+        let reads = if replayed { reads } else { access.reads(lowered) };
         reads_by_module.insert(source, reads);
     }
     if !changed.is_empty() {

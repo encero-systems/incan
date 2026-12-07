@@ -21,11 +21,27 @@ use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_semantics_core::{SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin};
 
 mod evaluation;
+mod input_values;
 mod two_phase;
 mod views;
 
 use evaluation::{CallResultShape, CallSite, empty_invocation};
 use two_phase::{Reservation, ReservedSlot};
+
+impl<'a> Builder<'a> {
+    /// Use the same selected call header when admitting its inputs and querying its result dependencies.
+    pub(super) fn selected_call_contract(
+        &self,
+        call: &super::super::InputCall,
+    ) -> Result<Option<&'a crate::ownership_metadata::CheckedOwnershipContract>, &'static str> {
+        let facts = &self.checker.type_info;
+        if self.prospective {
+            facts.selected_prospective_input_contract(call)
+        } else {
+            facts.selected_input_contract(call)
+        }
+    }
+}
 
 impl Builder<'_> {
     /// Apply a selected free-function contract without inspecting its body. Borrowed arguments remain live until
@@ -43,13 +59,13 @@ impl Builder<'_> {
             return if matches!(builtin, BuiltinFnId::Print | BuiltinFnId::Len) {
                 self.observer_call(builtin, arguments, span, incoming)
             } else {
-                self.builtin_call(builtin, arguments, span, incoming)
+                self.builtin_read_call(None, Some(builtin), arguments, span, incoming)
             };
         }
         if self.carrier_constructor(callee) {
             return self.carrier_construction(arguments, span, incoming);
         }
-        if self.checker.type_info.constructor_field_binding(span).is_some() {
+        if self.selected_constructor_fields(span).is_some() {
             return self.model_construction(callee, arguments, span, incoming);
         }
         if let Some(view_fields) = self.enum_view_constructor_fields(callee, span) {
@@ -185,9 +201,14 @@ impl Builder<'_> {
         span: Span,
         incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
+        let mut dependencies = Vec::new();
         let (place, mut incoming) = if let Some(place) = self.optional_place(receiver)? {
             let incoming = self.evaluate_place(receiver, incoming)?;
             (place, incoming)
+        } else if self.prospective {
+            let (place, result) = self.borrowed_call_input(receiver, span, incoming)?;
+            dependencies = result.loans;
+            (place, result.incoming)
         } else {
             self.borrowed_input_source(receiver, span, incoming)?
         };
@@ -225,7 +246,7 @@ impl Builder<'_> {
             incoming = self.expression(value, incoming, false)?;
         }
         let access = if writes { Access::Write } else { Access::Read };
-        Ok(self.event(
+        let incoming = self.event(
             incoming,
             Event::Access {
                 place: place.place,
@@ -233,7 +254,8 @@ impl Builder<'_> {
                 through: place.through,
             },
             span,
-        ))
+        );
+        Ok(self.finish_value_inputs(span, dependencies, incoming))
     }
 
     /// A checker-unhooked `list[T] + list[T]` evaluates both operands as reads and creates fresh list storage. This
@@ -343,17 +365,142 @@ impl Builder<'_> {
         self.finish_operation(span, operands, incoming)
     }
 
-    /// Evaluate a checker-selected core builtin as a bounded operation. Builtins do not retain caller storage after
-    /// completion; argument reads still keep an existing iterator or returned view live through the call. The
-    /// `isinstance` target is a checked type expression rather than a runtime value and therefore has no access event.
-    fn builtin_call(
+    /// Keep a builtin's checked result dependency separate from observing its receiver and written arguments.
+    pub(super) fn builtin_method_read(
         &mut self,
-        builtin: BuiltinFnId,
+        receiver: &Spanned<Expr>,
+        arguments: &[CallArg],
+        span: Span,
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        self.require_independent_builtin_result(span)?;
+        self.builtin_read_call(Some(receiver), None, arguments, span, incoming)
+    }
+
+    /// Carrier extraction and transformation take the selected payloads, defaults or callback values.
+    /// A result holding a loan still needs its separate checked dependency relation.
+    pub(super) fn builtin_carrier_operation(
+        &mut self,
+        receiver: &Spanned<Expr>,
+        arguments: &[CallArg],
+        span: Span,
+        mut incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        self.require_independent_builtin_result(span)?;
+        let result = self.builtin_value_input(receiver, incoming)?;
+        incoming = result.incoming;
+        let mut dependencies = result.loans;
+        for argument in arguments {
+            let (CallArg::Positional(value) | CallArg::Named(_, value)) = argument else {
+                return Err(Unavailable {
+                    span,
+                    reason: "builtin argument expansion needs checked access facts".into(),
+                });
+            };
+            let result = self.builtin_value_input(value, incoming)?;
+            incoming = result.incoming;
+            dependencies.extend(result.loans);
+        }
+        Ok(self.finish_value_inputs(span, dependencies, incoming))
+    }
+
+    /// Project a value input selected by a builtin operation through the same checked copy and transfer relation.
+    fn builtin_value_input(
+        &mut self,
+        value: &Spanned<Expr>,
+        incoming: Vec<usize>,
+    ) -> Result<super::retained_results::RetainedResult, Unavailable> {
+        use super::retained_results::RetainedResult;
+        let ty = self.checker.type_info.expr_type(value.span).ok_or(Unavailable {
+            span: value.span,
+            reason: "builtin value input has no checked type".into(),
+        })?;
+        let consumes = !self.checker.argument_has_checked_copy(ty);
+        if self.closure_local(value).is_some() {
+            return self.evaluate_input_value(value, incoming, consumes);
+        }
+        let Some(source) = self.optional_place(value)? else {
+            return self.evaluate_input_value(value, incoming, consumes);
+        };
+        let loans = self.graph.stored_dependencies(&source.place).to_vec();
+        if consumes {
+            self.constrained.insert(source.place.root);
+        }
+        Ok(RetainedResult {
+            incoming: self.expression(value, incoming, consumes)?,
+            loans,
+        })
+    }
+
+    /// The authenticated defaulted lookup reads its dictionary and key and receives the default by value.
+    pub(super) fn builtin_defaulted_lookup(
+        &mut self,
+        receiver: &Spanned<Expr>,
+        key: &Spanned<Expr>,
+        default: &Spanned<Expr>,
+        span: Span,
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        self.require_independent_builtin_result(span)?;
+        let mut operands = Vec::new();
+        let mut dependencies = Vec::new();
+        let incoming = self.builtin_read_operand(receiver, incoming, &mut operands, &mut dependencies)?;
+        let incoming = self.builtin_read_operand(key, incoming, &mut operands, &mut dependencies)?;
+        let result = self.builtin_value_input(default, incoming)?;
+        dependencies.extend(result.loans);
+        let incoming = self.finish_operation(span, operands, result.incoming)?;
+        Ok(self.finish_value_inputs(span, dependencies, incoming))
+    }
+
+    /// Use the loans stored by evaluated values after the last input, so an earlier input cannot expire while a
+    /// later input is being evaluated. Returned dependencies are recorded separately by the selected result.
+    fn finish_value_inputs(&mut self, span: Span, dependencies: Vec<LoanId>, mut incoming: Vec<usize>) -> Vec<usize> {
+        for loan in dependencies {
+            let place = self.graph.loans[loan.0].source.clone();
+            incoming = self.event(
+                incoming,
+                Event::Access {
+                    place,
+                    access: Access::Read,
+                    through: Some(loan),
+                },
+                span,
+            );
+        }
+        incoming
+    }
+
+    /// A selected builtin's input access never supplies a proof about references retained by its result.
+    fn require_independent_builtin_result(&self, span: Span) -> Result<(), Unavailable> {
+        let result = self.checker.type_info.expr_type(span).ok_or(Unavailable {
+            span,
+            reason: "missing call result type".into(),
+        })?;
+        if self.checker.type_holds_borrow(result) || self.checker.type_holds_native_loan(result) {
+            return Err(Unavailable {
+                span,
+                reason: "call result needs retained dependency facts".into(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Evaluate the inputs of a selected builtin that observes its operands and returns independent storage.
+    /// Reads keep any source dependency live through the operation. The `isinstance` target is a checked type
+    /// expression rather than a runtime value and has no access event.
+    pub(super) fn builtin_read_call(
+        &mut self,
+        receiver: Option<&Spanned<Expr>>,
+        builtin: Option<BuiltinFnId>,
         arguments: &[CallArg],
         span: Span,
         mut incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
         let mut operands = Vec::new();
+        let mut dependencies = Vec::new();
+        if let Some(receiver) = receiver {
+            incoming = self.builtin_read_operand(receiver, incoming, &mut operands, &mut dependencies)?;
+        }
         for (index, argument) in arguments.iter().enumerate() {
             let expression = match argument {
                 CallArg::Positional(expression) | CallArg::Named(_, expression) => expression,
@@ -364,15 +511,37 @@ impl Builder<'_> {
                     });
                 }
             };
-            if builtin == BuiltinFnId::IsInstance && index == 1 {
+            if builtin == Some(BuiltinFnId::IsInstance) && index == 1 {
                 continue;
             }
-            incoming = self.expression(expression, incoming, false)?;
-            let (evaluated, dependency) = self.retain_operation_operand(expression, incoming)?;
-            incoming = evaluated;
-            operands.extend(dependency);
+            incoming = self.builtin_read_operand(expression, incoming, &mut operands, &mut dependencies)?;
         }
-        self.finish_operation(span, operands, incoming)
+        let incoming = self.finish_operation(span, operands, incoming)?;
+        Ok(self.finish_value_inputs(span, dependencies, incoming))
+    }
+
+    /// Read a checked stored operand or evaluate a temporary using the same dependency rules as selected calls.
+    fn builtin_read_operand(
+        &mut self,
+        expression: &Spanned<Expr>,
+        incoming: Vec<usize>,
+        operands: &mut Vec<super::operations::PendingOperand>,
+        dependencies: &mut Vec<LoanId>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        if self.prospective {
+            match self.optional_place(expression)? {
+                None => {
+                    let result = self.evaluate_input_value(expression, incoming, false)?;
+                    dependencies.extend(result.loans);
+                    return Ok(result.incoming);
+                }
+                Some(source) => dependencies.extend_from_slice(self.graph.stored_dependencies(&source.place)),
+            }
+        }
+        let incoming = self.expression(expression, incoming, false)?;
+        let (incoming, dependency) = self.retain_operation_operand(expression, incoming)?;
+        operands.extend(dependency);
+        Ok(incoming)
     }
 
     /// Require an async call to be awaited at its source position so its retained loans have a bounded lifetime.
@@ -429,14 +598,10 @@ impl Builder<'_> {
                 span,
                 reason: "call has no selected explicit input access facts".into(),
             })?;
-        let contract = self
-            .checker
-            .type_info
-            .selected_input_contract(call)
-            .map_err(|reason| Unavailable {
-                span,
-                reason: reason.into(),
-            })?;
+        let contract = self.selected_call_contract(call).map_err(|reason| Unavailable {
+            span,
+            reason: reason.into(),
+        })?;
         if call.owner.as_ref() != Some(&self.owner) {
             return Err(Unavailable {
                 span,
@@ -663,17 +828,13 @@ impl Builder<'_> {
                 (call.kind == super::super::InputCallKind::Ordinary && call.parameters.is_empty())
                     || (call.kind == super::super::InputCallKind::Explicit
                         && self
-                            .checker
-                            .type_info
-                            .selected_input_contract(call)
+                            .selected_call_contract(call)
                             .ok()
                             .and_then(|contract| crate::ownership_metadata::owned_result(contract).ok())
                             .flatten()
                             .is_some()
                         && self
-                            .checker
-                            .type_info
-                            .selected_input_contract(call)
+                            .selected_call_contract(call)
                             .is_ok_and(|contract| contract.is_some_and(|contract| contract.result_source.is_none())))
             })
     }
@@ -762,29 +923,7 @@ impl Builder<'_> {
             });
         }
         let outgoing = self.expression(expression, incoming, true)?;
-        let root = Root::Temporary {
-            owner: self.owner.clone(),
-            expression: expression.span,
-            invocation,
-        };
-        self.graph.permissions.insert(
-            root.clone(),
-            Permission {
-                exclusive: true,
-                writable: true,
-                transferable: true,
-            },
-        );
-        Ok((
-            Path {
-                place: Place {
-                    root,
-                    projection: Vec::new(),
-                },
-                through: None,
-            },
-            outgoing,
-        ))
+        Ok((self.call_temporary(expression.span, invocation), outgoing))
     }
 
     /// A borrowed argument derives its permissions from the evaluated source. Exclusive access and permission to

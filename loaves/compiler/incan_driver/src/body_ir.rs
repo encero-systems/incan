@@ -92,7 +92,7 @@ pub fn lower_authored_modules(
         .iter()
         .map(|module| analysis.namespace_body_by_path.get(&module.file_path).cloned())
         .collect();
-    lower_with_namespaces(modules, analysis, session, bodies, namespaces).map(|_| ())
+    lower_with_namespaces(modules, analysis, session, bodies, namespaces, None).map(|_| ())
 }
 
 /// Lower the active compilation, transferring its admitted namespace bodies into the output.
@@ -111,7 +111,7 @@ pub fn lower_compilation_modules(
     // A test unit may deliberately name one source twice. Each module keeps a handle, while the ordinary
     // one-source/one-module case transfers the sole owner into its worker.
     drop(retained);
-    lower_with_namespaces(modules, analysis, session, bodies, namespaces)
+    lower_with_namespaces(modules, analysis, session, bodies, namespaces, None)
 }
 
 /// Lower dependency-ready modules against one shared Loaf context. Place admitted and newly built bodies
@@ -122,6 +122,7 @@ fn lower_with_namespaces(
     session: &CompilationSession,
     bodies: &mut Vec<BodyIrModule>,
     mut namespace_bodies: Vec<Option<Arc<BodyIrModule>>>,
+    warnings: Option<&mut Vec<crate::diagnostics::CliDiagnostic>>,
 ) -> Result<BTreeSet<std::path::PathBuf>, BodyIrError> {
     let authored_start = bodies.len();
     let dependency_calls = DependencyCallTargets::new(bodies);
@@ -189,10 +190,16 @@ fn lower_with_namespaces(
         .flat_map(incan_frontend::body_ir::selected_body_identities)
         .collect::<HashSet<_>>();
     let (context, authored_bodies) = bodies.split_at_mut(authored_start);
-    incan_frontend::body_ir::settle_shared_reads_with_namespaces(authored_bodies, context, &selected, &restored);
+    incan_frontend::body_ir::settle_shared_reads_with_namespaces(
+        authored_bodies,
+        context,
+        &selected,
+        &restored,
+        &type_infos,
+    );
     analysis
         .callable_inputs
-        .validate(modules, bodies)
+        .validate(modules, bodies, warnings.map(|warnings| (analysis, warnings)))
         .map_err(|failure| BodyIrError::CallableInputs(Box::new(failure)))?;
     Ok(rebound)
 }
@@ -572,21 +579,50 @@ pub(crate) fn check_callable_inputs(
     modules: &[ParsedModule],
     analysis: &CompilationAnalysis,
     session: &CompilationSession,
+    warnings: &mut Vec<crate::diagnostics::CliDiagnostic>,
 ) -> Result<(), CliDiagnosticFailure> {
-    let package = &session.unit().package;
+    let result = check_selected_frames(modules, analysis, session, warnings);
+    if result.is_err() && !analysis.callable_inputs.has_required_checks() {
+        // A missing frame can leave a prospective source graph incomplete. The existing diagnostic-only
+        // command accepts that program, and retains each unfinished graph's own warning.
+        return analysis
+            .callable_inputs
+            .validate(modules, &[], Some((analysis, warnings)));
+    }
     let refusal = |error: BodyIrError| match error {
         BodyIrError::CallableInputs(failure) => *failure,
         error => CliError::failure(error.to_string()).into(),
     };
-    let requested = required_loaf_identities(modules, analysis, package).map_err(refusal)?;
+    result.map_err(refusal)
+}
+
+/// Use the same selected source and published declarations as native compilation.
+fn check_selected_frames(
+    modules: &[ParsedModule],
+    analysis: &CompilationAnalysis,
+    session: &CompilationSession,
+    warnings: &mut Vec<crate::diagnostics::CliDiagnostic>,
+) -> Result<(), BodyIrError> {
+    let requested = required_loaf_identities(modules, analysis, &session.unit().package)?;
     let mut dependencies = incan_frontend::executable_resolution::resolve_loaf_declarations(
         session.loaves(),
         &requested,
         &BTreeSet::new(),
     )
-    .map_err(BodyIrError::LoafDeclaration)
-    .map_err(refusal)?;
-    lower_authored_modules(modules, analysis, session, &mut dependencies.modules).map_err(refusal)
+    .map_err(BodyIrError::LoafDeclaration)?;
+    let namespaces = modules
+        .iter()
+        .map(|module| analysis.namespace_body_by_path.get(&module.file_path).cloned())
+        .collect();
+    lower_with_namespaces(
+        modules,
+        analysis,
+        session,
+        &mut dependencies.modules,
+        namespaces,
+        Some(warnings),
+    )
+    .map(|_| ())
 }
 
 /// Project exact public package requirements reachable from accepted module facts, including private re-export calls.

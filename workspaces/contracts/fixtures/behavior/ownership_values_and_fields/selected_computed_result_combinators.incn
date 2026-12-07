@@ -1,0 +1,16 @@
+# behavior: Result callbacks consume the selected temporary receiver and call their checked callback once (#3531).
+# expect-stdout:
+#   6
+# expect-stderr:
+
+def source(count: int) -> Result[int, str]:
+    return Ok(count)
+
+def increment(value: int) -> Result[int, str]:
+    return Ok(value + 1)
+
+def main() -> None:
+    seed = 5
+    let count = seed
+    result = source(count).map_err((error) => "failure: " + error).and_then(increment)
+    println(result.unwrap_or(0))

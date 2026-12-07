@@ -4,10 +4,20 @@
 //! parameter whose body only calls it lends all retained captures for that call; returning or storing it is refused.
 
 use super::super::flow::{ClosureCaptures, InputEvaluation, InvocationArgument};
+use super::retained_results::RetainedResult;
 use super::{Access, Builder, Event, Loan, LoanId, LoanKind, Path, Unavailable};
 use crate::ast::{CallArg, Expr, ParamKind, Span, Spanned};
 use crate::symbols::ResolvedType;
 use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess};
+
+/// Capture events kept until a closure's local or consuming invocation takes ownership.
+struct EvaluatedCaptures {
+    incoming: Vec<usize>,
+    identities: Vec<CanonicalSymbolId>,
+    borrowed: Vec<Path>,
+    loans: Vec<(CanonicalSymbolId, LoanId)>,
+    reads: Vec<(CanonicalSymbolId, usize)>,
+}
 
 impl Builder<'_> {
     /// Bind a closure to a new local: read each captured Copy value, then borrow every other captured place for as
@@ -16,8 +26,39 @@ impl Builder<'_> {
         &mut self,
         local: CanonicalSymbolId,
         closure: &Spanned<Expr>,
-        mut incoming: Vec<usize>,
+        incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
+        let captured = self.evaluate_closure_captures(closure, incoming)?;
+        let record = ClosureCaptures {
+            local: local.clone(),
+            captures: captured.identities,
+            loans: captured.loans,
+            reads: captured.reads,
+        };
+        self.graph.closures.insert(closure.span, record);
+        self.closures.insert(local, captured.borrowed);
+        Ok(captured.incoming)
+    }
+
+    /// Evaluate captures of a literal callable input. Its consuming invocation keeps the borrowed captures live.
+    pub(super) fn inline_closure_input(
+        &mut self,
+        closure: &Spanned<Expr>,
+        incoming: Vec<usize>,
+    ) -> Result<RetainedResult, Unavailable> {
+        let captured = self.evaluate_closure_captures(closure, incoming)?;
+        Ok(RetainedResult {
+            incoming: captured.incoming,
+            loans: captured.loans.into_iter().map(|(_, loan)| loan).collect(),
+        })
+    }
+
+    /// Evaluate the checked capture list in order with the same permissions for local and inline closures.
+    fn evaluate_closure_captures(
+        &mut self,
+        closure: &Spanned<Expr>,
+        mut incoming: Vec<usize>,
+    ) -> Result<EvaluatedCaptures, Unavailable> {
         let refuse = |reason: &str| Unavailable {
             span: closure.span,
             reason: reason.into(),
@@ -101,15 +142,13 @@ impl Builder<'_> {
             }
             identities.push(identity);
         }
-        let closure_record = ClosureCaptures {
-            local: local.clone(),
-            captures: identities,
+        Ok(EvaluatedCaptures {
+            incoming,
+            identities,
+            borrowed,
             loans,
             reads,
-        };
-        self.graph.closures.insert(closure.span, closure_record);
-        self.closures.insert(local, borrowed);
-        Ok(incoming)
+        })
     }
 
     /// The closure local an expression names, if it names one: a callee, or an argument passed on.
@@ -236,6 +275,7 @@ impl Builder<'_> {
             access: IncanInputAccess::Inferred,
             loan: None,
             source: Some(place),
+            dependencies: Vec::new(),
             closed_enum_parameter_observer: false,
             evaluation: InputEvaluation {
                 start_node,

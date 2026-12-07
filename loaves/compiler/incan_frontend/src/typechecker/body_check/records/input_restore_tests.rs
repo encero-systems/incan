@@ -5,6 +5,115 @@ use std::collections::BTreeMap;
 use super::super::{BodyLocal, Positions, fixture};
 use super::{InputFlow, Reader, restore};
 
+/// A pending ordinary-input check retains the checked tuple slots and read-only index across replay.
+#[test]
+fn prospective_input_graph_roundtrips_tuple_places() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"def read[T](_value: T) -> int:
+    return 1
+
+def view[T](value: T, pair: tuple[int, int]) -> int:
+    left, right = pair
+    let element = pair[0]
+    first = read(value)
+    return left + right + element + first + read(value)
+"#;
+    let (program, checker, owner) = fixture(source, "view")?;
+    let view = checker.checked_body(owner).ok_or("missing prospective body")?;
+    let pending = view
+        .local
+        .protocols
+        .pending_place_checks
+        .get(&owner)
+        .ok_or("missing ordinary-input obligation")?;
+    let positions = Positions::for_local(&checker, &program, owner, &view.local)?;
+    let row = super::project_pending_place_checks(&positions, pending)?;
+    assert!(row.iter().any(|token| token == "tuple-slot"));
+    let mut restored = BodyLocal {
+        owner,
+        ..BodyLocal::default()
+    };
+    restore(&positions, &mut restored, &row)?;
+    let replayed = restored
+        .protocols
+        .pending_place_checks
+        .get(&owner)
+        .ok_or("missing replayed graph")?;
+    assert_eq!(super::project_pending_place_checks(&positions, replayed)?, row);
+    assert!(replayed.graph.place_binding_read_only_indices.values().any(|slot| {
+        matches!(
+            slot,
+            crate::typechecker::ownership_contracts::flow::ReadOnlyIndex::TupleSlot(0)
+        )
+    }));
+    Ok(())
+}
+
+/// A pending call-input check retains the dependency from an evaluated iterator argument through replay.
+#[test]
+fn prospective_input_graph_roundtrips_argument_dependencies() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"def read[T](_value: T) -> int:
+    return 1
+
+def use_iterator(_values: Iterator[int]) -> int:
+    return 2
+
+def view[T](value: T, pair: tuple[int, int]) -> int:
+    left, right = pair
+    items = [1]
+    count = use_iterator(items.iter())
+    first = read(value)
+    return left + right + count + first + read(value)
+"#;
+    let (program, checker, owner) = fixture(source, "view")?;
+    let view = checker.checked_body(owner).ok_or("missing prospective body")?;
+    let pending = view
+        .local
+        .protocols
+        .pending_place_checks
+        .get(&owner)
+        .ok_or("missing ordinary-input obligation")?;
+    let positions = Positions::for_local(&checker, &program, owner, &view.local)?;
+    let row = super::project_pending_place_checks(&positions, pending)?;
+    let (site, invocation) = pending
+        .graph
+        .invocations
+        .iter()
+        .find(|(_, call)| call.callee.declaration_name == "use_iterator")
+        .ok_or("missing selected iterator input")?;
+    let [argument] = invocation.arguments.as_slice() else {
+        return Err("iterator input did not retain its selected slot".into());
+    };
+    let [dependency] = argument.dependencies.as_slice() else {
+        return Err("iterator input did not retain its source loan".into());
+    };
+    assert_eq!(row[3], "7");
+    let mut restored = BodyLocal {
+        owner,
+        ..BodyLocal::default()
+    };
+    restore(&positions, &mut restored, &row)?;
+    let replayed = restored
+        .protocols
+        .pending_place_checks
+        .get(&owner)
+        .ok_or("missing replayed graph")?;
+    let invocation = replayed
+        .graph
+        .invocations
+        .get(site)
+        .ok_or("missing replayed iterator call")?;
+    assert!(invocation.final_accesses.iter().any(|&node| {
+        matches!(&replayed.graph.nodes[node].event,
+            crate::typechecker::ownership_contracts::flow::Event::Access {
+                access: crate::typechecker::ownership_contracts::flow::Access::Read,
+                through: Some(actual),
+                ..
+            } if actual == dependency)
+    }));
+    assert_eq!(super::project_pending_place_checks(&positions, replayed)?, row);
+    Ok(())
+}
+
 /// Rebind a Rust field through the current provider and the record's exact checked field occurrence.
 #[test]
 fn restored_rust_field_requires_an_admitted_field_and_occurrence() -> Result<(), Box<dyn std::error::Error>> {
@@ -435,7 +544,7 @@ fn owned_initializer_restore_requires_the_exact_source_event() -> Result<(), Box
             initializer.access_node = Some(node_count);
         }
         let mut row = checked[..5].to_vec();
-        super::input_flow::project(&positions, &altered, &mut row)?;
+        super::input_flow::project(&positions, &altered, false, &mut row)?;
         let mut refused = BodyLocal {
             owner,
             ..BodyLocal::default()
@@ -478,7 +587,7 @@ fn operation_dependency_restore_requires_its_exact_analysis_fault() -> Result<()
             .err()
             .ok_or("invalid operation unexpectedly analyzed")?;
         let mut row = checked[..5].to_vec();
-        super::input_flow::project(&positions, &altered, &mut row)?;
+        super::input_flow::project(&positions, &altered, false, &mut row)?;
         let mut refused = BodyLocal {
             owner,
             ..BodyLocal::default()
@@ -552,7 +661,7 @@ fn invocation_evaluation_restore_requires_its_exact_analysis_fault() -> Result<(
             .ok_or("invalid invocation unexpectedly analyzed")?;
         assert_eq!(fault.0, "invocation event link is outside callable");
         let mut row = checked[..5].to_vec();
-        super::input_flow::project(&positions, &altered, &mut row)?;
+        super::input_flow::project(&positions, &altered, false, &mut row)?;
         let mut refused = BodyLocal {
             owner,
             ..BodyLocal::default()

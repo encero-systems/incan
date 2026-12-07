@@ -50,8 +50,16 @@ impl Builder<'_> {
                 .arguments
                 .iter()
                 .find(|argument| argument.slot == slot)
-                .and_then(|argument| argument.source.as_ref())
-                .map(|place| self.graph.stored_dependencies(place))
+                .map(|argument| {
+                    if argument.dependencies.is_empty() {
+                        argument
+                            .source
+                            .as_ref()
+                            .map_or(&[] as &[LoanId], |place| self.graph.stored_dependencies(place))
+                    } else {
+                        argument.dependencies.as_slice()
+                    }
+                })
                 .ok_or_else(unavailable)?,
         };
         if stored.is_empty() {
@@ -166,7 +174,16 @@ impl Builder<'_> {
             span,
             reason: reason.into(),
         };
-        let contract = self.checker.type_info.selected_input_contract(call).map_err(refusal)?;
+        let contract = self.selected_call_contract(call).map_err(refusal)?;
+        if self.prospective && builtins::selects_mutable_option_payload(&self.checker.type_info, span) {
+            return Ok(Some(ViewRelation {
+                exclusive: true,
+                slot: SourceSlot::Receiver,
+                fields: Vec::new(),
+                component: Vec::new(),
+                carried: Some(0),
+            }));
+        }
         Ok(crate::ownership_metadata::returned_view(contract)
             .map_err(refusal)?
             .map(|view| ViewRelation {
@@ -197,7 +214,7 @@ impl Builder<'_> {
             span,
             reason: reason.into(),
         };
-        let contract = self.checker.type_info.selected_input_contract(call).map_err(refusal)?;
+        let contract = self.selected_call_contract(call).map_err(refusal)?;
         let Some((_, source)) = crate::ownership_metadata::owned_result_source(contract).map_err(refusal)? else {
             return Ok(None);
         };
@@ -329,7 +346,9 @@ impl Builder<'_> {
         let aggregate = !relation.component.is_empty();
         match &expression.node {
             // `?` continues on the carried view's place; its error path leaves the body carrying no loan.
-            Expr::Paren(inner) | Expr::Try(inner) => return self.evaluate_view_call(inner, relation, incoming),
+            Expr::Paren(inner) | Expr::Try(inner) => {
+                return self.evaluate_view_call(inner, relation, incoming);
+            }
             Expr::Surface(surface) if builtins::awaited(surface).is_some() => {
                 let awaited = builtins::awaited(surface).ok_or(Unavailable {
                     span,

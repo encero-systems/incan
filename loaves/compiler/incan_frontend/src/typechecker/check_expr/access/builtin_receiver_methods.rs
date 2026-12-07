@@ -232,6 +232,8 @@ impl TypeChecker {
                 if !call.args.is_empty() {
                     self.errors
                         .push(errors::builtin_arity("Option.as_mut", 0, call.args.len(), call.span));
+                } else {
+                    self.record_prospective_receiver_input_call(call.span, crate::ast::Receiver::Mutable);
                 }
                 Some(option_ty(ResolvedType::RefMut(Box::new(inner))))
             }

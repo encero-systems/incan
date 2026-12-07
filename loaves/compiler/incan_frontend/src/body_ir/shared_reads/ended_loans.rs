@@ -324,7 +324,7 @@ fn insert_drops(
 
 /// The statement lists inside one statement, in the order the call walk enters them, each with whether it is a closure
 /// or generator body.
-fn nested_lists(kind: &mut bir::StatementKind) -> Vec<(&mut Vec<bir::Statement>, bool)> {
+pub(super) fn nested_lists(kind: &mut bir::StatementKind) -> Vec<(&mut Vec<bir::Statement>, bool)> {
     match kind {
         bir::StatementKind::Assign { rvalue, .. } => match rvalue {
             bir::Rvalue::Match { arms, .. } => arms

@@ -7,6 +7,7 @@ use incan_lang::lang::surface::constructors::{self, ConstructorId};
 use incan_lang::lang::surface::dict_methods::DictMethodId;
 use incan_lang::lang::surface::iterator_methods::IteratorMethodId;
 use incan_lang::lang::surface::option_methods::OptionMethodId;
+use incan_lang::lang::surface::result_methods::ResultMethodId;
 use incan_lang::lang::surface::string_methods::{self, StringMethodId};
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_semantics_core::SymbolOrigin;
@@ -18,6 +19,51 @@ use incan_lang::lang::keywords::KeywordId;
 use incan_semantics_core::SurfaceFeatureKey;
 
 use super::flow::{Graph, LoanId};
+
+/// Authenticate the receiver loan produced by the selected exclusive Option payload accessor.
+pub(super) fn selects_mutable_option_payload(facts: &TypeCheckInfo, span: Span) -> bool {
+    facts.resolved_builtin_method_call(span) == Some(BuiltinMethodId::Option(OptionMethodId::AsMut))
+}
+
+/// Whether the checked builtin evaluates its receiver and inputs as reads. These families return independent
+/// storage, except for collection elements whose checked result can retain an existing loan.
+pub(super) fn observes_inputs(operation: BuiltinMethodId, arguments: &[CallArg]) -> bool {
+    matches!(
+        operation,
+        BuiltinMethodId::Str(_)
+            | BuiltinMethodId::FrozenStr(_)
+            | BuiltinMethodId::Float(..)
+            | BuiltinMethodId::IntegerHelper(..)
+            | BuiltinMethodId::NumericResize(..)
+            | BuiltinMethodId::Dict(DictMethodId::Keys | DictMethodId::Values | DictMethodId::ContainsKey)
+            | BuiltinMethodId::Result(ResultMethodId::IsOk | ResultMethodId::IsErr)
+            | BuiltinMethodId::Option(OptionMethodId::Copied)
+    ) || (operation == BuiltinMethodId::Dict(DictMethodId::Get) && arguments.len() == 1)
+}
+
+/// Whether the selected Result method consumes its carrier and calls a callback synchronously.
+pub(super) fn transforms_result(operation: BuiltinMethodId) -> bool {
+    matches!(
+        operation,
+        BuiltinMethodId::Result(
+            ResultMethodId::Map
+                | ResultMethodId::MapErr
+                | ResultMethodId::AndThen
+                | ResultMethodId::OrElse
+                | ResultMethodId::Inspect
+                | ResultMethodId::InspectErr
+        )
+    )
+}
+
+/// Whether the selected carrier operation extracts its payload by value.
+pub(super) fn extracts_carrier_payload(operation: BuiltinMethodId) -> bool {
+    matches!(
+        operation,
+        BuiltinMethodId::Option(OptionMethodId::Unwrap | OptionMethodId::UnwrapOr)
+            | BuiltinMethodId::Result(ResultMethodId::Unwrap | ResultMethodId::UnwrapOr)
+    )
+}
 
 /// Return the lazy iterator member authenticated for one checked call span.
 ///

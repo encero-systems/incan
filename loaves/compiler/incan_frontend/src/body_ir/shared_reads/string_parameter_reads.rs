@@ -1,7 +1,8 @@
 use super::{
     Candidate, FieldTypes, HashMap, HashSet, IncanPrimitiveType, IncanType, ReadContext, Signatures, argument_uses,
-    bir, call_parameter, overlapping, temporary_is_read_only, walk, walk_mut,
+    bir, call_argument_slot, call_parameter, overlapping, temporary_is_read_only, walk, walk_mut,
 };
+use crate::typechecker::TypeCheckInfo;
 
 /// Retain a compiler-created text or nominal argument as a reference when its source and complete use are
 /// observations. This closes the representation gap between an inferred-shared callee and the expression temporary
@@ -12,6 +13,7 @@ pub(super) fn retain_shared_call_temporaries(
     signatures: &Signatures,
     field_types: &FieldTypes,
     candidates: &HashSet<Candidate>,
+    facts: Option<&TypeCheckInfo>,
 ) {
     let shared_parameters = body
         .params
@@ -40,7 +42,7 @@ pub(super) fn retain_shared_call_temporaries(
             derived: true,
         };
         if temporary_is_read_only(&body.block.stmts, &context, false)
-            && has_retainable_initializer(&body.block.stmts, &body.locals, &shared_parameters, local)
+            && has_retainable_initializer(&body.block.stmts, &context, &shared_parameters, facts)
         {
             retained.push(local);
         }
@@ -77,10 +79,11 @@ fn lendable_carrier(ty: &IncanType) -> bool {
 /// nothing, so it does not end the loan.
 fn has_retainable_initializer(
     statements: &[bir::Statement],
-    locals: &[bir::LocalDecl],
+    context: &ReadContext<'_>,
     shared_parameters: &[bir::LocalId],
-    local: bir::LocalId,
+    facts: Option<&TypeCheckInfo>,
 ) -> bool {
+    let ReadContext { locals, local, .. } = *context;
     let mut initializers = 0;
     let mut retainable = true;
     let mut source = None;
@@ -111,9 +114,24 @@ fn has_retainable_initializer(
         if !live || consumed {
             return;
         }
-        if matches!(&statement.kind, bir::StatementKind::Call { args, .. }
-            if args.iter().any(|argument| argument_uses(argument, local)))
+        if let bir::StatementKind::Call { callee, args, .. } = &statement.kind
+            && args.iter().any(|argument| argument_uses(argument, local))
         {
+            if let Some(inputs) = facts.and_then(|facts| facts.call_input_overlaps(statement.span))
+                && let Some(source) = &source
+            {
+                retainable &= !args.iter().enumerate().any(|(index, argument)| {
+                    let Some(bir::Operand::Place(read)) = argument.as_one() else {
+                        return false;
+                    };
+                    read.fact == bir::OwnershipFact::Move
+                        && overlapping(source, &read.place)
+                        && call_argument_slot(callee, index).is_some_and(|(target, _, slot)| {
+                            target == &inputs.target && inputs.pairs.iter().any(|pair| pair.owner_slot == slot)
+                        })
+                        && super::call_copies::takes_argument(callee, index, context.signatures, context.candidates)
+                });
+            }
             consumed = true;
             return;
         }

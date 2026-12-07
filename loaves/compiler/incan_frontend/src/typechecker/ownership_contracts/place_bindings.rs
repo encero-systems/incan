@@ -12,6 +12,17 @@ use super::{
     AssignmentStmt, BindingKind, CompileError, Expr, InputFlow, Span, Spanned, TypeCheckInfo, TypeChecker, Unavailable,
 };
 
+mod call_inputs;
+pub(in crate::typechecker) use call_inputs::PendingAccess;
+pub use call_inputs::PendingPlaceChecks;
+
+impl TypeCheckInfo {
+    /// Place-binding warnings that need the settled input mode of a selected source callable.
+    pub fn pending_place_checks(&self) -> impl Iterator<Item = &std::sync::Arc<PendingPlaceChecks>> {
+        self.protocols.pending_place_checks.values()
+    }
+}
+
 const CODE: &str = "INCAN-T0125";
 
 impl TypeChecker {
@@ -77,20 +88,49 @@ impl TypeChecker {
 
     /// Activate the same ownership graph for a computed property only when it declares a place binding.
     pub(in crate::typechecker) fn record_property_place_bindings(
-        &self,
+        &mut self,
         body: &[Spanned<super::Statement>],
         span: Span,
         warnings: &mut Vec<CompileError>,
     ) {
         let places = candidates(warnings);
+        let identity = self.current_body_identity().cloned();
         if !places.is_empty() {
-            settle(
+            if let Some(identity) = &identity {
+                let body = body.first().zip(body.last()).map(|(first, last)| Span {
+                    end: last.span.end,
+                    ..first.span
+                });
+                if body.is_some() {
+                    super::native::retain_native_input_calls(
+                        &mut self.type_info.protocols,
+                        &self.type_info.rust,
+                        identity,
+                        body,
+                    );
+                }
+            }
+            let pending = settle(
                 warnings,
                 span,
                 super::source::build_property(self, body, span, &places),
                 &[],
                 &self.type_info,
             );
+            self.retain_pending_place_checks(span, pending);
+        }
+        if let Some(identity) = &identity {
+            self.drop_ordinary_input_calls(identity);
+        }
+    }
+
+    /// Keep diagnostic-dependent graph input with its checked body, including across selected body replay.
+    pub(super) fn retain_pending_place_checks(&mut self, span: Span, pending: Option<PendingPlaceChecks>) {
+        if let Some(pending) = pending {
+            self.type_info
+                .protocols
+                .pending_place_checks
+                .insert(span, std::sync::Arc::new(pending));
         }
     }
 }
@@ -217,9 +257,11 @@ pub(super) fn settle(
     graph: Result<Graph, Unavailable>,
     view_errors: &[CompileError],
     facts: &TypeCheckInfo,
-) {
+) -> Option<PendingPlaceChecks> {
     let findings = match graph {
-        Ok(mut graph) if view_errors.is_empty() => findings(&mut graph, owner, facts),
+        Ok(graph) if view_errors.is_empty() => {
+            return settle_warnings(warnings, owner, graph, facts);
+        }
         Ok(_) => Err(Unavailable {
             span: owner,
             reason: "returned view does not borrow its declared source".into(),
@@ -227,6 +269,42 @@ pub(super) fn settle(
         Err(unavailable) => Err(unavailable),
     };
     publish(warnings, owner, findings);
+    None
+}
+
+/// Keep a completed projected graph only when a diagnostic still depends on a settled callable input.
+fn settle_warnings(
+    warnings: &mut Vec<CompileError>,
+    owner: Span,
+    mut graph: Graph,
+    facts: &TypeCheckInfo,
+) -> Option<PendingPlaceChecks> {
+    let result = project(&mut graph).and_then(|projection| {
+        let first = projection.first;
+        let analysis = analyze(&graph, first, owner)?;
+        let calls = call_inputs::required(&graph, &analysis, facts);
+        Ok((first, analysis, calls))
+    });
+    match result {
+        Ok((first, analysis, calls)) if calls.is_empty() => {
+            publish(
+                warnings,
+                owner,
+                Ok(migration_findings(&graph, &analysis, first, facts, &BTreeSet::new())),
+            );
+        }
+        Ok((first, _, calls)) => {
+            return Some(PendingPlaceChecks::new(
+                owner,
+                graph,
+                first,
+                calls,
+                candidates(warnings),
+            ));
+        }
+        Err(unavailable) => publish(warnings, owner, Err(unavailable)),
+    }
+    None
 }
 
 /// Narrow warnings after settling existing input semantics. Prospective conflicts never enter that proof.
@@ -286,6 +364,43 @@ struct Finding {
 /// Reinterpret source events in place, retaining only displaced events and affected loan entries. The baseline
 /// graph, including every stable node and loan identity used by executable consumers, is restored on every result.
 fn findings(graph: &mut Graph, owner: Span, facts: &TypeCheckInfo) -> Result<BTreeMap<Span, Finding>, Unavailable> {
+    let projection = project(graph)?;
+    let result = analyze(graph, projection.first, owner)
+        .map(|analysis| migration_findings(graph, &analysis, projection.first, facts, &BTreeSet::new()));
+    projection.restore(graph);
+    result
+}
+
+/// Validate the prospective CFG with the same liveness and conflict rules as the existing executable graph.
+fn analyze(graph: &Graph, first: usize, owner: Span) -> Result<Analysis, Unavailable> {
+    flow::analyze_place_bindings(graph, first).map_err(|fault| Unavailable {
+        span: owner,
+        reason: fault.0.into(),
+    })
+}
+
+/// The displaced operations and loans are needed only when restoring the executable graph.
+struct ProjectedPlaceBindings {
+    first: usize,
+    events: Vec<(usize, Event)>,
+    loans: Vec<(usize, Loan)>,
+}
+
+impl ProjectedPlaceBindings {
+    /// Restore the same node and loan identities consumed by the executable profile.
+    fn restore(self, graph: &mut Graph) {
+        for (index, event) in self.events {
+            graph.nodes[index].event = event;
+        }
+        for (index, loan) in self.loans {
+            graph.loans[index] = loan;
+        }
+        graph.loans.truncate(self.first);
+    }
+}
+
+/// Substitute prospective loans without changing any graph edges or the identity of an existing node.
+fn project(graph: &mut Graph) -> Result<ProjectedPlaceBindings, Unavailable> {
     let first = graph.loans.len();
     let mut projection = PlaceProjection {
         aliases: BTreeMap::new(),
@@ -355,20 +470,11 @@ fn findings(graph: &mut Graph, owner: Span, facts: &TypeCheckInfo) -> Result<BTr
             Some((index, std::mem::replace(&mut node.event, projected)))
         })
         .collect::<Vec<_>>();
-    let result = flow::analyze_place_bindings(graph, first)
-        .map(|analysis| migration_findings(graph, &analysis, first, facts))
-        .map_err(|fault| Unavailable {
-            span: owner,
-            reason: fault.0.into(),
-        });
-    for (index, event) in previous_events {
-        graph.nodes[index].event = event;
-    }
-    for (index, loan) in previous_loans {
-        graph.loans[index] = loan;
-    }
-    graph.loans.truncate(first);
-    result
+    Ok(ProjectedPlaceBindings {
+        first,
+        events: previous_events,
+        loans: previous_loans,
+    })
 }
 
 /// A Copy capture records its construction-time read and no closure-call accesses. Until the graph retains that
@@ -443,6 +549,7 @@ fn migration_findings(
     analysis: &Analysis,
     first: usize,
     facts: &TypeCheckInfo,
+    moves: &BTreeSet<usize>,
 ) -> BTreeMap<Span, Finding> {
     let mut result = BTreeMap::new();
     for conflict in &analysis.conflicts {
@@ -470,15 +577,45 @@ fn migration_findings(
         }
     }
     for conflict in &analysis.conflicts {
+        let operation = &graph.nodes[conflict.node];
+        match (&conflict.kind, &operation.event) {
+            (
+                ConflictKind::Permission,
+                Event::Access {
+                    through: Some(alias), ..
+                },
+            ) if moves.contains(&conflict.node) && alias.0 >= first => {
+                result.entry(graph.loans[alias.0].span).or_insert_with(|| Finding {
+                    reason: "a later call takes ownership of the borrowed value",
+                    related: vec![(operation.span, "this ordinary input transfers the source")],
+                });
+            }
+            (ConflictKind::Moved(source), Event::Borrow(alias)) if moves.contains(source) && alias.0 >= first => {
+                result.entry(graph.loans[alias.0].span).or_insert_with(|| Finding {
+                    reason: "the source is moved before this loan starts",
+                    related: vec![(graph.nodes[*source].span, "this ordinary input transfers the source")],
+                });
+            }
+            _ => {}
+        }
+    }
+    for conflict in &analysis.conflicts {
         if let ConflictKind::ActiveLoan(active) = conflict.kind {
             let operation = &graph.nodes[conflict.node];
             if active.0 >= first {
-                live_conflict(graph, analysis, &mut result, conflict.node, active, active);
+                live_conflict(
+                    graph,
+                    analysis,
+                    &mut result,
+                    (conflict.node, moves.contains(&conflict.node)),
+                    active,
+                    active,
+                );
             }
             if let Event::Borrow(created) = operation.event
                 && created.0 >= first
             {
-                live_conflict(graph, analysis, &mut result, conflict.node, active, created);
+                live_conflict(graph, analysis, &mut result, (conflict.node, false), active, created);
             }
         }
     }
@@ -491,7 +628,7 @@ fn live_conflict(
     graph: &Graph,
     analysis: &Analysis,
     findings: &mut BTreeMap<Span, Finding>,
-    node: usize,
+    (node, moved_at_call): (usize, bool),
     active: LoanId,
     declaration: LoanId,
 ) {
@@ -499,6 +636,7 @@ fn live_conflict(
     findings.entry(borrowed.span).or_insert_with(|| {
         let operation = &graph.nodes[node];
         let reason = match operation.event {
+            _ if moved_at_call => "the owner is replaced or moved while this loan is live",
             Event::Access {
                 access: Access::Replace,
                 ref place,

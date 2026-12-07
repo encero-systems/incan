@@ -219,6 +219,24 @@ impl TypeCheckInfo {
         &self,
         call: &InputCall,
     ) -> Result<Option<&crate::ownership_metadata::CheckedOwnershipContract>, &'static str> {
+        self.checked_input_contract(call, false)
+    }
+
+    /// Authenticate the instantiation selected for the prospective source graph. The native proof still requires
+    /// the executable profile's concrete header.
+    pub(super) fn selected_prospective_input_contract(
+        &self,
+        call: &InputCall,
+    ) -> Result<Option<&crate::ownership_metadata::CheckedOwnershipContract>, &'static str> {
+        self.checked_input_contract(call, true)
+    }
+
+    /// Read the checked contract for either consumer of the same selected declaration.
+    fn checked_input_contract(
+        &self,
+        call: &InputCall,
+        prospective: bool,
+    ) -> Result<Option<&crate::ownership_metadata::CheckedOwnershipContract>, &'static str> {
         let contract = self.declarations.ownership_contracts.get(&call.callee);
         match call.kind {
             // A native call's contract is the one its selected Rust signature gives it.
@@ -244,7 +262,7 @@ impl TypeCheckInfo {
                 }
                 Ok(Some(contract))
             }
-            InputCallKind::Ordinary => self.ordinary_input_contract(call, contract),
+            InputCallKind::Ordinary => self.ordinary_input_contract(call, contract, prospective),
             InputCallKind::Indirect => {
                 if !matches!(
                     call.callee.kind,
@@ -263,13 +281,14 @@ impl TypeCheckInfo {
         }
     }
 
-    /// Authenticate an ordinary invocation: the compiler-selected `Clone.clone` and `Result.map_err` surfaces have no
-    /// contract, and any other ordinary callee must be a canonical source declaration whose checked header the call
-    /// keeps unchanged.
+    /// Authenticate an ordinary invocation from its canonical source declaration and checked call-site header.
+    /// The current executable proof also requires its admitted declaration shape. The compiler-owned clone and
+    /// error-mapping operations authenticate their respective builtin selections.
     fn ordinary_input_contract(
         &self,
         call: &InputCall,
         contract: Option<&crate::ownership_metadata::CheckedOwnershipContract>,
+        prospective: bool,
     ) -> Result<Option<&crate::ownership_metadata::CheckedOwnershipContract>, &'static str> {
         let selected_clone = call.callee
             == crate::symbols::canonical_builtin_member_identity(
@@ -294,6 +313,25 @@ impl TypeCheckInfo {
             self.require_builtin_map_err_surface(call, contract)?;
             return Ok(None);
         }
+        if prospective && call.prospective_only && call.parameters.is_empty() {
+            let selected_receiver = if super::builtins::selects_mutable_option_payload(self, call.site) {
+                Some(crate::ast::Receiver::Mutable)
+            } else if self.is_compiler_generated_member_identity(&call.callee) {
+                Some(crate::ast::Receiver::Immutable)
+            } else {
+                None
+            };
+            if selected_receiver.is_some() {
+                if call.receiver == selected_receiver
+                    && call.owner.is_some()
+                    && self.resolved_identity(call.site) == Some(&call.callee)
+                    && contract.is_none()
+                {
+                    return Ok(None);
+                }
+                return Err("compiler-owned member differs from its checked receiver");
+            }
+        }
         if !matches!(
             call.callee.origin,
             SymbolOrigin::Module(_) | SymbolOrigin::Package { .. }
@@ -305,6 +343,11 @@ impl TypeCheckInfo {
         }
         if self.call_site_callable_params(call.site) != Some(call.parameters.as_slice()) {
             return Err("ordinary invocation differs from its selected call-site header");
+        }
+        // The call binder has already authenticated the selected declaration and closed its argument slots.
+        // The prospective graph consumes that source header, including instantiations and parameter adapters.
+        if prospective {
+            return Ok(None);
         }
         let Some(binding) = self.ordinary_header_binding(call)? else {
             return Ok(None);
@@ -759,7 +802,9 @@ impl TypeCheckInfo {
                 OwnershipMode::Owned if !graph.owned_locals.contains_key(local) => {
                     return Err("owned local annotation has no retained initializer");
                 }
-                OwnershipMode::Reference => return Err("returned local dependencies require a later ownership stage"),
+                OwnershipMode::Reference => {
+                    return Err("returned local dependencies require a later ownership stage");
+                }
                 _ => {}
             }
         }
