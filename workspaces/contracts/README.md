@@ -110,4 +110,6 @@ Graph exports are captured to scratch files and decoded one record at a time. Th
 
 For installed verification, pinned release bundles, and the committed PASS-key regression gate, see [Verify an installed release toolchain](release-ci.md).
 
+Use `--plan-operands PRODUCER` to compare the whole and keyed native-interface records for the selected executable cases. Build `src/contract_plan_operands.incn` from the Oven workspace with the installed compiler and supply that executable as `PRODUCER`. Each `PLAN` row records equality, the first differing byte and both digests, or the reason the case cannot be compared. With an explicit `--scratch` directory, both compiler reports remain available for inspection.
+
 Set `CONTRACT_TIMINGS=1` to print elapsed milliseconds for each child invocation, each case comparison and each family. Family timings include discovery, execution and comparison, with the units Oven reported compiling or reusing. A batched case's comparison excludes its earlier execution; invocation timings name the case project or shared compilation project. These observations leave commands, expectations and verdicts unchanged.
