@@ -50,8 +50,8 @@ pub use const_eval::{
     const_operator_not_allowed, const_rust_item_not_constant, const_rust_metadata_unavailable, const_self_not_allowed,
     const_slice_component_requires_int, const_slice_step_zero, const_slicing_requires_string,
     const_string_index_out_of_range, const_string_index_requires_int, const_unary_op_not_supported, const_zero_divisor,
-    constructor_single_arg_required, explicit_call_site_type_args_not_supported, explicit_type_arg_arity,
-    frozen_collection_has_no_constructor,
+    constructor_single_arg_required, empty_collection_source_has_no_type, explicit_call_site_type_args_not_supported,
+    explicit_type_arg_arity, frozen_collection_has_no_constructor,
 };
 pub use derive_contract::{
     derive_member_lacks_derive, derive_not_applicable, derive_requires_derive, dunder_conflicts_with_derive,

@@ -129,9 +129,9 @@ impl TypeChecker {
         self.check_builtin_call_inner(name, args, call_span, expected_return_ty, true)
     }
 
-    /// Return exact type arguments from a context that matches one zero-argument collection constructor.
+    /// Return exact type arguments from a context that matches a collection constructor.
     ///
-    /// This is deliberately stricter than ordinary compatibility: an empty `Set()` or `Dict()` can adopt a
+    /// This is deliberately stricter than ordinary compatibility: an empty constructor can adopt a
     /// destination's arguments only when the canonical collection identity and arity already agree. Other calls retain
     /// their existing argument-derived inference so a contextual type never reclassifies the constructor. A borrowed
     /// destination is matched by its referent, as for a collection literal: the call builds the referent and the use
@@ -812,6 +812,38 @@ impl TypeChecker {
         }
     }
 
+    /// Check a conversion source once, giving an empty literal the matching result's element or entry types.
+    ///
+    /// A populated source keeps its own inferred type. For `set([])`, the empty source is still a list.
+    fn check_collection_constructor_source(
+        &mut self,
+        arg: &Spanned<Expr>,
+        constructor: CollectionTypeId,
+        expected: Option<&ResolvedType>,
+    ) -> Option<ResolvedType> {
+        let mut literal = &arg.node;
+        while let Expr::Paren(inner) = literal {
+            literal = &inner.node;
+        }
+        let arity = match literal {
+            Expr::Dict(entries) if entries.is_empty() && constructor == CollectionTypeId::Dict => 2,
+            Expr::List(entries) if entries.is_empty() && constructor != CollectionTypeId::Dict => 1,
+            _ => return Some(self.check_expr(arg)),
+        };
+        let hint = match Self::matching_collection_constructor_args(expected, constructor, arity) {
+            Some([element]) if *element != ResolvedType::Unknown => list_ty(element.clone()),
+            Some([key, value]) if *key != ResolvedType::Unknown && *value != ResolvedType::Unknown => {
+                dict_ty(key.clone(), value.clone())
+            }
+            _ => {
+                self.errors
+                    .push(errors::empty_collection_source_has_no_type(constructor, arg.span));
+                return None;
+            }
+        };
+        Some(self.check_expr_with_expected(arg, Some(&hint)))
+    }
+
     /// Retain dictionary construction only after a valid dictionary source or contextual empty constructor.
     fn check_builtin_dict_constructor(
         &mut self,
@@ -824,7 +856,9 @@ impl TypeChecker {
         // lowering so the call never reaches emission as an ordinary function named `dict` (#1852).
         let (key_ty, val_ty) = if let Some(arg) = args.first() {
             let arg_expr = Self::call_arg_expr(arg);
-            let arg_ty = self.check_expr(arg_expr);
+            let Some(arg_ty) = self.check_collection_constructor_source(arg_expr, cid, expected_return_ty) else {
+                return ResolvedType::Unknown;
+            };
             match &arg_ty {
                 ResolvedType::Generic(name, type_args)
                     if collection_type_id(name.as_str()) == Some(CollectionTypeId::Dict) && type_args.len() >= 2 =>
@@ -864,7 +898,9 @@ impl TypeChecker {
         // for lowering so the call never reaches emission as an ordinary function named `list` (#1464).
         let elem_ty = if let Some(arg) = args.first() {
             let arg_expr = Self::call_arg_expr(arg);
-            let arg_ty = self.check_expr(arg_expr);
+            let Some(arg_ty) = self.check_collection_constructor_source(arg_expr, cid, expected_return_ty) else {
+                return ResolvedType::Unknown;
+            };
             // A Rust value iterates through its retained `IntoIterator` hooks, as in a loop header.
             let item_ty = match &arg_ty {
                 ResolvedType::RustPath(_) => Some(self.infer_iterator_element_type_from_expr(arg_expr, &arg_ty)),
@@ -898,7 +934,9 @@ impl TypeChecker {
         let cid = CollectionTypeId::Set;
         let elem_ty = if let Some(arg) = args.first() {
             let arg_expr = Self::call_arg_expr(arg);
-            let arg_ty = self.check_expr(arg_expr);
+            let Some(arg_ty) = self.check_collection_constructor_source(arg_expr, cid, expected_return_ty) else {
+                return ResolvedType::Unknown;
+            };
             let source_elem_ty = match &arg_ty {
                 ResolvedType::Generic(name, type_args)
                     if (name == surface_types::as_str(SurfaceTypeId::Vec)

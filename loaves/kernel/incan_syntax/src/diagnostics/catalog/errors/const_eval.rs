@@ -4,6 +4,7 @@
 
 use crate::ast::Span;
 use incan_lang::errors::IncanError;
+use incan_lang::lang::types::collections::CollectionTypeId;
 
 use crate::diagnostics::CompileError;
 
@@ -306,6 +307,17 @@ pub fn builtin_expects_iterable(name: &str, found: &str, span: Span) -> CompileE
         format!("{name}() expects an iterable collection, str, bytes, or Iterator, got {found}"),
         span,
     )
+}
+
+/// Report an empty constructor source whose destination does not supply its types.
+pub fn empty_collection_source_has_no_type(constructor: CollectionTypeId, span: Span) -> CompileError {
+    let message = if constructor == CollectionTypeId::Dict {
+        "The key and value types of this empty dictionary are not known"
+    } else {
+        "The element type of this empty list is not known"
+    };
+    CompileError::type_error(message.to_owned(), span)
+        .with_hint("Add a type annotation that supplies the collection's types".to_owned())
 }
 
 /// Report a frozen collection type (`FrozenList`, `FrozenDict`, `FrozenSet`) called as a value constructor.
