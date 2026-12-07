@@ -10,13 +10,14 @@ impl Builder<'_> {
         expression: &Spanned<Expr>,
         parameter: &CallableParam,
         mode: Option<OwnershipMode>,
-        ordinary_callee: bool,
+        ordinary_argument: Option<super::value_uses::OrdinaryArgumentKind>,
         closed_enum_parameter_observer: bool,
         selected_result_map_err: bool,
         accepts_fresh_inferred: bool,
         invocation: Span,
         incoming: Vec<usize>,
     ) -> Result<(Vec<usize>, Option<LoanId>), Unavailable> {
+        let ordinary_callee = matches!(ordinary_argument, Some(super::value_uses::OrdinaryArgumentKind::Direct));
         match mode {
             Some(OwnershipMode::Borrowed | OwnershipMode::BorrowedMut) => {
                 let (source, incoming) = self.borrowed_input_source(expression, invocation, incoming)?;
@@ -73,10 +74,8 @@ impl Builder<'_> {
             None if self.mutable_ordinary_local_argument(expression, parameter, ordinary_callee)? => self
                 .expression(expression, incoming, false)
                 .map(|outgoing| (outgoing, None)),
-            // A checked string, bytes, empty option or fieldless enum literal creates fresh storage for an immutable
-            // ordinary slot. An authenticated payload-variant call is equally fresh, while its normal
-            // construction evaluates every payload. None has a caller-owned source place, so no stored
-            // ValueUse authority is invented.
+            // A literal, variant construction or independent projection on a temporary can supply an ordinary slot
+            // without exposing a caller-owned source place.
             None if self.fresh_ordinary_argument(expression, parameter, ordinary_callee)? => self
                 .expression(expression, incoming, false)
                 .map(|outgoing| (outgoing, None)),
@@ -87,11 +86,11 @@ impl Builder<'_> {
                 .map(|outgoing| (outgoing, None)),
             // Current-source classification is the one authority for exact independent stored reads. Restored
             // records carry no classification and therefore retain the existing ordinary-argument refusal.
-            None if ordinary_callee
-                && !parameter.is_mut
+            None if !parameter.is_mut
+                && let Some(kind) = ordinary_argument
                 && let Some(plan) = self.classify_value_use(
                     expression,
-                    super::value_uses::ValueUseContext::OrdinaryArgument(parameter),
+                    super::value_uses::ValueUseContext::OrdinaryArgument(parameter, kind),
                 )? =>
             {
                 self.apply_value_use(expression, plan, incoming)
@@ -215,7 +214,7 @@ impl Builder<'_> {
                 .is_some_and(|permission| permission.exclusive && permission.writable && permission.transferable))
     }
 
-    /// Whether one immutable ordinary slot receives exact fresh scalar storage rather than observing a stored place.
+    /// Whether an immutable ordinary slot receives an exact fresh value without borrowing caller storage.
     pub(super) fn fresh_ordinary_argument(
         &mut self,
         expression: &Spanned<Expr>,
@@ -240,7 +239,9 @@ impl Builder<'_> {
                         .is_some_and(|identity| {
                             identity.kind == incan_semantics_core::SemanticSourceTargetKind::Enum
                         }));
-        if !literal && !checked_variant {
+        let fresh_projection =
+            super::call_results::call_result_projection(&self.checker.type_info, expression).is_some();
+        if !literal && !checked_variant && !fresh_projection {
             return Ok(false);
         }
         if !ordinary_callee

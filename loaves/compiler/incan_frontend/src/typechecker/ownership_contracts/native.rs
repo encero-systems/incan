@@ -100,6 +100,7 @@ fn native_input_call(
         callee,
         parameters,
         receiver,
+        generic_result_source: None,
     };
     let contract = CheckedOwnershipContract {
         schema_version: 1,

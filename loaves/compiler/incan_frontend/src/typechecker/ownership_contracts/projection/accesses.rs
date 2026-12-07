@@ -9,10 +9,13 @@ use incan_semantics_core::{HirSourceSpan, IncanInputAccess, SemanticSourceTarget
 use super::{CheckedInputBody, flow};
 use crate::ast::{
     AssertKind, AssignmentStmt, BindingKind, CallArg, Condition, Expr, FStringPart, ForStmt, ListEntry, Literal,
-    MatchBody, Spanned, Statement, TupleUnpackStmt,
+    MatchBody, Spanned, Statement,
 };
 use crate::typechecker::ownership_contracts::CallableSource;
 use crate::typechecker::type_info::CheckedCallTarget;
+
+mod assignments;
+mod local_borrows;
 
 impl CheckedInputBody<'_> {
     /// Every stored source read and write must exist with its canonical place, access kind and loan route. The
@@ -295,6 +298,30 @@ impl SourceAccesses<'_, '_> {
 
     /// Match one stored-place read or move, including dependencies held by an owned aggregate local.
     fn stored_place_access(&mut self, expression: &Spanned<Expr>, consume: bool) -> Result<(), &'static str> {
+        if let Some(projection) =
+            super::super::source::call_results::call_result_projection(self.proof.facts, expression)
+        {
+            self.expression(projection.call, false)?;
+            for index in projection.indices {
+                self.expression(index, false)?;
+            }
+            if projection.retains_source {
+                let loans: Vec<_> = self
+                    .proof
+                    .graph
+                    .loans
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, loan)| loan.span == projection.call.span)
+                    .map(|(index, _)| flow::LoanId(index))
+                    .collect();
+                if loans.is_empty() {
+                    return Err("call result projection has no retained source loan");
+                }
+                self.closure_capture_accesses(expression.span, &loans)?;
+            }
+            return Ok(());
+        }
         self.place_evaluation(expression)?;
         let (place, through) = self.place(expression)?.ok_or("source access has no stored place")?;
         if let flow::Root::Binding(root) = &place.root
@@ -328,39 +355,79 @@ impl SourceAccesses<'_, '_> {
                 Some(CallArg::Positional(value) | CallArg::Named(_, value)) => value,
                 _ => return Err("source access call has no fixed written argument"),
             };
-            // A closure local passed on first uses the borrow it holds, then is read itself.
-            if argument.access == IncanInputAccess::Inferred
-                && let Some(closure) = self.closure_callee(value)
-            {
-                let loans: Vec<_> = closure.loans.iter().map(|(_, id)| *id).collect();
-                self.closure_capture_accesses(value.span, &loans)?;
-            }
-            if argument.access == IncanInputAccess::Inferred
-                && matches!(value.node, Expr::Closure(..))
-                && receiver.is_some_and(|receiver| {
-                    self.proof
-                        .capture_free_result_map_err_callback(invocation_span, receiver, arguments)
-                })
-            {
-                continue;
-            }
-            let source = self.place(value)?;
-            match argument.access {
-                IncanInputAccess::Owned => {
-                    if let Some((place, _)) = source {
-                        self.constrained.insert(place.root);
-                    }
-                    self.expression(value, true)?;
-                }
-                IncanInputAccess::Shared | IncanInputAccess::InferredShared | IncanInputAccess::Exclusive
-                    if source.is_some() => {}
-                IncanInputAccess::Shared | IncanInputAccess::InferredShared | IncanInputAccess::Exclusive => {
-                    self.expression(value, true)?
-                }
-                IncanInputAccess::Inferred => self.expression(value, false)?,
-            }
+            self.invocation_argument(invocation_span, receiver, argument, value, arguments)?;
         }
         Ok(())
+    }
+
+    /// Authenticate a written argument's exact source expression and replay its selected access.
+    fn invocation_argument(
+        &mut self,
+        invocation_span: HirSourceSpan,
+        receiver: Option<&Spanned<Expr>>,
+        argument: &flow::InvocationArgument,
+        value: &Spanned<Expr>,
+        arguments: &[CallArg],
+    ) -> Result<(), &'static str> {
+        if argument.span != value.span {
+            return Err("source access argument differs from its checked expression");
+        }
+        // A closure local passed on first uses the borrow it holds, then is read itself.
+        if argument.access == IncanInputAccess::Inferred
+            && let Some(closure) = self.closure_callee(value)
+        {
+            let loans: Vec<_> = closure.loans.iter().map(|(_, id)| *id).collect();
+            self.closure_capture_accesses(value.span, &loans)?;
+        }
+        if argument.access == IncanInputAccess::Inferred
+            && matches!(value.node, Expr::Closure(..))
+            && receiver.is_some_and(|receiver| {
+                self.proof
+                    .capture_free_result_map_err_callback(invocation_span, receiver, arguments)
+            })
+        {
+            return Ok(());
+        }
+        let source = self.place(value)?;
+        match argument.access {
+            IncanInputAccess::Owned => {
+                if let Some((place, _)) = source {
+                    self.constrained.insert(place.root);
+                }
+                self.expression(value, true)?;
+            }
+            IncanInputAccess::Shared | IncanInputAccess::InferredShared | IncanInputAccess::Exclusive
+                if source.is_some() => {}
+            IncanInputAccess::Shared | IncanInputAccess::InferredShared | IncanInputAccess::Exclusive => {
+                self.expression(value, true)?
+            }
+            IncanInputAccess::Inferred => self.expression(value, false)?,
+        }
+        Ok(())
+    }
+
+    /// A selected equality must keep the original left receiver and its single right operand at slot zero.
+    fn equality_access(
+        &mut self,
+        span: HirSourceSpan,
+        left: &Spanned<Expr>,
+        right: &Spanned<Expr>,
+    ) -> Result<(), &'static str> {
+        let invocation = self
+            .proof
+            .graph
+            .invocations
+            .get(&span)
+            .ok_or("selected equality has no invocation")?;
+        let [argument] = invocation.arguments.as_slice() else {
+            return Err("selected equality has no single right operand");
+        };
+        let loan = invocation.receiver.and_then(|loan| self.proof.graph.loans.get(loan.0));
+        if argument.slot != 0 || argument.written_position != 0 || !loan.is_some_and(|loan| loan.span == left.span) {
+            return Err("selected equality operands differ from the checked invocation");
+        }
+        self.fresh_method_receiver(left, invocation)?;
+        self.invocation_argument(span, Some(left), argument, right, &[])
     }
 
     /// Visit source expressions according to the producer's actual evaluation policy. Borrowing a stored place
@@ -397,8 +464,12 @@ impl SourceAccesses<'_, '_> {
                 }
             }
             Expr::Binary(left, _, right) => {
-                self.expression(left, false)?;
-                self.expression(right, false)?;
+                if self.proof.facts.selected_equality_input_call(expression.span).is_some() {
+                    self.equality_access(expression.span, left, right)?;
+                } else {
+                    self.expression(left, false)?;
+                    self.expression(right, false)?;
+                }
             }
             Expr::FString(parts) => {
                 for part in parts {
@@ -829,38 +900,6 @@ impl SourceAccesses<'_, '_> {
             }))
     }
 
-    /// Unpacking a call that carries a view in one tuple element evaluates the call; the view's name takes a borrow
-    /// keyed to it, as a view local does, and the other names are new owners of their elements.
-    fn tuple_unpack(&mut self, unpack: &TupleUnpackStmt) -> Result<(), &'static str> {
-        self.expression(&unpack.value, false)?;
-        let call = self.proof.view_call_span(&unpack.value);
-        for (name, &span) in unpack.names.iter().zip(&unpack.name_spans) {
-            let identity = self
-                .proof
-                .facts
-                .resolved_write_identity(span, name)
-                .ok_or("source unpacking lacks a canonical target")?
-                .clone();
-            match self.proof.graph.local_loans.get(&identity) {
-                Some(id) => {
-                    let loan = self
-                        .proof
-                        .graph
-                        .loans
-                        .get(id.0)
-                        .ok_or("unpacked view has no result loan")?;
-                    if loan.span != call {
-                        return Err("unpacked view differs from its initializer call");
-                    }
-                }
-                None => {
-                    self.known.insert(flow::Root::Binding(identity));
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Validate a declaration or whole binding replacement only after its actual initializer has been evaluated.
     fn assignment(&mut self, assignment: &AssignmentStmt) -> Result<(), &'static str> {
         let root = self
@@ -875,6 +914,9 @@ impl SourceAccesses<'_, '_> {
         // A closure binding reads or borrows its captures where it is built; those events are its retained record's.
         if let Expr::Closure(params, body) = &assignment.value.node {
             return self.closure_binding(&root, &assignment.value, params, body);
+        }
+        if mode.is_none() && self.local_element_reference(assignment, &root)? {
+            return Ok(());
         }
         // A new unannotated local whose loan is its initializer call's result aliases a returned view: the call is
         // evaluated, and the binding takes a borrow rather than a value. `?` takes a carried view out of its call.
@@ -933,7 +975,7 @@ impl SourceAccesses<'_, '_> {
             {
                 return Err("source alias initializer differs from its checked storage");
             }
-            return Ok(());
+            return self.place_evaluation(&assignment.value);
         }
         if mode.is_some_and(|mode| mode.mode == OwnershipMode::Owned)
             && let Some((source, _)) = &source
@@ -941,35 +983,12 @@ impl SourceAccesses<'_, '_> {
             self.constrained.insert(source.root.clone());
         }
         self.expression(&assignment.value, true)?;
-        if let Some(id) = self.proof.graph.local_loans.get(&root) {
-            let loan = self
-                .proof
-                .graph
-                .loans
-                .get(id.0)
-                .ok_or("source assignment alias loan is absent")?;
-            return self.access(assignment.name_span, &loan.source, Some(*id), flow::Access::Write);
-        }
-        let binding = flow::Root::Binding(root);
-        let known = self.known.contains(&binding);
-        self.known.insert(binding.clone());
         if mode.is_some()
             || source.is_some_and(|(source, through)| through.is_some() || self.constrained.contains(&source.root))
         {
-            self.constrained.insert(binding.clone());
+            self.constrained.insert(flow::Root::Binding(root.clone()));
         }
-        if known || matches!(assignment.binding, BindingKind::Reassign) {
-            self.access(
-                assignment.name_span,
-                &flow::Place {
-                    root: binding,
-                    projection: Vec::new(),
-                },
-                None,
-                flow::Access::Replace,
-            )?;
-        }
-        Ok(())
+        self.name_write(root, assignment.binding, assignment.name_span)
     }
 
     /// A closure binding reads or borrows its captures where it is built, so its graph events are its retained
@@ -1021,6 +1040,9 @@ impl SourceAccesses<'_, '_> {
                     return Ok(false);
                 }
                 Statement::Assignment(assignment) => self.assignment(assignment)?,
+                Statement::ChainedAssignment(chain) => {
+                    self.multiple_name_writes(&chain.value, &chain.targets, &chain.target_spans, chain.binding)?
+                }
                 Statement::TupleUnpack(unpack) => self.tuple_unpack(unpack)?,
                 Statement::CompoundAssignment(assignment) => self.compound_assignment(assignment)?,
                 Statement::FieldAssignment(assignment) => self.field_assignment(assignment)?,

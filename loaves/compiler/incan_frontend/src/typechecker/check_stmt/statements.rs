@@ -320,6 +320,7 @@ impl TypeChecker {
             self.check_unannotated_assignment_target(name, unpack.binding, ty, target_span, unpack.value.span);
             self.bind_open_tuple_element(unpack.value.span, i, target_span, name);
         }
+        self.warn_unpacked_place_bindings(unpack);
     }
 
     /// Check tuple assignment targets in source order after checking the source value. Name targets use ordinary

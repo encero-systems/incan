@@ -1,0 +1,33 @@
+# behavior: A wrong argument in a comparison method is marked at the call that supplies it (#4179)
+# cli-commands:
+#   check src/main.incn
+#   build src/main.incn
+#   run src/main.incn
+# expect-stdout:
+# expect-stderr:
+#   type error: Argument 'value' of 'consume' has type mismatch: expected 'Reading', found 'Int'
+#     --> <project>/src/main.incn:25:37
+#        |
+#     25 |         return self.name == consume(1)
+#        |                                     ^
+#     --> <project>/src/main.incn:28:1
+#        |
+#     28 | def consume(value: Owned[Reading]) -> str:
+#        | ------------------------------------------ declaration of `consume`
+#     = note: Parameter 'value' of 'consume' is declared as 'Reading'
+#     = hint: Pass a value of type 'Reading' to 'consume', or change parameter 'value' to accept 'Int'
+# expect-exit: 1
+
+model Reading:
+    name: str
+
+    def __eq__(self, other: Self) -> bool:
+        return self.name == consume(1)
+
+
+def consume(value: Owned[Reading]) -> str:
+    return value.name
+
+
+def main() -> None:
+    println(Reading(name="sample") == Reading(name="sample"))

@@ -274,51 +274,6 @@ pub(super) fn inherent_methods(
         .collect()
 }
 
-/// Retain rustc-proven auto traits for closed owners, including primitives whose auto impls have no impl item.
-/// Open owners keep their explicit conditional templates; a missing proof never becomes a negative trait fact.
-pub(super) fn closed_auto_trait_impls<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    owner: Ty<'tcx>,
-    named: &mut HashSet<DefId>,
-) -> Vec<RustImplementedTrait> {
-    use rustc_infer::infer::TyCtxtInferExt;
-    use rustc_middle::ty::TypeVisitableExt;
-    use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt;
-
-    if owner.has_non_region_param() || owner.has_infer() {
-        return Vec::new();
-    }
-    let (infcx, environment) = tcx
-        .infer_ctxt()
-        .build_with_typing_env(ty::TypingEnv::fully_monomorphized());
-    [sym::Send, sym::Sync]
-        .into_iter()
-        .filter_map(|name| {
-            let trait_id = tcx.get_diagnostic_item(name)?;
-            let reference = ty::TraitRef::new(tcx, trait_id, [owner]);
-            let obligation = rustc_infer::traits::Obligation::new(
-                tcx,
-                rustc_middle::traits::ObligationCause::dummy(),
-                environment,
-                reference,
-            );
-            if !infcx.predicate_must_hold_modulo_regions(&obligation) {
-                return None;
-            }
-            named.insert(trait_id);
-            Some(RustImplementedTrait {
-                path: visible_path(tcx, trait_id),
-                self_type: display(tcx, owner),
-                mutable_reference: false,
-                type_params: Vec::new(),
-                type_arguments: Vec::new(),
-                bounds: Vec::new(),
-                associated_type_bindings: Vec::new(),
-            })
-        })
-        .collect()
-}
-
 /// Project a metadata-selected field type into the checker's structural carrier without parsing its display.
 /// Nominal paths and type parameters stay distinct; references retain the payload's semantic type for matching.
 /// Sized primitives keep their native names; only Rust's i64 and f64 use the Incan scalar shapes.
@@ -521,7 +476,7 @@ pub(super) fn trait_impls<'tcx>(
     }
     let mut implementations = implementations.into_iter().collect::<Vec<_>>();
     sort_trait_implementations(tcx, &mut implementations);
-    let mut result: Vec<_> = implementations
+    implementations
         .into_iter()
         .filter_map(|implementation| {
             if tcx.impl_polarity(implementation) != ty::ImplPolarity::Positive {
@@ -538,28 +493,29 @@ pub(super) fn trait_impls<'tcx>(
             }
             trait_impl_template(tcx, implementation, named)
         })
-        .collect();
-    result.extend(closed_auto_trait_impls(tcx, owner, named));
-    result
+        .collect()
 }
 
-/// Extract one positive implementation once for both owner and trait ABIs. Const binders remain unsupported;
-/// associated definitions and complete retained trait predicates keep their native declaration identities. Nominal
+/// Extract one positive implementation for both owner and trait ABIs. Const binders, associated definitions and
+/// retained trait predicates keep their native declaration identities. Nominal
 /// associated outputs join the same metadata closure as method returns, so their public methods remain inspectable.
 pub(super) fn trait_impl_template(
     tcx: TyCtxt<'_>,
     implementation: DefId,
     named: &mut HashSet<DefId>,
 ) -> Option<RustImplementedTrait> {
-    if tcx.impl_polarity(implementation) != ty::ImplPolarity::Positive
-        || tcx
-            .generics_of(implementation)
-            .own_params
-            .iter()
-            .any(|parameter| matches!(parameter.kind, ty::GenericParamDefKind::Const { .. }))
-    {
+    if tcx.impl_polarity(implementation) != ty::ImplPolarity::Positive {
         return None;
     }
+    recorded_impl_template(tcx, implementation, named)
+}
+
+/// Read an explicit impl without interpreting polarity. Auto-trait evidence retains polarity beside this template.
+pub(super) fn recorded_impl_template(
+    tcx: TyCtxt<'_>,
+    implementation: DefId,
+    named: &mut HashSet<DefId>,
+) -> Option<RustImplementedTrait> {
     let reference = tcx
         .impl_trait_ref(implementation)
         .instantiate_identity()
@@ -588,6 +544,13 @@ pub(super) fn trait_impl_template(
             .own_params
             .iter()
             .filter(|parameter| matches!(parameter.kind, ty::GenericParamDefKind::Type { .. }))
+            .map(|parameter| parameter.name.to_string())
+            .collect(),
+        const_params: tcx
+            .generics_of(implementation)
+            .own_params
+            .iter()
+            .filter(|parameter| matches!(parameter.kind, ty::GenericParamDefKind::Const { .. }))
             .map(|parameter| parameter.name.to_string())
             .collect(),
         type_arguments: reference.args.types().skip(1).map(|ty| display(tcx, ty)).collect(),

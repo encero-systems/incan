@@ -201,6 +201,7 @@ fn extend_continuation_for_entry(
             &c.context,
             &c.template_constructors,
         )?;
+        Arc::make_mut(&mut c.program.nominal_signatures).extend(added.nominal_signatures);
         extend_continuation_context(
             Arc::make_mut(&mut c.source_context),
             Arc::make_mut(&mut c.context),

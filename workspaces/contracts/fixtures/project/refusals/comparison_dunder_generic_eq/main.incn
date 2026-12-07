@@ -1,0 +1,28 @@
+# behavior: An expression-building equality method cannot satisfy a generic Eq bound (#1371)
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   declares `def __eq__(self, other: Self) -> Expression`, which cannot supply `Eq`
+#   Use a type that provides `Eq`
+
+from std.derives.comparison import Eq
+
+
+model Expression:
+    text: str
+
+
+model Column:
+    name: str
+
+    def __eq__(self, other: Self) -> Expression:
+        return Expression(text=f"{self.name} == {other.name}")
+
+
+def equal[T with Eq](left: T, right: T) -> bool:
+    return left == right
+
+
+def main() -> None:
+    println(equal(Column(name="status"), Column(name="amount")))

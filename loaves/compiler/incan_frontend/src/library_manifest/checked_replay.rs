@@ -286,6 +286,8 @@ fn append_remaining_replay_shapes(
                 traits: value.traits.clone(),
                 trait_adoptions: bounds(&value.trait_adoptions),
                 derives: value.derives.clone(),
+                rust_builtin_derives: value.rust_builtin_derives.clone(),
+                derive_list_complete: value.derive_list_complete,
                 is_rusttype: value.is_rusttype,
                 underlying: resolved_type_from_manifest_type_ref(&value.underlying),
                 checked_constructor: value.checked_constructor.clone(),

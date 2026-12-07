@@ -103,6 +103,7 @@ Soft keywords are only reserved when one of their activating `std.*` namespaces 
 | `std.interop` | - | - | - |
 | `std.serde` | `incan_std_data` | `std.serde.json` | - |
 | `std.json` | `incan_std_data` | - | - |
+| `std.mcp` | `incan_std_data` | - | - |
 | `std.toml` | - | - | - |
 | `std.reflection` | - | - | - |
 | `std.result` | - | - | - |
@@ -382,6 +383,7 @@ Class, model, trait, enum, newtype, field, alias and module declarations accept 
 | Requires | `@requires` |  | Declare required fields for trait default methods. | RFC 000 | 0.1 | Stable |
 | Describe | `@std.registry.describe` |  | Attach a compiler-checked typed registry descriptor to a declaration. | RFC 113 | 0.5 | Stable |
 | ProviderOperation | `@provider_operation` |  | Attach one checked RFC 104 capability requirement to a provider function. | RFC 104 | 0.6 | Stable |
+| MadePrivate | `@made_private` |  | Describe the supported replacement for a declaration that used to be public. | RFC 150 | 0.6 | Stable |
 
 ## Derives
 
@@ -666,6 +668,7 @@ Class, model, trait, enum, newtype, field, alias and module declarations accept 
 | Remove | `remove` |  | `remove(index) -> None`: remove the element at the given index. | RFC 009 | 0.1 | Stable |
 | Count | `count` |  | `items.count(value)` returns how many items equal `value`; `items.count()` with no argument is the iterator terminal and returns the number of items. Any other argument count is refused (`INCAN-T0001`). | RFC 009 | 0.1 | Stable |
 | Index | `index` |  | Return the index of a value (or error if not found). | RFC 009 | 0.1 | Stable |
+| Clear | `clear` |  | Remove all elements from the list in place. | RFC 129 | 0.6 | Stable |
 
 
 ### Dict methods
@@ -677,6 +680,7 @@ Class, model, trait, enum, newtype, field, alias and module declarations accept 
 | Get | `get` |  | `get(key)` returns `Some(value)` when the key is present and `None` otherwise; `get(key, default)` returns the value, or `default` when the key is absent. A kept lookup holds its own copy of the stored value, and one whose value type cannot be copied is refused with `INCAN-T0118`; see [Kept and in-place dict lookups](#kept-and-in-place-dict-lookups). | RFC 009 | 0.1 | Stable |
 | Insert | `insert` |  | Insert or overwrite a key/value pair. | RFC 009 | 0.1 | Stable |
 | ContainsKey | `contains_key` |  | Return true if the dict contains a key. | RFC 009 | 0.6 | Stable |
+| Clear | `clear` |  | Remove all elements from the dict in place. | RFC 129 | 0.6 | Stable |
 
 #### Kept and in-place dict lookups
 
@@ -697,6 +701,7 @@ A `get` result is kept, and holds its own copy of the stored value, unless the l
 |---|---|---|---|---|---|---|
 | Add | `add` |  | Add a value to the set. | RFC 009 | 0.1 | Stable |
 | Contains | `contains` |  | Return true if the set contains a value. | RFC 009 | 0.1 | Stable |
+| Clear | `clear` |  | Remove all elements from the set in place. | RFC 129 | 0.6 | Stable |
 
 
 ### Option methods
@@ -707,6 +712,9 @@ A `get` result is kept, and holds its own copy of the stored value, unless the l
 | Copied | `copied` |  | Copy from Option[&T] to Option[T] when T: Copy. | RFC 000 | 0.1 | Stable |
 | UnwrapOr | `unwrap_or` |  | Return the contained value or a default. | RFC 000 | 0.1 | Stable |
 | Unwrap | `unwrap` |  | Return the contained value or panic. | RFC 000 | 0.1 | Stable |
+| IsSome | `is_some` |  | Return whether the option contains a payload. | RFC 000 | 0.1 | Stable |
+| IsNone | `is_none` |  | Return whether the option contains no payload. | RFC 000 | 0.1 | Stable |
+| Clone | `clone` |  | Clone the option and its present payload. | RFC 000 | 0.1 | Stable |
 
 
 ### Result methods
@@ -721,6 +729,8 @@ A `get` result is kept, and holds its own copy of the stored value, unless the l
 | InspectErr | `inspect_err` |  | Pass the Err payload to a callback and return the original Result unchanged. | RFC 070 | 0.3 | Stable |
 | Unwrap | `unwrap` |  | Return the Ok payload or panic. | RFC 000 | 0.1 | Stable |
 | UnwrapOr | `unwrap_or` |  | Return the Ok payload or a default value. | RFC 000 | 0.1 | Stable |
+| IsOk | `is_ok` |  | Return whether the result contains an Ok payload. | RFC 000 | 0.1 | Stable |
+| IsErr | `is_err` |  | Return whether the result contains an Err payload. | RFC 000 | 0.1 | Stable |
 
 
 ### Iterator methods
@@ -781,6 +791,7 @@ A `get` result is kept, and holds its own copy of the stored value, unless the l
 | Id | Canonical | Aliases | Description | RFC | Since | Stability |
 |---|---|---|---|---|---|---|
 | Decode | `decode` |  | Return `Result[str, ValidationError]`: the bytes decoded as UTF-8 text, or an error whose `code` is `invalid-utf8` (under `errors="strict"`, the default), `unknown-encoding`, or `unknown-errors-policy`; `errors="replace"` substitutes U+FFFD and always succeeds. | RFC 009 | 0.6 | Stable |
+| AsSlice | `as_slice` |  | Borrow the runtime byte buffer as an immutable native byte slice. | RFC 009 | 0.6 | Stable |
 
 
 ### FrozenBytes methods
@@ -789,3 +800,4 @@ A `get` result is kept, and holds its own copy of the stored value, unless the l
 |---|---|---|---|---|---|---|
 | Len | `len` |  | Return the number of bytes. | RFC 009 | 0.1 | Stable |
 | IsEmpty | `is_empty` |  | Return true if the byte string is empty. | RFC 009 | 0.1 | Stable |
+| Decode | `decode` |  | Return the frozen bytes decoded as UTF-8 text through the public codec result. | RFC 009 | 0.6 | Stable |

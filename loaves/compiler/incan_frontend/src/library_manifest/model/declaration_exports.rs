@@ -305,6 +305,12 @@ pub struct NewtypeExport {
     /// Source-level `@derive(...)` names declared by this newtype.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub derives: Vec<String>,
+    /// Builtin derives selected by the declaring module's Rust derive checker.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rust_builtin_derives: Vec<String>,
+    /// Whether the producer can prove that an unlisted derive is absent. Older manifests have no such proof.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub derive_list_complete: bool,
     /// Whether this newtype is a zero-cost Rust type alias (`type X = rusttype RustX`).
     #[serde(default)]
     pub is_rusttype: bool,

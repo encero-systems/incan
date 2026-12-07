@@ -664,7 +664,7 @@ def verify_installed_rust_producer(scratch: Path) -> Result[None, str]:
             assert debug_consumer.reused and debug_consumer.artifact == artifact.0
     request.profile = "release"
     request.native_compiler = "different pinned native compiler"
-    assert require_coherent_installed_producer(facet, declared, request, built, [])? == None
+    assert require_coherent_installed_producer(facet, declared, request, built, [])? is None
     request.native_compiler = "pinned native compiler"
     # 2. The selected producer is returned, rather than creating a consumer-local library with the same identity.
     output = scratch.joinpath("must-not-build")

@@ -137,7 +137,7 @@ pub struct CallableParam {
     pub local: LocalId,
     /// Source-level parameter name.
     pub name: String,
-    /// Fully resolved parameter type.
+    /// Checked parameter type. An instance template can retain a written `Self` until receiver instantiation.
     pub ty: IncanType,
     /// Checked source role. Rest parameters own their packed list or dictionary, while ordinary collection
     /// parameters retain their normal borrowed passing convention. `ty` is the packed frame type for a rest role.

@@ -1,0 +1,91 @@
+# behavior: Explicit indexed locals alias their elements and fields across reads and writes (#4119).
+# expect-stdout:
+#  indexed local borrows passed
+
+model Item:
+    name: str
+
+
+model Catalog:
+    items: list[Item]
+    named: Dict[int, Item]
+    names: Dict[int, str]
+
+def item_name(item: Borrowed[Item]) -> str:
+    """Read the selected item through its loan."""
+    return str(item.name)
+
+
+def borrow_list_places(mut items: BorrowedMut[list[Item]]) -> None:
+    """Bind the indexed item once and lend both the item and its field."""
+    mut index = 0
+    let item: Borrowed[Item] = items[index]
+    index = 1
+    assert item_name(item) == "one"
+    assert item_name(item) == "one"
+    let exclusive_item: BorrowedMut[Item] = items[index]
+    assert item_name(exclusive_item) == "two"
+    let name: Borrowed[str] = items[0].name
+    assert name == "one"
+    let exclusive_name: BorrowedMut[str] = items[1].name
+    assert exclusive_name == "two"
+    mut writable_name: BorrowedMut[str] = items[0].name
+    writable_name = "changed"
+    assert items[0].name == "changed"
+
+
+def borrow_dictionary_places(mut items: BorrowedMut[Dict[str, Item]]) -> None:
+    """Borrow dictionary values and their fields using a stored key and a literal key."""
+    key = "a"
+    let item: Borrowed[Item] = items[key]
+    assert item_name(item) == "one"
+    let exclusive_item: BorrowedMut[Item] = items["a"]
+    assert item_name(exclusive_item) == "one"
+    let name: Borrowed[str] = items[key].name
+    assert name == "one"
+    let exclusive_name: BorrowedMut[str] = items["a"].name
+    assert exclusive_name == "one"
+    mut writable_name: BorrowedMut[str] = items["a"].name
+    writable_name = "changed"
+    assert items["a"].name == "changed"
+
+
+def borrow_catalog_places(mut catalog: BorrowedMut[Catalog]) -> None:
+    """Borrow from a collection field while a disjoint field receives the result."""
+    let item: Borrowed[Item] = catalog.items[0]
+    catalog.names[0] = item_name(item)
+    let exclusive_item: BorrowedMut[Item] = catalog.items[0]
+    assert item_name(exclusive_item) == "one"
+    let named: Borrowed[Item] = catalog.named[0]
+    assert item_name(named) == "two"
+    let exclusive_named: BorrowedMut[Item] = catalog.named[0]
+    assert item_name(exclusive_named) == "two"
+
+
+def borrow_scalar_places() -> None:
+    """Read and update scalar elements through their checked references."""
+    mut values = [1]
+    let first: Borrowed[int] = values[0]
+    assert first == 1
+    mut changed: BorrowedMut[int] = values[0]
+    changed = 2
+    assert values[0] == 2
+    mut named = {0: 3}
+    let selected: Borrowed[int] = named[0]
+    assert selected == 3
+    mut changed_named: BorrowedMut[int] = named[0]
+    changed_named = 4
+    assert named[0] == 4
+
+
+def main() -> None:
+    """Exercise native list, dictionary, and field borrows through explicit locals."""
+    mut items = [Item(name="one"), Item(name="two")]
+    borrow_list_places(items)
+    mut named = {"a": Item(name="one")}
+    borrow_dictionary_places(named)
+    mut catalog = Catalog(items=[Item(name="one")], named={0: Item(name="two")}, names={})
+    borrow_catalog_places(catalog)
+    assert catalog.names[0] == "one"
+    borrow_scalar_places()
+    println("indexed local borrows passed")

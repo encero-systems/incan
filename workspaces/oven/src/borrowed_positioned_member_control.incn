@@ -2,6 +2,7 @@
 
 from std.encoding.hex import hexlify
 from std.fs import Path
+from pub::internal_models.overload_members import scope_output_suffix
 from std.hash import sha256
 from std.json import JsonValue
 from pub::incan_mir_plan import (
@@ -234,7 +235,7 @@ pub def observed_plan_reconciliations(trace: Path) -> Result[int, str]:
             if key == "plan-module-reconciliation":
                 assert reconciliation is None, "two reconciliations before graph staging completed"
                 reconciliation = Some((proof_count(event, "start_ns")?, proof_count(event, "end_ns")?))
-            elif key.endswith(".graph-body-output"):
+            elif key.endswith(scope_output_suffix()):
                 if let Some((start, end)) = reconciliation:
                     staging_start = proof_count(event, "start_ns")?
                     staging_end = proof_count(event, "end_ns")?

@@ -1,0 +1,8 @@
+pub class LoafParent:
+    pub value: int
+
+    def __eq__(self, other: Self) -> bool:
+        return self.value == other.value
+
+pub class LoafMiddle extends LoafParent:
+    pub tag: int

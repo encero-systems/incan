@@ -243,6 +243,17 @@ impl TypeCheckInfo {
         self.consts.const_values.get(name)
     }
 
+    /// Borrow an already evaluated scalar for executable or API publication. Attribute metadata still sees its
+    /// original limited scalar projection through `const_value`.
+    pub(crate) fn evaluated_const_scalar(&self, name: &str) -> Option<&ConstValue> {
+        self.const_value(name)
+            .or_else(|| match self.consts.baked_values.get(name)?.as_ref() {
+                crate::typechecker::BakedConst::Scalar(ConstValue::Float(value)) if !value.is_finite() => None,
+                crate::typechecker::BakedConst::Scalar(value) => Some(value),
+                _ => None,
+            })
+    }
+
     /// Return the recorded Rust-boundary argument coercion for the expression at `span`, if any.
     pub fn rust_arg_coercion(&self, span: Span) -> Option<&RustArgCoercionInfo> {
         self.rust.arg_coercions.get(&span)
@@ -575,6 +586,7 @@ impl TypeCheckInfo {
             stable_declaration_context: self.references.stable_declaration_contexts.remove(&key),
             callable_params: self.calls.call_site_callable_params.remove(&key),
             monomorph_type_args: self.calls.call_site_monomorph_type_args.remove(&key),
+            membership_operand_checks: self.calls.membership_operand_checks.remove(&key),
             body_ir_constructor_type: self.calls.body_ir_constructor_types.remove(&key),
             body_ir_generic_newtype_constructor: self.calls.body_ir_generic_newtype_constructors.remove(&key),
             body_ir_call_type_arguments: self.calls.body_ir_call_type_arguments.remove(&key),
@@ -597,6 +609,7 @@ impl TypeCheckInfo {
         self.rust.checked_function_values.remove(&key);
         self.calls.body_ir_reexport_calls.remove(&key);
         self.calls.body_ir_string_slice_members.remove(&key);
+        self.calls.membership_operand_checks.remove(&key);
         self.calls.body_ir_constructor_types.remove(&key);
         self.calls.body_ir_generic_newtype_constructors.remove(&key);
         self.calls.body_ir_call_type_arguments.remove(&key);
@@ -666,6 +679,11 @@ impl TypeCheckInfo {
             facts.stable_declaration_context,
         );
         put(&mut self.calls.call_site_callable_params, key, facts.callable_params);
+        put(
+            &mut self.calls.membership_operand_checks,
+            key,
+            facts.membership_operand_checks,
+        );
         put(
             &mut self.calls.call_site_monomorph_type_args,
             key,

@@ -1,0 +1,40 @@
+# behavior: A checked trait adoption fixes a generic call's dependent type argument (#4209)
+# expect-stdout:
+#   7
+#   14
+
+trait Reader[E]:
+    def read(mut self) -> Result[int, E]:
+        pass
+
+    def twice[T with Operation](mut self, operation: T) -> Result[int, E]:
+        value = operation.apply(self)?
+        return Ok(value * 2)
+
+trait Operation:
+    def apply[E, R with Reader[E]](self, mut reader: R) -> Result[int, E]:
+        pass
+
+class TextReader with Reader[str]:
+    pub value: int
+
+    def read(mut self) -> Result[int, str]:
+        return Ok(self.value)
+
+class Read with Operation:
+    def apply[E, R with Reader[E]](self, mut reader: R) -> Result[int, E]:
+        return reader.read()
+
+    @staticmethod
+    pub def once[E, R with Reader[E]](mut reader: R) -> Result[int, E]:
+        return reader.read()
+
+def main() -> None:
+    mut reader = TextReader(value=7)
+    result = Read.once(reader)
+    match result:
+        Ok(value) => println(value)
+        Err(error) => println(error)
+    match reader.twice(Read()):
+        Ok(value) => println(value)
+        Err(error) => println(error)

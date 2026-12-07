@@ -2,7 +2,9 @@
 
 use std::collections::HashMap;
 
-use incan_lang::interop::{RustFunctionSig, RustImplementedTrait, RustItemKind, RustTraitBound};
+use incan_lang::interop::{
+    RustFunctionSig, RustImplementedTrait, RustItemKind, RustTraitBound, rust_auto_trait, rust_callable_trait,
+};
 use incan_lang::lang::types::numerics::NumericTypeId;
 
 use super::{TypeChecker, first_open_type_param};
@@ -13,8 +15,8 @@ use crate::typechecker::helpers::render_resolved_type_as_rust_arg;
 
 impl TypeChecker {
     /// Reject a closed scalar's unsatisfied parameterized native bound before retaining an executable call.
-    /// Callable and marker obligations keep their existing admission path. Concrete primitive carriers have no
-    /// downstream inference left: retained impl templates must match both Self and the bound's type arguments.
+    /// Also decide Send and Sync for closed native type arguments. Closure environments are checked at the argument
+    /// boundary where their capture types remain available.
     pub(super) fn validate_rust_scalar_predicates(
         &mut self,
         signature: &RustFunctionSig,
@@ -22,6 +24,31 @@ impl TypeChecker {
         span: Span,
     ) {
         for predicate in &signature.bounds {
+            if let Some(marker) = rust_auto_trait(&predicate.path) {
+                if signature
+                    .bounds
+                    .iter()
+                    .any(|bound| bound.self_type == predicate.self_type && rust_callable_trait(&bound.path).is_some())
+                {
+                    continue;
+                }
+                let subject = self.instantiate_rust_signature_type(
+                    &self.native_rust_signature_type(&predicate.self_type, ""),
+                    &signature.type_params,
+                    bindings,
+                );
+                if self.native_thread_safety(&subject, marker) == Some(false) {
+                    self.errors.push(CompileError::type_error(
+                        format!(
+                            "Rust type `{}` does not satisfy bound `{}`",
+                            self.diagnostic_rust_type(&subject),
+                            predicate.path
+                        ),
+                        span,
+                    ));
+                }
+                continue;
+            }
             if predicate.type_arguments.is_empty()
                 || incan_lang::interop::rust_callable_trait(&predicate.path).is_some()
             {
@@ -359,6 +386,14 @@ impl TypeChecker {
             else {
                 continue;
             };
+            if let Some(marker) = rust_auto_trait(&predicate.path) {
+                if self.native_thread_safety(&owned, marker) == Some(false)
+                    && self.native_thread_safety(&borrowed, marker) == Some(true)
+                {
+                    bindings.insert(name.to_owned(), borrowed);
+                }
+                continue;
+            }
             let Some(metadata) = self.rust_item_metadata_for_path(&predicate.path) else {
                 continue;
             };
@@ -373,9 +408,8 @@ impl TypeChecker {
         }
     }
 
-    /// Consult the native owner's retained implementations as well as the trait's explicit templates. Auto traits
-    /// such as Send can be proven on String without an explicit impl in the trait's list; losing that proof must
-    /// not turn an owned value into a borrowed generic argument. Rustc still verifies the complete selected bounds.
+    /// Consult the native owner's retained implementations as well as the trait's explicit templates. Rustc still
+    /// verifies the complete selected bounds.
     fn rust_predicate_accepts_carrier(
         &self,
         predicate: &RustTraitBound,

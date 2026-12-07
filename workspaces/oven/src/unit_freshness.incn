@@ -20,6 +20,7 @@ from loaf_sources import unit_source_files
 from manifest_vocabulary import manifest_vocabulary
 from observation import Ledger, load_ledger, observe, trace
 from pub::incan_platform.trace import Operation
+pub from pub::incan_platform.native_source_evidence import fingerprint
 from jec import begin, record as record_work
 from publication import place, publish
 from toolchain import NativeCrate, Toolchain, rust_compiler
@@ -75,6 +76,15 @@ pub def artifact_files(directory: Path, package: str) -> Result[list[Path], str]
 pub def artifact_available(path: Path) -> bool:
     """Whether a frozen installation payload was admitted or an editable project artifact exists now."""
     return frozen_observation(path).is_some() or path.is_file()
+
+
+pub def published_artifact_files(directory: Path, package: str) -> Result[list[Path], str]:
+    """Include the checked body archive when recording a completed producer's output."""
+    mut files = artifact_files(directory, package)?
+    checked = directory.joinpath(f"{artifact_stem(package)}.incnchecked")
+    if checked.is_file():
+        files.append(checked)
+    return Ok(files)
 
 
 pub def artifact_identity(path: Path) -> Result[str, str]:
@@ -738,12 +748,6 @@ def unit_files(unit: UnitDescription, mut project: Ledger) -> Result[list[str], 
     """The source files and metadata inputs a unit's compilation reads, as a Loaf's admission names them too."""
     declared = unit.contract_models + unit.c_headers
     return unit_source_files(unit.source, unit.source_root, unit.project_root, declared, project)
-
-
-pub def fingerprint(inputs: list[str]) -> Result[str, str]:
-    """Frame every input independently before hashing so paths and contents cannot alias each other."""
-    text = json_text(JsonValue.array([JsonValue.string(value) for value in inputs]))?
-    return Ok(hexlify(sha256.digest(text.encode("utf-8"))))
 
 
 pub def reusable(outputs: list[Path], stamp: Path, key: Key) -> Result[bool, str]:

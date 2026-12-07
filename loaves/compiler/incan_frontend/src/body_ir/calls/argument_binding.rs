@@ -354,7 +354,10 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             };
             let mut operand = if let Some(adjusted) = self.lower_adjusted_argument(expr, scope, out) {
                 adjusted?
-            } else if reference.is_some() || mut_slots.get(*slot).copied().unwrap_or(false) {
+            } else if reference.is_some()
+                || mut_slots.get(*slot).copied().unwrap_or(false)
+                || self.is_borrowed_sequence_argument(expr, slot_types.get(*slot))
+            {
                 self.lower_expr_to_operand(expr, scope, out)
             } else {
                 self.lower_boundary_value(expr, slot_types.get(*slot), scope, out)
@@ -405,6 +408,19 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             }
         };
         Ok((operands, binding))
+    }
+
+    /// Keep a borrowed sequence available for a parameter to lend as a slice. Only an owned native slot needs the
+    /// snapshot, so lowering the call's settled ABI makes that decision instead of the written parameter type.
+    fn is_borrowed_sequence_argument(&self, expression: &ast::Spanned<ast::Expr>, slot: Option<&IncanType>) -> bool {
+        let IncanType::Ref(owner) = self.resolve_ty(expression.span) else {
+            return false;
+        };
+        slot.is_some_and(|ty| self.same_nominal_carrier(&owner, ty))
+            && (matches!(owner.as_ref(), IncanType::Primitive(IncanPrimitiveType::Bytes))
+                || owner
+                    .collection_arguments(incan_lang::lang::types::collections::CollectionTypeId::List)
+                    .is_some())
     }
 
     /// Keep a local owner's deferred operand read live until the enclosing operation is fully evaluated.

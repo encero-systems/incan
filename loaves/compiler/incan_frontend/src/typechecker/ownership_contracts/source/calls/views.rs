@@ -1,5 +1,6 @@
 //! Returned-view and native-result call relations and their evaluated source places.
 
+use super::super::retained_results::RetainedResult;
 use super::super::{
     Builder, Event, LoanId, LoanKind, OwnershipMode, Path, Place, Projection, Root, SourceSlot, Unavailable,
     ViewRelation, ViewSource, error_view_try,
@@ -10,6 +11,66 @@ use crate::typechecker::type_info::CheckedCallTarget;
 use incan_semantics_core::IncanInputAccess;
 
 impl Builder<'_> {
+    /// Select the checked generic source slot without evaluating the call or its inputs.
+    pub(in crate::typechecker::ownership_contracts::source) fn generic_result_slot(
+        &self,
+        expression: &Spanned<Expr>,
+    ) -> Option<SourceSlot> {
+        self.checker
+            .type_info
+            .retained_generic_result_source(builtins::view_call(expression).span)
+            .cloned()
+    }
+
+    /// Evaluate a result whose checked generic argument carries an existing input loan. The call's temporary
+    /// receiver or argument borrow ends with the invocation. Only the loans already stored in that input survive.
+    pub(in crate::typechecker::ownership_contracts::source) fn evaluate_generic_result(
+        &mut self,
+        expression: &Spanned<Expr>,
+        slot: SourceSlot,
+        incoming: Vec<usize>,
+    ) -> Result<RetainedResult, Unavailable> {
+        let call = builtins::view_call(expression);
+        let unavailable = || Unavailable {
+            span: call.span,
+            reason: "generic result input has no stored source dependency".into(),
+        };
+        let mut incoming = self.apply_result_invocation(call, incoming, "generic result needs a checked call")?;
+        let invocation = self.graph.invocations.get(&call.span).ok_or_else(unavailable)?;
+        let stored = match slot {
+            SourceSlot::Receiver if !invocation.receiver_dependencies.is_empty() => {
+                invocation.receiver_dependencies.as_slice()
+            }
+            SourceSlot::Receiver => invocation
+                .receiver
+                .and_then(|id| self.graph.loans.get(id.0))
+                .map(|loan| self.graph.stored_dependencies(&loan.source))
+                .ok_or_else(unavailable)?,
+            SourceSlot::Parameter(slot) => invocation
+                .arguments
+                .iter()
+                .find(|argument| argument.slot == slot)
+                .and_then(|argument| argument.source.as_ref())
+                .map(|place| self.graph.stored_dependencies(place))
+                .ok_or_else(unavailable)?,
+        };
+        if stored.is_empty() {
+            return Err(unavailable());
+        }
+        let mut loans = Vec::with_capacity(stored.len());
+        for parent in stored.to_vec() {
+            let source = self.graph.loans.get(parent.0).ok_or_else(unavailable)?;
+            let path = Path {
+                place: source.source.clone(),
+                through: Some(parent),
+            };
+            let loan = self.call_loan(path, source.kind == LoanKind::Exclusive, source.writable, call.span);
+            incoming = self.event(incoming, Event::Borrow(loan), call.span);
+            loans.push(loan);
+        }
+        Ok(RetainedResult { incoming, loans })
+    }
+
     /// The place view an expression produces: a selected call returning a direct view, or `?` taking a carried view
     /// out of its `Result` or `Option` success payload. A call returning a carried view is itself a carrier value, not
     /// a place. `?` on a call whose error carries the view would pass that view on out of this body, and `?` in a body

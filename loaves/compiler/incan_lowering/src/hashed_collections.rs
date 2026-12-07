@@ -1,6 +1,7 @@
 //! Read, assign, and call methods on sets and dictionaries.
 
 use incan_lang::lang::surface::dict_methods::DictMethodId;
+use incan_lang::lang::surface::methods::CLEAR;
 use incan_lang::lang::surface::set_methods::SetMethodId;
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_mir_plan_native::{
@@ -32,7 +33,7 @@ use crate::sequence_builtins::argument_type;
 use crate::statements::is_nominal_type;
 use crate::static_guards::{
     GuardedCollection, GuardedOperation, guarded_collection, guarded_collection_call, guarded_dictionary_receiver,
-    guarded_insert,
+    guarded_dictionary_write, guarded_insert,
 };
 use crate::static_storage::persist_static_value;
 
@@ -384,6 +385,7 @@ pub fn set_method(
     span: &SourceSpan,
 ) -> Result<(), String> {
     match method {
+        SetMethodId::Clear => clear_collection(builder, arguments, destination, span),
         SetMethodId::Contains => collection_contains(builder, false, arguments, destination, span),
         SetMethodId::Add => collection_insert_method(builder, "Set.add", arguments, destination, span),
     }
@@ -397,6 +399,9 @@ pub fn dictionary_method(
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
+    if method == DictMethodId::Clear {
+        return clear_collection(builder, arguments, destination, span);
+    }
     if method == DictMethodId::ContainsKey {
         return collection_contains(builder, false, arguments, destination, span);
     }
@@ -477,6 +482,50 @@ fn guarded_dictionary_method(
         operands,
     };
     guarded_collection_call(builder, guarded, request, output, span)
+}
+
+/// Empty the checked hash collection through its existing exclusive receiver.
+fn clear_collection(
+    builder: &mut Builder,
+    arguments: &[ArgumentElement],
+    destination: &Option<SourcePlace>,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    if arguments.len() != 1 {
+        return Err("unsupported Body IR collection clear arity".into());
+    }
+    require_mutable_receiver(arguments)?;
+    let output = call_destination(builder, destination, PlanType::Unit, span)?;
+    if let Some((slot, ty)) = guarded_dictionary_receiver(builder, arguments)? {
+        guarded_dictionary_write(builder, slot, &ty, CLEAR, &[], Vec::new(), span)?;
+        builder.emit(plan_assign(
+            output,
+            RvalueKind::Use(literal(Constant::Unit, span)),
+            span,
+        ));
+        return Ok(());
+    }
+    let cell = static_collection_receiver(builder, arguments, true, span)?;
+    let receiver = match &cell {
+        Some((_, receiver)) => receiver.clone(),
+        None => argument_place(builder, arguments, 0, span)?,
+    };
+    let ty = place_type(&builder.locals, &receiver);
+    let reference = borrow_collection(builder, &receiver, true, span)?;
+    collection_call(
+        builder,
+        &ty,
+        CLEAR,
+        vec![collection_reference(&ty, true)],
+        PlanType::Unit,
+        vec![reference],
+        output,
+        span,
+    )?;
+    if let Some((global, receiver)) = cell {
+        persist_static_value(builder, &global, receiver, span)?;
+    }
+    Ok(())
 }
 
 /// Insert the evaluated arguments into a set or dictionary receiver.

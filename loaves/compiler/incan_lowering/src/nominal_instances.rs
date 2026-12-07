@@ -15,6 +15,9 @@ use crate::nominal_frames::{
     SelectedMember, authored_nominal_frames, called_members, closed_arguments, declaration_storage,
     instantiated_nominal_frames,
 };
+use crate::signature_lifetimes::{
+    NominalSignature, NominalSignatureKey, NominalSignatures, SignatureLayouts, stored_signature_lifetimes,
+};
 use crate::symbols::type_component;
 use crate::type_parameters::{close_result_requirements, close_trait_environment, substitute};
 
@@ -116,6 +119,7 @@ pub fn specialize_nominals_with_instances(
     constructors: &ConstructorIndex,
     module: &mut BodyIrModule,
     enum_layouts: &[EnumDeclaration],
+    signatures: &mut NominalSignatures,
 ) -> Result<Vec<NominalInstance>, String> {
     let mut instances: Vec<NominalInstance> = Vec::new();
     let mut selected: Vec<SelectedMember> = Vec::new();
@@ -124,15 +128,24 @@ pub fn specialize_nominals_with_instances(
     let mut borrowed_frames = 0;
     for body in authored_nominal_frames(module).chain(&instantiated) {
         borrowed_frames += 1;
-        if owner_template(constructors, module, body)?.is_none()
-            && closed_arguments(std::slice::from_ref(&body.return_type))
+        let closed_result;
+        let result = if body.return_type.contains_self_type()
+            && let Some(receiver) = body.declaring_receiver_type()
         {
+            let mut ty = body.return_type.clone();
+            ty.bind_self_type(receiver);
+            closed_result = ty;
+            &closed_result
+        } else {
+            &body.return_type
+        };
+        if owner_template(constructors, module, body)?.is_none() && closed_arguments(std::slice::from_ref(result)) {
             retain_selected_members(body, &mut selected);
         }
         for local in &body.locals {
             collect_nominal_type(constructors, module, &local.ty, &mut instances, &[])?;
         }
-        collect_nominal_type(constructors, module, &body.return_type, &mut instances, &[])?;
+        collect_nominal_type(constructors, module, result, &mut instances, &[])?;
     }
     let mut declarations: Vec<NominalDeclaration> = Vec::new();
     let mut implementations = nongeneric_implementations(module);
@@ -189,6 +202,35 @@ pub fn specialize_nominals_with_instances(
                 if instance.declaration.canonical == *canonical {
                     let closed = close_owner_body(body, instance)?;
                     if retained_body_types(constructors, module, &closed, &instances)? {
+                        if body.type_parameters.is_empty()
+                            && let Some(key) = NominalSignatureKey::for_body(&closed)
+                        {
+                            let loans = if body.returned_view.is_none() {
+                                stored_signature_lifetimes(
+                                    body,
+                                    &instance.declaration.type_parameters,
+                                    &instance.arguments,
+                                    module,
+                                    constructors,
+                                )?
+                            } else {
+                                Vec::new()
+                            };
+                            let linked = SignatureLayouts { module, constructors }.linked_loans(
+                                body,
+                                &instance.declaration.type_parameters,
+                                &instance.arguments,
+                            );
+                            if !loans.is_empty() || !linked.is_empty() {
+                                signatures.insert(
+                                    key,
+                                    NominalSignature {
+                                        lifetimes: loans,
+                                        linked,
+                                    },
+                                );
+                            }
+                        }
                         frames.push(closed);
                     }
                 }
@@ -287,7 +329,10 @@ fn close_instance_dependencies(
 fn replace_template_bodies(module: &mut BodyIrModule, inherited: Vec<Body>, replacements: Vec<(usize, Vec<Body>)>) {
     if !inherited.is_empty() || !replacements.is_empty() {
         let mut bodies = inherited;
-        let mut original = std::mem::take(&mut module.bodies).into_iter();
+        let mut original = std::mem::take(&mut module.bodies).into_iter().map(|mut body| {
+            body.bind_declaring_receiver_signature();
+            body
+        });
         let mut position = 0;
         for (index, specialized) in replacements {
             bodies.extend(original.by_ref().take(index - position));
@@ -297,6 +342,10 @@ fn replace_template_bodies(module: &mut BodyIrModule, inherited: Vec<Body>, repl
         }
         bodies.extend(original);
         module.bodies = bodies;
+    } else {
+        for body in &mut module.bodies {
+            body.bind_declaring_receiver_signature();
+        }
     }
 }
 
@@ -451,6 +500,9 @@ fn selected_owner_body(
         .iter()
         .any(|member| member.identity == *identity && selected_instance_receiver(&member.receiver, instance))
     {
+        return true;
+    }
+    if instance.declaration.comparison_equality.as_ref() == Some(identity) {
         return true;
     }
     for implementation in &module.trait_implementations {
@@ -751,7 +803,9 @@ fn admitted_owner(declaration: &NominalDeclaration) -> bool {
 
 /// Close receiver and field-dependent frame types while leaving the method's own parameters open for scheduling.
 pub fn close_owner_body(body: &Body, instance: &NominalInstance) -> Result<Body, String> {
-    close_owner_body_at(body, &instance.declaration.type_parameters, &instance.arguments)
+    let mut closed = close_owner_body_at(body, &instance.declaration.type_parameters, &instance.arguments)?;
+    closed.bind_declaring_receiver_signature();
+    Ok(closed)
 }
 
 /// Close the declaring owner's binders before a selected frame runs on a specialized receiver.

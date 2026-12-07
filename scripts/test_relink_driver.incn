@@ -15,6 +15,7 @@ from registry_checksums import REGISTRY_CHECKSUMS
 from relink_driver import (
     CANDIDATE_HOME,
     Relink,
+    bind_seed_version,
     install_driver,
     paired_driver_suffix,
     prepare_compiler_home,
@@ -29,8 +30,9 @@ from relink_driver import (
     withdraw_seed_providers,
 )
 from relink_home import require_one_generation
+from relink_seed import select_seed_source
 from relink_source import OVEN_SOURCE, oven_source_answer, oven_source_decision
-from release_support import TOOLCHAIN_DIRECTORY, digest, installed_toolchain
+from release_support import TOOLCHAIN_DIRECTORY, TOOLCHAIN_VERSION, digest, installed_toolchain
 from check_support import io_result, json_result, make_directory, read, required_items, required_text, write
 
 # The fields of an installed manifest every compiler home needs, before its registry fields.
@@ -624,8 +626,8 @@ def test_a_relink_drops_the_bundle_compiler_record_pin() -> Result[None, str]:
     _ = install_driver(toolchain, built, linker, sysroot.0, fixture_standard_abi)?
     text = read(toolchain.joinpath("toolchain.json"))?
     manifest = json_result(JsonValue.parse(text))?
-    assert manifest.get("compiler_records") == None, text
-    assert manifest.get("unit_descriptor_schema") == None, text
+    assert (manifest.get("compiler_records") is None), text
+    assert (manifest.get("unit_descriptor_schema") is None), text
     return Ok(None)
 
 
@@ -647,8 +649,15 @@ def test_a_candidate_withdraws_its_seeds_providers_and_removes_no_standard_loaf(
     candidate = temporary.path().joinpath("candidate")
     toolchain = candidate.joinpath(TOOLCHAIN_DIRECTORY)
     seed_candidate_toolchain(seed, toolchain)?
+    seed_version = "0.6.0-dev.14"
+    bind_seed_version(toolchain, seed_version)?
+    seed_view = toolchain.parent().joinpath(seed_version)
+    resolved_seed = io_result(seed_view.resolve())?
+    resolved_candidate = io_result(toolchain.resolve())?
+    assert resolved_seed.0 == resolved_candidate.0
     withdraw_seed_providers(candidate)?
     text = read(toolchain.joinpath("toolchain.json"))?
+    assert read(seed_view.joinpath("toolchain.json"))? == text
     manifest = json_result(JsonValue.parse(text))?
     assert len(required_items(manifest, "externs")?) == 0, text
     assert len(required_items(manifest, "search")?) == 0, text
@@ -730,7 +739,7 @@ def test_a_standard_relink_builds_its_helper_again_in_the_same_lane() -> Result[
 
 def seeded_repository(root: Path) -> Result[tuple[Path, str], str]:
     """
-    A repository under `root` whose two commits are the seed and the candidate generation of the native crates a
+    A repository under `root` with an older, seed and candidate generation of the native crates a
     relink reads, with the root workspace manifest a copy of Oven reads its members from; it and the seed's commit.
     """
     repo = root.joinpath("repo")
@@ -743,7 +752,15 @@ def seeded_repository(root: Path) -> Result[tuple[Path, str], str]:
     io_result(oven.joinpath("loaf.toml").write_bytes(b"[project]\nname = \"oven\"\n"))?
     io_result(oven.joinpath("src/toolchain_native.incn").write_bytes(b"def main() -> None:\n    pass\n"))?
     _ = fixture_git(repo, ["init", "--quiet", "--template=", "--object-format=sha1"])?
-    for generation in ["seed", "candidate"]:
+    for generation in ["older", "seed", "candidate"]:
+        mut version: str = TOOLCHAIN_VERSION
+        if generation == "older":
+            version = "0.6.0-dev.13"
+        elif generation == "seed":
+            version = "0.6.0-dev.14"
+        language = repo.joinpath("loaves/kernel/incan_lang")
+        make_directory(language)?
+        write(language.joinpath("loaf.toml"), f"[project]\nversion = \"{version}\"\n[rust]\nname = \"incan_lang\"\n")?
         for loaf in ["loaves/kernel/incan_lang", "loaves/toolchain/incan-rustc-driver"]:
             package = repo.joinpath(loaf)
             make_directory(package)?
@@ -819,6 +836,64 @@ else
   abort "unexpected home Oven entry: #{entry}"
 end
 """
+
+
+def test_a_version_step_authenticates_the_seed_before_building_its_helper() -> Result[None, str]:
+    """
+    Relink takes the closest matching source commit, refuses an older match before building, and honors an explicit
+    source. The first helper links the installed generation and reads its native crate from the selected commit.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    home = observed_home(root, true)?
+    toolchain = home.joinpath(TOOLCHAIN_DIRECTORY)
+    manifest = toolchain.joinpath("toolchain.json")
+    version = "0.6.0-dev.14"
+    artifact = "native/lang/libincan_lang.rlib"
+    externs = f"\"externs\":[{{\"name\":\"incan_lang\",\"path\":\"{artifact}\"}}]"
+    text = read(manifest)?.replace(f"\"name\":\"{TOOLCHAIN_VERSION}\"", f"\"name\":\"{version}\"")
+    write(manifest, text.replace("\"externs\":[]", externs))?
+    producer = toolchain.joinpath(artifact).parent()
+    make_directory(producer)?
+    write(producer.joinpath("library.d"), "libincan_lang.rlib: relink-marker relink-marker\n")?
+    proof = producer.joinpath("library.portable-inputs")
+    seed_digest = "8a0b89ee9767cf3d6adc04625c71bdbced13fa403cee9bf3a14d2313d3fd31cf"
+    older_digest = "bd27015e0f37c64b8eeeff17352b2635cf9ca9ee3cdd2e56f647ad9cdd042123"
+    observe = """  installation = File.join(__dir__, "home")
+  selection = ENV.fetch("INCAN_HOME") == installation ? "installed" : "private"
+  record(["helper", language, selection])
+  abort "stop at the helper build"
+"""
+    oven = home_oven("unadmitted_rust").replace("  record([\"helper\", language])", observe)
+    mut relink = observed_home_relink(root, home, oven)?
+    relink.seed_source = ""
+    repo = relink.repo
+    seed = fixture_git(repo, ["rev-parse", "HEAD^"])?.strip()
+    older = fixture_git(repo, ["rev-parse", "HEAD^^"])?.strip()
+    requests = root.joinpath("requests")
+
+    write(proof, f"sources {older_digest}\n")?
+    refused_state = installation_state(home)?
+    match run(relink):
+        Ok(_) => assert false, "the digest only matches an older line"
+        Err(reason) =>
+            assert "the installed toolchain was not built from a commit in this history" in reason, reason
+            assert f"incan_lang ({older_digest})" in reason, reason
+            assert "SELFBUILD_SEED_SOURCE=<commit>" in reason, reason
+    assert not requests.exists(), "a refused version step started a child"
+    assert installation_state(home)? == refused_state, "a refused lookup changed the installation"
+
+    write(proof, f"sources {seed_digest}\n")?
+    seed_state = installation_state(home)?
+    assert select_seed_source(repo, home, "", version)? == seed, "the lookup must select the seed commit"
+    assert select_seed_source(repo, home, older, version)? == older, "the explicit commit must win"
+    match run(relink):
+        Ok(_) => assert false, "the fixture stops at the helper build"
+        Err(reason) => assert "stop at the helper build" in reason, reason
+    actual = read(requests)?
+    assert actual == "source\nhelper:seed:installed\n", actual
+    assert installation_state(home)? == seed_state, "the helper build changed the installation"
+    return Ok(None)
 
 
 def test_a_home_relink_builds_this_trees_oven_when_its_source_identity_is_missing() -> Result[None, str]:
@@ -937,6 +1012,7 @@ def observed_home(root: Path, records_source: bool) -> Result[Path, str]:
     make_directory(registry)?
     write(registry.joinpath("closure.json"), "{\"schema\":\"incan.oven.closure/1\",\"externs\":{},\"units\":[]}")?
     mut named = "\"unit_descriptor_schema\":\"unadmitted_rust\","
+    named += f"\"name\":\"{TOOLCHAIN_VERSION}\","
     named += "\"registry_units\":\"registry/closure.json\","
     if records_source:
         named += f"\"{OVEN_SOURCE}\":{FIXTURE_OVEN_SOURCE},"

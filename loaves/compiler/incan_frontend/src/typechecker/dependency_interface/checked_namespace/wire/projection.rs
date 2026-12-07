@@ -167,6 +167,8 @@ model! { ApiNewtype {
     traits: 0x9e27940861d7,
     trait_adoptions: 0x812fff9c3cf4,
     derives: 0xa88fe6ec6115,
+    rust_builtin_derives: 0x20a5deab29a0,
+    derive_list_complete: 0xe26e78f29eae,
     is_rusttype: 0x46c9039d0e71,
     underlying: 0x342c8c61e679,
     checked_constructor: 0x9843d55167fc,

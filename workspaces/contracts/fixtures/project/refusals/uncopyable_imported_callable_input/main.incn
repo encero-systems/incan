@@ -1,0 +1,17 @@
+# behavior: A callable that lends an uncopyable input cannot bind a consuming imported function (#4187)
+# cli-commands:
+#   check src/main.incn
+#   build src/main.incn
+#   run src/main.incn
+#   check src/local.incn
+#   build src/local.incn
+#   run src/local.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   This use needs its own 'Reading', but the 'Borrowed[Reading]' value cannot be cloned
+#   parameter 'value' of 'take' needs its own value
+
+from reading import Reading, take
+
+def main() -> None:
+    callback: (Borrowed[Reading]) -> bool = take

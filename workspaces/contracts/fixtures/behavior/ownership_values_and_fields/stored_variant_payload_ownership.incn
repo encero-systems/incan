@@ -1,0 +1,19 @@
+# behavior: An enum variant stores a freshly evaluated comprehension (#3531).
+# expect-stdout:
+#   1
+# expect-stderr-once:
+#   the owner is changed while this loan is live
+
+enum Content:
+    Items(list[int])
+
+model Source:
+    count: int
+
+def main() -> None:
+    mut source = Source(count=1)
+    let count = source.count
+    values = [1, 2]
+    content = Content.Items([value for value in values])
+    source.count = 2
+    println(count)

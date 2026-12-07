@@ -52,6 +52,11 @@ pub(crate) struct CheckedInputInvocation<'a> {
 }
 
 impl<'a> CheckedInputBody<'a> {
+    /// Identify a source invocation that this body proved, including an ordinary operator slot with checked loans.
+    pub(crate) fn has_invocation(&self, span: HirSourceSpan) -> bool {
+        self.graph.invocations.contains_key(&span)
+    }
+
     /// Select exactly the call already authenticated in this body's flow. Missing or unsupported source facts
     /// refuse rather than recovering access from the native signature or the spelling of the function.
     pub(crate) fn invocation(
@@ -139,6 +144,18 @@ impl<'a> CheckedInputBody<'a> {
 }
 
 impl TypeCheckInfo {
+    /// The substituted input whose type parameter supplies the selected source result's stored dependency.
+    pub(crate) fn retained_generic_result_source(
+        &self,
+        span: HirSourceSpan,
+    ) -> Option<&crate::ownership_metadata::SourceSlot> {
+        self.protocols
+            .explicit_input_calls
+            .get(&span)?
+            .generic_result_source
+            .as_ref()
+    }
+
     /// The selected storage owner of an indirect call with authored input modes. A projected value can have a
     /// different syntax span than its storage declaration, so the checked call fact supplies the identity.
     pub(crate) fn held_function_call_target(&self, span: HirSourceSpan) -> Option<&CanonicalSymbolId> {
@@ -224,7 +241,10 @@ impl TypeCheckInfo {
 
     /// The returned view of the explicit-input call at `span`, read from its selected input contract; `None` when the
     /// call is not explicit, its contract is unavailable, or it returns no view.
-    fn selected_returned_view(&self, span: HirSourceSpan) -> Option<crate::ownership_metadata::ReturnedView<'_>> {
+    pub(in crate::typechecker::ownership_contracts) fn selected_returned_view(
+        &self,
+        span: HirSourceSpan,
+    ) -> Option<crate::ownership_metadata::ReturnedView<'_>> {
         let call = self.protocols.explicit_input_calls.get(&span)?;
         let contract = self.selected_input_contract(call).ok()?;
         crate::ownership_metadata::returned_view(contract).ok()?

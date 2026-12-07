@@ -1,9 +1,7 @@
 """Publish successful compiler body outputs into the ranked record graph."""
 
-from pub::incan_platform.trace import enter_producer, finish_producer
 from std.fs import Path
 from pub::incan_mir_plan import INTERFACE_REPORT, LoweringEvent, decode_lowering_event, decode_lowering_refusal, decode_native_interface
-from pub::incan_mir_plan import LoweringDemands, decode_plan_function_record
 from pub::incan_platform.store import Snapshot, Transaction, begin, commit, get, stage_delete, stage_put
 from pub::internal_models import (
     CompiledBodyDependencyRead,
@@ -34,7 +32,8 @@ from store_selection_records import encode_binding
 from compiler_graph_records import EditCutoff, prepare_evaluation, reusable_evaluation
 from compiler_publication_local_receipts import PublicationLocalReceipts
 from compiler_body_authentication import AuthenticatedCompiledBodies, authenticate_compiled_bodies
-from compiler_executable_metadata import predecessor_owner_metadata, selected_owner_metadata_reader, typed_owner_metadata
+from compiler_executable_metadata import typed_owner_metadata
+from pub::internal_models.executable_body_wire import prepare_executable_owner_reader
 from compiler_executable_scopes import ExecutableScopeInputs, stage_executable_scopes
 from pub::internal_models.executable_scope import executable_scope_key
 from compiler_namespace_layouts import stage_namespace_layout
@@ -51,15 +50,14 @@ from compiler_prepared_records import PreparedBodyRecordSource
 pub from compiler_prepared_records import prepared_product_request
 from compiler_namespace_products import ExecutableCallInputs
 from compiler_lowering_order import LoweringOrders
-from compiler_lowering_sources import LoweringBody, add_fresh_lowering_witnesses, body_value, lowering_event_source
+from compiler_lowering_sources import LoweringBody, add_fresh_lowering_witnesses, body_value
 from compiler_plan_modules import (
     PlanModuleAdmissions,
-    StagedPlan,
     plan_module_admissions,
     stage_plan_modules,
-    staged_plan,
 )
-from compiler_plan_values import AdmittedPlanModule, RetainedPlanInputs, carried_lowering_demand
+from compiler_plan_values import AdmittedPlanModule, RetainedPlanInputs
+from compiler_body_demand_settlement import stage_scalar_lowering
 from compiler_body_fallbacks import fallback_lowering_event, retained_namespace_event
 from compiler_body_projection import (
     dependency_projection_refusal,
@@ -227,9 +225,7 @@ pub def prepare_compiled_bodies(
         provider_shapes,
     )?
     staging_bodies = begin_work()
-    mut body_roots = BodyRootSelection(enabled=report_roots)
-    if report_roots:
-        body_roots.restored = set(restored_body_ir)
+    mut body_roots = BodyRootSelection(enabled=report_roots, restored=set(restored_body_ir))
     published = stage_compiled_body_values(
         staged.transaction,
         staged.source,
@@ -319,7 +315,7 @@ def stage_compiled_scope_and_namespaces(
     dependencies = namespace_dependency_reads(
         staged.projections, authenticated.outputs.values, authenticated.outputs.fallbacks, retained,
         authenticated.restored_owners, selected, staged.editable_packages, origin, cutoff, local_receipts,
-        provider_shapes, authenticated.scopes.typed,
+        provider_shapes,
     )?
     for slot in dependencies.retained.keys():
         staged.source.add(slot, dependencies.retained[slot])
@@ -444,7 +440,10 @@ def stage_compiled_body_values(
             body_frame,
             body_ir_receipt,
         )?
-        source.add(encode_record_key(body_ir_key)?, body_frame)
+        if value.identity in body_roots.restored:
+            source.add_positioned_body(body_ir_key, body_frame)?
+        else:
+            source.add(encode_record_key(body_ir_key)?, body_frame)
         body_roots.published(body_ir_key, value.name)
         published += 1
     return Ok(published)
@@ -521,7 +520,7 @@ def stage_compiled_namespaces(
 
 
 def namespace_record(namespace: CompiledNamespaceValue) -> Result[bytes, str]:
-    """Use the durable record the compiler produced or seal a predecessor's unframed fields."""
+    """Use the published record or seal the same typed executable payload with its checked namespace fields."""
     if len(namespace.published_record) > 0:
         return Ok(namespace.published_record)
     return encode_graph_namespace_value(
@@ -583,7 +582,7 @@ def prepare_optional_lowering_records(
         if refusals is None:
             body_roots.enabled = false
         rescued = body_roots.select_rescued(
-            selected, origin, demanded, covered, plan_modules, admissions, retained, fresh, scopes.typed, cutoff=cutoff,
+            selected, origin, demanded, covered, plan_modules, admissions, retained, fresh, cutoff=cutoff,
         )?
         if len(rescued) != len(demanded):
             found = set([record.identity for record in rescued])
@@ -861,15 +860,15 @@ def lowering_witnesses(
     add_fresh_lowering_witnesses(
         witnesses, witnessed, projections, fresh, unit, origin, orders, scopes, provider_shapes,
     )?
-    reader = selected_owner_metadata_reader(scopes.typed and len(retained) > 0)?
+    if len(retained) == 0:
+        return Ok(Ok(witnesses))
+    reader = prepare_executable_owner_reader()?
     for record in retained:
         if record.identity in witnessed:
             continue
         if len(record.body_ir) == 0:
             continue
-        decoded = match reader:
-            Some(prepared) => typed_owner_metadata(prepared, record.body_ir)?
-            None => predecessor_owner_metadata(record.body_ir)?
+        decoded = typed_owner_metadata(reader, record.body_ir)?
         if decoded.identity != record.identity:
             return Err("retained Body IR disagrees with its graph owner")
 
@@ -1033,91 +1032,13 @@ def prepare_lowering_records(
         if value.symbol in bodies:
             return Err("multiple graph-eligible Body IR owners have the same canonical identity")
         bodies[value.symbol] = value
-    namespace_files = [namespace.module for namespace in namespaces]
-    mut member_inputs: Dict[str, tuple[str, str]] = {}
-    for namespace in namespaces:
-        for witness in namespace.member_witnesses:
-            if len(witness) != 3 or witness[0] in member_inputs:
-                return Err("ambiguous compiled namespace member in the lowering request")
-            member_inputs[witness[0]] = (namespace.module, witness[1])
-    mut plan_keys: list[RecordKey] = []
-    mut staged: list[StagedPlan] = []
-    mut interface_namespace = 0
-    mut demands = LoweringDemands.new()
-    mut work = LoweringDemandWork()
-    # Scalar demand and plan suppliers settle before the entry-binding contribution reads main's demand.
-    for event in events:
-        if event.role == "entry":
-            continue
-        event_identity = event.identity
-        witness = match lowering_event_source(
-            source,
-            orders,
-            selected,
-            cutoff,
-            unit,
-            origin,
-            event,
-            bodies,
-            rechecked,
-            fallbacks,
-            namespace_files,
-            member_inputs,
-        )?:
-            Some(value) => value
-            None => continue
-
-        key = event.key
-        function = event.function
-        product = event.product
-        identity = witness.identity
-        position = witness.order
-        if position.rank > interface_namespace:
-            interface_namespace = position.rank
-        demand_key = body_key("lowering-demand", origin, identity, function, key)
-        plan_key = body_key("plan-function", origin, identity, "body:" + function, key)
-        mut demand_value: bytes = b""
-        mut expected_digest = ""
-        mut carried: Option[tuple[bytes, str]] = None
-        if event.reused:
-            carried = carried_lowering_demand(selected, retained_plans, plan_key, demand_key, product)?
-        match carried:
-            Some(value) =>
-                demand_value = value[0]
-                expected_digest = value[1]
-                work.reuses += 1
-            None =>
-                attempt = enter_producer("oven", "lowering-demand", identity, key)
-                record = decode_plan_function_record(product)?
-                demand_value = demands.encode(record.inputs, record.function)?
-                finish_producer(attempt, "produced")
-                work.evaluations += 1
-        demand_receipt = source.receipt(scope, demand_key, witness.body_reads, position.evidence)?
-        _ = prepare_evaluation(
-            prepared,
-            "lowering-demand-" + identity,
-            ProducerRank(namespace=position.rank, stage=ProducerStage.LoweringDemand, dependency=0),
-            demand_value,
-            demand_receipt,
-            expected_value_digest=expected_digest,
-        )?
-        source.add(encode_record_key(demand_key)?, demand_value)
-        plan_receipt = source.receipt(
-            scope,
-            plan_key,
-            [prepared_product_request(demand_key)] + witness.signature_reads,
-            position.evidence,
-        )?
-        _ = prepare_evaluation(
-            prepared,
-            "plan-function-" + identity,
-            ProducerRank(namespace=position.rank, stage=ProducerStage.PlanFunction, dependency=0),
-            product,
-            plan_receipt,
-        )?
-        source.add(encode_record_key(plan_key)?, product)
-        plan_keys.append(plan_key)
-        staged.append(staged_plan(witness.module, event, identity, event_identity, function, key, plan_key, position)?)
+    scalar = stage_scalar_lowering(
+        prepared, source, orders, scope, selected, cutoff, unit, origin, events, bodies, rechecked, fallbacks,
+        namespaces, retained_plans,
+    )?
+    mut plan_keys = scalar.keys
+    mut interface_namespace = scalar.namespace
+    work = LoweringDemandWork(evaluations=scalar.evaluations, reuses=scalar.reuses)
     for event in events:
         if event.role != "entry":
             continue
@@ -1180,7 +1101,7 @@ def prepare_lowering_records(
         selected,
         origin,
         rechecked,
-        staged,
+        scalar.plans,
         admissions,
         admitted,
         cutoff,

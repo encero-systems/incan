@@ -29,7 +29,7 @@ pub fn builtin_collection_method_arity(collection: CollectionTypeId, method: &st
 /// Return how many arguments a list method takes.
 fn list_method_arity(id: ListMethodId) -> usize {
     match id {
-        ListMethodId::Clone | ListMethodId::Pop => 0,
+        ListMethodId::Clone | ListMethodId::Pop | ListMethodId::Clear => 0,
         ListMethodId::Append
         | ListMethodId::Extend
         | ListMethodId::Contains
@@ -47,7 +47,7 @@ fn list_method_arity(id: ListMethodId) -> usize {
 /// (`check_expr::access::validate_dict_get_with_default`).
 fn dict_method_arity(id: DictMethodId) -> Option<usize> {
     match id {
-        DictMethodId::Keys | DictMethodId::Values => Some(0),
+        DictMethodId::Keys | DictMethodId::Values | DictMethodId::Clear => Some(0),
         DictMethodId::ContainsKey => Some(1),
         DictMethodId::Insert => Some(2),
         DictMethodId::Get => None,
@@ -58,6 +58,7 @@ fn dict_method_arity(id: DictMethodId) -> Option<usize> {
 fn set_method_arity(id: SetMethodId) -> usize {
     match id {
         SetMethodId::Add | SetMethodId::Contains => 1,
+        SetMethodId::Clear => 0,
     }
 }
 

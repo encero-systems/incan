@@ -333,14 +333,7 @@ impl TypeChecker {
         {
             return;
         }
-        if owner.variants.is_empty() {
-            self.retain_rust_copy_owner(path, owner);
-        } else if let Some(layout) = self.checked_rust_enum_layout(path, owner) {
-            self.type_info
-                .rust
-                .checked_enums
-                .insert(self.rust_public_type_path(path), layout);
-        }
+        self.retain_rust_copy_owner(path, owner);
         self.type_info.rust.copy_receivers.insert(span, path.into());
     }
 

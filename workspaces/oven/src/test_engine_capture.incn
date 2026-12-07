@@ -42,7 +42,7 @@ from pub::incan_platform.error_text import io_result, store_result
 
 const PIN: str = """{"schema": "incan.toolchain/1", "driver": "bin/driver", "sysroot": "sysroot",
 "rust_abi": ["rust-abi/std.rustabi"], "externs": [{"name": "runtime", "path": "native/runtime-1/libruntime.rlib"}],
-"search": ["native/runtime-1"], "registry_units": "registry/closure.json"}"""
+"search": ["native/runtime-1"], "registry_units": "registry/closure.json", "graph_executable_crumb": true}"""
 
 
 def installed_home(scratch: Path) -> Result[AdmittedHome, str]:

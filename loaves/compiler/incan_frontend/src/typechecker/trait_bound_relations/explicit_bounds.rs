@@ -120,6 +120,11 @@ impl TypeChecker {
             // The body signature forwards the symbolic operation. Conformance depends on the eventual carrier.
             return self.active_type_param_name(ty).is_some() || self.supports_inferred_operator(ty, operator);
         }
+        if bound.type_args.is_empty()
+            && let Some(marker) = self.native_thread_marker(&bound.name)
+        {
+            return self.native_thread_safety(ty, marker) != Some(false);
+        }
         if let Some(placeholder_name) = self.active_type_param_name(ty)
             && bound.inferred
         {
@@ -132,7 +137,9 @@ impl TypeChecker {
             return !matches!(self.derive_support(ty, derive), DeriveSupport::Missing(_));
         }
         if let Some(defer) = self.foreign_trait_bound_requires_native_check(&bound.name) {
-            return defer;
+            return defer
+                && (!bound.type_args.is_empty()
+                    || self.native_array_trait_evidence(ty, bound.name.trim_start_matches("::")) != Some(false));
         }
         if let Some(placeholder_name) = self.active_type_param_name(ty) {
             return self.active_type_param_satisfies_bound_info(placeholder_name, bound, bindings);
@@ -543,8 +550,11 @@ impl TypeChecker {
         if let Some(bound_type) = self.bound_names_a_type(bound) {
             return self.expand_type_aliases(ty.clone()) == bound_type;
         }
+        if let Some(marker) = self.native_thread_marker(bound) {
+            return self.native_thread_safety(ty, marker) != Some(false);
+        }
         if let Some(defer) = self.foreign_trait_bound_requires_native_check(bound) {
-            return defer;
+            return defer && self.native_array_trait_evidence(ty, bound.trim_start_matches("::")) != Some(false);
         }
         if bound == builtin_traits::as_str(TraitId::Awaitable) {
             return self.type_satisfies_awaitable_bound(ty, None);

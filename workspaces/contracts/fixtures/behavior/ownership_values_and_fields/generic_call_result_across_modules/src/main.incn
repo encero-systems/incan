@@ -1,0 +1,13 @@
+# behavior: a generic free function keeps the borrowed type argument of its input across modules (#2972)
+# expect-stdout:
+
+from provider import Envelope, StoredPlan, make_walker
+
+def main() -> None:
+    mut envelope = Envelope(plan=StoredPlan(value=2), total=0)
+    selected = envelope.select()
+    mut walker = make_walker(selected)
+    walker.write(3)
+    completed = walker.finish()
+    envelope.append(completed)
+    assert envelope.total == 5

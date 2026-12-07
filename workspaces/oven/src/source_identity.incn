@@ -1,6 +1,7 @@
 """Digest compiled source contents under logical source bindings, independently of checkout locations."""
 
 from std.fs import Path
+from pub::incan_platform.native_source_evidence import relative_source_binding
 from observation import Ledger
 
 
@@ -31,7 +32,7 @@ def source_binding(path: str, root: Path) -> str:
     """A module/input binding within the source inventory, never its absolute checkout or target location."""
     prefix = root.0 + "/"
     if path.startswith(prefix):
-        return path[len(prefix):].replace("/", "::")
+        return relative_source_binding(path[len(prefix):])
     return Path(path).name()
 
 

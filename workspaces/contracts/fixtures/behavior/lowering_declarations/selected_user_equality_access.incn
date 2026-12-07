@@ -1,0 +1,23 @@
+# behavior: An authored equality keeps its declared exclusive right operand access (#3531).
+# expect-stdout:
+#   true
+#   changed
+
+class Label:
+    pub name: str
+
+    def __eq__(self, mut other: BorrowedMut[str]) -> Owned[bool]:
+        equal = self.name == other
+        other = "changed"
+        return equal
+
+
+def same(label: Borrowed[Label], mut text: BorrowedMut[str], proof: Owned[int] = 0) -> bool:
+    return label == text
+
+
+def main() -> None:
+    label = Label(name="original")
+    mut text = "original"
+    println(same(label, text))
+    println(text)

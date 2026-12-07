@@ -27,6 +27,11 @@ use crate::library_manifest::{
 use crate::rust_abi_cache::RustAbiCache;
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, body_ir::RuntimeCallableBinding};
 
+/// The extension of a Loaf's executable representation, `<name>.incnbody`.
+pub const EXECUTABLE_REPRESENTATION_EXTENSION: &str = "incnbody";
+/// The extension of a Loaf's archive of its checked callable bodies.
+pub const CHECKED_BODY_ARCHIVE_EXTENSION: &str = "incnchecked";
+
 /// Maximum encoded inventory proof size; larger optional records fall back to ordinary manifest admission.
 const MAX_INVENTORY_RECORD_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -759,7 +764,10 @@ impl IndexedLoaf {
 
     /// The governed bodies sidecar can be located from admitted identity without demanding declaration records.
     pub fn bodies_path(&self) -> PathBuf {
-        self.dir.join(format!("{}.incnbody", artifact_stem(&self.name)))
+        self.dir.join(format!(
+            "{}.{EXECUTABLE_REPRESENTATION_EXTENSION}",
+            artifact_stem(&self.name)
+        ))
     }
 
     /// Return only this parser vocabulary; a non-indexed producer retains normal manifest validation.

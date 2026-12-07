@@ -67,7 +67,46 @@ pub enum RustItemKind {
     Macro(RustMacroInfo),
     /// Placeholder for Rust items not yet represented by a narrower metadata variant.
     Unsupported { description: String },
+    /// Internal evidence for Send and Sync on one native owner, indexed separately from its source surface.
+    ThreadSafety(RustThreadSafety),
 }
+
+/// Rustc's structural inputs for Send and Sync on a nominal Rust type.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RustThreadSafety {
+    /// Owner type binders in declaration order. Lifetimes do not affect these auto traits.
+    pub type_params: Vec<String>,
+    /// Declaration-order defaults used when the caller omits arguments.
+    pub type_param_defaults: Vec<Option<String>>,
+    /// The exact type of every stored field, including private fields and enum payloads. An owner with unsafe fields
+    /// requires an explicit implementation and carries no structural candidate.
+    pub parts: Option<Vec<String>>,
+    /// Explicit auto-trait implementations. An empty list authorizes structural evaluation.
+    pub implementations: Vec<RustAutoTraitImpl>,
+}
+
+/// One explicit positive or negative auto-trait implementation from rustc.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RustAutoTraitImpl {
+    /// The same self template and trait predicates used by ordinary Rust impl facts.
+    pub template: RustImplementedTrait,
+    /// Whether this impl explicitly opts out of the marker.
+    pub negative: bool,
+    /// Whether the template preserves every predicate relevant to deciding the impl.
+    pub complete: bool,
+}
+
+/// The indexed key for a native owner's thread-safety evidence. The suffix is unspellable as a Rust path.
+pub fn rust_thread_safety_key(owner: &str) -> String {
+    format!("{owner}{THREAD_SAFETY_SUFFIX}")
+}
+
+/// Recognize an indexed thread-safety request without admitting the key as a Rust path.
+pub fn rust_thread_safety_owner(key: &str) -> Option<&str> {
+    key.strip_suffix(THREAD_SAFETY_SUFFIX)
+}
+
+const THREAD_SAFETY_SUFFIX: &str = "::[thread-safety]";
 
 /// Metadata for one resolved Rust item (type, fn, module, …).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -227,6 +266,9 @@ pub struct RustImplementedTrait {
     pub self_type: String,
     /// Native impl type binders, before substitution into the trait reference.
     pub type_params: Vec<String>,
+    /// Native impl const binders retained separately from the type binder list.
+    #[serde(default)]
+    pub const_params: Vec<String>,
     /// Trait arguments after Self, in native declaration order.
     pub type_arguments: Vec<String>,
     /// Conditions that must hold before this implementation applies.
@@ -251,7 +293,7 @@ pub struct RustTraitBound {
 impl RustImplementedTrait {
     /// Whether this record proves a closed implementation without solving generic predicates.
     pub fn is_unconditional(&self) -> bool {
-        self.type_params.is_empty() && self.bounds.is_empty()
+        self.type_params.is_empty() && self.const_params.is_empty() && self.bounds.is_empty()
     }
 }
 

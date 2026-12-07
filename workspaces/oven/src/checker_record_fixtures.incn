@@ -2,6 +2,9 @@
 
 from pub::internal_models.checker_records import CHECKER_PROFILE, CheckedFamily, CheckedRecord, encode_record
 
+from pub::internal_models import NamespaceAtom, NamespaceField
+from pub::internal_models.executable_body_wire import encode_executable_namespace_frame, encode_executable_owner_frame
+
 const EMPTY_SEMANTIC_ROOT: str = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
 
 
@@ -10,3 +13,119 @@ pub def empty_checker_record(owner: str, family: CheckedFamily) -> Result[bytes,
     return encode_record(
         CheckedRecord(profile=CHECKER_PROFILE, owner=owner, root=EMPTY_SEMANTIC_ROOT, family=family, fields=[]),
     ).map_err((error) => f"{error:?}")
+
+
+pub def executable_owner(source: str, name: str, identity: str) -> Result[bytes, str]:
+    """Encode an empty executable body with the exact provenance the sidecar test supplies."""
+    owner = node(b"\x76\x09\x34\x2d\xc4\x66", name)
+    module = node(b"\xf1\x48\x22\x4a\xe4\x4f", source)
+    return encode_executable_owner_frame(NamespaceAtom.Fields([
+        field(b"bodyir", empty_body(name, owner)),
+        field(b"calls_", NamespaceAtom.Missing),
+        field(b"canon_", NamespaceAtom.Text("")),
+        field(b"coords", NamespaceAtom.Items([])),
+        field(b"ident_", NamespaceAtom.Text(identity)),
+        field(b"module", module),
+        field(b"name__", NamespaceAtom.Text(name)),
+        field(b"physic", NamespaceAtom.Missing),
+        field(b"reader", NamespaceAtom.Text(name)),
+        field(b"scope_", NamespaceAtom.Missing),
+        field(b"source", NamespaceAtom.Text(source)),
+    ]))
+
+
+pub def executable_namespace(source: str) -> Result[bytes, str]:
+    """Encode a namespace with no declarations, bodies or external scope records."""
+    empty = NamespaceAtom.Items([])
+    module = NamespaceAtom.Fields([
+        field(b"\x68\xa7\x53\xa7\x1d\x25", empty),
+        field(b"\x51\x5c\x29\xb4\x85\xab", empty),
+        field(b"\x50\x56\x8e\x7e\x9b\x8d", alternative(b"\x26\x11\x8c\xfc\x7e\x5b")),
+        field(b"\xad\xdd\x29\x57\xee\x60", empty),
+        field(b"\xf7\xf8\x7b\x00\x4a\x47", empty),
+        field(b"\x76\x11\xa3\x4d\xd0\x65", empty),
+        field(b"\x50\xaf\x4d\x6d\x0e\x2d", empty),
+        field(b"\x1a\xa2\xc6\x8f\x96\x40", empty),
+        field(b"\x96\x95\xe4\x9e\x53\xd4", empty),
+        field(b"\xbf\x1d\xfa\xc8\xe8\xf0", node(b"\xf1\x48\x22\x4a\xe4\x4f", source)),
+        field(b"\x3a\x2f\x9f\xd2\xcf\x05", empty),
+        field(b"\x14\x83\x25\x0a\x9c\xca", empty),
+        field(b"\x25\x5b\x9d\xe8\x43\xc8", empty),
+        field(b"\x8a\x47\xa8\x75\xcd\x2e", empty),
+        field(b"\xfa\xa7\xa4\xa5\x77\xc9", empty),
+        field(b"\x29\xa7\x11\x63\xaa\x38", empty),
+    ])
+    return encode_executable_namespace_frame(NamespaceAtom.Fields([
+        field(b"bodyir", module),
+        field(b"scopes", empty),
+        field(b"slots_", empty),
+        field(b"source", NamespaceAtom.Text(source)),
+    ]))
+
+
+def empty_body(name: str, owner: NamespaceAtom) -> NamespaceAtom:
+    """Supply the closed shape of a callable with no inputs, statements or retained nominal bindings."""
+    empty = NamespaceAtom.Items([])
+    span = NamespaceAtom.Fields([
+        field(b"\xa2\xf1\xbb\x14\xfa\xae", NamespaceAtom.Unsigned(0u64)),
+        field(b"\xe6\xb7\xae\xff\x05\xe2", NamespaceAtom.Unsigned(0u64)),
+        field(b"\x16\x7f\x44\x8f\x11\xf3", NamespaceAtom.Missing),
+    ])
+    block = NamespaceAtom.Fields([
+        field(b"\x5f\x16\x1c\x91\x49\x88", NamespaceAtom.Fields([
+            field(b"\xcc\x1d\x0d\xe5\xa7\x73", NamespaceAtom.Unsigned(0u64)),
+        ])),
+        field(b"\xba\xbf\x02\xd5\x5f\xfe", empty),
+    ])
+    result = NamespaceAtom.Alternative(selector(b"\x09\x56\x17\x3c\xa4\x15"), [
+        field(b"\xcc\x1d\x0d\xe5\xa7\x73", alternative(b"\x4e\x54\x59\x60\xf1\xbf")),
+    ])
+    return NamespaceAtom.Fields([
+        field(b"\xa1\xc4\xe8\xba\x64\xbd", empty),
+        field(b"\xf4\xd2\x7f\xac\xff\x97", owner),
+        field(b"\x7e\x8f\x06\xe5\x05\xb0", owner),
+        field(b"\x0d\xee\xb8\xfa\x1d\xbb", NamespaceAtom.Missing),
+        field(b"\x60\xc1\xaf\x14\xcb\x84", empty),
+        field(b"\x82\xa3\x53\x7f\xf0\xdb", NamespaceAtom.Text(name)),
+        field(b"\x37\xa0\x02\x5a\xa1\xf2", span),
+        field(b"\x40\x7d\xdf\x95\xec\x74", result),
+        field(b"\x34\x1a\x2e\xc3\x99\x7c", NamespaceAtom.Missing),
+        field(b"\x0a\xd4\x1a\x53\xea\xe7", NamespaceAtom.Missing),
+        field(b"\x76\x0c\xb1\xd7\xa4\x42", empty),
+        field(b"\x95\xfe\x1c\xfb\x16\x60", NamespaceAtom.Missing),
+        field(b"\x1e\x61\xb0\x87\xa8\x64", NamespaceAtom.Mapping([])),
+        field(b"\xe9\xe8\xd4\xb1\x93\xcf", empty),
+        field(b"\xa2\x0b\x52\xfa\xe5\x7c", empty),
+        field(b"\x79\x66\x05\x61\x89\x58", empty),
+        field(b"\x56\xb3\x66\x9c\x3a\x19", empty),
+        field(b"\x49\x6a\xca\x80\xe4\xd8", block),
+        field(b"\x67\x97\x51\xf4\x39\x80", empty),
+        field(b"\xd8\x07\xd2\x28\xf1\x29", empty),
+        field(b"\x4e\x13\xcb\x86\xec\x33", NamespaceAtom.Flag(false)),
+    ])
+
+
+def node(kind: bytes, path: str) -> NamespaceAtom:
+    """Bind the compiler identity to its node kind and path."""
+    return NamespaceAtom.Fields([
+        field(b"\x0b\x27\xc1\x58\xfe\xb3", alternative(kind)),
+        field(b"\xa0\xaf\x9f\x86\x5b\xf6", NamespaceAtom.Text(path)),
+    ])
+
+
+def alternative(identity: bytes) -> NamespaceAtom:
+    """Project a variant without payload fields."""
+    return NamespaceAtom.Alternative(selector(identity), [])
+
+
+def field(identity: bytes, value: NamespaceAtom) -> NamespaceField:
+    """Bind a logical field value to its Crumb selector."""
+    return NamespaceField(identity=selector(identity), value=value)
+
+
+def selector(identity: bytes) -> u64:
+    """Read the fixed-width selector as the native logical cell number."""
+    mut number = 0u64
+    for byte in identity:
+        number = (number << 8) | byte.saturating_resize[u64]()
+    return number

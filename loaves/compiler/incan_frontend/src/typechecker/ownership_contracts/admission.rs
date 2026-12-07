@@ -5,6 +5,7 @@ use super::CallableSource;
 use crate::ast::{Condition, Expr, FunctionDecl, MatchBody, MethodDecl, Param, ParamKind, Spanned, Statement};
 use crate::ast_walk::any_expr_in_body;
 use crate::typechecker::{CheckedInputBody, TypeCheckInfo};
+use incan_lang::lang::decorators::{self, DecoratorId};
 use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess, SemanticSourceTargetKind};
 
 /// Source functions with statically bound parameters are executable under explicit ownership. Generic binders and
@@ -20,9 +21,15 @@ pub(in crate::typechecker) fn direct_method_boundary(method: &MethodDecl) -> boo
     method.body.is_some() && method_input_header(method)
 }
 
-/// Abstract trait slots declare the same input obligations as concrete methods, without claiming an executable body.
+/// Abstract trait slots declare the same input obligations as concrete methods. Builtin static and class
+/// decorators select the receiver shape without replacing the fixed parameter frame.
 pub(in crate::typechecker) fn method_input_header(method: &MethodDecl) -> bool {
-    method.decorators.is_empty() && statically_bound_parameters(&method.params)
+    method.decorators.iter().all(|decorator| {
+        matches!(
+            decorators::from_segments(&decorator.node.path.segments),
+            Some(DecoratorId::StaticMethod | DecoratorId::ClassMethod)
+        )
+    }) && statically_bound_parameters(&method.params)
 }
 
 /// Every parameter has one statically known slot; omission through a default does not change that slot identity.
@@ -61,6 +68,7 @@ fn input_statements_supported(body: &[Spanned<Statement>], conditionals: bool) -
         | Statement::CompoundAssignment(_)
         | Statement::Expr(_)
         | Statement::Return(_)
+        | Statement::ChainedAssignment(_)
         | Statement::TupleUnpack(_)
         | Statement::Assert(_) => true,
         Statement::If(branch) if conditionals => {

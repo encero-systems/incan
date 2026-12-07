@@ -229,10 +229,12 @@ pub fn program_context(
     let comparisons = comparison_functions(constructor_view, module, intrinsics)?;
     Ok(ProgramContext {
         body_indices,
+        nominal_signatures: Arc::default(),
         member_owners: Arc::default(),
         display_functions: Arc::new(display),
         statics: Arc::new(module.static_declarations.clone()),
         comparison_functions: Arc::new(comparisons),
+        enum_equality_bridges: Arc::default(),
         union_types: union_index(unions),
         nominals: Arc::new(module.nominal_declarations.clone()),
         constructors: constructors.clone(),
@@ -399,6 +401,7 @@ fn prepared_lowering(
         context,
         nominal_instances,
         template_references,
+        nominal_signatures,
     } = plan_contexts(
         modules,
         inputs.sources,
@@ -440,6 +443,7 @@ fn prepared_lowering(
     )?;
     program.recorded = Arc::clone(inputs.recorded_layouts);
     program.member_owners = Arc::clone(inputs.member_owners);
+    program.nominal_signatures = Arc::new(nominal_signatures);
     Ok(PreparedLowering {
         source_files,
         entry,
@@ -917,7 +921,15 @@ fn initial_plan_layouts(
     trace_lowering(trace, "enum declarations");
     let mut enums = lower_enum_declarations(&constructors, context, file, intrinsics)?;
     attach_enum_comparisons(&constructors, context, &mut enums, intrinsics)?;
-    let program = program_context(constructors, body_indices, context, intrinsics, unions, overflow_checks)?;
+    let mut program = program_context(constructors, body_indices, context, intrinsics, unions, overflow_checks)?;
+    program.enum_equality_bridges = Arc::new(
+        enums
+            .iter()
+            .enumerate()
+            .filter(|(_, declaration)| !declaration.comparison_methods.is_empty())
+            .map(|(index, _)| plan_index(index))
+            .collect(),
+    );
     Ok((models, enums, program))
 }
 
@@ -1049,6 +1061,8 @@ pub struct PlanContexts {
     pub context: BodyIrModule,
     pub nominal_instances: Vec<NominalInstance>,
     pub template_references: Vec<String>,
+    /// Native lifetime slots for specialized nominal methods, keyed by their frame names.
+    pub(crate) nominal_signatures: crate::signature_lifetimes::NominalSignatures,
 }
 
 /// Validate against retained authority and prepare only the current slice's compact specialized contexts.
@@ -1070,6 +1084,7 @@ pub fn plan_contexts(
     trace_lowering_footprint(footprint_trace, "validated modules");
     trace_lowering(trace, "project context");
     let (mut context, owners) = project_context(modules, entry)?;
+    let mut nominal_signatures = BTreeMap::new();
     let (source_context, template_constructors, nominal_instances, template_references) = specialize_plan_context(
         &mut context,
         source_files,
@@ -1077,6 +1092,7 @@ pub fn plan_contexts(
         retained_templates,
         footprint_trace,
         trace,
+        &mut nominal_signatures,
     )?;
     Ok(PlanContexts {
         source_context,
@@ -1085,6 +1101,7 @@ pub fn plan_contexts(
         context,
         nominal_instances,
         template_references,
+        nominal_signatures,
     })
 }
 
@@ -1107,6 +1124,7 @@ fn plan_contexts_parallel(
     trace_lowering_footprint(footprint_trace, "validated resumed modules");
     trace_lowering(trace, "parallel resumed project context");
     let (mut context, owners) = project_context_parallel(modules, entry)?;
+    let mut nominal_signatures = BTreeMap::new();
     let (source_context, template_constructors, nominal_instances, template_references) = specialize_plan_context(
         &mut context,
         source_files,
@@ -1114,6 +1132,7 @@ fn plan_contexts_parallel(
         retained_templates,
         footprint_trace,
         trace,
+        &mut nominal_signatures,
     )?;
     Ok(PlanContexts {
         source_context,
@@ -1122,6 +1141,7 @@ fn plan_contexts_parallel(
         context,
         nominal_instances,
         template_references,
+        nominal_signatures,
     })
 }
 
@@ -1133,6 +1153,7 @@ fn specialize_plan_context(
     retained_templates: &ConstructorIndex,
     footprint_trace: bool,
     trace: bool,
+    nominal_signatures: &mut crate::signature_lifetimes::NominalSignatures,
 ) -> Result<(BodyIrModule, ConstructorIndex, Vec<NominalInstance>, Vec<String>), String> {
     trace_lowering_footprint(footprint_trace, "joined project");
     // Later generic-instance and publication work reads only source nominal and enum declarations. Retain that
@@ -1152,7 +1173,8 @@ fn specialize_plan_context(
     trace_lowering(trace, "discover enum payload dependencies");
     let enum_layouts = specialized_enum_layouts(context)?;
     trace_lowering(trace, "specialize nominals");
-    let nominal_instances = specialize_nominals_with_instances(&constructors, context, &enum_layouts)?;
+    let nominal_instances =
+        specialize_nominals_with_instances(&constructors, context, &enum_layouts, nominal_signatures)?;
     trace_lowering_footprint(footprint_trace, "specialized nominals");
     trace_lowering(trace, "specialize enums");
     specialize_enums(context)?;

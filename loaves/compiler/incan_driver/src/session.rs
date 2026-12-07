@@ -40,6 +40,7 @@ mod static_storage_tests;
 pub struct CompilationAnalysis {
     pub(crate) imports: Arc<SourceModuleImports>,
     source_receivers: Vec<Option<Arc<SourceReceivers>>>,
+    pub(crate) callable_inputs: crate::body_ir::CallableInputChecks,
     type_info_by_path: BTreeMap<PathBuf, Arc<TypeCheckInfo>>,
     type_info_by_module_path: BTreeMap<Vec<String>, Arc<TypeCheckInfo>>,
     semantic_snapshots_by_path: BTreeMap<PathBuf, incan_semantics_core::SemanticModuleSnapshot>,
@@ -476,6 +477,17 @@ impl CompilationSession {
             crate::typecheck::TypecheckOutput::Full
         };
         let checked = self.typecheck_unit(modules, package, &imports, visit, output)?;
+        self.analysis_from_checked(modules, imports, collect_semantic_snapshots, checked)
+    }
+
+    /// Assemble the products of the shared checker for consumers of settled source frames.
+    pub(crate) fn analysis_from_checked(
+        &self,
+        modules: &[ParsedModule],
+        imports: Arc<SourceModuleImports>,
+        collect_semantic_snapshots: bool,
+        checked: TypecheckedModules,
+    ) -> Result<CompilationAnalysis, CliDiagnosticFailure> {
         let mut lowering_namespaces = checked.lowering_namespaces;
         let mut namespace_package_roots = checked.namespace_package_roots;
         let mut namespace_bodies = checked.namespace_bodies;
@@ -495,7 +507,6 @@ impl CompilationSession {
                 let snapshot = build_semantic_module_snapshot_v0(&module.ast, &module.path_segments, &type_info);
                 semantic_snapshots_by_path.insert(module.file_path.clone(), snapshot);
             }
-            let type_info = Arc::new(type_info);
             type_info_by_path.insert(module.file_path.clone(), Arc::clone(&type_info));
             type_info_by_module_path.insert(module.path_segments.clone(), type_info);
             if let Some(body) = namespace_body {
@@ -505,6 +516,7 @@ impl CompilationSession {
         Ok(CompilationAnalysis {
             imports,
             source_receivers: checked.source_receivers,
+            callable_inputs: checked.callable_inputs,
             type_info_by_path,
             type_info_by_module_path,
             semantic_snapshots_by_path,

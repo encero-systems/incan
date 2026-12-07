@@ -5,6 +5,9 @@
 
 use crate::lang::registry::LangItemInfo;
 
+/// Shared spelling of the in-place operation on mutable collection receivers.
+pub const CLEAR: &str = "clear";
+
 /// Resolve a spelling to a stable id for a registry table.
 fn from_str_impl<Id: Copy>(items: &[LangItemInfo<Id>], name: &str) -> Option<Id> {
     if let Some(m) = items.iter().find(|m| m.canonical == name) {

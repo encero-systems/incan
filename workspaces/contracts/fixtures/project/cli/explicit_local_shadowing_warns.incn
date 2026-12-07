@@ -1,0 +1,33 @@
+# behavior: Explicit local declarations warn when they hide a local or parameter, identifying both declaration sites (RFC 129).
+# cli-commands:
+#   check src/main.incn --format json
+# expect-stdout-contains:
+#   {
+#     "ok": true,
+# expect-stderr-once:
+#   declaration of 'count' shadows an existing binding
+#   declaration of 'sum' shadows an existing binding
+# expect-stderr-contains:
+#   INCAN-T0145
+#   shadowed binding was declared here
+
+const LIMIT = 7
+
+
+class Cart:
+    pub items: list[str]
+
+    def count_items(self) -> int:
+        let items = self.items
+        return len(items)
+
+
+def total(count: int, possible: Option[int]) -> int:
+    mut count = count + 1
+    count = count + 1
+    let sum = count + 1
+    let sum = sum + 1
+    let LIMIT = 3
+    if possible is not None:
+        return sum + possible + LIMIT
+    return sum + LIMIT

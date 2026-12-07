@@ -1,0 +1,23 @@
+# behavior: Reversing the operands does not invoke the right operand's comparison method (#1371)
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-once:
+#   type error:
+# expect-stderr-contains:
+#   comparable to
+#   Column
+
+model Expression:
+    text: str
+
+
+model Column:
+    name: str
+
+    def __eq__(self, other: str) -> Expression:
+        return Expression(text=f"{self.name} == {other}")
+
+
+def main() -> None:
+    println("paid" == Column(name="status"))

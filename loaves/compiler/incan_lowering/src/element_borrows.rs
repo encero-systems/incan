@@ -1,13 +1,15 @@
 //! Borrow checked list or dictionary element storage through the runtime's bounds-checked accessors.
 //!
-//! Owned reads materialize elements. A checked shared list loan preserves the stored value without requiring Clone;
-//! a `mut self` method or a field write changes the stored element. Field projections follow the resulting loan.
+//! Owned reads materialize elements. A checked shared loan preserves the stored value without requiring Clone.
+//! A `mut self` method or a field write changes the stored element. Field projections follow the resulting loan.
 
 use incan_mir_plan_native::{
     Operand, Place, PlanType, Projection, RvalueKind, SourceSpan, assign as plan_assign, place as plan_place,
 };
+use incan_semantics_core::IncanInputAccess;
 use incan_semantics_core::body_ir::{
     ArgumentElement, BodyIrModule, Operand as SourceOperand, OwnershipFact, Place as SourcePlace, PlaceElem,
+    PlaceOperand,
 };
 
 use crate::builtins::list_call;
@@ -17,9 +19,11 @@ use crate::classes::frame_type;
 use crate::collections::{
     borrow_collection, collection_arguments, collection_call, collection_owned, collection_reference, is_collection,
 };
+use crate::display_projections::shared_dictionary_element;
 use crate::element_places::{element_place_type, element_prefix_type, is_element_place};
-use crate::frame::{Builder, appended_field, place_type, temporary};
-use crate::layout_types::shared_receiver_type;
+use crate::explicit_arguments::{explicit_place_argument, reference_contract, require_writable_path};
+use crate::frame::{Builder, appended_field, place_type, read_place, temporary};
+use crate::layout_types::{mutable_receiver_type, shared_receiver_type};
 use crate::list_methods::materialized_receiver;
 use crate::list_values::{list_borrow, value_operand};
 use crate::lists::{is_exclusive_borrow, is_list, list_element, require_list_shape};
@@ -30,17 +34,70 @@ use crate::plan_indices::{plan_index, table_position};
 use crate::slice_inputs::{slice_element, slice_element_place, slice_view};
 use crate::tuples::is_tuple_type;
 
-/// Reach a checked shared list element loan without copying its owner or requiring Clone.
-///
-/// 1. Admit a list indexing path before evaluating any index.
-/// 2. Borrow each indexed element and project any structural fields through that loan.
+/// Lend the exact element or field selected by a checked shared or exclusive loan.
+pub(crate) fn indexed_reference_operand(
+    builder: &mut Builder,
+    read: &PlaceOperand,
+    expected: &PlanType,
+    access: IncanInputAccess,
+    span: &SourceSpan,
+) -> Result<Operand, String> {
+    let (_, writable) = reference_contract(expected)?;
+    let exclusive = match (access, read.fact) {
+        (IncanInputAccess::Shared, OwnershipFact::Borrow) => false,
+        (IncanInputAccess::Exclusive, OwnershipFact::MutBorrow) => true,
+        _ => return Err("unsupported Body IR indexed reference without its checked borrow fact".into()),
+    };
+    if writable != exclusive {
+        return Err("invalid Body IR indexed reference access".into());
+    }
+    let selected = if exclusive {
+        if let Some(reference) = reborrow_stored_element(builder, &read.place, span)? {
+            if place_type(&builder.locals, &reference) != *expected {
+                return Err("unsupported Body IR indexed reference carrier mismatch".into());
+            }
+            return Ok(read_place(reference, true, span));
+        }
+        let selected = mutable_element_place(builder, &read.place, span)?;
+        // A final collection accessor already returned a fresh reference of the requested type.
+        if selected.projection == Projection::Whole && place_type(&builder.locals, &selected) == *expected {
+            return Ok(read_place(selected, true, span));
+        }
+        selected
+    } else {
+        shared_element_place(builder, &read.place, span)?
+            .ok_or("unsupported Body IR shared reference without retained indexed storage")?
+    };
+    explicit_place_argument(builder, selected, read.fact, expected, access, span)
+}
+
+/// Reach a checked shared list or dictionary element loan without copying its owner.
 pub fn shared_element_place(
     builder: &mut Builder,
     source: &SourcePlace,
     span: &SourceSpan,
 ) -> Result<Option<Place>, String> {
-    // 1. Other container reads retain their existing materialization path.
-    if !is_shared_list_path(builder, source)? {
+    shared_indexed_place(builder, source, true, span)
+}
+
+/// Reach list element storage for inferred iteration. A dictionary read supplies an independent iterable value,
+/// which lets the body mutate the dictionary's owner.
+pub(crate) fn shared_iteration_place(
+    builder: &mut Builder,
+    source: &SourcePlace,
+    span: &SourceSpan,
+) -> Result<Option<Place>, String> {
+    shared_indexed_place(builder, source, false, span)
+}
+
+/// Borrow each checked index and follow the stored fields, selecting the complete path before evaluating any key.
+fn shared_indexed_place(
+    builder: &mut Builder,
+    source: &SourcePlace,
+    lend_dictionary_values: bool,
+    span: &SourceSpan,
+) -> Result<Option<Place>, String> {
+    if !is_shared_element_path(builder, source, lend_dictionary_values)? {
         return Ok(None);
     }
     let start = element_start(builder, source)?;
@@ -48,9 +105,12 @@ pub fn shared_element_place(
     if start > 0 {
         place = prefix_place(builder, source, start, span)?;
     }
-    // 2. Each index is evaluated once; the runtime owns negative-index and bounds checks.
+    // Evaluate each index once. The runtime owns bounds and missing-key checks.
     for projection in &source.projection[start..] {
         place = match projection {
+            PlaceElem::Index(index) if is_collection(&place_type(&builder.locals, &place)) => {
+                shared_dictionary_element(builder, place, index, span)?
+            }
             PlaceElem::Index(index) if !is_tuple_type(&place_type(&builder.locals, &place)) => {
                 let argument = scalar_operand(builder, index, span)?;
                 shared_list_element(builder, place, argument, span)?
@@ -61,18 +121,28 @@ pub fn shared_element_place(
     Ok(Some(place))
 }
 
-/// Admit only list indices and structural fields, without evaluating a partial path that might be retried.
-fn is_shared_list_path(builder: &Builder, source: &SourcePlace) -> Result<bool, String> {
+/// Admit stored elements and structural fields under the requested loan before evaluating an index or key.
+fn is_shared_element_path(
+    builder: &Builder,
+    source: &SourcePlace,
+    lend_dictionary_values: bool,
+) -> Result<bool, String> {
     let mut indexed = false;
     for (position, projection) in source.projection.iter().enumerate() {
         match projection {
             PlaceElem::Index(_) => {
                 let ty = element_prefix_type(builder, source, position)?;
-                let listed = is_list(&ty) || slice_element(&ty).is_some();
-                if !listed && !is_tuple_type(&ty) {
+                let stored = is_list(&ty)
+                    || slice_element(&ty).is_some()
+                    || lend_dictionary_values
+                        && matches!(
+                            ty,
+                            PlanType::Dict(..) | PlanType::DictRef(..) | PlanType::DictMutRef(..)
+                        );
+                if !stored && !is_tuple_type(&ty) {
                     return Ok(false);
                 }
-                indexed = indexed || listed;
+                indexed = indexed || stored;
             }
             PlaceElem::Slice { .. } => return Ok(false),
             _ => {}
@@ -293,14 +363,7 @@ pub fn reborrow_stored_element(
         }
         _ => return Ok(None),
     };
-    let mut container_source = source.clone();
-    container_source.projection = prefix.to_vec();
-    let container = if prefix.is_empty() {
-        local_root(builder, &container_source, span)?
-    } else {
-        mutable_element_place(builder, &container_source, span)?
-    };
-    let ty = place_type(&builder.locals, &container);
+    let ty = element_prefix_type(builder, source, prefix.len())?;
     let Ok((leaf, depth)) = require_list_shape(&ty, "") else {
         return Ok(None);
     };
@@ -308,6 +371,16 @@ pub fn reborrow_stored_element(
     let Some(referent) = exclusive_referent(&element) else {
         return Ok(None);
     };
+    let container = if prefix.is_empty() {
+        local_root(builder, source, span)?
+    } else if let Some((count, _)) = structural_prefix(builder, source)?
+        && count == prefix.len()
+    {
+        prefix_place(builder, source, count, span)?
+    } else {
+        mutable_element_prefix(builder, source, prefix.len(), span)?
+    };
+    require_writable_path(&builder.locals, &container)?;
     let argument = scalar_operand(builder, index, span)?;
     let reference = list_borrow(builder, container, true, span)?;
     let output = temporary(builder, element.clone(), span);
@@ -344,12 +417,12 @@ fn element_start(builder: &Builder, source: &SourcePlace) -> Result<usize, Strin
         return Err("unsupported Body IR mutable borrow of a static element".into());
     };
     let root = &builder.locals[table_position(builder.plan_local(local))].ty;
+    // RFC 164: an initial dereference reaches the collection or model named by a borrow local.
+    if matches!(source.projection.first(), Some(PlaceElem::Deref)) && reference_contract(root).is_ok() {
+        return Ok(1);
+    }
     if is_list(root) || is_collection(root) || slice_element(root).is_some() {
         return Ok(0);
-    }
-    // RFC 164: what an exclusive borrow local borrows is reborrowed through its dereference, as a structural step.
-    if matches!(source.projection.first(), Some(PlaceElem::Deref)) && crate::lists::is_exclusive_borrow(root) {
-        return Ok(1);
     }
     if let Some((count, _)) = structural_prefix(builder, source)?
         && count > 0
@@ -375,6 +448,7 @@ fn borrow_element(
     index: &SourceOperand,
     span: &SourceSpan,
 ) -> Result<Place, String> {
+    require_writable_path(&builder.locals, &container)?;
     if is_collection(&place_type(&builder.locals, &container)) {
         return borrow_dictionary_value(builder, container, index, span);
     }
@@ -425,19 +499,12 @@ fn borrow_dictionary_value(
     Ok(output)
 }
 
-/// The exclusive reference a reborrowed element takes; scalar elements are written by index instead.
+/// The exclusive reference a reborrowed element takes, retaining a stored reference's own carrier.
 fn mutable_reference_type(element: &PlanType) -> Result<PlanType, String> {
     if is_exclusive_borrow(element) {
         return Ok(PlanType::ScalarMutRef(vec![element.clone()]));
     }
-    match element {
-        PlanType::List(leaf, depth) => Ok(PlanType::ListMutRef(leaf.clone(), *depth)),
-        PlanType::Model(owner, name) => Ok(PlanType::ModelMutRef(*owner, name.clone())),
-        PlanType::Dict(key, value) => Ok(PlanType::DictMutRef(key.clone(), value.clone())),
-        PlanType::Set(leaf) => Ok(PlanType::SetMutRef(leaf.clone())),
-        PlanType::Tuple(elements) => Ok(PlanType::TupleMutRef(elements.clone())),
-        _ => Err("unsupported Body IR mutable borrow of a scalar collection element".into()),
-    }
+    mutable_receiver_type(element.clone())
 }
 
 /// Project through a whole nominal reference so its fields append to the referent rather than the reference.

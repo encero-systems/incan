@@ -52,3 +52,13 @@ pub fn confusable_identifier(name: &str, earlier: &str, span: Span, earlier_span
         "Rename `{name}` or `{earlier}` so the two names are visually distinct"
     ))
 }
+
+/// Warn that an explicit local declaration hides another local or parameter in the same callable.
+pub fn local_binding_shadowed(name: &str, span: Span, hidden: Span) -> CompileError {
+    CompileError::warning(
+        format!("Local declaration of '{name}' shadows an existing binding"),
+        span,
+    )
+    .with_stable_code("INCAN-T0145")
+    .with_related_span(hidden, "The shadowed binding was declared here")
+}

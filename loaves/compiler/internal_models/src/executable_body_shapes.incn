@@ -479,13 +479,14 @@ def describe_dict_entry() -> Description:
     ])
 
 def describe_dict_method_id() -> Description:
-    """Identify built-in dictionary operations for traversal, lookup, and insertion."""
+    """Identify built-in dictionary traversal, lookup, and mutation operations."""
     return enum_schema(b"\x21\x5c\xd5\xb8\x2b\x3c\x00", "incan.graph.executable/1/DictMethodId", [
         variant_schema(b"\xf0\xd6\x6a\x79\xc1\x38", "Keys", []),
         variant_schema(b"\x53\xb0\x9e\x10\x4f\x60", "Values", []),
         variant_schema(b"\x5f\xb9\xc3\xab\xa7\xad", "Get", []),
         variant_schema(b"\x8a\xa3\x18\xeb\x7e\xaa", "Insert", []),
         variant_schema(b"\x20\x74\x01\x5b\xf3\x01", "ContainsKey", []),
+        variant_schema(b"\x83\xb1\x2c\x22\x16\xef", "Clear", []),
     ])
 
 def describe_enum_variant_target() -> Description:
@@ -751,6 +752,7 @@ def describe_list_method_id() -> Description:
         variant_schema(b"\xc3\x81\x2f\xc4\xac\xb8", "Remove", []),
         variant_schema(b"\x37\xba\xc4\x95\x2b\xec", "Count", []),
         variant_schema(b"\x39\xc3\xbe\x11\x98\xa2", "Index", []),
+        variant_schema(b"\x83\xb1\x2c\x22\x16\xef", "Clear", []),
     ])
 
 def describe_loaf_callable() -> Description:
@@ -1125,10 +1127,11 @@ def describe_scope_info() -> Description:
     ])
 
 def describe_set_method_id() -> Description:
-    """Identify built-in set insertion and membership operations."""
+    """Identify built-in set mutation and membership operations."""
     return enum_schema(b"\x74\x71\xc8\x41\xce\x96\x00", "incan.graph.executable/1/SetMethodId", [
         variant_schema(b"\x9f\xd7\x28\xc6\x6c\x9a", "Add", []),
         variant_schema(b"\x2e\xae\xcb\x3d\x0c\xf1", "Contains", []),
+        variant_schema(b"\x83\xb1\x2c\x22\x16\xef", "Clear", []),
     ])
 
 def describe_spread_element() -> Description:

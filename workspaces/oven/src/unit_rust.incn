@@ -12,6 +12,7 @@ from std.json import JsonValue
 from std.toml import TomlValue
 from std.tempfile import TemporaryDirectory
 from pub::internal_models.namespace_order import LIBRARY_OWNER_OUTPUT_SUFFIX
+from pub::internal_models.executable_body_wire import executable_graph_output_marker
 from bakery import (
     bakery,
     claim,
@@ -57,7 +58,7 @@ from provider_call_shapes import (
     stage_provider_call_shapes,
 )
 from scratch import scratch_directory
-from unit_freshness import Key, artifact_files, unit_key
+from unit_freshness import Key, published_artifact_files, unit_key
 from unit_publication import record_payload
 from compiler_facts import admit_fact
 from compiler_refusals import ordinary_compilation, replay_checked_warnings, retain_checked_warnings, warning_identity
@@ -246,7 +247,9 @@ def select_library(
 
     let private: Borrowed[Option[TemporaryDirectory]] = capture
     rows = match private:
-        Some(directory) => Some(directory.path().joinpath("library-local" + LIBRARY_OWNER_OUTPUT_SUFFIX))
+        Some(directory) => Some(
+            directory.path().joinpath("library-local" + executable_graph_output_marker() + LIBRARY_OWNER_OUTPUT_SUFFIX),
+        )
         None => None
     warning_file = staged.joinpath(".checked-warnings")
     warning_companion = match warnings:
@@ -268,13 +271,14 @@ def select_library(
         return Ok(compiled)
     # 4. Publication can add an indexed Rust ABI cache, and the new manifest decides whether a vocabulary worker
     #    belongs to the completed set; a partial set is never sealed.
-    for artifact in artifact_files(staged, library.package)?:
+    artifacts = published_artifact_files(staged, library.package)?
+    for artifact in artifacts:
         if not artifact.is_file():
             _ = staged.remove_tree()
             return Err(f"compiler did not publish {directory.joinpath(artifact.name()).0}")
     # 5. Each owned payload carries its producer identity into the fact; a borrowed worker keeps its own.
     borrowed = [worker.0 for worker in published_workers(library, staged)?]
-    for artifact in artifact_files(staged, library.package)?:
+    for artifact in artifacts:
         if artifact.0 not in borrowed:
             record_payload(artifact, key.digest, key.provenance)?
     if let Some(output_rows) = rows:
@@ -326,7 +330,7 @@ def compile_unbaked(
     if compiled.code != 0:
         return Ok(compiled)
     borrowed = [worker.0 for worker in published_workers(library, staged)?]
-    for artifact in artifact_files(staged, library.package)?:
+    for artifact in published_artifact_files(staged, library.package)?:
         if not artifact.is_file():
             return Err(f"compiler did not publish {artifact.0}")
         if artifact.0 not in borrowed:
@@ -562,48 +566,48 @@ def resolve_dependencies(
     3. Compile the local units the edges reach.
     4. Bind the project's own crate, then the aliases of its local and registry edges.
     """
-    mut unit = unit
+    mut prepared = unit
     # 1. A project with no local source or Rust inputs needs no dependency preparation.
-    declared = rust_facet(unit.project_root, false, unit.manifests)?
-    if not needs_local_preparation(unit, declared.kind):
-        return Ok(unit)
+    declared = rust_facet(prepared.project_root, false, prepared.manifests)?
+    if not needs_local_preparation(prepared, declared.kind):
+        return Ok(prepared)
     # 2. The edges are activated for the features the unit already has, against the toolchain's compiled registry.
-    rustc, facets, registry = selected_dependencies(unit, toolchain)?
-    local_trust = decide(facets, unit.project_root, unit.unattended, unit.manifests)?
-    decision = combine_trust(local_trust, decide_registry(registry, unit.project_root, unit.unattended)?)
-    unit.covered_by = decision.covered_by
-    unit.trust_stop = decision.stop()
+    rustc, facets, registry = selected_dependencies(prepared, toolchain)?
+    local_trust = decide(facets, prepared.project_root, prepared.unattended, prepared.manifests)?
+    decision = combine_trust(local_trust, decide_registry(registry, prepared.project_root, prepared.unattended)?)
+    prepared.covered_by = decision.covered_by
+    prepared.trust_stop = decision.stop()
     if len(decision.missing) > 0:
-        return with_prepared_loaves(unit, decision.missing)
+        return with_prepared_loaves(prepared, decision.missing)
     # 3. The local units the edges reach are compiled, each once, before the unit that links them.
     request = RustBuild(
-        project=unit.project_root,
-        profile=unit.profile,
+        project=prepared.project_root,
+        profile=prepared.profile,
         rustc=rustc,
         registry=registry,
-        features=unit.active_features,
+        features=prepared.active_features,
         default_features=false,
         incan_compiler=Some(compile_incan_library),
         provider_body_work=provider_body_work,
         toolchain_search=toolchain.search,
         toolchain=Some(toolchain),
-        manifests=unit.manifests,
-        unattended=unit.unattended,
-        covered_by=unit.covered_by,
+        manifests=prepared.manifests,
+        unattended=prepared.unattended,
+        covered_by=prepared.covered_by,
     )
     built = build_dependencies(request, facets)?
     # 4. The unit searches what was built, names its own crate, and binds each edge under the alias it is written by.
     #    The registry's directories are in the toolchain's search index.
-    mut result = unit
+    mut result = prepared
     for key in sorted([key for key in built.keys()]):
         selected = built[key]
         result.search = result.search + [selected.directory] + selected.search
         if let Some(member) = selected.provider_call_shapes:
             result.provider_call_shapes[selected.directory] = (selected.provider_project, member)
     result.loaves = rebase_loaves(result.loaves, incan_artifacts(built))
-    purpose = root_purpose(facets, unit.project_root)
+    purpose = root_purpose(facets, prepared.project_root)
     for facet in facets:
-        if facet.is_root(unit.project_root, purpose):
+        if facet.is_root(prepared.project_root, purpose):
             if let Some(own) = built.get(facet.key()):
                 result = add_rust_root(result, NativeCrate(name=own.crate_name, path=own.artifact))?
             result = bind_edges(result, facet, built, registry)?

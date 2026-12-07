@@ -546,6 +546,7 @@ pub def test_editing_a_class_body_reaches_its_child_without_rechecking_its_calle
     assert ordinary.output == "27\n", ordinary.output
     assert proof_count(extended.report, "unit_evaluations")? >= 1
     assert proof_count(ordinary.report, "body_evaluations")? == 0, json_text(ordinary.report)?
+    assert proof_count(ordinary.report, "body_ir_evaluations")? == 0, json_text(ordinary.report)?
     return Ok(None)
 
 

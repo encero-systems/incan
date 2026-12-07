@@ -1,0 +1,42 @@
+# behavior: Each list comparison lends a read-only operand or copies an operand that is taken (#4160)
+# expect-stdout:
+#   sample
+#   sample
+#   true
+#   false
+#   true
+#   true
+#   true
+
+model Reading:
+    name: str
+
+    def __eq__(self, other: Reading) -> bool:
+        return self.name == consume(other)
+
+def consume(value: Owned[Reading]) -> str:
+    println(value.name)
+    return value.name
+
+
+model DefaultedReading:
+    value: int
+
+    def __eq__(self, other: DefaultedReading = DefaultedReading(value=1)) -> bool:
+        return self.value == other.value
+
+type Stream = newtype Generator[int]:
+    def __eq__(self, other: Stream) -> bool:
+        return true
+
+
+def stream() -> Generator[int]:
+    yield 1
+
+
+def main() -> None:
+    println(Reading(name="sample") in [Reading(name="different"), Reading(name="sample")])
+    println(DefaultedReading(value=2) in [DefaultedReading(value=1)])
+    println(DefaultedReading(value=2) in [DefaultedReading(value=2)])
+    println(DefaultedReading(value=1).__eq__())
+    println(Stream(stream()) in [Stream(stream())])

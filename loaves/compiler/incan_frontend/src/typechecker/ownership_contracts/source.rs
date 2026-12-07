@@ -32,6 +32,7 @@ mod matches;
 mod operations;
 mod retained_results;
 mod returned_payloads;
+mod stores;
 mod value_uses;
 mod values;
 
@@ -133,6 +134,8 @@ struct Builder<'a> {
     /// Whether an ordinary iteration-only profile may evaluate fresh aggregate list elements. Explicit ownership
     /// profiles keep their established refusal until retained aggregate storage has a complete transfer proof.
     allow_fresh_aggregate_elements: bool,
+    /// Checked declaration initializers staged by statement checking in this body's diagnostic writer.
+    place_binding_candidates: &'a BTreeSet<Span>,
     graph: Graph,
     locals: BTreeMap<CanonicalSymbolId, Permission>,
     aliases: BTreeMap<CanonicalSymbolId, Path>,
@@ -147,8 +150,6 @@ struct Builder<'a> {
     /// Calls an `await` suspends on directly. A call to an async callable anywhere else would leave a future holding
     /// its loans, which is not modeled.
     awaited: BTreeSet<Span>,
-    /// Direct calls whose closed carrier is consumed by `?` or selected by a match.
-    consumed_carrier_calls: BTreeSet<Span>,
     /// Canonical locals introduced by the active loop headers; every poll produces fresh owned storage.
     fresh_loop_locals: BTreeSet<CanonicalSymbolId>,
     /// Unannotated locals whose initializer was classified as an independent materialization.
@@ -176,6 +177,15 @@ struct Builder<'a> {
     returned_payload_type: Option<ResolvedType>,
     /// Returns that do not borrow the declared view source. These are program errors, reported by the caller.
     view_errors: Vec<crate::diagnostics::CompileError>,
+    /// The current executable proof stops at this store. The prospective place graph can continue past it.
+    current_store_stop: Option<(Unavailable, usize)>,
+}
+
+/// Diagnostics and the current proof's boundary produced while building a source graph.
+#[derive(Default)]
+pub(super) struct GraphReports {
+    pub(super) view_errors: Vec<crate::diagnostics::CompileError>,
+    pub(super) current_store_stop: Option<(Unavailable, usize)>,
 }
 
 /// Project a checked callable body against its declaration and local contracts. Calls without selected access
@@ -187,7 +197,7 @@ pub(super) fn build(
     span: Span,
     identity: &CanonicalSymbolId,
 ) -> Result<Graph, Unavailable> {
-    build_reporting_views(checker, callable, span, identity, false).0
+    build_reporting_views(checker, callable, span, identity, false, &BTreeSet::new()).0
 }
 
 /// Build the body's graph and also return the diagnostics for returns that do not borrow the declared view.
@@ -197,17 +207,44 @@ pub(super) fn build_reporting_views(
     span: Span,
     identity: &CanonicalSymbolId,
     allow_fresh_aggregate_elements: bool,
-) -> (Result<Graph, Unavailable>, Vec<crate::diagnostics::CompileError>) {
-    let mut view_errors = Vec::new();
+    place_bindings: &BTreeSet<Span>,
+) -> (Result<Graph, Unavailable>, GraphReports) {
+    let mut reports = GraphReports::default();
     let graph = build_graph(
         checker,
         callable,
         span,
         identity,
         allow_fresh_aggregate_elements,
-        &mut view_errors,
+        place_bindings,
+        &mut reports,
     );
-    (graph, view_errors)
+    (graph, reports)
+}
+
+/// Project a computed property's checked statements under its implicit read-only receiver. Properties use the
+/// same CFG and access rules as other bodies, with their own declaration identity.
+pub(super) fn build_property(
+    checker: &TypeChecker,
+    body: &[Spanned<Statement>],
+    span: Span,
+    place_bindings: &BTreeSet<Span>,
+) -> Result<Graph, Unavailable> {
+    let owner = checker
+        .type_info
+        .declarations
+        .body_ir_property_bindings
+        .get(&span)
+        .and_then(|property| property.callable.identity.as_ref())
+        .ok_or_else(|| Unavailable {
+            span,
+            reason: "property lacks its checked owner".into(),
+        })?;
+    let mut builder = Builder::new(checker, owner, false, span, place_bindings);
+    let receiver = Spanned::new("self".to_string(), span);
+    builder.receiver_root(Some((&receiver, Receiver::Immutable)))?;
+    builder.block(body, vec![0])?;
+    Ok(builder.graph)
 }
 
 /// Project one callable into its ownership graph while retaining returned-view diagnostics separately from structural
@@ -219,7 +256,8 @@ fn build_graph(
     span: Span,
     identity: &CanonicalSymbolId,
     allow_fresh_aggregate_elements: bool,
-    view_errors: &mut Vec<crate::diagnostics::CompileError>,
+    place_bindings: &BTreeSet<Span>,
+    reports: &mut GraphReports,
 ) -> Result<Graph, Unavailable> {
     let (parameters, body, receiver, name, kind) = match callable {
         CallableSource::Function(function) => (
@@ -269,7 +307,7 @@ fn build_graph(
             reason: "escaping or nested ownership contract".into(),
         });
     }
-    let mut builder = Builder::new(checker, identity, allow_fresh_aggregate_elements, span);
+    let mut builder = Builder::new(checker, identity, allow_fresh_aggregate_elements, span, place_bindings);
     builder.inputs(parameters, identity)?;
     let receiver_root = builder.receiver_root(receiver)?;
     if let Some(view) = view {
@@ -304,7 +342,8 @@ fn build_graph(
         });
     }
     let result = builder.block(body, vec![0]);
-    view_errors.append(&mut builder.view_errors);
+    reports.view_errors = builder.view_errors;
+    reports.current_store_stop = builder.current_store_stop;
     result?;
     Ok(builder.graph)
 }
@@ -347,6 +386,9 @@ fn empty_graph(owner: &CanonicalSymbolId, span: Span) -> Graph {
         taking_moves: BTreeMap::new(),
         dictionary_lookups: BTreeMap::new(),
         local_loans: BTreeMap::new(),
+        place_bindings: Vec::new(),
+        place_binding_read_only_indices: BTreeMap::new(),
+        prospective_store_reads: BTreeSet::new(),
         dependent_locals: BTreeMap::new(),
         dependent_values: BTreeSet::new(),
         owned_locals: BTreeMap::new(),
@@ -372,12 +414,14 @@ impl<'a> Builder<'a> {
         identity: &CanonicalSymbolId,
         allow_fresh_aggregate_elements: bool,
         span: Span,
+        place_binding_candidates: &'a BTreeSet<Span>,
     ) -> Self {
         Builder {
             checker,
             nominal_scope: checker.checked_nominal_type_identities(),
             owner: identity.clone(),
             allow_fresh_aggregate_elements,
+            place_binding_candidates,
             locals: checked_local_permissions(checker),
             graph: empty_graph(identity, span),
             constrained: BTreeSet::new(),
@@ -388,7 +432,6 @@ impl<'a> Builder<'a> {
             taken_carriers: BTreeSet::new(),
             closures: BTreeMap::new(),
             awaited: BTreeSet::new(),
-            consumed_carrier_calls: BTreeSet::new(),
             fresh_loop_locals: BTreeSet::new(),
             independent_locals: BTreeSet::new(),
             independent_call_results: BTreeSet::new(),
@@ -400,6 +443,7 @@ impl<'a> Builder<'a> {
             view_in_tuple: false,
             returned_payload_type: None,
             view_errors: Vec::new(),
+            current_store_stop: None,
         }
     }
 
@@ -456,22 +500,6 @@ impl<'a> Builder<'a> {
 }
 
 impl Builder<'_> {
-    /// Evaluate a consumed carrier without losing its ordinary argument accesses or any retained result dependencies.
-    fn carrier_expression(
-        &mut self,
-        value: &Spanned<Expr>,
-        incoming: Vec<usize>,
-        consume: bool,
-    ) -> Result<Vec<usize>, Unavailable> {
-        if !matches!(value.node, Expr::Call(..) | Expr::MethodCall(..)) {
-            return self.expression(value, incoming, consume);
-        }
-        self.consumed_carrier_calls.insert(value.span);
-        let evaluated = self.expression(value, incoming, consume);
-        self.consumed_carrier_calls.remove(&value.span);
-        evaluated
-    }
-
     /// Evaluate an expression in source order. A checked Copy read is not a transfer; ordinary unconstrained values
     /// retain their existing semantics until the separate ordinary-binding migration ships.
     fn expression(
@@ -490,6 +518,9 @@ impl Builder<'_> {
             return Ok(incoming);
         }
         self.require_operator_call_access(expression)?;
+        if let Some(projection) = call_results::call_result_projection(&self.checker.type_info, expression) {
+            return self.read_call_result_projection(expression, projection, incoming);
+        }
         if let Some(outgoing) = self.projected_view_access(expression, &incoming, consume)? {
             return Ok(outgoing);
         }
@@ -550,13 +581,13 @@ impl Builder<'_> {
                 if let Some((outgoing, _)) = self.try_payload_reference(expression, &incoming)? {
                     return Ok(outgoing);
                 }
-                self.carrier_expression(inner, incoming, true)
+                self.expression(inner, incoming, true)
             }
             Expr::Try(_) if self.view_carried == Some(1) => Err(error_view_try(expression.span)),
             Expr::Binary(left, operation, right) => {
                 self.binary_expression(expression, left, operation, right, incoming)
             }
-            Expr::Slice(base, slice) => self.builtin_list_slice(base, slice, expression.span, incoming),
+            Expr::Slice(base, slice) => self.builtin_slice(base, slice, expression.span, incoming),
             Expr::ListComp(comprehension) => self.list_comprehension(comprehension, expression.span, incoming),
             Expr::DictComp(comprehension) => self.dict_comprehension(comprehension, expression.span, incoming),
             Expr::Surface(surface) if super::builtins::awaited(surface).is_some() => {
@@ -567,6 +598,7 @@ impl Builder<'_> {
             Expr::Tuple(items) | Expr::Set(items) if items.iter().any(|item| self.is_loop_item_value(item)) => {
                 self.consumed_values(items, incoming)
             }
+            Expr::Tuple(items) => self.tuple_construction(items, expression.span, incoming),
             Expr::List(entries) => {
                 let values = entries.iter().map(|entry| match entry {
                     crate::ast::ListEntry::Element(value) | crate::ast::ListEntry::Spread(value) => value,
@@ -574,13 +606,14 @@ impl Builder<'_> {
                 self.consumed_values(values, incoming)
             }
             Expr::Dict(entries)
-                if entries.iter().any(|entry| match entry {
-                    crate::ast::DictEntry::Pair(_, value) | crate::ast::DictEntry::Spread(value) => {
-                        self.is_loop_item_value(value)
-                    }
-                }) =>
+                if self.checker.native_borrow_pass
+                    || entries.iter().any(|entry| match entry {
+                        crate::ast::DictEntry::Pair(_, value) | crate::ast::DictEntry::Spread(value) => {
+                            self.is_loop_item_value(value)
+                        }
+                    }) =>
             {
-                self.consumed_dict_entries(entries, incoming)
+                self.evaluate_dict_entries(entries, incoming, !self.checker.native_borrow_pass)
             }
             Expr::Closure(..) => Err(Unavailable {
                 span: expression.span,
@@ -605,6 +638,11 @@ impl Builder<'_> {
                 .checker
                 .type_info
                 .held_function_call_target(expression.span)
+                .is_none()
+            && self
+                .checker
+                .type_info
+                .selected_equality_input_call(expression.span)
                 .is_none()
         {
             return Err(Unavailable {
@@ -659,6 +697,29 @@ impl Builder<'_> {
         consume: bool,
     ) -> Result<Vec<usize>, Unavailable> {
         let place = self.place(expression)?;
+        let ty = self.checker.type_info.expr_type(expression.span).ok_or(Unavailable {
+            span: expression.span,
+            reason: "missing checked access type".into(),
+        })?;
+        let access = if consume
+            && (place.through.is_some() || self.constrained.contains(&place.place.root))
+            && !self.copy_value(ty)
+        {
+            Access::Move
+        } else {
+            Access::Read
+        };
+        self.access_place_expression(expression, place, incoming, access)
+    }
+
+    /// Evaluate the checked path and the loans its value retains before emitting the selected access.
+    fn access_place_expression(
+        &mut self,
+        expression: &Spanned<Expr>,
+        place: Path,
+        incoming: Vec<usize>,
+        access: Access,
+    ) -> Result<Vec<usize>, Unavailable> {
         let mut incoming = self.evaluate_place(expression, incoming)?;
         if let Root::Binding(root) = &place.place.root
             && let Some(loans) = self.graph.dependent_locals.get(root).cloned()
@@ -679,18 +740,6 @@ impl Builder<'_> {
                 );
             }
         }
-        let ty = self.checker.type_info.expr_type(expression.span).ok_or(Unavailable {
-            span: expression.span,
-            reason: "missing checked access type".into(),
-        })?;
-        let access = if consume
-            && (place.through.is_some() || self.constrained.contains(&place.place.root))
-            && !self.copy_value(ty)
-        {
-            Access::Move
-        } else {
-            Access::Read
-        };
         Ok(self.event(
             incoming,
             Event::Access {
@@ -755,6 +804,23 @@ impl Builder<'_> {
             None if self.uses_ordinary_iteration_access(expression.span) => {
                 self.ordinary_iteration_call(Some(receiver), arguments, incoming)
             }
+            None if self.checker.type_info.resolved_builtin_method_call(expression.span)
+                == Some(incan_lang::lang::builtins::BuiltinMethodId::Dict(
+                    incan_lang::lang::surface::dict_methods::DictMethodId::Insert,
+                ))
+                && !self
+                    .checker
+                    .type_info
+                    .protocols
+                    .explicit_input_calls
+                    .contains_key(&expression.span) =>
+            {
+                self.project_store_after(Unavailable {
+                    span: expression.span,
+                    reason: "call has no selected explicit input access facts".into(),
+                })?;
+                self.builtin_place_method(receiver, true, arguments, expression.span, incoming)
+            }
             None => self.apply_call(Some(receiver), arguments, expression.span, incoming),
         }
     }
@@ -769,6 +835,14 @@ impl Builder<'_> {
         right: &Spanned<Expr>,
         incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
+        if self
+            .checker
+            .type_info
+            .selected_equality_input_call(expression.span)
+            .is_some()
+        {
+            return self.apply_selected_call(Some(left), &[], Some(right), expression.span, incoming);
+        }
         let builtin_list_concat = self.builtin_list_concat_argument(expression);
         let incoming = if builtin_list_concat {
             self.builtin_list_concat_operand(left, incoming)?
@@ -831,30 +905,32 @@ impl Builder<'_> {
         Ok(outgoing)
     }
 
-    /// Evaluate a dict display that holds a loop item: keys are read, and values and spread sources are consumed.
-    fn consumed_dict_entries(
+    /// Evaluate dictionary entries in written order. Loop-item transfer consumes values. Native loan checking
+    /// observes ordinary entries because their value construction may copy borrowed inputs.
+    fn evaluate_dict_entries(
         &mut self,
         entries: &[crate::ast::DictEntry],
         incoming: Vec<usize>,
+        consume_values: bool,
     ) -> Result<Vec<usize>, Unavailable> {
         let mut outgoing = incoming;
         for entry in entries {
             match entry {
                 crate::ast::DictEntry::Pair(key, value) => {
                     outgoing = self.expression(key, outgoing, false)?;
-                    outgoing = self.expression(value, outgoing, true)?;
+                    outgoing = self.expression(value, outgoing, consume_values)?;
                 }
                 crate::ast::DictEntry::Spread(value) => {
-                    outgoing = self.expression(value, outgoing, true)?;
+                    outgoing = self.expression(value, outgoing, consume_values)?;
                 }
             }
         }
         Ok(outgoing)
     }
 
-    /// A checker-selected builtin list slice reads its stored base and Copy bounds, then returns fresh storage. A
-    /// selected user operator was refused before dispatch, and reference-carrying elements need dependency facts.
-    fn builtin_list_slice(
+    /// A checked builtin text or list slice reads its base and Copy bounds, then returns fresh storage. A selected
+    /// user operator needs callable access facts, and reference-carrying list elements need dependency facts.
+    fn builtin_slice(
         &mut self,
         base: &Spanned<Expr>,
         slice: &crate::ast::SliceExpr,
@@ -863,24 +939,22 @@ impl Builder<'_> {
     ) -> Result<Vec<usize>, Unavailable> {
         let base_ty = self.checker.type_info.expr_type(base.span).ok_or(Unavailable {
             span,
-            reason: "list slice has no checked base type".into(),
+            reason: "slice has no checked base type".into(),
         })?;
         let result_ty = self.checker.type_info.expr_type(span).ok_or(Unavailable {
             span,
-            reason: "list slice has no checked result type".into(),
+            reason: "slice has no checked result type".into(),
         })?;
-        let builtin_list = |ty: &ResolvedType| {
-            matches!(ty, ResolvedType::Generic(name, arguments)
+        let builtin_list = base_ty == result_ty
+            && matches!(base_ty, ResolvedType::Generic(name, arguments)
                 if collections::from_str(name) == Some(CollectionTypeId::List) && arguments.len() == 1)
-        };
-        if base_ty != result_ty
-            || !builtin_list(base_ty)
-            || self.checker.type_holds_borrow(result_ty)
-            || self.checker.type_holds_native_loan(result_ty)
-        {
+            && !self.checker.type_holds_borrow(result_ty)
+            && !self.checker.type_holds_native_loan(result_ty);
+        let builtin_text = *result_ty == ResolvedType::Str && self.checker.is_builtin_text_slice_base(base_ty);
+        if !builtin_list && !builtin_text {
             return Err(Unavailable {
                 span,
-                reason: "slice needs builtin borrow-free list facts".into(),
+                reason: "slice needs builtin borrow-free list or text facts".into(),
             });
         }
         let mut outgoing = self.expression(base, incoming, false)?;

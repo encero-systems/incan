@@ -2,6 +2,9 @@
 
 use std::collections::BTreeMap;
 
+use incan_lang::lang::magic_methods::{self, ComparisonDunderId};
+use incan_lang::lang::stdlib;
+use incan_lang::lang::traits::TraitId;
 use incan_lang::lang::types::ownership::OwnershipMode;
 use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess, SemanticSourceTargetKind, SymbolOrigin};
 
@@ -138,6 +141,60 @@ pub(in crate::typechecker) fn same_checked_value_type_in(
 }
 
 impl TypeCheckInfo {
+    /// Retain the checked binary equality's exact canonical method and its single receiver-first slot. A selected
+    /// operator without that header cannot take a source flow route intended for a Boolean comparison.
+    pub(super) fn selected_equality_input_call(&self, span: crate::ast::Span) -> Option<&InputCall> {
+        let call = self.protocols.explicit_input_calls.get(&span)?;
+        let dispatch = self.resolved_operator_call(span)?;
+        (dispatch.kind == crate::typechecker::ResolvedOperatorKind::Binary
+            && magic_methods::comparison_from_str(&dispatch.method) == Some(ComparisonDunderId::Eq)
+            && self.expr_type(span) == Some(&crate::symbols::ResolvedType::Bool)
+            && self.resolved_identity(span) == Some(&call.callee)
+            && call.receiver.is_some()
+            && call.parameters.len() == 1)
+            .then_some(call)
+    }
+
+    /// Identify the standard Eq equality selected for an operator. The canonical declaration ties it to its stdlib
+    /// owner, so an authored method with the same name never inherits the slot's shared access.
+    pub(crate) fn is_standard_equality_operator(&self, span: crate::ast::Span) -> bool {
+        let Some(operator) = self.resolved_operator_call(span) else {
+            return false;
+        };
+        let Some(identity) = self.resolved_identity(span) else {
+            return false;
+        };
+        if operator.kind != crate::typechecker::ResolvedOperatorKind::Binary
+            || magic_methods::comparison_from_str(&operator.method) != Some(ComparisonDunderId::Eq)
+            || identity.kind != SemanticSourceTargetKind::Method
+            || identity.declaration_name != operator.method
+        {
+            return false;
+        }
+        stdlib::STDLIB_TRAIT_METHOD_MODULES
+            .iter()
+            .find(|entry| entry.owner == stdlib::StdlibTraitMethodOwner::Trait(TraitId::Eq))
+            .is_some_and(|entry| match &identity.origin {
+                SymbolOrigin::Module(path) => path
+                    .iter()
+                    .map(String::as_str)
+                    .eq(entry.module_segments.iter().copied()),
+                SymbolOrigin::Package { library, module_path } => {
+                    let package = entry
+                        .module_segments
+                        .get(1)
+                        .and_then(|name| stdlib::find_namespace(name))
+                        .and_then(|namespace| namespace.package);
+                    package == Some(library.as_str())
+                        && module_path
+                            .iter()
+                            .map(String::as_str)
+                            .eq(entry.module_segments.iter().skip(1).copied())
+                }
+                _ => false,
+            })
+    }
+
     /// Resolve one checked nominal spelling to its retained declaration identity. An exact key is authoritative;
     /// a leaf-name fallback exists only when every retained match is the same canonical declaration. Distinct
     /// same-leaf declarations therefore refuse instead of depending on map iteration order.
@@ -412,6 +469,15 @@ impl TypeCheckInfo {
         }
         let access = crate::ownership_metadata::slot_input_access(contract, slot, &parameter.ty)?;
         if access == IncanInputAccess::Inferred
+            && slot == 0
+            && !parameter.is_mut
+            && call.receiver == Some(crate::ast::Receiver::Immutable)
+            && self.selected_equality_input_call(call.site).is_some()
+            && self.is_standard_equality_operator(call.site)
+        {
+            return Ok(IncanInputAccess::InferredShared);
+        }
+        if access == IncanInputAccess::Inferred
             && call.kind == InputCallKind::Ordinary
             && parameter.is_mut
             && self.calls.body_ir_async_call_targets.get(&call.site) == Some(&call.callee)
@@ -559,20 +625,19 @@ impl TypeCheckInfo {
             }
             if call.kind == InputCallKind::Indirect {
                 for (slot, parameter) in call.parameters.iter().enumerate() {
+                    let argument = invocation.arguments.iter().find(|argument| argument.slot == slot);
                     // A closure local passed to a function-typed parameter: checking admits a capturing closure only
                     // where its callee calls it and keeps it no longer.
                     let closure = matches!(parameter.ty, crate::symbols::ResolvedType::Function(..))
-                        && invocation
-                            .arguments
-                            .iter()
-                            .find(|argument| argument.slot == slot)
-                            .is_some_and(|argument| closure_argument(graph, argument));
+                        && argument.is_some_and(|argument| closure_argument(graph, argument));
                     if parameter.is_mut
                         || !(closure
                             || self.checked_function_input(&parameter.ty).is_some()
-                            || self.checked_input_copy_value(owner, &parameter.ty)?)
+                            || self.checked_input_copy_value(owner, &parameter.ty)?
+                            || (call.indirect_text_slot(slot)
+                                && argument.is_some_and(|argument| callback_text_move(graph, argument))))
                     {
-                        return Err("indirect invocation needs checked immutable Copy inputs");
+                        return Err("indirect invocation needs checked immutable input access");
                     }
                 }
             }
@@ -730,6 +795,19 @@ impl TypeCheckInfo {
         }
         Ok(())
     }
+}
+
+/// A callback's inferred text slot consumes the whole source local named by its current-source move fact.
+fn callback_text_move(graph: &flow::Graph, argument: &flow::InvocationArgument) -> bool {
+    matches!(&argument.source, Some(place)
+        if place.projection.is_empty()
+            && matches!(&place.root, flow::Root::Binding(local) if local.kind == SemanticSourceTargetKind::Local))
+        && argument.access == incan_semantics_core::IncanInputAccess::Owned
+        && graph.value_uses.get(&argument.span).is_some_and(|value_use| {
+            value_use.kind == flow::ValueUseKind::Move
+                && matches!(value_use.accesses.as_slice(), [access]
+                    if Some(&access.place) == argument.source.as_ref() && access.through.is_none())
+        })
 }
 
 /// Each argument of a checked invocation has the access its selected parameter grants, or is an inferred slot the

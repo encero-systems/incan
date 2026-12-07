@@ -14,7 +14,7 @@ use crate::builtins::list_call;
 use crate::calls::instantiated_external_call;
 use crate::checked_values::scalar_place;
 use crate::collections::{collection_arguments, is_owned_collection};
-use crate::element_borrows::{mutable_element_place, shared_element_place, shared_list_element};
+use crate::element_borrows::{mutable_element_place, shared_iteration_place, shared_list_element};
 use crate::element_places::is_element_place;
 use crate::frame::{
     Builder, drop_owned, exhaust_loop, external_call, forget_owned, literal, place_type, read_place, temporary,
@@ -779,8 +779,8 @@ pub fn iterator_assignment(
     Ok(())
 }
 
-/// Select the list a loop iterates: a loop changing the items of a list held by a list element or dictionary value
-/// iterates the stored list itself, reached through the container's checked reborrows.
+/// Select the iterable storage. Changing items requires the container's checked reborrow. Ordinary reads of a list
+/// inside a dictionary keep their own iterable value so the loop body may still change the owner.
 fn iteration_root(
     builder: &mut Builder,
     value: &SourcePlace,
@@ -791,7 +791,7 @@ fn iteration_root(
         if exclusive {
             return mutable_element_place(builder, value, span);
         }
-        if let Some(place) = shared_element_place(builder, value, span)? {
+        if let Some(place) = shared_iteration_place(builder, value, span)? {
             return Ok(place);
         }
         return materialized_receiver(builder, value, span);

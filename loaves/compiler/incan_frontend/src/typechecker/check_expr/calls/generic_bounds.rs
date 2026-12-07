@@ -8,7 +8,7 @@ use crate::diagnostics::CompileError;
 use crate::diagnostics::errors::{self, TypeArgumentOrigin};
 use crate::resolved_type_subst::{substitute_resolved_type, type_param_subst_map_call_site};
 use crate::symbols::{CallableParam, FunctionInfo, MethodInfo, ResolvedType, TypeInfo};
-use crate::typechecker::helpers::collection_type_id;
+use crate::typechecker::helpers::{collection_type_id, is_none_literal};
 use crate::typechecker::type_info::BodyIrDecoratorApplication;
 use incan_lang::interop::is_rust_capability_bound;
 use incan_lang::lang::callables;
@@ -111,15 +111,6 @@ fn is_integer_literal(expr: &Expr) -> bool {
         Expr::Paren(inner) => is_integer_literal(&inner.node),
         Expr::Literal(Literal::Int(_)) => true,
         Expr::Unary(UnaryOp::Neg, operand) => matches!(operand.node, Expr::Literal(Literal::Int(_))),
-        _ => false,
-    }
-}
-
-/// Return whether `expr` is the `None` literal, looking through parentheses.
-fn is_none_literal(expr: &Expr) -> bool {
-    match expr {
-        Expr::Paren(inner) => is_none_literal(&inner.node),
-        Expr::Literal(Literal::None) => true,
         _ => false,
     }
 }

@@ -1,18 +1,20 @@
-"""Publish independently selectable executable scopes and bind them to the checked records that use them."""
+"""Publish executable scopes and bind them to the checked records that use them."""
 
 from std.encoding.hex import hexlify
 from std.fs import Path
 from std.primitives.hash import sha256
 from pub::incan_platform.store import Transaction, stage_put
 from pub::internal_models import CompiledBodyOutputs
+from pub::internal_models.executable_body_wire import (
+    prepare_executable_namespace_reader, prepare_executable_owner_reader,
+)
 from pub::internal_models.executable_scope import (
     EXECUTABLE_SCOPE_DIRECTORY, executable_scope_key, prepare_executable_scope_reader,
     read_executable_scope_source,
 )
 from pub::internal_models.records import RecordKey, encode_record_key
 from compiler_executable_metadata import (
-    ExecutableOwnerMetadata, executable_view, namespace_digests, typed_executable_output, typed_namespace_reader,
-    typed_owner_metadata, typed_owner_reader,
+    ExecutableOwnerMetadata, compiled_namespace_digests, executable_view, typed_owner_metadata,
 )
 from compiler_prepared_records import PreparedBodyRecordSource
 from files import read_bytes
@@ -31,7 +33,6 @@ pub model ExecutableScopePayload:
 pub model ExecutableScopeInputs:
     """The exact new scope witnesses and owner headers named by compiler sidecar records."""
 
-    pub typed: bool = false
     pub owners: Dict[str, ExecutableOwnerMetadata] = {}
     pub namespaces: Dict[str, list[RecordKey]] = {}
     pub values: Dict[str, ExecutableScopePayload] = {}
@@ -39,11 +40,8 @@ pub model ExecutableScopeInputs:
 
 pub def compiled_executable_scopes(output: Path, origin: str, records: Borrowed[CompiledBodyOutputs]) -> Result[ExecutableScopeInputs, str]:
     """Resolve the bounded sidecar addresses named by checked owners and namespaces."""
-    if not typed_executable_output(output.0):
-        return Ok(ExecutableScopeInputs())
-
-    owner_reader = typed_owner_reader()?
-    namespace_reader = typed_namespace_reader()?
+    owner_reader = prepare_executable_owner_reader()?
+    namespace_reader = prepare_executable_namespace_reader()?
     mut owners: Dict[str, ExecutableOwnerMetadata] = {}
     mut namespaces: Dict[str, list[RecordKey]] = {}
     mut wanted: Dict[str, RecordKey] = {}
@@ -56,14 +54,14 @@ pub def compiled_executable_scopes(output: Path, origin: str, records: Borrowed[
             wanted[digest] = executable_scope_key(origin, value.module, digest)?
     for namespace in records.namespaces:
         mut keys: list[RecordKey] = []
-        for digest in namespace_digests(namespace_reader, namespace.module, namespace.published_record)?:
+        for digest in compiled_namespace_digests(namespace_reader, namespace)?:
             key = executable_scope_key(origin, namespace.module, digest)?
             wanted[digest] = key
             keys.append(key)
         namespaces[namespace.module] = keys
 
     values = read_scope_values(output.joinpath(EXECUTABLE_SCOPE_DIRECTORY), wanted)?
-    return Ok(ExecutableScopeInputs(typed=true, owners=owners, namespaces=namespaces, values=values))
+    return Ok(ExecutableScopeInputs(owners=owners, namespaces=namespaces, values=values))
 
 
 def read_scope_values(directory: Path, wanted: Borrowed[Dict[str, RecordKey]]) -> Result[Dict[str, ExecutableScopePayload], str]:

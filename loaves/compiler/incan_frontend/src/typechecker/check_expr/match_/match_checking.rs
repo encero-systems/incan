@@ -184,7 +184,7 @@ impl TypeChecker {
 
             if let Some(guard) = &arm.node.guard {
                 let guard_ty = self.check_expr(guard);
-                self.validate_truthiness_condition(&guard_ty, guard.span);
+                self.validate_truthiness_condition(&guard_ty, guard);
             }
 
             match &arm.node.body {

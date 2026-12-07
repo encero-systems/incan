@@ -122,40 +122,40 @@ def build_prepared_rust(request: RustBuild) -> Result[list[str], str]:
     3. Any report fails the build, and the error carries them all.
     4. Publish the receipt of the libraries built, which the code graph reads.
     """
-    mut request = request
+    mut graph_request = request
     # 1. The graph is the one the pinned rustc's own target selects, and every unit comes after those it links.
-    configuration = target_configuration(request.rustc)?
-    root = Path(request.project).resolve().map_err((error) => f"{request.project}: {error.message()}")?
+    configuration = target_configuration(graph_request.rustc)?
+    root = Path(graph_request.project).resolve().map_err((error) => f"{graph_request.project}: {error.message()}")?
     demand = LocalDemand(
         project=root.0,
         domain=DependencyDomain.Target,
-        features=request.features,
-        defaults=request.default_features,
-        all_features=request.all_features,
+        features=graph_request.features,
+        defaults=graph_request.default_features,
+        all_features=graph_request.all_features,
     )
-    facets = ordered(local_facets(demand, configuration, request.substitutes, request.manifests)?)?
+    facets = ordered(local_facets(demand, configuration, graph_request.substitutes, graph_request.manifests)?)?
     validate_native_sources(facets)?
-    mut request = request
-    request.registry = selected_registry(request.registry, facets, request.profile)?
-    validate_incan_packages(facets, root.0, request.manifests)?
+    mut build_request = graph_request
+    build_request.registry = selected_registry(build_request.registry, facets, build_request.profile)?
+    validate_incan_packages(facets, root.0, build_request.manifests)?
     # A source build that would mix native generations is refused before any unit compiles; a check keeps them apart.
-    request = admitted_generation(facets, request)?
-    require_coherent_installed_generation(facets, request)?
-    local_trust = decide(facets, root.0, request.unattended, request.manifests)?
-    trust = combine_trust(local_trust, decide_registry(request.registry, root.0, request.unattended)?)
-    request.covered_by = trust.covered_by
+    build_request = admitted_generation(facets, build_request)?
+    require_coherent_installed_generation(facets, build_request)?
+    local_trust = decide(facets, root.0, build_request.unattended, build_request.manifests)?
+    trust = combine_trust(local_trust, decide_registry(build_request.registry, root.0, build_request.unattended)?)
+    build_request.covered_by = trust.covered_by
     if len(trust.missing) > 0:
         return Err(trust.stop())
-    output = rust_output(root, request.profile)
+    output = rust_output(root, build_request.profile)
     # 2. The outer Rust-project route prepares ready dependencies concurrently. The final pass verifies the exact
     #    producer identities it will link and reports the work done on behalf of this command.
     mut scheduled: Dict[str, bool] = {}
     if (
-        request.rust_facet_dependencies
+        build_request.rust_facet_dependencies
         and get_or("INCAN_RUST_SCHEDULER", "") != "serial"
-        and request.schedule_rust_units
+        and build_request.schedule_rust_units
     ):
-        scheduled = schedule_rust_dependencies(facets, request, root, output)?
+        scheduled = schedule_rust_dependencies(facets, build_request, root, output)?
     mut built: Dict[str, BuiltUnit] = {}
     mut failed: Dict[str, str] = {}
     mut reports: list[str] = []
@@ -167,7 +167,7 @@ def build_prepared_rust(request: RustBuild) -> Result[list[str], str]:
             failed[facet.key()] = blocker
             reports.append(f"{facet.project}: blocked by {blocker}")
             continue
-        match unit_outputs(facet, root, output, request, built, search, scheduled.get(facet.key(), true)):
+        match unit_outputs(facet, root, output, build_request, built, search, scheduled.get(facet.key(), true)):
             Err(reason) =>
                 failed[facet.key()] = facet.project
                 reports.append(reason)
@@ -329,17 +329,22 @@ def scheduler_executable() -> Result[str, str]:
 
 pub def scheduled_unit(request: RustBuild, facet_key: str, inputs: Path, reply: Path) -> Result[RustWorkerReply, str]:
     """Compile exactly one parent-admitted facet against its completed dependency receipt."""
-    mut request = prepared_build(request)?
-    root = Path(request.project).resolve().map_err((error) => f"cannot {error.message()}")?
+    mut worker_request = prepared_build(request)?
+    root = Path(worker_request.project).resolve().map_err((error) => f"cannot {error.message()}")?
     demand = LocalDemand(
         project=root.0,
         domain=DependencyDomain.Target,
-        features=request.features,
-        defaults=request.default_features,
-        all_features=request.all_features,
+        features=worker_request.features,
+        defaults=worker_request.default_features,
+        all_features=worker_request.all_features,
     )
-    facets = ordered(local_facets(demand, target_configuration(request.rustc)?, request.substitutes, request.manifests)?)?
-    request.registry = selected_registry(request.registry, facets, request.profile)?
+    facets = ordered(local_facets(
+        demand,
+        target_configuration(worker_request.rustc)?,
+        worker_request.substitutes,
+        worker_request.manifests,
+    )?)?
+    worker_request.registry = selected_registry(worker_request.registry, facets, worker_request.profile)?
     mut selected: Option[LocalFacet] = None
     for facet in facets:
         if facet.key() == facet_key:
@@ -350,15 +355,15 @@ pub def scheduled_unit(request: RustBuild, facet_key: str, inputs: Path, reply: 
 
     built = read_receipt(inputs, true)?
     search = ordered_search_before(facets, facet_key, built)
-    declared = rust_facet(facet.project, true, request.manifests)?
-    output = rust_output(root, request.profile)
+    declared = rust_facet(facet.project, true, worker_request.manifests)?
+    output = rust_output(root, worker_request.profile)
     if declared.library.endswith(".rs"):
-        return Ok(RustWorkerReply(outcome=prepare_unit_library(facet, declared, output, request, built, search)))
+        return Ok(RustWorkerReply(outcome=prepare_unit_library(facet, declared, output, worker_request, built, search)))
     # Incan providers use the compiler's existing console sinks. Their text travels in the same terminal reply.
-    mut toolchain = selected_toolchain(request)?
+    mut toolchain = selected_toolchain(worker_request)?
     toolchain.console = reply.0
-    request.toolchain = Some(toolchain)
-    outcome = prepare_unit_library(facet, declared, output, request, built, search)
+    worker_request.toolchain = Some(toolchain)
+    outcome = prepare_unit_library(facet, declared, output, worker_request, built, search)
     streams = collect_console(reply.0)?
     return Ok(RustWorkerReply(outcome=outcome, output=streams[0], errors=streams[1]))
 
@@ -427,7 +432,7 @@ def require_coherent_installed_generation(facets: list[LocalFacet], request: Rus
         mut native: Option[BuiltUnit] = None
         if declared.kind != "":
             native = require_coherent_installed_producer(facet, declared, request, verified, search)?
-            if native == None:
+            if native is None:
                 unavailable[facet.key()] = declared.crate_name
                 continue
         mut selected = native
@@ -496,33 +501,37 @@ def build_prepared_dependencies(
     Analysis may leave out the project's own library (`include_root` false) when no binary links it.
     """
     root = Path(request.project).resolve().map_err((error) => f"cannot {error.message()}")?
-    mut request = request
+    mut dependency_request = request
     validate_native_sources(facets)?
-    validate_incan_packages(facets, root.0, request.manifests)?
+    validate_incan_packages(facets, root.0, dependency_request.manifests)?
     # A source build that would mix native generations is refused before any unit compiles; an Incan provider inside a
     # check keeps the prebuilt crates as the check's other units do.
-    request = admitted_generation(facets, request)?
-    require_coherent_installed_generation(ordered(facets)?, request)?
-    local_trust = decide(facets, root.0, request.unattended, request.manifests)?
-    trust = combine_trust(local_trust, decide_registry(request.registry, root.0, request.unattended)?)
-    request.covered_by = trust.covered_by
+    dependency_request = admitted_generation(facets, dependency_request)?
+    require_coherent_installed_generation(ordered(facets)?, dependency_request)?
+    local_trust = decide(facets, root.0, dependency_request.unattended, dependency_request.manifests)?
+    trust = combine_trust(local_trust, decide_registry(dependency_request.registry, root.0, dependency_request.unattended)?)
+    dependency_request.covered_by = trust.covered_by
     if len(trust.missing) > 0:
         return Err(trust.stop())
-    output = rust_output(root, request.profile)
+    output = rust_output(root, dependency_request.profile)
     mut built: Dict[str, BuiltUnit] = {}
     # The libraries built for the graph; `linking` adds the registry's and the toolchain's directories.
     mut search: list[str] = []
-    purpose = root_purpose(facets, request.project)
+    purpose = root_purpose(facets, dependency_request.project)
     for facet in ordered(facets)?:
-        own = facet.is_root(request.project, purpose)
+        own = facet.is_root(dependency_request.project, purpose)
         if own and not include_root:
             continue
-        declared = rust_facet(facet.project, not own, request.manifests)?
+        declared = rust_facet(facet.project, not own, dependency_request.manifests)?
         if declared.kind == "":
             if own:
                 continue
             return Err(f"{facet.project} declares no Rust library")
-        unit = covered_unit(compile_library(facet, declared, output, request, built, search, not own)?, facet, request)
+        unit = covered_unit(
+            compile_library(facet, declared, output, dependency_request, built, search, not own)?,
+            facet,
+            dependency_request,
+        )
         built[facet.key()] = unit
         search = search + [unit.directory] + unit.search
     return Ok(built)

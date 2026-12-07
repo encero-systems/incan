@@ -236,7 +236,7 @@ impl TypeChecker {
     }
 
     /// Render a named method signature for compatibility diagnostics.
-    pub(super) fn method_sig_string_named(&self, method_name: &str, m: &MethodInfo) -> String {
+    pub(in crate::typechecker) fn method_sig_string_named(&self, method_name: &str, m: &MethodInfo) -> String {
         let recv = match m.receiver {
             Some(Receiver::Mutable) => "mut self",
             Some(Receiver::Immutable) => "self",

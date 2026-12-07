@@ -290,9 +290,9 @@ pub def test_prepared_descriptor_generations_keep_their_own_witnesses_and_report
         read_unit_document(typed)?.dumps(),
     )?
     assert Path(typed.0 + ".oven-description").is_file() and Path(legacy.0 + ".oven-description").is_file()
-    assert graph_body_output_path(unit, key, true).0 == typed.0 + ".published.scope.contracts.placement.methods.ranked.cmpns5.graph-body-output"
-    assert graph_body_output_path(unit, key, true, true).0 == typed.0 + ".executable-crumb.published.scope.contracts.placement.methods.ranked.cmpns5.graph-body-output"
-    assert graph_body_output_path(unit, key, false).0 == legacy.0 + ".graph-body-output"
+    assert graph_body_output_path(unit, key).0 == (
+        typed.0 + ".executable-crumb.published.scope.contracts.placement.methods.ranked.cmpns5.graph-body-output"
+    )
     assert plan_record_report_path(unit, key, true).0 == typed.0 + ".graph-plan-report"
     assert plan_record_report_path(unit, key, false).0 == legacy.0 + ".graph-plan-report"
     original = read_bytes(typed)?
@@ -1008,7 +1008,7 @@ def verify_record_identity() -> Result[None, str]:
     mut unit = ordinary_unit()
     original = description_digest(unit)?
     assert original == ordinary_digest()
-    assert unit.to_json().get("registry_id") == None
+    assert unit.to_json().get("registry_id") is None
     assert read_unit(unit.to_json())?.registry_id == None
     unit.registry_id = Some("sha256:3d7781b11f6b80f950bab17238cffa7c1f77b5e1f0e0dbbaa656149d9ffbffb0")
     declared = description_digest(unit)?

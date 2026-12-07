@@ -581,16 +581,62 @@ fn identity_record(store: &Path, metadata: &fs::Metadata) -> PathBuf {
 /// Use the same digest memo for a finalized rustc slot after the output holder removes its hard links.
 pub(crate) fn remember_regular_digest(store: &Path, metadata: &fs::Metadata, digest: &str) {
     if settled_change(newest_change(metadata), stamp_clock()) {
-        record_identity(
-            &identity_record(store, metadata),
-            &format!("{} {digest}\n", file_identity(metadata)),
-        );
+        RegularDigestMemo::new(store, metadata).remember(digest);
     }
 }
 
-/// Check a finalized slot's current generation without opening or hashing its object bytes.
-pub(crate) fn recalls_regular_digest(store: &Path, metadata: &fs::Metadata, digest: &str) -> bool {
-    recorded_digest(&identity_record(store, metadata), &file_identity(metadata)).as_deref() == Some(digest)
+/// A finalized regular slot's local digest memo, bound to one observed file generation.
+pub(crate) struct RegularDigestMemo {
+    record: PathBuf,
+    stamp: String,
+}
+
+impl RegularDigestMemo {
+    /// Locate the existing per-inode memo and capture the full file stamp for matching its contents.
+    pub(crate) fn new(store: &Path, metadata: &fs::Metadata) -> Self {
+        Self {
+            record: identity_record(store, metadata),
+            stamp: file_identity(metadata),
+        }
+    }
+
+    /// Read the digest for this generation without opening the object.
+    pub(crate) fn recall(&self) -> Option<String> {
+        recorded_digest(&self.record, &self.stamp)
+    }
+
+    /// Fill a missing memo only once the captured stamp has settled and the same regular slot hashes to the witness.
+    pub(crate) fn settle(&self, path: &Path, metadata: &fs::Metadata, expected: &str) -> bool {
+        if !settled_change(newest_change(metadata), stamp_clock()) {
+            return false;
+        }
+        let Ok(mut file) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        else {
+            return false;
+        };
+        if !file.metadata().is_ok_and(|opened| self.matches(&opened))
+            || !traced_link_digest(path, || digest_bytes(path, &mut file)).is_ok_and(|digest| digest == expected)
+            || !file.metadata().is_ok_and(|after| self.matches(&after))
+            || !fs::symlink_metadata(path).is_ok_and(|current| self.matches(&current))
+        {
+            return false;
+        }
+        self.remember(expected);
+        true
+    }
+
+    /// Bind an opened or named regular file to the exact generation captured at lookup.
+    fn matches(&self, metadata: &fs::Metadata) -> bool {
+        metadata.is_file() && file_identity(metadata) == self.stamp
+    }
+
+    /// Publish the verified digest under its settled stamp using the ordinary atomic memo write.
+    fn remember(&self, digest: &str) {
+        record_identity(&self.record, &format!("{} {digest}\n", self.stamp));
+    }
 }
 
 /// Read a receipt only when it names the exact generation now in use.
@@ -707,7 +753,7 @@ fn digest_bytes(_path: &Path, file: &mut File) -> io::Result<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::{LAUNCHER, linker, settle_test_inputs, settled_change, stable_input, verified_content_object};
     use std::cell::Cell;
     use std::ffi::OsStr;
@@ -721,7 +767,7 @@ mod tests {
     type RepairRendezvous = (mpsc::Sender<()>, mpsc::Receiver<()>);
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    struct LinkWork {
+    pub(crate) struct LinkWork {
         read: u64,
         source_hash: u64,
         temporary_hash: u64,
@@ -739,7 +785,7 @@ mod tests {
         };
 
         /// Total bytes hashed regardless of where verification happens in the link.
-        fn hashed(self) -> u64 {
+        pub(crate) fn hashed(self) -> u64 {
             self.source_hash + self.temporary_hash + self.final_hash
         }
     }
@@ -785,7 +831,7 @@ mod tests {
     }
 
     /// Return the bytes processed since the previous observation.
-    fn take_link_work() -> LinkWork {
+    pub(crate) fn take_link_work() -> LinkWork {
         LINK_WORK.with(|work| work.replace(LinkWork::ZERO))
     }
 

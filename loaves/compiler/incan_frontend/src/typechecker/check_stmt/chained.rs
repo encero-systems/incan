@@ -87,7 +87,10 @@ impl TypeChecker {
             return None;
         }
         self.lookup_variable_info_in_scope_chain(name)
-            .map(|info| info.ty.clone())
+            .map(|info| match &info.ty {
+                ResolvedType::RefMut(referent) => referent.as_ref().clone(),
+                other => other.clone(),
+            })
             .or_else(|| self.lookup_static_info(name).map(|info| info.ty.clone()))
     }
 

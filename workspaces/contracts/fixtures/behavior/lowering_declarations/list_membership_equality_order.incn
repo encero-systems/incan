@@ -1,0 +1,28 @@
+# behavior: List membership and count compare the stored element against the probe (#4160)
+# expect-stdout:
+#   1
+#   true
+#   2
+#   true
+#   2
+#   false
+#   2
+#   1
+
+from std.derives.comparison import Eq
+
+model Observed with Eq:
+    value: int
+
+    def __eq__(self, other: Self) -> bool:
+        println(self.value)
+        return true
+
+
+def main() -> None:
+    needle = (Observed(value=1), 0)
+    stored = (Observed(value=2), 0)
+    println(needle == stored)
+    println(needle in [stored])
+    println(needle not in [stored])
+    println([stored].count(needle))

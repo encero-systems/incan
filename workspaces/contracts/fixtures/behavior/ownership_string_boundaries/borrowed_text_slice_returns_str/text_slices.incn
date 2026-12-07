@@ -1,0 +1,3 @@
+pub def every_other(text: Borrowed[str], start: int, end: int, step: int) -> str:
+    """Return a fresh selection of the Unicode scalars between the given bounds."""
+    return text[start:end:step]

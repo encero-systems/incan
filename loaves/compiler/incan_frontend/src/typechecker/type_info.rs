@@ -106,9 +106,7 @@ pub use rust_interop_facts::{
     RustCheckedCall, RustCheckedEnum, RustCheckedFieldValue, RustCheckedLayout, RustCheckedSignature,
     RustInteropArtifacts, RustIterationHooks, rust_field_default_function,
 };
-pub(crate) use semantic_artifacts::{
-    BodyIrEmptyListRequirement, BodyIrNewtypeConstantValue, BodyIrOpenCall, BodyIrOpenValue,
-};
+pub(crate) use semantic_artifacts::{BodyIrEmptyListRequirement, BodyIrOpenCall, BodyIrOpenValue};
 pub use semantic_artifacts::{
     ConstArtifacts, DerivationArtifacts, ExpressionArtifacts, ReferenceArtifacts, TraitArtifacts,
 };
@@ -271,6 +269,7 @@ pub(crate) struct CallSiteFacts {
     stable_declaration_context: Option<CanonicalStableDeclarationContext>,
     callable_params: Option<Vec<CallableParam>>,
     monomorph_type_args: Option<Vec<ResolvedType>>,
+    membership_operand_checks: Option<Vec<ResolvedType>>,
     body_ir_constructor_type: Option<ResolvedType>,
     body_ir_generic_newtype_constructor: Option<CanonicalSymbolId>,
     body_ir_call_type_arguments: Option<Vec<ResolvedType>>,

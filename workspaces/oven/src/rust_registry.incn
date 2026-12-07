@@ -290,7 +290,7 @@ def registry_unit(item: JsonValue, entries: str, closure_directory: Path) -> Res
             entry=entry,
             dependencies=registry_dependencies(item)?,
             profile=registry_text(item, "profile")?,
-            recorded=item.get("dependencies") != None,
+            recorded=item.get("dependencies") is not None,
             name=registry_text(item, "name")?,
             kind=registry_text(item, "kind")?,
             crate_hash=registry_text(item, "crate_hash")?,
@@ -369,9 +369,9 @@ pub def selected_source_registry(
     readings: NativeClosureInput,
 ) -> Result[RegistryUnits, str]:
     """Resolve and import source registry inputs after binding the selected standard generation."""
-    mut registry = registry
-    bind_installed_standard_registry(registry, root, facets, readings)?
-    return selected_registry(registry, facets, profile)
+    mut source_registry = registry
+    bind_installed_standard_registry(source_registry, root, facets, readings)?
+    return selected_registry(source_registry, facets, profile)
 
 
 pub def bind_installed_standard_registry(

@@ -130,7 +130,6 @@ impl TypeChecker {
         if let Some(frame) = self.mutation.current.as_mut().filter(|frame| !frame.params.is_empty()) {
             debug_assert!(frame.inferred_fields.is_none());
             frame.inferred_fields = Some(InferredParameterFields {
-                warning_start: self.warnings.len(),
                 child_start: self.diagnostic_owner_ranges.len(),
                 output_start: self.body_checks.len(),
                 locals: Vec::new(),
@@ -297,7 +296,10 @@ impl TypeChecker {
             .flatten()
             .filter_map(|capture| capture.identity.as_ref())
             .collect::<BTreeSet<_>>();
-        let mut first_allowed_slot = fields.warning_start;
+        let Some(warnings) = &self.place_binding_warnings else {
+            return;
+        };
+        let mut first_allowed_slot = 0;
         let mut seen = BTreeSet::new();
         let mut checked = Vec::with_capacity(fields.locals.len());
         for field in &fields.locals {
@@ -311,9 +313,9 @@ impl TypeChecker {
                 return;
             };
             if field.warning_slot < first_allowed_slot
-                || !self.warnings.get(field.warning_slot).is_some_and(|warning| {
-                    warning.stable_code() == Some("INCAN-T0125") && warning.span == field.initializer
-                })
+                || !warnings
+                    .get(field.warning_slot)
+                    .is_some_and(|warning| warning.span == field.initializer)
                 || self.type_info.expr_type(field.initializer) != Some(value_type)
                 || self
                     .type_info
@@ -340,10 +342,12 @@ impl TypeChecker {
             checked.push((field.warning_slot, field.destination.clone(), mode));
         }
 
-        // These are uncommitted slots in the current writer's suffix. Reverse removal preserves earlier indices.
-        for (warning_slot, destination, mode) in checked.into_iter().rev() {
-            self.warnings.remove(warning_slot);
-            self.type_info.protocols.explicit_local_modes.insert(destination, mode);
+        // These slots belong to pending migration diagnostics. Reverse removal preserves earlier indices.
+        if let Some(warnings) = &mut self.place_binding_warnings {
+            for (warning_slot, destination, mode) in checked.into_iter().rev() {
+                warnings.remove(warning_slot);
+                self.type_info.protocols.explicit_local_modes.insert(destination, mode);
+            }
         }
     }
 

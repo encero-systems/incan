@@ -1,0 +1,80 @@
+# behavior: Owned inputs transfer into classes, newtypes, variants, tuples, and lists, including in associated factories (#4199)
+# expect-stdout:
+#   a
+#   a
+#   a
+#   b
+#   a
+#   b
+#   a
+#   a
+#   1
+#   a
+
+class Shelf:
+    pub values: list[str]
+
+
+type Label = newtype str
+
+
+class Token:
+    pub text: str
+
+
+class Pair:
+    pub left: Token
+    pub right: str
+
+    @staticmethod
+    pub def build(left: Owned[Token], right: Owned[str]) -> Owned[Pair]:
+        return Pair(right=right, left=left)
+
+    @classmethod
+    pub def create(cls, left: Owned[Token], right: Owned[str]) -> Owned[Pair]:
+        return Pair(left=left, right=right)
+
+
+enum Entry:
+    Name(str)
+
+
+def shelf(values: Owned[list[str]]) -> Owned[Shelf]:
+    return Shelf(values=values)
+
+
+def label(value: Owned[str]) -> Owned[Label]:
+    return Label(value)
+
+
+def entry(value: Owned[str]) -> Owned[Entry]:
+    return Entry.Name(value)
+
+
+def pair(value: Owned[str]) -> Owned[Tuple[str, int]]:
+    return (value, 1)
+
+
+def names(value: Owned[str]) -> Owned[list[str]]:
+    return [value]
+
+
+def main() -> None:
+    stocked = shelf(["a"])
+    wrapped = label("a")
+    static_pair = Pair.build(Token(text="a"), "b")
+    class_pair = Pair.create(Token(text="a"), "b")
+    into_enum = entry("a")
+    name, count = pair("a")
+    into_list = names("a")
+    println(stocked.values[0])
+    println(wrapped.0)
+    println(static_pair.left.text)
+    println(static_pair.right)
+    println(class_pair.left.text)
+    println(class_pair.right)
+    match into_enum:
+        Entry.Name(payload) => println(payload)
+    println(name)
+    println(count)
+    println(into_list[0])

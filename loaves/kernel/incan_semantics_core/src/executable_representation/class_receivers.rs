@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::body_ir::{Body, BodyIrModule, LoafCallable, LocalOrigin};
 use crate::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolNamespace};
 
-use super::{AdmittedDeclaration, ExecutableDeclaration, publication};
+use super::{AdmittedDeclaration, ExecutableDeclaration, PublishedBodyRange, publication};
 
 /// The exact checked receiver frames one public class lets a downstream class instantiate. Private helpers travel
 /// under their original identities so the inherited bodies can reach them without widening the package API.
@@ -26,6 +26,32 @@ impl ClassReceiverBodies {
             && self.bodies.iter().all(|body| declares_receiver(&self.owner, body))
             && super::valid_native_calls(&self.callables))
         .then_some(&self.owner)
+    }
+}
+
+/// Checked source receiver members of a class, addressed in the one callable body inventory.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ClassReceiverMembers {
+    /// Class whose checked inheritance edge grants access to the members.
+    pub owner: CanonicalSymbolId,
+    /// Exact member identities and independently authenticated body ranges.
+    pub members: BTreeMap<CanonicalSymbolId, PublishedBodyRange>,
+    /// Native call selections retained by the member projections.
+    pub callables: Vec<LoafCallable>,
+}
+
+impl ClassReceiverMembers {
+    /// Validate the scope of the catalog before any member range can be read.
+    pub(super) fn identity(&self) -> Option<&CanonicalSymbolId> {
+        (self.owner.kind == SemanticSourceTargetKind::Class
+            && self.members.keys().all(|member| declares_member(&self.owner, member))
+            && super::valid_native_calls(&self.callables))
+        .then_some(&self.owner)
+    }
+
+    /// Validate the checked receiver of a decoded member against the class that grants its use.
+    pub fn admits(&self, body: &Body) -> bool {
+        declares_receiver(&self.owner, body)
     }
 }
 
@@ -119,18 +145,24 @@ pub(super) fn project_receivers(
 }
 
 /// A getter or instance method is in the physical declaration of the owner whose receiver its frame takes.
-fn declares_receiver(owner: &CanonicalSymbolId, body: &Body) -> bool {
+pub(super) fn declares_receiver(owner: &CanonicalSymbolId, body: &Body) -> bool {
     body.locals
         .first()
         .is_some_and(|local| matches!(local.origin, LocalOrigin::Receiver { .. }))
-        && body.canonical.as_ref().is_some_and(|identity| {
-            matches!(
-                identity.kind,
-                SemanticSourceTargetKind::Method | SemanticSourceTargetKind::Property
-            ) && identity.namespace == SymbolNamespace::Member
-                && identity.scope_discriminant.is_none()
-                && identity.origin == owner.origin
-                && owner.declaration_span.start <= identity.declaration_span.start
-                && identity.declaration_span.end <= owner.declaration_span.end
-        })
+        && body
+            .canonical
+            .as_ref()
+            .is_some_and(|identity| declares_member(owner, identity))
+}
+
+/// Check the physical provenance of a member without reading its implementation.
+fn declares_member(owner: &CanonicalSymbolId, identity: &CanonicalSymbolId) -> bool {
+    matches!(
+        identity.kind,
+        SemanticSourceTargetKind::Method | SemanticSourceTargetKind::Property
+    ) && identity.namespace == SymbolNamespace::Member
+        && identity.scope_discriminant.is_none()
+        && identity.origin == owner.origin
+        && owner.declaration_span.start <= identity.declaration_span.start
+        && identity.declaration_span.end <= owner.declaration_span.end
 }

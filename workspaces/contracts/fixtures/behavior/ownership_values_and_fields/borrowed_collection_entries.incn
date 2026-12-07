@@ -1,0 +1,56 @@
+# behavior: Mixed indices and field projections lend the selected entry, including through a returned view (#4149).
+# expect-stdout:
+#   one
+
+model Entry:
+    label: str
+
+
+class Catalog:
+    pub rows: Dict[str, list[Entry]]
+    pub visited: int = 0
+
+    pub def view(self) -> Borrowed[Dict[str, list[Entry]]] from self.rows:
+        return self.rows
+
+    pub def count_rows(mut self) -> None:
+        """Mutate the receiver while iterating the value read from a dictionary field."""
+        for entry in self.rows["key"]:
+            self.count_entry(entry.label)
+
+    pub def count_entry(mut self, label: str) -> None:
+        """Count a nonempty entry."""
+        if label != "":
+            self.visited += 1
+
+
+class Lookup:
+    pub calls: int
+
+    pub def key(mut self) -> str:
+        self.calls += 1
+        return "key"
+
+
+def inspect_fields(catalog: Catalog) -> None:
+    """Keep the original entry when a nested key expression has a side effect."""
+    mut lookup = Lookup(calls=0)
+    let nested: Borrowed[Entry] = catalog.rows[lookup.key()][0]
+    assert nested.label == "one"
+    assert nested.label == "one"
+    assert lookup.calls == 1
+
+
+def inspect_view(catalog: Borrowed[Catalog]) -> None:
+    """Take a nested element directly from a method's returned view."""
+    let returned: Borrowed[Entry] = catalog.view()["key"][0]
+    println(returned.label)
+
+
+def main() -> None:
+    """Exercise nested lookup both directly and through a returned view."""
+    mut catalog = Catalog(rows={"key": [Entry(label="one")]})
+    inspect_fields(catalog)
+    inspect_view(catalog)
+    catalog.count_rows()
+    assert catalog.visited == 1

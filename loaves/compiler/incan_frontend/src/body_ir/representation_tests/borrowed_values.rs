@@ -166,6 +166,7 @@ fn copy_facts() -> BTreeMap<String, RustItemMetadata> {
         mutable_reference: false,
         self_type: "demo::CopyNumber".into(),
         type_params: Vec::new(),
+        const_params: Vec::new(),
         type_arguments: Vec::new(),
         bounds: Vec::new(),
         associated_type_bindings: Vec::new(),

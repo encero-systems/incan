@@ -1,0 +1,5 @@
+from column import Column
+
+
+def main() -> None:
+    assert (Column(name="status") == "paid")

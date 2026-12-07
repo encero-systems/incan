@@ -2,6 +2,7 @@
 
 from rust::std::mem import take
 from std.fs import Path
+pub from pub::incan_platform.native_source_evidence import dependency_inputs
 from files import read, write
 from observation import Ledger, file_metadata, load_ledger, note_variable, observe, skipped_directory
 from toolchain import Toolchain
@@ -408,44 +409,6 @@ def authored_files(root: Path, mut visited: set[str]) -> Result[list[str], str]:
         if skipped_directory(name) or (name == LOCK_NAME and entry.is_file()):
             continue
         paths.extend(authored_files(entry, visited)?)
-    return Ok(paths)
-
-
-pub def dependency_inputs(text: str) -> Result[tuple[list[str], list[str]], str]:
-    """Read rustc's first dependency rule and tracked environment names, never its recorded values."""
-    mut paths: list[str] = []
-    mut variables: list[str] = []
-    for line in text.replace("\\\n", "").split("\n"):
-        if len(paths) == 0 and ": " in line and not line.startswith("#"):
-            paths = dependency_paths(": ".join(line.split(": ")[1:]))?
-        if line.startswith("# env-dep:"):
-            variables.append(line[10:].split("=")[0])
-    if len(paths) == 0:
-        return Err("Rust dependency evidence contains no source files")
-    return Ok((paths, variables))
-
-
-def dependency_paths(text: str) -> Result[list[str], str]:
-    """Decode make-style escaped spaces and backslashes; malformed evidence triggers compilation."""
-    mut paths: list[str] = []
-    mut path = ""
-    mut escaped = false
-    for character in text:
-        if escaped:
-            path += character
-            escaped = false
-        elif character == "\\":
-            escaped = true
-        elif character in " \t":
-            if path != "":
-                paths.append(path)
-                path = ""
-        else:
-            path += character
-    if escaped:
-        return Err("Rust dependency evidence ends with an escape")
-    if path != "":
-        paths.append(path)
     return Ok(paths)
 
 

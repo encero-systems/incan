@@ -801,16 +801,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             );
         };
         let receiver_type = self.static_receiver_type(recv, span);
-        let method_arguments = self.type_info.calls.call_site_monomorph_type_args.get(&span);
-        let resolved_type_args = match method_arguments
-            .map(|arguments| {
-                Ok(arguments
-                    .iter()
-                    .map(|ty| parameter_types::physical_type_argument(self.checked_type(ty)))
-                    .collect())
-            })
-            .unwrap_or_else(|| self.call_site_type_arguments(span, type_args))
-        {
+        let resolved_type_args = match self.executable_type_arguments(span, type_args, true) {
             Ok(resolved_type_args) => resolved_type_args,
             Err(description) => {
                 return self.unsupported_operand(format!("method {description}"), scope, hir_span_value, out);

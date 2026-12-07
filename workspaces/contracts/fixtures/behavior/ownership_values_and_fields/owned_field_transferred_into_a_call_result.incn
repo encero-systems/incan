@@ -1,0 +1,21 @@
+# behavior: an owned field moves through a helper into independent result storage (#3022)
+# expect-stdout:
+
+model Inputs:
+    values: list[str]
+
+
+model Outcome:
+    values: list[str]
+
+
+def retain(values: list[str]) -> Outcome:
+    return Outcome(values=values)
+
+
+def resume(inputs: Owned[Inputs]) -> Outcome:
+    return retain(inputs.values)
+
+def main() -> None:
+    result = resume(Inputs(values=["retained"]))
+    assert result.values == ["retained"]

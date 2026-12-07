@@ -330,6 +330,9 @@ impl TypeChecker {
                     return false;
                 }
                 let path = bound.path.to_token_stream().to_string().replace(' ', "");
+                if let Some(marker) = self.native_thread_marker(&path) {
+                    return self.native_thread_safety(arg_ty, marker) == Some(true);
+                }
                 let definition = self.rust_definition_for_path(&path);
                 Self::rust_type_metadata_implements_trait(&metadata, &path, definition.as_deref())
             })

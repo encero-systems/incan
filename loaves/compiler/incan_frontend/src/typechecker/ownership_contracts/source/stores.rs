@@ -1,0 +1,343 @@
+//! Source access for values entering checked aggregate storage.
+
+use incan_lang::lang::builtins::BuiltinMethodId;
+use incan_lang::lang::surface::constructors::ConstructorId;
+use incan_lang::lang::surface::{dict_methods::DictMethodId, list_methods::ListMethodId, set_methods::SetMethodId};
+use incan_lang::lang::types::collections::{self, CollectionTypeId};
+use incan_semantics_core::SymbolOrigin;
+
+use super::{Access, Builder, Event, Expr, Path, ResolvedType, Span, Spanned, Unavailable};
+use crate::ast::{CallArg, DictEntry, ListEntry};
+
+/// A checked builtin's argument stores one slot, copies a sequence of elements, or only observes its input.
+pub(super) enum BuiltinInput<'a> {
+    Store(&'a ResolvedType),
+    Extend(&'a ResolvedType),
+    Observe,
+}
+
+/// Use the selected builtin identity and checked receiver type to recover the destination of a written slot.
+/// The lookup and membership methods observe their inputs even when the argument type matches a stored slot.
+pub(super) fn builtin_input(
+    method: BuiltinMethodId,
+    receiver: Option<&ResolvedType>,
+    index: usize,
+) -> Option<BuiltinInput<'_>> {
+    let receiver = receiver.map(value_type);
+    let arguments = match receiver {
+        Some(ResolvedType::Generic(_, arguments)) => arguments.as_slice(),
+        _ => &[],
+    };
+    match (method, arguments, index) {
+        (BuiltinMethodId::List(ListMethodId::Append) | BuiltinMethodId::Set(SetMethodId::Add), [element], 0) => {
+            Some(BuiltinInput::Store(element))
+        }
+        (BuiltinMethodId::Dict(DictMethodId::Insert), [_, _], slot) => arguments.get(slot).map(BuiltinInput::Store),
+        (BuiltinMethodId::List(ListMethodId::Extend), [element], 0) => Some(BuiltinInput::Extend(element)),
+        (
+            BuiltinMethodId::List(ListMethodId::Append | ListMethodId::Extend)
+            | BuiltinMethodId::Set(SetMethodId::Add)
+            | BuiltinMethodId::Dict(DictMethodId::Insert),
+            _,
+            _,
+        ) => None,
+        _ => Some(BuiltinInput::Observe),
+    }
+}
+
+/// Follow borrowed access to the payload when the selected store materializes an owned value.
+fn value_type(mut ty: &ResolvedType) -> &ResolvedType {
+    while let ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) = ty {
+        ty = inner;
+    }
+    ty
+}
+
+impl Builder<'_> {
+    /// A list extension copies elements from the source list. A dependency-bearing element requires a checked
+    /// receiving list that can retain each contributed loan.
+    pub(super) fn extend_stored_values(
+        &mut self,
+        source: &Spanned<Expr>,
+        element: &ResolvedType,
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        if self.checker.type_holds_borrow(element) || self.checker.type_holds_native_loan(element) {
+            return Err(missing_dependencies(source.span));
+        }
+        self.store_source_place(source, true)?;
+        self.expression(source, incoming, false)
+    }
+
+    /// A legacy executable move can implement a cloneable source store without affecting what the source observes.
+    /// Keep its exact event for executable consumers and project a shared read for RFC 129 place analysis.
+    pub(super) fn record_store_read(&mut self, value: &Spanned<Expr>, frontier: &[usize]) {
+        if self.place_binding_candidates.is_empty() {
+            return;
+        }
+        let mut source = value;
+        while let Expr::Paren(inner) = &source.node {
+            source = inner;
+        }
+        if let [node] = frontier
+            && self.graph.nodes[*node].span == source.span
+            && matches!(
+                self.graph.nodes[*node].event,
+                Event::Access {
+                    access: Access::Move,
+                    ..
+                }
+            )
+            && self
+                .checker
+                .type_info
+                .expr_type(value.span)
+                .is_some_and(|ty| self.store_can_copy(ty))
+        {
+            self.graph.prospective_store_reads.insert(*node);
+        }
+    }
+
+    /// Source copyability includes an available Clone contract even when the executable move is cheaper.
+    fn store_can_copy(&self, ty: &ResolvedType) -> bool {
+        self.copy_value(ty) || self.checker.is_clone_type(value_type(ty))
+    }
+
+    /// Record the current proof's first unsupported store at the point where it stops. A prospective graph can
+    /// continue on the same CFG without granting its additional store facts to executable admission.
+    pub(super) fn project_store_after(&mut self, stop: Unavailable) -> Result<(), Unavailable> {
+        if self.place_binding_candidates.is_empty() {
+            return Err(stop);
+        }
+        if self.current_store_stop.is_none() {
+            self.current_store_stop = Some((stop, self.view_errors.len()));
+        }
+        Ok(())
+    }
+
+    /// Evaluate one argument against its checked storage type. Fresh aggregate values recurse through their
+    /// checked component types. Copy or Clone permits a shared read, whereas a non-copyable place transfers.
+    pub(super) fn stored_value(
+        &mut self,
+        value: &Spanned<Expr>,
+        destination: &ResolvedType,
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        let ty = self.checker.type_info.expr_type(value.span).ok_or(Unavailable {
+            span: value.span,
+            reason: "store has no checked source value type".into(),
+        })?;
+        if matches!(ty, ResolvedType::Unknown | ResolvedType::CallSiteInfer)
+            || matches!(destination, ResolvedType::Unknown | ResolvedType::CallSiteInfer)
+        {
+            return Err(Unavailable {
+                span: value.span,
+                reason: "store has unresolved source or destination type".into(),
+            });
+        }
+        if self.checker.type_holds_borrow(destination) || self.checker.type_holds_native_loan(destination) {
+            return Err(missing_dependencies(value.span));
+        }
+        // A selected borrowed result can be materialized into an owned slot. Its source loan ends after the copy,
+        // while a carrier that still holds a dependency needs the aggregate destination to retain it.
+        if matches!(ty, ResolvedType::Ref(_) | ResolvedType::RefMut(_))
+            && self.checker.type_info.value_destination_type(value.span).is_some()
+            && self.store_can_copy(value_type(ty))
+            && let Some(view) = self.view_source(value)?
+        {
+            let (incoming, path) = self.evaluate_view_source(value, view, incoming)?;
+            return Ok(self.event(
+                incoming,
+                Event::Access {
+                    place: path.place,
+                    access: Access::Read,
+                    through: path.through,
+                },
+                value.span,
+            ));
+        }
+        if let Expr::Call(callee, _, _) = &value.node
+            && self
+                .checker
+                .type_info
+                .resolved_identity(callee.span)
+                .is_some_and(|identity| identity.origin == SymbolOrigin::Builtin)
+            && let Some((variant, arguments)) =
+                super::super::builtins::carrier_construction(&self.checker.type_info, value)
+        {
+            return self.stored_carrier(variant, arguments, value.span, ty, incoming);
+        }
+        match &value.node {
+            Expr::Paren(inner) => self.stored_value(inner, destination, incoming),
+            Expr::Tuple(items) => self.stored_tuple(items, ty, value.span, incoming),
+            Expr::List(entries) => self.stored_list(entries, ty, value.span, incoming),
+            Expr::Dict(entries) => self.stored_dictionary(entries, ty, value.span, incoming),
+            Expr::Set(items) => {
+                let [element] = collection_arguments(ty, CollectionTypeId::Set, value.span)? else {
+                    return Err(missing_components(value.span));
+                };
+                items
+                    .iter()
+                    .try_fold(incoming, |incoming, item| self.stored_value(item, element, incoming))
+            }
+            _ => self.access_stored_value(value, ty, incoming),
+        }
+    }
+
+    /// A compiler-selected Option or Result constructor stores the value in its selected payload slot.
+    fn stored_carrier(
+        &mut self,
+        variant: ConstructorId,
+        arguments: &[CallArg],
+        span: Span,
+        ty: &ResolvedType,
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        let [CallArg::Positional(payload)] = arguments else {
+            return Err(missing_components(span));
+        };
+        let (carrier, slot) = match variant {
+            ConstructorId::Some => (CollectionTypeId::Option, 0),
+            ConstructorId::Ok => (CollectionTypeId::Result, 0),
+            ConstructorId::Err => (CollectionTypeId::Result, 1),
+            _ => return Err(missing_components(span)),
+        };
+        let member = collection_arguments(ty, carrier, span)?
+            .get(slot)
+            .ok_or_else(|| missing_components(span))?;
+        self.stored_value(payload, member, incoming)
+    }
+
+    /// Evaluate a fresh result or record the checked place's store access. A dependent owner needs a destination
+    /// that can retain its loans rather than an access that would end them at the store.
+    fn access_stored_value(
+        &mut self,
+        value: &Spanned<Expr>,
+        ty: &ResolvedType,
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        self.require_operator_call_access(value)?;
+        if self.checker.type_holds_borrow(value_type(ty)) || self.checker.type_holds_native_loan(value_type(ty)) {
+            return Err(missing_dependencies(value.span));
+        }
+        let can_copy = self.store_can_copy(ty);
+        let place = self.store_source_place(value, can_copy)?;
+        if !can_copy && let Some(place) = place {
+            return self.access_place_expression(value, place, incoming, Access::Move);
+        }
+        self.expression(value, incoming, false)
+    }
+
+    /// Require exact destination provenance before using a value that carries a loan. Clone and Copy establish
+    /// value access permission but cannot, by themselves, remove a retained loan from the stored result.
+    fn store_source_place(&mut self, value: &Spanned<Expr>, can_copy: bool) -> Result<Option<Path>, Unavailable> {
+        if self.owned_relation(value)?.is_some() || self.generic_result_slot(value).is_some() {
+            return Err(missing_dependencies(value.span));
+        }
+        if can_copy
+            && (self.graph.dependent_locals.is_empty()
+                || !super::super::place_bindings::checked_place(&self.checker.type_info, value))
+        {
+            return Ok(None);
+        }
+        let place = self.optional_place(value)?;
+        if place
+            .as_ref()
+            .is_some_and(|path| !self.graph.stored_dependencies(&path.place).is_empty())
+        {
+            return Err(missing_dependencies(value.span));
+        }
+        Ok(place)
+    }
+
+    /// Evaluate each independently stored tuple component in written order.
+    fn stored_tuple(
+        &mut self,
+        items: &[Spanned<Expr>],
+        ty: &ResolvedType,
+        span: Span,
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        let members = ty
+            .tuple_elements()
+            .filter(|members| members.len() == items.len())
+            .ok_or_else(|| missing_components(span))?;
+        items
+            .iter()
+            .zip(members)
+            .try_fold(incoming, |incoming, (item, member)| {
+                self.stored_value(item, member, incoming)
+            })
+    }
+
+    /// Evaluate each list value. A spread reads the contributing collection rather than transferring its place.
+    fn stored_list(
+        &mut self,
+        entries: &[ListEntry],
+        ty: &ResolvedType,
+        span: Span,
+        mut incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        let [element] = collection_arguments(ty, CollectionTypeId::List, span)? else {
+            return Err(missing_components(span));
+        };
+        for entry in entries {
+            incoming = match entry {
+                ListEntry::Element(value) => self.stored_value(value, element, incoming)?,
+                ListEntry::Spread(value) => self.expression(value, incoming, false)?,
+            };
+        }
+        Ok(incoming)
+    }
+
+    /// Evaluate each key before its paired value. A dictionary spread observes the source dictionary.
+    fn stored_dictionary(
+        &mut self,
+        entries: &[DictEntry],
+        ty: &ResolvedType,
+        span: Span,
+        mut incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        let [key, value] = collection_arguments(ty, CollectionTypeId::Dict, span)? else {
+            return Err(missing_components(span));
+        };
+        for entry in entries {
+            incoming = match entry {
+                DictEntry::Pair(key_expr, value_expr) => {
+                    let incoming = self.stored_value(key_expr, key, incoming)?;
+                    self.stored_value(value_expr, value, incoming)?
+                }
+                DictEntry::Spread(other) => self.expression(other, incoming, false)?,
+            };
+        }
+        Ok(incoming)
+    }
+}
+
+/// Retain the checked component type of a literal's exact collection family.
+fn collection_arguments(
+    ty: &ResolvedType,
+    collection: CollectionTypeId,
+    span: Span,
+) -> Result<&[ResolvedType], Unavailable> {
+    match ty {
+        ResolvedType::Generic(name, arguments) if collections::from_str(name) == Some(collection) => Ok(arguments),
+        _ => Err(missing_components(span)),
+    }
+}
+
+/// A missing component type cannot decide whether a source place transfers into a store.
+fn missing_components(span: Span) -> Unavailable {
+    Unavailable {
+        span,
+        reason: "store lacks checked aggregate component types".into(),
+    }
+}
+
+/// A carrying store can complete only when the graph can retain its source dependencies at the destination.
+fn missing_dependencies(span: Span) -> Unavailable {
+    Unavailable {
+        span,
+        reason: "store needs checked destination dependency facts".into(),
+    }
+}

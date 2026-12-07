@@ -8,6 +8,7 @@ use super::{
     numeric_ty_from_resolved, numeric_type_id_for_compat, numerics, pow_exponent_kind_from_ast, result_numeric_type,
     runtime_list_elem_type,
 };
+use crate::typechecker::helpers::is_none_literal;
 use incan_lang::{NumericOp, PowExponentKind};
 
 impl TypeChecker {
@@ -602,6 +603,10 @@ impl TypeChecker {
         let right_ty = self.adopt_partner_type_for_empty_list_operand(right, right_ty, &left_ty);
         let left_ty = self.adopt_partner_type_for_open_result_constructor_operand(left, left_ty, &right_ty);
         let right_ty = self.adopt_partner_type_for_open_result_constructor_operand(right, right_ty, &left_ty);
+        let equality = matches!(op, BinaryOp::Eq | BinaryOp::NotEq);
+        // A written None does not provide a payload comparison, regardless of which side holds the option.
+        let none_on_left = equality && right_ty.option_inner_type().is_some() && is_none_literal(&left.node);
+        let none_on_right = equality && left_ty.option_inner_type().is_some() && is_none_literal(&right.node);
         if matches!(left_ty, ResolvedType::TypeToken(_)) || matches!(right_ty, ResolvedType::TypeToken(_)) {
             self.errors
                 .push(errors::type_token_operation_not_supported("comparison", span));
@@ -656,16 +661,10 @@ impl TypeChecker {
         {
             let args = vec![CallArg::Positional(right.clone())];
             let arg_types = vec![right_ty.clone()];
-            if let Some(ret) =
-                self.resolve_operator_dunder(&left_ty, method, &args, &arg_types, span, Some(&ResolvedType::Bool))
-            {
+            if let Some(ret) = self.resolve_operator_dunder(&left_ty, method, &args, &arg_types, span, None) {
                 self.type_info
                     .record_resolved_operator_call(span, method, ResolvedOperatorKind::Binary);
-                if !self.types_compatible(&ret, &ResolvedType::Bool) {
-                    self.errors
-                        .push(errors::type_mismatch("bool", &self.diagnostic_type(&ret), span));
-                }
-                ResolvedType::Bool
+                ret
             } else if !self.is_generic_placeholder_type(&left_ty)
                 && (matches!(op, BinaryOp::Lt | BinaryOp::Gt | BinaryOp::LtEq | BinaryOp::GtEq)
                     || self.type_has_any_operator_method(&left_ty, comparison_dunders(), span))
@@ -673,7 +672,7 @@ impl TypeChecker {
                 self.errors
                     .push(errors::missing_method(&self.diagnostic_type(&left_ty), method, span));
                 ResolvedType::Unknown
-            } else if self.refuse_comparison_without_derive(&left_ty, op, span) {
+            } else if self.refuse_comparison_without_derive(&left_ty, op, none_on_right, span) {
                 ResolvedType::Unknown
             } else if left_ty == right_ty || self.types_compatible(&left_ty, &right_ty) {
                 ResolvedType::Bool
@@ -687,7 +686,8 @@ impl TypeChecker {
             }
         } else if left_ty == right_ty || self.types_compatible(&left_ty, &right_ty) {
             // Same-type or compatible comparison, which the operands' type must implement.
-            if self.refuse_comparison_without_derive(&left_ty, op, span) {
+            let compared_ty = if none_on_left { &right_ty } else { &left_ty };
+            if self.refuse_comparison_without_derive(compared_ty, op, none_on_left || none_on_right, span) {
                 return ResolvedType::Unknown;
             }
             ResolvedType::Bool
@@ -731,6 +731,13 @@ impl TypeChecker {
             if !text_probe_for_text_member && self.types_compatible(&left_ty, member_ty) {
                 // A numeric probe of a narrower type is widened to the member type where it is lowered.
                 self.record_read_destination_if_compatible(left.span, &left_ty, member_ty);
+                self.refuse_operator_only_comparison(
+                    member_ty,
+                    incan_lang::lang::derives::DeriveId::PartialEq,
+                    &op.to_string(),
+                    span,
+                );
+                self.note_membership_operand(member_ty, span);
             } else if !text_probe_for_text_member && !matches!(left_ty, ResolvedType::Unknown) {
                 self.errors.push(errors::type_mismatch(
                     &self.diagnostic_type(member_ty),
@@ -757,8 +764,10 @@ impl TypeChecker {
                         self.record_read_destination_if_compatible(left.span, &left_ty, elem_ty);
                         // A list finds its item by equality, which the element type must implement (#1870); a
                         // set's element type is held to `Eq` and `Hash` where the set type is written.
-                        if collection_type_id(name.as_str()) == Some(CollectionTypeId::List) {
-                            self.refuse_comparison_without_derive(elem_ty, op, span);
+                        if collection_type_id(name.as_str()) == Some(CollectionTypeId::List)
+                            && !self.refuse_comparison_without_derive(elem_ty, op, false, span)
+                        {
+                            self.note_membership_operand(elem_ty, span);
                         }
                         return ResolvedType::Bool;
                     }

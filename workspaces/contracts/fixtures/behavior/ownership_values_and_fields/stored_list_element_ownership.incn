@@ -1,0 +1,23 @@
+# behavior: A builtin list append records a read of cloneable stored text and keeps an independent element (#3531).
+# expect-stdout:
+#   1
+#   entry
+#   entry
+# expect-stderr-once:
+#   the owner is changed while this loan is live
+
+model Source:
+    count: int
+
+def report(text: str) -> None:
+    mut source = Source(count=1)
+    let count = source.count
+    mut items: list[str] = []
+    items.append(text)
+    source.count = 2
+    println(count)
+    println(items[0])
+    println(text)
+
+def main() -> None:
+    report("entry")

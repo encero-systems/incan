@@ -140,7 +140,7 @@ pub def carried_lowering_demand(
     return Ok(Some((value, evidence[1])))
 
 
-def lowering_demand_digest(receipt: Borrowed[ReadReceipt], key: RecordKey) -> Result[str, str]:
+pub def lowering_demand_digest(receipt: Borrowed[ReadReceipt], key: RecordKey) -> Result[str, str]:
     """Read exactly the complete payload identity selected by this plan's own preparation."""
     expected = prepared_product_request(key)
     for witness in receipt.witnesses:

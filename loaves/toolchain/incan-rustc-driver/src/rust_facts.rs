@@ -25,6 +25,7 @@ use rustc_span::{FileName, sym};
 mod crate_discovery;
 mod item_descriptions;
 mod public_paths;
+mod thread_safety;
 
 use crate_discovery::{describe_crates, describe_paths, display, macro_forms, visible_path};
 pub(crate) use crate_discovery::{primitive_owner, primitive_types, resolve};

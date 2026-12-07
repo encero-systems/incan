@@ -401,13 +401,18 @@ impl<'a> CarrierPass<'a> {
     }
 
     /// Retain the carriers one statement's calls and consuming iterations need, descending into nested blocks.
+    /// A baked argument may supply its checked carrier directly without introducing a frame local.
     fn retain_poll_statement(&mut self, body: &'a Body, kind: &'a StatementKind, taking: &[i64]) -> Result<(), String> {
         match kind {
-            StatementKind::Call {
-                callee: Callee::Function(CallableTarget::Named(target)),
-                ..
-            } => {
-                self.retain_call(target)?;
+            StatementKind::Call { callee, args, .. } => {
+                if let Callee::Function(CallableTarget::Named(target)) = callee {
+                    self.retain_call(target)?;
+                }
+                for argument in args {
+                    if let Some(Operand::Constant(SourceConstant::FrozenAggregate(ty, _))) = argument.as_one() {
+                        self.retain(ty)?;
+                    }
+                }
             }
             StatementKind::IterNext {
                 destination, iterator, ..

@@ -30,6 +30,7 @@ mod native_reference;
 mod retained;
 
 use lazy_entry::IndexedLoaf;
+pub use lazy_entry::{CHECKED_BODY_ARCHIVE_EXTENSION, EXECUTABLE_REPRESENTATION_EXTENSION};
 pub use native_reference::{NATIVE_CLOSURE_SCHEMA, NativeAnchors, NonUtf8NativePath, PublishedNativeClosure};
 
 /// What this process keeps of the Loaves it read: each store, how many readings it holds and their files' bytes.
@@ -90,9 +91,6 @@ use crate::library_manifest::{ExportIdentity, LibraryManifest};
 
 /// The extension of a Loaf's library manifest, `<name>.incnlib`.
 pub const LIBRARY_MANIFEST_EXTENSION: &str = "incnlib";
-
-/// The extension of a Loaf's executable representation, `<name>.incnbody`.
-pub const EXECUTABLE_REPRESENTATION_EXTENSION: &str = "incnbody";
 
 /// The identity of one compiled Loaf: its package, version, manifest digest and public feature projection.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -858,12 +856,20 @@ impl LoafIndex {
         self.forget_resolved_rust_items();
     }
 
-    /// Paths whose manifest-authenticated version-10 cache was skipped and must be extracted by this compiler.
+    /// Paths whose authenticated older indexed cache was skipped and must be extracted by this compiler.
     pub fn stale_shipped_rust_paths(&self) -> BTreeSet<String> {
         self.entries
             .values()
             .flat_map(|entry| entry.stale_rust_paths().cloned())
             .collect()
+    }
+
+    /// Native storage records admitted by this unit's bounded extractions, including the private types those
+    /// extractions followed. Publication copies them beside the public types they support.
+    pub fn extracted_thread_safety_paths(&self) -> impl Iterator<Item = &str> {
+        self.rust_fact_caches
+            .iter()
+            .flat_map(|cache| cache.thread_safety_paths())
     }
 
     /// Name the Rust crates the unit declares. Private indexed snapshots do not answer for them, so their facts come

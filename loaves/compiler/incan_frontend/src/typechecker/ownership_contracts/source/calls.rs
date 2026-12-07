@@ -3,6 +3,7 @@
 //! dependencies and unresolved adaptations refuse this profile until their own facts are available.
 
 use super::call_results::{plain_result, primitive_display};
+use super::stores::{BuiltinInput, builtin_input};
 use super::{
     Access, Builder, Event, Loan, LoanId, LoanKind, OwnershipMode, Path, Permission, Place, Projection, ResolvedType,
     Root, Unavailable,
@@ -174,9 +175,8 @@ impl Builder<'_> {
         Ok(incoming)
     }
 
-    /// A supported builtin collection or carrier method reads or changes its receiver place after evaluating its
-    /// arguments. A collection element is fresh or Copy until values moved into a collection gain checked transfer
-    /// materialization.
+    /// A supported builtin collection or carrier method reads or changes its receiver after evaluating its
+    /// arguments. The selected builtin determines which of those inputs become receiver storage.
     pub(super) fn builtin_place_method(
         &mut self,
         receiver: &Spanned<Expr>,
@@ -191,7 +191,8 @@ impl Builder<'_> {
         } else {
             self.borrowed_input_source(receiver, span, incoming)?
         };
-        for argument in arguments {
+        let operation = self.checker.type_info.resolved_builtin_method_call(span);
+        for (index, argument) in arguments.iter().enumerate() {
             let CallArg::Positional(value) = argument else {
                 return Err(Unavailable {
                     span,
@@ -203,11 +204,23 @@ impl Builder<'_> {
                 && !self.transparent_selected_call_argument(value)
                 && !self.builtin_list_concat_argument(value)
             {
-                return Err(Unavailable {
+                self.project_store_after(Unavailable {
                     span: value.span,
                     reason: "a non-Copy builtin method argument needs checked ownership transfer materialization"
                         .into(),
-                });
+                })?;
+                let slot = operation
+                    .and_then(|method| builtin_input(method, self.checker.type_info.expr_type(receiver.span), index))
+                    .ok_or(Unavailable {
+                        span: value.span,
+                        reason: "builtin method store has no checked argument slot".into(),
+                    })?;
+                incoming = match slot {
+                    BuiltinInput::Store(destination) => self.stored_value(value, destination, incoming)?,
+                    BuiltinInput::Extend(element) => self.extend_stored_values(value, element, incoming)?,
+                    BuiltinInput::Observe => self.expression(value, incoming, false)?,
+                };
+                continue;
             }
             incoming = self.expression(value, incoming, false)?;
         }
@@ -389,6 +402,19 @@ impl Builder<'_> {
         receiver: Option<&Spanned<Expr>>,
         arguments: &[CallArg],
         span: Span,
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        self.apply_selected_call(receiver, arguments, None, span, incoming)
+    }
+
+    /// Bind an operator's single right operand directly to slot zero. Written calls use their existing binder;
+    /// both surfaces keep the receiver and argument loans live through the same invocation event.
+    pub(super) fn apply_selected_call(
+        &mut self,
+        receiver: Option<&Spanned<Expr>>,
+        arguments: &[CallArg],
+        right_operand: Option<&Spanned<Expr>>,
+        span: Span,
         mut incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
         self.require_awaited(span)?;
@@ -437,11 +463,11 @@ impl Builder<'_> {
             selected_result_map_err,
             path_join_independent_result,
         } = self.call_result_shape(call, contract, view.is_some(), receiver, arguments, span)?;
-        let mut paired = TypeChecker::arguments_with_parameter_slots(&call.parameters, arguments)
-            .into_iter()
-            .enumerate()
-            .collect::<Vec<_>>();
-        if paired.len() != arguments.len() {
+        let paired = match right_operand {
+            Some(right) => vec![(right, Some(0))],
+            None => TypeChecker::arguments_with_parameter_slots(&call.parameters, arguments),
+        };
+        if paired.len() != arguments.len() + usize::from(right_operand.is_some()) {
             return Err(Unavailable {
                 span,
                 reason: "unpacked call requires checked argument expansion".into(),
@@ -450,10 +476,10 @@ impl Builder<'_> {
         // ---- Existing call evaluation policy, separate from written provenance ----
         // `call` admits only unqualified fixed calls; the language reference defines declaration-order evaluation
         // for that surface. A method retains written order. Do not change this when adding ownership requests.
+        let mut paired = paired.into_iter().enumerate().collect::<Vec<_>>();
         if receiver.is_none() && call.kind != super::super::InputCallKind::Indirect {
             paired.sort_by_key(|(_, (_, slot))| *slot);
         }
-        let mut loans = Vec::new();
         let mut reservations: Vec<Reservation> = Vec::new();
         let mut invocation = empty_invocation(call.callee.clone(), result_requirement, paired.len());
         let receiver_value_use = if selected_result_map_err {
@@ -465,9 +491,9 @@ impl Builder<'_> {
             let start_node = self.graph.nodes.len();
             incoming = self.event(incoming, Event::Nothing, receiver.span);
             incoming = if self.checker.type_info.native_value_receiver(span) {
-                self.evaluate_native_value_receiver(receiver, span, start_node, incoming, &mut invocation, &mut loans)?
+                self.evaluate_native_value_receiver(receiver, span, start_node, incoming, &mut invocation)?
             } else {
-                let tracking = (&mut invocation, &mut loans, &mut reservations);
+                let tracking = (&mut invocation, &mut reservations);
                 self.evaluate_borrowed_receiver(
                     call,
                     receiver,
@@ -487,10 +513,10 @@ impl Builder<'_> {
                 selected_result_map_err,
                 path_join_independent_result,
             };
-            let tracking = (&mut invocation, &mut loans, &mut reservations);
+            let tracking = (&mut invocation, &mut reservations);
             incoming = self.evaluate_call_argument(&site, written_position, expression, slot, incoming, tracking)?;
         }
-        incoming = self.complete_invocation(span, invocation, loans, &reservations, incoming)?;
+        incoming = self.complete_invocation(span, invocation, &reservations, incoming)?;
         if selected_result_map_err {
             self.require_retained_map_err(receiver, arguments, span)?;
         }
@@ -698,6 +724,8 @@ impl Builder<'_> {
             .type_info
             .constructor_field_binding(expression.span)
             .is_some();
+        let fresh_projection =
+            super::call_results::call_result_projection(&self.checker.type_info, expression).is_some();
         let independent_source_result = self.independent_source_call_result(expression.span);
         let independent_callable_result = self.checker.held_function_result_has_no_loan(expression.span, ty);
         let standard_path_join_result = match &expression.node {
@@ -722,6 +750,7 @@ impl Builder<'_> {
         if !plain_result(ty)
             && !matches!(expression.node, Expr::List(_))
             && !fresh_constructor
+            && !fresh_projection
             && !independent_source_result
             && !independent_callable_result
             && !standard_path_join_result

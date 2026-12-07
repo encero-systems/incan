@@ -1,5 +1,6 @@
 """Verify the installed-verification gate plan and the checks the census carries for the other gates."""
 
+from rust::std::env::consts import OS
 from rust::std::fs import Permissions, set_permissions
 from rust::std::os::unix::fs import PermissionsExt
 from std.tempfile import TemporaryDirectory
@@ -22,9 +23,35 @@ from verify_installation import (
     verification_phase_names,
     verification_phase_plans,
 )
-from check_support import io_result, make_directory, write
+from check_support import io_result, make_directory, repository_root, write
+from pub::incan_platform.rust_std_dispatch import DISPATCH_LIBRARY, darwin_std_member
+from release_helpers import command_text
+from rust_std_dispatch import build_rust_std_dispatch, require_rust_std_dispatch
 
 const BASELINE: str = "behavior/a/a\n"
+
+
+def test_darwin_installed_verification_requires_the_bundled_dispatcher() -> Result[None, str]:
+    """Reject matching stock dylibs, then accept the verified product of the pinned archive link."""
+    if OS != "macos":
+        return Ok(None)
+    temporary = io_result(TemporaryDirectory.try_new())?
+    toolchain = temporary.path()
+    sysroot = Path(command_text("rustup", ["run", "1.98.0", "rustc", "--print", "sysroot"])?.strip())
+    write(toolchain.joinpath("toolchain.json"), "{\"sysroot\":\"sysroot\"}\n")?
+    io_result(toolchain.joinpath("sysroot").symlink_to(sysroot))?
+    member = darwin_std_member(sysroot.0)?
+    asset = toolchain.joinpath(DISPATCH_LIBRARY)
+    _ = io_result(sysroot.joinpath(member).copy(asset, true, true))?
+    match require_rust_std_dispatch(toolchain):
+        Ok(_) => return Err("installed verification accepted the stock Darwin Rust standard library")
+        Err(reason) => assert "missing Mach-O section __incan_alloc" in reason, reason
+    build_rust_std_dispatch(repository_root()?, toolchain)?
+    selected = toolchain.joinpath("installed-rust").joinpath(member)
+    make_directory(selected.parent())?
+    _ = io_result(asset.copy(selected, true, true))?
+    write(toolchain.joinpath("toolchain.json"), "{\"sysroot\":\"installed-rust\"}\n")?
+    return require_rust_std_dispatch(toolchain)
 
 
 def census(graph_verdict: str) -> str:

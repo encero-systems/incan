@@ -4,6 +4,7 @@
 use super::super::super::flow::{InputEvaluation, Invocation, InvocationArgument, ValueUseKind};
 use super::super::super::{InputCall, InputCallKind};
 use super::super::call_results::{conditional_result, plain_result};
+use super::super::value_uses::OrdinaryArgumentKind;
 use super::super::{
     Access, Builder, Event, LoanId, OwnershipMode, Path, Permission, Place, ResolvedType, Root, Unavailable,
 };
@@ -19,15 +20,14 @@ impl Builder<'_> {
         &mut self,
         span: Span,
         mut invocation: Invocation,
-        mut loans: Vec<LoanId>,
         reservations: &[Reservation],
         mut incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
-        incoming = self.activate_reservations(reservations, &mut invocation, &mut loans, incoming)?;
+        incoming = self.activate_reservations(reservations, &mut invocation, incoming)?;
         invocation.completion_node = self.graph.nodes.len();
         incoming = self.event(incoming, Event::Nothing, span);
         // ---- Invocation retains every loan, independently of callee body use ----
-        for id in loans {
+        for id in self.graph.invocation_loan_uses(&invocation) {
             let loan = &self.graph.loans[id.0];
             invocation.final_accesses.push(self.graph.nodes.len());
             incoming = self.event(
@@ -139,17 +139,8 @@ impl Builder<'_> {
             })
             && conditional_result(result))
         .then(|| result.clone());
-        let closed_carrier_result = self.consumed_carrier_calls.contains(&span)
-            && call.kind == InputCallKind::Ordinary
-            && !has_view
-            && native_dependencies.is_none()
-            && !native_independent_result
-            && !owned_independent_result
-            && !owned_dependent_result
-            && !clone_result
-            && !path_join_independent_result
-            && result_requirement.is_none()
-            && (result.is_result() || result.is_option())
+        let closed_source_result = matches!(call.kind, InputCallKind::Ordinary | InputCallKind::Explicit)
+            && contract.is_none_or(|contract| contract.result_source.is_none())
             && !self.checker.type_holds_borrow(result)
             && !self.checker.type_holds_native_loan(result);
         if !has_view
@@ -162,7 +153,8 @@ impl Builder<'_> {
             && !plain_result(result)
             && !independent_callable_result
             && result_requirement.is_none()
-            && !closed_carrier_result
+            && !closed_source_result
+            && call.generic_result_source.is_none()
             && !lends_nothing
             && !self.independent_call_results.contains(&span)
             && !selected_result_map_err
@@ -213,7 +205,6 @@ impl Builder<'_> {
         start_node: usize,
         mut incoming: Vec<usize>,
         invocation: &mut Invocation,
-        loans: &mut Vec<LoanId>,
     ) -> Result<Vec<usize>, Unavailable> {
         let source = self.optional_place(receiver)?.map(|path| path.place);
         if let Some(source) = &source {
@@ -239,8 +230,7 @@ impl Builder<'_> {
         incoming = self.event(incoming, Event::Nothing, receiver.span);
         invocation.receiver_owned = true;
         invocation.receiver_source = source;
-        invocation.receiver_dependencies = dependencies.clone();
-        loans.extend(dependencies);
+        invocation.receiver_dependencies = dependencies;
         invocation.receiver_evaluation = Some(InputEvaluation {
             start_node,
             end_node,
@@ -260,7 +250,7 @@ impl Builder<'_> {
         start_node: usize,
         receiver_value_use: Option<super::super::value_uses::ValueUsePlan>,
         mut incoming: Vec<usize>,
-        (invocation, loans, reservations): CallTracking<'_>,
+        (invocation, reservations): CallTracking<'_>,
     ) -> Result<Vec<usize>, Unavailable> {
         // A chained direct view continues on the place its inner call substituted. An aggregate temporary
         // owns distinct storage while retaining the loans carried by that value, so the outer call borrows
@@ -268,9 +258,20 @@ impl Builder<'_> {
         let aggregate = self
             .call_relation(receiver)?
             .filter(|relation| !relation.component.is_empty() && relation.carried.is_none());
-        let source = if let Some(relation) = aggregate {
-            let (evaluated, dependencies) = self.evaluate_aggregate_view_call(receiver, relation, incoming)?;
-            incoming = evaluated;
+        let generic_slot = self.generic_result_slot(receiver);
+        let (evaluated, dependencies) = match (aggregate, generic_slot) {
+            (Some(relation), _) => {
+                let (evaluated, dependencies) = self.evaluate_aggregate_view_call(receiver, relation, incoming)?;
+                (evaluated, Some(dependencies))
+            }
+            (None, Some(slot)) => {
+                let result = self.evaluate_generic_result(receiver, slot, incoming)?;
+                (result.incoming, Some(result.loans))
+            }
+            (None, None) => (incoming, None),
+        };
+        incoming = evaluated;
+        let source = if let Some(dependencies) = dependencies {
             let root = Root::Temporary {
                 owner: self.owner.clone(),
                 expression: receiver.span,
@@ -284,8 +285,7 @@ impl Builder<'_> {
                     transferable: true,
                 },
             );
-            invocation.receiver_dependencies = dependencies.clone();
-            loans.extend(dependencies);
+            invocation.receiver_dependencies = dependencies;
             Path {
                 place: Place {
                     root,
@@ -339,7 +339,6 @@ impl Builder<'_> {
         incoming = self.event(incoming, Event::Borrow(loan), receiver.span);
         let end_node = self.graph.nodes.len();
         incoming = self.event(incoming, Event::Nothing, receiver.span);
-        loans.push(loan);
         invocation.receiver = Some(loan);
         invocation.receiver_evaluation = Some(InputEvaluation {
             start_node,
@@ -358,7 +357,7 @@ impl Builder<'_> {
         expression: &Spanned<Expr>,
         slot: Option<usize>,
         mut incoming: Vec<usize>,
-        (invocation, loans, reservations): CallTracking<'_>,
+        (invocation, reservations): CallTracking<'_>,
     ) -> Result<Vec<usize>, Unavailable> {
         let CallSite {
             call,
@@ -404,13 +403,18 @@ impl Builder<'_> {
         };
         // An exclusive reborrow of a `&mut` binding is reserved, as a shared loan, until the call.
         let reserved = access == IncanInputAccess::Exclusive && self.reborrowed_exclusive_argument(expression)?;
+        let ordinary_argument = match call.kind {
+            InputCallKind::Ordinary => Some(OrdinaryArgumentKind::Direct),
+            InputCallKind::Indirect if call.indirect_text_slot(slot) => Some(OrdinaryArgumentKind::CallbackText),
+            _ => None,
+        };
         let start_node = self.graph.nodes.len();
         incoming = self.event(incoming, Event::Nothing, expression.span);
         let (outgoing, loan) = self.call_argument(
             expression,
             &call.parameters[slot],
             argument_mode(access, reserved),
-            call.kind == InputCallKind::Ordinary,
+            ordinary_argument,
             closed_enum_parameter_observer,
             selected_result_map_err,
             matches!(call.kind, InputCallKind::Explicit | InputCallKind::Native)
@@ -435,16 +439,15 @@ impl Builder<'_> {
         };
         let end_node = self.graph.nodes.len();
         incoming = self.event(incoming, Event::Nothing, expression.span);
-        if let Some(loan) = loan {
-            loans.push(loan);
-            if reserved {
-                reservations.push(Reservation {
-                    slot: ReservedSlot::Argument(invocation.arguments.len()),
-                    loan,
-                    writable: call.parameters[slot].is_mut,
-                    span: expression.span,
-                });
-            }
+        if let Some(loan) = loan
+            && reserved
+        {
+            reservations.push(Reservation {
+                slot: ReservedSlot::Argument(invocation.arguments.len()),
+                loan,
+                writable: call.parameters[slot].is_mut,
+                span: expression.span,
+            });
         }
         let classified_move = self
             .graph
@@ -522,8 +525,8 @@ pub(super) struct CallSite<'a> {
     pub(super) path_join_independent_result: bool,
 }
 
-/// The invocation being built for a call, the loans it holds, and its reserved two-phase loans.
-pub(super) type CallTracking<'a> = (&'a mut Invocation, &'a mut Vec<LoanId>, &'a mut Vec<Reservation>);
+/// The invocation being built for a call and its reserved two-phase loans.
+pub(super) type CallTracking<'a> = (&'a mut Invocation, &'a mut Vec<Reservation>);
 
 /// Translate authenticated input access into local evaluation mode, reserving an exclusive reborrow as shared.
 fn argument_mode(access: IncanInputAccess, reserved: bool) -> Option<OwnershipMode> {

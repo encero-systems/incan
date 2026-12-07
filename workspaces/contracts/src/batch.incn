@@ -90,7 +90,7 @@ pub def run_batches(
     mut built: list[GroupProject] = []
     mut outcomes: dict[str, Result[Outcome, str]] = {}
     mut costs = load_costs(hint)
-    mut projects: list[Path] = []
+    mut projects: list[tuple[str, Path]] = []
     sharing = compile_groups(
         incan,
         scratch,
@@ -373,7 +373,7 @@ def compile_groups(
     mut outcomes: dict[str, Result[Outcome, str]],
     jobs: int,
     costs: Costs,
-    mut projects: list[Path],
+    mut projects: list[tuple[str, Path]],
 ) -> bool:
     """
     Compile the partition's groups through the same child budget used for fresh execution and isolated commands, and
@@ -431,7 +431,7 @@ model Discovery:
         groups: list[list[Entry]],
         separate: list[Fixture],
         mut partition: list[str],
-        mut projects: list[Path],
+        mut projects: list[tuple[str, Path]],
         urgent: bool,
     ) -> None:
         """
@@ -468,14 +468,16 @@ model Discovery:
                         self.attempts[base + len(requests)] = group
                         builds.append(base + len(requests))
                         arguments = group_arguments("build", group.project, entries)
-                        duration = self.costs.duration(group.project)
+                        name = group.project.name()
+                        duration = self.costs.duration(name)
                         requests.append(group_compilation_request(self.incan, arguments, group.project, duration))
-                        projects.append(group.project)
+                        projects.append((name, group.project))
             pending = again.groups
         # 2. One own command per isolated case. A case's own command may run beside its entry in a build kept for the
         # others, so it captures its streams under its own name.
         for fixture in isolated:
-            duration = self.costs.duration(fixture.project_path(self.scratch))
+            name = fixture.case_path(self.scratch).name()
+            duration = self.costs.duration(name)
             match isolated_request(self.incan, self.scratch, fixture, duration):
                 # A case that cannot be prepared here gets no outcome, so it runs on its own later, which reports why.
                 Err(_) => pass
@@ -485,7 +487,7 @@ model Discovery:
                     own.capture = "-own"
                     self.own[base + len(requests)] = fixture.case_name()
                     requests.append(own)
-                    projects.append(own.project)
+                    projects.append((name, own.project))
         # 3. Each build's entries follow it.
         for build in builds:
             entries, selected = entry_requests(self.scratch, self.attempts[build], build)

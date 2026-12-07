@@ -1,0 +1,25 @@
+# behavior: A builtin dictionary insert stores independent key and value arguments (#3531).
+# expect-stdout:
+#   1
+#   entry
+#   key
+#   entry
+# expect-stderr-once:
+#   the owner is changed while this loan is live
+
+model Source:
+    count: int
+
+def report(key: str, text: str) -> None:
+    mut source = Source(count=1)
+    let count = source.count
+    mut items: dict[str, str] = dict()
+    items.insert(key, text)
+    source.count = 2
+    println(count)
+    println(items["key"])
+    println(key)
+    println(text)
+
+def main() -> None:
+    report("key", "entry")

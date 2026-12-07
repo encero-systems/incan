@@ -209,6 +209,56 @@ async def observe(mut cart: Cart) -> int:
     Ok(())
 }
 
+/// A chained assignment writes through the checked field projection of an explicit local alias.
+#[test]
+fn chained_assignment_uses_the_alias_field_place() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+class Cart:
+    pub items: list[str]
+
+def fresh() -> list[str]:
+    return ["pear"]
+
+def replace(mut cart: Cart) -> None:
+    mut items: BorrowedMut[list[str]] = cart.items
+    mut saved: Option[list[str]] = None
+    items = saved = fresh()
+"#;
+    let module = body_ir_module(source)?;
+    let body = module
+        .bodies
+        .iter()
+        .find(|body| body.name == "replace")
+        .ok_or("missing replacement body")?;
+    let root = body.params.first().ok_or("missing cart parameter")?.local;
+    let is_items = |place: &bir::Place| {
+        place.local_id() == Some(root)
+            && matches!(place.projection.as_slice(),
+                [bir::PlaceElem::Field { name, canonical: Some(_), .. }] if name == "items")
+    };
+    let borrowed_slot = body.block.stmts.iter().find_map(|statement| match &statement.kind {
+        bir::StatementKind::Assign {
+            place,
+            rvalue: bir::Rvalue::Use(bir::Operand::Place(read)),
+        } if read.fact == bir::OwnershipFact::MutBorrow && is_items(&read.place) => place.local_id(),
+        _ => None,
+    });
+    assert!(
+        body.block.stmts.iter().any(|statement| {
+            let bir::StatementKind::Assign { place, .. } = &statement.kind else {
+                return false;
+            };
+            is_items(place)
+                || (borrowed_slot.is_some()
+                    && place.local_id() == borrowed_slot
+                    && matches!(place.projection.as_slice(), [bir::PlaceElem::Deref]))
+        }),
+        "chain did not write the checked cart.items place: {:?}",
+        body.block
+    );
+    Ok(())
+}
+
 /// A borrowed result reached from its source (`from values`, slice 09B) plans exactly as the native result without a
 /// `from` clause, in both spellings: the callee returns the reference and its caller reads through it.
 #[test]

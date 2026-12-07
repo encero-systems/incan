@@ -1,0 +1,4 @@
+pub const NUMBER: int = 7
+pub const FRACTION: float = 1.25
+pub const FLAG: bool = True
+pub const BYTE: u8 = 8

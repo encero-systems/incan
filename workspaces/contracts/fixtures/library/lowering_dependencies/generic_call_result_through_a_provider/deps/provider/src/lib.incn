@@ -1,0 +1,39 @@
+pub trait Plan:
+    def width(self) -> int:
+        pass
+
+pub class StoredPlan with Plan:
+    pub value: int
+
+    def width(self) -> int:
+        return self.value
+
+pub class Walker[P with Plan]:
+    pub plan: P
+    total: int = 0
+
+    pub def write(mut self, value: int) -> None:
+        self.total += value + self.plan.width()
+
+    pub def finish(self) -> int:
+        return self.total
+
+pub model Selected[P with Plan]:
+    pub plan: P
+
+    pub def walker(self) -> Walker[P]:
+        return Walker(plan=self.plan)
+
+pub def make_walker[P with Plan](selected: Borrowed[Selected[P]]) -> Walker[P]:
+    return Walker(plan=selected.plan)
+
+
+pub class Envelope:
+    pub plan: StoredPlan
+    pub total: int = 0
+
+    pub def select(self) -> Selected[Borrowed[StoredPlan]] from self.plan:
+        return Selected[Borrowed[StoredPlan]](plan=self.plan)
+
+    pub def append(mut self, value: int) -> None:
+        self.total += value

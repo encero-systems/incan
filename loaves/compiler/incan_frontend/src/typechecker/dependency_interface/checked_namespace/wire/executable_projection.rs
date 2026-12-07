@@ -347,6 +347,7 @@ sum! { DictMethodId {
     Get = 0x5fb9c3aba7ad,
     Insert = 0x8aa318eb7eaa,
     ContainsKey = 0x2074015bf301,
+    Clear = 0x83b12c2216ef,
 } }
 
 sum! { EntrypointEffect {
@@ -631,6 +632,7 @@ sum! { ListMethodId {
     Remove = 0xc3812fc4acb8,
     Count = 0x37bac4952bec,
     Index = 0x39c3be1198a2,
+    Clear = 0x83b12c2216ef,
 } }
 
 model_with_omissions! { LoafCallable {
@@ -991,6 +993,7 @@ model! { ScopeInfo {
 sum! { SetMethodId {
     Add = 0x9fd728c66c9a,
     Contains = 0x2eaecb3d0cf1,
+    Clear = 0x83b12c2216ef,
 } }
 
 model! { SpreadElement {

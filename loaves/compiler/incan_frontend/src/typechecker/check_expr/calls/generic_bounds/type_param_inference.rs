@@ -4,7 +4,7 @@ use super::{
     CallArg, CallableParam, CompileError, ParamKind, ResolvedType, Span, Spanned, TraitId, Type, TypeArgumentOrigin,
     TypeChecker, builtin_traits, callables, derives, errors, is_hash_key_bound, substitute_resolved_type,
 };
-use crate::typechecker::hash_key_inference::{inferred_operator, operator_requirement_refusal};
+use crate::typechecker::hash_key_inference::{comparison_requirement, inferred_operator, operator_requirement_refusal};
 
 impl TypeChecker {
     /// Project a generic `CallableN` bound into the contextual function type used to check a callback argument.
@@ -237,10 +237,8 @@ impl TypeChecker {
             return self.iterable_protocol_element_type(actual).map(|element| vec![element]);
         }
         match actual {
-            ResolvedType::Named(name) => self.instantiated_trait_args_for_type(name, &[], &bound.name),
-            ResolvedType::Generic(name, arguments) => {
-                self.instantiated_trait_args_for_type(name, arguments, &bound.name)
-            }
+            ResolvedType::Named(name) => self.unique_nominal_trait_arguments(name, &[], bound),
+            ResolvedType::Generic(name, arguments) => self.unique_nominal_trait_arguments(name, arguments, bound),
             ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) => self.source_bound_arguments(inner, bound),
             ResolvedType::SelfType => self.active_trait_self_bound(bound).map(|active| active.type_args),
             _ => None,
@@ -457,6 +455,9 @@ impl TypeChecker {
                     } else {
                         self.type_argument_satisfies_declared_bound_info(actual_ty, bound, bindings)
                     };
+                    if satisfies && inferred_operator(bound) == Some(incan_lang::lang::operators::OperatorId::In) {
+                        self.note_membership_operand(actual_ty, call_span);
+                    }
                     if !satisfies {
                         if let Some(operator) = inferred_operator(bound) {
                             let error = operator_requirement_refusal(
@@ -466,6 +467,11 @@ impl TypeChecker {
                                 operator,
                                 call_span,
                             );
+                            let error = if let Some(derive) = comparison_requirement(operator) {
+                                self.explain_comparison_bound(error, actual_ty, derives::as_str(derive))
+                            } else {
+                                error
+                            };
                             self.errors.push(error);
                             continue;
                         }
@@ -482,7 +488,8 @@ impl TypeChecker {
                                     call_span,
                                 )
                             });
-                        self.errors.push(error);
+                        self.errors
+                            .push(self.explain_comparison_bound(error, actual_ty, &bound.name));
                     }
                 }
                 continue;
@@ -502,7 +509,7 @@ impl TypeChecker {
                                 call_span,
                             )
                         });
-                    self.errors.push(error);
+                    self.errors.push(self.explain_comparison_bound(error, actual_ty, bound));
                 }
             }
         }

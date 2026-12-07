@@ -101,8 +101,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     ///
     /// A decided `bool` holds no loan, so nothing the condition built is read again: in `if weight(build()) > 3:` the
     /// built value would otherwise stay live through the whole branch, ending only with the `if` statement. A `bool`
-    /// read through a projection of a fresh temporary (`if build().ready:`) is copied out first, so its carrier ends
-    /// too. A condition whose checked type is not `bool` keeps its temporaries until the statement ends.
+    /// read through a projection that needs a fresh carrier or key is copied out before that storage ends. A condition
+    /// whose checked type is not `bool` keeps its temporaries until the statement ends.
     pub(super) fn lower_decided_condition(
         &mut self,
         condition: &ast::Spanned<ast::Expr>,
@@ -127,10 +127,11 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         let decided = match operand {
             bir::Operand::Place(read)
                 if !read.place.projection.is_empty()
-                    && read
+                    && (read
                         .place
                         .local_id()
-                        .is_some_and(|local| local.index() >= first_temporary) =>
+                        .is_some_and(|local| local.index() >= first_temporary)
+                        || self.condition_uses_projected_temporary(&read.place, first_temporary)) =>
             {
                 self.push_assign_temp(bir::Rvalue::Use(bir::Operand::Place(read)), boolean, scope, span, out)
             }
@@ -142,6 +143,32 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         };
         self.insert_statement_temporary_drops(out, scope, first_temporary, kept, span);
         decided
+    }
+
+    /// Find a projection operand held in fresh owned storage. A dictionary's evaluated key can live in a temporary
+    /// even when the dictionary itself was initialized long before this condition.
+    fn condition_uses_projected_temporary(&self, place: &bir::Place, first: usize) -> bool {
+        let uses_temporary = |operand: &bir::Operand| {
+            let bir::Operand::Place(read) = operand else {
+                return false;
+            };
+            read.place.local_id().is_some_and(|local| {
+                local.index() >= first
+                    && !self.locals[local.index()]
+                        .ty
+                        .abi_v0_facts()
+                        .ownership
+                        .is_trivially_copy()
+            }) || self.condition_uses_projected_temporary(&read.place, first)
+        };
+        place.projection.iter().any(|step| match step {
+            bir::PlaceElem::Index(index) => uses_temporary(index),
+            bir::PlaceElem::Slice { start, end, step } => [start, end, step]
+                .into_iter()
+                .filter_map(Option::as_deref)
+                .any(uses_temporary),
+            _ => false,
+        })
     }
 
     /// Lower one `if`/`elif`/`else` branch body into its own scoped [`bir::Block`]: allocate a child scope, lower

@@ -161,6 +161,8 @@ pub fn newtype_export_from_api(newtype: &ApiNewtype) -> NewtypeExport {
         traits: newtype.traits.clone(),
         trait_adoptions: newtype.trait_adoptions.clone(),
         derives: newtype.derives.clone(),
+        rust_builtin_derives: newtype.rust_builtin_derives.clone(),
+        derive_list_complete: newtype.derive_list_complete,
         is_rusttype: newtype.is_rusttype,
         underlying: newtype.underlying.clone(),
         checked_constructor: newtype.checked_constructor.clone(),

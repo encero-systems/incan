@@ -13,30 +13,50 @@ use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind};
 
 impl TypeChecker {
     /// Retain an independent binder scope only for an already selected source function with unbounded parameters.
-    /// The ordinary checker owns arity and argument acceptance; this record supplies no new overload or bound proof.
+    /// The ordinary checker owns arity and argument acceptance. A decorator factory already has its own inference
+    /// context from the decorated function, so it has no lexical result group. Preserve binders already fixed by
+    /// checked arguments or the result destination before the caller's generic frame leaves scope.
     pub(in crate::typechecker) fn retain_open_source_call(
         &mut self,
         info: &FunctionInfo,
         names: &[String],
         bindings: &HashMap<String, ResolvedType>,
+        checked_bindings: &HashMap<String, ResolvedType>,
         span: Span,
         identity: Option<&CanonicalSymbolId>,
     ) {
+        let Some(identity) = identity.filter(|identity| identity.kind == SemanticSourceTargetKind::Function) else {
+            return;
+        };
         if info.is_async
+            || self.body_ir_decorator_factory_span == Some(span)
             || names.len() != info.type_params.len()
             || info.type_param_bound_details.values().any(|bounds| !bounds.is_empty())
-            || identity.is_none_or(|identity| identity.kind != SemanticSourceTargetKind::Function)
             || self.type_info.expressions.body_ir_open_values.contains_key(&span)
         {
             return;
         }
         let result = normalized(&info.return_type, names, self);
+        let checked_parameters = names
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, name)| {
+                checked_bindings
+                    .get(name)
+                    .into_iter()
+                    .chain(bindings.get(name))
+                    .any(|ty| self.factory_type_is_bound(ty))
+                    .then_some(slot)
+            })
+            .collect();
         let group = self.type_info.expressions.body_ir_open_calls.len();
         self.type_info.expressions.body_ir_open_calls.push(BodyIrOpenCall {
             span,
+            target: identity.clone(),
             parameters: names.to_vec(),
             result: result.clone(),
             bindings: bindings.clone(),
+            checked_parameters,
             invalidated: false,
             settled: false,
         });
@@ -198,9 +218,32 @@ impl TypeChecker {
         for group in 0..self.type_info.expressions.body_ir_open_calls.len() {
             if !self.type_info.expressions.body_ir_open_calls[group].settled {
                 self.publish_open_value_group(group);
+                self.refuse_unsettled_open_value(group);
                 self.type_info.expressions.body_ir_open_calls[group].settled = true;
             }
         }
+    }
+
+    /// Report the first binder the existing lexical destinations and uses could not fix at the originating call.
+    fn refuse_unsettled_open_value(&mut self, group: usize) {
+        let call = &self.type_info.expressions.body_ir_open_calls[group];
+        if call.invalidated {
+            return;
+        }
+        let Some(parameter) = call.parameters.iter().enumerate().find_map(|(slot, name)| {
+            (!call.checked_parameters.contains(&slot) && call.bindings.get(name).is_none_or(|ty| !concrete(ty)))
+                .then_some(name)
+        }) else {
+            return;
+        };
+        let name = &call.target.declaration_name;
+        let mut hint = format!("Write the type argument, as in `{name}[...](...)`");
+        if !concrete(&substitute_resolved_type(&call.result, &call.bindings)) {
+            hint.push_str(", or bind the result to an annotated name");
+        }
+        let error = errors::type_param_not_determined(name, parameter, "argument", call.span).with_hint(hint);
+        let error = self.with_declared_type_param(error, Some(&call.target), parameter);
+        self.errors.push(error);
     }
 
     /// Apply the shared checker unifier to one group's holes, refusing contradictory concrete constraints.

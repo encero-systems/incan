@@ -4,6 +4,10 @@ use super::{
     AssignmentStmt, BindingKind, CollectionTypeId, DeriveId, DeriveSupport, Expr, ResolvedType, Span, Spanned, Symbol,
     SymbolKind, Type, TypeChecker, VariableInfo, collection_type_id, errors, module_qualified_nominal_name,
 };
+use incan_lang::lang::types::ownership::OwnershipMode;
+use incan_syntax::diagnostics::CompileError;
+
+use crate::diagnostics::lints;
 
 impl TypeChecker {
     /// Validate an assignment statement, then remember a local bound directly to a module static (see
@@ -129,6 +133,12 @@ impl TypeChecker {
 
         // A local borrow takes a reference to the place rather than copying it, so it is not a place copy.
         let local_borrow = matches!(annotated_ty, Some(ResolvedType::Ref(_) | ResolvedType::RefMut(_)));
+        self.check_local_element_borrow(
+            &assign.value,
+            annotated_ty.as_ref(),
+            explicit_mode.as_ref().map(|mode| mode.mode),
+            &value_ty,
+        );
         let inferred_field = (explicit_mode.is_none()
             && !local_borrow
             && new_local
@@ -144,8 +154,8 @@ impl TypeChecker {
             ))
         .then(|| self.current_mut_parameter_field(&assign.value))
         .flatten();
-        let warning_slot = self.warnings.len();
-        if explicit_mode.is_none() && !local_borrow {
+        let warning_slot = self.place_binding_warnings.as_ref().map(Vec::len);
+        if new_local && explicit_mode.is_none() && !local_borrow {
             self.warn_place_binding_migration(assign);
         }
 
@@ -167,12 +177,58 @@ impl TypeChecker {
         self.declare_assignment_binding(assign, ty.clone(), is_mutable, introduces_binding, span);
         self.retain_qualified_assignment_storage(assign, span);
         self.record_explicit_local_mode(assign, explicit_mode, is_mutable);
-        if let Some(parameter) = inferred_field {
+        if let Some(parameter) = inferred_field
+            && let Some(warning_slot) = warning_slot
+        {
             self.stage_inferred_parameter_field(assign, span, warning_slot, parameter);
         }
         if local_borrow_of_value {
             self.record_native_local_borrow(assign, ty, is_mutable);
         }
+    }
+
+    /// An element loan must reach existing storage of its referent type without a value conversion.
+    fn check_local_element_borrow(
+        &mut self,
+        initializer: &Spanned<Expr>,
+        annotation: Option<&ResolvedType>,
+        access: Option<OwnershipMode>,
+        value: &ResolvedType,
+    ) {
+        let referent = match annotation {
+            Some(ResolvedType::Ref(ty) | ResolvedType::RefMut(ty)) => ty.as_ref(),
+            Some(ty) if matches!(access, Some(OwnershipMode::Borrowed | OwnershipMode::BorrowedMut)) => ty,
+            _ => return,
+        };
+        let problem = match self.type_info.local_element_borrow(initializer) {
+            None => return,
+            Some(Err(span)) => (
+                "This expression produces a value. A local element borrow needs a stored place".into(),
+                span,
+            ),
+            Some(Ok(())) => {
+                let stored = match value {
+                    ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) if value != referent => inner.as_ref(),
+                    _ => value,
+                };
+                if self.nested_types_compatible(stored, referent) && self.nested_types_compatible(referent, stored) {
+                    return;
+                }
+                (
+                    format!(
+                        "A local element borrow needs a stored place of type '{}', but this element has type '{}'",
+                        self.diagnostic_type(referent),
+                        self.diagnostic_type(stored)
+                    ),
+                    initializer.span,
+                )
+            }
+        };
+        self.errors.push(
+            CompileError::type_error(problem.0, problem.1)
+                .with_stable_code("INCAN-T0123")
+                .with_hint("Bind the computed value to a local first, then borrow from it. To borrow the element in place, use its stored type"),
+        );
     }
 
     /// Check an assignment to an existing binding, returning whether it was handled.
@@ -199,31 +255,14 @@ impl TypeChecker {
             .then(|| self.lookup_variable_info_in_scope_chain(&assign.name))
             .flatten()
         {
-            let is_mutable = var_info.is_mutable;
-            let var_ty = var_info.ty.clone();
-            // RFC 164: assigning a value to an exclusive borrow writes through it, as for `BorrowedMut[T]`; only a
-            // reference value rebinds the name.
-            let through = written_through_referent(&var_ty, value_ty);
-
-            if !is_mutable {
-                self.errors
-                    .push(errors::mutation_without_mut(&assign.name, target_span));
-            } else if through.is_none() {
-                self.note_caller_visible_mut_param_assignment(&assign.name, target_span);
-            }
-            self.note_local_reassignment(&assign.name);
-            let value_view = crate::typechecker::helpers::borrowed_value_type(value_ty.clone());
-            let compatible = match through {
-                Some(referent) => self.types_compatible(&value_view, referent),
-                None => self.types_compatible(value_ty, &var_ty),
-            };
-            if !compatible {
-                let error = self.reassignment_mismatch(&assign.name, &var_ty, value_ty, assign.value.span);
-                self.errors.push(error);
-            }
-            self.consumed_iterator_bindings.remove(&assign.name);
-            self.transferred_c_resource_bindings.remove(&assign.name);
-            self.mark_open_rust_generic_binding_read(&assign.name, assign.name_span);
+            self.check_local_reassignment(
+                &assign.name,
+                var_info.is_mutable,
+                &var_info.ty.clone(),
+                value_ty,
+                target_span,
+                assign.value.span,
+            );
             return true;
         }
 
@@ -493,7 +532,7 @@ impl TypeChecker {
             scope: 0,
         };
         if introduces_binding {
-            self.symbols.define_explicit_shadow(symbol);
+            self.declare_explicit_local(symbol);
         } else {
             self.symbols.define(symbol);
         }
@@ -512,6 +551,16 @@ impl TypeChecker {
         }
         self.consumed_iterator_bindings.remove(&assign.name);
         self.transferred_c_resource_bindings.remove(&assign.name);
+    }
+
+    /// Introduce the new identity after the initializer has resolved, warning about an accessible declaration
+    /// in this callable. A refinement retains the original declaration identity and source span.
+    fn declare_explicit_local(&mut self, symbol: Symbol) {
+        if let Some(previous) = self.symbols.explicit_local_shadow(&symbol.name) {
+            self.warnings
+                .push(lints::local_binding_shadowed(&symbol.name, symbol.span, previous));
+        }
+        self.symbols.define_explicit_shadow(symbol);
     }
 
     /// Require retained ownership evidence for a foreign tuple field bound by value. Explicit references keep
@@ -604,21 +653,14 @@ impl TypeChecker {
                 return;
             }
             if let Some(var_info) = self.lookup_variable_info_in_scope_chain(name) {
-                let is_mutable = var_info.is_mutable;
-                let declared_ty = var_info.ty.clone();
-                if !is_mutable {
-                    self.errors.push(errors::mutation_without_mut(name, target_span));
-                } else {
-                    self.note_caller_visible_mut_param_assignment(name, target_span);
-                }
-                self.note_local_reassignment(name);
-                if !self.types_compatible(&value_ty, &declared_ty) {
-                    let error = self.reassignment_mismatch(name, &declared_ty, &value_ty, value_span);
-                    self.errors.push(error);
-                }
-                self.consumed_iterator_bindings.remove(name);
-                self.transferred_c_resource_bindings.remove(name);
-                self.mark_open_rust_generic_binding_read(name, target_span);
+                self.check_local_reassignment(
+                    name,
+                    var_info.is_mutable,
+                    &var_info.ty.clone(),
+                    &value_ty,
+                    target_span,
+                    value_span,
+                );
                 return;
             }
             if let Some(static_info) = self.lookup_static_info(name) {
@@ -652,7 +694,7 @@ impl TypeChecker {
             scope: 0,
         };
         if Self::binding_introduces_name(binding) {
-            self.symbols.define_explicit_shadow(symbol);
+            self.declare_explicit_local(symbol);
         } else {
             self.symbols.define(symbol);
         }
@@ -663,6 +705,40 @@ impl TypeChecker {
         }
         self.consumed_iterator_bindings.remove(name);
         self.transferred_c_resource_bindings.remove(name);
+    }
+
+    /// Apply the checked binding's mutability, assignment conversion and value-use effects to one name target.
+    /// A value written through an exclusive reference is checked against its referent.
+    fn check_local_reassignment(
+        &mut self,
+        name: &str,
+        is_mutable: bool,
+        declared: &ResolvedType,
+        value: &ResolvedType,
+        target_span: Span,
+        value_span: Span,
+    ) {
+        let through = written_through_referent(declared, value);
+        if !is_mutable {
+            self.errors.push(errors::mutation_without_mut(name, target_span));
+        } else if through.is_none() {
+            self.note_caller_visible_mut_param_assignment(name, target_span);
+        }
+        self.note_local_reassignment(name);
+        let compatible = match through {
+            Some(referent) => {
+                let value_view = crate::typechecker::helpers::borrowed_value_type(value.clone());
+                self.types_compatible(&value_view, referent)
+            }
+            None => self.types_compatible(value, declared),
+        };
+        if !compatible {
+            let error = self.reassignment_mismatch(name, declared, value, value_span);
+            self.errors.push(error);
+        }
+        self.consumed_iterator_bindings.remove(name);
+        self.transferred_c_resource_bindings.remove(name);
+        self.mark_open_rust_generic_binding_read(name, target_span);
     }
 
     /// The refusal of a reassignment whose value does not fit the binding. RFC 164: a `mut` binding of a borrowed

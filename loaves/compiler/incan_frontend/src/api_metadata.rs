@@ -336,6 +336,12 @@ pub struct ApiNewtype {
     /// Source-level `@derive(...)` names declared by this newtype.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub derives: Vec<String>,
+    /// Builtin derives selected by the declaring module's Rust derive checker.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rust_builtin_derives: Vec<String>,
+    /// Whether the checked declaration can prove the absence of an unlisted derive.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub derive_list_complete: bool,
     pub is_rusttype: bool,
     pub underlying: TypeRef,
     #[serde(default, skip_serializing_if = "Option::is_none")]

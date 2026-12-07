@@ -81,7 +81,7 @@ impl TypeChecker {
                 }
                 ComprehensionClause::If(condition) => {
                     let cond_ty = self.check_expr(condition);
-                    self.validate_truthiness_condition(&cond_ty, condition.span);
+                    self.validate_truthiness_condition(&cond_ty, condition);
                 }
             }
         }

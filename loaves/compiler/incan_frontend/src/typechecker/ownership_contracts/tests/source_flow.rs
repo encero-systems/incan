@@ -2,6 +2,55 @@
 
 use super::{InputFlow, ResolvedType, TypeChecker, checked, flow, source, source_graph};
 
+/// Authored equality retains its declared exclusive slot instead of receiving standard Eq's shared read.
+#[test]
+fn selected_equality_retains_authored_operand_access() -> Result<(), Box<dyn std::error::Error>> {
+    let checker = checked(
+        r#"class Label:
+    pub name: str
+
+    def __eq__(self, mut other: BorrowedMut[str]) -> Owned[bool]:
+        other = "changed"
+        return true
+
+def same(label: Borrowed[Label], mut text: BorrowedMut[str], proof: Owned[int] = 0) -> bool:
+    return label == text
+"#,
+    )?;
+    for (span, operator) in &checker.type_info.calls.resolved_operator_calls {
+        assert!(
+            checker.type_info.selected_equality_input_call(*span).is_some(),
+            "operator {operator:?} at {span:?}: type {:?}, identity {:?}, input {:?}, errors {:?}",
+            checker.type_info.expr_type(*span),
+            checker.type_info.resolved_identity(*span),
+            checker.type_info.protocols.explicit_input_calls.get(span),
+            checker.errors,
+        );
+    }
+    assert!(checker.errors.is_empty(), "{:?}", checker.errors);
+    let graph = checker
+        .type_info
+        .protocols
+        .explicit_input_flow
+        .iter()
+        .find_map(|(owner, proof)| match proof {
+            InputFlow::Checked { graph, .. } if owner.declaration_name == "same" => Some(graph),
+            _ => None,
+        })
+        .ok_or("missing checked equality body")?;
+    let invocation = graph
+        .invocations
+        .values()
+        .next()
+        .ok_or("missing selected equality invocation")?;
+    let [argument] = invocation.arguments.as_slice() else {
+        return Err("equality must have one written operand".into());
+    };
+    assert_eq!(argument.slot, 0);
+    assert_eq!(argument.access, incan_semantics_core::IncanInputAccess::Exclusive);
+    Ok(())
+}
+
 /// Immutable module constants are values outside a callable's storage graph. Mutable module static storage and
 /// every other unsupported root keep the existing exact refusal instead of acquiring synthetic local permissions.
 #[test]
@@ -147,10 +196,10 @@ fn explicit_input_variant_payload_accepts_only_fresh_closed_calls() -> Result<()
     Ok(())
 }
 
-/// A builtin list slice with a closed borrow-free result reads its checked base and bounds. A user-selected slice
-/// operator continues through the selected-call refusal rather than borrowing builtin list semantics.
+/// A builtin slice with a borrow-free result reads its checked base and bounds. A user-selected slice operator
+/// continues through the selected-call refusal.
 #[test]
-fn explicit_input_list_slice_requires_builtin_borrow_free_facts() -> Result<(), Box<dyn std::error::Error>> {
+fn explicit_input_slice_requires_builtin_borrow_free_facts() -> Result<(), Box<dyn std::error::Error>> {
     let accepted = checked(
         "def inspect(rows: Borrowed[list[list[str]]], proof: Owned[int] = 0) -> int:\n    return len(rows[1:])\n",
     )?;
@@ -162,6 +211,28 @@ fn explicit_input_list_slice_requires_builtin_borrow_free_facts() -> Result<(), 
             .explicit_input_flow
             .iter()
             .any(|(owner, flow)| { owner.declaration_name == "inspect" && matches!(flow, InputFlow::Checked { .. }) })
+    );
+
+    let plain = checked("def tail(text: Borrowed[str]) -> str:\n    return text[1:]\n")?;
+    assert!(plain.errors.is_empty(), "{:?}", plain.errors);
+    let graph = source_graph(
+        "def tail(text: Borrowed[str], start: int, end: int, step: int) -> Owned[str]:\n    return text[start:end:step]\n",
+    )?
+    .map_err(|error| error.reason)?;
+    let accesses: Vec<_> = graph
+        .nodes
+        .iter()
+        .filter_map(|node| match &node.event {
+            flow::Event::Access { place, access, .. } => match &place.root {
+                flow::Root::Binding(identity) => Some((identity.declaration_name.as_str(), *access)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        accesses,
+        ["text", "start", "end", "step"].map(|name| (name, flow::Access::Read))
     );
 
     let refused = checked(
@@ -467,10 +538,10 @@ fn explicit_input_try_call_requires_closed_carrier_dependency_facts() -> Result<
     Ok(())
 }
 
-/// Resource-observer fixtures must reach cleanup through represented call boundaries. An ordinary helper
-/// retains its selected header but still needs non-Copy argument or nominal returned-dependency facts.
+/// Resource-observer fixtures reach cleanup through checked calls. An independent nominal result can flow into a
+/// conditional transfer whether the producing helper takes an ordinary or an explicit owned argument.
 #[test]
-fn resource_probe_wrappers_retain_exact_source_boundary_refusals() -> Result<(), Box<dyn std::error::Error>> {
+fn resource_probe_wrappers_retain_independent_call_boundaries() -> Result<(), Box<dyn std::error::Error>> {
     // A source-free label stays available after the conditional transfer of a different value.
     let literal = checked(
         "def observe(label: str) -> None:\n    print(label)\ndef consume(value: Owned[str]) -> None:\n    pass\ndef main(flag: bool) -> None:\n    value = \"initial\"\n    if flag:\n        consume(value)\n    observe(\"join\")\n",
@@ -484,19 +555,12 @@ fn resource_probe_wrappers_retain_exact_source_boundary_refusals() -> Result<(),
             .iter()
             .any(|(owner, state)| { owner.declaration_name == "main" && matches!(state, InputFlow::Checked { .. }) })
     );
-    for (source, call, reason) in [
-        (
-            "class Holder:\n    pub value: int\ndef make(value: int) -> Holder:\n    return Holder(value=value)\ndef consume(value: Owned[Holder]) -> None:\n    pass\ndef main(flag: bool) -> None:\n    value = make(1)\n    if flag:\n        consume(value)\n",
-            "make(1)",
-            "call result needs retained dependency facts",
-        ),
-        (
-            "class Holder:\n    pub value: int\ndef make(value: Owned[int]) -> Holder:\n    return Holder(value=value)\ndef consume(value: Owned[Holder]) -> None:\n    pass\ndef main(flag: bool) -> None:\n    value = make(1)\n    if flag:\n        consume(value)\n",
-            "make(1)",
-            "call result needs retained dependency facts",
-        ),
+    for source in [
+        "class Holder:\n    pub value: int\ndef make(value: int) -> Holder:\n    return Holder(value=value)\ndef consume(value: Owned[Holder]) -> None:\n    pass\ndef main(flag: bool) -> None:\n    value = make(1)\n    if flag:\n        consume(value)\n",
+        "class Holder:\n    pub value: int\ndef make(value: Owned[int]) -> Holder:\n    return Holder(value=value)\ndef consume(value: Owned[Holder]) -> None:\n    pass\ndef main(flag: bool) -> None:\n    value = make(1)\n    if flag:\n        consume(value)\n",
     ] {
         let checker = checked(source)?;
+        assert!(checker.errors.is_empty(), "{:?}", checker.errors);
         let state = checker
             .type_info
             .protocols
@@ -505,17 +569,17 @@ fn resource_probe_wrappers_retain_exact_source_boundary_refusals() -> Result<(),
             .find(|(owner, _)| owner.declaration_name == "main")
             .map(|(_, state)| state)
             .ok_or("missing caller source flow")?;
-        let InputFlow::Unavailable(unavailable) = state else {
-            return Err(format!("expected exact unavailable boundary: {state:?}").into());
+        let InputFlow::Checked { graph, .. } = state else {
+            return Err(format!("missing checked resource probe boundary: {state:?}").into());
         };
-        assert_eq!(unavailable.reason, reason);
-        assert_eq!(source.get(unavailable.span.start..unavailable.span.end), Some(call));
         assert!(
-            checker
-                .errors
+            graph
+                .invocations
                 .iter()
-                .any(|error| error.stable_code() == Some("INCAN-T0123"))
+                .any(|(span, call)| call.callee.declaration_name == "make"
+                    && source.get(span.start..span.end) == Some("make(1)"))
         );
+        assert!(graph.loans.is_empty());
     }
     Ok(())
 }

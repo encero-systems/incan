@@ -229,6 +229,21 @@ impl SymbolTable {
         None
     }
 
+    /// The original declaration hidden by an explicit local in this callable. Use the retained identity's scope
+    /// and span so a flow-sensitive refinement cannot turn an outer binding into a declaration in this callable.
+    pub(crate) fn explicit_local_shadow(&self, name: &str) -> Option<Span> {
+        let identity = self.identity_of(self.lookup(name)?)?;
+        let defining = identity.scope_discriminant?.0;
+        if !matches!(
+            identity.kind,
+            SemanticSourceTargetKind::Local | SemanticSourceTargetKind::Parameter
+        ) || self.read_crosses_callable_scope(defining)
+        {
+            return None;
+        }
+        Some(identity.declaration_span)
+    }
+
     /// Query the accepted module type binding of a resolved nominal type, independently of local value shadowing.
     ///
     /// Nominal declarations are module declarations, not statement-local declarations. A checked ResolvedType

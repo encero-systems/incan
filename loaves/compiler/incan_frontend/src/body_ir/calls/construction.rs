@@ -190,6 +190,19 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         span: ast::Span,
         type_args: &[ast::Spanned<ast::Type>],
     ) -> Result<Vec<IncanType>, String> {
+        self.executable_type_arguments(span, type_args, false)
+    }
+
+    /// Read the checker's executable instantiation in the selected call's argument order.
+    pub(super) fn executable_type_arguments(
+        &self,
+        span: ast::Span,
+        type_args: &[ast::Spanned<ast::Type>],
+        associated: bool,
+    ) -> Result<Vec<IncanType>, String> {
+        if associated && self.type_info.calls.call_site_monomorph_type_args.contains_key(&span) {
+            return Ok(self.checked_factory_method_type_arguments(span));
+        }
         if let Some(application) = self.type_info.declarations.body_ir_decorator_applications.get(&span)
             && !application.factory_type_args.is_empty()
         {
@@ -212,13 +225,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         {
             return Ok(Vec::new());
         }
-        let Some(resolved) = self
-            .type_info
-            .calls
-            .body_ir_call_type_arguments
-            .get(&span)
-            .or_else(|| self.type_info.calls.call_site_monomorph_type_args.get(&span))
-        else {
+        let Some(resolved) = self.type_info.calls.executable_type_arguments(span, associated) else {
             if type_args.is_empty() {
                 return Ok(Vec::new());
             }

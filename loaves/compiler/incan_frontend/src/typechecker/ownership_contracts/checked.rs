@@ -56,6 +56,7 @@ impl TypeChecker {
                 callee,
                 parameters: Vec::new(),
                 receiver: Some(Receiver::Immutable),
+                generic_result_source: None,
             },
         );
     }
@@ -98,6 +99,7 @@ impl TypeChecker {
                 callee,
                 parameters,
                 receiver: Some(Receiver::Immutable),
+                generic_result_source: None,
             },
         );
     }
@@ -110,10 +112,11 @@ impl TypeChecker {
         identity: Option<&CanonicalSymbolId>,
         parameters: &[CallableParam],
         receiver: Option<Receiver>,
+        generic_result_source: Option<SourceSlot>,
         span: Span,
     ) {
         self.type_info.record_call_site_callable_params_exact(span, parameters);
-        if let Some(call) = self.explicit_input_call_fact(identity, parameters, receiver, span) {
+        if let Some(call) = self.explicit_input_call_fact(identity, parameters, receiver, generic_result_source, span) {
             self.type_info.protocols.explicit_input_calls.insert(span, call);
         }
     }
@@ -126,6 +129,7 @@ impl TypeChecker {
         identity: Option<&CanonicalSymbolId>,
         receiver: Option<Receiver>,
         declared: &[CallableParam],
+        generic_result_source: Option<SourceSlot>,
         span: Span,
     ) {
         let parameters = self
@@ -134,7 +138,7 @@ impl TypeChecker {
             .unwrap_or(declared)
             .to_vec();
         self.type_info.record_call_site_callable_params_exact(span, &parameters);
-        let call = self.explicit_input_call_fact(identity, &parameters, receiver, span);
+        let call = self.explicit_input_call_fact(identity, &parameters, receiver, generic_result_source, span);
         if let Some(call) = call {
             self.type_info.protocols.explicit_input_calls.insert(span, call);
         }
@@ -173,6 +177,7 @@ impl TypeChecker {
                 callee,
                 parameters: parameters.to_vec(),
                 receiver: None,
+                generic_result_source: None,
             },
         );
     }
@@ -185,6 +190,7 @@ impl TypeChecker {
         identity: Option<&CanonicalSymbolId>,
         parameters: &[CallableParam],
         receiver: Option<Receiver>,
+        generic_result_source: Option<SourceSlot>,
         site: Span,
     ) -> Option<super::InputCall> {
         let callee = identity?;
@@ -210,9 +216,60 @@ impl TypeChecker {
             callee: callee.clone(),
             parameters: parameters.to_vec(),
             receiver,
+            generic_result_source: generic_result_source.filter(|_| {
+                self.type_info
+                    .declarations
+                    .ownership_contracts
+                    .get(callee)
+                    .is_none_or(|contract| contract.result_source.is_none())
+            }),
         };
         self.type_info.selected_input_contract(&call).ok()?;
         Some(call)
+    }
+
+    /// Select a source from the callee's open signature, using only the already checked type substitution.
+    /// Equal concrete argument types never identify a source. The same declared binder must occur in the result
+    /// and in exactly one input, with every borrowed result binder supplied by that input.
+    pub(in crate::typechecker) fn generic_result_source(
+        &self,
+        result: &ResolvedType,
+        parameters: &[CallableParam],
+        receiver_binders: &[String],
+        bindings: &HashMap<String, ResolvedType>,
+    ) -> Option<SourceSlot> {
+        let borrowed: Vec<_> = bindings
+            .iter()
+            .filter(|(_, argument)| self.type_holds_borrow(argument))
+            .map(|(binder, _)| binder.clone())
+            .collect();
+        if borrowed.is_empty() || self.type_holds_borrow(result) {
+            return None;
+        }
+        let mut returned = Vec::new();
+        Self::collect_named_type_params(result, &borrowed, &mut returned);
+        if returned.is_empty() {
+            return None;
+        }
+        let mut source = None;
+        if returned.iter().any(|binder| receiver_binders.contains(binder)) {
+            if !returned.iter().all(|binder| receiver_binders.contains(binder)) {
+                return None;
+            }
+            source = Some(SourceSlot::Receiver);
+        }
+        for (slot, parameter) in parameters.iter().enumerate() {
+            let mut input = Vec::new();
+            Self::collect_named_type_params(&parameter.ty, &returned, &mut input);
+            if input.is_empty() {
+                continue;
+            }
+            if source.is_some() || input.len() != returned.len() {
+                return None;
+            }
+            source = Some(SourceSlot::Parameter(slot));
+        }
+        source
     }
 
     /// Project only the direct input modes owned by the selected declaration into call-local value types.

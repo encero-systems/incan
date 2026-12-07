@@ -1,7 +1,7 @@
 //! Explicit local declarations project checked loans to existing storage and owned initializers to new owners.
 
 use incan_lang::lang::types::ownership::OwnershipMode;
-use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanInputAccess};
+use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanInputAccess, IncanType};
 
 use super::{BodyBuilder, ast, bir, hir_span};
 use crate::typechecker::CheckedInputSource;
@@ -18,6 +18,35 @@ pub(super) struct LocalInputAlias {
 }
 
 impl BodyBuilder<'_, '_> {
+    /// Lower a checked subscript loan directly as a place. A value conversion can materialize the selected entry
+    /// and erase the loan before native lowering has a chance to borrow it.
+    pub(super) fn lower_local_borrow_initializer(
+        &mut self,
+        assignment: &ast::AssignmentStmt,
+        destination: &IncanType,
+        scope: bir::ScopeId,
+        out: &mut Vec<bir::Statement>,
+    ) -> bir::Operand {
+        let initializer = &assignment.value;
+        if assignment.ty.is_some()
+            && matches!(destination, IncanType::Ref(_))
+            && let Some(source) = self.type_info.local_element_borrow(initializer)
+        {
+            if source.is_err() {
+                return self.unsupported_operand(
+                    "local element borrow lacks a checked stored source".into(),
+                    scope,
+                    hir_span(initializer.span),
+                    out,
+                );
+            }
+            let place = self.lower_expr_to_place(initializer, scope, out);
+            self.consume_input_source_read(initializer, &place);
+            return bir::Operand::place(place, bir::OwnershipFact::Borrow, false);
+        }
+        self.lower_boundary_value(initializer, Some(destination), scope, out)
+    }
+
     /// Nested evaluators without this body's proof cannot reuse its source aliases, even on a reused builder.
     pub(super) fn input_alias(&self, identity: &CanonicalSymbolId) -> Option<&LocalInputAlias> {
         self.input_body.as_ref().ok()?.as_ref()?;

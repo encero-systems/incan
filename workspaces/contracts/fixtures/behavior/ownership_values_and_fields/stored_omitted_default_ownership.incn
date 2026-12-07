@@ -1,0 +1,20 @@
+# behavior: An omitted field with a declaration-owned default adds no access to the caller's place (#3531).
+# expect-stdout:
+#   1
+#   default
+# expect-stderr-once:
+#   the owner is changed while this loan is live
+
+def label() -> str:
+    return "default"
+
+model Entry:
+    count: int
+    title: str = label()
+
+def main() -> None:
+    mut entry = Entry(count=1)
+    let count = entry.count
+    entry.count = 2
+    println(count)
+    println(entry.title)

@@ -77,7 +77,9 @@ def fail[E](error: Owned[E]) -> Result[None, E]:
 
 ## Locals
 
-A local declared `Borrowed[T]` or `BorrowedMut[T]` is an alias of a checked local or stored-field place. Reads and writes use that original place; the alias does not allocate an independent value or acquire a separate drop obligation. Assigning through a writable alias writes through to its target; it does not retarget the alias. Reading a Copy referent produces a value. Reading a non-Copy referent retains the borrow and cannot transfer or return its ownership.
+A local declared `Borrowed[T]` or `BorrowedMut[T]` aliases a checked place, such as a local, a stored field, a list element, or a dictionary entry. A shared borrow can follow nested indices and fields, including through a call that returns a view with a checked source. Reads and writes use the selected place. The alias has no independent value or separate drop obligation. Assigning through a writable alias writes through to its target. Reading a Copy referent produces a value. Reading a non-Copy referent retains the borrow and cannot transfer or return its ownership.
+
+A subscript that produces a value, such as a list slice or a lookup on a dictionary returned by value, is refused as a borrow initializer with `INCAN-T0123`. A borrow of a stored element requires its stored type. An implicit value conversion, such as widening a dictionary entry from `u8` to `int`, also produces `INCAN-T0123`. Bind the computed or converted value to a local first, then borrow from it.
 
 A local `Owned[T]` initializer creates independent destination storage. A whole non-Copy source transfers and cannot be used afterward; a Copy source remains usable. A fresh initializer supplies its new value directly. Initializing from a shared non-Copy source or from a source with a conflicting live borrow is refused.
 
@@ -179,6 +181,8 @@ A returned view can itself be the source of a further view or a fluent call; eve
 ### Carried views
 
 A model or class type parameter can be instantiated with `Borrowed[T]` or `Reference[T]`. A result whose type contains that instantiation and whose `from` clause names the view source carries the source dependency through the user-defined value. A field declared as that type parameter stores shared or exclusive access according to the instantiated mode; constructing the value from the source place, an alias of it or a view of it does not copy the referent. Binding, moving, passing, returning, field access, method calls and storage inside another aggregate preserve the dependency through the carrying value's last use. A method can return another generic carrier `from self`, and that carrier also retains every source dependency already held by `self`.
+
+A generic callable can forward a type parameter from a single input or receiver into its result. When the type argument holds a borrow, the result keeps that input's source dependency through its last use. Replacing the source before that use produces `INCAN-T0126`. A forwarded type argument without a borrow adds no source dependency.
 
 For a type parameter with a trait bound, `Borrowed[T]` satisfies the bound when `T` satisfies it and every method available through the trait and its supertraits has a `self` receiver. `Reference[T]` also satisfies a bound that includes `mut self` methods. A method call through either view dispatches to the referent and retains the view's source dependency.
 
@@ -457,7 +461,9 @@ def main() -> None:
     title = "new"
 ```
 
-`INCAN-T0125` warns about recognized copies of existing locals, parameters, stored fields and list or dictionary elements in bare, `let` and `mut` declarations. An ordinary local initialized from `self.field` can still receive an independent value without this warning. Ordinary value-type annotations such as `int` do not suppress the warning. An explicit ownership annotation states its own access request and does not receive this warning. Calls, constructor results, computed properties and explicit clone results do not receive this warning. The warning does not alter runtime behavior. An explicit clone states an independent value.
+`INCAN-T0125` warns when borrowing the source of a bare, `let` or `mut` declaration would change an observable result or whether access is allowed. The diagnostic distinguishes a writable alias of a read-only place, a write that a later source read would observe, and overlapping access to storage while the loan is live. It identifies the source and the relevant operations. When the checker cannot finish the body's ownership graph, declarations retain the general migration warning and the diagnostic identifies where analysis stopped.
+
+Value-type annotations such as `int` participate in the same checks. Explicit ownership annotations state their own access contracts. Calls, constructor results, computed properties and explicit clones produce values outside this warning. An explicit clone requests an independent value.
 
 ## Related explanation
 

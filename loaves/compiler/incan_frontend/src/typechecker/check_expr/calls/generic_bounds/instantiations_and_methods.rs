@@ -525,6 +525,23 @@ impl TypeChecker {
                 method_info.identity.as_ref(),
             );
         }
+        if explicit_type_args.is_empty() && self.errors.len() == errors_before_call {
+            self.refuse_unsettled_call_type_params(
+                OpenTypeParamCall {
+                    callee: method,
+                    method: true,
+                    declaration: method_info.identity.as_ref(),
+                    type_params: &method_info.type_params,
+                    bound_details: &method_info.type_param_bound_details,
+                    params: &method_info.params,
+                    return_type: &return_type,
+                    args,
+                    bindings: &type_bindings,
+                    span: call_site_span,
+                },
+                method_info.receiver.is_none(),
+            );
+        }
         self.type_info
             .calls
             .body_ir_call_result_types

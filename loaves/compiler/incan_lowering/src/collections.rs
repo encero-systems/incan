@@ -1,5 +1,6 @@
 //! Hashed collection layouts, primitive leaves and their runtime wrappers.
 
+use incan_lang::lang::derives::DeriveId;
 use incan_lang::lang::surface::dict_methods::DictMethodId;
 use incan_mir_plan_native::{
     CalleeKind, ExternalFunction, ListLeaf, Operand, OperandKind, Place, PlanType, Projection, RvalueKind, SourceSpan,
@@ -8,6 +9,7 @@ use incan_mir_plan_native::{
 use incan_semantics_core::body_ir::{ArgumentElement, Operand as SourceOperand, OwnershipFact};
 use incan_semantics_core::{IncanPrimitiveType, IncanType, NumericTypeId};
 
+use crate::decls::has_derive;
 use crate::frame::{Builder, drop_owned, forget_owned, place_type, read_place, temporary, terminate_call, value_type};
 use crate::models::runtime_storage_marker;
 use crate::plan_indices::table_position;
@@ -158,7 +160,7 @@ pub fn collection_call(
     if parameters.len() != operands.len() {
         return Err("unsupported Body IR collection runtime arity".into());
     }
-    refuse_undisplayed_key(ty, operation)?;
+    refuse_undisplayed_key(builder, ty, operation)?;
     let mut admitted = Vec::with_capacity(operands.len());
     for (operand, parameter) in operands.into_iter().zip(&parameters) {
         match owned_runtime_operand(builder, operand, parameter, span)? {
@@ -177,8 +179,8 @@ pub fn collection_call(
 }
 
 /// Refuse a keyed dictionary lookup whose missing-key diagnostic cannot display its key.
-pub fn refuse_undisplayed_key(ty: &PlanType, operation: &str) -> Result<(), String> {
-    let kind = undisplayed_key(ty, operation);
+pub fn refuse_undisplayed_key(builder: &Builder, ty: &PlanType, operation: &str) -> Result<(), String> {
+    let kind = undisplayed_key(builder, ty, operation);
     if kind.is_empty() {
         return Ok(());
     }
@@ -231,18 +233,22 @@ pub fn owned_runtime_operand(
     Ok(None)
 }
 
-/// Name the key kind, `model` or `enum`, when a runtime dictionary operation renders its key with Display, which
-/// neither implements; otherwise nothing.
-///
-/// Legacy's keyed lookups share that bound, so such a lookup on a model- or enum-keyed dictionary does not build there
-/// either.
-fn undisplayed_key(ty: &PlanType, operation: &str) -> &'static str {
+/// Name a nominal key kind that cannot satisfy the dictionary runtime's Display bound.
+fn undisplayed_key(builder: &Builder, ty: &PlanType, operation: &str) -> &'static str {
     if !["get", "borrow_mut", "optional", "values", "default", "extend"].contains(&operation) {
         return "";
     }
-    match collection_owned(ty) {
-        PlanType::Dict(ListLeaf::Model(..), _) => "model",
-        PlanType::Dict(ListLeaf::Enum(..), _) => "enum",
+    let key = match ty {
+        PlanType::Dict(key, _) | PlanType::DictRef(key, _) | PlanType::DictMutRef(key, _) => key,
+        _ => return "",
+    };
+    match key {
+        ListLeaf::Model(index, _)
+            if !has_derive(&builder.nominals()[table_position(*index)].derives, DeriveId::Display) =>
+        {
+            "model"
+        }
+        ListLeaf::Enum(..) => "enum",
         _ => "",
     }
 }

@@ -81,6 +81,7 @@ mod mut_marker;
 mod native_call_state;
 mod native_newtype_facts;
 mod native_storage;
+mod native_thread_safety;
 pub(crate) use native_storage::native_frozen_constructor;
 mod namespace_resolution;
 pub(crate) use namespace_resolution::ResolvedNamespaceMemberKind;
@@ -89,6 +90,7 @@ mod nominal_scope;
 mod nominal_type_param_bounds;
 mod open_native_owners;
 mod ownership_contracts;
+pub use ownership_contracts::CallableInputCheck;
 mod program_check;
 mod rust_metadata;
 mod rust_signatures;
@@ -609,6 +611,8 @@ pub struct TypeChecker {
     native_local_borrows: std::collections::BTreeMap<CanonicalSymbolId, ownership_contracts::LocalMode>,
     /// Whether the ownership pass being built reports loan conflicts only; only then are native local borrows loans.
     native_borrow_pass: bool,
+    /// Pending RFC 129 diagnostics of the active body. A nested body owns a separate writer.
+    place_binding_warnings: Option<Vec<CompileError>>,
     /// While a native borrowed result's body is checked, what its returns must be reached from.
     native_result_reach: Option<borrowed_results::NativeResultReach>,
     /// Written annotations the checking pass has examined for a Rust reference spelling, by their root span.
@@ -1111,6 +1115,8 @@ struct NativeQueryState {
     /// it is never cached. Without this cache, an owner's type arguments are re-derived from their displays at every
     /// level of generic nesting, which doubles the work per level.
     native_signature_types: RefCell<HashMap<(String, String), ResolvedType>>,
+    /// Completed closed Send and Sync obligations for the selected Rust facts.
+    thread_safety: RefCell<native_thread_safety::ThreadSafetyAnswers>,
     /// Native iteration protocol calls already selected by this checker, keyed by owner, trait, method and the
     /// source type parameters in scope. Selection scans every implementation of the protocol trait.
     native_iteration_calls: RefCell<HashMap<(String, String, String, String), Option<type_info::RustCheckedCall>>>,

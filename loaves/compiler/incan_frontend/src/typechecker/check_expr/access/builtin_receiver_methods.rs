@@ -339,7 +339,7 @@ impl TypeChecker {
             CollectionTypeId::List => self.check_list_collection_method(call, arguments, arg_types),
             CollectionTypeId::Dict => self.check_dict_collection_method(call, arguments, arg_types),
             CollectionTypeId::Set => Some(match set_methods::from_str(call.method)? {
-                set_methods::SetMethodId::Add => ResolvedType::Unit,
+                set_methods::SetMethodId::Add | set_methods::SetMethodId::Clear => ResolvedType::Unit,
                 set_methods::SetMethodId::Contains => ResolvedType::Bool,
             }),
             CollectionTypeId::Option if call.method == "clone" => Some(self.check_option_clone_call(call, arguments)),
@@ -452,11 +452,20 @@ impl TypeChecker {
                 list_ty(element.clone())
             }
             list_methods::ListMethodId::Pop => element,
-            list_methods::ListMethodId::Contains => ResolvedType::Bool,
+            list_methods::ListMethodId::Contains => {
+                self.refuse_operator_only_comparison(
+                    &element,
+                    incan_lang::lang::derives::DeriveId::PartialEq,
+                    call.method,
+                    call.span,
+                );
+                ResolvedType::Bool
+            }
             list_methods::ListMethodId::Swap
             | list_methods::ListMethodId::Reserve
             | list_methods::ListMethodId::ReserveExact
-            | list_methods::ListMethodId::Remove => ResolvedType::Unit,
+            | list_methods::ListMethodId::Remove
+            | list_methods::ListMethodId::Clear => ResolvedType::Unit,
             list_methods::ListMethodId::Count | list_methods::ListMethodId::Index => ResolvedType::Int,
         })
     }
@@ -492,7 +501,7 @@ impl TypeChecker {
                 self.note_dict_lookup_value(call.span, &value);
                 option_ty(value.clone())
             }
-            dict_methods::DictMethodId::Insert => ResolvedType::Unit,
+            dict_methods::DictMethodId::Insert | dict_methods::DictMethodId::Clear => ResolvedType::Unit,
             dict_methods::DictMethodId::ContainsKey => {
                 self.validate_membership_probe_call("Dict.contains_key", &key, false, call.args, arg_types);
                 ResolvedType::Bool

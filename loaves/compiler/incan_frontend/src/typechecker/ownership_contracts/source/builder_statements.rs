@@ -1,5 +1,6 @@
 //! Source graph builder assignments, compound assignments, loops and statements.
 
+use super::super::local_sources::ElementBorrowSource;
 use super::{
     Access, AssignmentStmt, BindingKind, Builder, CanonicalSymbolId, CompoundAssignmentStmt, Condition, Event, Expr,
     FieldAssignmentStmt, ForStmt, IndexAssignmentStmt, Loan, LoanId, LoanKind, LoopEdges, OwnedInitialization,
@@ -43,6 +44,21 @@ impl Builder<'_> {
             .flatten();
         if mode.is_none()
             && root.declaration_span == assignment.name_span
+            && self
+                .checker
+                .native_local_borrows
+                .get(&root)
+                .is_some_and(|mode| mode.mode == OwnershipMode::Borrowed)
+            && let Some(Ok(element)) = self.checker.type_info.element_borrow_source(&assignment.value)
+        {
+            let (incoming, source) = self.local_borrow_place(&assignment.value, incoming, Some(element))?;
+            let loan = self.call_loan(source, false, false, assignment.value.span);
+            self.root(&root, assignment.name_span)?;
+            self.retain_dependent_local(assignment, &root, vec![loan], "local element reference")?;
+            return Ok(self.event(incoming, Event::Borrow(loan), assignment.value.span));
+        }
+        if mode.is_none()
+            && root.declaration_span == assignment.name_span
             && root.kind == SemanticSourceTargetKind::Local
         {
             let (next, bound) = self.bind_unannotated_local(assignment, &root, incoming)?;
@@ -51,9 +67,15 @@ impl Builder<'_> {
                 return Ok(incoming);
             }
         }
-        let mut source = self.optional_place(&assignment.value)?;
+        let borrowed =
+            mode.is_some_and(|mode| matches!(mode.mode, OwnershipMode::Borrowed | OwnershipMode::BorrowedMut));
+        let source = if borrowed {
+            None
+        } else {
+            self.optional_place(&assignment.value)?
+        };
         if let Some(mode) = mode {
-            let (next, bound) = self.annotated_local(assignment, span, &root, mode, &mut source, incoming)?;
+            let (next, bound) = self.annotated_local(assignment, span, &root, mode, source.as_ref(), incoming)?;
             incoming = next;
             if bound {
                 return Ok(incoming);
@@ -76,6 +98,33 @@ impl Builder<'_> {
         if mode.is_some_and(|mode| mode.mode == OwnershipMode::Owned) {
             self.retain_owned_initializer(assignment, &root, source.as_ref(), &incoming)?;
         }
+        if self.place_binding_candidates.contains(&assignment.value.span) {
+            let binding = super::super::place_bindings::Binding::new(
+                &self.graph,
+                assignment,
+                root.clone(),
+                source.as_ref().map(|path| (&path.place, path.through)),
+                &incoming,
+            );
+            self.graph.place_bindings.push(binding);
+        }
+        if mode.is_some()
+            || source.is_some_and(|source| source.through.is_some() || self.constrained.contains(&source.place.root))
+        {
+            self.constrained.insert(Root::Binding(root.clone()));
+        }
+        self.write_name(root, assignment.binding, assignment.name_span, incoming)
+    }
+
+    /// Retain the checked access of a destination after its value has been evaluated. Aliases write through the
+    /// active loan, existing owners are replaced, and new owners simply enter the graph.
+    fn write_name(
+        &mut self,
+        root: CanonicalSymbolId,
+        binding: BindingKind,
+        span: Span,
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
         if let Some(path) = self.aliases.get(&root).cloned() {
             return Ok(self.event(
                 incoming,
@@ -84,17 +133,12 @@ impl Builder<'_> {
                     access: Access::Write,
                     through: path.through,
                 },
-                assignment.name_span,
+                span,
             ));
         }
         let previously_known = self.graph.permissions.contains_key(&Root::Binding(root.clone()));
-        let place = self.root(&root, assignment.name_span)?;
-        if mode.is_some()
-            || source.is_some_and(|source| source.through.is_some() || self.constrained.contains(&source.place.root))
-        {
-            self.constrained.insert(Root::Binding(root));
-        }
-        if !previously_known && !matches!(assignment.binding, BindingKind::Reassign) {
+        let place = self.root(&root, span)?;
+        if !previously_known && !matches!(binding, BindingKind::Reassign) {
             return Ok(incoming);
         }
         Ok(self.event(
@@ -104,8 +148,39 @@ impl Builder<'_> {
                 access: Access::Replace,
                 through: None,
             },
-            assignment.name_span,
+            span,
         ))
+    }
+
+    /// Evaluate an independent tuple or chained value once, then retain each name's checked write in order.
+    pub(super) fn write_multiple_names(
+        &mut self,
+        value: &Spanned<Expr>,
+        names: &[String],
+        spans: &[Span],
+        binding: BindingKind,
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        if names.len() != spans.len() {
+            return Err(Unavailable {
+                span: value.span,
+                reason: "assignment names lack target spans".into(),
+            });
+        }
+        let mut incoming = self.expression(value, incoming, true)?;
+        for (name, &span) in names.iter().zip(spans) {
+            let identity = self
+                .checker
+                .type_info
+                .resolved_write_identity(span, name)
+                .cloned()
+                .ok_or(Unavailable {
+                    span,
+                    reason: "assignment name lacks its checked identity".into(),
+                })?;
+            incoming = self.write_name(identity, binding, span, incoming)?;
+        }
+        Ok(incoming)
     }
 
     /// Check an annotated local declaration against its checked mode. A borrowed or mutably borrowed local takes a
@@ -117,7 +192,7 @@ impl Builder<'_> {
         span: Span,
         root: &CanonicalSymbolId,
         mode: &super::super::LocalMode,
-        source: &mut Option<Path>,
+        source: Option<&Path>,
         incoming: Vec<usize>,
     ) -> Result<(Vec<usize>, bool), Unavailable> {
         if root.kind != SemanticSourceTargetKind::Local || mode.owner != self.owner {
@@ -139,16 +214,21 @@ impl Builder<'_> {
             });
         }
         if mode.mode == OwnershipMode::Owned {
-            if let Some(source) = source.as_ref() {
+            if let Some(source) = source {
                 self.constrained.insert(source.place.root.clone());
             }
             return Ok((incoming, false));
         }
-        let source = source.take().ok_or(Unavailable {
-            span: assignment.value.span,
-            reason: "local borrow requires a checked owner place".into(),
-        })?;
-        let incoming = self.evaluate_place(&assignment.value, incoming)?;
+        let element = self
+            .checker
+            .type_info
+            .element_borrow_source(&assignment.value)
+            .transpose()
+            .map_err(|span| Unavailable {
+                span,
+                reason: "local element borrow requires existing storage".into(),
+            })?;
+        let (incoming, source) = self.local_borrow_place(&assignment.value, incoming, element)?;
         let loan = LoanId(self.graph.loans.len());
         self.graph.loans.push(Loan {
             source: source.place.clone(),
@@ -175,6 +255,26 @@ impl Builder<'_> {
             },
         );
         Ok((self.event(incoming, Event::Borrow(loan), assignment.value.span), true))
+    }
+
+    /// Evaluate a local borrow's exact source path, retaining the returned call's loan when it supplies the owner.
+    fn local_borrow_place(
+        &mut self,
+        source: &Spanned<Expr>,
+        incoming: Vec<usize>,
+        element: Option<ElementBorrowSource>,
+    ) -> Result<(Vec<usize>, Path), Unavailable> {
+        if matches!(element, Some(ElementBorrowSource::ReturnedView)) {
+            return self.projected_view_place(source, incoming)?.ok_or(Unavailable {
+                span: source.span,
+                reason: "local element borrow has no checked returned view".into(),
+            });
+        }
+        let place = self.optional_place(source)?.ok_or(Unavailable {
+            span: source.span,
+            reason: "local borrow requires a checked owner place".into(),
+        })?;
+        Ok((self.evaluate_place(source, incoming)?, place))
     }
 
     /// Classify how a fresh unannotated local's initializer is used: a match assignment, or a local initialized from
@@ -292,6 +392,11 @@ impl Builder<'_> {
             })?;
             self.retain_dependent_local(assignment, root, vec![loan], "owned result local")?;
             return Ok((incoming, true));
+        }
+        if let Some(slot) = self.generic_result_slot(&assignment.value) {
+            let result = self.evaluate_generic_result(&assignment.value, slot, incoming)?;
+            self.retain_dependent_local(assignment, root, result.loans, "generic result local")?;
+            return Ok((result.incoming, true));
         }
         if let Expr::List(entries) = &assignment.value.node
             && let Some((incoming, loans)) = self.dependent_list(entries, &incoming)?
@@ -511,8 +616,12 @@ impl Builder<'_> {
             })?
             .clone();
         let target = info.resolved_write_type(assignment.name_span, &assignment.name);
+        let scalar_target = match target {
+            Some(ResolvedType::RefMut(referent)) if self.aliases.contains_key(&identity) => Some(referent.as_ref()),
+            target => target,
+        };
         let scalar = matches!(
-            target,
+            scalar_target,
             Some(ResolvedType::Int | ResolvedType::Float | ResolvedType::Numeric(_) | ResolvedType::Bool)
         );
         let checked_local_list = identity.kind == SemanticSourceTargetKind::Local
@@ -773,6 +882,13 @@ impl Builder<'_> {
             Statement::Return(value) => self.return_statement(statement.span, value.as_ref(), incoming),
             Statement::Assignment(assignment) => self.assignment(assignment, statement.span, incoming),
             Statement::TupleUnpack(unpack) => self.tuple_unpack(unpack, incoming),
+            Statement::ChainedAssignment(chain) => self.write_multiple_names(
+                &chain.value,
+                &chain.targets,
+                &chain.target_spans,
+                chain.binding,
+                incoming,
+            ),
             Statement::FieldAssignment(assignment) => self.field_assignment(assignment, incoming),
             Statement::IndexAssignment(assignment) => self.index_assignment(assignment, statement.span, incoming),
             Statement::CompoundAssignment(assignment) => self.compound_assignment(assignment, statement.span, incoming),

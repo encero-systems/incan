@@ -193,6 +193,7 @@ impl TypeChecker {
             matches!(self_ty, ResolvedType::SelfType)
                 || self.signature_keeps_explicit_borrows(&method.params, &route.result, route.source),
             super::ownership_contracts::method_input_header(method),
+            Some(&self_ty),
         );
         let resolved_param_types =
             self.inherited_method_parameter_types(method, method_span, resolved_param_types, owner_params, &self_ty);
@@ -240,7 +241,7 @@ impl TypeChecker {
                 param.node.kind,
                 param.node.default.is_some(),
             ));
-            self.bind_checked_callable_parameter(param, resolved_ty, slot);
+            self.bind_checked_callable_parameter(param, resolved_ty, slot, Some(&self_ty));
         }
 
         self.type_info.declarations.method_bindings_by_span.insert(

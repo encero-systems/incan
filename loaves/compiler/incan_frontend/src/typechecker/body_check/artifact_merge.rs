@@ -122,6 +122,7 @@ pub(super) fn append_calls(target: &mut CallArtifacts, local: CallArtifacts) {
         resolved_builtin_method_calls,
         fixed_unpack_plans,
         call_site_monomorph_type_args,
+        membership_operand_checks,
         isinstance_targets,
         call_site_callable_params,
         race_arm_binding_types,
@@ -180,6 +181,7 @@ pub(super) fn append_calls(target: &mut CallArtifacts, local: CallArtifacts) {
     target
         .call_site_monomorph_type_args
         .extend(call_site_monomorph_type_args);
+    target.membership_operand_checks.extend(membership_operand_checks);
     target.isinstance_targets.extend(isinstance_targets);
     target.call_site_callable_params.extend(call_site_callable_params);
     target.race_arm_binding_types.extend(race_arm_binding_types);

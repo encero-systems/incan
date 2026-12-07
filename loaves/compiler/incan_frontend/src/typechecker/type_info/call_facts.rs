@@ -100,6 +100,8 @@ pub struct CallArtifacts {
     /// Checker and Body IR retain the same source range and expansion context. Generated calls at one original
     /// location therefore keep independent bindings without changing diagnostic coordinates.
     pub call_site_monomorph_type_args: HashMap<crate::ast::Span, Vec<ResolvedType>>,
+    /// Concrete membership operands that require the settled equality frame to prove shared access.
+    pub(in crate::typechecker) membership_operand_checks: HashMap<crate::ast::Span, Vec<ResolvedType>>,
     /// Checked target facts for compiler-owned `isinstance(value, Target)` calls, keyed by the full call span.
     ///
     /// `Target` is source syntax for a type rather than a runtime argument. Retaining the resolved type, optional
@@ -173,6 +175,21 @@ pub struct CallArtifacts {
     pub error_message_display_types: HashMap<String, ErrorMessageDisplay>,
     /// The accepting generic newtype construction's raw owner or canonical validation method.
     pub body_ir_generic_newtype_constructors: HashMap<crate::ast::Span, CanonicalSymbolId>,
+}
+
+impl CallArtifacts {
+    /// Select the arguments consumed by the executable call. An associated method's own arguments take priority
+    /// over any factory facts that may also include the receiver's parameters.
+    pub(crate) fn executable_type_arguments(&self, span: Span, associated: bool) -> Option<&[ResolvedType]> {
+        let native = self.body_ir_call_type_arguments.get(&span);
+        let monomorph = self.call_site_monomorph_type_args.get(&span);
+        if associated {
+            monomorph.or(native)
+        } else {
+            native.or(monomorph)
+        }
+        .map(Vec::as_slice)
+    }
 }
 
 /// The `message()` call one displayed `Error` adopter renders through (#1778).

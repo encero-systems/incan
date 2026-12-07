@@ -1,6 +1,6 @@
 //! Defaulted parameter slots: the representations a call slot may own or borrow.
 
-use incan_mir_plan_native::{Constant, Local, Operand, OperandKind, PlanType, SourceSpan};
+use incan_mir_plan_native::{Constant, Local, Operand, OperandKind, PlanType, RvalueKind, SourceSpan, assign};
 use incan_semantics_core::IncanInputAccess;
 use incan_semantics_core::body_ir::{
     ArgumentBinding, ArgumentElement, Body, BodyIrModule, CallableParamDefault, LoafCallable, NominalDeclaration,
@@ -9,8 +9,10 @@ use incan_semantics_core::body_ir::{
 
 use crate::call_arguments::call_argument_operand;
 use crate::collections::is_collection;
-use crate::explicit_arguments::{argument_access, parameter_accesses};
-use crate::frame::{Builder, drop_owned, literal, read_place, temporary};
+use crate::explicit_arguments::{argument_access, parameter_accesses, reference_contract};
+use crate::frame::{
+    Builder, drop_owned, forget_moved_arguments, lend_invocation_storage, literal, read_place, temporary,
+};
 use crate::layout_types::native_source_type;
 use crate::list_iteration::list_root_place;
 use crate::lists::is_list;
@@ -273,10 +275,7 @@ pub fn evaluate_default(
     owned: bool,
 ) -> Result<Operand, String> {
     let access = body.params[index].input_access;
-    if matches!(
-        access,
-        IncanInputAccess::Shared | IncanInputAccess::InferredShared | IncanInputAccess::Exclusive
-    ) {
+    if matches!(access, IncanInputAccess::Shared | IncanInputAccess::Exclusive) {
         return Err("unsupported Body IR borrowed default requires retained invocation owner".into());
     }
     let computation = match &body.params[index].default {
@@ -319,6 +318,32 @@ pub fn evaluate_default(
         }
     }
     builder.anchor = anchor;
+    if access == IncanInputAccess::InferredShared {
+        let referent = reference_contract(ty)?.0;
+        let value = call_argument_operand(
+            builder,
+            &computation.result,
+            &referent,
+            span,
+            false,
+            IncanInputAccess::Inferred,
+        )?;
+        builder.local_offset = saved;
+        forget_moved_arguments(builder, std::slice::from_ref(&value));
+        let owner = temporary(builder, referent, span);
+        builder.emit(assign(owner.clone(), RvalueKind::Use(value), span));
+        let reference = temporary(builder, ty.clone(), span);
+        builder.emit(assign(reference.clone(), RvalueKind::Borrow(owner.clone()), span));
+        let argument = read_place(reference, false, span);
+        lend_invocation_storage(builder, &owner, &argument);
+        let retained = builder.owned.clone();
+        for temporary in retained.into_iter().rev() {
+            if temporary != owner.local && !incoming.contains(&temporary) {
+                drop_owned(builder, temporary, span);
+            }
+        }
+        return Ok(argument);
+    }
     let before = builder.owned.clone();
     let result = call_argument_operand(builder, &computation.result, ty, span, owned, access)?;
     let mut result_owner = match &result.kind {

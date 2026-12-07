@@ -153,13 +153,13 @@ impl std::fmt::Debug for GraphScopeAccess {
 }
 
 impl GraphScopeAccess {
-    /// Admit the typed executable transport selected by Oven before consulting any resident record.
-    pub(super) fn requested(request: &Path) -> Result<bool, String> {
+    /// Refuse an explicit request for another executable format before consulting resident records.
+    pub(super) fn validate_format(request: &Path) -> Result<(), String> {
         const FORMAT: &[u8] = b"incan.graph.checked-executable/1";
         let path = request.join("executable-graph-format");
         let file = match std::fs::File::open(&path) {
             Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => {
                 return Err(format!(
                     "cannot open executable graph format {}: {error}",
@@ -174,7 +174,7 @@ impl GraphScopeAccess {
         if bytes != FORMAT {
             return Err("unsupported selected executable graph format".into());
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Bind the request's graph anchor lazily. A metadata-only route never opens a scope snapshot.

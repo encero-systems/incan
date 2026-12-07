@@ -26,6 +26,8 @@ The public surface is path-centric. Construct a `Path`, then call path or file-h
 
 Construction and lexical helpers do not read the filesystem.
 
+Equality and hashing use the path text exactly as written, without normalizing it or reading the filesystem.
+
 ## Existence and Metadata
 
 | API                                 | Returns                      | Description                                                          |

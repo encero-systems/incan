@@ -12,6 +12,7 @@ use super::{
 use super::{CompileError, ResolvedType};
 use crate::loaf_index::LoafIdentity;
 use crate::numeric_conversions::table_position;
+use incan_semantics_core::SemanticRegistryValue;
 
 mod member_identities;
 mod wire;
@@ -69,7 +70,7 @@ struct NamespaceCompiledType {
 
 impl CheckedNamespaceInterface {
     /// Schema of the compiler-owned checked declaration root and its identity projection.
-    pub const SCHEMA: u32 = 10;
+    pub const SCHEMA: u32 = 11;
 
     /// Capture one complete installable public namespace from an accepted editable module.
     ///
@@ -369,6 +370,7 @@ impl CheckedNamespaceInterface {
         let foreign_aliases = checked_namespace_foreign_nominal_remapping(&self.api);
         let mut symbols = HashMap::new();
         let mut reexports = HashMap::new();
+        let mut registry_consts = HashMap::new();
         let mut symbol_rows = Vec::new();
         let keys = declaration_identity_keys(&self.api.declarations);
         let mut overload_sets = self.overload_sets(&mut converter, &foreign_aliases, &keys)?;
@@ -423,6 +425,9 @@ impl CheckedNamespaceInterface {
                 members.restore(&mut kind, declaration);
             }
             converter.record_api_nominal_type_param_bounds(declaration, &identity);
+            if let Some(value) = namespace_numeric_const(declaration) {
+                registry_consts.insert(identity.clone(), Ok(value));
+            }
             symbols.insert(name.to_owned(), kind.clone());
             symbol_rows.push((
                 Symbol {
@@ -447,7 +452,7 @@ impl CheckedNamespaceInterface {
             member_symbols: Arc::clone(&symbols),
             member_type_aliases: Arc::default(),
             registry_definitions: None,
-            registry_consts: Arc::default(),
+            registry_consts: Arc::new(registry_consts),
             const_witnesses: Arc::default(),
             member_keys: Arc::new(
                 self.members
@@ -727,6 +732,19 @@ fn checked_namespace_foreign_nominal_remapping(
         remapping.insert(origin.binding_key(), carrier);
     });
     remapping
+}
+
+/// Project a provider's evaluated numeric constant into the existing structural const table.
+fn namespace_numeric_const(declaration: &crate::api_metadata::ApiDeclaration) -> Option<SemanticRegistryValue> {
+    use crate::api_metadata::{ApiDeclaration, SafeMetadataValue};
+    let ApiDeclaration::Const(item) = declaration else {
+        return None;
+    };
+    match item.value.as_ref()? {
+        SafeMetadataValue::Int(value) => crate::typechecker::ConstValue::Int(*value).registry_numeric_value(),
+        SafeMetadataValue::Float(value) => crate::typechecker::ConstValue::Float(*value).registry_numeric_value(),
+        _ => None,
+    }
 }
 
 /// Return the declaration spelling shared by the frozen API row, symbol table and stable identity map.

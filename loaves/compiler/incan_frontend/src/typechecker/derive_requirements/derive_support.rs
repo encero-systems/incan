@@ -6,6 +6,8 @@ use super::{
     collection_type_id, derives, is_relation_derive, magic_methods, needs_total_comparison, numerics,
     payload_defaults_equality, surface_types,
 };
+use crate::typechecker::derive_contract::standard_comparison_signature;
+use incan_lang::lang::magic_methods::ComparisonDunderId;
 
 impl TypeChecker {
     // ========================================================================
@@ -147,13 +149,18 @@ impl TypeChecker {
         }
     }
 
-    /// Admit native Clone and Copy only from a complete metadata record's unconditional implementation. Conditional
-    /// templates and absent facts remain unknown; a type name or the presence of a similarly named method is never
-    /// proof.
+    /// Admit native Clone and Copy from a complete unconditional record or a solved fixed-array impl template.
+    /// A similarly named method is no evidence for a trait.
     pub(super) fn native_derive_support(&self, ty: &ResolvedType, derive: DeriveId) -> DeriveSupport {
         let paths = derives::rust_ownership_trait_paths(derive);
         if paths.is_empty() {
             return DeriveSupport::Unknown;
+        }
+        if paths
+            .iter()
+            .any(|path| self.native_array_trait_evidence(ty, path) == Some(true))
+        {
+            return DeriveSupport::Supported;
         }
         let Some((path, _, _, _)) = self.rust_identity_for_type(ty) else {
             return DeriveSupport::Unknown;
@@ -313,14 +320,14 @@ impl TypeChecker {
         let own = match info {
             TypeInfo::Model(model) => self
                 .automatic_nominal_derive(name, &model.derives, &model.traits, derive, false)
-                .map(|derived| derived || Self::dunder_provides(&model.methods, derive)),
+                .map(|derived| derived || Self::dunder_provides(name, &model.type_params, &model.methods, derive)),
             TypeInfo::Class(class) => {
                 let opaque_debug = self.class_omits_automatic_debug(name, class);
                 self.automatic_nominal_derive(name, &class.derives, &class.traits, derive, opaque_debug)
-                    .map(|derived| derived || Self::dunder_provides(&class.methods, derive))
+                    .map(|derived| derived || Self::dunder_provides(name, &class.type_params, &class.methods, derive))
             }
             TypeInfo::Enum(en) => {
-                if Self::enum_supports_equality(en, derive) {
+                if Self::enum_supports_equality(name, en, derive) {
                     Some(true)
                 } else {
                     self.automatic_nominal_derive(name, &en.derives, &en.traits, derive, false)
@@ -329,12 +336,13 @@ impl TypeChecker {
             TypeInfo::Newtype(newtype) if newtype.is_rusttype => None,
             TypeInfo::Newtype(newtype) => self
                 .newtype_derive(name, newtype, derive, visiting)
-                .map(|derived| derived || Self::dunder_provides(&newtype.methods, derive)),
+                .map(|derived| derived || Self::dunder_provides(name, &newtype.type_params, &newtype.methods, derive)),
             TypeInfo::Builtin | TypeInfo::TypeAlias => None,
         };
         match own {
             Some(true) => self.all_derive_support(args, derive, assumed, visiting),
             Some(false) => DeriveSupport::Missing(ty.clone()),
+            None if self.operator_only_comparison(ty, derive).is_some() => DeriveSupport::Missing(ty.clone()),
             None => DeriveSupport::Unknown,
         }
     }
@@ -369,24 +377,44 @@ impl TypeChecker {
         }
     }
 
-    /// Whether a type's own dunder gives it `derive` in the generated program: `__eq__` is emitted as its
-    /// `PartialEq` implementation.
-    pub(super) fn dunder_provides(methods: &HashMap<String, MethodInfo>, derive: DeriveId) -> bool {
-        derive == DeriveId::PartialEq && methods.contains_key(magic_methods::as_str(MagicMethodId::Eq))
+    /// Whether the authored equality method can supply the native `PartialEq` slot.
+    fn dunder_provides(
+        owner: &str,
+        type_params: &[String],
+        methods: &HashMap<String, MethodInfo>,
+        derive: DeriveId,
+    ) -> bool {
+        derive == DeriveId::PartialEq
+            && methods
+                .get(magic_methods::comparison_as_str(ComparisonDunderId::Eq))
+                .is_some_and(|method| {
+                    standard_comparison_signature(method, method.owner.as_deref().unwrap_or(owner), type_params)
+                })
     }
 
     /// Decide enum equality conformance from the automatic payload shapes and the authored partial equality hook.
     ///
     /// An authored hook fills the equality slot. It does not change whether the payload shape qualifies for total
     /// equality. An authored hook independently gives an enum partial equality, regardless of its payload shape.
-    fn enum_supports_equality(info: &EnumInfo, derive: DeriveId) -> bool {
-        matches!(derive, DeriveId::Eq | DeriveId::PartialEq)
-            && (Self::dunder_provides(&info.methods, derive)
-                || info
-                    .variant_fields
-                    .values()
-                    .flatten()
-                    .all(|payload| payload_defaults_equality(payload, derive)))
+    fn enum_supports_equality(owner: &str, info: &EnumInfo, derive: DeriveId) -> bool {
+        if !matches!(derive, DeriveId::Eq | DeriveId::PartialEq) {
+            return false;
+        }
+        let authored = info
+            .methods
+            .get(magic_methods::comparison_as_str(ComparisonDunderId::Eq));
+        if authored.is_some_and(|method| !standard_comparison_signature(method, owner, &info.type_params)) {
+            return false;
+        }
+        (authored.is_some() && derive == DeriveId::PartialEq) || Self::enum_payloads_support_equality(info, derive)
+    }
+
+    /// Structural enum equality requires each payload to carry the requested equality capability.
+    fn enum_payloads_support_equality(info: &EnumInfo, derive: DeriveId) -> bool {
+        info.variant_fields
+            .values()
+            .flatten()
+            .all(|payload| payload_defaults_equality(payload, derive))
     }
 
     /// Return the structural derives lowering adds to an enum automatically.
@@ -402,7 +430,7 @@ impl TypeChecker {
         automatic.extend(
             [DeriveId::PartialEq, DeriveId::Eq]
                 .into_iter()
-                .filter(|derive| Self::enum_supports_equality(info, *derive)),
+                .filter(|derive| Self::enum_payloads_support_equality(info, *derive)),
         );
         automatic
     }
@@ -428,7 +456,9 @@ impl TypeChecker {
             TypeInfo::Enum(en) => {
                 declared(&en.derives, &en.traits) || Self::enum_automatic_derives(en).contains(&derive)
             }
-            TypeInfo::Newtype(newtype) => !newtype.is_rusttype && declared(&newtype.derives, &newtype.traits),
+            TypeInfo::Newtype(newtype) => {
+                !newtype.is_rusttype && self.newtype_declared_derive(newtype, derive) == Some(true)
+            }
             TypeInfo::Builtin | TypeInfo::TypeAlias => false,
         }
     }
@@ -448,7 +478,32 @@ impl TypeChecker {
         derive: DeriveId,
     ) -> Option<bool> {
         let local = self.local_derive_facts.get(name);
-        let mut provided = derive_names
+        let native = local
+            .into_iter()
+            .flat_map(|facts| facts.rust_builtin_derives.iter().copied());
+        let complete = local.is_some_and(|facts| !facts.has_unclassified_rust_derive);
+        self.derive_from_declaration(derive_names, trait_names, native, complete, derive)
+    }
+
+    /// Resolve a newtype's derives using the evidence carried by its declaration across module and Loaf boundaries.
+    fn newtype_declared_derive(&self, info: &NewtypeInfo, derive: DeriveId) -> Option<bool> {
+        let native = info
+            .rust_builtin_derives
+            .iter()
+            .filter_map(|name| derives::from_str(name));
+        self.derive_from_declaration(&info.derives, &info.traits, native, info.derive_list_complete, derive)
+    }
+
+    /// Combine the source and native derive lists with trait adoptions and the builtin implication table.
+    fn derive_from_declaration(
+        &self,
+        derive_names: &[String],
+        trait_names: &[String],
+        native: impl Iterator<Item = DeriveId>,
+        complete: bool,
+        derive: DeriveId,
+    ) -> Option<bool> {
+        let provided = derive_names
             .iter()
             .filter_map(|spelling| self.builtin_derive_named(spelling))
             .chain(
@@ -457,21 +512,12 @@ impl TypeChecker {
                     .filter_map(|spelling| self.builtin_derive_bound(spelling))
                     .filter(|adopted| *adopted != DeriveId::Hash),
             )
-            .collect::<Vec<_>>();
-        if let Some(facts) = local {
-            provided.extend(facts.rust_builtin_derives.iter().copied());
-        }
-        let implied = provided
-            .iter()
-            .flat_map(|id| derives::implied_derives(*id).iter().copied())
-            .collect::<Vec<_>>();
-        if provided.contains(&derive) || implied.contains(&derive) {
+            .chain(native)
+            .any(|id| id == derive || derives::implied_derives(id).contains(&derive));
+        if provided {
             return Some(true);
         }
-        match local {
-            Some(facts) if !facts.has_unclassified_rust_derive => Some(false),
-            _ => None,
-        }
+        complete.then_some(false)
     }
 
     /// Resolve an `@derive(...)` spelling, including an import alias, to the builtin derive it names.
@@ -488,8 +534,7 @@ impl TypeChecker {
 
     /// Whether a non-`rusttype` newtype implements `derive`: its explicit derives first, then what lowering adds.
     ///
-    /// A missing `Clone` or `Debug` is known only for a newtype declared in this module without an unclassified
-    /// `@rust.derive(...)`; elsewhere the answer is unknown.
+    /// An omitted derive is known to be absent only when the producer classified the entire selection.
     pub(super) fn newtype_derive(
         &self,
         name: &str,
@@ -497,7 +542,8 @@ impl TypeChecker {
         derive: DeriveId,
         visiting: &mut Vec<String>,
     ) -> Option<bool> {
-        if self.declared_derive(name, &info.derives, &info.traits, derive) == Some(true) {
+        let declared = self.newtype_declared_derive(info, derive);
+        if declared == Some(true) {
             return Some(true);
         }
         match derive {
@@ -506,15 +552,9 @@ impl TypeChecker {
                 if self.newtype_automatic_derive(name, info, derive, visiting) {
                     return Some(true);
                 }
-                // A newtype declared elsewhere may carry the derive through `@rust.derive(...)`, which its manifest
-                // does not record; only a local declaration's derive list is complete.
-                let complete = self
-                    .local_derive_facts
-                    .get(name)
-                    .is_some_and(|facts| !facts.has_unclassified_rust_derive);
-                complete.then_some(false)
+                declared
             }
-            _ => self.declared_derive(name, &info.derives, &info.traits, derive),
+            _ => declared,
         }
     }
 

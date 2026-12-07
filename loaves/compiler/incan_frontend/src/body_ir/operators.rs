@@ -164,6 +164,27 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             && dispatch.kind == ResolvedOperatorKind::Binary
         {
             let method = dispatch.method.clone();
+            if op == ast::BinaryOp::Eq
+                && let Some(lowered) = self.bind_checked_operator_input(lhs, rhs, span, scope, out)
+            {
+                return match lowered {
+                    Ok((receiver, mut operands, binding)) => {
+                        operands.insert(0, bir::ArgumentElement::One(receiver));
+                        let mut target = self.checked_operator_target(&method, 1, span);
+                        target.binding = binding;
+                        self.push_call_temp(
+                            bir::Callee::Method(target),
+                            operands,
+                            result_ty,
+                            scope,
+                            hir_span_value,
+                            false,
+                            out,
+                        )
+                    }
+                    Err(reason) => self.unsupported_operand(reason, scope, hir_span_value, out),
+                };
+            }
             return self.lower_operator_dispatch(&method, lhs, &[rhs], result_ty, span, scope, out);
         }
 
@@ -382,6 +403,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
+        if self.type_info.is_standard_equality_operator(operator_span) {
+            let mut operand = self.lower_expr_to_operand(argument, scope, out);
+            if let bir::Operand::Place(read) = &mut operand {
+                self.retain_argument_borrow(read, false);
+            }
+            return operand;
+        }
         let by_value = self
             .type_info
             .body_ir_newtypes

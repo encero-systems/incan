@@ -1068,7 +1068,8 @@ def verify_toolchain_interface_admission(scratch: Path, toolchain: Toolchain) ->
             toolchain.sysroot,
         ), "rust_abi": JsonValue.array([JsonValue.string(path) for path in toolchain.rust_abi]), "externs": JsonValue.array(
             [native.to_json() for native in toolchain.externs],
-        ), "search": JsonValue.array([]), "registry_units": JsonValue.string("registry/closure.json"), "codegraph_on_request": JsonValue.bool(
+        ), "graph_executable_crumb": JsonValue.bool(true),
+        "search": JsonValue.array([]), "registry_units": JsonValue.string("registry/closure.json"), "codegraph_on_request": JsonValue.bool(
             true,
         )},
     )
@@ -1154,7 +1155,7 @@ def verify_closure_readings(path: Path) -> Result[None, str]:
             assert false, "linking fields must exclude unrelated receipt payloads"
         None => pass
     assert json_text(readings.read(path)?)? == json_text(first)?
-    assert first.get("externs") != None
+    assert first.get("externs") is not None
     assert native_bindings(path, readings)? == [("serde", "libserde.rlib")]
     write(path, "{\"externs\":[[\"missing_artifact\"]]}")?
     match native_bindings(path, readings):

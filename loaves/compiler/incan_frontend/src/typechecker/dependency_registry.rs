@@ -1,9 +1,9 @@
 //! Dependency registry definitions, adopted traits, partial projections, and derivable metadata.
 
 use super::{
-    Declaration, DecoratorArg, DecoratorId, DependencyRegistryDefinitions, Expr, HashMap, ImportPath, ListEntry,
-    Literal, PartialProjectionInfo, Program, RegistryDefinitionInfo, SemanticSourceTargetKind, SymbolKind, TraitDecl,
-    TypeChecker, TypeInfo, Visibility, canonicalize_source_module_segments, core_decorators,
+    ConstValue, Declaration, DecoratorArg, DecoratorId, DependencyRegistryDefinitions, Expr, HashMap, ImportPath,
+    ListEntry, Literal, PartialProjectionInfo, Program, RegistryDefinitionInfo, SemanticSourceTargetKind, SymbolKind,
+    TraitDecl, TypeChecker, TypeInfo, Visibility, canonicalize_source_module_segments, core_decorators,
 };
 
 impl TypeChecker {
@@ -99,7 +99,8 @@ impl TypeChecker {
     /// module's own consts and names, so a consumer's descriptor can name it as it names a local const (#2605). A
     /// const that is not structural, or whose expansion is cyclic, records its refusal instead. Each also records the
     /// digest of the module's const declarations, which a body that reads it is checked against (#3617).
-    pub(super) fn cache_dependency_registry_consts(&mut self, module_ast: &Program) {
+    /// Only sealing the current checked provider may publish an evaluated numeric value from its typechecking facts.
+    pub(super) fn cache_dependency_registry_consts(&mut self, module_ast: &Program, checked_current_provider: bool) {
         let witness = const_declarations_witness(module_ast);
         let module_consts = module_ast
             .declarations
@@ -128,7 +129,15 @@ impl TypeChecker {
                 continue;
             };
             self.dependency_const_witnesses.insert(identity.clone(), witness);
-            values.push((identity, self.registry_structural_value(&konst.value)));
+            let checked_numeric = if checked_current_provider {
+                self.type_info
+                    .evaluated_const_scalar(&konst.name)
+                    .and_then(ConstValue::registry_numeric_value)
+            } else {
+                None
+            };
+            let value = checked_numeric.map_or_else(|| self.registry_structural_value(&konst.value), Ok);
+            values.push((identity, value));
         }
         self.const_decls = consumer_consts;
         self.dependency_registry_consts.extend(values);

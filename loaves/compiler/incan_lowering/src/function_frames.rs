@@ -35,7 +35,7 @@ use crate::plan_indices::plan_index;
 use crate::program_context::ProgramContext;
 use crate::redo_counts::record_lowering;
 use crate::result_requirements::validate_result_requirements;
-use crate::signature_lifetimes::signature_lifetimes;
+use crate::signature_lifetimes::{NominalSignatureKey, signature_lifetimes};
 use crate::statements::{is_nominal_type, is_owned_callable, lower_block};
 use crate::text_plan::owned_literal;
 use crate::traits::append_default_type_bindings;
@@ -167,6 +167,31 @@ pub fn lower_function(
         && view.access != IncanInputAccess::Owned
     {
         function.signature_lifetimes = signature_lifetimes(body, type_arguments)?;
+    }
+    if let Some(key) = NominalSignatureKey::for_body(body)
+        && let Some(signature) = program.nominal_signatures.get(&key)
+    {
+        if !signature.lifetimes.is_empty() {
+            function.signature_lifetimes.clone_from(&signature.lifetimes);
+        }
+        if !signature.linked.is_empty() {
+            let arguments = body
+                .nominal_instantiation
+                .iter()
+                .map(|binding| {
+                    native_source_type(
+                        constructors,
+                        nominals,
+                        enums,
+                        unions,
+                        &binding.argument,
+                        intrinsics,
+                        file,
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            function.generic_loans = signature.linked.iter().map(|loan| loan.plan(&arguments)).collect();
+        }
     }
     if body.is_generator() {
         let Some((leaf, depth)) = generator_shape(&declared_type) else {

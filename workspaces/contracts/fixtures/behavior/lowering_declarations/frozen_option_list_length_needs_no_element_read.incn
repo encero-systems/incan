@@ -1,0 +1,9 @@
+# behavior: The length of a frozen option list is available without reading any elements
+# expect-stdout:
+#   1
+
+const VALUES: FrozenList[Option[int]] = [None]
+
+def main() -> None:
+    """Print the list length without reading its elements."""
+    println(len(VALUES))
