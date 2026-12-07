@@ -28,6 +28,7 @@ mod lazy_entry;
 mod manifest_input;
 mod native_reference;
 mod retained;
+mod rust_facts;
 
 use lazy_entry::IndexedLoaf;
 pub use lazy_entry::{CHECKED_BODY_ARCHIVE_EXTENSION, EXECUTABLE_REPRESENTATION_EXTENSION};
@@ -862,14 +863,6 @@ impl LoafIndex {
             .values()
             .flat_map(|entry| entry.stale_rust_paths().cloned())
             .collect()
-    }
-
-    /// Native storage records admitted by this unit's bounded extractions, including the private types those
-    /// extractions followed. Publication copies them beside the public types they support.
-    pub fn extracted_thread_safety_paths(&self) -> impl Iterator<Item = &str> {
-        self.rust_fact_caches
-            .iter()
-            .flat_map(|cache| cache.thread_safety_paths())
     }
 
     /// Name the Rust crates the unit declares. Private indexed snapshots do not answer for them, so their facts come
