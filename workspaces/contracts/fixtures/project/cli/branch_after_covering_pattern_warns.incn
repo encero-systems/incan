@@ -1,0 +1,16 @@
+# behavior: Every branch after a covering let pattern receives an unreachable warning (#1243)
+# cli-commands:
+#   check src/main.incn
+# expect-stderr-contains:
+#   INCAN-T0101
+# expect-stderr-once:
+#   Unreachable `elif` branch
+#   Unreachable `else` branch
+
+def show(subject: Option[int]) -> None:
+    if let Some(_) | None = subject:
+        println("covered")
+    elif true:
+        println("unreachable elif")
+    else:
+        println("unreachable else")

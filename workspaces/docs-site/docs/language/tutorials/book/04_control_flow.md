@@ -18,7 +18,7 @@ def describe(n: int) -> str:
 
 Use ordinary `if` when the condition is a boolean expression.
 
-## `if let` (do something only when a pattern matches)
+## `if let` (try a pattern)
 
 Use `if let` when you care about one success branch and want the non-match case to do nothing.
 
@@ -28,16 +28,17 @@ def greet(user: Option[User]) -> None:
         println(f"hello {u.name}")
 ```
 
-This is shorter than a full `match` when the only interesting case is the successful one.
+Add an `else` when you want to handle the case where the pattern fails. Try this version with `Some(user)` and with `None`.
 
 ```incan
 def greet(user: Option[User]) -> None:
-    match user:
-        case Some(u): println(f"hello {u.name}")
-        case None: pass
+    if let Some(u) = user:
+        println(f"hello {u.name}")
+    else:
+        println("hello, guest")
 ```
 
-Use `match` instead when both branches matter. In v1, `if let` is single-arm only and does not accept `elif` or `else`.
+To try a backup user first, insert `elif let Some(backup) = guest:` above `else`, add a `guest: Option[User]` parameter, and print `backup.name` in that branch. Each name is available only in the body that binds it. A plain boolean `elif` can appear in the same chain.
 
 The success branch can use pattern alternation when several patterns share the same body:
 

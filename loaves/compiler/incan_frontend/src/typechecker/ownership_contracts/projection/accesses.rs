@@ -1213,12 +1213,11 @@ impl SourceAccesses<'_, '_> {
 
     /// Traverse an if statement's conditions and branches; it reaches its end when any branch, or a missing else, does.
     fn if_statement(&mut self, branch: &crate::ast::IfStmt) -> Result<bool, &'static str> {
-        let Condition::Expr(condition) = &branch.condition else {
-            return Err("source access requires expression conditions");
-        };
-        self.expression(condition, false)?;
-        let mut reaches = self.block(&branch.then_body)?;
-        for (condition, body) in &branch.elif_branches {
+        let mut reaches = false;
+        for (condition, body) in branch.tested_branches() {
+            let Condition::Expr(condition) = condition else {
+                return Err("source access requires expression conditions");
+            };
             self.expression(condition, false)?;
             reaches |= self.block(body)?;
         }

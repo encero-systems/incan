@@ -63,7 +63,7 @@ impl TypeChecker {
             self.materialize_implicit_prelude_value(name, span);
         }
         let Some(sym_id) = self.symbols.lookup(name) else {
-            self.errors.push(errors::unknown_symbol(name, span));
+            self.report_unknown_value(name, span);
             return ResolvedType::Unknown;
         };
         if let Err(failure) = self.resolve_qualified_name(&[name.to_string()]) {

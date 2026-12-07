@@ -395,19 +395,40 @@ impl TypeChecker {
         arms: &[Spanned<MatchArm>],
         span: Span,
     ) {
+        let patterns = arms
+            .iter()
+            .filter(|arm| arm.node.guard.is_none())
+            .map(|arm| &arm.node.pattern);
+        let missing = self.uncovered_match_shapes(subject_ty, patterns);
+        if !missing.is_empty() {
+            self.errors.push(errors::non_exhaustive_match(&missing, span));
+        }
+    }
+
+    /// Check whether this one pattern covers the subject, without using other branches of the chain.
+    pub(in crate::typechecker) fn pattern_covers_subject(
+        &mut self,
+        subject_ty: &ResolvedType,
+        pattern: &Spanned<Pattern>,
+    ) -> bool {
+        self.uncovered_match_shapes(subject_ty, std::iter::once(pattern))
+            .is_empty()
+    }
+
+    /// Find the remaining shapes under the match coverage rules for unguarded patterns.
+    fn uncovered_match_shapes<'a>(
+        &mut self,
+        subject_ty: &ResolvedType,
+        patterns: impl Iterator<Item = &'a Spanned<Pattern>>,
+    ) -> Vec<String> {
         if let Some(members) = Self::expected_union_members(subject_ty) {
             let mut remaining = members.to_vec();
             let mut option_variants = HashSet::new();
             let mut has_wildcard = false;
-            for arm in arms.iter().filter(|arm| arm.node.guard.is_none()) {
-                self.remove_covered_union_members(&mut remaining, &arm.node.pattern, subject_ty);
+            for pattern in patterns {
+                self.remove_covered_union_members(&mut remaining, pattern, subject_ty);
                 if subject_ty.is_option() {
-                    self.collect_pattern_coverage(
-                        &arm.node.pattern.node,
-                        subject_ty,
-                        &mut option_variants,
-                        &mut has_wildcard,
-                    );
+                    self.collect_pattern_coverage(&pattern.node, subject_ty, &mut option_variants, &mut has_wildcard);
                 }
             }
             let mut missing = remaining.iter().map(|ty| self.diagnostic_type(ty)).collect::<Vec<_>>();
@@ -415,31 +436,24 @@ impl TypeChecker {
             if subject_ty.is_option() && !has_wildcard && !option_variants.contains(none) {
                 missing.push(none.to_string());
             }
-            if !missing.is_empty() {
-                self.errors.push(errors::non_exhaustive_match(&missing, span));
-            }
-            return;
+            return missing;
         }
-        let rows = expand_coverage_heads(
-            arms.iter()
-                .filter(|arm| arm.node.guard.is_none())
-                .map(|arm| vec![Some(&arm.node.pattern.node)])
-                .collect(),
-        );
+        let rows = expand_coverage_heads(patterns.map(|pattern| vec![Some(&pattern.node)]).collect());
         if rows.iter().any(coverage_row_head_is_wild) {
-            return;
+            return Vec::new();
         }
         let Some(variant_constructors) = self.match_subject_variant_constructors(subject_ty) else {
             // Any other subject (a scalar, a tuple, a model): the arms must cover every value, so arms that are only
             // literals over an open type need a wildcard (#1741).
-            if !self.coverage_rows_exhaustive(rows, std::slice::from_ref(subject_ty), 0) {
-                self.errors.push(errors::non_exhaustive_match(&["_".to_string()], span));
-            }
-            return;
+            return if self.coverage_rows_exhaustive(rows, std::slice::from_ref(subject_ty), 0) {
+                Vec::new()
+            } else {
+                vec!["_".to_string()]
+            };
         };
         // A variant is covered when the arms that name it cover its payload too: `Some(0)` alone leaves `Some(_)`
         // open, while `Ok(Some(x))` beside `Ok(None)` covers `Ok` (#1741).
-        let missing: Vec<String> = variant_constructors
+        variant_constructors
             .iter()
             .filter_map(|constructor| {
                 let payload_rows = self.specialize_coverage_rows(&rows, constructor);
@@ -447,10 +461,7 @@ impl TypeChecker {
                 (!self.coverage_rows_exhaustive(payload_rows, constructor.payload_types(), 0))
                     .then(|| constructor.missing_label(named))
             })
-            .collect();
-        if !missing.is_empty() {
-            self.errors.push(errors::non_exhaustive_match(&missing, span));
-        }
+            .collect()
     }
 
     /// Add the variants covered by a pattern to the match-exhaustiveness accumulator.

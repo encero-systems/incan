@@ -180,12 +180,12 @@ impl SourcePaths<'_> {
     /// Each branch starts from its condition's true edge, each later condition from the previous false edge, and the
     /// branches and a missing else join after the statement.
     fn if_paths(&mut self, branch: &crate::ast::IfStmt, incoming: Vec<usize>) -> Result<Vec<usize>, &'static str> {
-        let Condition::Expr(condition) = &branch.condition else {
-            return Err("operation paths require a checked expression condition");
-        };
-        let mut remaining = self.expression(condition, incoming)?;
-        let mut outgoing = self.block(&branch.then_body, remaining.clone())?;
-        for (condition, body) in &branch.elif_branches {
+        let mut remaining = incoming;
+        let mut outgoing = Vec::new();
+        for (condition, body) in branch.tested_branches() {
+            let Condition::Expr(condition) = condition else {
+                return Err("operation paths require a checked expression condition");
+            };
             remaining = self.expression(condition, remaining)?;
             outgoing.extend(self.block(body, remaining.clone())?);
         }

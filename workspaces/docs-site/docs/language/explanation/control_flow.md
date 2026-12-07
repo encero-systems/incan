@@ -47,21 +47,29 @@ def log_terminal(status: JobStatus) -> None:
         println("done")
 ```
 
-Prefer `if let` when:
+Use a chain when each branch asks a different question. A pattern can follow `if` or `elif`, and the chain can end with `else`.
 
-- one success branch matters, whether it uses one pattern or a pattern alternation;
-- the non-match path should do nothing;
-- the code reads more naturally as opportunistic extraction than as full branching.
+```incan
+def greet(primary: Option[User], guest: Option[User], allow_anonymous: bool) -> None:
+    if let Some(user) = primary:
+        println(user.name)
+    elif let Some(visitor) = guest:
+        println(visitor.name)
+    elif allow_anonymous:
+        println("anonymous")
+    else:
+        println("no user")
+```
 
-Use `match` instead when the non-match path matters, when you need more than one arm, or when you want exhaustiveness to stay explicit.
+Each test runs at most once and only after all the earlier tests fail. The name `user` lives inside the first body, and `visitor` lives inside the second. For an extra condition on a matched value, put an `if` in the body or use a guarded `match` arm.
+
+Use `match` when the branches describe the possible shapes of one value and the compiler should check that every shape is handled.
 
 ```incan
 match parse_port(raw):
     case Ok(port): println(f"listening on {port}")
     case Err(e): println(f"invalid port: {e}")
 ```
-
-`if let` bindings exist only inside the body. In v1, `if let` is intentionally single-arm only and does not accept `elif` or `else`.
 
 ## Pattern matching with `match`
 

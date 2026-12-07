@@ -351,6 +351,33 @@ def f(opt: Option[int]) -> int:
         },
     },
     ParseCase {
+        name: "test_parse_if_let_with_elif_and_else",
+        source: r#"
+def f(opt: Option[int], flag: bool) -> int:
+  if let Some(value) = opt:
+    return value
+  elif flag:
+    return 0
+  elif let Some(_) | None = opt:
+    return 1
+  else:
+    return 2
+"#,
+        check: |_source, program| {
+            let func = require_function_decl(&program.declarations[0])?;
+            let Statement::If(chain) = &func.body[0].node else {
+                return Err(test_failure("Expected an if statement"));
+            };
+            assert!(matches!(chain.condition, Condition::Let { .. }));
+            let [(Condition::Expr(_), _), (Condition::Let { pattern, .. }, _)] = chain.elif_branches.as_slice() else {
+                return Err(test_failure("Expected one boolean and one let elif"));
+            };
+            assert!(matches!(pattern.node, Pattern::Or(_)));
+            assert!(chain.else_body.is_some());
+            Ok(())
+        },
+    },
+    ParseCase {
         name: "test_parse_if_let_pattern_alternation",
         source: r#"
 def f(result: Result[int, int]) -> int:
@@ -613,20 +640,42 @@ def drain(current: Result[int, int]) -> int:
         },
     },
     RefusalCase {
-        name: "test_parse_if_let_rejects_else_branch",
+        name: "test_parse_elif_let_rejects_guard",
         source: r#"
-def f(opt: Option[int]) -> int:
-  if let Some(value) = opt:
-    return value
-  else:
+def f(opt: Option[int], flag: bool) -> int:
+  if flag:
     return 0
+  elif let Some(value) = opt if flag:
+    return value
+  return 1
+"#,
+        check: |_source, errors| {
+            assert!(
+                errors.iter().any(|error| {
+                    error.message.contains("must be the whole condition")
+                        && error
+                            .hints()
+                            .iter()
+                            .any(|hint| hint.contains("nested `if`") && hint.contains("with a guard"))
+                }),
+                "expected let test diagnostic, got: {errors:?}"
+            );
+        },
+    },
+    RefusalCase {
+        name: "test_parse_if_let_rejects_parenthesized_operand",
+        source: r#"
+def f(opt: Option[int], flag: bool) -> int:
+  if flag and (let Some(value) = opt):
+    return value
+  return 0
 "#,
         check: |_source, errors| {
             assert!(
                 errors
                     .iter()
-                    .any(|err| err.message.contains("`if let` does not support `else` branches")),
-                "expected `if let` else rejection, got: {errors:?}"
+                    .any(|error| error.message.contains("must be the whole condition")),
+                "expected let test diagnostic, got: {errors:?}"
             );
         },
     },

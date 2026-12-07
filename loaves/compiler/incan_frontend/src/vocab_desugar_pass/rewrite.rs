@@ -344,7 +344,7 @@ impl Rewrite<'_> {
                 self.condition(&mut if_stmt.condition);
                 self.statement_list(&mut if_stmt.then_body);
                 for (elif_condition, elif_body) in &mut if_stmt.elif_branches {
-                    self.expr(elif_condition);
+                    self.condition(elif_condition);
                     self.statement_list(elif_body);
                 }
                 if let Some(else_body) = if_stmt.else_body.as_mut() {

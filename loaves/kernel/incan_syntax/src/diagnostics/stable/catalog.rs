@@ -83,8 +83,8 @@ pub(super) const UNREACHABLE_CODE: DiagnosticCatalogEntry = DiagnosticCatalogEnt
     title: "Unreachable code",
     severity: "warning",
     phase: "typecheck",
-    summary: "Statements in a block can never run because the block already returned.",
-    explanation: "The type checker found statements that follow a `return` in the same block, so nothing can reach them. This is a warning, not an error: the program still compiles and the unreachable statements are still type-checked, but they are dead code. The check is block-local — it follows a `return` statement within one block and does not try to prove divergence through `if`/`else`, `match`, or loops.",
+    summary: "A statement or branch can never run.",
+    explanation: "A preceding return exits the same block, or an earlier let pattern covers its subject's type. The unreachable code is still type-checked.",
     examples: &["def f() -> int:\n    return 1\n    println(\"never runs\")"],
     common_causes: &[
         "An early `return` left behind during a refactor.",

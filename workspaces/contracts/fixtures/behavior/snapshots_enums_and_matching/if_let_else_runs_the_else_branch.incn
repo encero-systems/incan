@@ -1,0 +1,16 @@
+# behavior: A failed let test runs else and leaves the subject available there (#1243)
+# expect-stdout:
+#   fallback
+#   matched
+
+def describe(value: Option[str]) -> str:
+    if let Some("matched") = value:
+        return "matched"
+    else:
+        if value == Some("fallback"):
+            return "fallback"
+        return "missing"
+
+def main() -> None:
+    println(describe(Some("fallback")))
+    println(describe(Some("matched")))

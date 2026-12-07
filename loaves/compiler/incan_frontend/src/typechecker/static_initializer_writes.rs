@@ -610,7 +610,7 @@ impl TypeChecker {
             self.collect_static_initializer_static_writes_from_stmt(inner, current_static, visiting_functions);
         }
         for (condition, body) in &if_stmt.elif_branches {
-            self.collect_static_initializer_static_writes_from_expr(condition, current_static, visiting_functions);
+            self.collect_static_initializer_static_writes_from_condition(condition, current_static, visiting_functions);
             for inner in body {
                 self.collect_static_initializer_static_writes_from_stmt(inner, current_static, visiting_functions);
             }

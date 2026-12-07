@@ -10,14 +10,15 @@ pub(super) fn active_scoped_symbol_completions<'a>(
     ast: &'a Program,
     surfaces: &'a parser::ImportedLibraryDslSurfaces,
     offset: usize,
+    context: &ScopedSymbolLspContext,
 ) -> Vec<ScopedSymbolLspDescriptor<'a>> {
-    let Some(context) = scoped_symbol_context_at_offset(ast, offset) else {
+    if context.vocab_stack.is_empty() {
         return Vec::new();
-    };
+    }
     let mut candidates = Vec::new();
     for (dependency_key, surface) in active_imported_dsl_surfaces(ast, surfaces, offset) {
         for descriptor in &surface.scoped_symbols {
-            let Some(depth) = scoped_symbol_depth_in_context(descriptor, &context) else {
+            let Some(depth) = scoped_symbol_depth_in_context(descriptor, context) else {
                 continue;
             };
             candidates.push(ScopedSymbolLspDescriptor {
@@ -137,9 +138,10 @@ pub(super) fn scoped_symbol_eligibility_depth(
     }
 }
 
-/// Derive the DSL block stack and call-argument target active at a document offset.
-pub(super) fn scoped_symbol_context_at_offset(ast: &Program, offset: usize) -> Option<ScopedSymbolLspContext> {
+/// Collect lexical if-let bindings and the DSL context at the cursor in one syntax walk.
+pub(super) fn scoped_symbol_context_at_offset(ast: &Program, offset: usize) -> ScopedSymbolLspContext {
     let mut context = ScopedSymbolLspContext {
+        if_let_bindings: Vec::new(),
         vocab_stack: Vec::new(),
         call_target: None,
     };
@@ -148,11 +150,7 @@ pub(super) fn scoped_symbol_context_at_offset(ast: &Program, offset: usize) -> O
             scoped_symbol_context_in_declaration(decl, offset, &mut context);
         }
     }
-    if context.vocab_stack.is_empty() {
-        None
-    } else {
-        Some(context)
-    }
+    context
 }
 
 /// Update scoped symbol completion context from one declaration containing the offset.
@@ -241,10 +239,17 @@ pub(super) fn scoped_symbol_context_in_statement(
             }
         }
         Statement::If(if_stmt) => {
-            scoped_symbol_context_in_condition(&if_stmt.condition, offset, context);
-            scoped_symbol_context_in_statements(&if_stmt.then_body, offset, context);
-            for (condition, body) in &if_stmt.elif_branches {
-                scoped_symbol_context_in_expr(condition, offset, context);
+            for (condition, body) in if_stmt.tested_branches() {
+                scoped_symbol_context_in_condition(condition, offset, context);
+                if let Condition::Let { pattern, .. } = condition
+                    && let (Some(first), Some(last)) = (body.first(), body.last())
+                    && first.span.start <= offset
+                    && offset <= last.span.end
+                {
+                    pattern
+                        .node
+                        .visit_bindings(&mut |name| context.if_let_bindings.push(name.to_owned()));
+                }
                 scoped_symbol_context_in_statements(body, offset, context);
             }
             if let Some(body) = &if_stmt.else_body {

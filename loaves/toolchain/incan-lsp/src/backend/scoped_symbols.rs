@@ -270,7 +270,7 @@ pub(super) fn scoped_symbol_in_statement<'a>(
             scoped_symbol_in_condition(&if_stmt.condition, ident, symbol_span, surfaces, found);
             scoped_symbol_in_statements(&if_stmt.then_body, ident, symbol_span, surfaces, found);
             for (condition, body) in &if_stmt.elif_branches {
-                scoped_symbol_in_expr(condition, ident, symbol_span, surfaces, found);
+                scoped_symbol_in_condition(condition, ident, symbol_span, surfaces, found);
                 scoped_symbol_in_statements(body, ident, symbol_span, surfaces, found);
             }
             if let Some(body) = &if_stmt.else_body {

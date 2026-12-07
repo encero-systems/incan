@@ -372,6 +372,7 @@ struct CheckedIdentityOccurrence {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ScopedSymbolLspContext {
+    if_let_bindings: Vec<String>,
     vocab_stack: Vec<String>,
     call_target: Option<String>,
 }

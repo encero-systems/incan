@@ -64,16 +64,12 @@ fn input_statements_supported(body: &[Spanned<Statement>], conditionals: bool) -
         | Statement::TupleUnpack(_)
         | Statement::Assert(_) => true,
         Statement::If(branch) if conditionals => {
-            matches!(branch.condition, Condition::Expr(_))
-                && input_statements_supported(&branch.then_body, true)
-                && branch
-                    .elif_branches
-                    .iter()
-                    .all(|(_, body)| input_statements_supported(body, true))
-                && branch
-                    .else_body
-                    .as_ref()
-                    .is_none_or(|body| input_statements_supported(body, true))
+            branch.tested_branches().all(|(condition, body)| {
+                matches!(condition, Condition::Expr(_)) && input_statements_supported(body, true)
+            }) && branch
+                .else_body
+                .as_ref()
+                .is_none_or(|body| input_statements_supported(body, true))
         }
         // Loops share the conditional profile: each exit and back edge is a path of the same flow graph.
         Statement::While(loop_) if conditionals => {

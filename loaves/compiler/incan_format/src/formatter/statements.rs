@@ -206,7 +206,7 @@ impl Formatter {
 
         for (elif_cond, elif_body) in &if_stmt.elif_branches {
             self.writer.write("elif ");
-            self.format_suite_header_expr(elif_cond);
+            self.format_condition(elif_cond);
             self.writer.writeln(":");
             self.writer.indent();
             for stmt in elif_body {

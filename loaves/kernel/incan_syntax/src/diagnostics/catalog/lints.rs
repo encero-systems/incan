@@ -40,6 +40,14 @@ pub fn unreachable_code_after_return(unreachable: Span, return_span: Span) -> Co
         .with_hint("Remove the unreachable statements, or move them above the `return`")
 }
 
+/// Warn that an earlier let test exhausts its subject before this branch can run.
+pub fn unreachable_branch_after_pattern(branch: &str, unreachable: Span, pattern: Span) -> CompileError {
+    CompileError::warning(format!("Unreachable `{branch}` branch"), unreachable)
+        .with_stable_code("INCAN-T0101")
+        .with_related_span(pattern, "This pattern matches every value of its subject type")
+        .with_hint("Remove the unreachable branch or use a pattern that can fail")
+}
+
 /// Warn when two different names in one source scope have the same UTS #39 skeleton.
 pub fn confusable_identifier(name: &str, earlier: &str, span: Span, earlier_span: Span) -> CompileError {
     CompileError::warning(

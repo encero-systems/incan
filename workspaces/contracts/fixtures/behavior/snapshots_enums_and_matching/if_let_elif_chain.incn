@@ -1,0 +1,41 @@
+# behavior: Boolean and let tests short-circuit in source order and each reached subject runs once (#1243)
+# expect-stdout:
+#   first
+#   head 1
+#   subject 7
+#   7
+#   head 2
+#   subject 7
+#   subject 8
+#   boolean
+#   head 3
+#   subject 7
+#   subject 8
+#   fallback
+
+def lookup(key: int, hit: bool) -> Option[int]:
+    println(f"subject {key}")
+    if hit:
+        return Some(key)
+    return None
+
+def select(choice: int) -> None:
+    if choice == 0:
+        println("first")
+    elif let Some(value) = lookup(7, choice == 1):
+        println(value)
+    elif let Some(value) = lookup(8, false):
+        println(value)
+    elif choice == 2:
+        println("boolean")
+    else:
+        println("fallback")
+
+def main() -> None:
+    select(0)
+    println("head 1")
+    select(1)
+    println("head 2")
+    select(2)
+    println("head 3")
+    select(3)

@@ -1085,6 +1085,8 @@ struct StatementBlockState {
     current: usize,
     /// Monotonically increasing identity source within one checker.
     serial: usize,
+    /// Pattern locations for unknown-name diagnostics within the current checked body.
+    if_let_bindings: HashMap<String, Span>,
 }
 
 /// Per-checker recursion guards, observed Rust facts and memoized native signature/protocol selections.

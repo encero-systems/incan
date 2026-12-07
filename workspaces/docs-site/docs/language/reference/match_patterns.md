@@ -7,11 +7,13 @@ This page specifies the patterns of `match`, `if let`, and `while let`: each pat
 | Construct | Form | Guard | Alternation | Coverage |
 | --- | --- | --- | --- | --- |
 | `match` arm | `case p:` or `p =>` | `if condition` after `p` | Accepted | Required |
-| `if let` | `if let p = value:` | None | Accepted | Not required |
+| `if` or `elif` test | `if let p = value:` or `elif let p = value:` | None | Accepted | Unchecked |
 | `while let` | `while let p = value:` | None | Refused (`INCAN-P0001`) | Not required |
 
 - A guard runs only when its arm's pattern matched, and the arm is taken only when the guard is true. A false guard continues matching with the next arm.
-- The names a pattern binds are in scope in its arm's guard and body, or in the body of its `if let` or `while let`.
+- The names a pattern binds are in scope in its match arm's guard and body or in the body of its `if`, `elif`, or `while` branch.
+- An `if` chain can mix boolean and `let` tests and end with `else`. Each test runs at most once, after all preceding tests fail. A `let` test occupies the entire branch condition.
+- Each branch after a `let` pattern that covers its subject's type receives warning `INCAN-T0101`. The checker still checks those branches.
 
 ## Pattern forms
 

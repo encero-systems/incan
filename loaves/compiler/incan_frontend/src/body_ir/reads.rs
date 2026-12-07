@@ -59,7 +59,7 @@ pub(super) fn count_reads_in_stmt(name: &str, stmt: &ast::Statement) -> usize {
             let mut total = count_reads_in_condition(name, &if_stmt.condition);
             total += count_reads_in_stmts(name, &if_stmt.then_body);
             for (cond, body) in &if_stmt.elif_branches {
-                total += count_reads_in_expr(name, &cond.node);
+                total += count_reads_in_condition(name, cond);
                 total += count_reads_in_stmts(name, body);
             }
             if let Some(else_body) = &if_stmt.else_body {

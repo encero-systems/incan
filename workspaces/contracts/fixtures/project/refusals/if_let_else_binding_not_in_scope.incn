@@ -1,0 +1,13 @@
+# behavior: A reference in else is refused and points to the pattern that introduced the name (#1243)
+# cli-commands:
+#   check src/main.incn
+# expect-stderr-contains:
+#   Unknown symbol 'value'
+#   exists only in this branch's body
+# expect-exit: 1
+
+def show(subject: Option[int]) -> None:
+    if let Some(value) = subject:
+        println(value)
+    else:
+        println(value)

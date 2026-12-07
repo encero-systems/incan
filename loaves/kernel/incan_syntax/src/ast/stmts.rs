@@ -218,8 +218,20 @@ impl Condition {
 pub struct IfStmt {
     pub condition: Condition,
     pub then_body: Vec<Spanned<Statement>>,
-    pub elif_branches: Vec<(Spanned<Expr>, Vec<Spanned<Statement>>)>,
+    /// Conditional branches in source order after the first branch.
+    pub elif_branches: Vec<(Condition, Vec<Spanned<Statement>>)>,
     pub else_body: Option<Vec<Spanned<Statement>>>,
+}
+
+impl IfStmt {
+    /// Visit each test with its successful body in source order. The fallback body has no test.
+    pub fn tested_branches(&self) -> impl Iterator<Item = (&Condition, &[Spanned<Statement>])> {
+        std::iter::once((&self.condition, self.then_body.as_slice())).chain(
+            self.elif_branches
+                .iter()
+                .map(|(condition, body)| (condition, body.as_slice())),
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]

@@ -334,7 +334,11 @@ pub(super) fn push_contextual_completions(
         );
     }
     if let Some(offset) = position_to_offset(&doc.source, position) {
-        for symbol in active_scoped_symbol_completions(ast, &doc.library_imported_dsl_surfaces, offset) {
+        let context = super::scoped_symbol_contexts::scoped_symbol_context_at_offset(ast, offset);
+        for name in context.if_let_bindings.iter().rev() {
+            push_completion(items, seen, name, CompletionItemKind::VARIABLE, None, None);
+        }
+        for symbol in active_scoped_symbol_completions(ast, &doc.library_imported_dsl_surfaces, offset, &context) {
             push_completion(
                 items,
                 seen,

@@ -147,13 +147,11 @@ impl CheckedInputBody<'_> {
                     }
                 }
                 Statement::If(branch) => {
-                    let Condition::Expr(condition) = &branch.condition else {
-                        return Err("operation coverage requires a checked expression condition");
-                    };
-                    self.visit_operation_expression(condition, parameters, execution, seen)?;
-                    let mut reaches =
-                        self.visit_operation_statements(&branch.then_body, parameters, execution, seen)?;
-                    for (condition, body) in &branch.elif_branches {
+                    let mut reaches = false;
+                    for (condition, body) in branch.tested_branches() {
+                        let Condition::Expr(condition) = condition else {
+                            return Err("operation coverage requires a checked expression condition");
+                        };
                         self.visit_operation_expression(condition, parameters, execution, seen)?;
                         reaches |= self.visit_operation_statements(body, parameters, execution, seen)?;
                     }

@@ -66,7 +66,7 @@ fn statement_has_reachable_yield(stmt: &Spanned<Statement>) -> bool {
             any_expr_in_condition(&if_stmt.condition, is_yield)
                 || body_has_reachable_yield(&if_stmt.then_body)
                 || if_stmt.elif_branches.iter().any(|(condition, body)| {
-                    any_expr_in_expr(&condition.node, is_yield) || body_has_reachable_yield(body)
+                    any_expr_in_condition(condition, is_yield) || body_has_reachable_yield(body)
                 })
                 || if_stmt.else_body.as_deref().is_some_and(body_has_reachable_yield)
         }
@@ -83,6 +83,19 @@ fn statement_has_reachable_yield(stmt: &Spanned<Statement>) -> bool {
 }
 
 impl TypeChecker {
+    /// Report an unknown value, pointing to an if-let pattern of that name in this checked body when available.
+    pub(super) fn report_unknown_value(&mut self, name: &str, span: Span) {
+        use crate::diagnostics::{CompileError, errors};
+
+        let error = if let Some(pattern) = self.statement_blocks.if_let_bindings.get(name).copied() {
+            CompileError::type_error(format!("Unknown symbol '{name}'"), span)
+                .with_related_span(pattern, format!("`{name}` exists only in this branch's body"))
+                .with_hint("Move this use into that body or define a value for this path")
+        } else {
+            errors::unknown_symbol(name, span)
+        };
+        self.errors.push(error);
+    }
     /// Type-check one statement block, reporting any statements it can never reach.
     ///
     /// Every statement block in the language routes through here — function, method, and property bodies, `if` /
@@ -105,6 +118,9 @@ impl TypeChecker {
         }
         self.reject_unread_open_rust_generic_bindings_of_block(self.statement_blocks.current);
         self.statement_blocks.current = enclosing_block;
+        if enclosing_block == 0 {
+            self.statement_blocks.if_let_bindings.clear();
+        }
     }
 
     /// Warn about the block's unreachable tail without checking its statements.

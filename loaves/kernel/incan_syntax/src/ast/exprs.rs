@@ -775,6 +775,28 @@ pub enum Pattern {
     Or(Vec<Spanned<Pattern>>),
 }
 
+impl Pattern {
+    /// Visit each name introduced by a pattern. Alternation alternatives can introduce the same name.
+    pub fn visit_bindings(&self, visit: &mut impl FnMut(&str)) {
+        match self {
+            Self::Binding(name) | Self::MutBinding(name) => visit(name),
+            Self::Tuple(items) | Self::Or(items) => {
+                for item in items {
+                    item.node.visit_bindings(visit);
+                }
+            }
+            Self::Constructor(_, args) => {
+                for arg in args {
+                    let (PatternArg::Positional(pattern) | PatternArg::Named(_, pattern)) = arg;
+                    pattern.node.visit_bindings(visit);
+                }
+            }
+            Self::Group(pattern) => pattern.node.visit_bindings(visit),
+            Self::Wildcard | Self::Literal(_) => {}
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct IfExpr {
     /// Condition that decides whether the `then` body executes.
