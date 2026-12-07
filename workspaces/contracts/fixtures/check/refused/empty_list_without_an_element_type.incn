@@ -1,0 +1,7 @@
+# behavior: An empty list with no element source asks for a type annotation at its declaration (#4147)
+# expect-diagnostic: INCAN-T0141
+
+def main() -> None:
+    """Leave the empty list without an annotation or an append."""
+    mut gates = []
+    println(gates[0])

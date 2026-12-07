@@ -131,7 +131,7 @@ impl TypeChecker {
                 .body_ir_parameter_requirements
                 .get(&identity)
                 .and_then(Option::as_ref)
-                .filter(|required| self.body_ir_requirement_is_closed(required))
+                .filter(|required| self.value_type_is_closed(required, false))
                 .cloned()
             else {
                 continue;
@@ -164,31 +164,30 @@ impl TypeChecker {
         }
     }
 
-    /// Require every structural leaf to be fixed, excluding caller-owned binders, placeholders and unresolved Self.
-    pub(in crate::typechecker::check_expr) fn body_ir_requirement_is_closed(&self, ty: &ResolvedType) -> bool {
+    /// Require every structural leaf to be fixed. A declared binder is fixed inside its own body when the caller
+    /// explicitly accepts body parameters, but cannot provide a closed requirement to a different callable.
+    pub(in crate::typechecker::check_expr) fn value_type_is_closed(
+        &self,
+        ty: &ResolvedType,
+        allow_body_parameters: bool,
+    ) -> bool {
         if self.active_type_param_name(ty).is_some() || self.is_generic_placeholder_type(ty) {
-            return false;
+            return allow_body_parameters && self.rigid_type_param_name(ty).is_some();
         }
+        let is_closed = |part| self.value_type_is_closed(part, allow_body_parameters);
         match ty {
             ResolvedType::Unknown | ResolvedType::CallSiteInfer | ResolvedType::TypeVar(_) | ResolvedType::SelfType => {
                 false
             }
-            ResolvedType::Generic(_, elements) | ResolvedType::Tuple(elements) => {
-                elements.iter().all(|ty| self.body_ir_requirement_is_closed(ty))
-            }
+            ResolvedType::Generic(_, elements) | ResolvedType::Tuple(elements) => elements.iter().all(is_closed),
             ResolvedType::Ref(inner)
             | ResolvedType::RefMut(inner)
             | ResolvedType::FrozenList(inner)
             | ResolvedType::FrozenSet(inner)
-            | ResolvedType::TypeToken(inner) => self.body_ir_requirement_is_closed(inner),
-            ResolvedType::FrozenDict(key, value) => {
-                self.body_ir_requirement_is_closed(key) && self.body_ir_requirement_is_closed(value)
-            }
+            | ResolvedType::TypeToken(inner) => is_closed(inner.as_ref()),
+            ResolvedType::FrozenDict(key, value) => is_closed(key.as_ref()) && is_closed(value.as_ref()),
             ResolvedType::Function(parameters, result) => {
-                parameters
-                    .iter()
-                    .all(|parameter| self.body_ir_requirement_is_closed(&parameter.ty))
-                    && self.body_ir_requirement_is_closed(result)
+                parameters.iter().all(|parameter| is_closed(&parameter.ty)) && is_closed(result.as_ref())
             }
             _ => true,
         }

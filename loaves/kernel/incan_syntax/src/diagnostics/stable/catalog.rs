@@ -966,6 +966,22 @@ pub(super) const STATIC_VALUE_CANNOT_BE_COPIED: DiagnosticCatalogEntry = Diagnos
     docs_url: Some("https://encero-systems.github.io/incan/language/reference/static_storage/"),
 };
 
+pub(super) const EMPTY_LIST_WITHOUT_ELEMENT_TYPE: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
+    code: "INCAN-T0141",
+    title: "Empty list without an element type",
+    severity: "error",
+    phase: "typecheck",
+    summary: "An empty list declaration needs an element type.",
+    explanation: "The empty literal supplies no element type. A type annotation or an append of a typed value gives the list its element type. A use that depends on the type needs that information when it is checked.",
+    examples: &["mut items: list[int] = []"],
+    common_causes: &[
+        "An empty list declaration has no type annotation or typed append.",
+        "A read or write needs the element type before the first typed append.",
+    ],
+    fixes: &["Annotate the binding with the intended element type, for example `mut items: list[int] = []`."],
+    docs_url: None,
+};
+
 pub(super) const CATALOG: &[DiagnosticCatalogEntry] = &[
     OWNERSHIP_BOUNDARY_UNPROVABLE,
     RESULT_SOURCE_INVALID,
@@ -983,6 +999,7 @@ pub(super) const CATALOG: &[DiagnosticCatalogEntry] = &[
     RUST_ITEM_WITHOUT_ADMITTED_FACTS,
     EXPRESSION_WITHOUT_TYPE,
     STATIC_VALUE_CANNOT_BE_COPIED,
+    EMPTY_LIST_WITHOUT_ELEMENT_TYPE,
     PARSER_SYNTAX,
     BIDIRECTIONAL_CONTROL_IN_SOURCE,
     MALFORMED_UNICODE_SCALAR_ESCAPE,

@@ -91,6 +91,7 @@ impl TypeChecker {
                 self.record_nominal_member_identity(&owner, span, identity);
             } else {
                 self.type_info.record_resolved_identity(span, identity);
+                self.note_open_empty_list_read(span);
             }
         }
         let Ok(source_target) = self.identifier_value_surface(name, sym_id, span) else {

@@ -371,6 +371,25 @@ pub fn binding_without_type(name: &str, span: Span) -> CompileError {
         )
 }
 
+/// Refuse an empty list with no element source, or identify the earlier use that already needed its type.
+pub fn empty_list_without_element_type(name: &str, span: Span, first_use: Option<Span>) -> CompileError {
+    let message = if first_use.is_some() {
+        format!("empty list '{name}' needs an element type before its first type-dependent use")
+    } else {
+        format!("empty list '{name}' has no element type")
+    };
+    let error = CompileError::type_error(message, span)
+        .with_stable_code("INCAN-T0141")
+        .with_primary_label("this empty list declaration needs an element type")
+        .with_hint(format!(
+            "Annotate the list with its intended element type, for example `mut {name}: list[int] = []`"
+        ));
+    match first_use {
+        Some(use_span) => error.with_related_span(use_span, "this use needs the element type before the append"),
+        None => error,
+    }
+}
+
 /// Type error for using a type-like name in value position.
 pub fn type_name_used_as_value(name: &str, span: Span) -> CompileError {
     CompileError::type_error(format!("Cannot use type '{name}' as a value"), span)

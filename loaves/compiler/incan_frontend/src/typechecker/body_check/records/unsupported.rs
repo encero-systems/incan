@@ -42,7 +42,7 @@ fn collect_expression_artifacts(value: &ExpressionArtifacts, refusals: &mut Vec<
         body_ir_open_calls,
         body_ir_open_values,
         body_ir_open_bindings,
-        body_ir_empty_list_requirements,
+        open_empty_lists,
         body_ir_callable_name_reads,
         body_ir_expr_types: _,
         body_ir_binding_types: _,
@@ -63,7 +63,7 @@ fn collect_expression_artifacts(value: &ExpressionArtifacts, refusals: &mut Vec<
         source_targets: _,
         local_partial_method_targets,
     } = value;
-    collect_nonempty!(refusals, "ExpressionArtifacts"; body_ir_open_calls, body_ir_open_values, body_ir_open_bindings, body_ir_empty_list_requirements, body_ir_callable_name_reads, body_ir_nominal_pattern_owners, computed_property_accesses, numeric_conversion_destinations, read_only_dict_lookups, chained_values_written_per_target, validated_newtype_coercions, local_partial_method_targets);
+    collect_nonempty!(refusals, "ExpressionArtifacts"; body_ir_open_calls, body_ir_open_values, body_ir_open_bindings, open_empty_lists, body_ir_callable_name_reads, body_ir_nominal_pattern_owners, computed_property_accesses, numeric_conversion_destinations, read_only_dict_lookups, chained_values_written_per_target, validated_newtype_coercions, local_partial_method_targets);
 }
 
 /// Refuse every unrepresented nonempty ReferenceArtifacts field; additions must choose a canonical capability.

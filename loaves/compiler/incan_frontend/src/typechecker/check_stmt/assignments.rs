@@ -499,6 +499,7 @@ impl TypeChecker {
         }
         self.record_read_only_binding(is_mutable, target_span);
         self.record_write_target_identity(target_span, &assign.name);
+        self.watch_empty_list(assign, span);
         self.retain_rust_value_binding(&assign.name, &assign.value);
         self.retain_body_ir_assignment_value(assign);
         self.note_function_value_binding(target_span, &assign.value);
@@ -691,7 +692,8 @@ impl TypeChecker {
         }
     }
 
-    /// Preserve the binding selected for a write at its exact authored target span.
+    /// Preserve the binding selected for a write at its exact authored target span. A write after an untyped
+    /// empty initializer requires the element contract before the assignment can be verified.
     pub(in crate::typechecker) fn record_write_target_identity(&mut self, span: Span, name: &str) {
         let resolved = self.symbols.lookup(name).and_then(|symbol_id| {
             let identity = self.symbols.identity_of(symbol_id)?.clone();
@@ -703,6 +705,11 @@ impl TypeChecker {
             Some((identity, ty))
         });
         if let Some((identity, ty)) = resolved {
+            if span != identity.declaration_span
+                && let Some(binding) = self.type_info.expressions.open_empty_lists.get_mut(&identity)
+            {
+                binding.first_write.get_or_insert(span);
+            }
             self.type_info.record_resolved_write_identity(span, name, identity, ty);
         }
     }

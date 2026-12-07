@@ -595,6 +595,7 @@ impl TypeChecker {
     ///
     /// `expected_return_ty` is the destination type, not the enclosing function's return type. Passing the immediate
     /// destination is what lets a construction be checked against the instantiation it is actually built for.
+    /// A successfully checked list append can supply the receiver's missing element type at this boundary.
     pub(in crate::typechecker::check_expr) fn check_method_call_with_expected(
         &mut self,
         base: &Spanned<Expr>,
@@ -604,7 +605,8 @@ impl TypeChecker {
         span: Span,
         expected_return_ty: Option<&ResolvedType>,
     ) -> ResolvedType {
-        self.check_method_call_site(
+        let errors_before = self.errors.len();
+        let result = self.check_method_call_site(
             MethodCallSite {
                 base,
                 method,
@@ -614,7 +616,11 @@ impl TypeChecker {
                 expected_return_ty,
             },
             None,
-        )
+        );
+        if self.errors.len() == errors_before {
+            self.infer_empty_list_append(base, args, span);
+        }
+        result
     }
 
     /// Resolve a bracketed member on the same receiver path as an ordinary method. A stored or computed member

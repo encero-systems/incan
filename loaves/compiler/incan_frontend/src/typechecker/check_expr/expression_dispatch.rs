@@ -36,18 +36,15 @@ impl TypeChecker {
                 self.retain_body_ir_reexport_call(expr, errors_before, &ty);
                 self.record_mut_arguments(MutArgumentCallee::Function(callee), expr.span, args);
                 self.require_copyable_static_arguments(args, expr.span);
-                self.retain_body_ir_empty_list_use(expr, errors_before);
                 ty
             }
             Expr::Index(base, index) => self.check_index(base, index, expr.span),
             Expr::Slice(base, slice) => self.check_slice(base, slice, expr.span),
             Expr::Field(base, field) => self.check_field(base, field, expr.span),
             Expr::MethodCall(base, method, type_args, args) => {
-                let errors_before = self.errors.len();
                 let ty = self.check_method_call(base, method, type_args, args, expr.span);
                 self.record_mut_arguments(MutArgumentCallee::Method { receiver: base, method }, expr.span, args);
                 self.require_copyable_static_arguments(args, expr.span);
-                self.retain_body_ir_empty_list_use(expr, errors_before);
                 ty
             }
             Expr::Partial(partial) => self.check_partial_expr(partial, expr.span),
@@ -340,8 +337,7 @@ impl TypeChecker {
         self.retain_declared_conversion(expr, &ty, expected)
     }
 
-    /// Check a contextually typed method call and retain its mutable-argument, empty-list and string-slice facts
-    /// against the call's own diagnostic checkpoint.
+    /// Check a contextually typed method call and retain its mutable-argument facts.
     fn check_method_call_with_contextual_facts(
         &mut self,
         expr: &Spanned<Expr>,
@@ -351,14 +347,12 @@ impl TypeChecker {
         args: &[CallArg],
         expected_ty: &ResolvedType,
     ) -> ResolvedType {
-        let errors_before = self.errors.len();
         let ty = self.check_method_call_with_expected(base, method, type_args, args, expr.span, Some(expected_ty));
         self.record_mut_arguments(MutArgumentCallee::Method { receiver: base, method }, expr.span, args);
-        self.retain_body_ir_empty_list_use(expr, errors_before);
         ty
     }
 
-    /// Check a contextually typed function call and retain its re-export, mutable-argument and empty-list facts
+    /// Check a contextually typed function call and retain its re-export and mutable-argument facts
     /// against the call's own diagnostic checkpoint, before the surrounding expression publishes its result.
     pub(super) fn check_call_with_contextual_facts(
         &mut self,
@@ -372,7 +366,6 @@ impl TypeChecker {
         let ty = self.check_call_with_expected(callee, type_args, args, expr.span, Some(expected));
         self.retain_body_ir_reexport_call(expr, errors_before, &ty);
         self.record_mut_arguments(MutArgumentCallee::Function(callee), expr.span, args);
-        self.retain_body_ir_empty_list_use(expr, errors_before);
         ty
     }
 
