@@ -10,7 +10,8 @@ use std::collections::{BTreeMap, HashSet};
 use super::{CanonicalSymbolId, IncanType, TypeCheckInfo, ast, bir, semantic_type_from_resolved};
 use incan_lang::lang::surface::constructors::ConstructorId;
 use incan_lang::lang::types::collections::{CollectionTypeId, from_str as collection_type};
-use incan_semantics_core::body_ir::nominal_carrier_key;
+use incan_lang::lang::types::ownership::{OwnershipMode, from_str as ownership_mode};
+use incan_semantics_core::body_ir::{NOMINAL_CARRIER_KEY_PREFIX, nominal_carrier_key};
 
 type Identities = BTreeMap<String, CanonicalSymbolId>;
 
@@ -119,6 +120,18 @@ pub(super) fn retain(
 /// Use the original checked leaf where projection erased its qualified name; otherwise keep the retained type.
 /// Generic owners use the same retained identity as plain nominal leaves; their arguments retain separate owners.
 fn qualify_type(ty: &mut IncanType, checked: Option<&IncanType>, identities: &Identities) {
+    qualify_type_storage(ty, checked, identities, false);
+}
+
+/// Qualify types in place and give authored shared borrows inside nominal storage the same representation as
+/// shared references already projected by returned-view and call lowering. Declaration ownership modes remain
+/// in checked callable metadata; this pass selects the concrete storage seen by all users of a nominal instance.
+fn qualify_type_storage(
+    ty: &mut IncanType,
+    checked: Option<&IncanType>,
+    identities: &Identities,
+    nominal_storage: bool,
+) {
     if let IncanType::Generic { base, .. } = ty {
         let original = match checked {
             Some(IncanType::Generic { base, .. }) => Some(IncanType::Named(base.clone())),
@@ -143,13 +156,39 @@ fn qualify_type(ty: &mut IncanType, checked: Option<&IncanType>, identities: &Id
                 *name = key;
             }
         }
-        IncanType::Generic { args, .. } | IncanType::Tuple(args) => {
+        IncanType::Generic { base, args } => {
             let original = match checked {
-                Some(IncanType::Generic { args, .. }) | Some(IncanType::Tuple(args)) => Some(args.as_slice()),
+                Some(IncanType::Generic { args, .. }) => Some(args.as_slice()),
+                _ => None,
+            };
+            let storage = nominal_storage || base.starts_with(NOMINAL_CARRIER_KEY_PREFIX);
+            for (index, element) in args.iter_mut().enumerate() {
+                qualify_type_storage(
+                    element,
+                    original.and_then(|types| types.get(index)),
+                    identities,
+                    storage,
+                );
+            }
+            if nominal_storage
+                && ownership_mode(base) == Some(OwnershipMode::Borrowed)
+                && let [value] = args.as_mut_slice()
+            {
+                *ty = IncanType::Ref(Box::new(std::mem::replace(value, IncanType::Unknown)));
+            }
+        }
+        IncanType::Tuple(args) => {
+            let original = match checked {
+                Some(IncanType::Tuple(args)) => Some(args.as_slice()),
                 _ => None,
             };
             for (index, element) in args.iter_mut().enumerate() {
-                qualify_type(element, original.and_then(|types| types.get(index)), identities);
+                qualify_type_storage(
+                    element,
+                    original.and_then(|types| types.get(index)),
+                    identities,
+                    nominal_storage,
+                );
             }
         }
         IncanType::Ref(inner) | IncanType::RefMut(inner) | IncanType::TypeToken(inner) => {
@@ -159,20 +198,20 @@ fn qualify_type(ty: &mut IncanType, checked: Option<&IncanType>, identities: &Id
                 }
                 _ => None,
             };
-            qualify_type(inner, original, identities);
+            qualify_type_storage(inner, original, identities, nominal_storage);
         }
         IncanType::NativeArray { element, .. } => {
             let original = match checked {
                 Some(IncanType::NativeArray { element, .. }) => Some(element.as_ref()),
                 _ => None,
             };
-            qualify_type(element, original, identities);
+            qualify_type_storage(element, original, identities, nominal_storage);
         }
         IncanType::Function { params, return_type } => {
             for parameter in params {
-                qualify_type(&mut parameter.ty, None, identities);
+                qualify_type_storage(&mut parameter.ty, None, identities, nominal_storage);
             }
-            qualify_type(return_type, None, identities);
+            qualify_type_storage(return_type, None, identities, nominal_storage);
         }
         _ => {}
     }

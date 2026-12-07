@@ -538,10 +538,10 @@ fn explicit_input_try_call_requires_closed_carrier_dependency_facts() -> Result<
     Ok(())
 }
 
-/// Resource-observer fixtures must reach cleanup through represented call boundaries. An ordinary helper
-/// retains its selected header but still needs non-Copy argument or nominal returned-dependency facts.
+/// Resource-observer fixtures reach cleanup through checked calls. An independent nominal result can flow into a
+/// conditional transfer whether the producing helper takes an ordinary or an explicit owned argument.
 #[test]
-fn resource_probe_wrappers_retain_exact_source_boundary_refusals() -> Result<(), Box<dyn std::error::Error>> {
+fn resource_probe_wrappers_retain_independent_call_boundaries() -> Result<(), Box<dyn std::error::Error>> {
     // A source-free label stays available after the conditional transfer of a different value.
     let literal = checked(
         "def observe(label: str) -> None:\n    print(label)\ndef consume(value: Owned[str]) -> None:\n    pass\ndef main(flag: bool) -> None:\n    value = \"initial\"\n    if flag:\n        consume(value)\n    observe(\"join\")\n",
@@ -555,19 +555,12 @@ fn resource_probe_wrappers_retain_exact_source_boundary_refusals() -> Result<(),
             .iter()
             .any(|(owner, state)| { owner.declaration_name == "main" && matches!(state, InputFlow::Checked { .. }) })
     );
-    for (source, call, reason) in [
-        (
-            "class Holder:\n    pub value: int\ndef make(value: int) -> Holder:\n    return Holder(value=value)\ndef consume(value: Owned[Holder]) -> None:\n    pass\ndef main(flag: bool) -> None:\n    value = make(1)\n    if flag:\n        consume(value)\n",
-            "make(1)",
-            "call result needs retained dependency facts",
-        ),
-        (
-            "class Holder:\n    pub value: int\ndef make(value: Owned[int]) -> Holder:\n    return Holder(value=value)\ndef consume(value: Owned[Holder]) -> None:\n    pass\ndef main(flag: bool) -> None:\n    value = make(1)\n    if flag:\n        consume(value)\n",
-            "make(1)",
-            "call result needs retained dependency facts",
-        ),
+    for source in [
+        "class Holder:\n    pub value: int\ndef make(value: int) -> Holder:\n    return Holder(value=value)\ndef consume(value: Owned[Holder]) -> None:\n    pass\ndef main(flag: bool) -> None:\n    value = make(1)\n    if flag:\n        consume(value)\n",
+        "class Holder:\n    pub value: int\ndef make(value: Owned[int]) -> Holder:\n    return Holder(value=value)\ndef consume(value: Owned[Holder]) -> None:\n    pass\ndef main(flag: bool) -> None:\n    value = make(1)\n    if flag:\n        consume(value)\n",
     ] {
         let checker = checked(source)?;
+        assert!(checker.errors.is_empty(), "{:?}", checker.errors);
         let state = checker
             .type_info
             .protocols
@@ -576,17 +569,17 @@ fn resource_probe_wrappers_retain_exact_source_boundary_refusals() -> Result<(),
             .find(|(owner, _)| owner.declaration_name == "main")
             .map(|(_, state)| state)
             .ok_or("missing caller source flow")?;
-        let InputFlow::Unavailable(unavailable) = state else {
-            return Err(format!("expected exact unavailable boundary: {state:?}").into());
+        let InputFlow::Checked { graph, .. } = state else {
+            return Err(format!("missing checked resource probe boundary: {state:?}").into());
         };
-        assert_eq!(unavailable.reason, reason);
-        assert_eq!(source.get(unavailable.span.start..unavailable.span.end), Some(call));
         assert!(
-            checker
-                .errors
+            graph
+                .invocations
                 .iter()
-                .any(|error| error.stable_code() == Some("INCAN-T0123"))
+                .any(|(span, call)| call.callee.declaration_name == "make"
+                    && source.get(span.start..span.end) == Some("make(1)"))
         );
+        assert!(graph.loans.is_empty());
     }
     Ok(())
 }

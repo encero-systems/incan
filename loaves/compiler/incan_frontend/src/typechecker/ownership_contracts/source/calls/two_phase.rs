@@ -67,7 +67,6 @@ impl Builder<'_> {
         &mut self,
         reservations: &[Reservation],
         invocation: &mut Invocation,
-        loans: &mut [LoanId],
         mut incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
         for reservation in reservations {
@@ -94,9 +93,6 @@ impl Builder<'_> {
                 reservation.span,
             );
             incoming = self.event(incoming, Event::Borrow(active), reservation.span);
-            for loan in loans.iter_mut().filter(|loan| **loan == reservation.loan) {
-                *loan = active;
-            }
             match reservation.slot {
                 ReservedSlot::Receiver => invocation.receiver = Some(active),
                 ReservedSlot::Argument(index) => {

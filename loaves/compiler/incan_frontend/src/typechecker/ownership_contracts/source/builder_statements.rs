@@ -393,6 +393,11 @@ impl Builder<'_> {
             self.retain_dependent_local(assignment, root, vec![loan], "owned result local")?;
             return Ok((incoming, true));
         }
+        if let Some(slot) = self.generic_result_slot(&assignment.value) {
+            let result = self.evaluate_generic_result(&assignment.value, slot, incoming)?;
+            self.retain_dependent_local(assignment, root, result.loans, "generic result local")?;
+            return Ok((result.incoming, true));
+        }
         if let Expr::List(entries) = &assignment.value.node
             && let Some((incoming, loans)) = self.dependent_list(entries, &incoming)?
         {

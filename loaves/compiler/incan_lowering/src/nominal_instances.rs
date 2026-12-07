@@ -15,6 +15,9 @@ use crate::nominal_frames::{
     SelectedMember, authored_nominal_frames, called_members, closed_arguments, declaration_storage,
     instantiated_nominal_frames,
 };
+use crate::signature_lifetimes::{
+    NominalSignature, NominalSignatureKey, NominalSignatures, SignatureLayouts, stored_signature_lifetimes,
+};
 use crate::symbols::type_component;
 use crate::type_parameters::{close_result_requirements, close_trait_environment, substitute};
 
@@ -116,6 +119,7 @@ pub fn specialize_nominals_with_instances(
     constructors: &ConstructorIndex,
     module: &mut BodyIrModule,
     enum_layouts: &[EnumDeclaration],
+    signatures: &mut NominalSignatures,
 ) -> Result<Vec<NominalInstance>, String> {
     let mut instances: Vec<NominalInstance> = Vec::new();
     let mut selected: Vec<SelectedMember> = Vec::new();
@@ -198,6 +202,35 @@ pub fn specialize_nominals_with_instances(
                 if instance.declaration.canonical == *canonical {
                     let closed = close_owner_body(body, instance)?;
                     if retained_body_types(constructors, module, &closed, &instances)? {
+                        if body.type_parameters.is_empty()
+                            && let Some(key) = NominalSignatureKey::for_body(&closed)
+                        {
+                            let loans = if body.returned_view.is_none() {
+                                stored_signature_lifetimes(
+                                    body,
+                                    &instance.declaration.type_parameters,
+                                    &instance.arguments,
+                                    module,
+                                    constructors,
+                                )?
+                            } else {
+                                Vec::new()
+                            };
+                            let linked = SignatureLayouts { module, constructors }.linked_loans(
+                                body,
+                                &instance.declaration.type_parameters,
+                                &instance.arguments,
+                            );
+                            if !loans.is_empty() || !linked.is_empty() {
+                                signatures.insert(
+                                    key,
+                                    NominalSignature {
+                                        lifetimes: loans,
+                                        linked,
+                                    },
+                                );
+                            }
+                        }
                         frames.push(closed);
                     }
                 }

@@ -28,6 +28,13 @@ impl TypeChecker {
         let identity = method_info.identity.clone();
         let receiver = method_info.receiver;
         let declared_params = method_info.params.clone();
+        let generic_result_source = if receiver.is_some() {
+            let bindings = self.receiver_type_param_bindings(receiver_ty);
+            let binders = bindings.keys().cloned().collect::<Vec<_>>();
+            self.generic_result_source(&method_info.return_type, &declared_params, &binders, &bindings)
+        } else {
+            None
+        };
         let returns_receiver = method_info.receiver.is_some() && method_info.return_type == ResolvedType::SelfType;
         if let Some(identity) = identity.clone() {
             self.record_selected_method_identity(&method_info, receiver_ty, source_trait, call_site_span, identity);
@@ -50,7 +57,13 @@ impl TypeChecker {
         );
         let site = call_site_span;
         if self.errors.len() == first_error {
-            self.record_selected_method_input_call(identity.as_ref(), receiver, &declared_params, call_site_span);
+            self.record_selected_method_input_call(
+                identity.as_ref(),
+                receiver,
+                &declared_params,
+                generic_result_source,
+                call_site_span,
+            );
         }
         self.type_info.calls.body_ir_self_result_methods.remove(&site);
         if returns_receiver
@@ -430,7 +443,8 @@ impl TypeChecker {
                 self.retain_contextual_literal_type(expression, expected, callee_identity.as_ref(), Some(template));
             }
             self.retain_declared_nominal_result(call_span, &info.return_type, &type_bindings, callee_identity.as_ref());
-            self.record_explicit_input_call(callee_identity.as_ref(), &resolved_params, None, call_span);
+            let source = self.generic_result_source(&info.return_type, &info.params, &[], &type_bindings);
+            self.record_explicit_input_call(callee_identity.as_ref(), &resolved_params, None, source, call_span);
         }
         // Expression checking reads a closed native frozen result through its source frozen view.
         self.type_info

@@ -18,14 +18,11 @@ pub(super) fn validate_invocation_events(
     declaration_order: bool,
 ) -> Result<(), &'static str> {
     let mut end = None;
-    let mut loans = Vec::new();
     match (invocation.receiver, &invocation.receiver_evaluation) {
         (Some(loan), Some(evaluation)) => {
             let source = graph.loans.get(loan.0).ok_or("receiver loan is absent")?;
             validate_evaluation(graph, source.span, evaluation, Some(&source.source), Some(loan), None)?;
             end = Some(evaluation.end_node);
-            loans.extend(&invocation.receiver_dependencies);
-            loans.push(loan);
         }
         (None, Some(evaluation)) if invocation.receiver_owned => {
             let receiver_span = graph
@@ -55,7 +52,6 @@ pub(super) fn validate_invocation_events(
                 None,
                 access,
             )?;
-            loans.extend(&invocation.receiver_dependencies);
             end = Some(evaluation.end_node);
         }
         (None, None) => {}
@@ -94,7 +90,6 @@ pub(super) fn validate_invocation_events(
             return Err("argument evaluation intervals are not consecutive");
         }
         end = Some(argument.evaluation.end_node);
-        loans.extend(argument.loan);
         // Resolve the expression type as well as the selected parameter: a corrupt slot cannot change Copy
         // semantics even when the declaration's public access tag happens to agree.
         if argument.loan.is_none() && argument.source.is_some() {
@@ -111,6 +106,7 @@ pub(super) fn validate_invocation_events(
     if end.is_some_and(|previous| previous + 1 != invocation.completion_node) {
         return Err("invocation completes before all input evaluations");
     }
+    let loans = graph.invocation_loan_uses(invocation);
     if loans.len() != invocation.final_accesses.len() {
         return Err("invocation final loan uses are incomplete");
     }

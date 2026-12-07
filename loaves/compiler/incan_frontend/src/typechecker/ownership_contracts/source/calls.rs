@@ -467,7 +467,6 @@ impl Builder<'_> {
         if receiver.is_none() && call.kind != super::super::InputCallKind::Indirect {
             paired.sort_by_key(|(_, (_, slot))| *slot);
         }
-        let mut loans = Vec::new();
         let mut reservations: Vec<Reservation> = Vec::new();
         let mut invocation = empty_invocation(call.callee.clone(), result_requirement, paired.len());
         let receiver_value_use = if selected_result_map_err {
@@ -479,9 +478,9 @@ impl Builder<'_> {
             let start_node = self.graph.nodes.len();
             incoming = self.event(incoming, Event::Nothing, receiver.span);
             incoming = if self.checker.type_info.native_value_receiver(span) {
-                self.evaluate_native_value_receiver(receiver, span, start_node, incoming, &mut invocation, &mut loans)?
+                self.evaluate_native_value_receiver(receiver, span, start_node, incoming, &mut invocation)?
             } else {
-                let tracking = (&mut invocation, &mut loans, &mut reservations);
+                let tracking = (&mut invocation, &mut reservations);
                 self.evaluate_borrowed_receiver(
                     call,
                     receiver,
@@ -501,10 +500,10 @@ impl Builder<'_> {
                 selected_result_map_err,
                 path_join_independent_result,
             };
-            let tracking = (&mut invocation, &mut loans, &mut reservations);
+            let tracking = (&mut invocation, &mut reservations);
             incoming = self.evaluate_call_argument(&site, written_position, expression, slot, incoming, tracking)?;
         }
-        incoming = self.complete_invocation(span, invocation, loans, &reservations, incoming)?;
+        incoming = self.complete_invocation(span, invocation, &reservations, incoming)?;
         if selected_result_map_err {
             self.require_retained_map_err(receiver, arguments, span)?;
         }

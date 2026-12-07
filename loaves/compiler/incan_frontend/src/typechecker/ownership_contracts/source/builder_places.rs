@@ -432,10 +432,22 @@ impl Builder<'_> {
         source: &Place,
         incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
-        if let Some(relation) = self.native_result_relation(value)?
-            && !relation.sources.is_empty()
-        {
-            let (incoming, loans) = self.evaluate_native_result(value, &relation, incoming)?;
+        let native = self
+            .native_result_relation(value)?
+            .filter(|relation| !relation.sources.is_empty());
+        let generic = self.generic_result_slot(value);
+        let (incoming, dependencies) = match (native, generic) {
+            (Some(relation), _) => {
+                let (outgoing, loans) = self.evaluate_native_result(value, &relation, incoming)?;
+                (outgoing, Some(loans))
+            }
+            (None, Some(slot)) => {
+                let result = self.evaluate_generic_result(value, slot, incoming)?;
+                (result.incoming, Some(result.loans))
+            }
+            (None, None) => (incoming, None),
+        };
+        if let Some(loans) = dependencies {
             if loans.is_empty()
                 || loans
                     .iter()

@@ -5,6 +5,7 @@ use super::input_flow::{self, Reader};
 use super::types::{parameter_fields, read_parameters, read_type, type_fields};
 use super::{BodyLocal, Fields, NodeBindingError, Positions, Span, span_of};
 use crate::ast::Receiver;
+use crate::ownership_metadata::SourceSlot;
 use crate::typechecker::ownership_contracts::{InputCall, InputCallKind, InputFlow, LocalMode, Unavailable, flow};
 use incan_lang::lang::types::ownership;
 use std::collections::HashMap;
@@ -46,7 +47,7 @@ pub(super) fn project(positions: &Positions, local: &BodyLocal, fields: &mut Fie
             "input-call".into(),
             positions.nodes.anchor(*span)?.path,
             "contract".into(),
-            "1".into(),
+            if call.generic_result_source.is_some() { "2" } else { "1" }.into(),
         ];
         row.push(
             match call.kind {
@@ -72,6 +73,11 @@ pub(super) fn project(positions: &Positions, local: &BodyLocal, fields: &mut Fie
             .into(),
         );
         parameter_fields(&call.parameters, &mut row)?;
+        match call.generic_result_source {
+            Some(SourceSlot::Receiver) => row.push("receiver".into()),
+            Some(SourceSlot::Parameter(slot)) => row.extend(["parameter".into(), slot.to_string()]),
+            None => {}
+        }
         fields.push(row);
     }
     for (binding, mode) in &local.protocols.explicit_local_modes {
@@ -192,7 +198,7 @@ fn restore_input_call(
     anchor: Span,
     schema: usize,
 ) -> Result<(), NodeBindingError> {
-    if schema != 1 {
+    if !matches!(schema, 1 | 2) {
         return Err(NodeBindingError::Unsupported("input-call record schema"));
     }
     let kind = match reader.token()? {
@@ -214,6 +220,21 @@ fn restore_input_call(
         _ => return Err(NodeBindingError::MissingNode),
     };
     let parameters = read_parameters(&mut reader.values)?;
+    let generic_result_source = if schema == 2 {
+        match reader.token()? {
+            "receiver" if receiver.is_some() => Some(SourceSlot::Receiver),
+            "parameter" => {
+                let slot = reader.number()?;
+                if slot >= parameters.len() {
+                    return Err(NodeBindingError::MissingNode);
+                }
+                Some(SourceSlot::Parameter(slot))
+            }
+            _ => return Err(NodeBindingError::MissingNode),
+        }
+    } else {
+        None
+    };
     if local
         .protocols
         .explicit_input_calls
@@ -226,6 +247,7 @@ fn restore_input_call(
                 callee,
                 receiver,
                 parameters,
+                generic_result_source,
             },
         )
         .is_some()

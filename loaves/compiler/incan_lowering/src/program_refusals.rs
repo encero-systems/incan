@@ -73,6 +73,7 @@ fn body_refusals(modules: &[BodyIrModule], inputs: &CensusInputs<'_>) -> Result<
         owners,
         context,
         nominal_instances,
+        nominal_signatures,
         ..
     } = plan_contexts(
         modules,
@@ -114,6 +115,7 @@ fn body_refusals(modules: &[BodyIrModule], inputs: &CensusInputs<'_>) -> Result<
         &mut inventories,
     )?;
     program.dependency_diagnostics = Arc::clone(inputs.dependency_diagnostics);
+    program.nominal_signatures = Arc::new(nominal_signatures);
     let mut refusals = Vec::new();
     let selected = ordinary_refusals(
         &context,

@@ -95,6 +95,8 @@ pub(super) struct InputCall {
     pub callee: incan_semantics_core::CanonicalSymbolId,
     pub parameters: Vec<crate::symbols::CallableParam>,
     pub receiver: Option<crate::ast::Receiver>,
+    /// Input whose stored loan survives through a generic binder shared with the selected result.
+    pub generic_result_source: Option<crate::ownership_metadata::SourceSlot>,
 }
 
 /// Declaration classification is separate from argument access. Ordinary facts are provisional until their body

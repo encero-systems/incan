@@ -144,6 +144,18 @@ impl<'a> CheckedInputBody<'a> {
 }
 
 impl TypeCheckInfo {
+    /// The substituted input whose type parameter supplies the selected source result's stored dependency.
+    pub(crate) fn retained_generic_result_source(
+        &self,
+        span: HirSourceSpan,
+    ) -> Option<&crate::ownership_metadata::SourceSlot> {
+        self.protocols
+            .explicit_input_calls
+            .get(&span)?
+            .generic_result_source
+            .as_ref()
+    }
+
     /// The selected storage owner of an indirect call with authored input modes. A projected value can have a
     /// different syntax span than its storage declaration, so the checked call fact supplies the identity.
     pub(crate) fn held_function_call_target(&self, span: HirSourceSpan) -> Option<&CanonicalSymbolId> {

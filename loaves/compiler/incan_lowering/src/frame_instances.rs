@@ -32,7 +32,7 @@ use crate::runtime_calls::{
     GovernedFrames, RuntimeInventories, redirect_runtime_calls, retain_runtime_instances, runtime_redirects,
 };
 use crate::runtime_requirements::RuntimeRetention;
-use crate::signature_lifetimes::{generic_loans, signature_lifetimes};
+use crate::signature_lifetimes::{LinkedLoan, SignatureLayouts, generic_loans, stored_signature_lifetimes};
 use crate::type_parameters::merge_instance_requests;
 use crate::type_parameters::{Instance, callable_storage_arguments, enqueue_instances, instance_queue, instantiate};
 use crate::unions::collect_unions;
@@ -88,7 +88,18 @@ pub fn lower_instances(
         let body = instantiate(&request.body, &request.arguments, &request.owned_callable_slots)?;
         let storage_arguments =
             callable_storage_arguments(&request.body, &request.arguments, &request.owned_callable_slots)?;
-        let lifetimes = signature_lifetimes(&request.body, &request.arguments)?;
+        let lifetimes = stored_signature_lifetimes(
+            &request.body,
+            &request.body.type_parameters,
+            &request.arguments,
+            templates,
+            template_constructors,
+        )?;
+        let linked_loans = SignatureLayouts {
+            module: templates,
+            constructors: template_constructors,
+        }
+        .linked_loans(&request.body, &request.body.type_parameters, &request.arguments);
         let declarations = retain_frame_nominals(template_constructors, context, templates, &body, nominal_instances)?;
         let added = !declarations.is_empty();
         context.nominal_declarations.extend(declarations);
@@ -115,6 +126,7 @@ pub fn lower_instances(
             role,
             storage_arguments: &storage_arguments,
             lifetimes,
+            linked_loans,
             source: &sources[source_index],
             file: &files[source_index],
         };
@@ -165,11 +177,13 @@ struct InstanceFrame<'a> {
     role: DecoratorFrame,
     storage_arguments: &'a [IncanType],
     lifetimes: Vec<Vec<String>>,
+    linked_loans: Vec<LinkedLoan>,
     source: &'a str,
     file: &'a str,
 }
 
-/// Lower one closed instance frame, retain it with the functions it synthesizes, and return its own requests.
+/// Lower one closed instance frame, preserving its owner signature alongside callable-argument loans. Retain the
+/// frame with the functions it synthesizes and return its own requests.
 #[allow(clippy::too_many_arguments)]
 fn lower_instance_frame(
     context: &BodyIrModule,
@@ -239,8 +253,17 @@ fn lower_instance_frame(
         refusal.in_frame(&frame.body.name, frame.file)
     })?;
     let mut retained_function = function;
-    retained_function.signature_lifetimes = frame.lifetimes.clone();
-    retained_function.generic_loans = instance_loans(program, context, frame.request, runtime_unions, intrinsics)?;
+    if !frame.lifetimes.is_empty() {
+        retained_function.signature_lifetimes.clone_from(&frame.lifetimes);
+    }
+    retained_function.generic_loans.extend(instance_loans(
+        program,
+        context,
+        frame.request,
+        &frame.linked_loans,
+        runtime_unions,
+        intrinsics,
+    )?);
     if let Some(transport) = products {
         sync_carriers(nominals, intrinsics);
         let lowered = (
@@ -271,6 +294,7 @@ fn instance_loans(
     program: &ProgramContext,
     context: &BodyIrModule,
     request: &Instance,
+    linked: &[LinkedLoan],
     unions: &[IncanType],
     intrinsics: &[EnumDeclaration],
 ) -> Result<Vec<GenericLoan>, String> {
@@ -286,7 +310,9 @@ fn instance_loans(
             "",
         )?);
     }
-    Ok(generic_loans(&request.body, &retained))
+    let mut loans = generic_loans(&request.body, &retained);
+    loans.extend(linked.iter().map(|loan| loan.plan(&retained)));
+    Ok(loans)
 }
 
 /// Keep the checked execution role and last matching source owner, refusing an instance without provenance.

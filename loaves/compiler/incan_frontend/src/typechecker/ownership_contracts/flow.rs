@@ -428,6 +428,35 @@ impl Graph {
         }
     }
 
+    /// Loans stored by a checked local, independent of temporary borrows of its outer storage.
+    pub(super) fn stored_dependencies(&self, place: &Place) -> &[LoanId] {
+        match &place.root {
+            Root::Binding(root) => self.dependent_locals.get(root).map(Vec::as_slice).unwrap_or_default(),
+            Root::Temporary { .. } => &[],
+        }
+    }
+
+    /// The invocation's final uses in evaluation order. Both source construction and replay use the same
+    /// receiver and argument loans and keep any dependencies stored by borrowed inputs live through the call.
+    pub(super) fn invocation_loan_uses(&self, invocation: &Invocation) -> Vec<LoanId> {
+        let mut loans = invocation.receiver_dependencies.clone();
+        if let Some(receiver) = invocation.receiver {
+            if let Some(source) = self.loans.get(receiver.0) {
+                loans.extend_from_slice(self.stored_dependencies(&source.source));
+            }
+            loans.push(receiver);
+        }
+        for argument in &invocation.arguments {
+            if let Some(loan) = argument.loan {
+                loans.push(loan);
+                if let Some(source) = argument.source.as_ref() {
+                    loans.extend_from_slice(self.stored_dependencies(source));
+                }
+            }
+        }
+        loans
+    }
+
     /// Create a minimal callable graph for caller-visible mutation facts when no explicit-flow rule needs the full
     /// source CFG. The real callable identity and span remain authenticated; no synthetic place or access is added.
     pub(in crate::typechecker) fn mutation_only(
