@@ -41,6 +41,20 @@ impl Builder<'_> {
                 Some(path),
             ));
         }
+        if matches!(expression.node, Expr::Field(..) | Expr::Index(..))
+            && let Some((incoming, path)) = self.projected_view_place(expression, incoming.clone())?
+        {
+            return Ok((
+                RetainedResult {
+                    incoming,
+                    loans: path.through.into_iter().collect(),
+                },
+                Some(path),
+            ));
+        }
+        if let Some(result) = self.retained_projection(expression, incoming.clone())? {
+            return Ok((result, None));
+        }
         if let Some(relation) = self.call_relation(expression)? {
             if !relation.component.is_empty() && relation.carried.is_none() {
                 let (incoming, loans) = self.evaluate_aggregate_view_call(expression, relation, incoming)?;
@@ -100,7 +114,7 @@ impl Builder<'_> {
 
     /// Lend the input's checked place or give its evaluated value storage bounded by this call. A direct view
     /// still lends its source place. A temporary holding a dependent value keeps the value's loans separately.
-    pub(super) fn borrowed_call_input(
+    pub(in crate::typechecker::ownership_contracts::source) fn borrowed_call_input(
         &mut self,
         expression: &Spanned<Expr>,
         invocation: Span,

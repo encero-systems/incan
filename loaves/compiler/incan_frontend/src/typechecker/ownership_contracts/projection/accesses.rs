@@ -3,13 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use incan_lang::lang::surface::iterator_methods::{self, IteratorMethodId};
-use incan_lang::lang::types::ownership::OwnershipMode;
 use incan_semantics_core::{HirSourceSpan, IncanInputAccess, SemanticSourceTargetKind};
 
 use super::{CheckedInputBody, flow};
 use crate::ast::{
-    AssertKind, AssignmentStmt, BindingKind, CallArg, Condition, Expr, FStringPart, ForStmt, ListEntry, Literal,
-    MatchBody, Spanned, Statement,
+    AssertKind, CallArg, Condition, Expr, FStringPart, ForStmt, ListEntry, Literal, MatchBody, Spanned, Statement,
 };
 use crate::typechecker::ownership_contracts::CallableSource;
 use crate::typechecker::type_info::CheckedCallTarget;
@@ -771,6 +769,12 @@ impl SourceAccesses<'_, '_> {
         callee: &Spanned<Expr>,
         arguments: &[CallArg],
     ) -> Result<(), &'static str> {
+        if self.proof.facts.selected_length_input_call(expression.span).is_some() {
+            let [CallArg::Positional(receiver) | CallArg::Named(_, receiver)] = arguments else {
+                return Err("selected length hook has no single receiver");
+            };
+            return self.method_access(expression, receiver, &[], false);
+        }
         if self.proof.facts.held_function_call_target(expression.span).is_some() {
             if !matches!(callee.node, Expr::Ident(_)) {
                 self.expression(callee, false)?;
@@ -898,97 +902,6 @@ impl SourceAccesses<'_, '_> {
                     && matches!(&place.root, flow::Root::Binding(identity)
                         if self.fresh_loop_locals.contains(identity))
             }))
-    }
-
-    /// Validate a declaration or whole binding replacement only after its actual initializer has been evaluated.
-    fn assignment(&mut self, assignment: &AssignmentStmt) -> Result<(), &'static str> {
-        let root = self
-            .proof
-            .facts
-            .resolved_write_identity(assignment.name_span, &assignment.name)
-            .ok_or("source assignment lacks a canonical target")?
-            .clone();
-        let mode = (root.declaration_span == assignment.name_span)
-            .then(|| self.proof.facts.protocols.explicit_local_modes.get(&root))
-            .flatten();
-        // A closure binding reads or borrows its captures where it is built; those events are its retained record's.
-        if let Expr::Closure(params, body) = &assignment.value.node {
-            return self.closure_binding(&root, &assignment.value, params, body);
-        }
-        if mode.is_none() && self.local_element_reference(assignment, &root)? {
-            return Ok(());
-        }
-        // A new unannotated local whose loan is its initializer call's result aliases a returned view: the call is
-        // evaluated, and the binding takes a borrow rather than a value. `?` takes a carried view out of its call.
-        if mode.is_none()
-            && root.declaration_span == assignment.name_span
-            && let Some(loans) = self.proof.graph.dependent_locals.get(&root)
-        {
-            let sources = match &assignment.value.node {
-                Expr::List(entries) => entries
-                    .iter()
-                    .filter_map(|entry| match entry {
-                        ListEntry::Element(value) => Some(self.proof.view_call_span(value)),
-                        ListEntry::Spread(_) => None,
-                    })
-                    .collect::<Vec<_>>(),
-                _ => vec![self.proof.view_call_span(&assignment.value)],
-            };
-            if loans.iter().any(|id| {
-                self.proof
-                    .graph
-                    .loans
-                    .get(id.0)
-                    .is_none_or(|loan| !sources.contains(&loan.span))
-            }) {
-                return Err("dependent local differs from its initializer call");
-            }
-            return self.expression(&assignment.value, false);
-        }
-        if mode.is_none()
-            && root.declaration_span == assignment.name_span
-            && let Some(id) = self.proof.graph.local_loans.get(&root)
-        {
-            let loan = self
-                .proof
-                .graph
-                .loans
-                .get(id.0)
-                .ok_or("returned view local has no result loan")?;
-            if loan.span != self.proof.view_call_span(&assignment.value) {
-                return Err("returned view local differs from its initializer call");
-            }
-            return self.expression(&assignment.value, false);
-        }
-        let source = self.place(&assignment.value)?;
-        if mode.is_some_and(|mode| matches!(mode.mode, OwnershipMode::Borrowed | OwnershipMode::BorrowedMut)) {
-            let id = self
-                .proof
-                .graph
-                .local_loans
-                .get(&root)
-                .ok_or("source alias lacks its retained loan")?;
-            let loan = self.proof.graph.loans.get(id.0).ok_or("source alias loan is absent")?;
-            if source
-                .as_ref()
-                .is_none_or(|(source, through)| source != &loan.source || *through != loan.parent)
-            {
-                return Err("source alias initializer differs from its checked storage");
-            }
-            return self.place_evaluation(&assignment.value);
-        }
-        if mode.is_some_and(|mode| mode.mode == OwnershipMode::Owned)
-            && let Some((source, _)) = &source
-        {
-            self.constrained.insert(source.root.clone());
-        }
-        self.expression(&assignment.value, true)?;
-        if mode.is_some()
-            || source.is_some_and(|(source, through)| through.is_some() || self.constrained.contains(&source.root))
-        {
-            self.constrained.insert(flow::Root::Binding(root.clone()));
-        }
-        self.name_write(root, assignment.binding, assignment.name_span)
     }
 
     /// A closure binding reads or borrows its captures where it is built, so its graph events are its retained

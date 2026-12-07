@@ -1,0 +1,17 @@
+# behavior: An ordinary mutable input forwarded to another callable writes through to the original caller
+# expect-stdout:
+#   3
+#   7
+
+def append_score(mut scores: list[int]) -> None:
+    scores.append(7)
+
+def forward(mut scores: list[int]) -> None:
+    first = scores[0]
+    println(first)
+    append_score(scores)
+
+def main() -> None:
+    mut scores = [3]
+    forward(scores)
+    println(scores[1])
