@@ -290,6 +290,9 @@ impl CheckedInputBody<'_> {
         if self.facts.immutable_ownership_value(expression) {
             return Ok(None);
         }
+        if super::super::source::call_results::call_result_projection(self.facts, expression).is_some() {
+            return Ok(None);
+        }
         match &expression.node {
             Expr::Ident(_) | Expr::SelfExpr => {
                 let identity = self

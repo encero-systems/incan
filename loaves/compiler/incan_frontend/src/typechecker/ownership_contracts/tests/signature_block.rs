@@ -351,18 +351,29 @@ fn signature_block_refuses_open_or_dependent_call_result_fields() -> Result<(), 
         "expression is not a stored place",
         "view(value)",
     )?;
-    require_unavailable(
-        "@derive(Clone)\nmodel Metadata:\n    value: str\nmodel Envelope:\n    metadata: Borrowed[Metadata]\ndef make(value: Borrowed[Metadata]) -> Envelope from value:\n    return Envelope(metadata=value)\ndef observe(value: Metadata) -> int:\n    return 1\ndef inspect(seed: Owned[int], value: Borrowed[Metadata]) -> int:\n    return observe(make(value).metadata)\n",
-        "inspect",
-        "expression is not a stored place",
-        "make(value)",
-    )?;
-    require_unavailable(
-        "@derive(Clone)\nmodel Metadata:\n    value: str\n@derive(Clone)\nmodel Description:\n    metadata: Metadata\ndef make(value: Borrowed[Description]) -> Owned[Description] from value:\n    return Description(metadata=value.metadata)\ndef observe(value: Metadata) -> int:\n    return 1\ndef inspect(seed: Owned[int], value: Borrowed[Description]) -> int:\n    return observe(make(value).metadata)\n",
-        "inspect",
-        "expression is not a stored place",
-        "make(value)",
-    )
+    Ok(())
+}
+
+/// Projection from dependent result storage reads its source loan through the last projection.
+#[test]
+fn signature_block_reads_owned_result_projection_under_its_source_loan() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"model Description:
+    value: int
+def make(value: Borrowed[Description]) -> Owned[Description] from value:
+    return Description(value=value.value)
+def inspect(value: Borrowed[Description]) -> int:
+    return make(value).value
+"#;
+    let graph = checked_graph(source, "inspect")?;
+    assert_eq!(graph.invocations.len(), 1);
+    assert!(graph.nodes.iter().any(|node| {
+        matches!(&node.event, flow::Event::Access { access: flow::Access::Read, through: Some(id), .. }
+        if source.get(node.span.start..node.span.end) == Some("make(value).value")
+            && graph.loans.get(id.0).is_some_and(|loan| {
+                source.get(loan.span.start..loan.span.end) == Some("make(value)")
+            }))
+    }));
+    Ok(())
 }
 
 /// The outer canonical Field identity is part of classification authority; changing it after checking must close the

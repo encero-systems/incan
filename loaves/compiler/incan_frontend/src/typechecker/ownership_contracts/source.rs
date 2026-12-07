@@ -490,6 +490,9 @@ impl Builder<'_> {
             return Ok(incoming);
         }
         self.require_operator_call_access(expression)?;
+        if let Some(projection) = call_results::call_result_projection(&self.checker.type_info, expression) {
+            return self.read_call_result_projection(expression, projection, incoming);
+        }
         if let Some(outgoing) = self.projected_view_access(expression, &incoming, consume)? {
             return Ok(outgoing);
         }

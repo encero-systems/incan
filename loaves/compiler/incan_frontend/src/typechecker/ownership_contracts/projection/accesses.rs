@@ -297,6 +297,30 @@ impl SourceAccesses<'_, '_> {
 
     /// Match one stored-place read or move, including dependencies held by an owned aggregate local.
     fn stored_place_access(&mut self, expression: &Spanned<Expr>, consume: bool) -> Result<(), &'static str> {
+        if let Some(projection) =
+            super::super::source::call_results::call_result_projection(self.proof.facts, expression)
+        {
+            self.expression(projection.call, false)?;
+            for index in projection.indices {
+                self.expression(index, false)?;
+            }
+            if projection.retains_source {
+                let loans: Vec<_> = self
+                    .proof
+                    .graph
+                    .loans
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, loan)| loan.span == projection.call.span)
+                    .map(|(index, _)| flow::LoanId(index))
+                    .collect();
+                if loans.is_empty() {
+                    return Err("call result projection has no retained source loan");
+                }
+                self.closure_capture_accesses(expression.span, &loans)?;
+            }
+            return Ok(());
+        }
         self.place_evaluation(expression)?;
         let (place, through) = self.place(expression)?.ok_or("source access has no stored place")?;
         if let flow::Root::Binding(root) = &place.root

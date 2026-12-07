@@ -13,6 +13,58 @@ use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolNa
 
 use super::super::{InputCallKind, flow};
 
+/// One checked projection rooted in a call that produces its own storage.
+pub(in crate::typechecker::ownership_contracts) struct CallResultProjection<'a> {
+    pub call: &'a Spanned<Expr>,
+    /// Checked index operands, innermost first, in their evaluation order.
+    pub indices: Vec<&'a Spanned<Expr>>,
+    pub retains_source: bool,
+}
+
+/// Select fields and builtin indices on an owned result or a result carrying a borrow in its own storage.
+/// A direct returned view still uses the source place named by its checked contract.
+pub(in crate::typechecker::ownership_contracts) fn call_result_projection<'a>(
+    facts: &TypeCheckInfo,
+    expression: &'a Spanned<Expr>,
+) -> Option<CallResultProjection<'a>> {
+    if !matches!(expression.node, Expr::Field(..) | Expr::Index(..)) {
+        return None;
+    }
+    let mut value = expression;
+    let mut indices = Vec::new();
+    loop {
+        match &value.node {
+            Expr::Paren(inner) => value = inner,
+            Expr::Field(base, _) => {
+                stored_projection_identity(facts, value)?;
+                value = base;
+            }
+            Expr::Index(base, index) if facts.resolved_operator_call(value.span).is_none() => {
+                indices.push(index.as_ref());
+                value = base;
+            }
+            Expr::Call(..) | Expr::MethodCall(..) => break,
+            _ => return None,
+        }
+    }
+    let call = facts.protocols.explicit_input_calls.get(&value.span)?;
+    let contract = facts.selected_input_contract(call).ok()?;
+    let owned = crate::ownership_metadata::owned_result(contract).ok()?.is_some();
+    let owns_carried_view = crate::ownership_metadata::returned_view(contract)
+        .ok()?
+        .is_some_and(|view| !view.component.is_empty() && view.carried.is_none());
+    if !owned && !owns_carried_view {
+        return None;
+    }
+    let retains_source = owns_carried_view || crate::ownership_metadata::owned_result_source(contract).ok()?.is_some();
+    indices.reverse();
+    Some(CallResultProjection {
+        call: value,
+        indices,
+        retains_source,
+    })
+}
+
 /// Select the checked identity for one stored projection.
 ///
 /// Ordinary fields carry their canonical `Field` identity. A newtype's physical `.0` slot deliberately carries the

@@ -441,6 +441,9 @@ impl Builder<'_> {
         if self.checker.type_info.immutable_ownership_value(expression) {
             return Ok(None);
         }
+        if super::call_results::call_result_projection(&self.checker.type_info, expression).is_some() {
+            return Ok(None);
+        }
         match &expression.node {
             Expr::Field(_, _) if self.fresh_newtype_slot(expression).is_some() => Ok(None),
             Expr::Ident(_) | Expr::SelfExpr | Expr::Field(_, _) | Expr::Index(_, _) => self.place(expression).map(Some),

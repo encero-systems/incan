@@ -10,6 +10,61 @@ use crate::resolved_type_subst::{substitute_resolved_type, type_param_subst_map}
 use crate::symbols::TypeInfo;
 
 impl Builder<'_> {
+    /// Evaluate the call and indices once. A result carrying a source dependency keeps it live through the last
+    /// projection read, while producing a projected value with independent storage.
+    pub(super) fn read_call_result_projection(
+        &mut self,
+        expression: &Spanned<Expr>,
+        projection: super::call_results::CallResultProjection<'_>,
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        let call = projection.call;
+        let mut loans = Vec::new();
+        let mut outgoing = if projection.retains_source {
+            let ty = self.checker.type_info.expr_type(expression.span).ok_or(Unavailable {
+                span: expression.span,
+                reason: "call result projection has no checked type".into(),
+            })?;
+            if self.checker.type_holds_borrow(ty) || self.checker.type_holds_native_loan(ty) {
+                return Err(Unavailable {
+                    span: expression.span,
+                    reason: "call result projection needs checked retained dependency facts".into(),
+                });
+            }
+            if let Some(relation) = self.owned_relation(call)? {
+                let (outgoing, path) = self.evaluate_view_call(call, relation, incoming)?;
+                loans.extend(path.through);
+                outgoing
+            } else {
+                let relation = self.call_relation(call)?.ok_or(Unavailable {
+                    span: call.span,
+                    reason: "call result has no checked source dependency".into(),
+                })?;
+                let (outgoing, dependencies) = self.evaluate_aggregate_view_call(call, relation, incoming)?;
+                loans = dependencies;
+                outgoing
+            }
+        } else {
+            self.expression(call, incoming, false)?
+        };
+        for index in projection.indices {
+            outgoing = self.expression(index, outgoing, false)?;
+        }
+        for id in loans {
+            let source = self.graph.loans[id.0].source.clone();
+            outgoing = self.event(
+                outgoing,
+                super::Event::Access {
+                    place: source,
+                    access: super::Access::Read,
+                    through: Some(id),
+                },
+                expression.span,
+            );
+        }
+        Ok(outgoing)
+    }
+
     /// A checked tuple evaluates each independent value or transferred element at its written position.
     pub(super) fn tuple_construction(
         &mut self,

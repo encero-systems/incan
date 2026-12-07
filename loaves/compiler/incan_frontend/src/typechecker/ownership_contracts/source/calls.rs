@@ -698,6 +698,8 @@ impl Builder<'_> {
             .type_info
             .constructor_field_binding(expression.span)
             .is_some();
+        let fresh_projection =
+            super::call_results::call_result_projection(&self.checker.type_info, expression).is_some();
         let independent_source_result = self.independent_source_call_result(expression.span);
         let independent_callable_result = self.checker.held_function_result_has_no_loan(expression.span, ty);
         let standard_path_join_result = match &expression.node {
@@ -722,6 +724,7 @@ impl Builder<'_> {
         if !plain_result(ty)
             && !matches!(expression.node, Expr::List(_))
             && !fresh_constructor
+            && !fresh_projection
             && !independent_source_result
             && !independent_callable_result
             && !standard_path_join_result
