@@ -149,13 +149,18 @@ impl TypeChecker {
         }
     }
 
-    /// Admit native Clone and Copy only from a complete metadata record's unconditional implementation. Conditional
-    /// templates and absent facts remain unknown; a type name or the presence of a similarly named method is never
-    /// proof.
+    /// Admit native Clone and Copy from a complete unconditional record or a solved fixed-array impl template.
+    /// A similarly named method is no evidence for a trait.
     pub(super) fn native_derive_support(&self, ty: &ResolvedType, derive: DeriveId) -> DeriveSupport {
         let paths = derives::rust_ownership_trait_paths(derive);
         if paths.is_empty() {
             return DeriveSupport::Unknown;
+        }
+        if paths
+            .iter()
+            .any(|path| self.native_array_trait_evidence(ty, path) == Some(true))
+        {
+            return DeriveSupport::Supported;
         }
         let Some((path, _, _, _)) = self.rust_identity_for_type(ty) else {
             return DeriveSupport::Unknown;

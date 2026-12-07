@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 /// The cache layout's version; a reader refuses any other. Version 10 stores each distinct string once and compresses
 /// the sections and record blocks with Snappy. Version 11 prefixes each item with its small type-alias projection so
 /// speculative alias checks do not restore and retain the complete item.
-pub const RUST_ABI_CACHE_VERSION: u32 = 12;
+pub const RUST_ABI_CACHE_VERSION: u32 = 13;
 
 /// Earliest shipped layout whose index can identify requests for the current extractor.
 const SHIPPED_INDEX_VERSION: u32 = 10;
@@ -843,6 +843,7 @@ mod tests {
                         mutable_reference: false,
                         self_type: format!("{path}<T>"),
                         type_params: vec!["T".to_owned()],
+                        const_params: Vec::new(),
                         type_arguments: vec!["T".to_owned()],
                         bounds: Vec::new(),
                         associated_type_bindings: vec![RustAssociatedTypeBinding {

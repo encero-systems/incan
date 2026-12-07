@@ -483,7 +483,7 @@ impl TypeChecker {
     /// Array lengths bind only from integer literals. Another open expression contributes no fact, and a conflicting
     /// literal marks the binder unknown so ordinary call inference refuses it. Nested arrays recurse through the same
     /// relation; non-array elements use the existing structural type-parameter unifier.
-    pub(super) fn infer_rust_array_display_bindings(
+    pub(in crate::typechecker) fn infer_rust_array_display_bindings(
         &self,
         template: &str,
         actual: &str,

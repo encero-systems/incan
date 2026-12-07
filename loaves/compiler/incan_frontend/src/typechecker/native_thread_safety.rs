@@ -60,6 +60,22 @@ impl TypeChecker {
                         .is_some_and(|target| self.rust_trait_carriers_match(&target, ty))
             })
     }
+
+    /// Prove a fixed-array trait bound only from an exact matching retained impl and its closed predicates.
+    pub(super) fn native_array_trait_evidence(&self, ty: &ResolvedType, path: &str) -> Option<bool> {
+        let ResolvedType::RustPath(display) = ty else {
+            return None;
+        };
+        if !display.starts_with('[') || !matches!(syn::parse_str(display), Ok(syn::Type::Array(_))) {
+            return None;
+        }
+        ThreadSafety {
+            checker: self,
+            visiting: HashSet::new(),
+            back_edges: 0,
+        }
+        .prove_array_impl(ty, path)
+    }
 }
 
 /// A coinductive proof of an auto trait. A recursive edge assumes the enclosing obligation succeeds, but a proof
@@ -438,6 +454,36 @@ impl ThreadSafety<'_> {
             })
             .then_some(true)
     }
+
+    /// Array implementations share the Rust impl Self relation, including const inference. Inspect their ordinary
+    /// bounds only after that relation has bound the length and element.
+    fn prove_array_impl(&mut self, ty: &ResolvedType, path: &str) -> Option<bool> {
+        let metadata = self.checker.rust_item_metadata_for_path(path)?;
+        let RustItemKind::Trait(info) = &metadata.kind else {
+            return None;
+        };
+        let mut answer = None;
+        for implementation in &info.implementations {
+            if implementation.const_params.is_empty() {
+                continue;
+            }
+            let Some(bindings) = self.checker.rust_impl_self_bindings(implementation, ty) else {
+                continue;
+            };
+            let predicates = all(implementation.bounds.iter().map(|predicate| {
+                let subject = self.checker.native_rust_signature_type(&predicate.self_type, "");
+                let subject = self.checker.rust_inference_type(&subject, &implementation.type_params);
+                self.prove_predicate(&substitute_resolved_type(&subject, &bindings), predicate)
+            }));
+            if predicates == Some(true) {
+                return predicates;
+            }
+            if predicates == Some(false) {
+                answer = predicates;
+            }
+        }
+        answer
+    }
 }
 
 /// A conjunction is false when any component fails, including when another component lacks evidence.
@@ -451,4 +497,81 @@ fn all(answers: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use incan_lang::interop::{RustImplementedTrait, RustItemMetadata, RustTraitInfo, RustVisibility};
+
+    use super::{ResolvedType, RustItemKind, RustTraitBound, TypeChecker};
+    use crate::loaf_index::LoafIndex;
+    use crate::rust_abi_cache::{RustAbiCache, encode_rust_abi_cache};
+
+    /// A fixed array's recorded Clone implementation binds both its length and its element obligation.
+    #[test]
+    fn fixed_array_clone_uses_its_recorded_const_impl() -> Result<(), Box<dyn std::error::Error>> {
+        let path = "core::clone::Clone";
+        let implementations = vec![
+            RustImplementedTrait {
+                path: path.into(),
+                mutable_reference: false,
+                self_type: "[T; N]".into(),
+                type_params: vec!["T".into()],
+                const_params: vec!["N".into()],
+                type_arguments: Vec::new(),
+                bounds: vec![RustTraitBound {
+                    self_type: "T".into(),
+                    path: path.into(),
+                    type_arguments: Vec::new(),
+                    associated_type_bindings: Vec::new(),
+                }],
+                associated_type_bindings: Vec::new(),
+            },
+            RustImplementedTrait {
+                path: path.into(),
+                mutable_reference: false,
+                self_type: "u8".into(),
+                type_params: Vec::new(),
+                const_params: Vec::new(),
+                type_arguments: Vec::new(),
+                bounds: Vec::new(),
+                associated_type_bindings: Vec::new(),
+            },
+        ];
+        let item = RustItemMetadata {
+            canonical_path: path.into(),
+            definition_path: None,
+            visibility: RustVisibility::Public,
+            kind: RustItemKind::Trait(RustTraitInfo {
+                is_in_prelude: true,
+                type_params: Vec::new(),
+                bounds: Vec::new(),
+                items: Vec::new(),
+                implementations,
+                derive_macro: None,
+            }),
+        };
+        let mut loaves = LoafIndex::default();
+        loaves.add_rust_abi_cache(Arc::new(RustAbiCache::decode_owned(encode_rust_abi_cache(
+            &BTreeMap::from([(path.into(), item)]),
+        )?)?));
+        let mut checker = TypeChecker::new();
+        checker.set_loaves(Arc::new(loaves));
+        assert_eq!(
+            checker.native_array_trait_evidence(&ResolvedType::RustPath("[u8; 4]".into()), path),
+            Some(true),
+        );
+        assert_eq!(
+            checker.native_array_trait_evidence(&ResolvedType::RustPath("[u8; N]".into()), path),
+            None,
+        );
+        assert_eq!(
+            checker.native_array_trait_evidence(&ResolvedType::RustPath("[i16; 4]".into()), path),
+            None,
+        );
+        Ok(())
+    }
 }

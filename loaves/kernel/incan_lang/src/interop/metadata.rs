@@ -266,6 +266,9 @@ pub struct RustImplementedTrait {
     pub self_type: String,
     /// Native impl type binders, before substitution into the trait reference.
     pub type_params: Vec<String>,
+    /// Native impl const binders retained separately from the type binder list.
+    #[serde(default)]
+    pub const_params: Vec<String>,
     /// Trait arguments after Self, in native declaration order.
     pub type_arguments: Vec<String>,
     /// Conditions that must hold before this implementation applies.
@@ -290,7 +293,7 @@ pub struct RustTraitBound {
 impl RustImplementedTrait {
     /// Whether this record proves a closed implementation without solving generic predicates.
     pub fn is_unconditional(&self) -> bool {
-        self.type_params.is_empty() && self.bounds.is_empty()
+        self.type_params.is_empty() && self.const_params.is_empty() && self.bounds.is_empty()
     }
 }
 

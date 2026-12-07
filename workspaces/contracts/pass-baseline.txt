@@ -658,3 +658,4 @@ behavior/ownership_values_and_fields/stored_set_element_ownership
 behavior/ownership_values_and_fields/stored_variant_payload_ownership
 interop/calls/rust_thread_safety
 project/refusals/rust_thread_safety
+interop/calls/rust_array_const_impl

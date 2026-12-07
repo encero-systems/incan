@@ -644,6 +644,15 @@ impl TypeChecker {
             if bound.self_type == implementation.self_type {
                 actual = self.rust_native_self_binding(owner, actual);
             }
+            if bound.type_arguments.is_empty()
+                && bound.associated_type_bindings.is_empty()
+                && let Some(satisfied) = self.native_array_trait_evidence(&actual, &bound.path)
+            {
+                if !satisfied {
+                    return false;
+                }
+                continue;
+            }
             if self.active_type_param_name(&actual).is_some() {
                 if !self.type_satisfies_explicit_bound(&actual, &bound.path) {
                     return false;

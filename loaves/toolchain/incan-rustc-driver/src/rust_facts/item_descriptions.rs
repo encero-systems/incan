@@ -496,8 +496,8 @@ pub(super) fn trait_impls<'tcx>(
         .collect()
 }
 
-/// Extract one positive implementation once for both owner and trait ABIs. Const binders remain unsupported;
-/// associated definitions and complete retained trait predicates keep their native declaration identities. Nominal
+/// Extract one positive implementation for both owner and trait ABIs. Const binders, associated definitions and
+/// retained trait predicates keep their native declaration identities. Nominal
 /// associated outputs join the same metadata closure as method returns, so their public methods remain inspectable.
 pub(super) fn trait_impl_template(
     tcx: TyCtxt<'_>,
@@ -516,14 +516,6 @@ pub(super) fn recorded_impl_template(
     implementation: DefId,
     named: &mut HashSet<DefId>,
 ) -> Option<RustImplementedTrait> {
-    if tcx
-        .generics_of(implementation)
-        .own_params
-        .iter()
-        .any(|parameter| matches!(parameter.kind, ty::GenericParamDefKind::Const { .. }))
-    {
-        return None;
-    }
     let reference = tcx
         .impl_trait_ref(implementation)
         .instantiate_identity()
@@ -552,6 +544,13 @@ pub(super) fn recorded_impl_template(
             .own_params
             .iter()
             .filter(|parameter| matches!(parameter.kind, ty::GenericParamDefKind::Type { .. }))
+            .map(|parameter| parameter.name.to_string())
+            .collect(),
+        const_params: tcx
+            .generics_of(implementation)
+            .own_params
+            .iter()
+            .filter(|parameter| matches!(parameter.kind, ty::GenericParamDefKind::Const { .. }))
             .map(|parameter| parameter.name.to_string())
             .collect(),
         type_arguments: reference.args.types().skip(1).map(|ty| display(tcx, ty)).collect(),

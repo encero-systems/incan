@@ -121,6 +121,7 @@ fn native_facts() -> crate::loaf_index::LoafIndex {
         mutable_reference: false,
         self_type: self_type.into(),
         type_params: type_params.iter().map(|name| (*name).to_owned()).collect(),
+        const_params: Vec::new(),
         type_arguments: vec![argument.into()],
         bounds: Vec::new(),
         associated_type_bindings: vec![RustAssociatedTypeBinding {
@@ -152,6 +153,7 @@ fn native_facts() -> crate::loaf_index::LoafIndex {
             mutable_reference: false,
             self_type: "usize".into(),
             type_params: vec!["T".into()],
+            const_params: Vec::new(),
             type_arguments: vec!["[T]".into()],
             bounds: Vec::new(),
             associated_type_bindings: vec![RustAssociatedTypeBinding {
