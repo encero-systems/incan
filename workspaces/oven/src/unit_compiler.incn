@@ -184,6 +184,7 @@ pub def compile_prepared_unit_completion(
         native.append("--no-codegraph")
     if let Some(digest) = plan_selection_digest:
         native += ["--plan-module-selection-digest", digest]
+    mut plan_report = report_directory
     if let Some(records) = graph_body_records:
         records_path = records_directory.unwrap_or(Path(f"{path.0}.graph-body-records"))
         mut observed_reference: Option[str] = None
@@ -199,13 +200,13 @@ pub def compile_prepared_unit_completion(
         discard_graph_body_output(output_path)?
         discard_file(checker_record_report_path(output_path))
         native += ["--graph-body-output", output_path.0]
-        report = match report_directory:
-            Some(current) => current
-            None => plan_record_report_path(unit, key, toolchain.typed_unit_descriptions())
         if report_directory is None:
+            report = plan_record_report_path(unit, key, toolchain.typed_unit_descriptions())
             if report.exists():
                 remove_dir_all(report.0).map_err((error) => f"cannot replace plan record report {report.0}: {error}")?
             report.mkdir(true, true).map_err((error) => f"plan record report: cannot {error.message()}")?
+            plan_report = Some(report)
+    if let Some(report) = plan_report:
         native += ["--plan-record-report", report.0]
     if let Some(checked_output) = library_checked_output:
         native += ["--graph-body-output", checked_output.0]
