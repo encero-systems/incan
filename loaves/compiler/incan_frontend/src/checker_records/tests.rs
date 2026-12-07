@@ -883,3 +883,40 @@ fn restored_repeated_method_on_an_imported_return_type_skips_statements() -> Res
     );
     Ok(())
 }
+
+/// A checked module-qualified generic constructor remains valid when its owner is restored.
+#[test]
+fn restored_module_alias_passes_the_final_type_guard() -> Result<(), Box<dyn std::error::Error>> {
+    let (loaves, _directory) = provider_index("pub enum Packet[T]:\n    Value(T)\n")?;
+    let source = concat!(
+        "from pub::provider import Packet\n",
+        "import pub::provider as shapes\n\n",
+        "def make() -> Packet[int]:\n",
+        "    return shapes.Packet.Value(3)\n",
+    );
+    let original = program(source)?;
+    let module = vec!["main".to_owned()];
+    let mut fresh = TypeChecker::new();
+    fresh.set_current_module_path(Some(module.clone()));
+    fresh.set_loaves(Arc::clone(&loaves));
+    fresh
+        .check_test_program(&original)
+        .map_err(|errors| format!("{errors:?}"))?;
+
+    let mut outputs = checked_owner_record_outputs(&original, &fresh, &module)?;
+    let Some(CheckedOwnerRecordOutput::Value(owner)) = outputs.pop() else {
+        return Err("missing checked body for module-qualified constructor".into());
+    };
+    let moved = program(&format!(
+        "# Shift the alias read to its current source coordinates.\n{source}"
+    ))?;
+    let mut replayed = TypeChecker::new();
+    replayed.set_current_module_path(Some(module));
+    replayed.set_loaves(loaves);
+    replayed.set_graph_body_records(super::GraphBodyRecords::new(vec![selected_graph_record(owner)?])?);
+    let result = replayed.check_test_program(&moved);
+    assert_eq!(replayed.check_work().function_bodies, 0, "{result:?}");
+    assert_eq!(replayed.check_work().body_view_reuses, 1, "{result:?}");
+    result.map_err(|errors| format!("{errors:?}"))?;
+    Ok(())
+}

@@ -516,6 +516,9 @@ def codec_fault_controls(encoded: bytes, record: CheckedRecord) -> None:
             Ok(_) => pass
             _ => assert false
     for field in [
+        CanonicalField(family="identifier", node="root", selector="namespace", values=["module"]),
+        CanonicalField(family="identifier", node="root", selector="namespace", values=["rust-import"]),
+        CanonicalField(family="type", node="root", selector="vocabulary-expr", values=["unknown"]),
         CanonicalField(family="native-value", node="root", selector="type", values=["identity", "int"]),
         CanonicalField(family="artifact-rust", node="root", selector="arg_coercions", values=["&T", "borrow", "int"]),
         CanonicalField(family="artifact-rust", node="root", selector="value_item_paths", values=["identity", "m::T"]),
@@ -534,6 +537,9 @@ def codec_fault_controls(encoded: bytes, record: CheckedRecord) -> None:
             _ => assert false
 
     for field in [
+        CanonicalField(family="identifier", node="root", selector="namespace", values=["value"]),
+        CanonicalField(family="identifier", node="", selector="namespace", values=["module"]),
+        CanonicalField(family="type", node="", selector="vocabulary-expr", values=["unknown"]),
         CanonicalField(family="artifact-rust", node="root", selector="arg_coercions", values=["&T", "future", "int"]),
         CanonicalField(family="artifact-rust", node="root", selector="value_item_paths", values=["", "m::T"]),
         CanonicalField(family="artifact-rust", node="root", selector="field_values", values=["int", "some"]),

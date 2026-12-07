@@ -242,13 +242,25 @@ pub(super) fn project_calls(
     Ok(())
 }
 
-/// Select complete supported expression maps. Their native field names are schema selectors, not memory offsets.
+/// Select complete supported expression maps. The final type guard's exemptions travel on the classified identifier
+/// or expression-type row for the same node so both facts survive replay without a second row.
 pub(super) fn project_expressions(
     positions: &Positions,
     local: &BodyLocal,
     fields: &mut Fields,
 ) -> Result<(), NodeBindingError> {
     let expressions = &local.expressions;
+    if expressions
+        .namespace_name_spans
+        .iter()
+        .any(|span| !expressions.ident_kinds.contains_key(span))
+        || expressions
+            .unchecked_vocabulary_spans
+            .iter()
+            .any(|span| !expressions.expr_types.contains_key(span))
+    {
+        return Err(NodeBindingError::Unsupported("unpaired expression type exemption"));
+    }
     for (selector, values) in [
         ("expr", &expressions.expr_types),
         ("body-expr", &expressions.body_ir_expr_types),
@@ -256,6 +268,11 @@ pub(super) fn project_expressions(
         ("destination", &expressions.value_destination_types),
     ] {
         for (span, ty) in values {
+            let selector = if selector == "expr" && expressions.unchecked_vocabulary_spans.contains(span) {
+                "vocabulary-expr"
+            } else {
+                selector
+            };
             let mut row = vec!["type".into(), positions.nodes.anchor(*span)?.path, selector.into()];
             type_fields(ty, &mut row)?;
             fields.push(row);
@@ -301,10 +318,18 @@ pub(super) fn project_expressions(
             crate::typechecker::type_info::IdentKind::RustValue => "rust-value",
             crate::typechecker::type_info::IdentKind::Trait => "trait",
         };
+        let selector = if expressions.namespace_name_spans.contains(span) {
+            if !matches!(tag, "module" | "rust-import") {
+                return Err(NodeBindingError::Unsupported("namespace identifier kind"));
+            }
+            "namespace"
+        } else {
+            "kind"
+        };
         fields.push(vec![
             "identifier".into(),
             positions.nodes.anchor(*span)?.path,
-            "kind".into(),
+            selector.into(),
             tag.into(),
         ]);
     }

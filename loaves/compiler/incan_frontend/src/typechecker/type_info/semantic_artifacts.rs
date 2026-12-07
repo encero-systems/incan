@@ -153,6 +153,10 @@ pub struct ExpressionArtifacts {
     pub body_ir_parameter_requirements: HashMap<CanonicalSymbolId, Option<ResolvedType>>,
     /// Resolved expression types keyed by original-source range and compiler-owned expansion context.
     pub expr_types: HashMap<crate::ast::Span, ResolvedType>,
+    /// Validated namespace reads, including qualified path heads that have no ordinary expression type.
+    pub(crate) namespace_name_spans: HashSet<Span>,
+    /// Unexpanded vocabulary blocks and embedded fragments whose value contract belongs to the vocabulary.
+    pub(crate) unchecked_vocabulary_spans: HashSet<Span>,
     /// Canonical named-type leaves of each checked expression type, addressed by generic/tuple child indices.
     ///
     /// The checker selects these identities while its accepted type bindings are available. Consumers retain the

@@ -49,6 +49,8 @@ fn collect_expression_artifacts(value: &ExpressionArtifacts, refusals: &mut Vec<
         body_ir_nominal_pattern_owners,
         body_ir_parameter_requirements: _,
         expr_types: _,
+        namespace_name_spans: _,
+        unchecked_vocabulary_spans: _,
         expression_type_identities: _,
         assignment_binding_types: _,
         computed_property_accesses,

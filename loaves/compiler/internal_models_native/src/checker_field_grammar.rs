@@ -191,8 +191,10 @@ fn field_end(field: &CanonicalField) -> Result<usize, CodecFault> {
     let unsupported = |name: &str| Err(CodecFault::Unsupported(name.to_owned()));
     match field.family.as_str() {
         "type" => {
-            if !matches!(selector, "expr" | "body-expr" | "assignment" | "destination") {
-                return unsupported(selector);
+            match selector {
+                "expr" | "body-expr" | "assignment" | "destination" => {}
+                "vocabulary-expr" if node => {}
+                _ => return unsupported(selector),
             }
             type_end(values, 0, 0)
         }
@@ -234,6 +236,10 @@ fn field_end(field: &CanonicalField) -> Result<usize, CodecFault> {
             Ok(1)
         }
         "parameter" => type_end(values, 0, 0),
+        "identifier" if selector == "namespace" => match values {
+            [kind] if node && matches!(kind.as_str(), "module" | "rust-import") => Ok(1),
+            _ => Err(Malformed),
+        },
         "identifier" => {
             if selector != "kind" || values.len() != 1 || !IDENTIFIER_KINDS.contains(&values[0].as_str()) {
                 return unsupported("identifier");
