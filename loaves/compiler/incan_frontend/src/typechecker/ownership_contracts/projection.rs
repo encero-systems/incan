@@ -219,6 +219,24 @@ impl TypeCheckInfo {
         &self,
         call: &InputCall,
     ) -> Result<Option<&crate::ownership_metadata::CheckedOwnershipContract>, &'static str> {
+        self.checked_input_contract(call, false)
+    }
+
+    /// Authenticate the instantiation selected for the prospective source graph. The native proof still requires
+    /// the executable profile's concrete header.
+    pub(super) fn selected_prospective_input_contract(
+        &self,
+        call: &InputCall,
+    ) -> Result<Option<&crate::ownership_metadata::CheckedOwnershipContract>, &'static str> {
+        self.checked_input_contract(call, true)
+    }
+
+    /// Read the checked contract for either consumer of the same selected declaration.
+    fn checked_input_contract(
+        &self,
+        call: &InputCall,
+        prospective: bool,
+    ) -> Result<Option<&crate::ownership_metadata::CheckedOwnershipContract>, &'static str> {
         let contract = self.declarations.ownership_contracts.get(&call.callee);
         match call.kind {
             // A native call's contract is the one its selected Rust signature gives it.
@@ -244,7 +262,7 @@ impl TypeCheckInfo {
                 }
                 Ok(Some(contract))
             }
-            InputCallKind::Ordinary => self.ordinary_input_contract(call, contract),
+            InputCallKind::Ordinary => self.ordinary_input_contract(call, contract, prospective),
             InputCallKind::Indirect => {
                 if !matches!(
                     call.callee.kind,
@@ -263,13 +281,14 @@ impl TypeCheckInfo {
         }
     }
 
-    /// Authenticate an ordinary invocation: the compiler-selected `Clone.clone` and `Result.map_err` surfaces have no
-    /// contract, and any other ordinary callee must be a canonical source declaration whose checked header the call
-    /// keeps unchanged.
+    /// Authenticate an ordinary invocation from its canonical source declaration and checked call-site header.
+    /// The current executable proof also requires its admitted declaration shape. The compiler-owned clone and
+    /// error-mapping operations authenticate their respective builtin selections.
     fn ordinary_input_contract(
         &self,
         call: &InputCall,
         contract: Option<&crate::ownership_metadata::CheckedOwnershipContract>,
+        prospective: bool,
     ) -> Result<Option<&crate::ownership_metadata::CheckedOwnershipContract>, &'static str> {
         let selected_clone = call.callee
             == crate::symbols::canonical_builtin_member_identity(
@@ -305,6 +324,11 @@ impl TypeCheckInfo {
         }
         if self.call_site_callable_params(call.site) != Some(call.parameters.as_slice()) {
             return Err("ordinary invocation differs from its selected call-site header");
+        }
+        // The call binder has already authenticated the selected declaration and closed its argument slots.
+        // The prospective graph consumes that source header, including instantiations and parameter adapters.
+        if prospective {
+            return Ok(None);
         }
         let Some(binding) = self.ordinary_header_binding(call)? else {
             return Ok(None);

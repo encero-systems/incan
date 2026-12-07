@@ -166,7 +166,7 @@ impl Builder<'_> {
             span,
             reason: reason.into(),
         };
-        let contract = self.checker.type_info.selected_input_contract(call).map_err(refusal)?;
+        let contract = self.selected_call_contract(call).map_err(refusal)?;
         Ok(crate::ownership_metadata::returned_view(contract)
             .map_err(refusal)?
             .map(|view| ViewRelation {
@@ -197,7 +197,7 @@ impl Builder<'_> {
             span,
             reason: reason.into(),
         };
-        let contract = self.checker.type_info.selected_input_contract(call).map_err(refusal)?;
+        let contract = self.selected_call_contract(call).map_err(refusal)?;
         let Some((_, source)) = crate::ownership_metadata::owned_result_source(contract).map_err(refusal)? else {
             return Ok(None);
         };

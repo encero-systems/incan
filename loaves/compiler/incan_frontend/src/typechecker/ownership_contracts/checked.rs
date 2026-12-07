@@ -52,6 +52,7 @@ impl TypeChecker {
             super::InputCall {
                 site: span,
                 kind: super::InputCallKind::Ordinary,
+                prospective_only: false,
                 owner: Some(owner),
                 callee,
                 parameters: Vec::new(),
@@ -95,6 +96,7 @@ impl TypeChecker {
             super::InputCall {
                 site: span,
                 kind: super::InputCallKind::Ordinary,
+                prospective_only: false,
                 owner: Some(owner),
                 callee,
                 parameters,
@@ -104,9 +106,9 @@ impl TypeChecker {
         );
     }
 
-    /// Retain successful selected calls in the isolated body writer. Ordinary candidates are discarded unless the
-    /// completed body independently needs explicit-input analysis. Candidate speculation is discarded with its
-    /// normal call artifacts, and a caller without annotations still owes its callee's explicit contract.
+    /// Retain successful selected calls in the isolated body writer. Ordinary candidates survive while the
+    /// completed body needs executable input analysis or prospective place checking. Candidate speculation is
+    /// discarded with its normal call artifacts, and every caller still owes a selected explicit contract.
     pub(in crate::typechecker) fn record_explicit_input_call(
         &mut self,
         identity: Option<&CanonicalSymbolId>,
@@ -157,15 +159,17 @@ impl TypeChecker {
             return;
         };
         let explicit = self.note_held_function_input_modes(parameters);
-        let callee = if explicit {
-            expression
-                .and_then(|value| self.held_function_source(value))
-                .or_else(|| self.type_info.resolved_identity(callee_span))
-        } else {
-            self.type_info.resolved_identity(callee_span)
-        };
+        let callee = expression
+            .and_then(|value| self.held_function_source(value))
+            .or_else(|| self.type_info.resolved_identity(callee_span));
         let Some(callee) = callee.cloned() else { return };
-        if callee.kind != SemanticSourceTargetKind::Parameter && !explicit {
+        if !matches!(
+            callee.kind,
+            SemanticSourceTargetKind::Parameter
+                | SemanticSourceTargetKind::Local
+                | SemanticSourceTargetKind::Field
+                | SemanticSourceTargetKind::Static
+        ) {
             return;
         }
         self.type_info.protocols.explicit_input_calls.insert(
@@ -173,6 +177,7 @@ impl TypeChecker {
             super::InputCall {
                 site: span,
                 kind: super::InputCallKind::Indirect,
+                prospective_only: callee.kind != SemanticSourceTargetKind::Parameter && !explicit,
                 owner: Some(owner),
                 callee,
                 parameters: parameters.to_vec(),
@@ -209,9 +214,10 @@ impl TypeChecker {
             self.current_body_identity()?;
             super::InputCallKind::Ordinary
         };
-        let call = super::InputCall {
+        let mut call = super::InputCall {
             site,
             kind,
+            prospective_only: false,
             owner: self.current_body_identity().cloned(),
             callee: callee.clone(),
             parameters: parameters.to_vec(),
@@ -224,7 +230,10 @@ impl TypeChecker {
                     .is_none_or(|contract| contract.result_source.is_none())
             }),
         };
-        self.type_info.selected_input_contract(&call).ok()?;
+        if self.type_info.selected_input_contract(&call).is_err() {
+            self.type_info.selected_prospective_input_contract(&call).ok()?;
+            call.prospective_only = true;
+        }
         Some(call)
     }
 

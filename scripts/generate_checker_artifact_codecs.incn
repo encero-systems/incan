@@ -105,6 +105,7 @@ def protocol_fields() -> list[ArtifactField]:
         ArtifactField(name="native_input_contracts", codec="derived"),
         ArtifactField(name="explicit_local_modes", codec="legacy"),
         ArtifactField(name="explicit_input_flow", codec="legacy"),
+        ArtifactField(name="pending_place_checks", codec="legacy"),
         ArtifactField(name="mutation_flows", codec="derived"),
         ArtifactField(name="explicit_input_copy", codec="legacy"),
         ArtifactField(name="body_ir_truthiness_receivers", codec="span-identity"),

@@ -629,14 +629,35 @@ pub(in crate::typechecker) struct InvalidGraph(pub &'static str);
 /// converge over loop back-edges without a timeout or a textual last-use approximation.
 pub(in crate::typechecker) fn analyze(graph: &Graph) -> Result<Analysis, InvalidGraph> {
     let validated = validate(graph)?;
-    analyze_validated(graph, &validated, graph.loans.len())
+    analyze_validated(graph, &validated, graph.loans.len(), &BTreeSet::new())
 }
 
 /// Analyze the same CFG with prospective place accesses. Executable invocation and storage metadata describe the
 /// current accesses, so only the ownership events and their structural invariants apply to this projection.
 pub(super) fn analyze_place_bindings(graph: &Graph, first_place_binding: usize) -> Result<Analysis, InvalidGraph> {
+    analyze_settled_place_bindings(graph, first_place_binding, &BTreeSet::new())
+}
+
+/// Analyze the projected places with the moves established by the selected callable frames. The retained graph
+/// and its source edges stay immutable, so concurrent readers can reuse its checked inputs.
+pub(in crate::typechecker) fn analyze_settled_place_bindings(
+    graph: &Graph,
+    first_place_binding: usize,
+    moves: &BTreeSet<usize>,
+) -> Result<Analysis, InvalidGraph> {
     let validated = validate_events(graph)?;
-    analyze_validated(graph, &validated, first_place_binding)
+    if moves.iter().any(|&node| {
+        !matches!(
+            graph.nodes.get(node).map(|node| &node.event),
+            Some(Event::Access {
+                access: Access::Read,
+                ..
+            })
+        )
+    }) {
+        return Err(InvalidGraph("settled input move has no checked source read"));
+    }
+    analyze_validated(graph, &validated, first_place_binding, moves)
 }
 
 /// Settle either ownership view with the same liveness, transfer and overlap rules.
@@ -644,9 +665,10 @@ fn analyze_validated(
     graph: &Graph,
     validated: &Validated,
     first_place_binding: usize,
+    moves: &BTreeSet<usize>,
 ) -> Result<Analysis, InvalidGraph> {
     let (live_before, live_after) = liveness(graph, validated);
-    let states = incoming_states(graph, &live_before, &live_after);
+    let states = incoming_states(graph, &live_before, &live_after, moves);
     let dominators = dominators(graph, &validated.reachable, &validated.origins);
     let mut conflicts = BTreeSet::new();
     for (node, incoming) in states.iter().enumerate() {
@@ -660,6 +682,7 @@ fn analyze_validated(
             &state,
             &dominators[node],
             first_place_binding,
+            moves.contains(&node),
             &mut conflicts,
         )?;
     }
@@ -1021,7 +1044,12 @@ impl State {
 
 /// Propagate transfer and creation facts to a fixed point. Replacement clears only that place and descendants;
 /// writing one field cannot silently restore an already consumed parent aggregate.
-fn incoming_states(graph: &Graph, before: &[BTreeSet<LoanId>], after: &[BTreeSet<LoanId>]) -> Vec<Option<State>> {
+fn incoming_states(
+    graph: &Graph,
+    before: &[BTreeSet<LoanId>],
+    after: &[BTreeSet<LoanId>],
+    moves: &BTreeSet<usize>,
+) -> Vec<Option<State>> {
     let mut incoming = vec![None; graph.nodes.len()];
     incoming[graph.entry] = Some(State::default());
     let mut pending = VecDeque::from([graph.entry]);
@@ -1034,11 +1062,7 @@ fn incoming_states(graph: &Graph, before: &[BTreeSet<LoanId>], after: &[BTreeSet
             Event::Borrow(loan) => {
                 output.loans.insert(*loan);
             }
-            Event::Access {
-                place,
-                access: Access::Move,
-                ..
-            } => {
+            Event::Access { place, access, .. } if *access == Access::Move || moves.contains(&node) => {
                 output.moved.entry(place.clone()).or_default().insert(node);
             }
             Event::Access {
@@ -1126,6 +1150,7 @@ fn check_event(
     state: &State,
     dominators: &BTreeSet<usize>,
     first_place_binding: usize,
+    moved_at_call: bool,
     conflicts: &mut BTreeSet<Conflict>,
 ) -> Result<(), InvalidGraph> {
     // ---- Requested access and source permission ----
@@ -1149,13 +1174,14 @@ fn check_event(
             )
         }
         Event::Access { place, access, through } => {
+            let access = if moved_at_call { Access::Move } else { *access };
             let permission = permission(graph, place, *through)?;
             let allowed = match access {
                 Access::Read => true,
                 Access::Write | Access::Replace => permission.writable,
                 Access::Move => permission.transferable,
             };
-            (place, *access, *through, allowed)
+            (place, access, *through, allowed)
         }
     };
     if !allowed {

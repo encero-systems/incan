@@ -96,6 +96,7 @@ fn native_input_call(
     let call = InputCall {
         site: span,
         kind: InputCallKind::Native,
+        prospective_only: false,
         owner: Some(owner.clone()),
         callee,
         parameters,

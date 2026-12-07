@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use incan_frontend::checked_document;
 use incan_frontend::checker_records::GraphBodyRecords;
-use incan_frontend::diagnostics::{self, StableDiagnostic};
+use incan_frontend::diagnostics::{self, DiagnosticPhase, StableDiagnostic};
 use incan_frontend::editor_document::EditorDocument;
 use incan_frontend::parsed_module::ParsedModule;
 use incan_frontend::typechecker::TypeChecker;
@@ -281,12 +281,12 @@ fn check_report_observed(
             },
         )
         .and_then(|mut checked| {
-            let warnings = std::mem::take(&mut checked.warnings);
+            let mut warnings = std::mem::take(&mut checked.warnings);
             let result: Result<(), CliDiagnosticFailure> = (|| {
                 session.check_receiver_inheritance(&modules, &checked)?;
                 if !checked.callable_inputs.is_empty() {
                     let analysis = session.analysis_from_checked(&modules, imports, false, checked)?;
-                    crate::body_ir::check_callable_inputs(&modules, &analysis, &session)?;
+                    crate::body_ir::check_callable_inputs(&modules, &analysis, &session, &mut warnings)?;
                 }
                 Ok(())
             })();
@@ -298,6 +298,20 @@ fn check_report_observed(
                 }
             }
         });
+    let warnings = match &typecheck {
+        Ok(warnings) => warnings,
+        Err(failure) => &failure.warnings,
+    };
+    for warning in warnings
+        .iter()
+        .filter(|warning| warning.phase != DiagnosticPhase::Parse)
+    {
+        crate::diagnostics::render_module_warnings(
+            &warning.file_path,
+            &warning.source,
+            std::slice::from_ref(&warning.error),
+        );
+    }
     if let Some(cache) = retained {
         cache.settle(typecheck.is_ok());
     }

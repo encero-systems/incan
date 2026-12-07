@@ -114,7 +114,11 @@ impl Builder<'_> {
         let clone_result = self.checked_clone_call(span);
         // A held function type has no result-source clause. Its owned result can enter the graph directly when
         // the checked type holds neither a source nor a native loan.
-        let independent_callable_result = self.checker.held_function_result_has_no_loan(span, result);
+        let independent_callable_result = self.checker.held_function_result_has_no_loan(span, result)
+            || (self.prospective
+                && call.kind == InputCallKind::Indirect
+                && !self.checker.type_holds_borrow(result)
+                && !self.checker.type_holds_native_loan(result));
         let path_join_independent_result =
             self.checked_standard_path_join_result(receiver, arguments, span, call, result);
         let selected_result_map_err = call.callee
@@ -181,7 +185,7 @@ impl Builder<'_> {
     ) -> Result<super::super::value_uses::ValueUsePlan, Unavailable> {
         let receiver = receiver.ok_or(Unavailable {
             span,
-            reason: "call has no selected explicit input access facts".into(),
+            reason: "selected Result.map_err has no receiver to evaluate".into(),
         })?;
         self.classify_value_use(
             receiver,
@@ -192,7 +196,7 @@ impl Builder<'_> {
         )?
         .ok_or(Unavailable {
             span,
-            reason: "call has no selected explicit input access facts".into(),
+            reason: "selected Result.map_err receiver needs checked retained dependency facts".into(),
         })
     }
 
@@ -378,6 +382,13 @@ impl Builder<'_> {
                 span: expression.span,
                 reason: reason.into(),
             })?;
+        let ordinary = self.prospective_source_input(access, call, slot);
+        let held = self.prospective
+            && call.kind == InputCallKind::Indirect
+            && access == IncanInputAccess::Inferred
+            && !call.parameters[slot].is_mut
+            && !call.indirect_text_slot(slot);
+        let ordinary_read = (ordinary || held) && self.argument_supplies_copy(expression);
         // A closure local passed on is read where it is passed, through the borrow it holds.
         if let Some(closure) = self.closure_local(expression) {
             let (outgoing, argument) =
@@ -392,6 +403,12 @@ impl Builder<'_> {
         } else {
             self.optional_place(expression)?.map(|path| path.place)
         };
+        if held
+            && !ordinary_read
+            && let Some(place) = &source
+        {
+            self.constrained.insert(place.root.clone());
+        }
         let closed_enum_parameter_observer = if call_result_field.is_some() {
             false
         } else {
@@ -410,24 +427,28 @@ impl Builder<'_> {
         };
         let start_node = self.graph.nodes.len();
         incoming = self.event(incoming, Event::Nothing, expression.span);
-        let (outgoing, loan) = self.call_argument(
-            expression,
-            &call.parameters[slot],
-            argument_mode(access, reserved),
-            ordinary_argument,
-            closed_enum_parameter_observer,
-            selected_result_map_err,
-            matches!(call.kind, InputCallKind::Explicit | InputCallKind::Native)
-                || (call.kind == InputCallKind::Ordinary
-                    && self
-                        .checker
-                        .type_info
-                        .constructor_field_binding(expression.span)
-                        .is_some())
-                || path_join_independent_result,
-            span,
-            incoming,
-        )?;
+        let (outgoing, loan) = if ordinary || held {
+            (self.expression(expression, incoming, held && !ordinary_read)?, None)
+        } else {
+            self.call_argument(
+                expression,
+                &call.parameters[slot],
+                argument_mode(access, reserved),
+                ordinary_argument,
+                closed_enum_parameter_observer,
+                selected_result_map_err,
+                matches!(call.kind, InputCallKind::Explicit | InputCallKind::Native)
+                    || (call.kind == InputCallKind::Ordinary
+                        && self
+                            .checker
+                            .type_info
+                            .constructor_field_binding(expression.span)
+                            .is_some())
+                    || path_join_independent_result,
+                span,
+                incoming,
+            )?
+        };
         incoming = outgoing;
         let source_node = if source.is_some() || loan.is_some() {
             Some(*incoming.first().filter(|_| incoming.len() == 1).ok_or(Unavailable {
@@ -459,6 +480,8 @@ impl Builder<'_> {
             slot,
             written_position,
             access: match (access, classified_move) {
+                (IncanInputAccess::Inferred, _) if ordinary_read => IncanInputAccess::InferredShared,
+                (IncanInputAccess::Inferred, _) if held => IncanInputAccess::Owned,
                 (IncanInputAccess::Inferred, true) => IncanInputAccess::Owned,
                 (access, _) => access,
             },
@@ -474,6 +497,30 @@ impl Builder<'_> {
         Ok(incoming)
     }
 
+    /// Only authored, ordinary immutable slots defer to Body IR. Explicit inputs and checked builtin operations
+    /// already have an access contract in the checker.
+    fn prospective_source_input(&self, access: IncanInputAccess, call: &InputCall, slot: usize) -> bool {
+        self.prospective
+            && access == IncanInputAccess::Inferred
+            && !call.parameters[slot].is_mut
+            && matches!(call.kind, InputCallKind::Ordinary | InputCallKind::Explicit)
+            && matches!(
+                call.callee.origin,
+                incan_semantics_core::SymbolOrigin::Module(_) | incan_semantics_core::SymbolOrigin::Package { .. }
+            )
+    }
+
+    /// A copyable ordinary argument observes its source even when the executable frame takes a by-value input.
+    fn argument_supplies_copy(&self, expression: &Spanned<Expr>) -> bool {
+        self.checker.type_info.expr_type(expression.span).is_some_and(|ty| {
+            let value: &ResolvedType = match ty {
+                ResolvedType::Ref(value) | ResolvedType::RefMut(value) => value,
+                value => value,
+            };
+            self.checker.argument_has_checked_copy(value)
+        })
+    }
+
     /// Require a compiler-selected `Result.map_err` to retain the exact receiver, callback and invocation route its
     /// checked flow recorded.
     pub(super) fn require_retained_map_err(
@@ -484,7 +531,7 @@ impl Builder<'_> {
     ) -> Result<(), Unavailable> {
         let receiver = receiver.ok_or(Unavailable {
             span,
-            reason: "call has no selected explicit input access facts".into(),
+            reason: "selected Result.map_err has no receiver to evaluate".into(),
         })?;
         if super::super::call_results::retained_result_map_err(
             &self.checker.type_info,
@@ -498,7 +545,7 @@ impl Builder<'_> {
         {
             return Err(Unavailable {
                 span,
-                reason: "call has no selected explicit input access facts".into(),
+                reason: "selected Result.map_err receiver needs checked retained dependency facts".into(),
             });
         }
         Ok(())

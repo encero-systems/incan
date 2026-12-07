@@ -27,6 +27,21 @@ mod views;
 use evaluation::{CallResultShape, CallSite, empty_invocation};
 use two_phase::{Reservation, ReservedSlot};
 
+impl<'a> Builder<'a> {
+    /// Use the same selected call header when admitting its inputs and querying its result dependencies.
+    pub(super) fn selected_call_contract(
+        &self,
+        call: &super::super::InputCall,
+    ) -> Result<Option<&'a crate::ownership_metadata::CheckedOwnershipContract>, &'static str> {
+        let facts = &self.checker.type_info;
+        if self.prospective {
+            facts.selected_prospective_input_contract(call)
+        } else {
+            facts.selected_input_contract(call)
+        }
+    }
+}
+
 impl Builder<'_> {
     /// Apply a selected free-function contract without inspecting its body. Borrowed arguments remain live until
     /// invocation, and owned arguments transfer at their source evaluation position even for a read-only callee.
@@ -43,13 +58,13 @@ impl Builder<'_> {
             return if matches!(builtin, BuiltinFnId::Print | BuiltinFnId::Len) {
                 self.observer_call(builtin, arguments, span, incoming)
             } else {
-                self.builtin_call(builtin, arguments, span, incoming)
+                self.builtin_read_call(None, Some(builtin), arguments, span, incoming)
             };
         }
         if self.carrier_constructor(callee) {
             return self.carrier_construction(arguments, span, incoming);
         }
-        if self.checker.type_info.constructor_field_binding(span).is_some() {
+        if self.selected_constructor_fields(span).is_some() {
             return self.model_construction(callee, arguments, span, incoming);
         }
         if let Some(view_fields) = self.enum_view_constructor_fields(callee, span) {
@@ -343,17 +358,87 @@ impl Builder<'_> {
         self.finish_operation(span, operands, incoming)
     }
 
-    /// Evaluate a checker-selected core builtin as a bounded operation. Builtins do not retain caller storage after
-    /// completion; argument reads still keep an existing iterator or returned view live through the call. The
-    /// `isinstance` target is a checked type expression rather than a runtime value and therefore has no access event.
-    fn builtin_call(
+    /// Keep a builtin's checked result dependency separate from observing its receiver and written arguments.
+    pub(super) fn builtin_method_read(
         &mut self,
-        builtin: BuiltinFnId,
+        receiver: &Spanned<Expr>,
+        arguments: &[CallArg],
+        span: Span,
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        self.require_independent_builtin_result(span)?;
+        self.builtin_read_call(Some(receiver), None, arguments, span, incoming)
+    }
+
+    /// Carrier extraction takes the selected payload or fallback. A copyable input supplies a value independently
+    /// of its source place; a result holding a borrow still needs its separate retained dependency proof.
+    pub(super) fn builtin_carrier_extract(
+        &mut self,
+        receiver: &Spanned<Expr>,
+        arguments: &[CallArg],
+        span: Span,
+        mut incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        self.require_independent_builtin_result(span)?;
+        incoming = self.builtin_value_input(receiver, incoming)?;
+        for argument in arguments {
+            let CallArg::Positional(value) = argument else {
+                return Err(Unavailable {
+                    span,
+                    reason: "builtin argument expansion needs checked access facts".into(),
+                });
+            };
+            incoming = self.builtin_value_input(value, incoming)?;
+        }
+        Ok(incoming)
+    }
+
+    /// Project a value input selected by a builtin operation through the same checked copy and transfer relation.
+    fn builtin_value_input(&mut self, value: &Spanned<Expr>, incoming: Vec<usize>) -> Result<Vec<usize>, Unavailable> {
+        let ty = self.checker.type_info.expr_type(value.span).ok_or(Unavailable {
+            span: value.span,
+            reason: "builtin value input has no checked type".into(),
+        })?;
+        let consumes = !self.checker.argument_has_checked_copy(ty);
+        if consumes && let Some(source) = self.optional_place(value)? {
+            self.constrained.insert(source.place.root);
+        }
+        self.expression(value, incoming, consumes)
+    }
+
+    /// A selected builtin's input access never supplies a proof about references retained by its result.
+    fn require_independent_builtin_result(&self, span: Span) -> Result<(), Unavailable> {
+        let result = self.checker.type_info.expr_type(span).ok_or(Unavailable {
+            span,
+            reason: "missing call result type".into(),
+        })?;
+        if self.checker.type_holds_borrow(result) || self.checker.type_holds_native_loan(result) {
+            return Err(Unavailable {
+                span,
+                reason: "call result needs retained dependency facts".into(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Evaluate the inputs of a selected builtin that observes its operands and returns independent storage.
+    /// Reads keep any source dependency live through the operation. The `isinstance` target is a checked type
+    /// expression rather than a runtime value and has no access event.
+    pub(super) fn builtin_read_call(
+        &mut self,
+        receiver: Option<&Spanned<Expr>>,
+        builtin: Option<BuiltinFnId>,
         arguments: &[CallArg],
         span: Span,
         mut incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
         let mut operands = Vec::new();
+        if let Some(receiver) = receiver {
+            incoming = self.expression(receiver, incoming, false)?;
+            let (evaluated, dependency) = self.retain_operation_operand(receiver, incoming)?;
+            incoming = evaluated;
+            operands.extend(dependency);
+        }
         for (index, argument) in arguments.iter().enumerate() {
             let expression = match argument {
                 CallArg::Positional(expression) | CallArg::Named(_, expression) => expression,
@@ -364,7 +449,7 @@ impl Builder<'_> {
                     });
                 }
             };
-            if builtin == BuiltinFnId::IsInstance && index == 1 {
+            if builtin == Some(BuiltinFnId::IsInstance) && index == 1 {
                 continue;
             }
             incoming = self.expression(expression, incoming, false)?;
@@ -429,14 +514,10 @@ impl Builder<'_> {
                 span,
                 reason: "call has no selected explicit input access facts".into(),
             })?;
-        let contract = self
-            .checker
-            .type_info
-            .selected_input_contract(call)
-            .map_err(|reason| Unavailable {
-                span,
-                reason: reason.into(),
-            })?;
+        let contract = self.selected_call_contract(call).map_err(|reason| Unavailable {
+            span,
+            reason: reason.into(),
+        })?;
         if call.owner.as_ref() != Some(&self.owner) {
             return Err(Unavailable {
                 span,
@@ -663,17 +744,13 @@ impl Builder<'_> {
                 (call.kind == super::super::InputCallKind::Ordinary && call.parameters.is_empty())
                     || (call.kind == super::super::InputCallKind::Explicit
                         && self
-                            .checker
-                            .type_info
-                            .selected_input_contract(call)
+                            .selected_call_contract(call)
                             .ok()
                             .and_then(|contract| crate::ownership_metadata::owned_result(contract).ok())
                             .flatten()
                             .is_some()
                         && self
-                            .checker
-                            .type_info
-                            .selected_input_contract(call)
+                            .selected_call_contract(call)
                             .is_ok_and(|contract| contract.is_some_and(|contract| contract.result_source.is_none())))
             })
     }

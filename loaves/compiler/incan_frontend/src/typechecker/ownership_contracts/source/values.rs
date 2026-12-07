@@ -10,6 +10,19 @@ use crate::resolved_type_subst::{substitute_resolved_type, type_param_subst_map}
 use crate::symbols::TypeInfo;
 
 impl Builder<'_> {
+    /// Use the constructor binding already selected for the exact call, including module-qualified fields in
+    /// the prospective graph.
+    pub(super) fn selected_constructor_fields(
+        &self,
+        span: Span,
+    ) -> Option<&crate::typechecker::type_info::ConstructorFieldBinding> {
+        if self.prospective {
+            self.checker.type_info.body_ir_constructor_field_binding(span)
+        } else {
+            self.checker.type_info.constructor_field_binding(span)
+        }
+    }
+
     /// Evaluate the call and indices once. A result carrying a source dependency keeps it live through the last
     /// projection read, while producing a projected value with independent storage.
     pub(super) fn read_call_result_projection(
@@ -119,7 +132,7 @@ impl Builder<'_> {
             _ => return None,
         };
         let substitution = type_param_subst_map(parameters, arguments);
-        let binding = self.checker.type_info.constructor_field_binding(span)?;
+        let binding = self.selected_constructor_fields(span)?;
         Some(
             binding
                 .argument_slots
@@ -155,7 +168,7 @@ impl Builder<'_> {
             _ => return None,
         };
         let substitution = type_param_subst_map(parameters, arguments);
-        let binding = self.checker.type_info.constructor_field_binding(span)?;
+        let binding = self.selected_constructor_fields(span)?;
         binding
             .argument_slots
             .iter()
@@ -476,8 +489,15 @@ impl Builder<'_> {
         span: Span,
         mut incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
-        let owner = self.checker.type_info.resolved_identity(callee.span);
-        if !matches!(callee.node, Expr::Ident(_))
+        let facts = &self.checker.type_info;
+        let owner = if self.prospective {
+            facts
+                .resolved_identity(span)
+                .or_else(|| facts.resolved_identity(callee.span))
+        } else {
+            facts.resolved_identity(callee.span)
+        };
+        if (!self.prospective && !matches!(callee.node, Expr::Ident(_)))
             || owner.is_none_or(|owner| {
                 !matches!(
                     owner.kind,
@@ -563,14 +583,10 @@ impl Builder<'_> {
         argument_count: usize,
         span: Span,
     ) -> Result<(), Unavailable> {
-        let binding = self
-            .checker
-            .type_info
-            .constructor_field_binding(span)
-            .ok_or(Unavailable {
-                span,
-                reason: "construction has no checked field binding".into(),
-            })?;
+        let binding = self.selected_constructor_fields(span).ok_or(Unavailable {
+            span,
+            reason: "construction has no checked field binding".into(),
+        })?;
         let mut selected = BTreeSet::new();
         if binding.field_count != argument_count + binding.defaulted_slots.len()
             || binding.argument_slots.len() != argument_count
@@ -826,7 +842,7 @@ impl Builder<'_> {
                         .protocols
                         .explicit_input_calls
                         .get(&value.span)
-                        .and_then(|call| self.checker.type_info.selected_input_contract(call).ok())
+                        .and_then(|call| self.selected_call_contract(call).ok())
                         .is_some_and(|contract| {
                             crate::ownership_metadata::owned_result(contract).is_ok_and(|result| result.is_some())
                                 && contract.is_some_and(|contract| contract.result_source.is_none())

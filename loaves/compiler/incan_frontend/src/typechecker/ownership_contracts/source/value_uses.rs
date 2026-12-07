@@ -692,7 +692,7 @@ impl Builder<'_> {
         else {
             return false;
         };
-        let Ok(contract) = self.checker.type_info.selected_input_contract(call) else {
+        let Ok(contract) = self.selected_call_contract(call) else {
             return false;
         };
         matches!(

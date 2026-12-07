@@ -1,0 +1,16 @@
+# behavior: A callable parameter uses the checked slot of the invoked value (#3531).
+# expect-stdout:
+#   4
+# expect-stderr:
+
+def width(value: str) -> int:
+    return len(value)
+
+
+def apply(callback: Callable[str, int], value: str) -> int:
+    let sample = value
+    return callback(sample)
+
+
+def main() -> None:
+    println(apply(width, "text"))

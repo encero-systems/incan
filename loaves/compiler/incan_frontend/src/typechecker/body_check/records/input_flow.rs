@@ -11,7 +11,7 @@ use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanInputAccess};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Append a source anchor selected by the authenticated callable's structural binding map.
-fn anchor(positions: &Positions, span: HirSourceSpan) -> Result<String, NodeBindingError> {
+pub(super) fn anchor(positions: &Positions, span: HirSourceSpan) -> Result<String, NodeBindingError> {
     positions
         .nodes
         .anchor(Span {
@@ -40,15 +40,22 @@ fn root(positions: &Positions, value: &Root, fields: &mut Vec<String>) -> Result
     Ok(())
 }
 
-/// Encode the v5 place projections in source order.
-fn place(positions: &Positions, value: &Place, fields: &mut Vec<String>) -> Result<(), NodeBindingError> {
+/// Encode place projections in source order using the owning graph's schema.
+fn place(
+    positions: &Positions,
+    value: &Place,
+    tuple_slots: bool,
+    fields: &mut Vec<String>,
+) -> Result<(), NodeBindingError> {
     root(positions, &value.root, fields)?;
     fields.push(value.projection.len().to_string());
     for item in &value.projection {
         match item {
             Projection::Field(identity) => fields.extend(["field".into(), positions.identity(identity)?]),
             Projection::Element(span) => fields.extend(["element".into(), anchor(positions, *span)?]),
-            // A compatible reader must qualify before the checked tuple writer is enabled.
+            Projection::TupleSlot(slot) if tuple_slots && *slot < 100_000 => {
+                fields.extend(["tuple-slot".into(), slot.to_string()]);
+            }
             Projection::TupleSlot(_) => return Err(NodeBindingError::Unsupported("tuple-slot record emission")),
         }
     }
@@ -136,7 +143,12 @@ fn closures(positions: &Positions, graph: &Graph, fields: &mut Vec<String>) -> R
 }
 
 /// Convert the complete graph to bounded record primitives; liveness is recomputed from these exact facts on restore.
-pub(super) fn project(positions: &Positions, graph: &Graph, fields: &mut Vec<String>) -> Result<(), NodeBindingError> {
+pub(super) fn project(
+    positions: &Positions,
+    graph: &Graph,
+    tuple_slots: bool,
+    fields: &mut Vec<String>,
+) -> Result<(), NodeBindingError> {
     fields.extend([positions.identity(&graph.owner)?, graph.entry.to_string()]);
     let mut permissions = Vec::new();
     for (storage, permission) in &graph.permissions {
@@ -153,7 +165,7 @@ pub(super) fn project(positions: &Positions, graph: &Graph, fields: &mut Vec<Str
     ordered_fields(permissions, fields)?;
     fields.push(graph.loans.len().to_string());
     for loan in &graph.loans {
-        place(positions, &loan.source, fields)?;
+        place(positions, &loan.source, tuple_slots, fields)?;
         fields.push(
             match loan.kind {
                 LoanKind::Shared => "shared",
@@ -194,7 +206,7 @@ pub(super) fn project(positions: &Positions, graph: &Graph, fields: &mut Vec<Str
         match &initializer.source {
             Some(source) => {
                 row.push("some".into());
-                place(positions, source, &mut row)?;
+                place(positions, source, tuple_slots, &mut row)?;
             }
             None => row.push("none".into()),
         }
@@ -213,7 +225,7 @@ pub(super) fn project(positions: &Positions, graph: &Graph, fields: &mut Vec<Str
         row.push(operation.operands.len().to_string());
         for operand in &operation.operands {
             row.push(anchor(positions, operand.operand)?);
-            place(positions, &operand.source, &mut row)?;
+            place(positions, &operand.source, tuple_slots, &mut row)?;
             row.push(operand.loan.0.to_string());
             row.push(operand.final_access.to_string());
         }
@@ -224,13 +236,13 @@ pub(super) fn project(positions: &Positions, graph: &Graph, fields: &mut Vec<Str
     for (span, invocation) in &graph.invocations {
         let mut row = vec![anchor(positions, *span)?];
         let key = canonical_key(&row);
-        invocation_fields(positions, invocation, &mut row)?;
+        invocation_fields(positions, invocation, tuple_slots, &mut row)?;
         invocations.push((key, row));
     }
     ordered_fields(invocations, fields)?;
     closures(positions, graph, fields)?;
     fields.push(graph.nodes.len().to_string());
-    node_fields(positions, &graph.nodes, fields)?;
+    node_fields(positions, &graph.nodes, tuple_slots, fields)?;
     Ok(())
 }
 
@@ -238,6 +250,7 @@ pub(super) fn project(positions: &Positions, graph: &Graph, fields: &mut Vec<Str
 fn invocation_fields(
     positions: &Positions,
     invocation: &Invocation,
+    tuple_slots: bool,
     row: &mut Vec<String>,
 ) -> Result<(), NodeBindingError> {
     row.push(positions.identity(&invocation.callee)?);
@@ -253,7 +266,7 @@ fn invocation_fields(
     match &invocation.receiver_source {
         Some(source) => {
             row.push("some".into());
-            place(positions, source, row)?;
+            place(positions, source, tuple_slots, row)?;
         }
         None => row.push("none".into()),
     }
@@ -278,7 +291,7 @@ fn invocation_fields(
         match &argument.source {
             Some(source) => {
                 row.push("some".into());
-                place(positions, source, row)?;
+                place(positions, source, tuple_slots, row)?;
             }
             None => row.push("none".into()),
         }
@@ -299,7 +312,12 @@ fn invocation_fields(
 }
 
 /// Each flow node's event, successors and anchor.
-fn node_fields(positions: &Positions, nodes: &[Node], fields: &mut Vec<String>) -> Result<(), NodeBindingError> {
+fn node_fields(
+    positions: &Positions,
+    nodes: &[Node],
+    tuple_slots: bool,
+    fields: &mut Vec<String>,
+) -> Result<(), NodeBindingError> {
     for node in nodes {
         match &node.event {
             Event::Nothing => fields.push("nothing".into()),
@@ -310,7 +328,7 @@ fn node_fields(positions: &Positions, nodes: &[Node], fields: &mut Vec<String>) 
                 through,
             } => {
                 fields.push("access".into());
-                place(positions, source, fields)?;
+                place(positions, source, tuple_slots, fields)?;
                 fields.push(
                     match access {
                         Access::Read => "read",
@@ -385,7 +403,7 @@ impl<'a> Reader<'a> {
         self.positions.span(next(&mut self.values)?)
     }
     /// Convert an anchored current span to the graph's shared semantic span representation.
-    fn semantic_span(&mut self) -> Result<HirSourceSpan, NodeBindingError> {
+    pub(super) fn semantic_span(&mut self) -> Result<HirSourceSpan, NodeBindingError> {
         let span = self.span()?;
         Ok(HirSourceSpan {
             start: span.start,
@@ -418,23 +436,23 @@ impl<'a> Reader<'a> {
         let root = self.root()?;
         let size = self.count()?;
         let mut projection = Vec::new();
-        let tuple_slots = self.graph_schema == 6;
+        let tuple_slots = self.graph_schema >= 6;
         for _ in 0..size {
             projection.push(match self.token()? {
                 "field" => Projection::Field(self.identity()?),
                 "element" => Projection::Element(self.semantic_span()?),
-                "tuple-slot" if tuple_slots => {
-                    let ordinal = self.number()?;
-                    // This token shares the native grammar's five-digit canonical decimal domain.
-                    if ordinal >= 100_000 {
-                        return Err(NodeBindingError::MissingNode);
-                    }
-                    Projection::TupleSlot(ordinal)
-                }
+                "tuple-slot" if tuple_slots => Projection::TupleSlot(self.tuple_ordinal()?),
                 _ => return Err(NodeBindingError::MissingNode),
             });
         }
         Ok(Place { root, projection })
+    }
+    /// Decode the canonical five-digit tuple ordinal used by native input records.
+    pub(super) fn tuple_ordinal(&mut self) -> Result<usize, NodeBindingError> {
+        let ordinal = self.number()?;
+        (ordinal < 100_000)
+            .then_some(ordinal)
+            .ok_or(NodeBindingError::MissingNode)
     }
     /// Restore explicit graph-local links without substituting current analysis or source-span guesses.
     fn input_evaluation(&mut self) -> Result<InputEvaluation, NodeBindingError> {

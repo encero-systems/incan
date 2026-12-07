@@ -136,9 +136,6 @@ impl TypeChecker {
         else {
             return;
         };
-        if !type_args.iter().any(|ty| self.function_input_mode(ty).is_some()) {
-            return;
-        }
         let Some(callable) = self.callable_trait_for_identity(module, trait_name) else {
             return;
         };
@@ -154,7 +151,13 @@ impl TypeChecker {
         for (parameter, written) in parameters.iter_mut().zip(type_args) {
             parameter.ty = written.clone();
         }
+        let explicit = parameters
+            .iter()
+            .any(|parameter| self.function_input_mode(&parameter.ty).is_some());
         self.record_indirect_input_call(Some(callee), callee.span, &parameters, span);
+        if !explicit && let Some(call) = self.type_info.protocols.explicit_input_calls.get_mut(&span) {
+            call.prospective_only = true;
+        }
     }
 
     /// Resolve an input wrapper through the active scope before assigning it a callable contract.
@@ -345,8 +348,7 @@ impl TypeChecker {
         }
         if (source, destination) == (Inferred, Shared)
             && !self.type_info.plain_callable_input_lends(value)
-            && !self.input_copy_value(value)
-            && !self.is_clone_type(value)
+            && !self.can_supply_call_copy(value)
         {
             let value = self.diagnostic_type(value);
             let subject = match &expression.node {
@@ -392,8 +394,7 @@ impl TypeChecker {
                         };
                         if self.function_input_mode(&from.ty).is_some()
                             || matches!(from.ty, ResolvedType::Ref(_) | ResolvedType::RefMut(_))
-                            || self.input_copy_value(input)
-                            || self.is_clone_type(input)
+                            || self.can_supply_call_copy(input)
                         {
                             return None;
                         }

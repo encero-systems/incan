@@ -6,6 +6,7 @@ use super::types::{parameter_fields, read_parameters, read_type, type_fields};
 use super::{BodyLocal, Fields, NodeBindingError, Positions, Span, span_of};
 use crate::ast::Receiver;
 use crate::ownership_metadata::SourceSlot;
+use crate::typechecker::ownership_contracts::place_bindings::{PendingAccess, PendingPlaceChecks};
 use crate::typechecker::ownership_contracts::{InputCall, InputCallKind, InputFlow, LocalMode, Unavailable, flow};
 use incan_lang::lang::types::ownership;
 use std::collections::HashMap;
@@ -43,6 +44,11 @@ pub(super) fn project(positions: &Positions, local: &BodyLocal, fields: &mut Fie
         fields.push(row);
     }
     for (span, call) in &local.protocols.explicit_input_calls {
+        if call.prospective_only {
+            return Err(NodeBindingError::InvalidField(
+                "prospective call escaped its owning graph".into(),
+            ));
+        }
         let mut row = vec![
             "input-call".into(),
             positions.nodes.anchor(*span)?.path,
@@ -110,7 +116,7 @@ pub(super) fn project(positions: &Positions, local: &BodyLocal, fields: &mut Fie
                     ));
                 }
                 row.push("checked".into());
-                input_flow::project(positions, graph, &mut row)?;
+                input_flow::project(positions, graph, false, &mut row)?;
             }
             InputFlow::Unavailable(reason) => row.extend([
                 "unavailable".into(),
@@ -125,13 +131,57 @@ pub(super) fn project(positions: &Positions, local: &BodyLocal, fields: &mut Fie
                     ));
                 }
                 row.push("invalid".into());
-                input_flow::project(positions, graph, &mut row)?;
+                input_flow::project(positions, graph, false, &mut row)?;
                 row.push(fault.0.into());
             }
         }
         fields.push(row);
     }
+    for pending in local.protocols.pending_place_checks.values() {
+        fields.push(project_pending_place_checks(positions, pending)?);
+    }
     Ok(())
+}
+
+/// Store the prospective graph independently of the executable input graph, with its exact unresolved slots.
+fn project_pending_place_checks(
+    positions: &Positions,
+    pending: &PendingPlaceChecks,
+) -> Result<Vec<String>, NodeBindingError> {
+    let mut row = vec![
+        "input-flow".into(),
+        positions.nodes.anchor(pending.owner)?.path,
+        "graph".into(),
+        "7".into(),
+        "prospective".into(),
+    ];
+    input_flow::project(positions, &pending.graph, true, &mut row)?;
+    row.push(pending.first.to_string());
+    row.push(pending.calls.len().to_string());
+    for call in &pending.calls {
+        row.extend([
+            positions.identity(&call.target)?,
+            call.slot.to_string(),
+            call.event.to_string(),
+        ]);
+    }
+    row.push(pending.warning_spans.len().to_string());
+    for &span in &pending.warning_spans {
+        row.push(positions.nodes.anchor(span)?.path);
+    }
+    let indices = &pending.graph.place_binding_read_only_indices;
+    row.push(indices.len().to_string());
+    for (&span, access) in indices {
+        row.push(input_flow::anchor(positions, span)?);
+        match access {
+            flow::ReadOnlyIndex::FrozenElement => row.push("frozen".into()),
+            flow::ReadOnlyIndex::TupleSlot(ordinal) if *ordinal < 100_000 => {
+                row.extend(["tuple-slot".into(), ordinal.to_string()]);
+            }
+            flow::ReadOnlyIndex::TupleSlot(_) => return Err(NodeBindingError::MissingNode),
+        }
+    }
+    Ok(row)
 }
 
 /// Decode one complete ownership protocol row. Neither missing owners nor duplicate rows can introduce authority.
@@ -142,6 +192,7 @@ pub(super) fn restore(positions: &Positions, local: &mut BodyLocal, row: &[Strin
         Some("2") => 2,
         Some("5") => 5,
         Some("6") => 6,
+        Some("7") => 7,
         _ => return Err(NodeBindingError::Unsupported("input record schema")),
     };
     let mut reader = Reader::new(positions, &row[4..]);
@@ -149,10 +200,86 @@ pub(super) fn restore(positions: &Positions, local: &mut BodyLocal, row: &[Strin
         ("input-copy", "types") => restore_input_copy(&mut reader, local, anchor, schema)?,
         ("input-call", "contract") => restore_input_call(&mut reader, local, anchor, schema)?,
         ("input-local", "mode") => restore_input_local(&mut reader, local, anchor, schema)?,
+        ("input-flow", "graph") if schema == 7 => restore_pending_place_checks(&mut reader, local, anchor)?,
         ("input-flow", "graph") => restore_input_flow(&mut reader, local, anchor, schema)?,
         _ => return Err(NodeBindingError::MissingNode),
     }
     reader.finish()
+}
+
+/// Rebind advisory events and frame slots to this revision. The executable proof never reads this record.
+fn restore_pending_place_checks(
+    reader: &mut Reader<'_>,
+    local: &mut BodyLocal,
+    owner: Span,
+) -> Result<(), NodeBindingError> {
+    if reader.token()? != "prospective" {
+        return Err(NodeBindingError::MissingNode);
+    }
+    let mut graph = reader.graph(7)?;
+    let first = reader.number()?;
+    if span_of(&graph.owner) != owner || first >= graph.loans.len() {
+        return Err(NodeBindingError::WrongOwner);
+    }
+    let mut calls = Vec::new();
+    for _ in 0..reader.count()? {
+        let target = reader.identity()?;
+        let slot = reader.number()?;
+        let event = reader.number()?;
+        let selected = graph.invocations.values().any(|invocation| {
+            invocation.callee == target
+                && invocation.arguments.iter().any(|argument| {
+                    argument.slot + usize::from(invocation.receiver_evaluation.is_some()) == slot
+                        && argument.evaluation.source_node == Some(event)
+                        && argument.access == incan_semantics_core::IncanInputAccess::Inferred
+                })
+        });
+        if !selected {
+            return Err(NodeBindingError::MissingNode);
+        }
+        calls.push(PendingAccess { target, slot, event });
+    }
+    let mut warning_spans = std::collections::BTreeSet::new();
+    for _ in 0..reader.count()? {
+        let span = reader.positions.span(reader.token()?)?;
+        if !warning_spans.insert(span) {
+            return Err(NodeBindingError::MissingNode);
+        }
+    }
+    for _ in 0..reader.count()? {
+        let span = reader.semantic_span()?;
+        let access = match reader.token()? {
+            "frozen" => flow::ReadOnlyIndex::FrozenElement,
+            "tuple-slot" => flow::ReadOnlyIndex::TupleSlot(reader.tuple_ordinal()?),
+            _ => return Err(NodeBindingError::MissingNode),
+        };
+        if graph.place_binding_read_only_indices.insert(span, access).is_some() {
+            return Err(NodeBindingError::MissingNode);
+        }
+    }
+    let moves = calls.iter().map(|call| call.event).collect();
+    if calls.is_empty()
+        || warning_spans.is_empty()
+        || flow::analyze_settled_place_bindings(&graph, first, &moves).is_err()
+    {
+        return Err(NodeBindingError::MissingNode);
+    }
+    let pending = PendingPlaceChecks {
+        owner,
+        graph,
+        first,
+        calls,
+        warning_spans,
+    };
+    if local
+        .protocols
+        .pending_place_checks
+        .insert(owner, std::sync::Arc::new(pending))
+        .is_some()
+    {
+        return Err(NodeBindingError::WrongOwner);
+    }
+    Ok(())
 }
 
 /// An explicit input Copy decision per checked type, in canonical type order.
@@ -241,6 +368,7 @@ fn restore_input_call(
         .insert(
             anchor,
             InputCall {
+                prospective_only: false,
                 site: anchor,
                 kind,
                 owner,

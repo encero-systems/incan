@@ -134,6 +134,8 @@ struct Builder<'a> {
     /// Whether an ordinary iteration-only profile may evaluate fresh aggregate list elements. Explicit ownership
     /// profiles keep their established refusal until retained aggregate storage has a complete transfer proof.
     allow_fresh_aggregate_elements: bool,
+    /// Advisory bindings describe source access independently of the executable ownership profile.
+    prospective: bool,
     /// Checked declaration initializers staged by statement checking in this body's diagnostic writer.
     place_binding_candidates: &'a BTreeSet<Span>,
     graph: Graph,
@@ -197,7 +199,7 @@ pub(super) fn build(
     span: Span,
     identity: &CanonicalSymbolId,
 ) -> Result<Graph, Unavailable> {
-    build_reporting_views(checker, callable, span, identity, false, &BTreeSet::new()).0
+    build_reporting_views(checker, callable, span, identity, false, None).0
 }
 
 /// Build the body's graph and also return the diagnostics for returns that do not borrow the declared view.
@@ -207,7 +209,7 @@ pub(super) fn build_reporting_views(
     span: Span,
     identity: &CanonicalSymbolId,
     allow_fresh_aggregate_elements: bool,
-    place_bindings: &BTreeSet<Span>,
+    place_bindings: Option<(&BTreeSet<Span>, bool)>,
 ) -> (Result<Graph, Unavailable>, GraphReports) {
     let mut reports = GraphReports::default();
     let graph = build_graph(
@@ -240,7 +242,7 @@ pub(super) fn build_property(
             span,
             reason: "property lacks its checked owner".into(),
         })?;
-    let mut builder = Builder::new(checker, owner, false, span, place_bindings);
+    let mut builder = Builder::new(checker, owner, false, span, place_bindings, true);
     let receiver = Spanned::new("self".to_string(), span);
     builder.receiver_root(Some((&receiver, Receiver::Immutable)))?;
     builder.block(body, vec![0])?;
@@ -256,7 +258,7 @@ fn build_graph(
     span: Span,
     identity: &CanonicalSymbolId,
     allow_fresh_aggregate_elements: bool,
-    place_bindings: &BTreeSet<Span>,
+    place_bindings: Option<(&BTreeSet<Span>, bool)>,
     reports: &mut GraphReports,
 ) -> Result<Graph, Unavailable> {
     let (parameters, body, receiver, name, kind) = match callable {
@@ -307,7 +309,16 @@ fn build_graph(
             reason: "escaping or nested ownership contract".into(),
         });
     }
-    let mut builder = Builder::new(checker, identity, allow_fresh_aggregate_elements, span, place_bindings);
+    let empty = BTreeSet::new();
+    let (place_bindings, prospective) = place_bindings.unwrap_or((&empty, false));
+    let mut builder = Builder::new(
+        checker,
+        identity,
+        allow_fresh_aggregate_elements,
+        span,
+        place_bindings,
+        prospective,
+    );
     builder.inputs(parameters, identity)?;
     let receiver_root = builder.receiver_root(receiver)?;
     if let Some(view) = view {
@@ -415,12 +426,14 @@ impl<'a> Builder<'a> {
         allow_fresh_aggregate_elements: bool,
         span: Span,
         place_binding_candidates: &'a BTreeSet<Span>,
+        prospective: bool,
     ) -> Self {
         Builder {
             checker,
             nominal_scope: checker.checked_nominal_type_identities(),
             owner: identity.clone(),
             allow_fresh_aggregate_elements,
+            prospective,
             place_binding_candidates,
             locals: checked_local_permissions(checker),
             graph: empty_graph(identity, span),
@@ -794,10 +807,23 @@ impl Builder<'_> {
             }
             return self.variant_construction(arguments, expression.span, incoming);
         }
+        if self.prospective && self.selected_constructor_fields(expression.span).is_some() {
+            return self.model_construction(expression, arguments, expression.span, incoming);
+        }
         if let Some(receiver) = super::builtins::builtin_str_encode_receiver(&self.checker.type_info, expression) {
             let incoming = self.expression(receiver, incoming, false)?;
             let (incoming, dependency) = self.retain_operation_operand(receiver, incoming)?;
             return self.finish_operation(expression.span, dependency.into_iter().collect(), incoming);
+        }
+        if self.prospective
+            && let Some(operation) = self.checker.type_info.resolved_builtin_method_call(expression.span)
+        {
+            if super::builtins::observes_inputs(operation, arguments) {
+                return self.builtin_method_read(receiver, arguments, expression.span, incoming);
+            }
+            if super::builtins::extracts_carrier_payload(operation) {
+                return self.builtin_carrier_extract(receiver, arguments, expression.span, incoming);
+            }
         }
         match super::builtins::builtin_place_method_writes(&self.checker.type_info, expression.span) {
             Some(writes) => self.builtin_place_method(receiver, writes, arguments, expression.span, incoming),
