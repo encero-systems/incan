@@ -239,6 +239,16 @@ pub model ObservationClock:
             path, info = written[index]
             _ = self.settle(path, info)
 
+    pub def carry_publication(
+        mut self, writer: Borrowed[ObservationClock], written: list[tuple[Path, FileMetadata]],
+    ) -> None:
+        """Use a writer's later witnesses for the written filesystems without sampling them again."""
+        for _path, info in written:
+            volume = info.filesystem()
+            if let Some(time) = writer.times.get(volume):
+                if volume not in self.times or time.timestamp_ns > self.times[volume].timestamp_ns:
+                    self.times[volume] = time
+
     pub def proves(mut self, path: Path, input: FileMetadata) -> bool:
         """Keep an immutable generation or put the read beyond the stamp's tick on its own filesystem."""
         if input.immutable():
@@ -806,6 +816,13 @@ model Watched:
                 _ = self.clock.settle(path, info)
         return Ok(None)
 
+    def share_publication(
+        mut self, clock: Borrowed[ObservationClock], written: list[tuple[Path, FileMetadata]],
+    ) -> None:
+        """Carry a source writer's witness onto the watch without resampling or changing any first observation."""
+        if self.active:
+            self.clock.carry_publication(clock, written)
+
     def note(mut self, path: str, info: Option[FileMetadata], marker_only: bool = false) -> None:
         """
         Remember a path's first observation while watching: its metadata, empty when nothing was there, and whether it
@@ -878,6 +895,20 @@ pub def watched_inputs() -> WatchedInputs:
 pub def settle_watched_publication(path: Path) -> Result[None, str]:
     """Settle a completed writer output while a request is watching, before its ordinary observation."""
     return WATCHED.settle_publication(path)
+
+
+pub def settle_source_publication(mut clock: BorrowedMut[ObservationClock], receipt: Path) -> Result[None, str]:
+    """
+    Advance intake and its watch past a source admission's final write. The receipt is published after all source
+    members, and its directory includes the final rename. Settle both together without walking the copied tree.
+    """
+    mut written: list[tuple[Path, FileMetadata]] = []
+    for path in [receipt, receipt.parent()]:
+        if let Some(info) = query_status(path, required=true)?:
+            written.append((path, info))
+    clock.settle_publication(written)
+    WATCHED.share_publication(clock, written)
+    return Ok(None)
 
 
 pub def note_directory(path: Path) -> Result[None, str]:
