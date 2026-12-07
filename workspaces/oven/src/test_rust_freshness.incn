@@ -1,6 +1,9 @@
 """Rust unit reuse contracts: a Rust unit key follows its crate manifest, how it is built and what it links."""
 
 from rust::std::process import Command, Output, Stdio
+from rust::std::env::consts import OS
+from rust::std::fs import File, FileTimes
+from rust::std::time import Duration, Instant, SystemTime
 from bakery import fact_member, find, lookup
 from codegen import native_arguments, rust_arguments, unit_metadata
 from std.environ import get_or
@@ -15,6 +18,7 @@ from scratch import close_resident_scratch, open_resident_scratch, scratch_direc
 from std.testing import fixture as test_fixture
 from rust_bakery import rust_unit_name
 from rust_freshness import dependency_inputs, reconciled_rust_key
+from rust_portable import portable_reusable, record_portable
 from rust_units import (
     compile_rust_library,
     library_compile_arguments,
@@ -43,11 +47,71 @@ from loaf_local_graph import LocalEdge, LocalFacet
 from rust_activation import DependencyDomain
 from rust_target import decoded
 from toolchain import NativeCrate, Toolchain, load_toolchain, rust_compiler
+from trace_adapter import count_work, finish_counting
 from unit_publication import admit_payload, record_path, record_payload, verified_payload
 from unit_freshness import Key, artifact_identity, record, fingerprint
 from freshness_fixtures import Pass, fixture, make_executable, write
 from error_text import json_result
 from pub::incan_platform.error_text import io_result
+
+
+pub def test_a_rust_producer_keeps_its_first_portable_observations() -> Result[None, str]:
+    """
+    1. Compile fresh Rust units and time the step that records each portable proof.
+    2. Put one freshly compiled output just inside the bounded wait and require the first proof to retain its digest.
+    """
+    scratch = scratch_directory()?
+    toolchain = load_toolchain()?
+    mut times: list[int] = []
+    # 1. Each sample has new source, output files and a new ledger.
+    for sample in range(15):
+        directory, key, outputs = portable_rust_outputs(scratch.path(), sample, toolchain)?
+        started = Instant.now()
+        record_portable(directory, key, outputs)?
+        times.append(int(started.elapsed().as_nanos()))
+    ordered = sorted(times)
+    println(f"Rust portable recording: n={len(ordered)}, median={ordered[7]} ns, worst={ordered[14]} ns")
+    # 2. On APFS, put the archive's modification stamp beyond the first sample, inside the publication budget.
+    directory, key, outputs = portable_rust_outputs(scratch.path(), len(times), toolchain)?
+    if OS == "macos":
+        file = File.open(outputs[0].0).map_err((error) => str(error))?
+        tick = SystemTime.now().checked_add(Duration.from_millis(12)).ok_or("cannot place the Rust output tick")?
+        file.set_times(FileTimes.new().set_modified(tick)).map_err((error) => str(error))?
+    started = Instant.now()
+    record_portable(directory, key, outputs)?
+    println(f"Rust portable recording with the unsettled fixture: {started.elapsed().as_nanos()} ns")
+    wait_past_ticks(outputs)?
+    count_work(directory.0)
+    reused = portable_reusable(directory, key, outputs)
+    work = finish_counting()
+    assert reused?, "the just-recorded portable proof did not authorize reuse"
+    assert work.hashes == 0, f"reading the just-recorded proof hashed {work.hashes} outputs again"
+    return Ok(None)
+
+
+def portable_rust_outputs(root: Path, sample: int, toolchain: Toolchain) -> Result[tuple[Path, Key, list[Path]], str]:
+    """Compile a unique Rust unit with the pinned driver, including its graph and dependency scan."""
+    directory = root.joinpath(f"portable-{sample}")
+    source = directory.joinpath("lib.rs")
+    archive = directory.joinpath("libproof.rlib")
+    dependencies = directory.joinpath("library.d")
+    graph = directory.joinpath("proof.incngraph")
+    write(source, f"// {directory.0}\npub fn proof() -> usize {{ {sample} }}\n")?
+    driver = toolchain.driver
+    invoke_rustc(
+        driver,
+        [
+            "--rust-compile-codegraph", graph.0, directory.0,
+            "--sysroot", toolchain.sysroot,
+            "--crate-name", "proof", "--crate-type=rlib", "--out-dir", directory.0,
+            f"--emit=link,dep-info={dependencies.0}", source.0,
+        ],
+        {},
+        false,
+        "proof",
+        Some(toolchain),
+    )?
+    return Ok((directory, Key(digest=fingerprint([source.0])?, parts=[]), [archive, graph, dependencies]))
 
 
 pub def test_rust_unit_key_follows_its_crate_manifest_how_it_is_built_and_what_it_links() -> Result[None, str]:
