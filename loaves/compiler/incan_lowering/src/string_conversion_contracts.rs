@@ -4,8 +4,11 @@ use incan_semantics_core::body_ir::{BodyIrModule, StringConversionContract, loaf
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin};
 
 /// Only this invocation's entry can supply a fresh import union; package and dependency fragments supply none.
-pub fn validate_conversion_placement(modules: &[BodyIrModule], entry: usize) -> Result<(), String> {
-    for (index, module) in modules.iter().enumerate() {
+pub fn validate_conversion_placement<'a>(
+    modules: impl Iterator<Item = &'a BodyIrModule>,
+    entry: usize,
+) -> Result<(), String> {
+    for (index, module) in modules.enumerate() {
         if index == entry {
             continue;
         }
