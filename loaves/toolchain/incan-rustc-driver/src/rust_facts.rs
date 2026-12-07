@@ -8,7 +8,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
+use incan_frontend::rust_abi_cache::NativeFacts;
 use incan_lang::interop::{
     RustAssociatedTypeBinding, RustFieldInfo, RustFunctionSig, RustImplementedTrait, RustItemKind, RustItemMetadata,
     RustMacroForm, RustMacroInfo, RustMethodSig, RustModuleChild, RustModuleChildKind, RustModuleInfo, RustParam,
@@ -23,6 +25,9 @@ use rustc_session::config::Input;
 use rustc_span::{FileName, sym};
 
 mod crate_discovery;
+#[cfg(test)]
+mod declaration_tests;
+mod declarations;
 mod item_descriptions;
 mod public_paths;
 mod thread_safety;
@@ -97,7 +102,7 @@ impl incan_driver::session::RustFactsSource for RustcFacts {
 impl RustcFacts {
     /// Read uncovered paths from exactly the unit's declared native artifacts, retaining the existing depth bound
     /// and missing-artifact refusals. Persistent storage must never broaden this extraction's scope.
-    fn extract_paths(&self, paths: &BTreeSet<String>) -> Result<BTreeMap<String, RustItemMetadata>, String> {
+    fn extract_paths(&self, paths: &BTreeSet<String>) -> Result<NativeFacts, String> {
         let started = std::time::Instant::now();
 
         // ---- Linked native paths ----
@@ -120,9 +125,19 @@ impl RustcFacts {
         // ---- Missing artifact diagnostics ----
         // Keep missing-artifact refusals at the imported item, so they do not mask independent source diagnostics.
         for path in unavailable {
+            // A storage read can be reached through an admitted type even when its private crate has no source
+            // binding in this request. The synthetic key cannot be named by an import and grants no such binding.
+            if facts
+                .items
+                .get(&path)
+                .is_some_and(|item| matches!(item.kind, RustItemKind::ThreadSafety(_)))
+            {
+                continue;
+            }
+            facts.declarations.remove(&path);
             let root = path.split("::").next().unwrap_or(&path);
             let description = format!("Rust facts require an exact `{root}` artifact in the unit's native closure");
-            facts.insert(
+            facts.items.insert(
                 path.clone(),
                 RustItemMetadata {
                     canonical_path: path,
@@ -138,7 +153,7 @@ impl RustcFacts {
                 incan_frontend::trace_flags::Category::RustFacts,
                 "rust facts: {} uncovered paths, {} items in {:?}",
                 paths.len(),
-                facts.len(),
+                facts.items.len(),
                 started.elapsed()
             );
         }
@@ -147,7 +162,23 @@ impl RustcFacts {
 }
 
 /// Describe what `request.scope` names, keyed by path.
-pub fn extract(request: RustFactsRequest<'_>) -> Result<BTreeMap<String, RustItemMetadata>, String> {
+pub fn extract(request: RustFactsRequest<'_>) -> Result<NativeFacts, String> {
+    extract_profiled(request, false).map(|(facts, _)| facts)
+}
+
+/// Time the native acquisition phases of a standalone ABI extraction.
+pub(crate) struct RustFactsTimings {
+    started: Instant,
+    pub(crate) rustc_load: Duration,
+    pub(crate) lookup: Duration,
+    pub(crate) declarations: Duration,
+}
+
+/// Extract through the normal native session, optionally timing its three acquisition boundaries.
+pub(crate) fn extract_profiled(
+    request: RustFactsRequest<'_>,
+    timed: bool,
+) -> Result<(NativeFacts, Option<RustFactsTimings>), String> {
     let roots = request.scope.roots();
     // A cross extraction names a procedural macro by its host and its target build; any other root has one artifact.
     let cross = request
@@ -205,18 +236,25 @@ pub fn extract(request: RustFactsRequest<'_>) -> Result<BTreeMap<String, RustIte
     let mut callbacks = FactsCallbacks {
         stub,
         scope: request.scope,
-        facts: BTreeMap::new(),
+        facts: NativeFacts::new(),
+        timings: timed.then(|| RustFactsTimings {
+            started: Instant::now(),
+            rustc_load: Duration::ZERO,
+            lookup: Duration::ZERO,
+            declarations: Duration::ZERO,
+        }),
     };
     rustc_driver::catch_fatal_errors(|| rustc_driver::run_compiler(&args, &mut callbacks))
         .map_err(|_| "rustc could not load the crates the Rust facts name".to_owned())?;
-    Ok(callbacks.facts)
+    Ok((callbacks.facts, callbacks.timings))
 }
 
 /// The stub crate session: install the stub source, describe the scope once the crates are loaded, then stop.
 struct FactsCallbacks {
     stub: String,
     scope: RustFactsScope,
-    facts: BTreeMap<String, RustItemMetadata>,
+    facts: NativeFacts,
+    timings: Option<RustFactsTimings>,
 }
 
 impl rustc_driver::Callbacks for FactsCallbacks {
@@ -229,10 +267,30 @@ impl rustc_driver::Callbacks for FactsCallbacks {
     }
 
     fn after_expansion(&mut self, _compiler: &interface::Compiler, tcx: TyCtxt<'_>) -> rustc_driver::Compilation {
-        self.facts = match &self.scope {
-            RustFactsScope::Paths { paths, depth } => describe_paths(tcx, paths, *depth),
-            RustFactsScope::Crates(crates) => describe_crates(tcx, crates),
+        let started = self.timings.as_mut().map(|timings| {
+            let now = Instant::now();
+            timings.rustc_load = now - timings.started;
+            now
+        });
+        let mut definitions = BTreeMap::new();
+        let mut layouts = HashMap::new();
+        self.facts.items = match &self.scope {
+            RustFactsScope::Paths { paths, depth } => {
+                describe_paths(tcx, paths, *depth, &mut definitions, &mut layouts)
+            }
+            RustFactsScope::Crates(crates) => describe_crates(tcx, crates, &mut definitions, &mut layouts),
         };
+        let projected = started.map(|start| {
+            let now = Instant::now();
+            if let Some(timings) = &mut self.timings {
+                timings.lookup = now - start;
+            }
+            now
+        });
+        declarations::project(tcx, &mut self.facts, definitions, layouts);
+        if let (Some(timings), Some(projected)) = (&mut self.timings, projected) {
+            timings.declarations = projected.elapsed();
+        }
         rustc_driver::Compilation::Stop
     }
 }

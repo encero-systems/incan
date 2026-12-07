@@ -425,7 +425,7 @@ pub struct LoafIndex {
     unadmitted_rust: BTreeMap<String, crate::unadmitted_rust::UnadmittedRustCrate>,
     /// Items already resolved through the lookup order, decoded once and shared: the checker asks for the same
     /// items many times, and a trait's metadata carries every implementation it has.
-    resolved_rust_items: Arc<Mutex<HashMap<String, Arc<RustItemMetadata>>>>,
+    resolved_rust_items: Arc<Mutex<HashMap<String, rust_facts::ResolvedRustFact>>>,
     /// The first Rust ABI cache read that failed during a lookup, which `validate_demands` reports: a cache that
     /// cannot answer refuses the compilation instead of looking like a missing item.
     rust_abi_failure: Arc<OnceLock<LoafIndexError>>,
@@ -1040,20 +1040,6 @@ impl LoafIndex {
         self.entry(key).map(|entry| entry.artifact.manifest.as_ref())
     }
 
-    /// Rust item metadata for `canonical_path`: a Loaf's shipped manifest ABI first (in key order), then the linked
-    /// crates' ABI caches, then facts read at check time. A standard Loaf's shipped facts do not answer for a crate the
-    /// unit declares. Each item is decoded once and then shared.
-    pub fn rust_abi_item(&self, canonical_path: &str) -> Option<Arc<RustItemMetadata>> {
-        if let Some(resolved) = self.resolved_rust_items.lock().ok()?.get(canonical_path) {
-            return Some(Arc::clone(resolved));
-        }
-        let resolved = Arc::new(self.resolve_rust_fact(canonical_path, Clone::clone, RustAbiCache::get)?);
-        if let Ok(mut items) = self.resolved_rust_items.lock() {
-            items.insert(canonical_path.to_owned(), Arc::clone(&resolved));
-        }
-        Some(resolved)
-    }
-
     /// Resolve the ABI item shipped by the exact Loaf defining this public Rust re-export.
     pub(crate) fn indexed_rust_reexport(&self, key: &str, path: &str) -> Option<Arc<RustItemMetadata>> {
         let entry = self.entries.get(key)?;
@@ -1095,7 +1081,7 @@ impl LoafIndex {
     /// two alias fields directly and create no parallel memo or second metadata table.
     pub(crate) fn rust_type_alias(&self, canonical_path: &str) -> Option<RustTypeAliasLookup> {
         if let Some(resolved) = self.resolved_rust_items.lock().ok()?.get(canonical_path) {
-            return Some(RustTypeAliasLookup::from_item(resolved));
+            return Some(RustTypeAliasLookup::from_item(&resolved.item));
         }
         self.resolve_rust_fact(
             canonical_path,

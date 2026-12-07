@@ -97,9 +97,11 @@ pub(super) fn read_declaration_in(
         set.count_read(&entry.key, value.len());
         bytes += value.len();
         values.push(
-            LibraryManifest::decode_compiler_record_value(&value).map_err(|error| {
-                unreadable(dir, name, format!("invalid compiler-record family `{family}`: {error}"))
-            })?,
+            crate::library_manifest::compiler_records::declaration_projection(family, declaration, &value)
+                .and_then(|signature| LibraryManifest::decode_compiler_record_value(&signature))
+                .map_err(|error| {
+                    unreadable(dir, name, format!("invalid compiler-record family `{family}`: {error}"))
+                })?,
         );
     }
     let process = set.reads();

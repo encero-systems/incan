@@ -18,7 +18,7 @@ pub(super) struct StringTable {
 
 impl StringTable {
     /// The index of `text`, adding it on first use.
-    fn intern(&mut self, text: &str) -> Result<u32, String> {
+    pub(super) fn intern(&mut self, text: &str) -> Result<u32, String> {
         if let Some(&id) = self.ids.get(text) {
             return Ok(id);
         }

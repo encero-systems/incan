@@ -1,5 +1,6 @@
 //! Indexed structural inputs for Send and Sync from the same native metadata as the public ABI.
 
+use incan_lang::interop::metadata::RustStoredField;
 use incan_lang::interop::{RustAutoTraitImpl, RustThreadSafety, rust_thread_safety_key};
 use rustc_middle::ty::{TypeSuperFoldable, TypeVisitableExt};
 
@@ -8,8 +9,8 @@ use super::item_descriptions::{
     recorded_impl_template, signature_display, sort_trait_implementations, type_parameters,
 };
 use super::{
-    BTreeMap, DefId, DefKind, HashSet, RustItemKind, RustItemMetadata, RustVisibility, Ty, TyCtxt, TypeFoldable,
-    TypeFolder, note_named, sym, ty, visible_path,
+    BTreeMap, DefId, DefKind, HashMap, HashSet, RustItemKind, RustItemMetadata, RustVisibility, Ty, TyCtxt,
+    TypeFoldable, TypeFolder, note_named, sym, ty, visible_path,
 };
 
 /// Follow the carrier of a Rust pattern type, as rustc does for structural auto traits.
@@ -30,9 +31,21 @@ impl<'tcx> TypeFolder<TyCtxt<'tcx>> for StorageCarriers<'tcx> {
     }
 }
 
+/// One storage slot and the native definitions named by its type.
+pub(super) struct StoredField {
+    pub(super) field: RustStoredField,
+    pub(super) dependencies: HashSet<DefId>,
+}
+
 /// Close the storage dependencies of the extracted surface. Only type information is retained for a private field's
 /// owner, under a key that source imports cannot name. Native crate identity gates the closure before path indexing.
-pub(super) fn retain(tcx: TyCtxt<'_>, facts: &mut BTreeMap<String, RustItemMetadata>, mut pending: HashSet<DefId>) {
+pub(super) fn retain(
+    tcx: TyCtxt<'_>,
+    facts: &mut BTreeMap<String, RustItemMetadata>,
+    mut pending: HashSet<DefId>,
+    definitions: &mut BTreeMap<String, DefId>,
+    layouts: &mut HashMap<DefId, Vec<StoredField>>,
+) {
     let markers = [sym::Send, sym::Sync].map(|name| tcx.get_diagnostic_item(name));
     let mut visited = HashSet::new();
     while let Some(def) = pending.iter().next().copied() {
@@ -43,52 +56,89 @@ pub(super) fn retain(tcx: TyCtxt<'_>, facts: &mut BTreeMap<String, RustItemMetad
         {
             continue;
         }
-        let adt = tcx.adt_def(def);
-        let owner = tcx.type_of(def).instantiate_identity().skip_normalization();
-        let (type_params, type_param_defaults) = type_parameters(tcx, def);
-        let mut parts = Vec::new();
-        // PhantomData is a compiler-defined ownership marker. rustc follows its parameter in structural auto traits.
-        if adt.is_phantom_data() {
-            parts.extend(type_params.iter().cloned());
-        } else {
-            for field in adt.all_fields() {
-                let field_type = field_storage_type(tcx, field.did);
-                note_named(field_type, &mut pending);
-                parts.push(signature_display(tcx, field.did, field_type));
-            }
-        }
-        let mut impls = Vec::new();
-        for marker in markers.into_iter().flatten() {
-            tcx.for_each_relevant_impl(marker, owner, |implementation| {
-                impls.push(implementation);
-            });
-        }
-        sort_trait_implementations(tcx, &mut impls);
-        let implementations = impls
-            .into_iter()
-            .filter_map(|implementation| auto_trait_impl(tcx, implementation, &mut pending))
-            .collect();
+        let fields = stored_fields(tcx, def);
+        pending.extend(fields.iter().flat_map(|field| field.dependencies.iter().copied()));
+        let evidence = evidence(tcx, def, &fields, markers, &mut pending);
+        layouts.insert(def, fields);
         let key = rust_thread_safety_key(&visible_path(tcx, def));
+        definitions.insert(key.clone(), def);
         facts.insert(
             key.clone(),
             RustItemMetadata {
                 canonical_path: key,
                 definition_path: None,
                 visibility: RustVisibility::Restricted,
-                kind: RustItemKind::ThreadSafety(RustThreadSafety {
-                    type_params,
-                    type_param_defaults,
-                    parts: (!owner.has_unsafe_fields()).then_some(parts),
-                    implementations,
-                }),
+                kind: RustItemKind::ThreadSafety(evidence),
             },
         );
     }
 }
 
+/// Describe each layout slot once for both the structural evaluator and the declaration writer.
+pub(super) fn stored_fields(tcx: TyCtxt<'_>, def: DefId) -> Vec<StoredField> {
+    let adt = tcx.adt_def(def);
+    adt.variants()
+        .iter()
+        .flat_map(|variant| {
+            variant.fields.iter().map(move |field| {
+                let ty = field_storage_type(tcx, field.did);
+                let mut dependencies = HashSet::new();
+                note_named(ty, &mut dependencies);
+                StoredField {
+                    field: RustStoredField {
+                        variant: adt.is_enum().then(|| variant.name.to_string()),
+                        name: field.name.to_string(),
+                        type_display: signature_display(tcx, field.did, ty),
+                        visibility: if field.vis.is_public() {
+                            RustVisibility::Public
+                        } else {
+                            RustVisibility::Restricted
+                        },
+                    },
+                    dependencies,
+                }
+            })
+        })
+        .collect()
+}
+
+/// Retain Rust's structural auto-trait inputs, including positive and negative explicit implementations.
+pub(super) fn evidence(
+    tcx: TyCtxt<'_>,
+    def: DefId,
+    fields: &[StoredField],
+    markers: [Option<DefId>; 2],
+    pending: &mut HashSet<DefId>,
+) -> RustThreadSafety {
+    let owner = tcx.type_of(def).instantiate_identity().skip_normalization();
+    let (type_params, type_param_defaults) = type_parameters(tcx, def);
+    let parts = (!owner.has_unsafe_fields()).then(|| {
+        if tcx.adt_def(def).is_phantom_data() {
+            type_params.clone()
+        } else {
+            fields.iter().map(|field| field.field.type_display.clone()).collect()
+        }
+    });
+    let mut impls = Vec::new();
+    for marker in markers.into_iter().flatten() {
+        tcx.for_each_relevant_impl(marker, owner, |implementation| impls.push(implementation));
+    }
+    sort_trait_implementations(tcx, &mut impls);
+    let implementations = impls
+        .into_iter()
+        .filter_map(|implementation| auto_trait_impl(tcx, implementation, pending))
+        .collect();
+    RustThreadSafety {
+        type_params,
+        type_param_defaults,
+        parts,
+        implementations,
+    }
+}
+
 /// Normalize projections known in the field's native declaration environment before projecting its carrier.
 /// A projection depending on an open owner parameter remains explicit.
-fn field_storage_type(tcx: TyCtxt<'_>, field: DefId) -> Ty<'_> {
+pub(super) fn field_storage_type(tcx: TyCtxt<'_>, field: DefId) -> Ty<'_> {
     let ty = tcx.type_of(field).instantiate_identity().skip_normalization();
     let ty = if ty.has_aliases() {
         tcx.try_normalize_erasing_regions(

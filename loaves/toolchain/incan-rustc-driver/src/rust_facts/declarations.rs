@@ -1,0 +1,472 @@
+//! Lower Rust definitions into the compiler's library record identities while rustc still owns the bindings.
+
+use incan_frontend::rust_abi_cache::{
+    LibraryDeclarationKey, LibraryDeclarationKind, NativeDeclaration, NativeFacts, NativeStoredField,
+};
+use incan_lang::interop::metadata::rust_thread_safety_owner;
+use incan_lang::interop::{RustItemKind, RustItemMetadata, RustVisibility, rust_thread_safety_key};
+use rustc_data_structures::fingerprint::Fingerprint;
+use rustc_data_structures::stable_hash::{StableHash, StableHasher};
+use rustc_hir::def::DefKind;
+use rustc_hir::def_id::{DefId, DefPathHash};
+use rustc_middle::mir::{
+    self,
+    visit::{TyContext, Visitor},
+};
+use rustc_middle::ty::{self, Ty, TyCtxt};
+use sha2::{Digest, Sha256};
+
+use super::thread_safety::{self, StoredField};
+use super::{BTreeMap, HashMap, HashSet, note_named};
+
+/// Record exact defining crates and aliases without inferring ownership from a visible path.
+pub(super) fn project(
+    tcx: TyCtxt<'_>,
+    facts: &mut NativeFacts,
+    mut definitions: BTreeMap<String, DefId>,
+    layouts: HashMap<DefId, Vec<StoredField>>,
+) {
+    let bound = definitions.values().copied().collect::<HashSet<_>>();
+    let exported = definitions
+        .iter()
+        .filter_map(|(path, def)| {
+            facts
+                .items
+                .get(path)
+                .filter(|item| item.visibility == RustVisibility::Public)
+                .map(|_| *def)
+        })
+        .collect();
+    let mut set = DeclarationSet::new(tcx, layouts, bound, exported);
+    set.collect(facts, &mut definitions);
+
+    // ---- Resolve lookup spellings after the native declaration closure settles ----
+    for (path, def) in definitions {
+        if let Some(declaration) = set.native(def) {
+            let selected = binding(tcx, &path, declaration);
+            facts.declarations.insert(path, selected);
+        }
+    }
+}
+
+/// Attach the public spelling of an actual re-export. Internal dependency and storage selectors add no alias.
+fn binding(tcx: TyCtxt<'_>, path: &str, mut declaration: NativeDeclaration) -> NativeDeclaration {
+    if !path.starts_with('\0')
+        && rust_thread_safety_owner(path).is_none()
+        && let Some((root, _)) = path.split_once("::")
+        && path
+            != declaration
+                .definition
+                .identity
+                .split('|')
+                .next()
+                .unwrap_or(&declaration.definition.identity)
+        && let Some(binding) = crate::native_crates::root(tcx, root)
+    {
+        declaration.exporting_library = Some(tcx.crate_name(binding.krate).to_string());
+        declaration.alias = Some(LibraryDeclarationKey {
+            kind: LibraryDeclarationKind::Alias,
+            identity: path.to_owned(),
+        });
+    }
+    declaration
+}
+
+/// A pending definition may gain a compile-time use after its signature and optimized body have settled.
+#[derive(Default)]
+struct PendingDeclaration {
+    ctfe: bool,
+}
+
+/// Native evidence retained until each declaration and both body phases have settled.
+struct DefinitionWork {
+    key: LibraryDeclarationKey,
+    fields: Vec<NativeStoredField>,
+    references: HashSet<DefId>,
+    body: BodyEvidence,
+}
+
+/// The reachability walk owns each layout and body phase once, independently of its public lookup spellings.
+struct DeclarationSet<'tcx> {
+    tcx: TyCtxt<'tcx>,
+    frontier: BTreeMap<DefPathHash, (DefId, PendingDeclaration)>,
+    work: HashMap<DefId, DefinitionWork>,
+    keys: HashMap<DefId, Option<LibraryDeclarationKey>>,
+    layouts: HashMap<DefId, Vec<StoredField>>,
+    bound: HashSet<DefId>,
+    resolved: HashMap<DefId, NativeDeclaration>,
+}
+
+impl<'tcx> DeclarationSet<'tcx> {
+    /// Seed the walk with source bindings and the checker and layout dependencies they already reached.
+    fn new(
+        tcx: TyCtxt<'tcx>,
+        layouts: HashMap<DefId, Vec<StoredField>>,
+        bound: HashSet<DefId>,
+        exported: HashSet<DefId>,
+    ) -> Self {
+        let frontier = bound
+            .iter()
+            .map(|def| {
+                (
+                    tcx.def_path_hash(*def),
+                    (
+                        *def,
+                        PendingDeclaration {
+                            ctfe: exported.contains(def),
+                        },
+                    ),
+                )
+            })
+            .collect();
+        Self {
+            tcx,
+            frontier,
+            work: HashMap::new(),
+            keys: HashMap::new(),
+            layouts,
+            bound,
+            resolved: HashMap::new(),
+        }
+    }
+
+    /// Cache each key before any field or body materializes an edge to it.
+    fn key(&mut self, def: DefId) -> Option<&LibraryDeclarationKey> {
+        self.keys
+            .entry(def)
+            .or_insert_with(|| definition_key(self.tcx, def))
+            .as_ref()
+    }
+
+    /// Settle shape and native-body dependencies in stable native identity order.
+    fn collect(&mut self, facts: &mut NativeFacts, bindings: &mut BTreeMap<String, DefId>) {
+        while let Some((_, (def, pending))) = self.frontier.pop_first() {
+            let Some(key) = self.key(def).cloned() else { continue };
+            if !self.work.contains_key(&def) {
+                let mut references = HashSet::new();
+                let fields = self.definition_fields(def, &mut references, facts, bindings, &key);
+                let mut body = BodyEvidence::default();
+                body.set_optimized(self.tcx, def, &mut references);
+                if !self.bound.contains(&def) {
+                    let path = format!("\0private:{}", key.identity);
+                    let item = dependency_description(self.tcx, def, &path, &mut references);
+                    facts.items.insert(path.clone(), item);
+                    bindings.insert(path, def);
+                }
+                self.enqueue(def, &references, false);
+                self.work.insert(
+                    def,
+                    DefinitionWork {
+                        key,
+                        fields,
+                        references,
+                        body,
+                    },
+                );
+            }
+            if pending.ctfe
+                || matches!(
+                    self.tcx.def_kind(def),
+                    DefKind::Const { .. } | DefKind::AssocConst { .. }
+                )
+            {
+                self.collect_ctfe(def);
+            }
+        }
+    }
+
+    /// Record transitive compile-time body reads, including private callees of exported const functions.
+    fn collect_ctfe(&mut self, def: DefId) {
+        let Some(work) = self.work.get_mut(&def) else { return };
+        if work.body.ctfe_checked {
+            return;
+        }
+        let mut dependencies = HashSet::new();
+        let mut calls = HashSet::new();
+        work.body.set_ctfe(self.tcx, def, &mut dependencies, &mut calls);
+        work.references.extend(dependencies.iter().copied());
+        self.enqueue(def, &dependencies, false);
+        self.enqueue(def, &calls, true);
+    }
+
+    /// Deduplicate pending work. A CTFE edge can add the one still-missing phase of a settled definition.
+    fn enqueue(&mut self, owner: DefId, references: &HashSet<DefId>, ctfe: bool) {
+        for &def in references {
+            if def == owner || self.work.get(&def).is_some_and(|work| !ctfe || work.body.ctfe_checked) {
+                continue;
+            }
+            self.frontier
+                .entry(self.tcx.def_path_hash(def))
+                .or_insert_with(|| (def, PendingDeclaration::default()))
+                .1
+                .ctfe |= ctfe;
+        }
+    }
+
+    /// Resolve the definition once and share its evidence between any public aliases.
+    fn native(&mut self, def: DefId) -> Option<NativeDeclaration> {
+        if let Some(declaration) = self.resolved.get(&def) {
+            return Some(declaration.clone());
+        }
+        let work = self.work.get_mut(&def)?;
+        let mut references = std::mem::take(&mut work.references)
+            .into_iter()
+            .filter(|dependency| *dependency != def)
+            .filter_map(|dependency| self.keys.get(&dependency)?.as_ref().cloned())
+            .collect::<Vec<_>>();
+        references.sort_unstable();
+        references.dedup();
+        let declaration = NativeDeclaration {
+            definition: work.key.clone(),
+            defining_library: self.tcx.crate_name(def.krate).to_string(),
+            alias: None,
+            exporting_library: None,
+            body_digest: work.body.digest(),
+            references,
+            fields: std::mem::take(&mut work.fields),
+        };
+        self.resolved.insert(def, declaration.clone());
+        Some(declaration)
+    }
+
+    /// Reuse structural discovery's exact slots. A type reached only from a consumer body also owns its layout.
+    fn definition_fields(
+        &mut self,
+        def: DefId,
+        named: &mut HashSet<DefId>,
+        facts: &mut NativeFacts,
+        bindings: &mut BTreeMap<String, DefId>,
+        key: &LibraryDeclarationKey,
+    ) -> Vec<NativeStoredField> {
+        let tcx = self.tcx;
+        let fields = match tcx.def_kind(def) {
+            DefKind::Struct | DefKind::Union | DefKind::Enum => self.layouts.remove(&def).unwrap_or_else(|| {
+                let fields = thread_safety::stored_fields(tcx, def);
+                let markers = [super::sym::Send, super::sym::Sync].map(|name| tcx.get_diagnostic_item(name));
+                let kind = RustItemKind::ThreadSafety(thread_safety::evidence(tcx, def, &fields, markers, named));
+                let path = rust_thread_safety_key(&format!("\0private:{}", key.identity));
+                facts.items.insert(
+                    path.clone(),
+                    RustItemMetadata {
+                        canonical_path: path.clone(),
+                        definition_path: None,
+                        visibility: RustVisibility::Restricted,
+                        kind,
+                    },
+                );
+                bindings.insert(path, def);
+                fields
+            }),
+            _ => {
+                signature_dependencies(tcx, def, named);
+                return Vec::new();
+            }
+        };
+        fields
+            .into_iter()
+            .map(|slot| {
+                named.extend(slot.dependencies.iter().copied());
+                let mut type_records = slot
+                    .dependencies
+                    .into_iter()
+                    .filter_map(|dep| self.key(dep).cloned())
+                    .collect::<Vec<_>>();
+                type_records.sort_unstable();
+                NativeStoredField {
+                    field: slot.field,
+                    type_records,
+                }
+            })
+            .collect()
+    }
+}
+
+/// Classify a declaration from Rust's semantic category. Modules and constructors have lookup projections.
+fn definition_key(tcx: TyCtxt<'_>, def: DefId) -> Option<LibraryDeclarationKey> {
+    use LibraryDeclarationKind::{Class, Const, Enum, Function, Static, Trait, TypeAlias};
+    let kind = match tcx.def_kind(def) {
+        DefKind::Struct | DefKind::Union => Class,
+        DefKind::Enum => Enum,
+        DefKind::Fn | DefKind::AssocFn => Function,
+        DefKind::Macro(forms) if super::macro_forms(forms).contains(&incan_lang::interop::RustMacroForm::Attribute) => {
+            Function
+        }
+        DefKind::Const { .. } | DefKind::AssocConst { .. } => Const,
+        DefKind::Static { .. } => Static,
+        DefKind::Trait => Trait,
+        DefKind::TyAlias => TypeAlias,
+        _ => return None,
+    };
+    let path = crate::rust_graph_records::path(tcx, def);
+    let identity = match tcx.def_kind(def) {
+        DefKind::Fn | DefKind::AssocFn => {
+            let signature = tcx.fn_sig(def).instantiate_identity().skip_normalization();
+            format!("{path}|{signature}")
+        }
+        _ => path,
+    };
+    Some(LibraryDeclarationKey { kind, identity })
+}
+
+/// Follow the nominal dependencies of callable and value signatures before examining any body.
+fn signature_dependencies(tcx: TyCtxt<'_>, def: DefId, named: &mut HashSet<DefId>) {
+    match tcx.def_kind(def) {
+        DefKind::Fn | DefKind::AssocFn => {
+            let signature = tcx
+                .fn_sig(def)
+                .instantiate_identity()
+                .skip_normalization()
+                .skip_binder();
+            for ty in signature
+                .inputs()
+                .iter()
+                .copied()
+                .chain(std::iter::once(signature.output()))
+            {
+                note_named(ty, named);
+            }
+        }
+        DefKind::TyAlias | DefKind::Const { .. } | DefKind::AssocConst { .. } | DefKind::Static { .. } => {
+            note_named(tcx.type_of(def).instantiate_identity().skip_normalization(), named);
+        }
+        _ => {}
+    }
+}
+
+/// A body-reached ADT needs its layout and binders, which do not grant its private API to the checker.
+fn dependency_description(tcx: TyCtxt<'_>, def: DefId, path: &str, named: &mut HashSet<DefId>) -> RustItemMetadata {
+    if matches!(tcx.def_kind(def), DefKind::Struct | DefKind::Enum | DefKind::Union) {
+        return RustItemMetadata {
+            canonical_path: path.to_owned(),
+            definition_path: None,
+            visibility: RustVisibility::Restricted,
+            kind: RustItemKind::Type(super::item_descriptions::layout_type_info(tcx, def, named)),
+        };
+    }
+    let mut item = super::describe(tcx, def, path, named);
+    item.visibility = RustVisibility::Restricted;
+    item
+}
+
+/// Disjoint consumer body phases. A compile-time edge may reach a private helper after its optimized phase.
+#[derive(Default)]
+struct BodyEvidence {
+    ctfe_checked: bool,
+    ctfe: Option<(&'static [u8], [u8; 16])>,
+    optimized: Option<[u8; 16]>,
+}
+
+impl BodyEvidence {
+    /// Follow runtime MIR only where a dependent crate can monomorphize or inline the native body.
+    fn set_optimized(&mut self, tcx: TyCtxt<'_>, def: DefId, references: &mut HashSet<DefId>) {
+        if matches!(tcx.def_kind(def), DefKind::Fn | DefKind::AssocFn)
+            && tcx.is_mir_available(def)
+            && (tcx.generics_of(def).requires_monomorphization(tcx) || tcx.cross_crate_inlinable(def))
+        {
+            let body = tcx.optimized_mir(def);
+            BodyDependencies {
+                references,
+                evaluated_calls: None,
+            }
+            .visit_body(body);
+            self.optimized = Some(stable_body_fingerprint(tcx, body));
+        }
+    }
+
+    /// Follow the body the producer actually made available for a consumer's constant evaluation.
+    fn set_ctfe(
+        &mut self,
+        tcx: TyCtxt<'_>,
+        def: DefId,
+        references: &mut HashSet<DefId>,
+        evaluated_calls: &mut HashSet<DefId>,
+    ) {
+        self.ctfe_checked = true;
+        let available = match tcx.def_kind(def) {
+            DefKind::Const { .. } => true,
+            DefKind::AssocConst { .. } => tcx.defaultness(def).has_value(),
+            DefKind::Fn => tcx.is_const_fn(def),
+            DefKind::AssocFn => tcx.is_const_fn(def) && tcx.defaultness(def).has_value(),
+            _ => false,
+        };
+        if !available {
+            return;
+        }
+        self.ctfe = Some(if let Some(constant) = tcx.trivial_const(def) {
+            (b"trivial", stable_body_fingerprint(tcx, &constant))
+        } else {
+            let body = tcx.mir_for_ctfe(def);
+            BodyDependencies {
+                references,
+                evaluated_calls: Some(evaluated_calls),
+            }
+            .visit_body(body);
+            (b"ctfe", stable_body_fingerprint(tcx, body))
+        });
+    }
+
+    /// Bind the native phase fingerprints in fixed order, omitting a digest when consumers observe no body.
+    fn digest(&self) -> Option<Vec<u8>> {
+        if self.ctfe.is_none() && self.optimized.is_none() {
+            return None;
+        }
+        let mut digest = Sha256::new();
+        if let Some((phase, fingerprint)) = self.ctfe {
+            digest.update(phase);
+            digest.update(fingerprint);
+        }
+        if let Some(fingerprint) = self.optimized {
+            digest.update(b"optimized");
+            digest.update(fingerprint);
+        }
+        Some(digest.finalize().to_vec())
+    }
+}
+
+/// Use rustc's stable identities in the input rather than session-local IDs or debug strings.
+fn stable_body_fingerprint(tcx: TyCtxt<'_>, value: &impl StableHash) -> [u8; 16] {
+    let fingerprint: Fingerprint = tcx.with_stable_hashing_context(|mut context| {
+        let mut hasher = StableHasher::new();
+        context.while_hashing_spans(false, |context| value.stable_hash(context, &mut hasher));
+        hasher.finish()
+    });
+    fingerprint.to_le_bytes()
+}
+
+/// Follow callable and nominal types within a consumer-observable native body.
+struct BodyDependencies<'a> {
+    references: &'a mut HashSet<DefId>,
+    evaluated_calls: Option<&'a mut HashSet<DefId>>,
+}
+
+impl<'tcx> Visitor<'tcx> for BodyDependencies<'_> {
+    /// MIR names a direct callee through its function definition type.
+    fn visit_ty(&mut self, ty: Ty<'tcx>, _: TyContext) {
+        if let ty::FnDef(def, _) = *ty.kind() {
+            self.references.insert(def);
+        }
+        note_named(ty, self.references);
+    }
+
+    /// A native unevaluated constant is a read of its defining declaration.
+    fn visit_const_operand(&mut self, constant: &mir::ConstOperand<'tcx>, location: mir::Location) {
+        if let mir::Const::Unevaluated(constant, _) = constant.const_ {
+            self.references.insert(constant.def);
+        }
+        self.super_const_operand(constant, location);
+    }
+
+    /// Only a call demands its callee's CTFE body. A function used as a value still names its declaration.
+    fn visit_terminator(&mut self, terminator: &mir::Terminator<'tcx>, location: mir::Location) {
+        if let Some(calls) = self.evaluated_calls.as_mut()
+            && let mir::TerminatorKind::Call {
+                func: mir::Operand::Constant(callee),
+                ..
+            } = &terminator.kind
+            && let ty::FnDef(def, _) = *callee.const_.ty().kind()
+        {
+            calls.insert(def);
+        }
+        self.super_terminator(terminator, location);
+    }
+}
