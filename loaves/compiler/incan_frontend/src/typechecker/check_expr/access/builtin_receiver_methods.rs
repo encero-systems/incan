@@ -338,10 +338,19 @@ impl TypeChecker {
             CollectionTypeId::Generator => self.check_generator_collection_method(call, arguments, arg_types),
             CollectionTypeId::List => self.check_list_collection_method(call, arguments, arg_types),
             CollectionTypeId::Dict => self.check_dict_collection_method(call, arguments, arg_types),
-            CollectionTypeId::Set => Some(match set_methods::from_str(call.method)? {
-                set_methods::SetMethodId::Add => ResolvedType::Unit,
-                set_methods::SetMethodId::Contains => ResolvedType::Bool,
-            }),
+            CollectionTypeId::Set => {
+                let element = arguments.first().unwrap_or(&ResolvedType::Unknown);
+                Some(match set_methods::from_str(call.method)? {
+                    set_methods::SetMethodId::Add => {
+                        self.check_hashed_collection_write_arguments(call, arg_types, [element]);
+                        ResolvedType::Unit
+                    }
+                    set_methods::SetMethodId::Contains => {
+                        self.validate_membership_probe_call("Set.contains", element, false, call.args, arg_types);
+                        ResolvedType::Bool
+                    }
+                })
+            }
             CollectionTypeId::Option if call.method == "clone" => Some(self.check_option_clone_call(call, arguments)),
             _ => None,
         }
@@ -489,15 +498,42 @@ impl TypeChecker {
                     self.errors
                         .push(errors::builtin_max_arity("Dict.get", 2, call.args.len(), call.span));
                 }
+                self.validate_membership_probe_call("Dict.get", &key, false, call.args, arg_types);
                 self.note_dict_lookup_value(call.span, &value);
                 option_ty(value.clone())
             }
-            dict_methods::DictMethodId::Insert => ResolvedType::Unit,
+            dict_methods::DictMethodId::Insert => {
+                self.check_hashed_collection_write_arguments(call, arg_types, [&key, &value]);
+                ResolvedType::Unit
+            }
             dict_methods::DictMethodId::ContainsKey => {
                 self.validate_membership_probe_call("Dict.contains_key", &key, false, call.args, arg_types);
                 ResolvedType::Bool
             }
         })
+    }
+
+    /// Validate checked write operands against the receiver's slots once known. Contextual argument checking
+    /// already retains compatible value conversions, and an open receiver can still take its types from this call.
+    fn check_hashed_collection_write_arguments<'a>(
+        &mut self,
+        call: &MethodCallSite<'_>,
+        arg_types: &[ResolvedType],
+        slots: impl IntoIterator<Item = &'a ResolvedType>,
+    ) {
+        for ((arg, actual), expected) in call.args.iter().zip(arg_types).zip(slots) {
+            if let CallArg::Positional(expr) = arg
+                && !self.types_compatible(actual, expected)
+            {
+                self.errors.push(errors::call_argument_type_mismatch(
+                    call.method,
+                    None,
+                    &self.diagnostic_type(expected),
+                    &self.diagnostic_type(actual),
+                    expr.span,
+                ));
+            }
+        }
     }
 
     /// Validate Option cloning while retaining the existing permissive native-path payload rule.

@@ -187,7 +187,7 @@ impl BodyLocal {
         enclosing.install_shared_inputs(checker);
         let start = checker.errors.len();
         checker.settle_body_open_values();
-        checker.refuse_open_empty_lists();
+        checker.refuse_open_empty_collections();
         let open = checker.errors.split_off(start);
         let mut local = Self::take(checker);
         local.restore_shared_inputs(&mut enclosing);

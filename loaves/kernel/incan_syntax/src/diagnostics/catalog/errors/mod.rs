@@ -189,4 +189,7 @@ pub use types::{
     writable_binding_of_read_only_place, yield_outside_generator,
 };
 pub use types::{bare_generic_parent_arity, inherited_field_redeclaration, inherited_receiver_requires_parent};
-pub use types::{binding_without_type, empty_list_without_element_type, expression_without_type};
+pub use types::{
+    binding_without_type, empty_dictionary_without_member_types, empty_list_without_element_type,
+    empty_set_without_element_type, expression_without_type,
+};

@@ -982,6 +982,40 @@ pub(super) const EMPTY_LIST_WITHOUT_ELEMENT_TYPE: DiagnosticCatalogEntry = Diagn
     docs_url: None,
 };
 
+pub(super) const EMPTY_DICTIONARY_WITHOUT_MEMBER_TYPES: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
+    code: "INCAN-T0142",
+    title: "Empty dictionary without key and value types",
+    severity: "error",
+    phase: "typecheck",
+    summary: "An empty dictionary declaration needs both a key type and a value type.",
+    explanation: "An empty dictionary takes its key and value types from an annotation or its first typed index assignment or insert call. A use that depends on those types needs them when it is checked.",
+    examples: &["mut ages: dict[str, int] = {}"],
+    common_causes: &[
+        "An empty dictionary declaration has no type annotation or typed write.",
+        "A read or write needs the key or value type before the first typed write.",
+    ],
+    fixes: &[
+        "Annotate the binding with the intended key and value types, for example `mut ages: dict[str, int] = {}`.",
+    ],
+    docs_url: None,
+};
+
+pub(super) const EMPTY_SET_WITHOUT_ELEMENT_TYPE: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
+    code: "INCAN-T0143",
+    title: "Empty set without an element type",
+    severity: "error",
+    phase: "typecheck",
+    summary: "An empty set declaration needs an element type.",
+    explanation: "An empty set takes its element type from an annotation or its first add of a typed value. A use that depends on the element type needs it when it is checked.",
+    examples: &["mut seen: set[int] = set()"],
+    common_causes: &[
+        "An empty set declaration has no type annotation or typed add.",
+        "A use needs the element type before the first typed add.",
+    ],
+    fixes: &["Annotate the binding with the intended element type, for example `mut seen: set[int] = set()`."],
+    docs_url: None,
+};
+
 pub(super) const CATALOG: &[DiagnosticCatalogEntry] = &[
     OWNERSHIP_BOUNDARY_UNPROVABLE,
     RESULT_SOURCE_INVALID,
@@ -1000,6 +1034,8 @@ pub(super) const CATALOG: &[DiagnosticCatalogEntry] = &[
     EXPRESSION_WITHOUT_TYPE,
     STATIC_VALUE_CANNOT_BE_COPIED,
     EMPTY_LIST_WITHOUT_ELEMENT_TYPE,
+    EMPTY_DICTIONARY_WITHOUT_MEMBER_TYPES,
+    EMPTY_SET_WITHOUT_ELEMENT_TYPE,
     PARSER_SYNTAX,
     BIDIRECTIONAL_CONTROL_IN_SOURCE,
     MALFORMED_UNICODE_SCALAR_ESCAPE,

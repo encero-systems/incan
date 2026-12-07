@@ -1,0 +1,6 @@
+# behavior: An empty dictionary with no type source asks for an annotation at its declaration (#4151)
+# expect-diagnostic: INCAN-T0142
+
+def main() -> None:
+    mut ages = {}
+    println(len(ages))

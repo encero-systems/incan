@@ -38,7 +38,7 @@ mod calls;
 mod collections;
 mod comps;
 mod control_flow;
-mod empty_lists;
+mod empty_collections;
 mod error_display;
 mod expression_dispatch;
 mod field_and_module_members;

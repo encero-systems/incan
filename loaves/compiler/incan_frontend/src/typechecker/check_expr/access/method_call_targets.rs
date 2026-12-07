@@ -269,6 +269,7 @@ impl TypeChecker {
             } else if matches!(arg, CallArg::Positional(_))
                 && !is_closure
                 && let Some(expected) = Self::builtin_method_argument_expectation(base_ty, call.method, index)
+                && !matches!(expected, ResolvedType::Unknown)
             {
                 let arg_ty = self.check_expr_with_expected(arg_expr, Some(&expected));
                 self.record_value_destination_if_compatible(arg_expr.span, &arg_ty, &expected);

@@ -51,9 +51,13 @@ The helper is available without importing `std.collections`. `count` must be an 
 
 ```incan
 def main() -> None:
-    scores = dict([("alice", 10), ("bob", 7)])
+    mut scores = {}
+    scores["alice"] = 10
+    scores.insert("bob", 7)
     println(f"alice={scores['alice']}")
 ```
+
+The first write gives `scores` its key and value types, `str` and `int`. An index assignment or an `insert` call can supply those types. Write `mut scores: dict[str, int] = {}` when you need to look up a key before the first typed write or when the dictionary will stay empty. You can call `len(scores)` or `bool(scores)` before that write because both inspect the entry count without reading a key or value.
 
 ## Sets
 
@@ -65,6 +69,8 @@ def main() -> None:
     unique = set(names)
     println(f"unique_count={len(unique)}")
 ```
+
+For `mut seen = set()`, the first typed `seen.add(value)` supplies the element type. Write `mut seen: set[str] = set()` when you need the element type before the first `add` or when the set will stay empty.
 
 ## Iteration with `for`
 

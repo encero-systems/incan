@@ -329,8 +329,6 @@ pub(super) fn lower_function_body(
         root_scope,
         hir_span(decl_span),
     );
-    builder.retain_empty_collection_context(&stmts);
-
     if function.is_async() {
         builder.record_runtime_requirement(AbiV0RuntimeRequirement::AsyncRuntime);
     }
@@ -469,7 +467,6 @@ pub(super) fn lower_method_body(
         root_scope,
         hir_span(decl_span),
     );
-    builder.retain_empty_collection_context(&stmts);
     if method.is_async() {
         builder.record_runtime_requirement(AbiV0RuntimeRequirement::AsyncRuntime);
     }

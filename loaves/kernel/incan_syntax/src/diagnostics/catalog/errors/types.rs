@@ -76,7 +76,10 @@ pub use mismatches_and_functions::{
     type_mismatch, type_name_used_as_value, type_token_operation_not_supported, unknown_derive, value_not_callable,
     yield_outside_generator,
 };
-pub use mismatches_and_functions::{binding_without_type, empty_list_without_element_type, expression_without_type};
+pub use mismatches_and_functions::{
+    binding_without_type, empty_dictionary_without_member_types, empty_list_without_element_type,
+    empty_set_without_element_type, expression_without_type,
+};
 pub use mutability::{
     MutArgumentPlace, MutParameterChange, MutParameterCopy, MutParameterLabel, ReadOnlyScrutinee, SelfMutation,
     caller_visible_mut_parameter_held, caller_visible_mut_parameter_rebinding, capturing_callable_in_function_slot,

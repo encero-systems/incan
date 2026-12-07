@@ -107,7 +107,8 @@ pub use rust_interop_facts::{
     RustInteropArtifacts, RustIterationHooks, rust_field_default_function,
 };
 pub(crate) use semantic_artifacts::{
-    BodyIrNewtypeConstantValue, BodyIrOpenCall, BodyIrOpenValue, OpenEmptyList, OpenEmptyListRead,
+    BodyIrNewtypeConstantValue, BodyIrOpenCall, BodyIrOpenValue, EmptyCollectionKind, OpenEmptyCollection,
+    OpenEmptyCollectionRead,
 };
 pub use semantic_artifacts::{
     ConstArtifacts, DerivationArtifacts, ExpressionArtifacts, ReferenceArtifacts, TraitArtifacts,

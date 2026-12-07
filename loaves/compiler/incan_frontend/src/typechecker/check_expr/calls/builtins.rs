@@ -466,13 +466,13 @@ impl TypeChecker {
         ResolvedType::Bool
     }
 
-    /// Select source or native length facts. Reading a builtin list's length does not constrain its element type.
+    /// Select source or native length facts. Reading a builtin collection's length does not constrain member types.
     fn check_builtin_len(&mut self, name: &str, args: &[CallArg], call_span: Span) -> ResolvedType {
         let Some(arg_expr) = self.builtin_single_argument(name, args, call_span) else {
             return ResolvedType::Int;
         };
         let arg_ty = self.check_expr(arg_expr);
-        self.note_open_empty_list_length(arg_expr);
+        self.note_open_empty_collection_shape_read(arg_expr);
         if self.is_user_operator_receiver(&arg_ty) {
             let _ = self.resolve_len_dunder(&arg_ty, call_span);
         } else if self.retain_native_length_call(arg_expr, &arg_ty, call_span) {
@@ -555,6 +555,7 @@ impl TypeChecker {
             return ResolvedType::Bool;
         };
         let arg_ty = self.check_expr(arg_expr);
+        self.note_open_empty_collection_shape_read(arg_expr);
 
         let ok = matches!(
             arg_ty,

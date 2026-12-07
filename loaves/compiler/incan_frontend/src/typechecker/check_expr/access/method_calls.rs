@@ -595,7 +595,7 @@ impl TypeChecker {
     ///
     /// `expected_return_ty` is the destination type, not the enclosing function's return type. Passing the immediate
     /// destination is what lets a construction be checked against the instantiation it is actually built for.
-    /// A successfully checked list append can supply the receiver's missing element type at this boundary.
+    /// A successfully checked builtin collection write can supply its receiver's missing member types here.
     pub(in crate::typechecker::check_expr) fn check_method_call_with_expected(
         &mut self,
         base: &Spanned<Expr>,
@@ -618,7 +618,7 @@ impl TypeChecker {
             None,
         );
         if self.errors.len() == errors_before {
-            self.infer_empty_list_append(base, args, span);
+            self.infer_empty_collection_method_write(base, args, span);
         }
         result
     }

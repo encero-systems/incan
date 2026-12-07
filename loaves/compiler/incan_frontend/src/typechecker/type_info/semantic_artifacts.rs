@@ -106,26 +106,41 @@ pub struct DerivationArtifacts {
     pub trait_rust_derive_paths: HashMap<String, Vec<String>>,
 }
 
-/// One unannotated empty list awaiting a checked append to establish its element.
+/// A builtin collection whose empty initializer can take its member types from a checked write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EmptyCollectionKind {
+    /// An empty list literal.
+    List,
+    /// An empty dictionary literal or constructor.
+    Dict,
+    /// An empty set constructor.
+    Set,
+}
+
+/// One unannotated empty collection awaiting a checked write to establish its member types.
 #[derive(Debug, Clone)]
-pub(crate) struct OpenEmptyList {
-    /// Initializer whose type the append completes.
+pub(crate) struct OpenEmptyCollection {
+    /// The collection contract that determines which writes can fix the binding.
+    pub(crate) kind: EmptyCollectionKind,
+    /// Innermost initializer whose type the first typed write completes.
     pub(crate) initializer: crate::ast::Span,
+    /// Parentheses around the initializer or a receiver whose checked type follows its inner expression.
+    pub(crate) parentheses: Vec<crate::ast::Span>,
     /// Assignment fact carrying the binding's type.
     pub(crate) statement: crate::ast::Span,
-    /// Receiver and other direct reads checked before the append closed the type.
-    pub(crate) reads: Vec<OpenEmptyListRead>,
-    /// Earliest reassignment that would have had to validate against the element.
+    /// Receiver and other direct reads checked before the write closed the type.
+    pub(crate) reads: Vec<OpenEmptyCollectionRead>,
+    /// Earliest whole-binding reassignment that required the original member types.
     pub(crate) first_write: Option<crate::ast::Span>,
 }
 
-/// One reference whose receiver storage is provisional until the binding's element is known.
+/// One reference whose receiver storage is provisional until the binding's member types are known.
 #[derive(Debug, Clone)]
-pub(crate) struct OpenEmptyListRead {
-    /// Source occurrence of the list binding.
+pub(crate) struct OpenEmptyCollectionRead {
+    /// Source occurrence of the collection binding.
     pub(crate) span: crate::ast::Span,
-    /// Whether a surrounding operation needed the element before any typed append supplied it.
-    pub(crate) needs_element: bool,
+    /// Whether the surrounding operation needed the member types before any typed write supplied them.
+    pub(crate) needs_member_types: bool,
 }
 
 /// Expression-local resolution facts keyed by source spans.
@@ -137,8 +152,9 @@ pub struct ExpressionArtifacts {
     pub(crate) body_ir_open_values: HashMap<crate::ast::Span, BodyIrOpenValue>,
     /// Lexical aliases of a symbolic result; spelling never joins independent factory calls.
     pub(crate) body_ir_open_bindings: HashMap<CanonicalSymbolId, BodyIrOpenValue>,
-    /// Open list declarations within the active checker. Overload transactions preserve these with the other facts.
-    pub(crate) open_empty_lists: HashMap<CanonicalSymbolId, OpenEmptyList>,
+    /// Open collection declarations within the active checker. Overload transactions preserve these with the other
+    /// facts.
+    pub(crate) open_empty_collections: HashMap<CanonicalSymbolId, OpenEmptyCollection>,
     /// Body IR-only callable-name reads selected by checking the receiver, keyed by the full field expression span.
     /// Ordinary source fields and metadata on type expressions do not enter this set; legacy member tables stay
     /// intact.

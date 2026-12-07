@@ -4,6 +4,7 @@ use super::{
     CollectionTypeId, Expr, FieldAssignmentStmt, IndexAssignmentStmt, ResolvedType, SelfMutation, Span, Spanned,
     SymbolId, SymbolKind, TypeChecker, collection_type_id, errors,
 };
+use crate::typechecker::type_info::EmptyCollectionKind;
 
 impl TypeChecker {
     /// Spell a place expression rooted at the method receiver the way the source reads it (`self.width`,
@@ -260,8 +261,10 @@ impl TypeChecker {
     ///
     /// The index and the value of a list or dict index assignment are checked against the slot they write, so an
     /// integer literal written to an element of a `list[float]` takes the float type, as it does in a declaration
-    /// (#1854), and a value written to an `Option` slot is recorded for lowering to wrap (#1858).
+    /// (#1854), and a value written to an `Option` slot is recorded for lowering to wrap (#1858). A first plain
+    /// write to an open dictionary supplies both slot types after its operands are checked.
     pub(super) fn check_index_assignment(&mut self, index_assign: &IndexAssignmentStmt, span: Span) {
+        let errors_before = self.errors.len();
         // Check the object expression (should be a collection)
         let obj_ty = self.check_expr(&index_assign.object);
         self.note_mut_param_write(&index_assign.object);
@@ -277,7 +280,9 @@ impl TypeChecker {
         let index_ty = self.check_expr_with_expected(&index_assign.index, slot_types.as_ref().map(|(key, _)| key));
         // Check the value expression
         let value_ty = self.check_expr_with_expected(&index_assign.value, slot_types.as_ref().map(|(_, value)| value));
-        if let Some((_, value_slot_ty)) = &slot_types {
+        if let Some((_, value_slot_ty)) = &slot_types
+            && !matches!(value_slot_ty, ResolvedType::Unknown)
+        {
             self.record_value_destination_if_compatible(index_assign.value.span, &value_ty, value_slot_ty);
         }
 
@@ -324,6 +329,17 @@ impl TypeChecker {
                         &self.diagnostic_type(&value_ty),
                         index_assign.value.span,
                     ));
+                }
+                if self.errors.len() == errors_before
+                    && index_assign.compound_op.is_none()
+                    && self.open_empty_collection_kind(&index_assign.object) == Some(EmptyCollectionKind::Dict)
+                {
+                    self.infer_empty_dictionary_write(
+                        &index_assign.object,
+                        index_assign.index.span,
+                        index_ty,
+                        value_ty,
+                    );
                 }
             }
             ResolvedType::Unknown => {

@@ -323,7 +323,8 @@ impl TypeChecker {
     }
 
     /// Check tuple assignment targets in source order after checking the source value. Name targets use ordinary
-    /// binding/reassignment rules; projections retain receiver mutability, read-only and caller-write checks.
+    /// binding/reassignment rules; projections retain receiver mutability, read-only and caller-write checks. A tuple
+    /// component written into an open dictionary supplies its value type just as a single index assignment does.
     pub(super) fn check_tuple_assignment_statement(&mut self, assign: &TupleAssignStmt, span: Span) {
         let value_ty = self.check_expr(&assign.value);
         self.refuse_mut_param_held_by(&assign.value);
@@ -343,6 +344,7 @@ impl TypeChecker {
                 self.bind_open_tuple_element(assign.value.span, i, target.span, name);
                 continue;
             }
+            let errors_before = self.errors.len();
             let target_ty = self.check_expr(target);
             match &target.node {
                 Expr::Index(object, _) | Expr::Field(object, _) => {
@@ -373,6 +375,9 @@ impl TypeChecker {
                     &self.diagnostic_type(&expected_ty),
                     target.span,
                 ));
+            }
+            if self.errors.len() == errors_before {
+                self.infer_empty_dictionary_tuple_write(target, expected_ty);
             }
         }
     }

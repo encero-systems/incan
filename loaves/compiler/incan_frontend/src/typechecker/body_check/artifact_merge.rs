@@ -25,7 +25,7 @@ pub(super) fn append_expressions(target: &mut ExpressionArtifacts, local: Expres
         body_ir_open_calls,
         body_ir_open_values,
         body_ir_open_bindings,
-        open_empty_lists,
+        open_empty_collections,
         body_ir_callable_name_reads,
         body_ir_expr_types,
         body_ir_binding_types,
@@ -49,7 +49,7 @@ pub(super) fn append_expressions(target: &mut ExpressionArtifacts, local: Expres
     target.body_ir_open_calls.extend(body_ir_open_calls);
     target.body_ir_open_values.extend(body_ir_open_values);
     target.body_ir_open_bindings.extend(body_ir_open_bindings);
-    target.open_empty_lists.extend(open_empty_lists);
+    target.open_empty_collections.extend(open_empty_collections);
     target.body_ir_callable_name_reads.extend(body_ir_callable_name_reads);
     target.body_ir_expr_types.extend(body_ir_expr_types);
     target.body_ir_binding_types.extend(body_ir_binding_types);

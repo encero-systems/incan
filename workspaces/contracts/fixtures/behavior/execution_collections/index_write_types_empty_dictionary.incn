@@ -1,0 +1,8 @@
+# behavior: An unannotated empty dictionary takes its key and value types from an index write (#4151)
+# expect-stdout:
+#   1
+
+def main() -> None:
+    mut ages = {}
+    ages["a"] = 1
+    println(ages["a"])

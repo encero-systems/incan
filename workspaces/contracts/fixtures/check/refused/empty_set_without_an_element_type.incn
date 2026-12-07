@@ -1,0 +1,6 @@
+# behavior: An empty set with no element source asks for an annotation at its declaration (#4151)
+# expect-diagnostic: INCAN-T0143
+
+def main() -> None:
+    mut seen = set()
+    println(len(seen))

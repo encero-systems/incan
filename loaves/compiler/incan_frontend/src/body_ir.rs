@@ -683,7 +683,6 @@ mod shared_reads;
 mod canonical_rebinding;
 mod carrier_projection;
 mod collect;
-mod collection_context;
 mod context_modules;
 mod decorated_bindings;
 mod entrypoint_effects;

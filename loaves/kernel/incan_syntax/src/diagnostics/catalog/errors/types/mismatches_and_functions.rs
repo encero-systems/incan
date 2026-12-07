@@ -390,6 +390,57 @@ pub fn empty_list_without_element_type(name: &str, span: Span, first_use: Option
     }
 }
 
+/// Refuse an empty dictionary with no key and value types, or label an earlier use that needed them.
+pub fn empty_dictionary_without_member_types(name: &str, span: Span, first_use: Option<Span>) -> CompileError {
+    empty_hashed_collection_without_type(
+        name,
+        span,
+        first_use,
+        "INCAN-T0142",
+        "dictionary",
+        "key and value types",
+        "dict[str, int] = {}",
+    )
+}
+
+/// Refuse an empty set with no element type, or label an earlier use that needed it.
+pub fn empty_set_without_element_type(name: &str, span: Span, first_use: Option<Span>) -> CompileError {
+    empty_hashed_collection_without_type(
+        name,
+        span,
+        first_use,
+        "INCAN-T0143",
+        "set",
+        "an element type",
+        "set[int] = set()",
+    )
+}
+
+/// Build the declaration error and annotation example for either hashed collection.
+fn empty_hashed_collection_without_type(
+    name: &str,
+    span: Span,
+    first_use: Option<Span>,
+    code: &'static str,
+    collection: &str,
+    types: &str,
+    annotation: &str,
+) -> CompileError {
+    let message = if first_use.is_some() {
+        format!("empty {collection} '{name}' needs {types} before its first type-dependent use")
+    } else {
+        format!("cannot infer {types} for empty {collection} '{name}'")
+    };
+    let error = CompileError::type_error(message, span)
+        .with_stable_code(code)
+        .with_primary_label(format!("this empty {collection} declaration needs {types}"))
+        .with_hint(format!("Annotate the binding, for example `mut {name}: {annotation}`"));
+    match first_use {
+        Some(use_span) => error.with_related_span(use_span, "this use needs the type before the first typed write"),
+        None => error,
+    }
+}
+
 /// Type error for using a type-like name in value position.
 pub fn type_name_used_as_value(name: &str, span: Span) -> CompileError {
     CompileError::type_error(format!("Cannot use type '{name}' as a value"), span)
