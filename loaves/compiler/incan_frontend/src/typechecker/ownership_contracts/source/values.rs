@@ -103,10 +103,11 @@ impl Builder<'_> {
             {
                 incoming = self.apply_value_use(item, plan, incoming)?;
             } else {
-                return Err(Unavailable {
+                self.project_store_after(Unavailable {
                     span: item.span,
                     reason: "tuple element needs checked retained-owner projection".into(),
-                });
+                })?;
+                incoming = self.stored_value(item, expected, incoming)?;
             }
         }
         Ok(incoming)
@@ -317,12 +318,16 @@ impl Builder<'_> {
         let mut has_dependency = false;
         for entry in entries {
             let ListEntry::Element(value) = entry else { continue };
+            if self.retains_lazy_value(value) {
+                has_dependency = true;
+                break;
+            }
             if let Some(path) = self.optional_place(value)?
                 && let super::Root::Binding(root) = path.place.root
                 && self.graph.dependent_locals.contains_key(&root)
             {
                 has_dependency = true;
-                continue;
+                break;
             }
             let call = super::super::builtins::view_call(value);
             let native = self
@@ -333,6 +338,9 @@ impl Builder<'_> {
                 .get(&call.span)
                 .is_some_and(|call| call.kind == super::super::InputCallKind::Native);
             has_dependency |= !native && self.view_source(value)?.is_some();
+            if has_dependency {
+                break;
+            }
         }
         if !has_dependency {
             return Ok(None);
@@ -357,7 +365,11 @@ impl Builder<'_> {
                 .explicit_input_calls
                 .get(&call.span)
                 .is_some_and(|call| call.kind == super::super::InputCallKind::Native);
-            if let Some(stored) = self.stored_result(value, incoming.clone())? {
+            let retained = match self.retained_result(value, incoming.clone(), false)? {
+                Some(result) => Some(result),
+                None => self.stored_result(value, incoming.clone())?,
+            };
+            if let Some(stored) = retained {
                 incoming = stored.incoming;
                 for dependency in stored.loans {
                     let (next, _, loan) = self.carry_dependency(dependency, value.span, incoming)?;
@@ -448,10 +460,16 @@ impl Builder<'_> {
                 continue;
             }
             if !copy_scalar && !fresh_or_copy_field && !self.allow_fresh_aggregate_elements {
-                return Err(Unavailable {
+                self.project_store_after(Unavailable {
                     span: value.span,
                     reason: "list element needs checked retained-owner projection".into(),
-                });
+                })?;
+                let element = element_type.ok_or(Unavailable {
+                    span: value.span,
+                    reason: "list storage has no checked element type".into(),
+                })?;
+                incoming = self.stored_value(value, element, incoming)?;
+                continue;
             }
             incoming = self.expression(value, incoming, false)?;
         }

@@ -18,6 +18,16 @@ pub(super) struct RetainedResult {
 }
 
 impl Builder<'_> {
+    /// Identify an exact lazy expression before evaluating an aggregate's elements.
+    pub(super) fn retains_lazy_value(&self, expression: &Spanned<Expr>) -> bool {
+        match &expression.node {
+            Expr::Paren(inner) => self.retains_lazy_value(inner),
+            Expr::Generator(_) => true,
+            Expr::MethodCall(..) => self.retained_iterator_method(expression.span).is_some(),
+            _ => false,
+        }
+    }
+
     /// Evaluate a compiler-identified lazy result. `escaping` allows a whole transferable list source to move into
     /// the returned cursor; every other stored source retains a checked shared dependency.
     pub(super) fn retained_result(
@@ -167,7 +177,7 @@ impl Builder<'_> {
     }
 
     /// Reborrow dependencies into a new adapter or generator value, preserving every source through the result.
-    fn carry_result(
+    pub(super) fn carry_result(
         &mut self,
         dependencies: Vec<LoanId>,
         span: Span,

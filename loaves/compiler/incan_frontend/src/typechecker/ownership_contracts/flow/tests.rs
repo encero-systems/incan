@@ -50,6 +50,7 @@ fn graph(events: Vec<Event>, edges: Vec<Vec<usize>>, loans: Vec<Loan>) -> Graph 
         place_bindings: Vec::new(),
         place_binding_read_only_indices: BTreeMap::new(),
         prospective_store_reads: BTreeSet::new(),
+        pattern_reads: BTreeMap::new(),
         dependent_locals: BTreeMap::new(),
         dependent_values: BTreeSet::new(),
         operations: BTreeMap::new(),

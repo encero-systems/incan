@@ -37,7 +37,7 @@ impl Builder<'_> {
     }
 
     /// Remove pattern aliases after the branch in which their declarations are in scope.
-    pub(super) fn leave_dictionary_bindings(&mut self, bindings: &[CanonicalSymbolId]) {
+    pub(super) fn leave_pattern_bindings(&mut self, bindings: &[CanonicalSymbolId]) {
         for identity in bindings {
             self.aliases.remove(identity);
         }
@@ -138,12 +138,12 @@ impl Builder<'_> {
     /// Resolve every binding introduced by one accepted match pattern to its canonical declaration identity.
     fn dictionary_arm_bindings(&self, pattern: &Spanned<Pattern>) -> Result<Vec<CanonicalSymbolId>, Unavailable> {
         let mut bindings = Vec::new();
-        self.collect_dictionary_bindings(pattern, &mut bindings)?;
+        self.collect_scoped_bindings(pattern, &mut bindings)?;
         Ok(bindings)
     }
 
     /// Recursively retain binding identities without deriving ownership from pattern spelling.
-    fn collect_dictionary_bindings(
+    fn collect_scoped_bindings(
         &self,
         pattern: &Spanned<Pattern>,
         bindings: &mut Vec<CanonicalSymbolId>,
@@ -165,17 +165,17 @@ impl Builder<'_> {
                 for argument in arguments {
                     match argument {
                         PatternArg::Positional(inner) | PatternArg::Named(_, inner) => {
-                            self.collect_dictionary_bindings(inner, bindings)?;
+                            self.collect_scoped_bindings(inner, bindings)?;
                         }
                     }
                 }
             }
             Pattern::Tuple(items) | Pattern::Or(items) => {
                 for item in items {
-                    self.collect_dictionary_bindings(item, bindings)?;
+                    self.collect_scoped_bindings(item, bindings)?;
                 }
             }
-            Pattern::Group(inner) => self.collect_dictionary_bindings(inner, bindings)?,
+            Pattern::Group(inner) => self.collect_scoped_bindings(inner, bindings)?,
             Pattern::Wildcard | Pattern::Literal(_) => {}
         }
         Ok(())

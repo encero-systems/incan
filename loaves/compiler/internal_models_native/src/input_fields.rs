@@ -308,17 +308,17 @@ pub(crate) fn input_field_end(field: &CanonicalField) -> Checked<usize> {
         max_node: 0,
         tuple_slots: false,
     };
-    let version = r.tag(&["1", "2", "5", "6", "7"])?;
+    let version = r.tag(&["1", "2", "5", "6", "7", "8"])?;
     let family = (field.family.as_str(), field.selector.as_str());
     let input_flow = family == ("input-flow", "graph");
     let input_copy = family == ("input-copy", "types");
-    if (input_copy && version != "2") || (input_flow && !matches!(version, "5" | "6" | "7")) {
+    if (input_copy && version != "2") || (input_flow && !matches!(version, "5" | "6" | "7" | "8")) {
         return Err(Malformed);
     }
     if !input_copy && !input_flow && version != "1" {
         return Err(Malformed);
     }
-    r.tuple_slots = matches!(version, "6" | "7");
+    r.tuple_slots = matches!(version, "6" | "7" | "8");
     match family {
         ("input-copy", "types") => {
             r.handle()?;
@@ -353,13 +353,17 @@ pub(crate) fn input_field_end(field: &CanonicalField) -> Checked<usize> {
             r.handle()?;
             r.value_type()?;
         }
-        ("input-flow", "graph") if version == "7" => {
+        ("input-flow", "graph") if matches!(version, "7" | "8") => {
             r.tag(&["prospective"])?;
             r.graph(false, true, true, true)?;
             r.node()?;
             for _ in 0..r.count()? {
                 r.handle()?;
-                r.node()?;
+                if version == "8" && r.tag(&["parameter", "pattern"])? == "pattern" {
+                    r.handle()?;
+                } else {
+                    r.node()?;
+                }
                 r.node()?;
             }
             for _ in 0..r.count()? {

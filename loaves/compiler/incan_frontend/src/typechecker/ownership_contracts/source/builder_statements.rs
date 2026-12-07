@@ -2,7 +2,7 @@
 
 use super::super::local_sources::ElementBorrowSource;
 use super::{
-    Access, AssignmentStmt, BindingKind, Builder, CanonicalSymbolId, CompoundAssignmentStmt, Condition, Event, Expr,
+    Access, AssignmentStmt, BindingKind, Builder, CanonicalSymbolId, CompoundAssignmentStmt, Event, Expr,
     FieldAssignmentStmt, ForStmt, IndexAssignmentStmt, Loan, LoanId, LoanKind, LoopEdges, OwnedInitialization,
     OwnershipMode, Path, Permission, Place, Projection, ResolvedType, Root, SemanticSourceTargetKind, Span, Spanned,
     Statement, Unavailable, matches, view_error,
@@ -86,7 +86,7 @@ impl Builder<'_> {
         } else {
             None
         };
-        let incoming = match value_use {
+        let mut incoming = match value_use {
             Some(plan) => match &assignment.value.node {
                 Expr::Match(scrutinee, arms) => {
                     self.apply_match_value_use(&assignment.value, scrutinee, arms, plan, incoming)?
@@ -107,6 +107,14 @@ impl Builder<'_> {
                 &incoming,
             );
             self.graph.place_bindings.push(binding);
+        }
+        if root.declaration_span == assignment.name_span
+            && let Some(place) = &source
+            && let Some(loans) = self.indexed_value_dependencies(&assignment.value, place)
+        {
+            let result = self.carry_result(loans, assignment.value.span, incoming)?;
+            self.retain_dependent_local(assignment, &root, result.loans, "indexed aggregate value")?;
+            incoming = result.incoming;
         }
         if mode.is_some()
             || source.is_some_and(|source| source.through.is_some() || self.constrained.contains(&source.place.root))
@@ -167,7 +175,18 @@ impl Builder<'_> {
                 reason: "assignment names lack target spans".into(),
             });
         }
-        let mut incoming = self.expression(value, incoming, true)?;
+        let incoming = self.expression(value, incoming, true)?;
+        self.write_names(names, spans, binding, incoming)
+    }
+
+    /// Write already evaluated targets in authored order, using each checked declaration identity.
+    pub(super) fn write_names(
+        &mut self,
+        names: &[String],
+        spans: &[Span],
+        binding: BindingKind,
+        mut incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
         for (name, &span) in names.iter().zip(spans) {
             let identity = self
                 .checker
@@ -1060,22 +1079,13 @@ impl Builder<'_> {
         incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
         let header = self.event(incoming, Event::Nothing, span)[0];
-        let (condition, exit, dictionary_bindings) = match &loop_.condition {
-            Condition::Let { pattern, value } => match self.dictionary_condition(pattern, value, vec![header])? {
-                Some((matched, unmatched, bindings)) => (matched, unmatched, bindings),
-                None => (self.condition(&loop_.condition, vec![header])?, Vec::new(), Vec::new()),
-            },
-            Condition::Expr(_) => {
-                let evaluated = self.condition(&loop_.condition, vec![header])?;
-                (evaluated.clone(), evaluated, Vec::new())
-            }
-        };
         self.loops.push(LoopEdges {
             header,
             breaks: Vec::new(),
         });
+        let (condition, exit, scoped_bindings) = self.condition(&loop_.condition, vec![header])?;
         let body = self.block(&loop_.body, condition.clone())?;
-        self.leave_dictionary_bindings(&dictionary_bindings);
+        self.leave_pattern_bindings(&scoped_bindings);
         self.connect(&body, header);
         let loop_ = self.loops.pop().ok_or(Unavailable {
             span,

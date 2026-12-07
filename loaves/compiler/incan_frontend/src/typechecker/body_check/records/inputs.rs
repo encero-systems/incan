@@ -6,7 +6,7 @@ use super::types::{parameter_fields, read_parameters, read_type, type_fields};
 use super::{BodyLocal, Fields, NodeBindingError, Positions, Span, span_of};
 use crate::ast::Receiver;
 use crate::ownership_metadata::SourceSlot;
-use crate::typechecker::ownership_contracts::place_bindings::{PendingAccess, PendingPlaceChecks};
+use crate::typechecker::ownership_contracts::place_bindings::{PendingAccess, PendingPlaceChecks, PendingSlot};
 use crate::typechecker::ownership_contracts::{CallInputOverlap, CallInputOverlaps};
 use crate::typechecker::ownership_contracts::{InputCall, InputCallKind, InputFlow, LocalMode, Unavailable, flow};
 use incan_lang::lang::types::ownership;
@@ -182,22 +182,32 @@ fn project_pending_place_checks(
     positions: &Positions,
     pending: &PendingPlaceChecks,
 ) -> Result<Vec<String>, NodeBindingError> {
+    let patterns = pending
+        .accesses
+        .iter()
+        .any(|access| matches!(access.slot, PendingSlot::Pattern(_)));
     let mut row = vec![
         "input-flow".into(),
         positions.nodes.anchor(pending.owner)?.path,
         "graph".into(),
-        "7".into(),
+        if patterns { "8".into() } else { "7".into() },
         "prospective".into(),
     ];
     input_flow::project(positions, &pending.graph, true, &mut row)?;
     row.push(pending.first.to_string());
-    row.push(pending.calls.len().to_string());
-    for call in &pending.calls {
-        row.extend([
-            positions.identity(&call.target)?,
-            call.slot.to_string(),
-            call.event.to_string(),
-        ]);
+    row.push(pending.accesses.len().to_string());
+    for access in &pending.accesses {
+        row.push(positions.identity(&access.target)?);
+        match access.slot {
+            PendingSlot::Parameter(slot) => {
+                if patterns {
+                    row.push("parameter".into());
+                }
+                row.push(slot.to_string());
+            }
+            PendingSlot::Pattern(span) => row.extend(["pattern".into(), input_flow::anchor(positions, span)?]),
+        }
+        row.push(access.event.to_string());
     }
     row.push(pending.warning_spans.len().to_string());
     for &span in &pending.warning_spans {
@@ -227,6 +237,7 @@ pub(super) fn restore(positions: &Positions, local: &mut BodyLocal, row: &[Strin
         Some("5") => 5,
         Some("6") => 6,
         Some("7") => 7,
+        Some("8") if row[0] == "input-flow" && row[2] == "graph" => 8,
         _ => return Err(NodeBindingError::Unsupported("input record schema")),
     };
     let mut reader = Reader::new(positions, &row[4..]);
@@ -235,7 +246,7 @@ pub(super) fn restore(positions: &Positions, local: &mut BodyLocal, row: &[Strin
         ("input-call", "contract") => restore_input_call(&mut reader, local, anchor, schema)?,
         ("input-call", "overlap") if schema == 1 => restore_call_input_overlaps(&mut reader, local, anchor)?,
         ("input-local", "mode") => restore_input_local(&mut reader, local, anchor, schema)?,
-        ("input-flow", "graph") if schema == 7 => restore_pending_place_checks(&mut reader, local, anchor)?,
+        ("input-flow", "graph") if schema >= 7 => restore_pending_place_checks(&mut reader, local, anchor, schema)?,
         ("input-flow", "graph") => restore_input_flow(&mut reader, local, anchor, schema)?,
         _ => return Err(NodeBindingError::MissingNode),
     }
@@ -292,32 +303,53 @@ fn restore_pending_place_checks(
     reader: &mut Reader<'_>,
     local: &mut BodyLocal,
     owner: Span,
+    schema: usize,
 ) -> Result<(), NodeBindingError> {
     if reader.token()? != "prospective" {
         return Err(NodeBindingError::MissingNode);
     }
-    let mut graph = reader.graph(7)?;
+    let mut graph = reader.graph(schema)?;
     let first = reader.number()?;
     if span_of(&graph.owner) != owner || first >= graph.loans.len() {
         return Err(NodeBindingError::WrongOwner);
     }
-    let mut calls = Vec::new();
+    let mut accesses = Vec::new();
     for _ in 0..reader.count()? {
         let target = reader.identity()?;
-        let slot = reader.number()?;
+        let slot = if schema == 7 {
+            PendingSlot::Parameter(reader.number()?)
+        } else {
+            match reader.token()? {
+                "parameter" => PendingSlot::Parameter(reader.number()?),
+                "pattern" => PendingSlot::Pattern(reader.semantic_span()?),
+                _ => return Err(NodeBindingError::MissingNode),
+            }
+        };
         let event = reader.number()?;
-        let selected = graph.invocations.values().any(|invocation| {
-            invocation.callee == target
-                && invocation.arguments.iter().any(|argument| {
-                    argument.slot + usize::from(invocation.receiver_evaluation.is_some()) == slot
-                        && argument.evaluation.source_node == Some(event)
-                        && argument.access == incan_semantics_core::IncanInputAccess::Inferred
-                })
-        });
+        let selected = match slot {
+            PendingSlot::Parameter(slot) => graph.invocations.values().any(|invocation| {
+                invocation.callee == target
+                    && invocation.arguments.iter().any(|argument| {
+                        argument.slot + usize::from(invocation.receiver_evaluation.is_some()) == slot
+                            && argument.evaluation.source_node == Some(event)
+                            && argument.access == incan_semantics_core::IncanInputAccess::Inferred
+                    })
+            }),
+            PendingSlot::Pattern(binding) => {
+                target == graph.owner
+                    && graph.nodes.get(event).is_some_and(|node| node.span == binding)
+                    && graph.permissions.keys().any(|root| {
+                        matches!(root,
+                    flow::Root::Binding(local) if local.kind == incan_semantics_core::SemanticSourceTargetKind::Local
+                        && local.declaration_span == binding)
+                    })
+                    && graph.pattern_reads.insert(event, binding).is_none()
+            }
+        };
         if !selected {
             return Err(NodeBindingError::MissingNode);
         }
-        calls.push(PendingAccess { target, slot, event });
+        accesses.push(PendingAccess { target, slot, event });
     }
     let mut warning_spans = std::collections::BTreeSet::new();
     for _ in 0..reader.count()? {
@@ -337,8 +369,8 @@ fn restore_pending_place_checks(
             return Err(NodeBindingError::MissingNode);
         }
     }
-    let moves = calls.iter().map(|call| call.event).collect();
-    if calls.is_empty()
+    let moves = accesses.iter().map(|access| access.event).collect();
+    if accesses.is_empty()
         || warning_spans.is_empty()
         || flow::analyze_settled_place_bindings(&graph, first, &moves).is_err()
     {
@@ -348,7 +380,7 @@ fn restore_pending_place_checks(
         owner,
         graph,
         first,
-        calls,
+        accesses,
         warning_spans,
     };
     if local

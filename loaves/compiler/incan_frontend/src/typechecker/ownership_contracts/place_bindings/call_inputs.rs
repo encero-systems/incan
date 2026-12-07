@@ -1,18 +1,27 @@
-//! Call inputs whose ownership can change the prospective diagnostics of a place binding.
+//! Source accesses whose ownership can change the prospective diagnostics of a place binding.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use incan_semantics_core::body_ir::Body;
+use incan_semantics_core::body_ir::{Body, OwnershipFact};
 use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess, SymbolOrigin};
 
 use super::{Access, Analysis, CompileError, Event, Graph, Place, Span, TypeCheckInfo, Unavailable};
 use crate::typechecker::ownership_contracts::{InputCallKind, flow};
 
-/// Exact source event and selected frame slot for a call whose settled access matters.
+/// The settled frame fact that can change the access at a source event.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::typechecker) enum PendingSlot {
+    /// A declaration's settled parameter slot, including any receiver.
+    Parameter(usize),
+    /// A checked binding's authored location in the subject owner's settled body.
+    Pattern(Span),
+}
+
+/// Exact source event and selected frame slot whose settled access matters.
 #[derive(Debug, Clone)]
 pub(in crate::typechecker) struct PendingAccess {
     pub(in crate::typechecker) target: CanonicalSymbolId,
-    pub(in crate::typechecker) slot: usize,
+    pub(in crate::typechecker) slot: PendingSlot,
     pub(in crate::typechecker) event: usize,
 }
 
@@ -22,7 +31,7 @@ pub struct PendingPlaceChecks {
     pub(in crate::typechecker) owner: Span,
     pub(in crate::typechecker) graph: Graph,
     pub(in crate::typechecker) first: usize,
-    pub(in crate::typechecker) calls: Vec<PendingAccess>,
+    pub(in crate::typechecker) accesses: Vec<PendingAccess>,
     pub(in crate::typechecker) warning_spans: BTreeSet<Span>,
 }
 
@@ -32,21 +41,21 @@ impl PendingPlaceChecks {
         owner: Span,
         graph: Graph,
         first: usize,
-        calls: Vec<PendingAccess>,
+        accesses: Vec<PendingAccess>,
         warning_spans: BTreeSet<Span>,
     ) -> Self {
         Self {
             owner,
             graph,
             first,
-            calls,
+            accesses,
             warning_spans,
         }
     }
 
     /// The authored or published callable declarations whose settled frames are needed by this body.
     pub fn targets(&self) -> impl Iterator<Item = &CanonicalSymbolId> {
-        self.calls.iter().map(|call| &call.target)
+        self.accesses.iter().map(|access| &access.target)
     }
 
     /// Identify this body's staged migration warnings inside its module's normal diagnostics.
@@ -61,20 +70,41 @@ impl PendingPlaceChecks {
         mut warnings: Vec<CompileError>,
         frame: impl Fn(&CanonicalSymbolId) -> Option<&'a Body>,
     ) -> Vec<CompileError> {
-        let moves = self
-            .calls
+        let pattern_slots: BTreeSet<_> = self
+            .accesses
             .iter()
-            .filter_map(|call| {
-                let input = frame(&call.target)?.params.get(call.slot)?;
-                let taken = match input.input_access {
-                    IncanInputAccess::Shared | IncanInputAccess::InferredShared => false,
-                    IncanInputAccess::Owned | IncanInputAccess::Inferred => true,
-                    IncanInputAccess::Exclusive => return None,
+            .filter_map(|pending| match pending.slot {
+                PendingSlot::Pattern(span) => Some(span),
+                PendingSlot::Parameter(_) => None,
+            })
+            .collect();
+        let patterns = if pattern_slots.is_empty() {
+            BTreeMap::new()
+        } else {
+            frame(&self.graph.owner).map_or_else(BTreeMap::new, |body| {
+                crate::body_ir::settled_pattern_accesses(body, &pattern_slots)
+            })
+        };
+        let moves = self
+            .accesses
+            .iter()
+            .filter_map(|access| {
+                let taken = match access.slot {
+                    PendingSlot::Parameter(slot) => match frame(&access.target)?.params.get(slot)?.input_access {
+                        IncanInputAccess::Shared | IncanInputAccess::InferredShared => false,
+                        IncanInputAccess::Owned | IncanInputAccess::Inferred => true,
+                        IncanInputAccess::Exclusive => return None,
+                    },
+                    PendingSlot::Pattern(span) => match patterns.get(&span).copied().flatten()? {
+                        OwnershipFact::Move => true,
+                        OwnershipFact::Unknown => return None,
+                        _ => false,
+                    },
                 };
-                Some((call.event, taken))
+                Some((access.event, taken))
             })
             .collect::<Vec<_>>();
-        let findings = if moves.len() == self.calls.len() {
+        let findings = if moves.len() == self.accesses.len() {
             let moved = moves
                 .into_iter()
                 .filter_map(|(event, taken)| taken.then_some(event))
@@ -88,7 +118,7 @@ impl PendingPlaceChecks {
         } else {
             Err(Unavailable {
                 span: self.owner,
-                reason: "ordinary call input needs its settled callable frame".into(),
+                reason: "source access needs its settled Body IR fact".into(),
             })
         };
         super::publish(&mut warnings, self.owner, findings);
@@ -96,9 +126,9 @@ impl PendingPlaceChecks {
     }
 }
 
-/// A noncopyable source needs a settled frame only if a loan crosses the call or the same place can be used after it.
+/// A noncopyable source needs settlement only if a live loan or a later use can observe its transfer.
 pub(super) fn required(graph: &Graph, analysis: &Analysis, facts: &TypeCheckInfo) -> Vec<PendingAccess> {
-    let mut calls = Vec::new();
+    let mut accesses = Vec::new();
     for (&span, invocation) in &graph.invocations {
         let Some(call) = facts.protocols.explicit_input_calls.get(&span) else {
             continue;
@@ -126,20 +156,36 @@ pub(super) fn required(graph: &Graph, analysis: &Analysis, facts: &TypeCheckInfo
             let Event::Access { place, .. } = &graph.nodes[event].event else {
                 continue;
             };
-            if analysis.live_after[completion]
-                .iter()
-                .any(|loan| graph.loans[loan.0].source.overlaps(place))
-                || used_after(graph, completion, place)
-            {
-                calls.push(PendingAccess {
+            if can_observe_transfer(graph, analysis, completion, place) {
+                accesses.push(PendingAccess {
                     target: call.callee.clone(),
-                    slot: argument.slot + usize::from(call.receiver.is_some()),
+                    slot: PendingSlot::Parameter(argument.slot + usize::from(call.receiver.is_some())),
                     event,
                 });
             }
         }
     }
-    calls
+    for (&event, &span) in &graph.pattern_reads {
+        let Event::Access { place, .. } = &graph.nodes[event].event else {
+            continue;
+        };
+        if can_observe_transfer(graph, analysis, event, place) {
+            accesses.push(PendingAccess {
+                target: graph.owner.clone(),
+                slot: PendingSlot::Pattern(span),
+                event,
+            });
+        }
+    }
+    accesses
+}
+
+/// Avoid requesting source settlement where observing and transferring this value have the same outcome.
+fn can_observe_transfer(graph: &Graph, analysis: &Analysis, event: usize, source: &Place) -> bool {
+    analysis.live_after[event]
+        .iter()
+        .any(|loan| graph.loans[loan.0].source.overlaps(source))
+        || used_after(graph, event, source)
 }
 
 /// Find a reachable use of the current value. A whole replacement ends the old value on that path.
