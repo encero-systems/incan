@@ -796,12 +796,14 @@ fn lower_compilation_plan(
                 continuation = Some(preserved);
             }
             UnitAttempt::Ready(ready) => {
+                program.dependencies.retire_runtime_resolver(program.manifest.is_some());
                 if program.manifest.is_none() {
                     checked_program::return_retained_namespaces(program, records);
                     records.settle_namespace_retention();
                     drop(std::mem::take(&mut program.modules));
-                    timing.mark("checked_namespaces_returned");
                 }
+                incan_platform::release_free_heap();
+                timing.mark("runtime_resolution_heap_released");
                 let plan = ready
                     .finish(&tests, linked_static_exports, published_unions)
                     .map_err(|error| {
