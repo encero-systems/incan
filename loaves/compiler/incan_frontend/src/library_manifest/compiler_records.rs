@@ -19,6 +19,10 @@
 //!
 //! The digest fields themselves are left out of the metadata value both digests cover.
 
+use internal_models_native::library_declaration_rows::{
+    LibraryDeclarationKey, LibraryDeclarationKind, LibraryDeclarationRow, decode_library_declaration_kind,
+    encode_library_declaration,
+};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -349,9 +353,13 @@ impl LibraryManifest {
         let bindings = runtime_bindings(self);
         records.push(record(RecordFamily::RuntimeBindings, 0, &self.name, &bindings)?);
         if matches!(self.name.as_str(), "incan_native_runtime" | "incan_stdlib_primitives") {
-            named(&mut records, RecordFamily::RuntimeBinding, &bindings, |binding| {
-                &binding.path
-            })?;
+            named(
+                &mut records,
+                &self.name,
+                RecordFamily::RuntimeBinding,
+                &bindings,
+                |binding| &binding.path,
+            )?;
         }
         Ok(records)
     }
@@ -359,29 +367,61 @@ impl LibraryManifest {
     /// One record per exported declaration, made-private type, vocabulary and soft-keyword activation.
     fn declaration_records(&self) -> Result<Vec<CompilerRecord>, LibraryManifestError> {
         let exports = &self.exports;
+        let library = &self.name;
         let mut records = Vec::new();
-        named(&mut records, RecordFamily::Alias, &exports.aliases, |item| &item.name)?;
-        named(&mut records, RecordFamily::Partial, &exports.partials, |item| {
+        named(&mut records, library, RecordFamily::Alias, &exports.aliases, |item| {
             &item.name
         })?;
-        named(&mut records, RecordFamily::Model, &exports.models, |item| &item.name)?;
-        named(&mut records, RecordFamily::Class, &exports.classes, |item| &item.name)?;
-        named(&mut records, RecordFamily::Function, &exports.functions, |item| {
-            &item.name
-        })?;
-        named(&mut records, RecordFamily::Trait, &exports.traits, |item| &item.name)?;
-        named(&mut records, RecordFamily::Enum, &exports.enums, |item| &item.name)?;
-        enum_variant_records(&mut records, &exports.enums)?;
-        named(&mut records, RecordFamily::TypeAlias, &exports.type_aliases, |item| {
-            &item.name
-        })?;
-        named(&mut records, RecordFamily::Newtype, &exports.newtypes, |item| {
-            &item.name
-        })?;
-        named(&mut records, RecordFamily::Const, &exports.consts, |item| &item.name)?;
-        named(&mut records, RecordFamily::Static, &exports.statics, |item| &item.name)?;
         named(
             &mut records,
+            library,
+            RecordFamily::Partial,
+            &exports.partials,
+            |item| &item.name,
+        )?;
+        named(&mut records, library, RecordFamily::Model, &exports.models, |item| {
+            &item.name
+        })?;
+        named(&mut records, library, RecordFamily::Class, &exports.classes, |item| {
+            &item.name
+        })?;
+        named(
+            &mut records,
+            library,
+            RecordFamily::Function,
+            &exports.functions,
+            |item| &item.name,
+        )?;
+        named(&mut records, library, RecordFamily::Trait, &exports.traits, |item| {
+            &item.name
+        })?;
+        named(&mut records, library, RecordFamily::Enum, &exports.enums, |item| {
+            &item.name
+        })?;
+        enum_variant_records(&mut records, &exports.enums)?;
+        named(
+            &mut records,
+            library,
+            RecordFamily::TypeAlias,
+            &exports.type_aliases,
+            |item| &item.name,
+        )?;
+        named(
+            &mut records,
+            library,
+            RecordFamily::Newtype,
+            &exports.newtypes,
+            |item| &item.name,
+        )?;
+        named(&mut records, library, RecordFamily::Const, &exports.consts, |item| {
+            &item.name
+        })?;
+        named(&mut records, library, RecordFamily::Static, &exports.statics, |item| {
+            &item.name
+        })?;
+        named(
+            &mut records,
+            library,
             RecordFamily::MadePrivateType,
             &self.made_private_types,
             |item| &item.name,
@@ -396,6 +436,7 @@ impl LibraryManifest {
         }
         named(
             &mut records,
+            library,
             RecordFamily::SoftKeyword,
             &self.soft_keywords.activations,
             |item| &item.keyword,
@@ -446,14 +487,65 @@ impl LibraryManifest {
 /// Add one record per value of a repeatable family, in declaration order.
 fn named<T: Serialize>(
     records: &mut Vec<CompilerRecord>,
+    library: &str,
     family: RecordFamily,
     values: &[T],
     name: impl Fn(&T) -> &str,
 ) -> Result<(), LibraryManifestError> {
     for (index, value) in values.iter().enumerate() {
-        records.push(record(family, index, name(value), value)?);
+        let name = name(value);
+        let mut entry = record(family, index, name, value)?;
+        if let Some(kind) = LibraryDeclarationKind::from_name(family.as_str()) {
+            entry.value = wrap_declaration(library, kind, name, entry.value)?;
+        }
+        records.push(entry);
     }
     Ok(())
+}
+
+/// Store one Incan declaration in the shared language-neutral declaration model. Its checked projection still
+/// supplies the same Incan source contracts to manifest readers.
+fn wrap_declaration(
+    library: &str,
+    kind: LibraryDeclarationKind,
+    name: &str,
+    signature: Vec<u8>,
+) -> Result<Vec<u8>, LibraryManifestError> {
+    let mut canonical: Value = LibraryManifest::decode_compiler_record_value(&signature)?;
+    without_positions(&mut canonical);
+    let canonical = LibraryManifest::encode_compiler_record_value(&canonical)?;
+    let key = LibraryDeclarationKey {
+        kind,
+        identity: format!("{library}::{name}|{}", sha256_hex(&canonical)),
+    };
+    encode_library_declaration(
+        &key,
+        LibraryDeclarationRow {
+            language: "incan".to_owned(),
+            library: library.to_owned(),
+            exported: kind != LibraryDeclarationKind::MadePrivateType,
+            signature,
+            storage: None,
+            references: Vec::new(),
+            body_digest: None,
+        },
+    )
+    .map_err(LibraryManifestError::Serialize)
+}
+
+/// Read the declaration's signature projection from a Crumb model, or use the predecessor's compact value.
+pub(crate) fn declaration_projection<'a>(
+    family: &str,
+    name: &str,
+    value: &'a [u8],
+) -> Result<std::borrow::Cow<'a, [u8]>, LibraryManifestError> {
+    if let Some(kind) = LibraryDeclarationKind::from_name(family)
+        && value.get(32..36) == Some(b"CRMB")
+    {
+        let (_, row) = decode_library_declaration_kind(kind, name, value).map_err(LibraryManifestError::Parse)?;
+        return Ok(std::borrow::Cow::Owned(row.signature));
+    }
+    Ok(std::borrow::Cow::Borrowed(value))
 }
 
 /// One record per name an exported enum publishes at the package root beside its own: each variant and each variant
@@ -638,7 +730,8 @@ fn digests(
 /// identified by the content of the native library compiled from the same checked bodies, which a consumer's unit
 /// identity folds beside these facts.
 fn canonical_value(family: RecordFamily, value: &[u8]) -> Result<Vec<u8>, LibraryManifestError> {
-    let mut decoded: Value = LibraryManifest::decode_compiler_record_value(value)?;
+    let signature = declaration_projection(family.as_str(), family.as_str(), value)?;
+    let mut decoded: Value = LibraryManifest::decode_compiler_record_value(&signature)?;
     without_positions(&mut decoded);
     let descriptor = match family {
         RecordFamily::ExecutableDescriptor => Some(&mut decoded),

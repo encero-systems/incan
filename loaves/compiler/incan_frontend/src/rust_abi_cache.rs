@@ -1,13 +1,15 @@
-//! The Rust ABI cache: the facts of compiled Rust crates (every public item's [`RustItemMetadata`], keyed by path).
+//! Indexed Crumb declaration records of compiled Rust crates, with source-path projections for checker lookups.
 //!
-//! A cache is a version, then three Snappy-compressed sections: an index naming each path's block and range, the string
-//! table the records share, and the directory of record blocks. The records follow as Snappy-compressed blocks of about
-//! [`BLOCK_TARGET`] bytes. Each record prefixes its full item with the item's small type-alias projection; both
-//! postcard values store strings as table indexes. A reader decodes the sections once, and a record's block only when a
-//! compilation asks for one of its items. Crate facts repeat a few hundred thousand distinct strings and many identical
-//! signatures across items, so the table and the blocks keep a cache a small fraction of the plain encoding.
+//! Three compressed Crumb indexes locate independent records and preserve the strings used by small path projections.
+//! The payload holds compressed blocks of about [`BLOCK_TARGET`] bytes. A record is restored only when a lookup names
+//! its key. Speculative type-alias checks read just the path's alias projection.
 
+mod declaration;
+mod indexed;
 mod strings;
+pub use declaration::{
+    LibraryDeclarationKey, LibraryDeclarationKind, NativeDeclaration, NativeFacts, NativeLookup, NativeStoredField,
+};
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -24,12 +26,17 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use incan_lang::interop::{RustItemKind, RustItemMetadata};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use internal_models_native::library_declaration_cells::{InternedDeclarationCell, decode_interned_declaration};
+use internal_models_native::library_declaration_index::{
+    InternedIndexEntry, decode_interned_library_index, decode_library_blocks, decode_library_index,
+    decode_library_symbols, encode_interned_library_index, encode_library_blocks, encode_library_symbols,
+};
+use serde::{Deserialize, Serialize};
 
-/// The cache layout's version; a reader refuses any other. Version 10 stores each distinct string once and compresses
-/// the sections and record blocks with Snappy. Version 11 prefixes each item with its small type-alias projection so
-/// speculative alias checks do not restore and retain the complete item.
-pub const RUST_ABI_CACHE_VERSION: u32 = 13;
+use indexed::SchemaHashes;
+
+/// The current layout stores Crumb declaration records. Earlier layouts contribute only re-extraction indexes.
+pub const RUST_ABI_CACHE_VERSION: u32 = 15;
 
 /// Earliest shipped layout whose index can identify requests for the current extractor.
 const SHIPPED_INDEX_VERSION: u32 = 10;
@@ -53,14 +60,6 @@ pub enum RustAbiCacheError {
         path: String,
         /// What the string-table encoder refused.
         detail: String,
-    },
-    /// The index, string table or block directory does not encode.
-    #[error("cannot encode {section}: {source}")]
-    EncodeSection {
-        /// The section, as the message names it.
-        section: &'static str,
-        /// The encoder's failure.
-        source: postcard::Error,
     },
     /// An item's type-alias projection is longer than the layout's 32-bit record prefix.
     #[error("a Rust ABI cache alias projection exceeds its 32-bit range")]
@@ -207,46 +206,98 @@ pub fn encode_rust_abi_cache(items: &BTreeMap<String, RustItemMetadata>) -> Resu
     encode_rust_abi_entries(items.iter().map(|(path, item)| (path.as_str(), item)))
 }
 
+/// Encode one extractor result, keeping declaration rows and their exact origin behind the source path index.
+pub fn encode_native_facts(facts: &NativeFacts) -> Result<Vec<u8>, RustAbiCacheError> {
+    encode_entries(
+        facts.items.iter().map(|(path, item)| (path.as_str(), item)),
+        &facts.declarations,
+    )
+}
+
 /// Encode checked items borrowed from a producer, in canonical path order.
 pub fn encode_rust_abi_entries<'a>(
     items: impl ExactSizeIterator<Item = (&'a str, &'a RustItemMetadata)>,
 ) -> Result<Vec<u8>, RustAbiCacheError> {
+    encode_entries(items, &BTreeMap::new())
+}
+
+/// Publish selected lookup results without discarding the declarations found by the checking reader.
+pub fn encode_selected_rust_abi_entries<'a>(
+    items: impl ExactSizeIterator<Item = (&'a str, &'a RustItemMetadata)>,
+    declarations: &BTreeMap<String, NativeDeclaration>,
+) -> Result<Vec<u8>, RustAbiCacheError> {
+    encode_entries(items, declarations)
+}
+
+/// Encode logical declarations beside the path projections and index each by its own key.
+fn encode_entries<'a>(
+    items: impl ExactSizeIterator<Item = (&'a str, &'a RustItemMetadata)>,
+    declarations: &BTreeMap<String, NativeDeclaration>,
+) -> Result<Vec<u8>, RustAbiCacheError> {
+    let items = items.collect::<Vec<_>>();
     let table = RefCell::new(strings::StringTable::default());
-    let mut index = Vec::with_capacity(items.len());
+    let prepared = declaration::prepare_rows(&items, declarations, &table)?;
+    let mut index = Vec::with_capacity(items.len() + prepared.rows.len());
     let mut raw_blocks: Vec<Vec<u8>> = Vec::new();
     for (path, item) in items {
+        if declaration::is_record_address(path) {
+            continue;
+        }
         let alias = RustTypeAliasLookup::from_item(item).into_alias();
         let alias = strings::encode(&alias, &table).map_err(|detail| RustAbiCacheError::EncodeItem {
             path: path.to_owned(),
             detail,
         })?;
-        let item = strings::encode(item, &table).map_err(|detail| RustAbiCacheError::EncodeItem {
+        let (tag, projection) = match prepared.lookups.get(path) {
+            Some(key) => (1, strings::encode(key, &table)),
+            None => (0, strings::encode(item, &table)),
+        };
+        let projection = projection.map_err(|detail| RustAbiCacheError::EncodeItem {
             path: path.to_owned(),
             detail,
         })?;
         let alias_length = u32::try_from(alias.len()).map_err(|_| RustAbiCacheError::AliasRange)?;
-        let mut record = Vec::with_capacity(4 + alias.len() + item.len());
+        let mut record = Vec::with_capacity(5 + alias.len() + projection.len());
         record.extend_from_slice(&alias_length.to_le_bytes());
         record.extend_from_slice(&alias);
-        record.extend_from_slice(&item);
-        if raw_blocks
-            .last()
-            .is_none_or(|block| !block.is_empty() && block.len() + record.len() > BLOCK_TARGET)
-        {
-            raw_blocks.push(Vec::new());
-        }
-        let block = raw_blocks.len() - 1;
-        let current = &mut raw_blocks[block];
-        index.push((
-            path.to_owned(),
-            Location {
-                block: narrow(block)?,
-                offset: narrow(current.len())?,
-                length: narrow(record.len())?,
-            },
+        record.push(tag);
+        record.extend_from_slice(&projection);
+        let symbol = indexed::intern_path(&table, path)?;
+        index.push(indexed::directory_entry(
+            0,
+            symbol,
+            append_record(&mut raw_blocks, &record)?,
         ));
-        current.extend_from_slice(&record);
     }
+    indexed::append_cells(prepared.rows, &mut index, &mut raw_blocks)?;
+    encode_sections(index, table.into_inner(), raw_blocks)
+}
+
+/// Add a byte range to the current block, or start a new block when that would exceed the target.
+fn append_record(raw_blocks: &mut Vec<Vec<u8>>, record: &[u8]) -> Result<Location, RustAbiCacheError> {
+    if raw_blocks
+        .last()
+        .is_none_or(|block| !block.is_empty() && block.len() + record.len() > BLOCK_TARGET)
+    {
+        raw_blocks.push(Vec::new());
+    }
+    let block = raw_blocks.len() - 1;
+    let current = &mut raw_blocks[block];
+    let location = Location {
+        block: narrow(block)?,
+        offset: narrow(current.len())?,
+        length: narrow(record.len())?,
+    };
+    current.extend_from_slice(record);
+    Ok(location)
+}
+
+/// Publish the compressed location index and independently addressed record blocks.
+fn encode_sections(
+    index: Vec<InternedIndexEntry>,
+    table: strings::StringTable,
+    raw_blocks: Vec<Vec<u8>>,
+) -> Result<Vec<u8>, RustAbiCacheError> {
     let mut payload = Vec::new();
     let mut directory = Vec::with_capacity(raw_blocks.len());
     for raw in &raw_blocks {
@@ -258,21 +309,19 @@ pub fn encode_rust_abi_entries<'a>(
         });
         payload.extend_from_slice(&packed);
     }
+    let mut blocks = SchemaHashes::write(&index)?;
+    blocks.extend(
+        encode_library_blocks(
+            directory
+                .into_iter()
+                .map(|block| (block.offset, block.length, block.raw_length)),
+        )
+        .map_err(RustAbiCacheError::Record)?,
+    );
     let sections = [
-        postcard::to_allocvec(&index).map_err(|source| RustAbiCacheError::EncodeSection {
-            section: "the index",
-            source,
-        })?,
-        postcard::to_allocvec(&table.into_inner().into_strings()).map_err(|source| {
-            RustAbiCacheError::EncodeSection {
-                section: "the string table",
-                source,
-            }
-        })?,
-        postcard::to_allocvec(&directory).map_err(|source| RustAbiCacheError::EncodeSection {
-            section: "the block directory",
-            source,
-        })?,
+        encode_interned_library_index(index).map_err(RustAbiCacheError::Record)?,
+        encode_library_symbols(table.into_strings()).map_err(RustAbiCacheError::Record)?,
+        blocks,
     ];
     let packed: Vec<Vec<u8>> = sections.iter().map(|section| pack(section)).collect::<Result<_, _>>()?;
     let mut bytes = RUST_ABI_CACHE_VERSION.to_le_bytes().to_vec();
@@ -326,7 +375,9 @@ fn split_record(record: &[u8]) -> Result<(&[u8], &[u8]), RustAbiCacheError> {
 /// demand.
 pub struct RustAbiCache {
     index: BTreeMap<String, Location>,
+    projected_paths: usize,
     strings: Vec<String>,
+    schemas: Option<SchemaHashes>,
     directory: Vec<Block>,
     payload: Payload,
     blocks: Mutex<Vec<(u32, Arc<Vec<u8>>)>>,
@@ -338,7 +389,7 @@ impl fmt::Debug for RustAbiCache {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("RustAbiCache")
-            .field("items", &self.index.len())
+            .field("items", &self.projected_paths)
             .field("strings", &self.strings.len())
             .field("blocks", &self.directory.len())
             .field("payload", &self.payload)
@@ -350,6 +401,7 @@ impl fmt::Debug for RustAbiCache {
 struct Sections {
     index: BTreeMap<String, Location>,
     strings: Vec<String>,
+    schemas: Option<SchemaHashes>,
     directory: Vec<Block>,
     /// The cache offset of the first block, in the 64-bit form the block directory records offsets in.
     payload_start: u64,
@@ -448,9 +500,16 @@ impl RustAbiCache {
 
     /// A reader over decoded sections and their payload.
     fn new(sections: Sections, payload: Payload) -> Self {
+        let projected_paths = sections
+            .index
+            .keys()
+            .filter(|key| !declaration::is_record_address(key))
+            .count();
         Self {
             index: sections.index,
+            projected_paths,
             strings: sections.strings,
+            schemas: sections.schemas,
             directory: sections
                 .directory
                 .into_iter()
@@ -471,10 +530,18 @@ impl RustAbiCache {
     /// A record that cannot be read or decoded (an I/O error, a poisoned handle, a file changed since its sections were
     /// read, a malformed block or record) is an `Err`, never a missing item.
     pub fn get(&self, path: &str) -> Result<Option<RustItemMetadata>, RustAbiCacheError> {
+        Ok(self.get_with_origin(path)?.map(|lookup| lookup.item))
+    }
+
+    /// Read the selected path and its defining Rust crate from the same authoritative declaration row.
+    pub fn get_with_origin(&self, path: &str) -> Result<Option<NativeLookup>, RustAbiCacheError> {
         let Some(&location) = self.index.get(path) else {
             return Ok(None);
         };
-        self.record(location)
+        if declaration::is_record_address(path) {
+            return Ok(None);
+        }
+        self.record(path, location)
             .map(Some)
             .map_err(|source| RustAbiCacheError::Item {
                 path: path.to_owned(),
@@ -509,18 +576,117 @@ impl RustAbiCache {
     pub fn into_items(self) -> Result<BTreeMap<String, RustItemMetadata>, RustAbiCacheError> {
         let mut items = BTreeMap::new();
         for (path, &location) in &self.index {
-            items.insert(path.clone(), self.record(location)?);
+            if !declaration::is_record_address(path) {
+                items.insert(path.clone(), self.record(path, location)?.item);
+            }
         }
         Ok(items)
     }
 
     /// Decode one record from its block.
-    fn record<T: DeserializeOwned>(&self, location: Location) -> Result<T, RustAbiCacheError> {
+    fn record(&self, path: &str, location: Location) -> Result<NativeLookup, RustAbiCacheError> {
         #[cfg(test)]
         self.full_item_restorations.fetch_add(1, Ordering::Relaxed);
         let (block, range) = self.record_bytes(location)?;
         let (_, item) = split_record(block.get(range).ok_or_else(malformed_cache)?)?;
-        strings::decode(item, &self.strings).map_err(RustAbiCacheError::Record)
+        match item.split_first() {
+            Some((&0, projection)) => strings::decode::<RustItemMetadata>(projection, &self.strings)
+                .map(NativeLookup::from)
+                .map_err(RustAbiCacheError::Record),
+            Some((&1, projection)) => {
+                let selected = strings::decode(projection, &self.strings).map_err(RustAbiCacheError::Record)?;
+                self.declaration_item(path, selected)
+            }
+            _ => Err(malformed_cache()),
+        }
+    }
+
+    /// Restore the selected path projection. A re-export follows just its definition's key and supplies its own
+    /// visibility and lookup spelling.
+    fn declaration_item(
+        &self,
+        path: &str,
+        selected: declaration::PathRecord,
+    ) -> Result<NativeLookup, RustAbiCacheError> {
+        let row = self.declaration_row(&selected.key)?;
+        let exported = row.exported;
+        let (key, definition, alias, exporting_library) = if selected.key.kind == LibraryDeclarationKind::Alias {
+            let [target] = <[LibraryDeclarationKey; 1]>::try_from(self.declaration_references(&row)?)
+                .map_err(|_| malformed_cache())?;
+            if target.kind == LibraryDeclarationKind::Alias {
+                return Err(malformed_cache());
+            }
+            let definition = self.declaration_row(&target)?;
+            (
+                target,
+                definition,
+                Some(selected.key),
+                Some(indexed::symbol_text(&self.strings, row.library)?.to_owned()),
+            )
+        } else {
+            (selected.key, row, None, None)
+        };
+        let (kind, fields) = if incan_lang::interop::metadata::rust_thread_safety_owner(path).is_some() {
+            declaration::restore_storage(
+                definition.storage.as_deref().ok_or_else(malformed_cache)?,
+                &self.strings,
+            )?
+        } else {
+            (
+                strings::decode(&definition.signature, &self.strings).map_err(RustAbiCacheError::Record)?,
+                Vec::new(),
+            )
+        };
+        let references = self.declaration_references(&definition)?;
+        use incan_lang::interop::RustVisibility;
+        Ok(NativeLookup {
+            item: RustItemMetadata {
+                canonical_path: path.to_owned(),
+                definition_path: selected.definition_path,
+                visibility: if exported {
+                    RustVisibility::Public
+                } else {
+                    RustVisibility::Restricted
+                },
+                kind,
+            },
+            declaration: Some(NativeDeclaration {
+                definition: key,
+                defining_library: indexed::symbol_text(&self.strings, definition.library)?.to_owned(),
+                alias,
+                exporting_library,
+                references,
+                body_digest: definition.body_digest,
+                fields,
+            }),
+        })
+    }
+
+    /// Decode exactly the declaration row a source path or a reference selects.
+    fn declaration_row(&self, key: &LibraryDeclarationKey) -> Result<InternedDeclarationCell, RustAbiCacheError> {
+        let location = self
+            .index
+            .get(&declaration::record_address(key))
+            .copied()
+            .ok_or_else(malformed_cache)?;
+        self.schemas.as_ref().ok_or_else(malformed_cache)?.require(key)?;
+        let (block, range) = self.record_bytes(location)?;
+        let row = decode_interned_declaration(block.get(range).ok_or_else(malformed_cache)?)
+            .map_err(RustAbiCacheError::Record)?;
+        if indexed::symbol_text(&self.strings, row.identity)? != key.identity
+            || indexed::symbol_text(&self.strings, row.language)? != "rust"
+        {
+            return Err(malformed_cache());
+        }
+        Ok(row)
+    }
+
+    /// Resolve the selected cell's local reference slots as language-neutral declaration keys.
+    fn declaration_references(
+        &self,
+        cell: &InternedDeclarationCell,
+    ) -> Result<Vec<LibraryDeclarationKey>, RustAbiCacheError> {
+        strings::decode(&cell.references, &self.strings).map_err(RustAbiCacheError::Record)
     }
 
     /// Decode one record's alias prefix without restoring its full metadata payload.
@@ -565,7 +731,7 @@ impl RustAbiCache {
 
     /// Whether the cache holds `path`.
     pub fn contains(&self, path: &str) -> bool {
-        self.index.contains_key(path)
+        !declaration::is_record_address(path) && self.index.contains_key(path)
     }
 
     /// List this bounded extraction's separately indexed thread-safety records without decoding any payload.
@@ -590,12 +756,12 @@ impl RustAbiCache {
 
     /// How many items the cache holds.
     pub fn len(&self) -> usize {
-        self.index.len()
+        self.projected_paths
     }
 
     /// Whether the cache holds no item.
     pub fn is_empty(&self) -> bool {
-        self.index.is_empty()
+        self.projected_paths == 0
     }
 }
 
@@ -606,9 +772,78 @@ impl Sections {
         let [index, strings, directory] = sections else {
             return Err(malformed_cache());
         };
+        let strings = decode_library_symbols(strings).map_err(RustAbiCacheError::Record)?;
+        let index = decode_interned_library_index(index)
+            .map_err(RustAbiCacheError::Record)?
+            .into_iter()
+            .map(|(kind, identity, block, offset, length)| {
+                let address = indexed::resolve_address(kind, identity, &strings)?;
+                Ok((address, Location { block, offset, length }))
+            })
+            .collect::<Result<Vec<_>, RustAbiCacheError>>()?;
+        let (schemas, directory) = SchemaHashes::split(directory)?;
+        let directory = Self::decode_block_directory(directory)?;
+        Self::validate(index, strings, Some(schemas), directory, payload_start, total)
+    }
+
+    /// Read layout 14's authenticated path index solely to select inputs for re-extraction.
+    fn decode_v14(sections: &[Vec<u8>], payload_start: usize, total: usize) -> Result<Self, RustAbiCacheError> {
+        let [index, strings, directory] = sections else {
+            return Err(malformed_cache());
+        };
+        let index = decode_library_index(index)
+            .map_err(RustAbiCacheError::Record)?
+            .into_iter()
+            .map(|(name, block, offset, length)| {
+                let to_u32 = |number| u32::try_from(number).map_err(|_| malformed_cache());
+                Ok((
+                    name,
+                    Location {
+                        block: to_u32(block)?,
+                        offset: to_u32(offset)?,
+                        length: to_u32(length)?,
+                    },
+                ))
+            })
+            .collect::<Result<Vec<_>, RustAbiCacheError>>()?;
+        let strings = decode_library_symbols(strings).map_err(RustAbiCacheError::Record)?;
+        let directory = Self::decode_block_directory(directory)?;
+        Self::validate(index, strings, None, directory, payload_start, total)
+    }
+
+    /// Recover physical block offsets and lengths from the shared Crumb directory.
+    fn decode_block_directory(encoded: &[u8]) -> Result<Vec<Block>, RustAbiCacheError> {
+        Ok(decode_library_blocks(encoded)
+            .map_err(RustAbiCacheError::Record)?
+            .into_iter()
+            .map(|(offset, length, raw_length)| Block {
+                offset,
+                length,
+                raw_length,
+            })
+            .collect())
+    }
+
+    /// Validate the old generation's physical ranges so its verified index can ask the current extractor for paths.
+    fn decode_previous(sections: &[Vec<u8>], payload_start: usize, total: usize) -> Result<Self, RustAbiCacheError> {
+        let [index, strings, directory] = sections else {
+            return Err(malformed_cache());
+        };
         let index: Vec<(String, Location)> = postcard::from_bytes(index).map_err(RustAbiCacheError::Index)?;
         let strings: Vec<String> = postcard::from_bytes(strings).map_err(RustAbiCacheError::StringTable)?;
         let directory: Vec<Block> = postcard::from_bytes(directory).map_err(RustAbiCacheError::Directory)?;
+        Self::validate(index, strings, None, directory, payload_start, total)
+    }
+
+    /// Check every pointed block and relative range against the actual file extent.
+    fn validate(
+        index: Vec<(String, Location)>,
+        strings: Vec<String>,
+        schemas: Option<SchemaHashes>,
+        directory: Vec<Block>,
+        payload_start: usize,
+        total: usize,
+    ) -> Result<Self, RustAbiCacheError> {
         let payload_start = widen(payload_start)?;
         let total = widen(total)?;
         for block in &directory {
@@ -627,9 +862,15 @@ impl Sections {
                 return Err(malformed_cache());
             }
         }
+        let index_count = index.len();
+        let index: BTreeMap<_, _> = index.into_iter().collect();
+        if index.len() != index_count {
+            return Err(malformed_cache());
+        }
         Ok(Self {
-            index: index.into_iter().collect(),
+            index,
             strings,
+            schemas,
             directory,
             payload_start,
         })
@@ -667,8 +908,16 @@ fn shipped_index_paths(bytes: &[u8]) -> Result<BTreeSet<String>, RustAbiCacheErr
         decoded.push(unpack(bytes.get(at..end).ok_or_else(malformed_cache)?, raw)?);
         at = end;
     }
-    let sections = Sections::decode(&decoded, at, bytes.len())?;
-    Ok(sections.index.into_keys().collect())
+    let sections = if decoded.first().is_some_and(|index| index.starts_with(b"CRMB")) {
+        Sections::decode_v14(&decoded, at, bytes.len())?
+    } else {
+        Sections::decode_previous(&decoded, at, bytes.len())?
+    };
+    Ok(sections
+        .index
+        .into_keys()
+        .filter(|key| !declaration::is_record_address(key))
+        .collect())
 }
 
 /// Read the cache layout version without admitting any section or record from that layout.
@@ -797,202 +1046,4 @@ impl FileStamp {
 }
 
 #[cfg(test)]
-mod tests {
-    use crate::test_rows::{MutRow, run_mut_rows};
-    use std::collections::BTreeMap;
-
-    use incan_lang::interop::{
-        RustAssociatedTypeBinding, RustImplementedTrait, RustItemKind, RustItemMetadata, RustModuleChild,
-        RustModuleChildKind, RustModuleInfo, RustTypeInfo, RustVisibility,
-    };
-
-    use super::{
-        RUST_ABI_CACHE_VERSION, RustAbiCache, RustAbiCacheError, SHIPPED_INDEX_VERSION, ShippedRustAbiCache,
-        encode_rust_abi_cache,
-    };
-
-    /// A module item whose children repeat the same names, as crate facts do.
-    fn module(path: &str, children: usize) -> RustItemMetadata {
-        RustItemMetadata {
-            canonical_path: path.to_owned(),
-            definition_path: Some(format!("{path}::inner")),
-            visibility: RustVisibility::Public,
-            kind: RustItemKind::Module(RustModuleInfo {
-                children: (0..children)
-                    .map(|child| RustModuleChild {
-                        name: format!("child_{}", child % 7),
-                        kind_hint: RustModuleChildKind::Function,
-                    })
-                    .collect(),
-            }),
-        }
-    }
-
-    /// A type item carrying deliberately large trait facts that an alias-only read must skip.
-    fn type_item(path: &str, alias_target: Option<&str>, implementations: usize) -> RustItemMetadata {
-        RustItemMetadata {
-            canonical_path: path.to_owned(),
-            definition_path: None,
-            visibility: RustVisibility::Public,
-            kind: RustItemKind::Type(RustTypeInfo {
-                type_params: vec!["T".to_owned()],
-                alias_target: alias_target.map(str::to_owned),
-                implemented_traits: (0..implementations)
-                    .map(|index| RustImplementedTrait {
-                        path: format!("demo::Trait{index}"),
-                        mutable_reference: false,
-                        self_type: format!("{path}<T>"),
-                        type_params: vec!["T".to_owned()],
-                        const_params: Vec::new(),
-                        type_arguments: vec!["T".to_owned()],
-                        bounds: Vec::new(),
-                        associated_type_bindings: vec![RustAssociatedTypeBinding {
-                            name: "Output".to_owned(),
-                            value_path: "T".to_owned(),
-                        }],
-                    })
-                    .collect(),
-                ..RustTypeInfo::default()
-            }),
-        }
-    }
-
-    /// Enough items to span several record blocks.
-    fn items() -> BTreeMap<String, RustItemMetadata> {
-        (0..3000)
-            .map(|item| {
-                let path = format!("demo::module_{item:04}");
-                (path.clone(), module(&path, 40))
-            })
-            .collect()
-    }
-
-    #[test]
-    fn an_alias_lookup_does_not_restore_the_whole_item() -> Result<(), String> {
-        let alias_path = "demo::Result";
-        let nominal_path = "demo::Container";
-        let items = BTreeMap::from([
-            (
-                alias_path.to_owned(),
-                type_item(alias_path, Some("core::result::Result<T, std::io::Error>"), 10_000),
-            ),
-            (nominal_path.to_owned(), type_item(nominal_path, None, 10_000)),
-        ]);
-        let bytes = encode_rust_abi_cache(&items)?;
-        let cache = RustAbiCache::decode(&bytes)?;
-
-        let alias = cache
-            .get_type_alias(alias_path)?
-            .ok_or_else(|| "the cache omitted its alias item".to_owned())?
-            .into_alias()
-            .ok_or_else(|| "the type alias was classified as another item".to_owned())?;
-
-        assert_eq!(alias.type_params, ["T"]);
-        assert_eq!(alias.target, "core::result::Result<T, std::io::Error>");
-        let nominal = cache
-            .get_type_alias(nominal_path)?
-            .ok_or_else(|| "the cache omitted its nominal item".to_owned())?;
-        assert_eq!(nominal, super::RustTypeAliasLookup::NotAlias);
-        assert_eq!(cache.full_item_restorations(), 0);
-        assert!(cache.get(nominal_path)?.is_some());
-        assert_eq!(cache.full_item_restorations(), 1);
-        Ok(())
-    }
-
-    #[test]
-    fn abi_items_cases() {
-        run_mut_rows(ABI_ITEMS_CASES, items);
-    }
-
-    const ABI_ITEMS_CASES: &[MutRow<BTreeMap<String, RustItemMetadata>, String>] = &[
-        MutRow {
-            name: "a_cache_round_trips_across_blocks_and_stays_small",
-            check: |items| {
-                let bytes = encode_rust_abi_cache(&items)?;
-                let cache = RustAbiCache::decode(&bytes)?;
-                assert!(cache.directory.len() > 1, "the records span more than one block");
-                assert_eq!(cache.len(), items.len());
-                assert_eq!(cache.get("demo::module_1500")?, items.get("demo::module_1500").cloned());
-                assert_eq!(cache.get("demo::absent")?, None);
-                assert!(cache.covers_crate("demo"));
-                let plain: usize = items
-                    .values()
-                    .map(|item| postcard::to_allocvec(item).map_or(0, |bytes| bytes.len()))
-                    .sum();
-                assert!(
-                    bytes.len() * 10 < plain,
-                    "{} encoded bytes against {plain} plain",
-                    bytes.len()
-                );
-                assert_eq!(cache.into_items()?, items);
-                Ok(())
-            },
-        },
-        MutRow {
-            name: "a_file_backed_cache_reads_records_on_demand",
-            check: |items| {
-                let directory = std::env::temp_dir().join(format!("incan-abi-cache-test-{}", std::process::id()));
-                std::fs::create_dir_all(&directory).map_err(|error| {
-                    format!(
-                        "cannot create test ABI cache directory {}: {error}",
-                        directory.display()
-                    )
-                })?;
-                let path = directory.join("demo.rustabi");
-                std::fs::write(&path, encode_rust_abi_cache(&items)?)
-                    .map_err(|error| format!("cannot write test ABI cache {}: {error}", path.display()))?;
-                let cache = RustAbiCache::open(&path)?;
-                for probe in ["demo::module_0000", "demo::module_2999", "demo::module_0001"] {
-                    assert_eq!(cache.get(probe)?, items.get(probe).cloned());
-                }
-                let changed_cache = RustAbiCache::open(&path)?;
-                std::fs::write(&path, b"changed")
-                    .map_err(|error| format!("cannot replace test ABI cache {}: {error}", path.display()))?;
-                let changed = changed_cache
-                    .get("demo::module_0000")
-                    .err()
-                    .ok_or_else(|| "a changed file-backed cache was accepted".to_owned())?
-                    .to_string();
-                if !changed.contains("read") || !changed.contains(&path.display().to_string()) {
-                    return Err(format!("changed ABI cache error lacks operation or path: {changed}"));
-                }
-                std::fs::remove_dir_all(&directory).map_err(|error| {
-                    format!(
-                        "cannot remove test ABI cache directory {}: {error}",
-                        directory.display()
-                    )
-                })?;
-                Ok(())
-            },
-        },
-        MutRow {
-            name: "an_older_shipped_cache_is_a_miss_and_a_newer_one_is_refused",
-            check: |items| {
-                let current = encode_rust_abi_cache(&items)?;
-                for version in SHIPPED_INDEX_VERSION..RUST_ABI_CACHE_VERSION {
-                    let mut older = current.clone();
-                    older[0..4].copy_from_slice(&version.to_le_bytes());
-                    let stale_paths = match RustAbiCache::decode_shipped(older)? {
-                        ShippedRustAbiCache::Previous(paths) => paths,
-                        ShippedRustAbiCache::Current(_) => {
-                            return Err(format!("layout {version} was decoded as current records"));
-                        }
-                    };
-                    assert_eq!(stale_paths, items.keys().cloned().collect());
-                }
-
-                let mut newer = current;
-                newer[0..4].copy_from_slice(&(RUST_ABI_CACHE_VERSION + 1).to_le_bytes());
-                let error = match RustAbiCache::decode_shipped(newer) {
-                    Ok(_) => return Err("a newer layout was accepted".to_owned()),
-                    Err(error) => error,
-                };
-                assert!(
-                    matches!(error, RustAbiCacheError::Version(version) if version == RUST_ABI_CACHE_VERSION + 1),
-                    "{error}"
-                );
-                Ok(())
-            },
-        },
-    ];
-}
+mod tests;

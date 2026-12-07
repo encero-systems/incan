@@ -158,7 +158,7 @@ pub fn cached_path_facts<E: Into<String>>(
 
 /// One fresh extraction's encoded cache bytes, written once and read by the session as they are.
 fn encoded_extraction(facts: &RustFacts) -> CliResult<Vec<u8>> {
-    incan_frontend::rust_abi_cache::encode_rust_abi_cache(facts).map_err(failure)
+    incan_frontend::rust_abi_cache::encode_native_facts(facts).map_err(failure)
 }
 
 /// One fresh extraction as the encoded cache a session reads.

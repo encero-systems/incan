@@ -13,6 +13,8 @@ pub(super) fn describe_paths(
     tcx: TyCtxt<'_>,
     paths: &BTreeSet<String>,
     depth: usize,
+    definitions: &mut BTreeMap<String, DefId>,
+    layouts: &mut HashMap<DefId, Vec<super::thread_safety::StoredField>>,
 ) -> BTreeMap<String, RustItemMetadata> {
     let mut facts = BTreeMap::new();
     let mut pending = Vec::new();
@@ -61,6 +63,7 @@ pub(super) fn describe_paths(
                 let metadata = describe(tcx, constructor, &constructor_path, &mut named);
                 facts.entry(constructor_path).or_insert(metadata);
             }
+            definitions.insert(path.clone(), def);
             facts.insert(path, metadata);
         }
         pending = named
@@ -75,8 +78,9 @@ pub(super) fn describe_paths(
         &mut facts,
         pending.into_iter().map(|(_, def)| def).collect(),
         &mut thread_safety_roots,
+        definitions,
     );
-    super::thread_safety::retain(tcx, &mut facts, thread_safety_roots);
+    super::thread_safety::retain(tcx, &mut facts, thread_safety_roots, definitions, layouts);
     facts
 }
 
@@ -87,6 +91,7 @@ pub(super) fn close_api_dependencies(
     facts: &mut BTreeMap<String, RustItemMetadata>,
     mut pending: HashSet<DefId>,
     thread_safety_roots: &mut HashSet<DefId>,
+    definitions: &mut BTreeMap<String, DefId>,
 ) {
     let mut visited = HashSet::new();
     while let Some(def) = pending.iter().next().copied() {
@@ -113,6 +118,7 @@ pub(super) fn close_api_dependencies(
             let object = format!("dyn {path}");
             facts.insert(object.clone(), object_method_metadata(object, kind));
         }
+        definitions.insert(path.clone(), def);
         facts.insert(path, metadata);
     }
 }
@@ -208,7 +214,12 @@ pub(super) fn layout_dependencies(tcx: TyCtxt<'_>, def: DefId) -> HashSet<DefId>
 
 /// Every public item of the named crates, under each public module path that reaches it. Standard roots also retain
 /// primitive impl facts, whose scalar carriers have no public item DefId for the module walker.
-pub(super) fn describe_crates(tcx: TyCtxt<'_>, crates: &BTreeSet<String>) -> BTreeMap<String, RustItemMetadata> {
+pub(super) fn describe_crates(
+    tcx: TyCtxt<'_>,
+    crates: &BTreeSet<String>,
+    definitions: &mut BTreeMap<String, DefId>,
+    layouts: &mut HashMap<DefId, Vec<super::thread_safety::StoredField>>,
+) -> BTreeMap<String, RustItemMetadata> {
     let mut facts = BTreeMap::new();
     let mut named = HashSet::new();
     let mut described = HashMap::new();
@@ -247,6 +258,7 @@ pub(super) fn describe_crates(tcx: TyCtxt<'_>, crates: &BTreeSet<String>) -> BTr
             {
                 continue;
             }
+            definitions.insert(path.clone(), def);
             facts.insert(path, metadata);
         }
     }
@@ -278,8 +290,8 @@ pub(super) fn describe_crates(tcx: TyCtxt<'_>, crates: &BTreeSet<String>) -> BTr
         );
     }
     let mut thread_safety_roots = described.into_keys().collect();
-    close_api_dependencies(tcx, &mut facts, named, &mut thread_safety_roots);
-    super::thread_safety::retain(tcx, &mut facts, thread_safety_roots);
+    close_api_dependencies(tcx, &mut facts, named, &mut thread_safety_roots, definitions);
+    super::thread_safety::retain(tcx, &mut facts, thread_safety_roots, definitions, layouts);
     facts
 }
 

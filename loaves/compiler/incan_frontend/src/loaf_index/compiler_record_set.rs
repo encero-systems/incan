@@ -913,7 +913,8 @@ fn decode_values<T: DeserializeOwned>(
     values(families, family)
         .into_iter()
         .map(|value| {
-            LibraryManifest::decode_compiler_record_value(&value)
+            crate::library_manifest::compiler_records::declaration_projection(family, name, &value)
+                .and_then(|signature| LibraryManifest::decode_compiler_record_value(&signature))
                 .map_err(|error| unreadable(dir, name, format!("invalid compiler-record family `{family}`: {error}")))
         })
         .collect()

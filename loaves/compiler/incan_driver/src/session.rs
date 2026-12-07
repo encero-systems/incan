@@ -123,8 +123,8 @@ impl CompilationAnalysis {
     }
 }
 
-/// Rust facts: the checker's view of the Rust items a unit imports, keyed by path.
-pub type RustFacts = BTreeMap<String, incan_lang::interop::RustItemMetadata>;
+/// The declarations and path projections read in one Rust facts extraction.
+pub type RustFacts = incan_frontend::rust_abi_cache::NativeFacts;
 
 /// Where a session reads the Rust facts no ABI cache holds: the compiler's own rustc, over the unit's crates. The
 /// caches answer first; a source is asked only for the paths they leave uncovered, so a crate never has two answers.

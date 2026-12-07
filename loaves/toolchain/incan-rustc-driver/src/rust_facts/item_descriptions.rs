@@ -43,7 +43,7 @@ pub(super) fn describe(tcx: TyCtxt<'_>, def: DefId, path: &str, named: &mut Hash
     let kind = match tcx.def_kind(def) {
         DefKind::Struct | DefKind::Enum | DefKind::Union => RustItemKind::Type(type_info(tcx, def, named)),
         DefKind::TyAlias => RustItemKind::Type(alias_info(tcx, def, named)),
-        DefKind::Fn | DefKind::Ctor(_, rustc_hir::def::CtorKind::Fn) => {
+        DefKind::Fn | DefKind::AssocFn | DefKind::Ctor(_, rustc_hir::def::CtorKind::Fn) => {
             RustItemKind::Function(signature(tcx, def, named))
         }
         DefKind::Const { .. }
@@ -87,8 +87,15 @@ pub(super) fn describe(tcx: TyCtxt<'_>, def: DefId, path: &str, named: &mut Hash
 /// separately requires an exhaustive struct with all fields public. Method binders remain distinct from the owner's
 /// parameters.
 pub(super) fn type_info(tcx: TyCtxt<'_>, def: DefId, named: &mut HashSet<DefId>) -> RustTypeInfo {
+    let mut info = layout_type_info(tcx, def, named);
+    info.methods = inherent_methods(tcx, &crate::callees::owner_inherent_impls(tcx, def), named);
+    info.implemented_traits = trait_impls(tcx, tcx.type_of(def).instantiate_identity().skip_normalization(), named);
+    info
+}
+
+/// Retain the binders and layout of an ADT, independently from its callable API.
+pub(super) fn layout_type_info(tcx: TyCtxt<'_>, def: DefId, named: &mut HashSet<DefId>) -> RustTypeInfo {
     let (type_params, type_param_defaults) = type_parameters(tcx, def);
-    let methods = inherent_methods(tcx, &crate::callees::owner_inherent_impls(tcx, def), named);
     let adt = tcx.adt_def(def);
     let fields = if adt.is_struct() {
         adt.all_fields()
@@ -153,8 +160,6 @@ pub(super) fn type_info(tcx: TyCtxt<'_>, def: DefId, named: &mut HashSet<DefId>)
         has_lifetime_params: has_lifetime_parameters(tcx, def),
         type_params,
         type_param_defaults,
-        methods,
-        implemented_traits: trait_impls(tcx, tcx.type_of(def).instantiate_identity().skip_normalization(), named),
         fields,
         variants,
         ..RustTypeInfo::default()
