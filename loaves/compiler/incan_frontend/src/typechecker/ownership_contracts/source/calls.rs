@@ -2,7 +2,7 @@
 //! methods preserve written order. Original written positions remain provenance in both cases. Returned/native
 //! dependencies and unresolved adaptations refuse this profile until their own facts are available.
 
-use super::call_results::{plain_result, primitive_display};
+use super::call_results::plain_result;
 use super::stores::{BuiltinInput, builtin_input};
 use super::{
     Access, Builder, Event, Loan, LoanId, LoanKind, OwnershipMode, Path, Permission, Place, Projection, ResolvedType,
@@ -225,7 +225,7 @@ impl Builder<'_> {
                 && !self.transparent_selected_call_argument(value)
                 && !self.builtin_list_concat_argument(value)
             {
-                self.project_store_after(Unavailable {
+                self.project_after_executable_stop(Unavailable {
                     span: value.span,
                     reason: "a non-Copy builtin method argument needs checked ownership transfer materialization"
                         .into(),
@@ -300,69 +300,6 @@ impl Builder<'_> {
                 .type_info
                 .expr_type(value.span)
                 .is_some_and(|ty| !self.checker.type_holds_borrow(ty) && !self.checker.type_holds_native_loan(ty))
-    }
-
-    /// Primitive observers read their arguments through a checker-selected builtin identity. Nominal display and
-    /// length hooks, native adapters and source functions with the same name require their own callable facts.
-    fn observer_call(
-        &mut self,
-        builtin: BuiltinFnId,
-        arguments: &[CallArg],
-        span: Span,
-        mut incoming: Vec<usize>,
-    ) -> Result<Vec<usize>, Unavailable> {
-        if builtin == BuiltinFnId::Len && arguments.len() != 1 {
-            return Err(Unavailable {
-                span,
-                reason: "length observer needs one checked argument".into(),
-            });
-        }
-        let mut operands = Vec::new();
-        for argument in arguments {
-            let expression = match argument {
-                CallArg::Positional(expression) | CallArg::Named(_, expression) => expression,
-                _ => {
-                    return Err(Unavailable {
-                        span,
-                        reason: "observer argument expansion is not projected".into(),
-                    });
-                }
-            };
-            // A borrowed operand is observed through its borrow, in either spelling (RFC 164).
-            let observed = self
-                .checker
-                .type_info
-                .expr_type(expression.span)
-                .map(|ty| crate::typechecker::helpers::borrowed_value_type(ty.clone()));
-            let ty = observed.as_ref();
-            let supported = match builtin {
-                BuiltinFnId::Len => {
-                    matches!(
-                        ty,
-                        Some(
-                            ResolvedType::Str
-                                | ResolvedType::FrozenStr
-                                | ResolvedType::Bytes
-                                | ResolvedType::FrozenBytes
-                        )
-                    ) || matches!(ty, Some(ResolvedType::Generic(name, arguments))
-                        if collections::from_str(name) == Some(CollectionTypeId::List) && arguments.len() == 1)
-                }
-                BuiltinFnId::Print => ty.is_some_and(primitive_display),
-                _ => false,
-            };
-            if !supported {
-                return Err(Unavailable {
-                    span: expression.span,
-                    reason: "observer may invoke an unprojected display or length operation".into(),
-                });
-            }
-            incoming = self.expression(expression, incoming, false)?;
-            let (evaluated, dependency) = self.retain_operation_operand(expression, incoming)?;
-            incoming = evaluated;
-            operands.extend(dependency);
-        }
-        self.finish_operation(span, operands, incoming)
     }
 
     /// Keep a builtin's checked result dependency separate from observing its receiver and written arguments.
@@ -454,7 +391,12 @@ impl Builder<'_> {
 
     /// Use the loans stored by evaluated values after the last input, so an earlier input cannot expire while a
     /// later input is being evaluated. Returned dependencies are recorded separately by the selected result.
-    fn finish_value_inputs(&mut self, span: Span, dependencies: Vec<LoanId>, mut incoming: Vec<usize>) -> Vec<usize> {
+    pub(super) fn finish_value_inputs(
+        &mut self,
+        span: Span,
+        dependencies: Vec<LoanId>,
+        mut incoming: Vec<usize>,
+    ) -> Vec<usize> {
         for loan in dependencies {
             let place = self.graph.loans[loan.0].source.clone();
             incoming = self.event(
@@ -521,7 +463,7 @@ impl Builder<'_> {
     }
 
     /// Read a checked stored operand or evaluate a temporary using the same dependency rules as selected calls.
-    fn builtin_read_operand(
+    pub(super) fn builtin_read_operand(
         &mut self,
         expression: &Spanned<Expr>,
         incoming: Vec<usize>,
@@ -873,6 +815,12 @@ impl Builder<'_> {
         }
         if let Some(source) = self.optional_place(expression)? {
             return Ok((source, self.evaluate_place(expression, incoming)?));
+        }
+        if self.retaining_call_projection(expression) {
+            return Err(Unavailable {
+                span: expression.span,
+                reason: "a returned view cannot borrow a temporary projection as its source place".into(),
+            });
         }
         let ty = self.checker.type_info.expr_type(expression.span).ok_or(Unavailable {
             span: expression.span,
