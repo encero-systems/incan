@@ -44,7 +44,7 @@ from rust_freshness import (
     inputs_unchanged,
     relocate_dependencies,
 )
-from rust_library_identity import COMPLETE_SYMBOLS, installed_complete_symbols, rust_library_producer_key
+from rust_library_identity import installed_symbols, recorded_symbols, rust_library_producer_key
 from rust_portable import portable_reusable, record_portable
 from rust_publisher_inputs import observed_publisher_externs, publisher_arguments, publisher_paths
 from rust_bakery import baked_rust, claim_rust, rust_store, rust_unit_name, seal_rust, view_prior_evidence
@@ -718,9 +718,9 @@ def installed_rust_library(
         INSTALLED_SUPPORT_PROFILE,
     )?
     environment = package_environment(facet.project, declared, declared.crate_name)
-    complete_symbols = installed_complete_symbols(directory)?
+    symbols = installed_symbols(directory)?
     key = rust_library_producer_key(
-        facet, directory, arguments, environment, request, toolchain, complete_symbols,
+        facet, directory, arguments, environment, request, toolchain, symbols,
     ).map_err(
         (error) => f"installed native {declared.crate_name} has no current producer proof: {error}",
     )?
@@ -747,7 +747,7 @@ def installed_rust_library(
                 return Ok(None)
             return Err(f"installed native {declared.crate_name} is stale: {why}; rebuild its support generation")
         current = rust_library_producer_key(
-            facet, directory, arguments, environment, request, toolchain, complete_symbols,
+            facet, directory, arguments, environment, request, toolchain, symbols,
         )?
         if current.digest != key.digest:
             return Err(f"installed native {declared.crate_name} inputs changed while verifying relocation")
@@ -889,7 +889,7 @@ def retain_rust_library_graph(
     invoke_rustc(toolchain.driver, inspected, environment, false, declared.crate_name, Some(toolchain))?
     # 3. A new graph cannot vouch for stale source, a changed native artifact or another observer generation.
     current = rust_library_producer_key(
-        facet, directory, arguments, environment, request, toolchain, COMPLETE_SYMBOLS in native.parts,
+        facet, directory, arguments, environment, request, toolchain, Some(recorded_symbols(native.parts)?),
     )?
     if (
         current.digest != native.digest

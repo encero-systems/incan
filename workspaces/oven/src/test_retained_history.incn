@@ -19,9 +19,10 @@ from compiler_source_projection import signature_key
 from files import make_directory, write
 from json_fields import required_int
 from lowering_record_fixtures import command_proof
-from scratch import scratch_directory
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from std.testing import fixture as test_fixture
 from store_path_conversion import snapshot
-from test_engine_connections import linked_home, owner_stop
+from engine_protocol_fixtures import linked_home, owner_stop
 
 
 pub def test_a_removed_method_reading_a_removed_field_leaves_no_refusal_behind() -> Result[None, str]:
@@ -614,3 +615,11 @@ def run(app: Path, home: Path, store: Path) -> Result[Ran, str]:
 def binary() -> str:
     """The Oven these tests run: the engine under test, or the installed one."""
     return get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

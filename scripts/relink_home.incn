@@ -7,6 +7,7 @@ that generation in a candidate home beside the installation and commits it last,
 
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
+from pub::incan_platform.resident_processes import remove_resident_scratch
 from check_support import io_result, write
 from native_build import NativeContext, build_tool, common_environment, require_native_step, step
 from release_support import digest
@@ -104,12 +105,13 @@ pub def require_one_generation(context: NativeContext, commit: str, driver: str,
     its own, so each reads what the other wrote. A refusal names both generations and the step that makes them one.
     """
     temporary = io_result(TemporaryDirectory.try_new_with(".relink-round-trip-", "", Some(context.lane)))?
-    program = temporary.path().joinpath("round_trip.incn")
+    scratch = temporary.path()
+    program = scratch.joinpath("round_trip.incn")
     write(program, ROUND_TRIP_PROGRAM)?
     oven = context.home.joinpath("bin/incan")
     mut environment: Dict[str, str] = {}
     environment["INCAN_HOME"] = context.home.0
-    environment["INCAN_BAKERY"] = temporary.path().joinpath("bakery").0
+    environment["INCAN_BAKERY"] = scratch.joinpath("bakery").0
     environment["INCAN_NO_BANNER"] = "1"
     environment["OVEN_OWNER"] = "off"
     environment["OVEN_ENGINE_BINARY"] = oven.0
@@ -120,14 +122,21 @@ pub def require_one_generation(context: NativeContext, commit: str, driver: str,
         oven.0,
         ["run", program.0],
         environment,
-        temporary.path(),
+        scratch,
         context.evidence.joinpath("relink-round-trip.log"),
     )
     for name in ["INCAN_STDLIB", "INCAN_SYSROOT", "INCAN_TARGET"]:
         child.remove_environment.append(name)
-    match require_native_step(context, child):
-        Ok(_) => return Ok(None)
-        Err(reason) => return Err(generations_refused(oven, oven_origin, driver, commit, reason))
+    _ = io_result(temporary.persist())?
+    outcome = require_native_step(context, child)
+    cleanup = remove_resident_scratch(oven, scratch)
+    match outcome:
+        Ok(_) => return cleanup
+        Err(reason) =>
+            refused = generations_refused(oven, oven_origin, driver, commit, reason)
+            match cleanup:
+                Ok(_) => return Err(refused)
+                Err(message) => return Err(refused + "\n" + message)
 
 
 pub def generations_refused(oven: Path, oven_origin: str, driver: str, commit: str, reason: str) -> str:

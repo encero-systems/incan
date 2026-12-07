@@ -20,7 +20,8 @@ from engine_wire import RefusalKind, joined, scalar
 from files import make_directory, parse_json, read, write
 from git_fixtures import GitFixture, route
 from project_lock import LockCommand, lock_project
-from scratch import scratch_directory
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from std.testing import fixture as test_fixture
 from store_path_conversion import snapshot
 from json_fields import required_text
 from pub::incan_platform.error_text import io_result, store_result
@@ -368,3 +369,11 @@ def git_runs(
     lock = source.parent().parent().joinpath("oven.lock")
     assert read(lock)? == locked, "a run through the engine changed the lock"
     return Ok(None)
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

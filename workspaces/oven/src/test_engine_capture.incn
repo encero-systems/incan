@@ -5,7 +5,7 @@ from std.fs import Path
 from std.json import JsonValue
 from files import json_text, make_directory, parse_json, read, read_bytes, remove, write
 from home_paths import TOOLCHAIN
-from scratch import scratch_directory, wait_past_tick
+from scratch import scratch_directory, wait_past_tick, wait_past_ticks
 from engine_capture import (
     AdmittedHome,
     BuildEpoch,
@@ -89,7 +89,14 @@ def project(root: Path) -> Result[Path, str]:
     write(root.joinpath("src/helper.incn"), "pub def greet() -> None:\n    println(\"hello\")\n")?
     fixture = root.joinpath("tests/fixture.incn")
     write(fixture, "def main() -> None:\n    pass\n")?
-    wait_past_tick(fixture)?
+    wait_past_ticks([
+        root.joinpath("loaf.toml"),
+        root.joinpath("src"),
+        root.joinpath("src/vocab.incn"),
+        root.joinpath("src/main.incn"),
+        root.joinpath("src/helper.incn"),
+        fixture,
+    ])?
     return Ok(root)
 
 
@@ -451,6 +458,7 @@ pub def test_capture_for_one_fixture_among_1500_touches_only_its_reach() -> Resu
     for index in range(1500):
         write(fixtures.joinpath(f"fixture{10000 + index}.incn"), f"def main() -> None:\n    println(\"{index}\")\n")?
     root = fixtures.joinpath("fixture10001.incn")
+    wait_past_tick(root)?
     first = capture(run_request(root, []), None, admitted)?
     epoch = epoch_of(first)?
     # Only the fixture is read; the frozen installation pin is already admitted. Every other path is a `loaf.toml`
@@ -535,7 +543,7 @@ def verify_rust_membership(app: Path, request: CaptureRequest, admitted: Admitte
     make_directory(app.joinpath("native/src"))?
     library = app.joinpath("native/src/lib.rs")
     write(library, "pub fn value() -> i64 { 1 }\n")?
-    wait_past_tick(library)?
+    wait_past_ticks([manifest, app.joinpath("native"), library.parent(), library])?
     first = epoch_of(capture(request, None, admitted)?)?
     assert first.input(library.0) is not None
     warm = capture(request, Some(first), admitted)?
@@ -548,7 +556,7 @@ def verify_rust_membership(app: Path, request: CaptureRequest, admitted: Admitte
     assert edited.counters.in_reach.reads == 1 and edited.counters.in_reach.listings == 0
     added = app.joinpath("native/src/extra.rs")
     write(added, "pub fn extra() -> i64 { 3 }\n")?
-    wait_past_tick(added)?
+    wait_past_ticks([added, added.parent()])?
     extended = capture(request, Some(epoch_of(edited)?), admitted)?
     mut same_tick = epoch_of(extended)?
     assert extended.outcome == CaptureOutcome.Changed and same_tick.input(added.0) is not None
@@ -611,7 +619,17 @@ pub def test_build_captures_the_package_membership_without_its_fixtures() -> Res
     canonical_provider = io_result(provider.resolve())?
     make_directory(app.joinpath("src/.cache"))?
     write(app.joinpath("src/.cache/stale.incn"), "")?
-    wait_past_tick(app.joinpath("src/.cache/stale.incn"))?
+    wait_past_ticks([
+        app.joinpath("loaf.toml"),
+        app.joinpath("src"),
+        provider.joinpath("loaf.toml"),
+        provider.joinpath("oven.lock"),
+        provider.joinpath("library"),
+        provider.joinpath("library/lib.incn"),
+        provider.joinpath("native"),
+        provider.joinpath("native/src"),
+        provider.joinpath("native/src/lib.rs"),
+    ])?
     request = CaptureRequest(roots=[app.0], selection=InputSelection(command="build", profile="release"))
     first = capture(request, None, admitted)?
     epoch = epoch_of(first)?
@@ -627,7 +645,9 @@ pub def test_build_captures_the_package_membership_without_its_fixtures() -> Res
     second = capture(request, Some(epoch), admitted)?
     assert second.outcome == CaptureOutcome.Unchanged
     assert second.counters.in_reach.listings == 0 and second.counters.in_reach.reads == 0
-    write(app.joinpath("src/added.incn"), "pub def added() -> None:\n    pass\n")?
+    added = app.joinpath("src/added.incn")
+    write(added, "pub def added() -> None:\n    pass\n")?
+    wait_past_ticks([added, added.parent()])?
     third = capture(request, Some(epoch), admitted)?
     assert third.outcome == CaptureOutcome.Changed
     assert third.counters.in_reach.listings == 1 and third.counters.in_reach.reads == 1

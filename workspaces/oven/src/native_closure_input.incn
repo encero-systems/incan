@@ -69,7 +69,7 @@ def reading(path: Path, mut store: BorrowedMut[Readings]) -> Result[JsonValue, s
         previous = store.files[path.0]
         if previous.stamp == observed.stamp:
             return Ok(previous.fields)
-    # 2. Registry receipts and other payloads are irrelevant to these linking consumers.
+    # 2. Retain the linking fields and leave the rest of the publication out of the shared reading.
     stamp = observed.retained(store.clock)
     document = read_json(path)?
     mut fields: Dict[str, JsonValue] = {}

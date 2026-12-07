@@ -12,7 +12,7 @@ from engine_overlay import (
 )
 from files import json_text
 from overlay_request import parse_serve, parse_served
-from scratch import scratch_directory, wait_past_tick
+from scratch import scratch_directory, wait_past_tick, wait_past_ticks
 from pub::incan_platform.error_text import io_result
 
 
@@ -46,8 +46,7 @@ pub def test_the_overlay_root_mirrors_the_program_and_places_the_buffer() -> Res
     assert mirror_overlay(program, overlay, "main.incn", buffer)? == 0, "an unchanged mirror rewrote files"
     write(program.joinpath("helper.incn"), "pub def value() -> int:\n    return 2\n")?
     assert mirror_overlay(program, overlay, "main.incn", buffer)? == 1
-    wait_past_tick(program.joinpath("helper.incn"))?
-    wait_past_tick(overlay.joinpath("helper.incn"))?
+    wait_past_ticks([program.joinpath("helper.incn"), overlay.joinpath("helper.incn")])?
     mut mirror = OverlayMirror()
     assert mirror_into(mirror, program, overlay, "main.incn", buffer)? == 0
     assert mirror.read_files == 1 and mirror.read_bytes > 0

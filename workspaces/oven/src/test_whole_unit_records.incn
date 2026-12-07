@@ -19,7 +19,6 @@ from graph_dependencies import prepare_metadata_inputs
 from unit_options import parse_options
 from engine_unit_options import decode_unit_options, unit_options_text
 from engine_client import project_view_name
-from engine_protocol_fixtures import json_text_is
 from files import json_text, make_directory, parse_json, read, read_bytes, read_json, write
 from json_fields import required_items, required_text
 from toolchain import Toolchain, toolchain_directory
@@ -27,8 +26,9 @@ from unit import describe
 from unit_compiler import crate_name, write_unit
 from unit_freshness import fingerprint
 from unit_rust import toolchain_for
-from lowering_record_fixtures import command_proof, proof_count, stop_example_engine
-from scratch import scratch_directory
+from lowering_record_fixtures import command_proof, metadata_native_starts, proof_count, stop_example_engine
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from std.testing import fixture as test_fixture
 from pub::incan_platform.error_text import io_result
 from error_text import json_result
 
@@ -565,55 +565,12 @@ def seed_vocabulary(binary: str, project: Path, package: str, store: Path, parke
     return Ok(None)
 
 
-pub def metadata_native_starts(trace: Path, source: Path, require_source_check: bool) -> Result[list[str], str]:
-    """Name native work for one ordinary metadata command, including one that restores its checked result."""
-    physical = io_result(source.resolve())?
-    mut tools = false
-    mut checked = false
-    mut native: list[str] = []
-    for record in engine_trace_records(trace)?:
-        if json_text_is(record, "operation", "cli_start") and json_text_is(record, "key", "tools"):
-            tools = true
-        if json_text_is(record, "operation", "vocab_runtime"):
-            native.append("vocab_runtime")
-        if rust_facts_extraction(record)?:
-            native.append("rust_facts extraction")
-        if not json_text_is(record, "operation", "invocation") or not json_text_is(record, "kind", "begin"):
-            continue
-        function = required_text(record, "function")?
-        if function.endswith("::checked_modules"):
-            if let Some(fields) = record.get("fields"):
-                checked = checked or json_text_is(fields, "input", physical.0)
-        if (function.endswith("::compile_unit") or "::native_compile" in function or function.endswith("::run_linker")):
-            native.append(function)
-    if not tools or (require_source_check and not checked):
-        return Err(f"metadata trace did not reach the ordinary command and its required source check: {native}")
-    return Ok(native)
-
-
-def rust_facts_extraction(record: JsonValue) -> Result[bool, str]:
-    """Recognize the driver's completion line, which also covers extraction without a facts cache."""
-    if json_text_is(record, "operation", "rust_facts") and json_text_is(record, "kind", "line"):
-        return Ok(required_text(record, "key")?.startswith("rust facts: "))
-    return Ok(false)
-
-
-def engine_trace_records(trace: Path) -> Result[list[JsonValue], str]:
-    """Read the JSON Lines written by the command and its compiler processes into this fixture's trace."""
-    mut records: list[JsonValue] = []
-    for file in io_result(trace.glob("engine-*.jsonl"))?:
-        for line in read(file)?.split("\n"):
-            if line != "":
-                records.append(parse_json(line)?)
-    return Ok(records)
-
-
 def verify_typed_callable_owner(project: Path) -> Result[None, str]:
     """Open the sole callable inventory written by the completed, isolated graphlib build."""
     root = project.joinpath("target/incan/loaves/graphlib/.products")
     mut inventories: list[Path] = []
     for context in io_result(root.iterdir())?:
-        profile = context.joinpath("incan.checker-free-functions/22")
+        profile = context.joinpath("incan.checker-free-functions/23")
         if not profile.is_dir():
             continue
         for entry in io_result(profile.iterdir())?:
@@ -738,3 +695,11 @@ def callable_text(value: NamespaceAtom) -> Result[str, str]:
     match value:
         NamespaceAtom.Text(selected) => return Ok(selected)
         _ => return Err("expected callable text")
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

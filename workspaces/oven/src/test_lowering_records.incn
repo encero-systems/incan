@@ -24,6 +24,7 @@ from lowering_record_fixtures import (
     FINGERPRINT_VALUE_COLUMN,
     attempt_trace,
     command_proof,
+    debug_probe_archive,
     lowering_attempts,
     lowering_example_run,
     mark_plan_report_predecessor,
@@ -41,7 +42,8 @@ from borrowed_positioned_member_control import (
     observed_plan_reconciliations, ordinary_member_rows, verify_alpha_request_routes, verify_borrowed_gamma_members,
     verify_gamma_helper_publication, verify_gamma_removal_and_parity, write_gamma_fixture,
 )
-from scratch import scratch_directory
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory, wait_past_ticks
+from std.testing import fixture as test_fixture
 from rust_argument_borrow_return_fixture import (
     require_probe_output, verify_rust_argument_borrow_return, verify_rust_source_edit_rebuild,
 )
@@ -49,6 +51,7 @@ from rust_target import decoded
 from store_path_conversion import snapshot as store_snapshot
 from pub::incan_mir_plan import AdmittedFunction, AdmittedModule, encode_module_note
 from pub::incan_mir_plan import ADMITTED_MODULE_NOTE, PARTIAL_MODULE_NOTE, PLAN_MODULE_FAMILY, decode_plan_module
+from pub::incan_platform.resident_processes import remove_resident_scratch
 from pub::incan_platform.store import index_levels as store_index_levels, keys_with_prefix
 from error_text import json_result
 from pub::incan_platform.error_text import io_result, store_result
@@ -232,17 +235,15 @@ def require_single_reverse_edge_reads(report: JsonValue) -> Result[None, str]:
 
 
 def verify_unit_reads_only_its_graph(binary: str, root: Path) -> Result[None, str]:
-    """
-    A unit is keyed and captured by what its collection read and probed: a module created where an import looked is
-    found by name and rebuilds it, and a file nothing imports is never listed or read, so creating or editing one
-    leaves the unit as it was, with no unit evaluation and no bake.
-    """
+    """A graph finds a newly available import by name and ignores an unrelated file without evaluating or baking."""
     io_result(root.mkdir(true, true))?
     source = root.joinpath("main.incn")
     store = root.joinpath("store")
     write(source, "from helpers import shout\n\n\ndef main() -> None:\n    println(shout(\"graph\"))\n")?
     _ = refused_run(binary, source, store)?
-    write(root.joinpath("helpers.incn"), "pub def shout(text: str) -> str:\n    return text + \"!\"\n")?
+    helper = root.joinpath("helpers.incn")
+    write(helper, "pub def shout(text: str) -> str:\n    return text + \"!\"\n")?
+    wait_past_ticks([source, helper])?
     created = lowering_example_run(binary, source, store, "graph!")?
     created_diagnostic = json_text(created)?
     assert proof_count(created, "unit_evaluations")? == 1, created_diagnostic
@@ -1141,12 +1142,11 @@ def verify_rust_closure_debug_reproducibility(binary: str, root: Path) -> Result
     executable = app.joinpath("target/incan/debug/bin/debug_repro_app")
     warm = read_bytes(executable)?
     warm_archive = debug_probe_archive(app)?
-    stop_example_engine(binary, warm_store)?
     io_result(app.joinpath("target").remove_tree())?
     io_result(provider.joinpath("target").remove_tree())?
     # The cold build starts from an empty bakery at the same path. A development executable names its carriers'
     # bakery (debug map and run-time search paths), so a bakery at another path is a relocation, not a cold build.
-    io_result(warm_store.remove_tree())?
+    remove_resident_scratch(Path(binary), warm_store)?
     _ = debug_probe_build(binary, app, warm_store)?
     cold = read_bytes(executable)?
     cold_archive = debug_probe_archive(app)?
@@ -1154,21 +1154,6 @@ def verify_rust_closure_debug_reproducibility(binary: str, root: Path) -> Result
     assert warm_archive == cold_archive, "warm and cold incremental Rust archives differ"
     assert warm == cold, "warm and cold debug executables with a Rust library differ"
     return Ok(None)
-
-
-def debug_probe_archive(app: Path) -> Result[bytes, str]:
-    """Read the unique native Rust artifact reached by the debug reproducibility fixture."""
-    output = app.joinpath("target/incan/rust/debug")
-    mut archives: list[Path] = []
-    for facet in io_result(output.iterdir())?:
-        if not facet.is_dir() or not facet.name().starts_with("debug_repro_native-"):
-            continue
-        for file in io_result(facet.iterdir())?:
-            if file.name().starts_with("libdebug_repro_native-") and file.name().ends_with(".rlib"):
-                archives.append(file)
-    if len(archives) != 1:
-        return Err("debug reproducibility probe requires one native Rust archive")
-    return read_bytes(archives[0])
 
 
 def debug_probe_build(binary: str, app: Path, store: Path) -> Result[JsonValue, str]:
@@ -1298,3 +1283,11 @@ pub def test_code_restored_to_other_lines_than_the_graph_compiles_instead_of_a_b
     assert proof_count(still, "unit_evaluations")? == 0, still_diagnostic
     assert proof_count(still, "native_bakes")? == 0, still_diagnostic
     return stop_example_engine(binary, store)
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

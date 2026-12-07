@@ -592,7 +592,7 @@ impl TypeChecker {
                 if !self.is_namespace_position_span(span) {
                     self.errors.push(errors::module_used_as_value(&callable, span));
                 } else {
-                    self.namespace_name_spans.insert(span);
+                    self.type_info.expressions.namespace_name_spans.insert(span);
                 }
                 Some(ResolvedType::Unknown)
             }

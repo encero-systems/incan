@@ -47,7 +47,7 @@ pub def compare_check_edits(
     if not noted(repeat.notes, REPLAYED):
         failures.append(f"the unchanged repeat was not replayed; Oven noted: {listing(repeat.notes)}")
     # 3. The record is keyed by content and rendered in the requesting project's paths.
-    failures = failures + relocated_check(incan, command, fixture_files(fixture)?)?
+    failures = failures + relocated_check(incan, command, project, fixture_files(fixture)?)?
     # 4. A fresh directory name makes edited content new even in a bakery populated by earlier contract runs.
     nonce = io_result(TemporaryDirectory.try_new())?
     edit = f"\n# check-edits {nonce.path().0}\n"
@@ -63,7 +63,7 @@ def traced(incan: str, command: list[str], project: Path, environment: list[str]
     return Ok(Traced(outcome=outcome, notes=unit_notes(trace_file(project))))
 
 
-def relocated_check(incan: str, command: list[str], files: Dict[str, bytes]) -> Result[list[str], str]:
+def relocated_check(incan: str, command: list[str], project: Path, files: Dict[str, bytes]) -> Result[list[str], str]:
     """
     Check a copy of the case project in a new directory: it replays the case's stored report, and shows exactly what
     a fresh check of the copy shows when the copy has a bakery of its own.
@@ -71,14 +71,16 @@ def relocated_check(incan: str, command: list[str], files: Dict[str, bytes]) -> 
     location = io_result(TemporaryDirectory.try_new())?
     copy = materialize_files(location.path().joinpath("relocated"), files)?
     replayed = traced(incan, command, copy)?
-    alone = io_result(TemporaryDirectory.try_new())?
-    selected = f"INCAN_BAKERY={alone.path().0}"
+    alone = io_result(TemporaryDirectory.try_new_with("check-bakery-", "", Some(project)))?
+    bakery = io_result(alone.persist())?
+    selected = f"INCAN_BAKERY={bakery.0}"
     fresh = traced(incan, command, copy, [selected])
     # Keep the Bakery's engine identity records until the engine exits. The caller still owns the compiler home.
-    stop_home = alone.path().joinpath("stop-home")
+    stop_home = bakery.joinpath("stop-home")
     stop = invoke(incan, ["owner", "stop"], copy, [selected, f"INCAN_HOME={stop_home.0}"], Some("oven"))?
     if stop.code != Some(0):
-        return Err(f"cannot retire check Bakery {alone.path().0}: {stop.stderr}")
+        return Err(f"cannot retire check Bakery {bakery.0}: {stop.stderr}")
+    io_result(bakery.remove_tree())?
     checked = fresh?
     label = "the check of a copy at another path"
     mut failures = differences(label, checked.outcome, replayed.outcome)

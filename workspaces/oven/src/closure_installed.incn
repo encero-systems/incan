@@ -8,9 +8,8 @@ from frozen_inputs import observation as admitted_observation, read as admitted_
 from json_fields import required_items, required_text
 from loaf_local_graph import LocalFacet
 from observation import file_digest, observe, same_frozen_observation
-from registry_units import RegistryUnit, RegistryUnits, sole_library
+from registry_units import RegistryDemand, RegistryUnit, RegistryUnits, sole_library
 from rust_registry import read_registry_units, registry_selection, resolve_registry
-from toolchain import located
 from toolchain_types import Toolchain
 from unit_publication import publication
 from error_text import json_result
@@ -95,7 +94,7 @@ pub def admit_bootstrap_installed(
     ):
         return Err("the bootstrap installed dependency disagrees with the admitted registry entry")
     path = Path(sole_library(selected)?)
-    verify_transport(document, closure, path, pin)?
+    verify_transport(document, pin)?
     physical = io_result(path.resolve())?
     admitted = BootstrapInstalled(
         pin=pin, unit=selected, registry=registry, artifact=path, observation=observe(path)?.stamp, physical=physical.0,
@@ -125,8 +124,8 @@ def verified_document(path: Path, current: str) -> Result[bool, str]:
     return Ok(false)
 
 
-def verify_transport(document: JsonValue, closure: Path, artifact: Path, pin: BootstrapInstalledPin) -> Result[None, str]:
-    """Keep the old installed entry distinct from the native Unit recorded in its transport row."""
+def verify_transport(document: JsonValue, pin: BootstrapInstalledPin) -> Result[None, str]:
+    """Require the pinned transport entry, native Unit, and payload evidence before checking the actual file."""
     rows = required_items(document, "units")?
     mut matching = 0
     for row in rows:
@@ -134,11 +133,13 @@ def verify_transport(document: JsonValue, closure: Path, artifact: Path, pin: Bo
             if required_text(row, "unit")? != pin.native_unit:
                 return Err("the admitted bootstrap entry names another recorded native Unit")
             matching += 1
+    if matching != 1:
+        return Err(f"admitted bootstrap entry {pin.entry} has {matching} native Unit records")
     externs = json_result(document.require("externs"))?
     external = json_result(externs.require(pin.entry))?
-    path = located(closure.parent(), required_text(external, "path")?)
-    if matching != 1 or path != artifact.0 or required_text(external, "payload_digest")? != pin.payload_sha256:
-        return Err("the admitted bootstrap entry names another extern or payload digest")
+    payload = required_text(external, "payload_digest")?
+    if payload != pin.payload_sha256:
+        return Err(f"admitted bootstrap entry {pin.entry} has payload {payload}, expected {pin.payload_sha256}")
     return Ok(None)
 
 
@@ -173,8 +174,7 @@ pub def resolve_bootstrap_installed(boundary: BootstrapInstalled, facets: list[L
     if authored.loaf != boundary.pin.loaf or authored.features != ["std"]:
         return Err("the bootstrap installed dependency has another authored Loaf or feature demand")
     selected = resolve_registry(boundary.registry, facets, boundary.pin.profile)?
-    if len(selected.units) != 1 or selected.units[0] != boundary.unit:
+    demand = RegistryDemand(selection=authored, domain=boundary.pin.domain)
+    if len(selected.units) != 1 or selected.bindings.get(demand.key(), "") != boundary.pin.entry:
         return Err("ordinary bootstrap registry resolution did not select the admitted dependency")
-    if selected.artifact_for(authored, boundary.pin.domain)? != boundary.artifact.0:
-        return Err("ordinary bootstrap registry resolution selected a different dependency artifact")
     return Ok(selected)

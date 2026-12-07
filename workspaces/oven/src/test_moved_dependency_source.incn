@@ -15,7 +15,8 @@ from files import make_directory, remove, write
 from git_fixtures import GitFixture, route
 from json_fields import required_items, required_text
 from lowering_record_fixtures import command_proof, proof_count, stop_example_engine
-from scratch import scratch_directory
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from std.testing import fixture as test_fixture
 
 # The modules the dependency carries besides its library, more than an edit epoch may check while its pin holds.
 const PARTS: int = 30
@@ -264,3 +265,11 @@ def run(app: Path, store: Path, config: Path) -> Result[Printed, str]:
 def binary() -> str:
     """The Oven these tests run: the engine under test, or the installed one."""
     return get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

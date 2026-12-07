@@ -145,7 +145,7 @@ pub model Key:
     pub digest: str
     # One `kind digest` line per kind of input, in a fixed order, so that a changed key can name what changed.
     pub parts: list[str]
-    # Symbol identity excludes producer bytes while retaining authored source and effective code generation options.
+    # Symbol identity retains the byte-affecting inputs without the selected compiler's producer identity.
     pub codegen: str = ""
     # Source origins travel with publication but never enter the identity or its changed-input dimensions.
     pub provenance: list[str] = []
@@ -425,8 +425,8 @@ pub def toolchain_cache_identities(toolchain: Toolchain) -> Result[list[str], st
     return cache_identities(toolchain.rust_abi)
 
 
-pub def description_digest(unit: UnitDescription) -> Result[str, str]:
-    """Only facts the compiler observes, excluding source, target and provider locations retained as provenance."""
+pub def description_digest(unit: UnitDescription, producers: bool = true) -> Result[str, str]:
+    """Hash invocation facts without paths, selecting the producer or symbol projection when they differ."""
     mut uuid_salt = ""
     if targets_apple():
         uuid_salt = DARWIN_UUID_SALT
@@ -445,6 +445,9 @@ pub def description_digest(unit: UnitDescription) -> Result[str, str]:
         record_identity.append(f"project-library={library}")
     if unit.program_checks:
         record_identity.append("program-checks")
+    mut vocabulary = unit.vocab_admissions
+    if not producers:
+        vocabulary = vocabulary_symbol_bindings(unit)?
     description = model_description(INVOKE, "incan.oven.compiler-invocation/1", [
         ModelField(identity=b"crate_", name="crate_name", storage="string"),
         ModelField(identity=b"versio", name="version", storage="string"),
@@ -486,24 +489,49 @@ pub def description_digest(unit: UnitDescription) -> Result[str, str]:
         required_value(b"declrd", Value.List([Value.Text(item) for item in declared])),
         required_value(b"bindng", Value.List([Value.Text(item) for item in sorted(bindings)])),
         required_value(b"rustcr", Value.List([Value.Text(item) for item in sorted(unit.rust_crates)])),
-        required_value(b"vocadm", Value.List([Value.Text(item) for item in sorted(unit.vocab_admissions)])),
+        required_value(b"vocadm", Value.List([Value.Text(item) for item in sorted(vocabulary)])),
         required_value(b"access", Value.List([Value.Text(item) for item in access_facts(unit)])),
         required_value(b"recids", Value.List([Value.Text(item) for item in record_identity])),
-        required_value(b"cloves", Value.List([Value.Text(item) for item in clove_facts(unit)])),
+        required_value(b"cloves", Value.List([Value.Text(item) for item in clove_facts(unit, producers)])),
     ])?
     return Ok(hexlify(sha256.digest(encoded)))
 
 
-def clove_facts(unit: UnitDescription) -> list[str]:
+def vocabulary_symbol_bindings(unit: UnitDescription) -> Result[list[str], str]:
+    """Resolve admitted vocabulary workers to their declared content, keeping each dependency alias."""
+    if len(unit.vocab_admissions) == 0:
+        return Ok([])
+    mut bindings: list[str] = []
+    mut found: set[str] = set()
+    for loaf in unit.loaves:
+        manifest = Path(loaf.dir).joinpath(f"{artifact_stem(loaf.name)}.incnlib")
+        if not artifact_available(manifest):
+            continue
+        worker = manifest_vocabulary(manifest)?.desugarer
+        if worker.is_null():
+            continue
+        identity = required_text(worker, "unit_identity")?
+        if identity in unit.vocab_admissions:
+            digest = required_text(worker, "sha256")?
+            found.add(identity)
+            bindings.append(f"{loaf.key} {digest}")
+    if found != set(unit.vocab_admissions):
+        return Err("unit identity refused: admitted vocabulary workers have no matching manifest")
+    return Ok(bindings)
+
+
+def clove_facts(unit: UnitDescription, producers: bool) -> list[str]:
     """
-    Each Clove the unit reaches, by its library, compiler and every configuration's definitions and archive bytes, so
-    a rebuilt archive rekeys the units that link it, each declared static archive it links, and the declared target its
-    bindings verify against when `--interop-target` selects one. Locations are provenance. A unit that reaches none
-    has none.
+    Each linked Clove's library, definitions and archive contents, plus its compiler for freshness.
+    Declared static archives retain link order and the C ABI target remains an invocation fact.
     """
     mut facts: list[str] = []
     for clove in unit.cloves:
-        facts.append(f"clove={clove.name}:{clove.library}:{clove.cplusplus}:{clove.compiler}")
+        binding = f"clove={clove.name}:{clove.library}:{clove.cplusplus}"
+        if producers:
+            facts.append(f"{binding}:{clove.compiler}")
+        else:
+            facts.append(binding)
         facts.extend([f"clove-header={clove.name}:{header}" for header in clove.public_headers])
         for configuration in clove.configurations:
             definitions = ",".join(configuration.definitions)
@@ -554,15 +582,24 @@ pub def unit_key_with(
     # A program or test unit's native code reads only positioned code, so comments that move no code are not its inputs.
     native = unit.kind in ["program", "test"]
     sources = source_contents(unit, project, graph, native)?
+    mut vocabulary: list[str] = []
+    if let Some(vocab) = unit.vocab:
+        vocabulary = ["vocabulary", vocabulary_facts(Path(vocab))?]
     # 2. A rebuilt library or native crate the unit links changes the key of the unit linking it. The selected
     # compiler identity already binds every admitted Rust ABI cache, so repeating those lookups here would reopen
     # frozen installation inputs after admission.
     artifacts = loaf_identities(unit)? + native_identities(linked_natives(unit))?
     # 3. The compiler and the unit's description are part of the key beside its two kinds of input.
-    mut key = assembled(compiler, described, sources, artifacts)?
+    mut content_description = ""
+    if len(unit.cloves) > 0 or len(unit.vocab_admissions) > 0:
+        content_description = description_digest(unit, false)?
+    mut key = assembled(compiler, described, sources, artifacts, content_description, vocabulary)?
     mut replay = ""
     if native:
-        replay = assembled(compiler, described, source_contents(unit, project, graph, false)?, artifacts)?.digest
+        replay = assembled(
+            compiler, described, source_contents(unit, project, graph, false)?,
+            artifacts, content_description, vocabulary,
+        )?.digest
     mut descriptor = fingerprint([json_text(unit.to_json())?])?
     if let Some(profile) = unit.publication_profile():
         if unit.kind == "library":
@@ -631,8 +668,6 @@ def source_contents(
     for clove in unit.cloves:
         for header in clove.public_headers:
             contents.extend(["clove-header", project.digest(Path(clove.root).joinpath(header))?])
-    if let Some(vocab) = unit.vocab:
-        contents.extend(["vocabulary", vocabulary_facts(Path(vocab))?])
     return Ok(contents)
 
 
@@ -675,13 +710,27 @@ def loaf_identities(unit: UnitDescription) -> Result[list[str], str]:
     return Ok(sorted(inputs))
 
 
-def assembled(compiler: str, described: str, sources: list[str], artifacts: list[str]) -> Result[Key, str]:
+def assembled(
+    compiler: str, described: str, sources: list[str], artifacts: list[str],
+    content_description: str, vocabulary: list[str],
+) -> Result[Key, str]:
     """Build separate producer-sensitive reuse and producer-independent codegen identities."""
-    authored = fingerprint(sources)?
+    codegen_sources = fingerprint(sources)?
+    mut authored = codegen_sources
+    if len(vocabulary) > 0:
+        # A library publishes its own registration as provenance. Only dependency vocabularies expand its source.
+        authored = fingerprint(sources + vocabulary)?
     linked = fingerprint(artifacts)?
-    digest = "sha256:" + fingerprint([UNIT_DOMAIN, compiler, described, authored, linked])?
-    codegen = "sha256:" + fingerprint([CODEGEN_DOMAIN, described, authored])?
-    parts = [f"compiler {compiler}", f"description {described}", f"sources {authored}", f"artifacts {linked}"]
+    mut digest = "sha256:" + fingerprint([UNIT_DOMAIN, compiler, described, authored, linked])?
+    mut codegen_description = described
+    if content_description != "":
+        codegen_description = content_description
+    codegen = "sha256:" + fingerprint([CODEGEN_DOMAIN, codegen_description, codegen_sources])?
+    mut parts = [f"compiler {compiler}", f"description {described}", f"sources {authored}", f"artifacts {linked}"]
+    if content_description != "" or len(vocabulary) > 0:
+        # Preserve freshness inputs while changing the emitted symbol policy.
+        digest = "sha256:" + fingerprint([digest, codegen])?
+        parts.append(f"symbols {codegen}")
     return Ok(Key(digest=digest, parts=parts, codegen=codegen, compiler=compiler))
 
 

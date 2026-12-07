@@ -18,15 +18,14 @@ impl TypeChecker {
         {
             return;
         }
-        let unknown: Vec<Span> = self
-            .type_info
-            .expressions
+        let expressions = &self.type_info.expressions;
+        let unknown: Vec<Span> = expressions
             .expr_types
             .iter()
             .filter(|(span, ty)| {
                 matches!(ty, ResolvedType::Unknown)
-                    && !self.namespace_name_spans.contains(*span)
-                    && !self.unchecked_vocabulary_spans.contains(*span)
+                    && !expressions.namespace_name_spans.contains(*span)
+                    && !expressions.unchecked_vocabulary_spans.contains(*span)
             })
             .map(|(span, _)| *span)
             .collect();

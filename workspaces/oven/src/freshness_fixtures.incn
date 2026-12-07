@@ -5,7 +5,7 @@ from std.fs import Path
 from std.json import JsonValue
 from files import make_directory, write as write_file
 from observation import load_ledger
-from scratch import wait_past_tick
+from scratch import wait_past_ticks
 from toolchain import NativeCrate, Toolchain, admit_compiler_facts
 from compiler_facts import admit_fact
 from unit import UnitDescription, UnitLoaf
@@ -120,7 +120,8 @@ pub def fixture(scratch: Path) -> Result[Fixture, str]:
         rust_abi=toolchain.rust_abi,
     )
     admit_compiler_facts(toolchain)?
-    wait_past_tick(Path(unit.source))?
+    source = Path(unit.source)
+    wait_past_ticks([source, source.parent()])?
     return Ok(Fixture(unit=unit, toolchain=toolchain, root=root))
 
 

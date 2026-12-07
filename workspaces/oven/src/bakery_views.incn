@@ -19,6 +19,7 @@ const VIEW_ROW: bytes = b"bakvie\x00"
 const FILE_VIEW_ROW: bytes = b"bakfil\x00"
 pub const VIEW_RECORD: str = "fact.crumb"
 pub const LEGACY_VIEW: str = "fact.json"
+pub const FILE_VIEW_SUFFIX: str = ".oven-view"
 # Where each field of a decoded view row sits: Crumb orders a record's fields by identity.
 const VIEW_IDENTITY_FIELD: int = 0
 const VIEW_LAYOUT_FIELD: int = 1
@@ -112,7 +113,7 @@ pub def read_view(directory: Path) -> Result[Option[ViewSelection], str]:
 
 def file_view_path(path: Path) -> Path:
     """Name the private receipt for a single editable payload view."""
-    return Path(f"{path.0}.oven-view")
+    return Path(path.0 + FILE_VIEW_SUFFIX)
 
 
 def file_view_description() -> Description:

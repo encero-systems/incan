@@ -606,7 +606,7 @@ pub def artifact_context(facet: LocalFacet, declared: RustFacet, profile: str) -
     Name compiler outputs by their location-independent selection context, never a source directory hash.
 
     rustc records its extra filename in crate metadata, so it is a real invocation fact rather than mere provenance.
-    The full unit identity controls qualification's symbol disambiguator; iteration keeps this context stable.
+    Qualified builds use a content-derived symbol disambiguator. Iteration keeps this context stable.
     Builds of one procedural macro for two hosts share it: rustc's dual loading finds the host's build by the extra
     filename the target's build recorded.
     """
@@ -617,16 +617,13 @@ pub def artifact_context(facet: LocalFacet, declared: RustFacet, profile: str) -
 
 pub def materialized_arguments(arguments: list[str], key: Key) -> list[str]:
     """
-    Derive rustc's symbol disambiguator from the completed unit identity, its conservative external identity.
+    Pass only the selected code-generation identity to rustc's symbol disambiguator.
 
-    The invocation key contains a generated metadata role rather than its own digest, avoiding a circular hash.
-    A refused reusable identity can retain deterministic code-generation inputs without authorizing publication. Only
-    an opaque key with neither identity receives an ephemeral local disambiguator.
+    The invocation key contains a generated metadata role without the digest that fills it. A refused reusable
+    identity can retain deterministic code-generation inputs without authorizing publication. A key without
+    code-generation inputs receives an ephemeral local disambiguator.
     """
-    mut identity = key.codegen
-    if identity == "":
-        identity = key.digest
-    metadata = unit_metadata(identity)
+    metadata = unit_metadata(key.codegen)
     mut realized: list[str] = []
     mut previous = ""
     for argument in arguments:

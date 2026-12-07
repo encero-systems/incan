@@ -43,8 +43,15 @@ pub(super) fn restore_local(
                 .insert((span, row[2].clone()), positions.canonical(next(&mut values)?)?);
         }
         "binding" if row[2] == "declaration" => restore_binding_declaration(positions, local, span, &mut values)?,
-        "identifier" if row[2] == "kind" => {
+        "identifier" if matches!(row[2].as_str(), "kind" | "namespace") => {
             let kind = read_ident_kind(&mut values)?;
+            if row[2] == "namespace" {
+                use super::super::super::type_info::IdentKind;
+                if !matches!(kind, IdentKind::Module | IdentKind::RustImport) {
+                    return Err(NodeBindingError::Unsupported("namespace identifier kind"));
+                }
+                local.expressions.namespace_name_spans.insert(span);
+            }
             if local.expressions.ident_kinds.insert(span, kind).is_some() {
                 return Err(NodeBindingError::MissingNode);
             }
@@ -97,7 +104,7 @@ pub(super) fn restore_local(
 }
 
 /// Restore one checked type fact of the local at `span`: an expression, binding, parameter or native type, or a
-/// call signature. Facts the local already holds for a binding, native value or native call are refused.
+/// call signature. The vocabulary selector also restores the checked exemption from the final type guard.
 fn restore_type_fact(
     positions: &Positions,
     local: &mut BodyLocal,
@@ -110,12 +117,18 @@ fn restore_type_fact(
             let ty = read_type(values)?;
             let map = match row[2].as_str() {
                 "expr" => &mut local.expressions.expr_types,
+                "vocabulary-expr" => {
+                    local.expressions.unchecked_vocabulary_spans.insert(span);
+                    &mut local.expressions.expr_types
+                }
                 "body-expr" => &mut local.expressions.body_ir_expr_types,
                 "assignment" => &mut local.expressions.assignment_binding_types,
                 "destination" => &mut local.expressions.value_destination_types,
                 _ => return Err(NodeBindingError::MissingNode),
             };
-            map.insert(span, ty);
+            if map.insert(span, ty).is_some() {
+                return Err(NodeBindingError::MissingNode);
+            }
         }
         "binding-type" if row[2] == "body" => {
             let binding = positions.canonical(next(values)?)?;

@@ -18,6 +18,7 @@ from std.hash import sha256
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.path_components import has_unnamed_component
+from pub::incan_platform.resident_processes import remove_resident_scratch
 from pub::incan_platform.toolchain_location import generation_name
 from check_support import io_result, json_result, make_directory, write_stderr
 from native_build import (
@@ -343,7 +344,7 @@ def relink_installed_home(relink: Relink, relinked: InstalledRelink) -> Result[N
     installed = relink.toolchain_home.joinpath("bin/incan")
     refresh_compiler_home(installed.0, relink.toolchain_home, relinked.compiler_home, relink.toolchain_home.0)?
     require_relinked_generation(home, relink.repo, relinked.conductor)?
-    return io_result(candidate.remove_tree())
+    return remove_resident_scratch(candidate.joinpath("bin/incan"), candidate)
 
 
 def build_candidate(building: Relink, relinked: InstalledRelink) -> Result[Path, str]:
@@ -404,7 +405,7 @@ pub def open_candidate(home: Path, oven: Path) -> Result[Path, str]:
     if candidate.is_symlink():
         io_result(candidate.unlink())?
     elif candidate.exists():
-        io_result(candidate.remove_tree())?
+        remove_resident_scratch(oven, candidate)?
     seed_candidate_toolchain(installed_toolchain(home)?, candidate.joinpath(TOOLCHAIN_DIRECTORY))?
     make_directory(candidate.joinpath("bin"))?
     place_tool(oven, candidate.joinpath("bin/incan"))?

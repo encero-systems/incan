@@ -11,9 +11,12 @@ from rust::std::time import Duration
 from std.environ import get_or
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
-from check_support import io_result, make_directory, write
+from check_support import io_result, make_directory, read, write
+from pub::incan_platform.resident_processes import remove_resident_scratch
+from oven_tests import run_all_failures
 from release_residents import ReleaseResidents
 from release_verifier_teardown import finish_installed_verifier
+from verify_installation import Installation, verification_invocations, verification_phase_plans
 
 
 def test_a_compiler_worker_that_outlives_the_owner_stop_is_named() -> Result[None, str]:
@@ -72,14 +75,7 @@ def test_seed_build_residents_retire_before_the_next_phase() -> Result[None, str
     home = io_result(Path(get_or("INCAN_HOME", "")).resolve())?
     oven = home.joinpath("bin/incan")
     bakery = root.joinpath("seed bakery")
-    source = root.joinpath("main.incn")
-    write(source, "def main() -> None:\n    println(\"release source tool\")\n")?
-    mut build = Command.new(oven.0)
-    build.args(["build", source.0, "--profile", "release"])
-    build.env("INCAN_HOME", home.0).env("INCAN_BAKERY", bakery.0).env("OVEN_ENGINE_BINARY", oven.0)
-    report = build.output().map_err((error) => str(error))?
-    if not report.status.success():
-        return Err(RustString.from_utf8_lossy(report.stderr).into_owned())
+    build_with_residents(home, oven, bakery, root.joinpath("main.incn"))?
 
     before = seed_processes(home, bakery)?
     residents = ReleaseResidents(oven=oven, home=home, bakery=bakery.0)
@@ -91,6 +87,136 @@ def test_seed_build_residents_retire_before_the_next_phase() -> Result[None, str
     assert " --internal-engine-settlement " in listing, "the seed build started no settlement"
     assert " --resident " in listing, "the seed build started no compiler worker"
     assert len(after) == 0, f"seed-home residents survived retirement: {after}"
+    return Ok(None)
+
+
+def test_a_step_retires_its_private_bakery_before_removing_it() -> Result[None, str]:
+    """Keep the shared compiler home and Bakery live while the step retires its own engine and settlement."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = io_result(temporary.path().resolve())?
+    home = io_result(Path(get_or("INCAN_HOME", "")).resolve())?
+    oven = home.joinpath("bin/incan")
+    shared = root.joinpath("shared bakery")
+    private = root.joinpath("oven test scratch")
+    make_directory(private)?
+    _ = io_result(temporary.persist())?
+    checked = exercise_private_scratch(oven, home, shared, private)
+    residents = ReleaseResidents(oven=oven, home=home, bakery=shared.0)
+    outcome = residents.finish(checked)
+    remove_resident_scratch(oven, root)?
+    return outcome
+
+
+def test_a_finished_gate_leaves_the_engine_another_gate_uses() -> Result[None, str]:
+    """Keep the original installed engine while a second gate uses it on both sides of the first gate's exit."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = io_result(temporary.path().resolve())?
+    installed_home = Path(get_or("INCAN_HOME", ""))
+    home = root.joinpath("home")
+    oven = home.joinpath("bin/incan")
+    make_directory(oven.parent())?
+    io_result(home.joinpath("toolchains").symlink_to(installed_home.joinpath("toolchains")))?
+    _ = io_result(installed_home.joinpath("bin/incan").copy(oven, true, true))?
+    write(root.joinpath("hold.incn"), HOLD_GATE)?
+    write(root.joinpath("before.incn"), "def main() -> None:\n    println(\"before gate settlement\")\n")?
+    write(root.joinpath("after.incn"), "def main() -> None:\n    println(\"after gate settlement\")\n")?
+    installation = Installation(
+        root=root, home=home, oven=oven, lsp=home.joinpath("bin/incan-lsp"), run=root, jobs=2, timeout_seconds=6,
+    )
+    return finish_installed_verifier(oven.0, exercise_gate_settlement(installation))
+
+
+def exercise_gate_settlement(installation: Installation) -> Result[None, str]:
+    """Run two gate fixtures and admit a third only after the starter's slot has settled."""
+    plans = verification_phase_plans(installation.jobs)[:3]
+    mut gates = verification_invocations(installation, plans)?
+    scripts = ["exec \"$OVEN_ENGINE_BINARY\" run hold.incn", USE_ENGINE, "touch starter-settled"]
+    for index in range(len(scripts)):
+        gates[index].arguments = ["-ec", scripts[index]]
+        gates[index].environment["INCAN_HOME"] = installation.home.0
+        gates[index].environment["INCAN_BAKERY"] = installation.home.joinpath("bakery").0
+        gates[index].environment["OVEN_ENGINE_BINARY"] = installation.oven.0
+    failed = run_all_failures("/bin/sh", gates, installation.jobs, 0, len(gates))?
+    if len(failed) != 0:
+        mut logs: list[str] = []
+        for index in failed:
+            log = gates[index].log
+            logs.append(f"{log.name()}: {read(log)?}")
+        return Err("\n".join(logs))
+    return Ok(None)
+
+
+const HOLD_GATE: str = """
+from rust::std::thread import sleep
+from rust::std::time import Duration
+from std.fs import Path
+
+def main() -> Result[None, str]:
+    Path("starter-ready").write_text("", "utf-8", "strict", None).map_err((error) => error.message())?
+    while not Path("second-reached").exists():
+        sleep(Duration.from_millis(50))
+    # Keep the engine under this gate for a full custody observation interval.
+    sleep(Duration.from_millis(2000))
+    return Ok(None)
+"""
+
+const USE_ENGINE: str = """
+engine_pid() {
+    /bin/ps -Aww -o pid=,command= | awk -v oven="$OVEN_ENGINE_BINARY" '
+        { pid = $1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "") }
+        index($0, oven " --internal-engine ") == 1 { print pid }
+    '
+}
+while [ ! -f starter-ready ]; do sleep 0.05; done
+engine=$(engine_pid)
+if [ -z "$engine" ]; then
+    echo "the first gate did not start an installed engine"
+    exit 1
+fi
+"$OVEN_ENGINE_BINARY" build before.incn
+touch second-reached
+while [ ! -f starter-settled ]; do sleep 0.05; done
+if [ "$(engine_pid)" != "$engine" ]; then
+    echo "the installed engine did not survive its starting gate"
+    exit 1
+fi
+"$OVEN_ENGINE_BINARY" build after.incn
+test "$(engine_pid)" = "$engine"
+"""
+
+
+def exercise_private_scratch(oven: Path, home: Path, shared: Path, private: Path) -> Result[None, str]:
+    """Start product residents in both scopes and independently observe them around the deletion."""
+    store = private.joinpath("nested bakery")
+    build_with_residents(home, oven, shared, private.parent().joinpath("shared.incn"))?
+    build_with_residents(home, oven, store, private.joinpath("main.incn"))?
+    before = seed_processes(home, store)?
+    listing = "\n".join(before)
+    shared_before = seed_processes(home, shared)?
+    remove_resident_scratch(oven, private)?
+    assert not private.exists(), private.0
+    after = seed_processes(home, store)?
+    shared_after = seed_processes(home, shared)?
+    println(f"private and shared compiler residents:\n{listing}\nafter private scratch deletion:\n{"\n".join(after)}")
+    assert " --internal-engine " in listing, "the private build started no engine"
+    assert " --internal-engine-settlement " in listing, "the private build started no settlement"
+    assert " --resident " in listing, "the build started no compiler worker"
+    assert [row for row in after if store.0 in row] == [], f"private Bakery residents survived: {after}"
+    assert len(shared_before) >= 3
+    assert shared_after == shared_before, f"the step stopped shared residents: {shared_after}"
+    return Ok(None)
+
+
+def build_with_residents(home: Path, oven: Path, bakery: Path, source: Path) -> Result[None, str]:
+    """Compile a real release unit using the selected Bakery and the installed compiler home."""
+    write(source, "def main() -> None:\n    println(\"release source tool\")\n")?
+    mut build = Command.new(oven.0)
+    build.args(["build", source.0, "--profile", "release"])
+    build.env("INCAN_HOME", home.0).env("INCAN_BAKERY", bakery.0).env("OVEN_ENGINE_BINARY", oven.0)
+    report = build.output().map_err((error) => str(error))?
+    if not report.status.success():
+        return Err(RustString.from_utf8_lossy(report.stderr).into_owned())
+
     return Ok(None)
 
 

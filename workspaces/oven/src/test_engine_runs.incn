@@ -14,7 +14,8 @@ from engine_messages import Drain, Message
 from engine_protocol_fixtures import await_service, detail, launch_service
 from engine_wire import zero_id
 from engine_state import Identity
-from scratch import scratch_directory
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from std.testing import fixture as test_fixture
 from bakery import find
 from files import read, write
 from pub::incan_platform.error_text import io_result
@@ -326,3 +327,11 @@ def wait_for_program_exit(pid: str) -> Result[None, str]:
             return Ok(None)
         sleep(Duration.from_millis(TICK_MS))
     return Err("the released orphan did not exit")
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

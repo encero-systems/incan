@@ -25,11 +25,14 @@ from engine_client import RequestDelivery
 from home_journal import RESUBMISSION_ENTRIES, HomeJournal
 from engine_replies import send_refusal
 from engine_state import Identity, ServiceState
-from scratch import scratch_directory
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from std.testing import fixture as test_fixture
 from home import owners_dir
 from resident_endpoints import recorded_socket
 from engine_wire import Refusal, RefusalKind, joined, zero_id
-from engine_protocol_fixtures import await_service, detail, json_text_is, release_service_result
+from engine_protocol_fixtures import (
+    await_service, detail, json_text_is, linked_home, owner_stop, release_service_result,
+)
 from store_path_conversion import snapshot
 from json_fields import required_int, required_text
 from error_text import json_result
@@ -391,19 +394,6 @@ pub def test_a_coordinator_ended_under_a_live_settlement_leaves_the_store_whole(
     return Ok(None)
 
 
-pub def linked_home(home: Path) -> Result[Path, str]:
-    """
-    A home of the test's own: each entry links to the installed home's entry of the same name, except `owners`, which
-    is its own, so the engines, compiler workers and resubmission journal of its commands are its own.
-    """
-    installed = Path(get_or("INCAN_HOME", ""))
-    io_result(home.joinpath("owners").mkdir(true, true))?
-    for entry in io_result(installed.iterdir())?:
-        if entry.name() != "owners":
-            io_result(home.joinpath(entry.name()).symlink_to(entry))?
-    return Ok(home)
-
-
 def resubmitted_run(
     binary: str,
     home: Path,
@@ -426,20 +416,6 @@ def resubmitted_run(
     if not outcome.status.success():
         return Err(f"the resubmitted run failed: {str(from_utf8(outcome.stderr).map_err((error) => str(error))?)}")
     return Ok((command_proof(outcome.stdout)?, "\n".join(output.split("\n")[1:])))
-
-
-pub def owner_stop(binary: str, home: Path, store: Path) -> Result[None, str]:
-    """
-    `oven owner stop` for `home` and `store`, through the `oven` beside `binary`: the engines serving `store` stop and
-    the home's compiler workers retire. Naming the store keeps the stop off every other store's engines.
-    """
-    oven = Path(binary).parent().joinpath("oven")
-    mut command = Command.new(oven.0)
-    command.args(["owner", "stop"]).env("INCAN_HOME", home.0).env("INCAN_BAKERY", store.0)
-    outcome = command.output().map_err((error) => str(error))?
-    if not outcome.status.success():
-        return Err(f"oven owner stop failed: {str(from_utf8(outcome.stderr).map_err((error) => str(error))?)}")
-    return Ok(None)
 
 
 def residents_within(home: Path, bound: u64) -> Result[list[str], str]:
@@ -1231,3 +1207,11 @@ def record_resubmissions(path: Path, client: str) -> Result[None, str]:
     for index in range(CONCURRENT_ENTRIES):
         journal.record(Path(f"/{client}"), f"lost {index}")?
     return Ok(None)
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

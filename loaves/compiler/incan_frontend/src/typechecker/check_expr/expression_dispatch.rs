@@ -110,7 +110,7 @@ impl TypeChecker {
                 inclusive: _,
             } => self.check_range_expr(start, end),
             Expr::VocabBlock(block) if block.not_checked => {
-                self.unchecked_vocabulary_spans.insert(expr.span);
+                self.type_info.expressions.unchecked_vocabulary_spans.insert(expr.span);
                 ResolvedType::Unknown
             }
             Expr::VocabBlock(block) => {
@@ -124,7 +124,7 @@ impl TypeChecker {
                 ResolvedType::Unknown
             }
             Expr::Embedded(fragment) => {
-                self.unchecked_vocabulary_spans.insert(expr.span);
+                self.type_info.expressions.unchecked_vocabulary_spans.insert(expr.span);
                 self.check_embedded_fragment_expr(fragment)
             }
         };

@@ -20,7 +20,7 @@ from engine_endpoint import connect_with
 from engine_protocol_fixtures import json_text_is
 from engine_messages import Message, Stop
 from engine_wire import zero_id
-from files import json_text, parse_json, read_bytes, write
+from files import json_text, parse_json, read, read_bytes, write
 from json_fields import required_int, required_items, required_text
 from scratch import scratch_directory
 from store_path_conversion import snapshot
@@ -48,6 +48,64 @@ pub def stop_example_engine(binary: str, store: Path) -> Result[None, str]:
         _ => return Err("lowering example did not stop its engine")
     _ = channel.transport.close()
     return Ok(None)
+
+
+pub def debug_probe_archive(app: Path) -> Result[bytes, str]:
+    """Read the unique native Rust artifact reached by the debug reproducibility fixture."""
+    output = app.joinpath("target/incan/rust/debug")
+    mut archives: list[Path] = []
+    for facet in io_result(output.iterdir())?:
+        if not facet.is_dir() or not facet.name().starts_with("debug_repro_native-"):
+            continue
+        for file in io_result(facet.iterdir())?:
+            if file.name().starts_with("libdebug_repro_native-") and file.name().ends_with(".rlib"):
+                archives.append(file)
+    if len(archives) != 1:
+        return Err("debug reproducibility probe requires one native Rust archive")
+    return read_bytes(archives[0])
+
+
+pub def metadata_native_starts(trace: Path, source: Path, require_source_check: bool) -> Result[list[str], str]:
+    """Name native work for one ordinary metadata command, including one that restores its checked result."""
+    physical = io_result(source.resolve())?
+    mut tools = false
+    mut checked = false
+    mut native: list[str] = []
+    for record in engine_trace_records(trace)?:
+        if json_text_is(record, "operation", "cli_start") and json_text_is(record, "key", "tools"):
+            tools = true
+        if json_text_is(record, "operation", "vocab_runtime"):
+            native.append("vocab_runtime")
+        if rust_facts_extraction(record)?:
+            native.append("rust_facts extraction")
+        if not json_text_is(record, "operation", "invocation") or not json_text_is(record, "kind", "begin"):
+            continue
+        function = required_text(record, "function")?
+        if function.endswith("::checked_modules"):
+            if let Some(fields) = record.get("fields"):
+                checked = checked or json_text_is(fields, "input", physical.0)
+        if (function.endswith("::compile_unit") or "::native_compile" in function or function.endswith("::run_linker")):
+            native.append(function)
+    if not tools or (require_source_check and not checked):
+        return Err(f"metadata trace did not reach the ordinary command and its required source check: {native}")
+    return Ok(native)
+
+
+def rust_facts_extraction(record: JsonValue) -> Result[bool, str]:
+    """Recognize the driver's completion line, which also covers extraction without a facts cache."""
+    if json_text_is(record, "operation", "rust_facts") and json_text_is(record, "kind", "line"):
+        return Ok(required_text(record, "key")?.startswith("rust facts: "))
+    return Ok(false)
+
+
+def engine_trace_records(trace: Path) -> Result[list[JsonValue], str]:
+    """Read the JSON Lines written by the command and its compiler processes into this fixture's trace."""
+    mut records: list[JsonValue] = []
+    for file in io_result(trace.glob("engine-*.jsonl"))?:
+        for line in read(file)?.split("\n"):
+            if line != "":
+                records.append(parse_json(line)?)
+    return Ok(records)
 
 
 pub def command_proof(output: bytes) -> Result[JsonValue, str]:

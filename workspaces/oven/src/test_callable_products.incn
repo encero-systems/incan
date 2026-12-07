@@ -5,13 +5,11 @@ is read for its vocabulary once per generation.
 
 from std.fs import Path
 from std.json import JsonValue
-from rust::std::thread import sleep
-from rust::std::time import Duration
 from callable_products import desugared_by_a_dependency, retain_callable_products
 from files import json_text
 from freshness_fixtures import fixture, write
 from manifest_vocabulary import manifest_vocabulary
-from scratch import scratch_directory
+from scratch import scratch_directory, wait_past_tick
 from trace_adapter import count_work, finish_counting
 from unit import UnitLoaf
 
@@ -62,8 +60,7 @@ pub def test_an_edit_decodes_no_dependency_manifest_the_build_before_decoded() -
     setup = fixture(scratch.path())?
     dependency = Path(setup.unit.loaves[0].dir)
     manifest = dependency.joinpath("dep.incnlib")
-    # A published manifest has settled by the time a build reads it.
-    sleep(Duration.from_secs(3))
+    wait_past_tick(manifest)?
     count_work(dependency.0)
     assert not desugared_by_a_dependency(setup.unit)?
     before = finish_counting()
@@ -75,7 +72,7 @@ pub def test_an_edit_decodes_no_dependency_manifest_the_build_before_decoded() -
     # The Loaf republished with vocabulary: another generation, read once and then answered from that reading.
     identity = "abababababababababababababababababababababababababababababababab"
     write(manifest, f"{{\"vocab\": {{\"metadata_version\": 1, \"unit_identity\": \"{identity}\"}}}}")?
-    sleep(Duration.from_secs(3))
+    wait_past_tick(manifest)?
     count_work(dependency.0)
     assert desugared_by_a_dependency(setup.unit)?
     republished = finish_counting()
@@ -88,7 +85,7 @@ pub def test_an_edit_decodes_no_dependency_manifest_the_build_before_decoded() -
     digest = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
     vocab = f"{{\"metadata_version\": 1, \"checked_source\": {{\"export_digest\": \"{digest}\"}}}}"
     write(manifest, f"{{\"vocab\": {vocab}}}")?
-    sleep(Duration.from_secs(3))
+    wait_past_tick(manifest)?
     count_work(dependency.0)
     observed = manifest_vocabulary(manifest)?
     assert observed.published and observed.desugarer.is_null()

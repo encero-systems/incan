@@ -10,6 +10,7 @@ from std.tempfile import TemporaryDirectory
 from check_support import io_result, json_result, make_directory, read, repository_root, required_int, required_text
 from check_test_support import write
 from pub::incan_platform.probes import process_table
+from pub::incan_platform.resident_processes import remove_resident_scratch
 from release_support import ReleaseTrace
 from oven_tests import (
     CUSTODY_INTERVAL_MS,
@@ -29,7 +30,6 @@ from oven_tests import (
     planned_outcome,
     log_name,
     parse_options,
-    remove_test_scratch,
     remove_worker_projects,
     run_all,
     run_all_failures,
@@ -372,7 +372,8 @@ def test_the_step_removes_its_tests_temporary_files_with_what_they_sealed() -> R
         io_result(path.chmod(true))?
     io_result(runtime.chmod(true))?
     io_result(outside.chmod(true))?
-    remove_test_scratch(directory)?
+    # This fixture has no resident and needs no installed stop client.
+    remove_resident_scratch(Path("/bin/false"), directory)?
     assert not directory.exists()
     # The link was removed, never followed: the directory it named keeps its content and stays sealed.
     assert read(outside.joinpath("kept"))? == "outside the step"

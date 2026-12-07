@@ -19,5 +19,6 @@ import file_limits
 import heap
 import children
 import directory_retention
+import resident_processes
 import error_text
 import toolchain_location

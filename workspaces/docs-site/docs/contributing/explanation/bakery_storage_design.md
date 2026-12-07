@@ -465,6 +465,8 @@ APFS supports clone-style sharing; Linux's reflink operation is conditional on t
 
 Do not hardlink canonical payloads into a path a build tool may mutate. Permissions that the same user can change are not a COW boundary. Executables/dylibs also need their platform loader/signing/relative-library layout preserved; test relocated execution rather than assuming any content-hash filename is runnable. A view is disposable presentation, never compilation authority or a second payload cache.
 
+When Oven publishes an editable payload view, a same-filesystem witness must follow the file's modification and status-change timestamps before the publisher can retain its digest receipt. Oven samples immediately and gives the clock a 16 ms retry budget per file or directory publication. Directory views settle their private copies together before the directory moves into place. If the publisher runs out of time, the next verification reads and hashes the payload. The first verification with a later witness retains the receipt.
+
 ### 7.5 Status: home and project views (BE-01)
 
 What holds today, against the architecture's [BE-01](build_engine_architecture.md#key-decisions):

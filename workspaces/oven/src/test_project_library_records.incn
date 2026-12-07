@@ -6,7 +6,8 @@ from std.fs import Path
 from engine_protocol_fixtures import stop_engine
 from files import make_directory, read_bytes, write
 from home import dependency_artifact_dir
-from scratch import scratch_directory
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from std.testing import fixture as test_fixture
 from pub::incan_platform.error_text import io_result
 
 
@@ -154,3 +155,11 @@ def command(binary: str, project: Path, bakery: Path, action: str) -> Result[tup
         .output()
         .map_err((error) => str(error))?
     return Ok((completed.status.success(), completed.stdout, completed.stderr))
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

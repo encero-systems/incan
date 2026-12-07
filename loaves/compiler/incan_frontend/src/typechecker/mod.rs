@@ -739,12 +739,6 @@ pub struct TypeChecker {
     /// Expression spans where a name that denotes a namespace is read as one: the head and base of a qualified access
     /// and a callee. Anywhere else a namespace name is a value use and is refused.
     pub(in crate::typechecker) namespace_position_spans: Vec<crate::ast::Span>,
-    /// Spans of the namespace names read in a namespace position. Their one fact is the namespace they denote; they
-    /// are not expressions without a type.
-    pub(in crate::typechecker) namespace_name_spans: std::collections::HashSet<crate::ast::Span>,
-    /// Spans of the vocabulary expressions the check does not type: a block left unexpanded because no vocabulary
-    /// runtime or trust is available, and an embedded fragment, which its vocabulary's lowering hook types.
-    pub(in crate::typechecker) unchecked_vocabulary_spans: std::collections::HashSet<crate::ast::Span>,
     /// The target span of the local partial expression being checked, where a generic function may be named as a value
     /// so the partial can instantiate it (RFC 084).
     pub(in crate::typechecker) generic_partial_target_span: Option<crate::ast::Span>,

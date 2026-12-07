@@ -6,8 +6,10 @@ from rust::std::process import Command
 from rust::std::thread import sleep, spawn
 from rust::std::mem import drop
 from rust::std::time import Duration
+from std.encoding.hex import hexlify
 from std.environ import get_or
 from std.fs import Path
+from std.hash import sha256
 from std.json import JsonValue
 from std.fs.locking import FileLock
 from bakery import (
@@ -38,7 +40,8 @@ from files import json_text, make_directory, read, read_bytes, write as write_fi
 from incan_units import compile_executable, obtain_executable
 from home import dependency_artifact_dir
 from lowering_record_fixtures import stop_example_engine
-from scratch import scratch_directory
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory, wait_past_tick
+from std.testing import fixture as test_fixture
 from trace_adapter import count_work, finish_counting
 from toolchain import Toolchain
 from unit import UnitDescription
@@ -201,9 +204,10 @@ pub def test_a_payload_an_earlier_process_verified_is_not_hashed_again() -> Resu
     scratch = scratch_directory()?
     store = scratch.path().joinpath("bakery")
     identity = digest_of("d4")
-    assert bake(store, identity, "verified once")?
-    # A file generation is trusted only once it is older than the settle window.
-    sleep(Duration.from_secs(3))
+    content = "verified once"
+    assert bake(store, identity, content)?
+    payload = payload_path(store, hexlify(sha256.digest(content.encode("utf-8"))))
+    wait_past_tick(payload, capture_age=true)?
     forget_verified()
     count_work(store.0)
     assert found(find(store, identity)?)
@@ -212,7 +216,6 @@ pub def test_a_payload_an_earlier_process_verified_is_not_hashed_again() -> Resu
     count_work(store.0)
     assert found(find(store, identity)?)
     assert finish_counting().hashes == 0, "a later process hashed a payload whose file generation was verified"
-    payload = stored_payload(store, identity, "payload")?
     damage(payload, "damaged once!")?
     forget_verified()
     count_work(store.0)
@@ -337,6 +340,13 @@ pub def test_view_replaces_a_different_payload_with_the_same_size_and_timestamp(
     assert read(destination)? == "one"
     view(store, second, "payload", destination)?
     assert read(destination)? == "two"
+    directory = scratch.path().joinpath("unit-view")
+    assert view_directory(store, second, directory)?
+    count_work(directory.0)
+    replaced = view_directory(store, second, directory)?
+    work = finish_counting()
+    assert not replaced
+    assert work.hashes == 0, "an unchanged directory view hashed a published member"
     return Ok(None)
 
 
@@ -882,3 +892,11 @@ def prove_superseded_payloads_are_collected(store: Path, root: Path) -> Result[N
         f"payload collection: 20 superseded generations, {payloads} payloads and {payload_bytes} payload bytes reclaimed, {bytes} total immutable bytes before release, live old payload retained",
     )
     return Ok(None)
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

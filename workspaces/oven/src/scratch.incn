@@ -6,31 +6,100 @@ from rust::std::time import Duration
 from std.environ import get_or
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
-from observation import ObservationClock, file_metadata
+from pub::incan_platform.resident_processes import remove_resident_scratch
+from observation import FileMetadata, ObservationClock, file_metadata
 
 # A test step's own directory for its tests' scratch, which it removes when they have exited.
 const STEP_SCRATCH: str = "OVEN_TEST_SCRATCH"
 
 
+model ResidentScratch:
+    """The scratch a single test's fixture owns until teardown."""
+
+    directory: str = ""
+
+    def select(mut self, directory: str) -> None:
+        """Set the allocation root for the scope of the test."""
+        self.directory = directory
+
+
+static RESIDENT_SCRATCH: ResidentScratch = ResidentScratch()
+
+
 pub def scratch_directory() -> Result[TemporaryDirectory, str]:
     """
-    A fresh temporary directory, removed when the returned value goes out of scope.
+    A fresh temporary directory. When the test has a resident-owning fixture, the fixture keeps and removes the tree.
+    Otherwise the returned value owns its deletion.
 
     It is made under the directory `OVEN_TEST_SCRATCH` names, where a test step collects its tests' scratch, else under
     the temporary root. The root is resolved, so every path built on it has the one spelling Oven records, also where
     it is reached through a link, as macOS's `/var` is through `/private/var`.
     """
+    if RESIDENT_SCRATCH.directory != "":
+        directory = temporary_scratch(Path(RESIDENT_SCRATCH.directory))?
+        _ = directory.persist().map_err((error) => error.message())?
+        return Ok(directory)
+    return temporary_scratch(Path(get_or(STEP_SCRATCH, str(temp_dir().display()))))
+
+
+pub def open_resident_scratch() -> None:
+    """Keep the fixture's allocations until teardown without changing the environment its build children inherit."""
+    assert RESIDENT_SCRATCH.directory == "", "a test already owns this scratch scope"
     root = Path(get_or(STEP_SCRATCH, str(temp_dir().display())))
+    match temporary_scratch(root):
+        Ok(directory) =>
+            match directory.persist():
+                Ok(path) => RESIDENT_SCRATCH.select(path.0)
+                Err(error) => assert false, error.message()
+        Err(message) => assert false, message
+
+
+pub def close_resident_scratch() -> None:
+    """Retire the residents of the test's private directory, then delete it."""
+    if RESIDENT_SCRATCH.directory == "":
+        return
+    directory = Path(RESIDENT_SCRATCH.directory)
+    RESIDENT_SCRATCH.select("")
+    launcher = Path(get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan"))
+    if let Err(message) = remove_resident_scratch(launcher, directory):
+        assert false, message
+
+
+def temporary_scratch(root: Path) -> Result[TemporaryDirectory, str]:
+    """Make scratch with a canonical parent so its paths match the paths an engine records."""
     resolved = root.resolve().map_err((error) => f"cannot resolve the scratch root {root.0}: {error.message()}")?
     return TemporaryDirectory.try_new_with(".tmp", "", Some(resolved)).map_err((error) => f"cannot {error.message()}")
 
 
-pub def wait_past_tick(path: Path) -> Result[None, str]:
-    """Wait for a real clock witness before a contract starts measuring the unchanged fast path."""
-    if let Some(info) = file_metadata(path)?:
-        for attempt in range(100):
-            mut clock = ObservationClock()
-            if clock.proves(path, info):
-                return Ok(None)
-            sleep(Duration.from_millis(20))
-    return Err(f"the scratch filesystem did not provide a later stamp for {path.0}")
+pub def wait_past_tick(path: Path, capture_age: bool = false) -> Result[None, str]:
+    """Wait for a witness for one fixture. Bakery payload verification also requires its capture age."""
+    return wait_past_ticks([path], capture_age)
+
+
+pub def wait_past_ticks(paths: list[Path], capture_age: bool = false) -> Result[None, str]:
+    """
+    Establish the timestamp precondition for an unchanged pass.
+
+    1. Read the fixture stamps, including any directories whose membership will be retained.
+    2. Wait until one observation clock proves all of them and any required capture age has elapsed.
+    """
+    # 1. Fixture writers have finished before sampling starts.
+    mut stamps: list[tuple[Path, FileMetadata]] = []
+    for path in paths:
+        match file_metadata(path)?:
+            Some(info) => stamps.append((path, info))
+            None => return Err(f"cannot settle missing test fixture {path.0}")
+
+    # 2. Sample again only while some stamp lacks proof.
+    mut unsettled = ""
+    for _attempt in range(150):
+        mut clock = ObservationClock()
+        unsettled = ""
+        for path, info in stamps:
+            if not clock.proves(path, info) or (capture_age and not info.settled_for_capture(0)):
+                unsettled = path.0
+                break
+        if unsettled == "":
+            return Ok(None)
+        sleep(Duration.from_millis(20))
+    return Err(f"the scratch filesystem did not settle the test fixture {unsettled}")

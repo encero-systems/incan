@@ -3,6 +3,7 @@
 from pub::incan_platform.store import sync_durable
 from pub::incan_platform.trace import Operation
 from archive_decompression import plain_archive
+from bakery_views import FILE_VIEW_SUFFIX
 from rust::std::env::consts import OS
 from rust::std::fs import create_dir, remove_dir_all, rename
 from rust::std::mem import drop
@@ -792,7 +793,9 @@ def is_native_library(name: str) -> bool:
 
 
 def link_file(source: Path, destination: Path) -> Result[None, str]:
-    """Deduplicate equal named artifacts and use staging links that tar dereferences without retaining builder paths."""
+    """Stage portable artifacts, leaving local view receipts with the filesystem generations they describe."""
+    if source.name().endswith(FILE_VIEW_SUFFIX):
+        return Ok(None)
     if source.name().endswith(".oven-unit"):
         return stage_publication(source, destination)
     absolute = source

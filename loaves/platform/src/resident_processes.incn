@@ -1,0 +1,190 @@
+"""Observe Oven's resident processes and stop them through the product's owner command."""
+
+from rust::std::os::unix::process import CommandExt
+from rust::std::process import Command, Stdio
+from rust::std::string import String as RustString
+from rust::std::thread import sleep
+from rust::std::time import Duration, Instant
+from std.fs import Path
+from directory_retention import remove_retained_tree
+from error_text import io_result
+
+pub const ENGINE_ROLE: str = " --internal-engine "
+pub const SETTLEMENT_ROLE: str = " --internal-engine-settlement "
+pub const SNAPSHOT_WORKER_DIRECTORY: str = "engine/console"
+const COMPILER_ROLE: str = " --resident "
+const ENGINE_IDENTITY_WORDS: int = 5
+const SETTLEMENT_IDENTITY_WORDS: int = 3
+# The product waits up to 600 seconds for an engine after it answers Stop. Bound a silent handshake too.
+const STOP_SECONDS: int = 610
+# With their listening sockets withdrawn, compiler workers have ten seconds to exit.
+const POLL_LIMIT: int = 100
+
+
+pub model ResidentProcess:
+    """One live process and its full command, as reported by the host."""
+
+    pub pid: str
+    pub command: str
+
+
+def retire_scratch(oven: Path, directory: Path) -> Result[None, str]:
+    """
+    1. Find residents whose Bakery or compiler home is in this private directory.
+    2. Stop those Bakeries and compiler homes, then require their processes to have left.
+    """
+    # 1. A Bakery can use a compiler home shared with other steps. Each stop only gets a home in this directory.
+    if not directory.is_dir():
+        return Err(f"resident scratch directory is missing: {directory.0}")
+    root = io_result(directory.resolve())?
+    before = scratch_residents(root)?
+    if len(before) == 0:
+        return Ok(None)
+    mut stores: set[str] = set()
+    mut homes: set[str] = set()
+    for process in before:
+        if let Some(store) = resident_bakery(process.command):
+            stores.add(store)
+        if let Some(home) = worker_home(process.command):
+            homes.add(home)
+
+    # 2. The root is a private home for the Bakery-only stop, and a private Bakery for the compiler-only stop.
+    mut failures: list[str] = []
+    for store in sorted([store for store in stores]):
+        if not Path(store).is_dir():
+            failures.append(f"live residents name missing Bakery {store}")
+            continue
+        if let Err(message) = stop_at_recorded_path(oven, root, store, Path(store)):
+            failures.append(message)
+    for home in sorted([home for home in homes if home != root.0 or len(stores) == 0]):
+        if let Err(message) = stop_at_recorded_path(oven, Path(home), root.0, Path(home)):
+            failures.append(message)
+    mut left = scratch_residents(root)?
+    for _attempt in range(POLL_LIMIT):
+        if len(left) == 0:
+            break
+        sleep(Duration.from_millis(100))
+        left = scratch_residents(root)?
+    for process in left:
+        failures.append(f"PID {process.pid} {process.command}")
+    if len(failures) != 0:
+        return Err(f"cannot retire residents of {root.0}: {"; ".join(failures)}")
+    return Ok(None)
+
+
+pub def remove_resident_scratch(oven: Path, directory: Path) -> Result[None, str]:
+    """Remove a private tree only after its residents have left; thaw any files its owner sealed."""
+    retire_scratch(oven, directory)?
+    return remove_retained_tree(directory.0).map_err((error) => f"cannot remove {directory.0}: {error}")
+
+
+def scratch_residents(directory: Path) -> Result[list[ResidentProcess], str]:
+    """Find live processes serving a place at or below the canonical scratch root."""
+    return Ok([process for process in process_rows()? if resident_within(process.command, directory.0)])
+
+
+def stop_at_recorded_path(oven: Path, home: Path, bakery: str, owned: Path) -> Result[None, str]:
+    """Keep the stop inside scratch if an owned path has been replaced with a symbolic link."""
+    physical = io_result(owned.resolve())?
+    if physical.0 != owned.0:
+        return Err(f"resident path changed from {owned.0} to {physical.0}")
+    return stop(oven, home, bakery)
+
+
+pub def resident_within(command: str, root: str) -> bool:
+    """Recognize only resident roles, using the Bakery or compiler home argument as the ownership boundary."""
+    selected = match resident_bakery(command):
+        Some(store) => Some(store)
+        None => worker_home(command)
+    match selected:
+        Some(path) => return path == root or path.startswith(root + "/")
+        None => return false
+
+
+pub def stop(oven: Path, home: Path, bakery: str) -> Result[None, str]:
+    """Use Oven's stop protocol for this Bakery and home, with the phase's ordinary configuration selection."""
+    mut command = Command.new(oven.0)
+    command.arg0("oven").args(["owner", "stop"])
+    command.env("INCAN_HOME", home.0).env("INCAN_BAKERY", bakery)
+    command.stdin(Stdio.null()).stdout(Stdio.null()).stderr(Stdio.piped())
+    mut child = command.spawn().map_err((error) => f"cannot run {oven.0} owner stop: {error}")?
+    started = Instant.now()
+    while child.try_wait().map_err((error) => f"cannot wait for {oven.0} owner stop: {error}")? is None:
+        if int(started.elapsed().as_secs()) >= STOP_SECONDS:
+            # Only the foreground stop client is canceled. The process census reports the surviving residents.
+            _ = child.kill()
+            _ = child.wait()
+            return Err(f"{oven.0} owner stop did not finish in {STOP_SECONDS}s for Bakery {bakery}, home {home.0}")
+        sleep(Duration.from_millis(100))
+    stopped = child.wait_with_output().map_err((error) => f"cannot read {oven.0} owner stop: {error}")?
+    if not stopped.status.success():
+        errors = RustString.from_utf8_lossy(stopped.stderr).into_owned().strip()
+        return Err(f"{oven.0} owner stop exited {stopped.status} for Bakery {bakery}, home {home.0}: {errors}")
+    return Ok(None)
+
+
+pub def resident_bakery(command: str) -> Option[str]:
+    """Find the Bakery of an engine, settlement, or compiler worker serving its snapshot authorities."""
+    if let Some(store) = engine_store(command):
+        return Some(store)
+    return snapshot_worker_bakery(command)
+
+
+pub def engine_store(command: str) -> Option[str]:
+    """Read the Bakery from either resident role, preserving spaces in its path."""
+    for role, identity in [(ENGINE_ROLE, ENGINE_IDENTITY_WORDS), (SETTLEMENT_ROLE, SETTLEMENT_IDENTITY_WORDS)]:
+        fields = command.split(role)
+        if len(fields) == 2:
+            words = fields[1].split(" ")
+            if len(words) > identity:
+                return Some(" ".join(words[:len(words) - identity]))
+    return None
+
+
+pub def snapshot_worker_bakery(command: str) -> Option[str]:
+    """Read the Bakery from the compiler worker's console directory and cross-check its snapshot authority."""
+    if let Some(arguments) = worker_arguments(command):
+        console = "/" + SNAPSHOT_WORKER_DIRECTORY
+        fields = arguments.split(console + " ")
+        if len(fields) == 2 and fields[1].startswith(fields[0] + console + "/snapshot-authorities/"):
+            return Some(fields[0])
+    return None
+
+
+pub def worker_home(command: str) -> Option[str]:
+    """Read the compiler home's owners directory after the readiness socket and before the optional authority."""
+    if let Some(arguments) = worker_arguments(command):
+        owners = arguments.split("/owners /")
+        if len(owners) > 1:
+            return Some(owners[0])
+        if arguments.endswith("/owners"):
+            return Some(arguments[:-len("/owners")])
+    return None
+
+
+def worker_arguments(command: str) -> Option[str]:
+    """Read the worker directory and optional snapshot authority following the readiness socket."""
+    role = command.split(COMPILER_ROLE)
+    if len(role) != 2:
+        return None
+    ready = role[1].split(".ready ")
+    if len(ready) > 1 and ready[1].startswith("/"):
+        return Some(".ready ".join(ready[1:]))
+    return None
+
+
+pub def process_rows() -> Result[list[ResidentProcess], str]:
+    """Read live process commands in one sample, omitting zombies that already released their resources."""
+    mut command = Command.new("/bin/ps")
+    command.args(["-Aww", "-o", "pid=,stat=,command="]).env("LC_ALL", "C").stdin(Stdio.null())
+    report = command.output().map_err((error) => f"cannot observe resident processes: {error}")?
+    if not report.status.success():
+        return Err("/bin/ps could not observe resident processes")
+    mut rows: list[ResidentProcess] = []
+    for line in RustString.from_utf8_lossy(report.stdout).into_owned().split("\n"):
+        row = line.strip()
+        header = [field for field in row.split(" ") if field != ""]
+        if len(header) >= 3 and not header[1].startswith("Z"):
+            tail = row[len(header[0]):].strip()
+            rows.append(ResidentProcess(pid=header[0], command=tail[len(header[1]):].strip()))
+    return Ok(rows)

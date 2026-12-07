@@ -17,7 +17,8 @@ from vocabulary import published_workers, stage_vocabulary
 from native_closure_input import NativeClosureInput, native_bindings
 from rust_units import closure_search
 from standalone_rust import published_bindings
-from scratch import scratch_directory
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from std.testing import fixture as test_fixture
 from rust_target import decoded
 from trace_adapter import count_work, finish_counting
 from toolchain import (
@@ -1240,3 +1241,11 @@ def check_unit_admission(scratch: Path) -> Result[None, str]:
         Err(reason) => assert reason == "producer refused"
         Ok(_) => return Err("a relocated refused unit acquired a usable identity")
     return Ok(None)
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

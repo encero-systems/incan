@@ -202,7 +202,7 @@ impl TypeChecker {
                 self.type_info.expressions.ident_kinds.insert(span, kind);
                 return ResolvedType::Unknown;
             }
-            self.namespace_name_spans.insert(span);
+            self.type_info.expressions.namespace_name_spans.insert(span);
             return self.finish_identifier_read(span, kind, ty, source_target);
         }
         let (kind, ty) = match &sym.kind {

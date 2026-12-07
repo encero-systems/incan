@@ -42,7 +42,6 @@ from target_link import dual_macro_builds, shipped_host_units, with_shipped_exte
 from sysroot_access import declared_libraries, runtime_sysroot
 from toolchain import NativeCrate, Toolchain, load_toolchain, rust_compiler
 from standalone_rust import bind_published, standalone_crates
-from registry_metadata import bound_entries
 from unit import UnitDescription, UnitLoaf, describe
 from observation import trace
 from intake import ManifestReader

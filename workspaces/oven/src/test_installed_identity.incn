@@ -15,7 +15,8 @@ from freshness_fixtures import compiler_fingerprint, fixture, unit_key, write
 from observation import file_digest, observe
 from frozen_inputs import Document, admit_observations, clear, select
 from lowering_record_fixtures import stop_example_engine
-from scratch import scratch_directory
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from std.testing import fixture as test_fixture
 from unit_freshness import artifact_identity, fingerprint
 from unit_publication import (
     LOAF_FACTS_SCHEMA,
@@ -201,6 +202,14 @@ def write_portable_producer(path: Path, identity: str, digest: str) -> Result[No
         "observation": JsonValue.string(""),
     })
     return write(record_path(path), json_text(record)?)
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Keep each case's scratch available for retirement after the test returns or fails."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()
 
 
 pub def test_a_home_whose_toolchains_directory_is_a_link_runs_a_program() -> Result[None, str]:

@@ -8,6 +8,7 @@ from registry_units import ReusedRegistryUnit
 from rust_build import BuiltUnit
 from target_link import shipped_host_units
 from toolchain_types import NativeCrate
+from unit_publication import publication
 
 
 pub model CompiledRustFacet:
@@ -123,6 +124,12 @@ def linked_installed_edge(
 ) -> Result[InstalledClosureEdge, str]:
     """Export the old registry entry actually named on the invocation, never the transport row's native Unit field."""
     if let Some(boundary) = installed:
-        if actual.path == boundary.artifact.0 and actual.identity in ["", boundary.pin.entry]:
-            return Ok(InstalledClosureEdge(alias=actual.name, entry=boundary.pin.entry))
+        entry, payload = publication(Path(actual.path))?
+        pin = boundary.pin
+        if entry != pin.entry or payload != pin.payload_sha256 or actual.identity not in ["", entry]:
+            return Err(
+                f"{parent.0}: compiler binding `{actual.name}` names {entry} with payload {payload}, "
+                + f"expected {pin.entry} with payload {pin.payload_sha256}",
+            )
+        return Ok(InstalledClosureEdge(alias=actual.name, entry=entry))
     return Err(f"{parent.0}: the compiler selected unknown native dependency `{actual.name}` at {actual.path}")

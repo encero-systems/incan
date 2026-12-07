@@ -14,7 +14,8 @@ from std.fs import Path
 from bakery import claim, fact_file, find, lookup, seal, staging
 from files import make_directory, write
 from lowering_record_fixtures import stop_example_engine
-from scratch import scratch_directory
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from std.testing import fixture as test_fixture
 from pub::incan_platform.error_text import io_result
 
 
@@ -154,3 +155,11 @@ def run(program: Path, store: Path, command: str) -> Result[str, str]:
 def binary() -> str:
     """The engine under test, or the installed one."""
     return get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()
