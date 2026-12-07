@@ -17,11 +17,15 @@ pub def project_declaration_slot(origin: str, module: str, name: str, identity: 
     prefix = len(identity) - len(marker) - 64
     if prefix >= 0 and identity[prefix:prefix + len(marker)] == marker:
         context = "checked-signature:" + identity[:prefix]
+    # Preserve the library-root slot spelling while source projections use exact checked module names.
+    mut address = module
+    if module in [".", "main"]:
+        address = "lib"
     return RecordKey(
         family="declaration-slot",
         identity_profile=IDENTITY_PROFILE,
         origin=origin,
-        identity=module,
+        identity=address,
         facet=name,
         context=context,
     )

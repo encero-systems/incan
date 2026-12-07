@@ -36,6 +36,9 @@ impl GraphBodyOutput {
         if modules.len() != body_ir.len() {
             return Err("graph Body IR output is not aligned with authored modules".into());
         }
+        if self.project_source_modules.is_some() && !self.has_project_source_reads() {
+            self.project_source_modules = None;
+        }
         let lowering: LoweringWitnesses<'_> = lowering_inputs
             .iter()
             .map(|(owner, witness)| (owner, witness))
@@ -53,6 +56,12 @@ impl GraphBodyOutput {
                 continue;
             };
             let module_path = module_path.to_string_lossy().into_owned();
+            if let Some(sources) = &mut self.project_source_modules {
+                let identity = super::dependency_module(&module.path_segments, true);
+                if sources.insert(identity.clone(), module_path.clone()).is_some() {
+                    return Err(format!("multiple project sources for checked module {identity}"));
+                }
+            }
             let scopes = (self.typed_executable
                 && (namespaces.contains_key(&module_path) || owners.contains_key(&module_path)))
             .then(|| {
@@ -92,6 +101,18 @@ impl GraphBodyOutput {
             ));
         }
         Ok(())
+    }
+
+    /// Only fresh declaration and method reads need a project source inventory. A restored method already holds it.
+    fn has_project_source_reads(&self) -> bool {
+        self.method_reads.iter().flatten().any(|row| row.len() > 1)
+            || self
+                .values
+                .iter()
+                .map(|value| &value.dependency_reads)
+                .chain(self.fallbacks.iter().map(|fallback| &fallback.dependency_reads))
+                .flatten()
+                .any(|read| read.package.is_none())
     }
 }
 

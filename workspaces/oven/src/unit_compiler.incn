@@ -40,6 +40,7 @@ from darwin_executable import normalize_release_executable
 from bakery import bakery
 from compiler_refusals import PreparedWarnings, check_for_warnings, compile_or_replay, replay_checked_warnings
 from compiler_worker import compile_resident, served_resident
+from compiler_body_rows import PROJECT_SOURCE_MODULES_MARKER
 from engine_lowering_evidence import EvaluatedLoweringRefusal, PlanRefusalReport
 from files import discard_file, json_text, open_stream, read, read_bytes
 from observation import trace, trace_boundary
@@ -462,12 +463,13 @@ pub def graph_body_output_path(unit: UnitDescription, key: Key, typed: bool, exe
     """Name the invocation sidecar written beside this exact described unit without publishing another descriptor."""
     directory = Path(unit.project_root).joinpath("target").joinpath("incan").joinpath("units")
     description = descriptor_path(directory, described_by(key), typed)
+    prefix = description.0 + PROJECT_SOURCE_MODULES_MARKER
     if typed:
-        mut prefix = ""
+        mut executable_marker = ""
         if executable_crumb:
-            prefix = executable_graph_output_marker()
-        return Path(description.0 + prefix + ".published" + scope_output_suffix())
-    return Path(f"{description.0}.graph-body-output")
+            executable_marker = executable_graph_output_marker()
+        return Path(prefix + executable_marker + ".published" + scope_output_suffix())
+    return Path(prefix + ".graph-body-output")
 
 
 pub def checker_record_counts(output: Path, issued_unit: Option[Path] = None) -> Result[CheckerRecordCounts, str]:

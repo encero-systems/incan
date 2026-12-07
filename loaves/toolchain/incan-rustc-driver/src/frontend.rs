@@ -588,7 +588,8 @@ pub(crate) fn check_ranked_reader(arguments: &[String]) -> Result<(), Box<dyn st
         std::fs::write(Path::new(output).join("unavailable"), b"missing-settled-peer")?;
         return Ok(());
     }
-    let records = graph_body_output::encoded_body_value(&owner.facet, &fields).map_err(|refusal| refusal.reason)?;
+    let records =
+        graph_body_output::encoded_body_value(&owner.facet, &fields, false).map_err(|refusal| refusal.reason)?;
     let output = Path::new(output);
     std::fs::write(output.join("declaration.crumb"), &records.declaration)?;
     std::fs::write(output.join("local.crumb"), &records.local)?;

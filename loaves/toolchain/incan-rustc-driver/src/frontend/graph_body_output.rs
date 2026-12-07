@@ -25,6 +25,9 @@ use sha2::{Digest, Sha256};
 mod attach;
 mod generic_members;
 
+const PROJECT_SOURCE_MODULES_MARKER: &str = ".project-source-modules-v1";
+const PROJECT_SOURCE_MODULES_FILE: &str = "project-source-modules-v1.json";
+
 /// Recognize the same published executable format the request's input marker must select.
 pub(super) fn typed_executable_output(path: &Path) -> bool {
     let marker = format!(
@@ -144,6 +147,7 @@ pub(super) struct GraphBodyOutput {
     report_scopes: bool,
     library_owner_census: bool,
     import_closures: Option<BTreeMap<String, Vec<String>>>,
+    project_source_modules: Option<BTreeMap<String, String>>,
     project_root: PathBuf,
     values: Vec<PendingBodyValue>,
     namespaces: Vec<PendingNamespaceValue>,
@@ -214,8 +218,15 @@ impl GraphBodyOutput {
             name.as_encoded_bytes()
                 .ends_with(internal_models::coordinate_output_suffix().as_bytes())
         });
+        let project_source_modules = path
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .and_then(|name| name.to_str())
+            .filter(|name| name.contains(PROJECT_SOURCE_MODULES_MARKER))
+            .map(|_| BTreeMap::new());
         Ok(Self {
             import_closures,
+            project_source_modules,
             method_reads,
             namespace_proofs,
             published_namespaces,
@@ -390,6 +401,7 @@ impl GraphBodyOutput {
         checker: &TypeChecker,
         module_path: &str,
     ) -> Result<(), String> {
+        let exact_project_modules = self.project_source_modules.is_some();
         let mut scopes = if self.report_scopes {
             incan_frontend::checker_records::closed_scalar_scopes(&module.ast, checker)
         } else {
@@ -409,7 +421,7 @@ impl GraphBodyOutput {
                         || self.method_reads.is_some()
                             && (restored || fields.method_lookups.as_ref().is_some_and(|rows| !rows.is_empty()));
                     let record = if witnessed {
-                        encoded_body_value(module_path, &fields)
+                        encoded_body_value(module_path, &fields, exact_project_modules)
                     } else {
                         Err(BodyValueRefusal {
                             reason: "source method lookup has no complete candidate membership evidence".into(),
@@ -426,7 +438,7 @@ impl GraphBodyOutput {
                             for lookup in lookups {
                                 let mut cells = vec![
                                     fields.identity.clone(),
-                                    dependency_module(&lookup.module),
+                                    dependency_module(&lookup.module, exact_project_modules),
                                     lookup.receiver.clone(),
                                     lookup.method.clone(),
                                 ];
@@ -475,7 +487,10 @@ impl GraphBodyOutput {
                             identity: fallback_identity(Some(fields.identity)),
                             reason: refusal.reason,
                             artifact_refusals: refusal.artifact_refusals,
-                            dependency_reads: compiled_dependency_reads(&fields.dependency_reads),
+                            dependency_reads: compiled_dependency_reads(
+                                &fields.dependency_reads,
+                                exact_project_modules,
+                            ),
                         }),
                     }
                 }
@@ -486,7 +501,7 @@ impl GraphBodyOutput {
                         identity: fallback_identity(fallback.identity),
                         reason: fallback.reason,
                         artifact_refusals: fallback.artifact_refusals,
-                        dependency_reads: compiled_dependency_reads(&fallback.dependency_reads),
+                        dependency_reads: compiled_dependency_reads(&fallback.dependency_reads, exact_project_modules),
                     });
                 }
             }
@@ -745,7 +760,14 @@ impl GraphBodyOutput {
                 internal_models::encode_method_lookups(&rows)
             })
             .transpose()?;
-        publish_rows(&path, rows, import_order, methods, self.scope_values)?;
+        publish_rows(
+            &path,
+            rows,
+            import_order,
+            methods,
+            self.scope_values,
+            self.project_source_modules,
+        )?;
         publish(&checker_report_path(&path), vec![report])
     }
 }
@@ -836,6 +858,7 @@ pub(super) fn uses_method_dispatch(fields: &incan_frontend::checker_records::Che
 pub(super) fn encoded_body_value(
     module: &str,
     fields: &incan_frontend::checker_records::CheckedOwnerRecordFields,
+    exact_project_modules: bool,
 ) -> Result<PendingBodyValue, BodyValueRefusal> {
     let declaration = internal_models::from_native_fields(&fields.declaration)
         .and_then(|record| internal_models::encode_record(&record))
@@ -846,7 +869,7 @@ pub(super) fn encoded_body_value(
     let final_value = internal_models::from_native_final_fields(&fields.final_value)
         .and_then(|record| internal_models::encode_record(&record))
         .map_err(|error| record_refusal("final", &fields.final_value, error))?;
-    let dependency_reads = compiled_dependency_reads(&fields.dependency_reads);
+    let dependency_reads = compiled_dependency_reads(&fields.dependency_reads, exact_project_modules);
     Ok(PendingBodyValue {
         module: module.to_owned(),
         name: fields.name.clone(),
@@ -868,12 +891,13 @@ pub(super) fn encoded_body_value(
 /// The checked dependency reads of one owner in the compiled-output spelling, in canonical order.
 fn compiled_dependency_reads(
     reads: &[incan_frontend::checker_records::CheckedOwnerDependencyRead],
+    exact_project_modules: bool,
 ) -> Vec<internal_models::CompiledBodyDependencyRead> {
     let mut dependency_reads = reads
         .iter()
         .map(|read| internal_models::CompiledBodyDependencyRead {
             package: read.package.clone(),
-            module: dependency_module(&read.module_path),
+            module: dependency_module(&read.module_path, exact_project_modules && read.package.is_none()),
             name: read.declaration_name.clone(),
             identity: read.declaration_identity.clone(),
             reference_subject: read.reference_subject.clone(),
@@ -960,11 +984,12 @@ fn record_refusal(stage: &str, rows: &[Vec<String>], error: internal_models::Cod
     }
 }
 
-/// Render the compiler's canonical package module path in the logical source-key spelling shared with Oven.
-fn dependency_module(module_path: &[String]) -> String {
+/// Render a checked module address. Package reads and older outputs use the historical library-root spelling.
+fn dependency_module(module_path: &[String], exact_project_modules: bool) -> String {
     match module_path {
+        [] if exact_project_modules => ".".to_owned(),
         [] => "lib".to_owned(),
-        [root] if root == "main" => "lib".to_owned(),
+        [root] if !exact_project_modules && root == "main" => "lib".to_owned(),
         _ => module_path.join("/"),
     }
 }
@@ -1008,6 +1033,7 @@ fn publish_rows(
     import_order: Option<Vec<u8>>,
     methods: Option<Vec<u8>>,
     scopes: BTreeMap<String, Vec<u8>>,
+    project_source_modules: Option<BTreeMap<String, String>>,
 ) -> Result<(), String> {
     let parent = path.parent().ok_or("compiled graph output has no parent directory")?;
     std::fs::create_dir_all(parent)
@@ -1015,6 +1041,11 @@ fn publish_rows(
     let temporary = path.with_extension(format!("pending-{}", std::process::id()));
     std::fs::create_dir(&temporary)
         .map_err(|error| format!("cannot create compiled graph output {}: {error}", temporary.display()))?;
+    if let Some(modules) = project_source_modules {
+        let page = temporary.join(PROJECT_SOURCE_MODULES_FILE);
+        let encoded = serde_json::to_vec(&modules).map_err(|error| error.to_string())?;
+        std::fs::write(&page, encoded).map_err(|error| format!("cannot write {}: {error}", page.display()))?;
+    }
     if let Some(bytes) = import_order {
         let page = temporary.join("import-closures.crumb");
         std::fs::write(&page, bytes)

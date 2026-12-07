@@ -52,6 +52,7 @@ pub def add_fresh_lowering_witnesses(
     fresh: list[CompiledBodyValue],
     unit: UnitDescription,
     origin: str,
+    project_sources: Borrowed[Dict[str, str]],
     orders: Borrowed[LoweringOrders],
     scopes: Borrowed[ExecutableScopeInputs],
     provider_shapes: Borrowed[ProviderCallShapeSelection],
@@ -75,7 +76,7 @@ pub def add_fresh_lowering_witnesses(
             match dependency_span_key(projections, dependency, editable_packages)?:
                 Some(key) => signatures.append(key)
                 None => pass
-            match dependency_signature_key(projections, unit, origin, dependency, editable_packages)?:
+            match dependency_signature_key(projections, project_sources, dependency)?:
                 Some(key) =>
                     signatures.append(key)
                     signatures.append(signature_scope_key(key))
