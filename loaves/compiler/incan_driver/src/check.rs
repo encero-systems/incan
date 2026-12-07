@@ -342,26 +342,20 @@ fn check_report_observed(
     Ok(report)
 }
 
-/// Evaluate one ranked reader with the unit's real imported interfaces, Rust facts and source-level checker.
-/// The caller receives fresh local and final products only if every other top-level owner restored its prior work.
+/// Evaluate one ranked callable with the unit's live declarations and the settled summaries in its read envelope.
 pub fn ranked_reader(
     unit: &UnitDescription,
     rust: &RustFactsSetup,
     records: GraphBodyRecords,
     module: &str,
     identity: &str,
-) -> CliResult<Option<incan_frontend::checker_records::CheckedOwnerRecordFields>> {
-    use incan_frontend::checker_records::{CheckedOwnerRecordOutput, checked_record_outputs};
-    let name = identity
-        .split_once('|')
-        .and_then(|(qualified, _)| qualified.strip_prefix("function:"))
-        .and_then(|qualified| qualified.rsplit_once("::"))
-        .map(|(_, name)| name)
-        .ok_or_else(|| CliError::failure("ranked demand has no project function identity"))?;
+    summaries: std::collections::BTreeSet<String>,
+) -> CliResult<incan_frontend::checker_records::CheckedOwnerRecordFields> {
+    use incan_frontend::checker_records::{CheckedOwnerRecordOutput, checked_ranked_record_output};
     let source = unit.project_root.join(module);
     let mut selected = None;
     let mut statement_entries = 0;
-    let exact = records.for_ranked_owner(identity);
+    let exact = records.for_ranked_owner(identity, summaries);
     let report = check_report_observed(
         unit,
         rust,
@@ -369,11 +363,11 @@ pub fn ranked_reader(
         &mut |current, checker| {
             statement_entries += checker.check_work().body_local_checks;
             if current.file_path == source {
-                selected = Some(checked_record_outputs(
+                selected = Some(checked_ranked_record_output(
                     &current.ast,
                     checker,
                     &current.path_segments,
-                    Some(name),
+                    identity,
                 ));
             }
         },
@@ -381,9 +375,6 @@ pub fn ranked_reader(
         false,
     )?;
     let admission = exact.ranked_admission();
-    if matches!(admission, Some((0..=1, true, false))) {
-        return Ok(None);
-    }
     if !report.ok {
         return Err(CliError::failure(report.human_message.unwrap_or_else(|| {
             format!("ranked checker refused: {:?}", report.diagnostics)
@@ -394,22 +385,14 @@ pub fn ranked_reader(
             "ranked reader has invalid statement-entry evidence: {admission:?}, {statement_entries} physical body entries"
         )));
     }
-    let checked: Vec<_> = report
-        .bodies
-        .modules
-        .iter()
-        .flat_map(|entry| entry.checked.iter().map(move |name| (&entry.module, name)))
-        .collect();
-    if checked.len() != 1 || checked[0].0 != module || checked[0].1 != name {
-        return Err(CliError::failure(format!(
-            "ranked checker did not evaluate exactly its selected owner: {checked:?}"
-        )));
-    }
-    let outputs = selected
+    let mut outputs = selected
         .ok_or_else(|| CliError::failure("ranked checker did not visit the certified module"))?
         .map_err(CliError::failure)?;
-    match outputs.into_iter().next() {
-        Some(CheckedOwnerRecordOutput::Value(fields)) if fields.identity == identity => Ok(Some(fields)),
+    if outputs.len() != 1 {
+        return Err(CliError::failure("ranked checker did not select one exact callable"));
+    }
+    match outputs.pop() {
+        Some(CheckedOwnerRecordOutput::Value(fields)) if fields.identity == identity => Ok(fields),
         Some(CheckedOwnerRecordOutput::Fallback(refusal)) => Err(CliError::failure(format!(
             "ranked owner is a full-source fallback: {}",
             refusal.reason

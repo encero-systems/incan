@@ -393,17 +393,8 @@ impl GraphBodyOutput {
                     {
                         if restored {
                             reads.push(vec![fields.identity.clone()]);
-                        } else if let Some(lookups) = &fields.method_lookups {
-                            for lookup in lookups {
-                                let mut cells = vec![
-                                    fields.identity.clone(),
-                                    dependency_module(&lookup.module),
-                                    lookup.receiver.clone(),
-                                    lookup.method.clone(),
-                                ];
-                                cells.extend(lookup.candidates.iter().cloned());
-                                reads.push(cells);
-                            }
+                        } else if let Some(rows) = method_lookup_rows(&fields) {
+                            reads.extend(rows);
                         }
                     }
                     match record {
@@ -790,6 +781,29 @@ pub(super) fn uses_method_dispatch(fields: &incan_frontend::checker_records::Che
         row.first().is_some_and(|value| value == "artifact-call")
             && row.get(2).is_some_and(|value| value == "resolved_method_calls")
     })
+}
+
+/// Project the resolver's exact candidate membership using the full checker's publication row format.
+pub(super) fn method_lookup_rows(
+    fields: &incan_frontend::checker_records::CheckedOwnerRecordFields,
+) -> Option<Vec<Vec<String>>> {
+    Some(
+        fields
+            .method_lookups
+            .as_ref()?
+            .iter()
+            .map(|lookup| {
+                let mut cells = vec![
+                    fields.identity.clone(),
+                    dependency_module(&lookup.module),
+                    lookup.receiver.clone(),
+                    lookup.method.clone(),
+                ];
+                cells.extend(lookup.candidates.iter().cloned());
+                cells
+            })
+            .collect(),
+    )
 }
 
 /// Convert one compiler-produced owner independently so a codec limitation cannot refuse its successful build.

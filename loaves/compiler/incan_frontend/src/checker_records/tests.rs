@@ -528,7 +528,7 @@ fn selected_graph_record(
     })
 }
 
-/// A ranked check enters the demanded statements once and declines an absent peer before its statement producer.
+/// A ranked check enters only the selected free function or nominal method, even with no sibling body pages.
 #[test]
 fn ranked_reader_counts_actual_statement_entries() -> Result<(), Box<dyn std::error::Error>> {
     let source = program(concat!(
@@ -546,29 +546,31 @@ fn ranked_reader_counts_actual_statement_entries() -> Result<(), Box<dyn std::er
         .map_err(|errors| format!("{errors:?}"))?;
     assert_eq!(cold.check_work().method_bodies, 1);
     assert_eq!(cold.check_work().property_bodies, 1);
-    let mut prior = Vec::new();
-    let mut target = None;
-    for output in checked_owner_record_outputs(&source, &cold, &module)? {
+    for output in super::checked_graph_record_outputs(&source, &cold, &module)? {
         let CheckedOwnerRecordOutput::Value(owner) = output else {
             return Err("ranked fixture fell back".into());
         };
-        if owner.name == "left" {
-            target = Some(owner.identity.clone());
+        if owner.name == "right" {
+            continue;
         }
-        prior.push(selected_graph_record(owner)?);
-    }
-    let target = target.ok_or("missing ranked fixture owner")?;
-    for (records, missing) in [(prior, false), (Vec::new(), true)] {
-        let scope = super::GraphBodyRecords::new(records)?.for_ranked_owner(&target);
+        let scope = super::GraphBodyRecords::default().for_ranked_owner(&owner.identity, Default::default());
         let mut checker = TypeChecker::new();
         checker.set_current_module_path(Some(module.clone()));
         checker.set_graph_body_records(scope.clone());
-        let result = checker.check_test_program(&source);
-        assert_eq!(result.is_err(), missing, "{result:?}");
+        checker
+            .check_test_program(&source)
+            .map_err(|errors| format!("{errors:?}"))?;
         assert_eq!(checker.check_work().body_local_checks, 1);
-        assert_eq!(checker.check_work().method_bodies, 0);
+        assert_eq!(checker.check_work().method_bodies, usize::from(owner.name != "left"));
         assert_eq!(checker.check_work().property_bodies, 0);
-        assert_eq!(scope.ranked_admission(), Some((1, missing, false)));
+        assert_eq!(scope.ranked_admission(), Some((1, false, false)));
+        let produced = super::checked_ranked_record_output(&source, &checker, &module, &owner.identity)?;
+        let [CheckedOwnerRecordOutput::Value(produced)] = produced.as_slice() else {
+            return Err("ranked checker did not publish its selected owner".into());
+        };
+        assert_eq!(produced.declaration, owner.declaration);
+        assert_eq!(produced.local, owner.local);
+        assert_eq!(produced.final_value, owner.final_value);
     }
     Ok(())
 }
