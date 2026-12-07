@@ -4,6 +4,7 @@ from rust::std::cell import RefCell
 from rust::std::rc import Rc
 from std.primitives.locking import LockGuard
 from std.primitives.views import MappedFile
+from crate.store.segment_data import SegmentData
 
 
 @derive(Clone)
@@ -66,6 +67,7 @@ pub model StorePathOps:
     pub create_directory: (StoreContextRef, str, bool, bool) -> Result[None, str]
     pub read_all: (StoreContextRef, str) -> Result[bytes, str]
     pub write_all: (StoreContextRef, str, bytes) -> Result[None, str]
+    pub write_segment: (StoreContextRef, str, SegmentData) -> Result[str, str]
     pub children: (StoreContextRef, str) -> Result[list[str], str]
     pub length: (StoreContextRef, str) -> Result[int, str]
     pub copy: (StoreContextRef, str, str) -> Result[None, str]
@@ -158,6 +160,11 @@ pub model StorePath:
         """Replace this object with the supplied complete bytes."""
         write_all = self.operations.write_all
         return write_all(self.context.clone(), self.value, data).map_err((detail) => self.io_error(detail))
+
+    pub def store_write_segment(self, data: SegmentData) -> Result[str, StoreIoError]:
+        """Write the canonical segment to this staging object and return its content name."""
+        write_segment = self.operations.write_segment
+        return write_segment(self.context.clone(), self.value, data).map_err((detail) => self.io_error(detail))
 
     pub def store_children(self) -> Result[list[StorePath], StoreIoError]:
         """Return direct child objects in placement iteration order."""
