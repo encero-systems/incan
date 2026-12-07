@@ -43,6 +43,7 @@ from bakery import (
 from bakery_records import Fact
 from bakery_roots import lease_unit, register_root
 from compiler_body_values import SelectedBodyPage
+from compiler_plan_reads import PlanReads
 from compiler_ranked_build import RankedBuildInputs, ranked_build_pages
 from compiler_refusals import (
     PreparedWarnings, check_or_replay, ordinary_compilation, retain_checked_warnings, warning_identity,
@@ -308,6 +309,7 @@ pub def obtain_executable(
     checker_page_count: int = 0,
     recheck_provider_callers: bool = false,
     recompile: bool = false,
+    plan_reads: PlanReads = PlanReads(),
 ) -> Result[Made, str]:
     """
     Obtain the executable of `key` from the home bakery and make `output` a view of it.
@@ -365,14 +367,14 @@ pub def obtain_executable(
         trace(f"{label}: reused (built meanwhile by another command)")
         return Ok(made)
     return bake_executable(store, identity, output, unit, toolchain, key, warnings, shared, defer_publication,
-        ranked, graph_body_records, records_directory, report_directory, held)
+        ranked, graph_body_records, records_directory, report_directory, held, plan_reads)
 
 
 def bake_executable(
     store: Path, identity: str, output: Path, unit: UnitDescription, toolchain: Toolchain, key: Key,
     warnings: str, shared: bool, defer_publication: bool, ranked: Option[RankedBuildInputs],
     graph_body_records: Option[list[SelectedBodyPage]], records_directory: Option[Path],
-    report_directory: Option[Path], held: LockGuard,
+    report_directory: Option[Path], held: LockGuard, plan_reads: PlanReads,
 ) -> Result[Made, str]:
     """Compile a missing executable and preserve its producer claim through publication."""
     # 4. A failed bake publishes nothing; its staging directory goes with it.
@@ -382,7 +384,7 @@ def bake_executable(
         mut pages: list[SelectedBodyPage] = []
         if let Some(retained) = selected_pages:
             pages = retained
-        products = ranked_build_pages(store, inputs, toolchain, unit, key, pages)?
+        products = ranked_build_pages(store, inputs, toolchain, unit, key, pages, plan_reads)?
         pages.extend(products.pages)
         ranked_methods = products.methods
         selected_pages = Some(pages)

@@ -11,7 +11,7 @@ from compiler_lowering_order import LoweringOrders
 from compiler_lowering_sources import LoweringBody, lowering_event_source
 from compiler_plan_modules import StagedPlan, staged_plan
 from compiler_plan_reads import PlanReads
-from compiler_plan_values import RetainedPlanInputs, carried_lowering_demand
+from compiler_plan_values import carried_lowering_demand
 from compiler_prepared_records import PreparedBodyRecordSource, prepared_product_request
 from unit import UnitDescription
 
@@ -40,7 +40,6 @@ pub def stage_scalar_lowering(
     rechecked: list[str],
     fallbacks: list[CompiledBodyFallback],
     namespaces: list[CompiledNamespaceValue],
-    retained_plans: Borrowed[RetainedPlanInputs],
     plan_reads: PlanReads,
 ) -> Result[StagedScalarLowering, str]:
     """Stage scalar suppliers before the entry binding or native interface reads them."""
@@ -88,7 +87,7 @@ pub def stage_scalar_lowering(
         mut expected_digest = ""
         mut carried: Option[tuple[bytes, str]] = None
         if event.reused:
-            carried = carried_lowering_demand(selected, retained_plans, plan_key, demand_key, product, plan_reads)?
+            carried = carried_lowering_demand(selected, plan_key, demand_key, product, plan_reads)?
         match carried:
             Some(value) =>
                 demand_value = value[0]
