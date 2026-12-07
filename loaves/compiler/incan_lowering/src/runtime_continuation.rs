@@ -6,8 +6,7 @@ pub fn resume_runtime_selection(
     continuation: UnitContinuation,
     inputs: &crate::RuntimeInputs<'_>,
     validate_selection: bool,
-    published: &mut Vec<NativeUnionDeclaration>,
-) -> Result<UnitPlanning, crate::LoweringError> {
+) -> Result<UnitAttempt, crate::LoweringError> {
     let count = inputs.selected.map_or(inputs.modules.len(), <[usize]>::len);
     let mut modules = Vec::with_capacity(count);
     let mut entry = None;
@@ -41,11 +40,8 @@ pub fn resume_runtime_selection(
         &modules,
         entry,
         inputs.kind,
-        inputs.tests,
         inputs.package_versions,
-        inputs.linked_static_exports,
         inputs.dependency_diagnostics,
-        published,
     )
 }
 
@@ -56,12 +52,9 @@ fn complete_runtime_plan(
     modules: &[RuntimeModule<'_>],
     entry: usize,
     kind: &str,
-    tests: &[String],
     package_versions: &BTreeMap<String, String>,
-    linked_static_exports: &BTreeMap<CanonicalSymbolId, LinkedStaticAccessors>,
     dependency_diagnostics: &Arc<incan_semantics_core::executable_representation::ExecutableDiagnosticFacts>,
-    published: &mut Vec<NativeUnionDeclaration>,
-) -> Result<UnitPlanning, crate::LoweringError> {
+) -> Result<UnitAttempt, crate::LoweringError> {
     let trace = traced("INCAN_TRACE_LOWERING");
     let source_files = runtime_source_files(modules)?;
     let previous_nominal_count = continuation.context.nominal_declarations.len();
@@ -118,9 +111,9 @@ fn complete_runtime_plan(
         c.functions = inventories.functions;
         c.externals = inventories.externals;
         c.instances = inventories.instances;
-        return Ok(UnitPlanning::NeedsRuntime(continuation, requirements));
+        return Ok(UnitAttempt::NeedsRuntime(continuation, requirements));
     }
-    finish_unit_plan(
+    close_unit_frames(
         Finishing {
             template_constructors: continuation.template_constructors,
             constructors: continuation.constructors,
@@ -143,9 +136,6 @@ fn complete_runtime_plan(
             products: continuation.instance_products,
         },
         kind,
-        tests,
-        linked_static_exports,
-        published,
         trace,
     )
 }

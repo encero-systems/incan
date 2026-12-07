@@ -174,6 +174,14 @@ impl CheckedUnit<'_> {
         incan_platform::release_free_heap();
         self.timing.mark("checked_heap_released");
         let mut fragments = prepare_native_executable_surface(program)?;
+        let publication_owners = if fragments.is_some() {
+            program.modules[program.own..]
+                .iter()
+                .map(|module| module.module_id.path().to_owned())
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let linked_static_exports = fragments.as_mut().map_or_else(Arc::default, |surface| {
             Arc::new(std::mem::take(&mut surface.fragments.linked_statics))
         });
@@ -197,11 +205,12 @@ impl CheckedUnit<'_> {
                 .map(|path| path.to_string_lossy().into_owned()),
             &mut runtime_records,
             &mut plan_admissions,
+            &self.dependencies.graph_body_records,
         )?;
         let surface = fragments
             .zip(program.manifest.as_ref())
             .map(|(surface, manifest)| {
-                let sources = publication_sources(program, &self.project_root);
+                let sources = publication_sources(program, &publication_owners, &self.project_root);
                 let native_export = |identity: &CanonicalSymbolId| {
                     let name = incan_semantics_core::encode_incan_symbol_identity(identity);
                     plan.exports.iter().any(|export| export.name == name)
@@ -225,8 +234,7 @@ impl CheckedUnit<'_> {
         })
     }
 
-    /// Finish the checked reads before publishing native plan records. Namespace bodies kept for reuse return to
-    /// their exact resident records, and rustc receives only its plan, link inputs, and captured source texts.
+    /// Finish the remaining source and library publication reads before publishing native plan records.
     fn prepare_native(
         mut self,
         lowered: LoweredUnit,
@@ -265,8 +273,6 @@ impl CheckedUnit<'_> {
             closure,
         )?;
         self.timing.mark("native_inputs_prepared");
-        checked_program::return_retained_namespaces(&mut self.program, &dependencies.graph_body_records);
-        dependencies.graph_body_records.settle_namespace_retention();
         let body_evaluations = self.program.body_evaluations;
         let captured_texts = checked_program::take_captured_texts(&mut self.program);
         drop(self.program);
