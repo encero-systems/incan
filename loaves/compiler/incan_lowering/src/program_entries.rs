@@ -7,8 +7,8 @@ use std::sync::Arc;
 use incan_mir_plan_native::{
     AdmittedFunction, AdmittedPlacement, Carrier, EnumDeclaration, EventPosition, EventReference, ExternalFunction,
     Function, FunctionSlot, GenericEnumDeclaration, GenericModelDeclaration, ModelDeclaration, NominalReference,
-    PlanExport, PlanType, SourceSpan, UnitNominals, open_lowering_event, resolve_nominals, source_span,
-    unresolved_nominal,
+    PlanExport, PlanType, SourceSpan, UnitNominals, carrier_position, is_carrier_index, open_lowering_event,
+    resolve_nominals, source_span, unresolved_nominal,
 };
 use incan_semantics_core::body_ir::{Body, BodyIrModule};
 use incan_semantics_core::{
@@ -1068,6 +1068,7 @@ pub fn collected_test_entries(
     tests: &[String],
     functions: &[FunctionSlot],
     enums: &[EnumDeclaration],
+    unfolded_sources: Option<usize>,
 ) -> Result<Vec<String>, String> {
     let mut entries = Vec::new();
     for name in tests {
@@ -1082,7 +1083,8 @@ pub fn collected_test_entries(
                 if function.name != evaluator {
                     continue;
                 }
-                if !function.parameters.is_empty() || !test_return_type(&function.return_type, enums) {
+                if !function.parameters.is_empty() || !test_return_type(&function.return_type, enums, unfolded_sources)
+                {
                     return Err(format!(
                         "unsupported test signature for {name}: requires () -> None or Result[None, E]"
                     ));
@@ -1102,15 +1104,19 @@ pub fn collected_test_entries(
     Ok(entries)
 }
 
-/// Admit only unit success values, preserving a standard Result's native failure and Debug contract.
-fn test_return_type(ty: &PlanType, enums: &[EnumDeclaration]) -> bool {
+/// Admit unit success values, resolving a carrier against the same table before or after its position is folded.
+fn test_return_type(ty: &PlanType, enums: &[EnumDeclaration], unfolded_sources: Option<usize>) -> bool {
     if *ty == PlanType::Unit {
         return true;
     }
     let PlanType::Enum(owner, _) = ty else {
         return false;
     };
-    let Some(declaration) = enums.get(table_position(*owner)) else {
+    let position = match unfolded_sources {
+        Some(sources) if is_carrier_index(*owner) => sources.saturating_add(table_position(carrier_position(*owner))),
+        _ => table_position(*owner),
+    };
+    let Some(declaration) = enums.get(position) else {
         return false;
     };
     if declaration.carrier != Carrier::Result || declaration.variants.len() != 2 {
