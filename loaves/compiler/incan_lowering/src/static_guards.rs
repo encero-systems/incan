@@ -1,6 +1,6 @@
 //! Reads that run under a guarded static's storage lock (RFC 052) and let only their own result leave it: one field
 //! copied out of a model static, or one read-only collection operation on a static's dictionary or set; and one
-//! entry inserted into a dictionary static under its exclusive guard.
+//! collection mutation under a dictionary static’s exclusive guard.
 //!
 //! A read never loads a snapshot of the whole stored value. Its operands are evaluated before the accessor takes the
 //! shared guard, as every guarded accessor's are, and its result is an owned local of the reading frame, so a later
@@ -408,18 +408,32 @@ pub fn guarded_insert(
             None => return Err("unsupported Body IR collection element coercion".into()),
         }
     }
+    guarded_dictionary_write(builder, slot, ty, "insert", &types, admitted, span)
+}
+
+/// Mutate a dictionary static in its native cell by forwarding evaluated operands under its exclusive guard.
+#[allow(clippy::too_many_arguments)] // The selected cell, runtime operation and its typed operands.
+pub fn guarded_dictionary_write(
+    builder: &mut Builder,
+    slot: usize,
+    ty: &PlanType,
+    operation: &str,
+    types: &[PlanType],
+    operands: Vec<Operand>,
+    span: &SourceSpan,
+) -> Result<(), String> {
     let reference = collection_reference(ty, true);
     let mut declared = vec![reference.clone()];
     declared.extend(types.iter().cloned());
-    let callee = declare_collection_runtime(builder, ty, "insert", declared, PlanType::Unit, span)?;
+    let callee = declare_collection_runtime(builder, ty, operation, declared, PlanType::Unit, span)?;
     let name = format!(
-        "{}__incan_static_insert_{slot}_{}",
+        "{}__incan_static_{operation}_{slot}_{}",
         builder.name,
         builder.synthesized.len()
     );
     builder
         .synthesized
-        .push(insert_accessor(name.clone(), reference, callee, &types, span));
+        .push(write_accessor(name.clone(), reference, callee, types, span));
     let declaration = &builder.program.statics[slot];
     if is_computed_static(declaration) {
         let owner_module = static_owner(declaration);
@@ -427,12 +441,12 @@ pub fn guarded_insert(
     }
     let output = temporary(builder, PlanType::Unit, span);
     let callee = guarded_static_call(builder, slot, name, true)?;
-    terminate_call(builder, callee, admitted, output, span);
+    terminate_call(builder, callee, operands, output, span);
     Ok(())
 }
 
-/// The accessor of one guarded insertion: it receives the dictionary exclusively and inserts the forwarded entry.
-fn insert_accessor(
+/// Forward a guarded write to the runtime with the dictionary borrowed exclusively.
+fn write_accessor(
     name: String,
     reference: PlanType,
     callee: CalleeKind,

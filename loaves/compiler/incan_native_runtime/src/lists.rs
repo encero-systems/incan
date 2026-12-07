@@ -26,6 +26,11 @@ pub fn empty_list<T>() -> Vec<T> {
     Vec::new()
 }
 
+/// Drop every element while retaining the list's storage.
+pub fn clear_list<T>(values: &mut Vec<T>) {
+    values.clear();
+}
+
 /// Append to the caller's list storage.
 pub fn append_list<T>(values: &mut Vec<T>, value: T) {
     values.push(value);

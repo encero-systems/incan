@@ -4,9 +4,9 @@
 use incan_lang::lang::builtins::BuiltinMethodId;
 use incan_lang::lang::surface::bytes_methods::BytesMethodId;
 use incan_lang::lang::surface::constructors::{self, ConstructorId};
+use incan_lang::lang::surface::dict_methods::DictMethodId;
 use incan_lang::lang::surface::iterator_methods::IteratorMethodId;
 use incan_lang::lang::surface::option_methods::OptionMethodId;
-use incan_lang::lang::surface::set_methods::SetMethodId;
 use incan_lang::lang::surface::string_methods::{self, StringMethodId};
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_semantics_core::SymbolOrigin;
@@ -119,10 +119,9 @@ pub(crate) fn carried_view_binding(pattern: &Spanned<Pattern>, payload: usize) -
 /// builtin. Registry identities, rather than method spellings, keep same-named source methods outside this boundary.
 pub(super) fn builtin_place_method_writes(facts: &TypeCheckInfo, span: Span) -> Option<bool> {
     match facts.resolved_builtin_method_call(span)? {
-        operation @ BuiltinMethodId::List(_) => Some(operation.changes_receiver()),
-        operation @ BuiltinMethodId::Set(SetMethodId::Add | SetMethodId::Contains) => {
-            Some(operation.changes_receiver())
-        }
+        operation @ (BuiltinMethodId::List(_)
+        | BuiltinMethodId::Set(_)
+        | BuiltinMethodId::Dict(DictMethodId::Clear)) => Some(operation.changes_receiver()),
         operation @ BuiltinMethodId::Option(OptionMethodId::IsSome | OptionMethodId::IsNone) => {
             Some(operation.changes_receiver())
         }

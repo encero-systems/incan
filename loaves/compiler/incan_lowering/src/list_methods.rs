@@ -315,6 +315,7 @@ fn list_method_signature(
 ) -> Result<(&'static str, bool, PlanType, Vec<PlanType>), String> {
     let element = list_element(leaf, depth);
     Ok(match method {
+        ListMethodId::Clear => ("clear_list", true, PlanType::Unit, Vec::new()),
         ListMethodId::Append => ("append_list", true, PlanType::Unit, vec![element]),
         ListMethodId::Extend => (
             "extend_list",
