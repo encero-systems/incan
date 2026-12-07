@@ -81,6 +81,16 @@ pub(crate) fn captured_source_scope(
     Ok(CapturedSourceScope(std::mem::replace(&mut *active, capture)))
 }
 
+/// Release unused texts and source-map registrations after the final native query, under the compilation lease.
+pub(crate) fn release_captured_sources() -> Result<(), String> {
+    let capture = CAPTURED_SOURCES
+        .lock()
+        .map_err(|_| "captured source registry is poisoned")?
+        .take();
+    drop(capture);
+    Ok(())
+}
+
 /// Record the texts the unit's files were checked as where they differ from the files, replacing the previous unit's
 /// records, so a file checked as itself resolves against itself. Each copy lives in the temporary directory under its
 /// file's stem and a digest of its text, so an unchanged text reuses its copy.

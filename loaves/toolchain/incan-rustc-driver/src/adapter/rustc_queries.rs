@@ -64,6 +64,15 @@ pub(super) fn replace_active_plan(expected: &Arc<PlanReader>, reader: Arc<PlanRe
     })
 }
 
+/// Release the reader on the compiler thread after rustc leaves the global query context.
+pub(super) fn retire_active_plan() -> Result<(), DriverError> {
+    REQUEST_PLAN.with(|slot| {
+        let reader = slot.borrow_mut().take().ok_or(DriverError::State)?;
+        drop(reader);
+        Ok(())
+    })
+}
+
 /// Get this thread's request plan without retaining the slot borrow across nested rustc queries.
 pub(crate) fn active_plan() -> Result<Arc<PlanReader>, DriverError> {
     REQUEST_PLAN.with(|slot| slot.borrow().as_ref().map(Arc::clone).ok_or(DriverError::State))
