@@ -10,7 +10,7 @@ from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from files import make_directory, read_bytes, write
 from observation import FileMetadata, FilesystemTime, Observation, ObservationClock, file_metadata, load_ledger
-from scratch import scratch_directory, wait_past_tick
+from scratch import scratch_directory, wait_past_tick, wait_past_ticks
 from trace_adapter import count_work, finish_counting
 from pub::incan_platform.error_text import io_result
 
@@ -26,7 +26,7 @@ pub def test_reconciled_observations_use_typed_rows() -> Result[None, str]:
     make_directory(root)?
     source = root.joinpath("módulo.incn")
     write(source, "def value() -> int:\n    return 14\n")?
-    wait_past_tick(source)?
+    wait_past_ticks([source, root])?
     named = scratch.path().joinpath("ledger.crumb")
     old = scratch.path().joinpath("ledger.json")
     write(old, "{\"schema\":\"incan.oven.observations/1\",\"files\":[],\"directories\":[],\"extension\":\".incn\"}")?

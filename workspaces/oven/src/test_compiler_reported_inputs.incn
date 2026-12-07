@@ -10,7 +10,7 @@ from std.hash import sha256
 from std.json import JsonValue
 from files import make_directory, read, write
 from lowering_record_fixtures import command_proof, proof_count, stop_example_engine
-from scratch import scratch_directory
+from scratch import scratch_directory, wait_past_tick, wait_past_ticks
 
 
 const OBSERVED_MARKER: str = "run22-observed-4d7f0a2e8b3c5a1d"
@@ -265,6 +265,7 @@ def verify_rust(
     local_run(binary, app, store, "before-local", "7", "old")?
     if let Some(path) = changed:
         write(path, "8")?
+        wait_past_tick(path)?
     # No proof flag here. The caller must decline its own replay before the engine prepares a new native result.
     local_run(binary, app, store, "edited", "8", "old", edit=true)?
     trace = read(app.joinpath("edited.trace"))?
@@ -284,19 +285,21 @@ def setup_rust(
     """Write a workspace with a direct Rust dependency and an independent Rust producer."""
     app = root.joinpath("app")
     make_directory(app.joinpath("src"))?
-    mut members = '["app", "bridge", "idle"]'
+    mut members = ["app", "bridge", "idle"]
     mut bridge = expression
     mut bridge_edges = ""
     mut provider = root.joinpath("bridge")
     if linked:
-        members = '["app", "bridge", "idle", "leaf"]'
+        members.append("leaf")
         provider = root.joinpath("leaf")
         rust_library(root, "leaf", f"{name}_leaf", expression)?
         bridge = f"{name}_leaf::value()"
         bridge_edges = f'\n[dependencies]\n{name}_leaf = {{ loaf = "crates-io/{name}_leaf", path = "../leaf" }}\n'
     rust_library(root, "bridge", f"{name}_bridge", bridge, bridge_edges)?
     rust_library(root, "idle", f"{name}_idle", '"untouched"')?
-    write(root.joinpath("loaf.toml"), f"[workspace]\nmembers = {members}\n")?
+    manifest = root.joinpath("loaf.toml")
+    names = ", ".join(['"' + member + '"' for member in members])
+    write(manifest, f"[workspace]\nmembers = [{names}]\n")?
     mut app_manifest = f'[project]\nname = "{name}_program"\nversion = "0.1.0"\n'
     app_manifest += '\n[project.scripts]\nmain = "src/main.incn"\n'
     mut app_deps = f'\n[dependencies]\n{name}_bridge = {{ loaf = "crates-io/{name}_bridge", path = "../bridge" }}\n'
@@ -304,11 +307,20 @@ def setup_rust(
     write(app.joinpath("loaf.toml"), app_manifest + app_deps)?
     imports = f"from rust::{name}_bridge import value\nfrom rust::{name}_idle import value as stable\n"
     write(app.joinpath("src/main.incn"), imports + "\ndef main() -> None:\n    _ = stable()\n    println(value())\n")?
+    mut paths = [manifest, app.joinpath("src/main.incn")]
+    for member in members:
+        project = root.joinpath(member)
+        paths.extend([project.joinpath("loaf.toml"), project.joinpath("src")])
+        if member != "app":
+            paths.append(project.joinpath("src/lib.rs"))
+    mut changed: Option[Path] = None
     if let Some(relative) = input:
         path = provider.joinpath(relative)
         write(path, "7")?
-        return Ok(Some(path))
-    return Ok(None)
+        paths.append(path)
+        changed = Some(path)
+    wait_past_ticks(paths)?
+    return Ok(changed)
 
 
 def rust_library(root: Path, directory: str, name: str, expression: str, edges: str = "") -> Result[None, str]:

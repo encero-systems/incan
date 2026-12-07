@@ -11,7 +11,7 @@ from native_driver_facts import retain_binary_pair
 from intake import ManifestReader
 from invocation_identity import invocation_facts
 from observation import file_digest, load_ledger
-from scratch import scratch_directory
+from scratch import scratch_directory, wait_past_ticks
 from rust_bakery import rust_unit_name
 from rust_freshness import dependency_inputs, reconciled_rust_key
 from rust_units import (
@@ -105,6 +105,12 @@ pub def test_rust_unit_key_follows_its_crate_manifest_how_it_is_built_and_what_i
     setup = rust_crate(scratch.path())?
     sources = setup.facet.joinpath("rust").joinpath("src")
     # Unchanged, the key is the same and costs no hashing or listing.
+    wait_past_ticks([
+        sources,
+        sources.joinpath("lib.rs"),
+        sources.joinpath("json.rs"),
+        sources.joinpath("table.json"),
+    ])?
     first = rust_pass(setup, "compiler", "std")?
     second = rust_pass(setup, "compiler", "std")?
     assert first.key == second.key

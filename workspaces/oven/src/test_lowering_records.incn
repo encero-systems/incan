@@ -41,7 +41,7 @@ from borrowed_positioned_member_control import (
     observed_plan_reconciliations, ordinary_member_rows, verify_alpha_request_routes, verify_borrowed_gamma_members,
     verify_gamma_helper_publication, verify_gamma_removal_and_parity, write_gamma_fixture,
 )
-from scratch import scratch_directory
+from scratch import scratch_directory, wait_past_ticks
 from rust_argument_borrow_return_fixture import (
     require_probe_output, verify_rust_argument_borrow_return, verify_rust_source_edit_rebuild,
 )
@@ -232,17 +232,15 @@ def require_single_reverse_edge_reads(report: JsonValue) -> Result[None, str]:
 
 
 def verify_unit_reads_only_its_graph(binary: str, root: Path) -> Result[None, str]:
-    """
-    A unit is keyed and captured by what its collection read and probed: a module created where an import looked is
-    found by name and rebuilds it, and a file nothing imports is never listed or read, so creating or editing one
-    leaves the unit as it was, with no unit evaluation and no bake.
-    """
+    """A graph finds a newly available import by name and ignores an unrelated file without evaluating or baking."""
     io_result(root.mkdir(true, true))?
     source = root.joinpath("main.incn")
     store = root.joinpath("store")
     write(source, "from helpers import shout\n\n\ndef main() -> None:\n    println(shout(\"graph\"))\n")?
     _ = refused_run(binary, source, store)?
-    write(root.joinpath("helpers.incn"), "pub def shout(text: str) -> str:\n    return text + \"!\"\n")?
+    helper = root.joinpath("helpers.incn")
+    write(helper, "pub def shout(text: str) -> str:\n    return text + \"!\"\n")?
+    wait_past_ticks([source, helper])?
     created = lowering_example_run(binary, source, store, "graph!")?
     created_diagnostic = json_text(created)?
     assert proof_count(created, "unit_evaluations")? == 1, created_diagnostic
