@@ -603,6 +603,11 @@ impl Builder<'_> {
             Expr::Slice(base, slice) => self.builtin_slice(base, slice, expression.span, incoming),
             Expr::ListComp(comprehension) => self.list_comprehension(comprehension, expression.span, incoming),
             Expr::DictComp(comprehension) => self.dict_comprehension(comprehension, expression.span, incoming),
+            Expr::Match(scrutinee, arms) if self.prospective && self.checked_independent_match(expression.span) => {
+                self.match_statement(scrutinee, arms, None, incoming)
+            }
+            Expr::Dict(entries) if self.prospective && entries.is_empty() => Ok(incoming),
+            Expr::Set(entries) if self.prospective && entries.is_empty() => Ok(incoming),
             Expr::Surface(surface) if super::builtins::awaited(surface).is_some() => {
                 self.awaited_expression(expression, surface, incoming)
             }
@@ -637,6 +642,15 @@ impl Builder<'_> {
                 reason: "expression needs checked call or dependency access facts".into(),
             }),
         }
+    }
+
+    /// An independent, copyable match value reads its selected arm without lending its storage to the result.
+    fn checked_independent_match(&self, span: Span) -> bool {
+        self.checker.type_info.expr_type(span).is_some_and(|ty| {
+            self.checker.argument_has_checked_copy(ty)
+                && !self.checker.type_holds_borrow(ty)
+                && !self.checker.type_holds_native_loan(ty)
+        })
     }
 
     /// Require checked callable access before projecting the source effects of an overloaded operator.
@@ -821,8 +835,16 @@ impl Builder<'_> {
             if super::builtins::observes_inputs(operation, arguments) {
                 return self.builtin_method_read(receiver, arguments, expression.span, incoming);
             }
-            if super::builtins::extracts_carrier_payload(operation) {
-                return self.builtin_carrier_extract(receiver, arguments, expression.span, incoming);
+            if super::builtins::extracts_carrier_payload(operation) || super::builtins::transforms_result(operation) {
+                return self.builtin_carrier_operation(receiver, arguments, expression.span, incoming);
+            }
+            if operation
+                == incan_lang::lang::builtins::BuiltinMethodId::Dict(
+                    incan_lang::lang::surface::dict_methods::DictMethodId::Get,
+                )
+                && let [CallArg::Positional(key), CallArg::Positional(default)] = arguments
+            {
+                return self.builtin_defaulted_lookup(receiver, key, default, expression.span, incoming);
             }
         }
         match super::builtins::builtin_place_method_writes(&self.checker.type_info, expression.span) {

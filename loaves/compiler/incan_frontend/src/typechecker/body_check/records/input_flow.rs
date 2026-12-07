@@ -634,6 +634,8 @@ impl<'a> Reader<'a> {
             source: self.optional(Self::place)?,
             closed_enum_parameter_observer: if schema >= 4 { self.boolean()? } else { false },
             evaluation: self.input_evaluation()?,
+            // The prospective writer emitted these dependencies as invocation-final read events.
+            dependencies: Vec::new(),
         })
     }
     /// A closure bound to a local: the local, its captures, retained loans and the nodes that read Copy captures.

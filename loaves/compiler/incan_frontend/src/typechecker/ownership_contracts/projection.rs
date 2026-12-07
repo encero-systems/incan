@@ -313,6 +313,25 @@ impl TypeCheckInfo {
             self.require_builtin_map_err_surface(call, contract)?;
             return Ok(None);
         }
+        if prospective && call.prospective_only && call.parameters.is_empty() {
+            let selected_receiver = if super::builtins::selects_mutable_option_payload(self, call.site) {
+                Some(crate::ast::Receiver::Mutable)
+            } else if self.is_compiler_generated_member_identity(&call.callee) {
+                Some(crate::ast::Receiver::Immutable)
+            } else {
+                None
+            };
+            if selected_receiver.is_some() {
+                if call.receiver == selected_receiver
+                    && call.owner.is_some()
+                    && self.resolved_identity(call.site) == Some(&call.callee)
+                    && contract.is_none()
+                {
+                    return Ok(None);
+                }
+                return Err("compiler-owned member differs from its checked receiver");
+            }
+        }
         if !matches!(
             call.callee.origin,
             SymbolOrigin::Module(_) | SymbolOrigin::Package { .. }
@@ -783,7 +802,9 @@ impl TypeCheckInfo {
                 OwnershipMode::Owned if !graph.owned_locals.contains_key(local) => {
                     return Err("owned local annotation has no retained initializer");
                 }
-                OwnershipMode::Reference => return Err("returned local dependencies require a later ownership stage"),
+                OwnershipMode::Reference => {
+                    return Err("returned local dependencies require a later ownership stage");
+                }
                 _ => {}
             }
         }

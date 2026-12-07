@@ -48,6 +48,72 @@ def view[T](value: T, pair: tuple[int, int]) -> int:
     Ok(())
 }
 
+/// A pending call-input check retains the dependency from an evaluated iterator argument through replay.
+#[test]
+fn prospective_input_graph_roundtrips_argument_dependencies() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"def read[T](_value: T) -> int:
+    return 1
+
+def use_iterator(_values: Iterator[int]) -> int:
+    return 2
+
+def view[T](value: T, pair: tuple[int, int]) -> int:
+    left, right = pair
+    items = [1]
+    count = use_iterator(items.iter())
+    first = read(value)
+    return left + right + count + first + read(value)
+"#;
+    let (program, checker, owner) = fixture(source, "view")?;
+    let view = checker.checked_body(owner).ok_or("missing prospective body")?;
+    let pending = view
+        .local
+        .protocols
+        .pending_place_checks
+        .get(&owner)
+        .ok_or("missing ordinary-input obligation")?;
+    let positions = Positions::for_local(&checker, &program, owner, &view.local)?;
+    let row = super::project_pending_place_checks(&positions, pending)?;
+    let (site, invocation) = pending
+        .graph
+        .invocations
+        .iter()
+        .find(|(_, call)| call.callee.declaration_name == "use_iterator")
+        .ok_or("missing selected iterator input")?;
+    let [argument] = invocation.arguments.as_slice() else {
+        return Err("iterator input did not retain its selected slot".into());
+    };
+    let [dependency] = argument.dependencies.as_slice() else {
+        return Err("iterator input did not retain its source loan".into());
+    };
+    assert_eq!(row[3], "7");
+    let mut restored = BodyLocal {
+        owner,
+        ..BodyLocal::default()
+    };
+    restore(&positions, &mut restored, &row)?;
+    let replayed = restored
+        .protocols
+        .pending_place_checks
+        .get(&owner)
+        .ok_or("missing replayed graph")?;
+    let invocation = replayed
+        .graph
+        .invocations
+        .get(site)
+        .ok_or("missing replayed iterator call")?;
+    assert!(invocation.final_accesses.iter().any(|&node| {
+        matches!(&replayed.graph.nodes[node].event,
+            crate::typechecker::ownership_contracts::flow::Event::Access {
+                access: crate::typechecker::ownership_contracts::flow::Access::Read,
+                through: Some(actual),
+                ..
+            } if actual == dependency)
+    }));
+    assert_eq!(super::project_pending_place_checks(&positions, replayed)?, row);
+    Ok(())
+}
+
 /// Rebind a Rust field through the current provider and the record's exact checked field occurrence.
 #[test]
 fn restored_rust_field_requires_an_admitted_field_and_occurrence() -> Result<(), Box<dyn std::error::Error>> {

@@ -152,6 +152,9 @@ pub(in crate::typechecker) struct InvocationArgument {
     pub access: IncanInputAccess,
     pub loan: Option<LoanId>,
     pub source: Option<Place>,
+    /// Loans carried by the evaluated argument while constructing the graph. The invocation records their
+    /// final use as graph events, which also preserve those uses on replay.
+    pub dependencies: Vec<LoanId>,
     /// The checker proved this immutable whole Parameter is a closed source enum matching its ordinary slot.
     pub closed_enum_parameter_observer: bool,
     pub evaluation: InputEvaluation,
@@ -298,7 +301,9 @@ fn validate_value_uses(graph: &Graph) -> Result<(), InvalidGraph> {
             let expected = match value_use.kind {
                 ValueUseKind::Read => Access::Read,
                 ValueUseKind::Move => Access::Move,
-                ValueUseKind::CallResult => return Err(InvalidGraph("call result retains stored access")),
+                ValueUseKind::CallResult => {
+                    return Err(InvalidGraph("call result retains stored access"));
+                }
             };
             if node.span.expansion != span.expansion
                 || node.span.start < span.start
@@ -449,6 +454,7 @@ impl Graph {
             loans.push(receiver);
         }
         for argument in &invocation.arguments {
+            loans.extend_from_slice(&argument.dependencies);
             if let Some(loan) = argument.loan {
                 loans.push(loan);
                 if let Some(source) = argument.source.as_ref() {
@@ -853,6 +859,9 @@ fn validate_invocations(graph: &Graph) -> Result<(), InvalidGraph> {
                 return Err(InvalidGraph(
                     "invocation has an incomplete or duplicate written argument position",
                 ));
+            }
+            for &dependency in &argument.dependencies {
+                validate_invocation_loan(graph, *span, dependency)?;
             }
             match (argument.access, argument.loan) {
                 (

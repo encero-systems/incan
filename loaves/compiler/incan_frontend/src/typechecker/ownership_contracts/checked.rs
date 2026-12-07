@@ -146,6 +146,29 @@ impl TypeChecker {
         }
     }
 
+    /// Retain a selected generated or builtin zero-argument member's receiver for prospective graph analysis.
+    pub(in crate::typechecker) fn record_prospective_receiver_input_call(&mut self, span: Span, access: Receiver) {
+        let Some(owner) = self.current_body_identity().cloned() else {
+            return;
+        };
+        let Some(callee) = self.type_info.resolved_identity(span).cloned() else {
+            return;
+        };
+        self.type_info.protocols.explicit_input_calls.insert(
+            span,
+            super::InputCall {
+                site: span,
+                kind: super::InputCallKind::Ordinary,
+                prospective_only: true,
+                owner: Some(owner),
+                callee,
+                parameters: Vec::new(),
+                receiver: Some(access),
+                generic_result_source: None,
+            },
+        );
+    }
+
     /// Retain a successful call through a callable parameter or an explicitly typed held value. Ordinary local
     /// closures keep the existing capture-aware route.
     pub(in crate::typechecker) fn record_indirect_input_call(
@@ -162,7 +185,9 @@ impl TypeChecker {
         let callee = expression
             .and_then(|value| self.held_function_source(value))
             .or_else(|| self.type_info.resolved_identity(callee_span));
-        let Some(callee) = callee.cloned() else { return };
+        let Some(callee) = callee.cloned() else {
+            return;
+        };
         if !matches!(
             callee.kind,
             SemanticSourceTargetKind::Parameter
@@ -309,7 +334,9 @@ impl TypeChecker {
         let imported = identity.is_some_and(|identity| !self.declared_in_current_module(identity));
         let mut output = None;
         for mode in &contract.modes {
-            let Some(slot) = mode.component.parameter else { continue };
+            let Some(slot) = mode.component.parameter else {
+                continue;
+            };
             if !mode.component.children.is_empty() || mode.mode == ownership::OwnershipMode::Reference {
                 continue;
             }
@@ -520,7 +547,9 @@ impl TypeChecker {
                 let Some((header, receiver_type)) = self.collected_ownership_method(owner, method) else {
                     continue;
                 };
-                let Some(identity) = header.identity else { continue };
+                let Some(identity) = header.identity else {
+                    continue;
+                };
                 let parameters: Vec<_> = header.params.iter().map(|parameter| parameter.ty.clone()).collect();
                 let route = self.result_route(
                     &method.node.params,

@@ -21,6 +21,7 @@ use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_semantics_core::{SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin};
 
 mod evaluation;
+mod input_values;
 mod two_phase;
 mod views;
 
@@ -200,9 +201,14 @@ impl Builder<'_> {
         span: Span,
         incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
+        let mut dependencies = Vec::new();
         let (place, mut incoming) = if let Some(place) = self.optional_place(receiver)? {
             let incoming = self.evaluate_place(receiver, incoming)?;
             (place, incoming)
+        } else if self.prospective {
+            let (place, result) = self.borrowed_call_input(receiver, span, incoming)?;
+            dependencies = result.loans;
+            (place, result.incoming)
         } else {
             self.borrowed_input_source(receiver, span, incoming)?
         };
@@ -240,7 +246,7 @@ impl Builder<'_> {
             incoming = self.expression(value, incoming, false)?;
         }
         let access = if writes { Access::Write } else { Access::Read };
-        Ok(self.event(
+        let incoming = self.event(
             incoming,
             Event::Access {
                 place: place.place,
@@ -248,7 +254,8 @@ impl Builder<'_> {
                 through: place.through,
             },
             span,
-        ))
+        );
+        Ok(self.finish_value_inputs(span, dependencies, incoming))
     }
 
     /// A checker-unhooked `list[T] + list[T]` evaluates both operands as reads and creates fresh list storage. This
@@ -370,9 +377,9 @@ impl Builder<'_> {
         self.builtin_read_call(Some(receiver), None, arguments, span, incoming)
     }
 
-    /// Carrier extraction takes the selected payload or fallback. A copyable input supplies a value independently
-    /// of its source place; a result holding a borrow still needs its separate retained dependency proof.
-    pub(super) fn builtin_carrier_extract(
+    /// Carrier extraction and transformation take the selected payloads, defaults or callback values.
+    /// A result holding a loan still needs its separate checked dependency relation.
+    pub(super) fn builtin_carrier_operation(
         &mut self,
         receiver: &Spanned<Expr>,
         arguments: &[CallArg],
@@ -380,30 +387,87 @@ impl Builder<'_> {
         mut incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
         self.require_independent_builtin_result(span)?;
-        incoming = self.builtin_value_input(receiver, incoming)?;
+        let result = self.builtin_value_input(receiver, incoming)?;
+        incoming = result.incoming;
+        let mut dependencies = result.loans;
         for argument in arguments {
-            let CallArg::Positional(value) = argument else {
+            let (CallArg::Positional(value) | CallArg::Named(_, value)) = argument else {
                 return Err(Unavailable {
                     span,
                     reason: "builtin argument expansion needs checked access facts".into(),
                 });
             };
-            incoming = self.builtin_value_input(value, incoming)?;
+            let result = self.builtin_value_input(value, incoming)?;
+            incoming = result.incoming;
+            dependencies.extend(result.loans);
         }
-        Ok(incoming)
+        Ok(self.finish_value_inputs(span, dependencies, incoming))
     }
 
     /// Project a value input selected by a builtin operation through the same checked copy and transfer relation.
-    fn builtin_value_input(&mut self, value: &Spanned<Expr>, incoming: Vec<usize>) -> Result<Vec<usize>, Unavailable> {
+    fn builtin_value_input(
+        &mut self,
+        value: &Spanned<Expr>,
+        incoming: Vec<usize>,
+    ) -> Result<super::retained_results::RetainedResult, Unavailable> {
+        use super::retained_results::RetainedResult;
         let ty = self.checker.type_info.expr_type(value.span).ok_or(Unavailable {
             span: value.span,
             reason: "builtin value input has no checked type".into(),
         })?;
         let consumes = !self.checker.argument_has_checked_copy(ty);
-        if consumes && let Some(source) = self.optional_place(value)? {
+        if self.closure_local(value).is_some() {
+            return self.evaluate_input_value(value, incoming, consumes);
+        }
+        let Some(source) = self.optional_place(value)? else {
+            return self.evaluate_input_value(value, incoming, consumes);
+        };
+        let loans = self.graph.stored_dependencies(&source.place).to_vec();
+        if consumes {
             self.constrained.insert(source.place.root);
         }
-        self.expression(value, incoming, consumes)
+        Ok(RetainedResult {
+            incoming: self.expression(value, incoming, consumes)?,
+            loans,
+        })
+    }
+
+    /// The authenticated defaulted lookup reads its dictionary and key and receives the default by value.
+    pub(super) fn builtin_defaulted_lookup(
+        &mut self,
+        receiver: &Spanned<Expr>,
+        key: &Spanned<Expr>,
+        default: &Spanned<Expr>,
+        span: Span,
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        self.require_independent_builtin_result(span)?;
+        let mut operands = Vec::new();
+        let mut dependencies = Vec::new();
+        let incoming = self.builtin_read_operand(receiver, incoming, &mut operands, &mut dependencies)?;
+        let incoming = self.builtin_read_operand(key, incoming, &mut operands, &mut dependencies)?;
+        let result = self.builtin_value_input(default, incoming)?;
+        dependencies.extend(result.loans);
+        let incoming = self.finish_operation(span, operands, result.incoming)?;
+        Ok(self.finish_value_inputs(span, dependencies, incoming))
+    }
+
+    /// Use the loans stored by evaluated values after the last input, so an earlier input cannot expire while a
+    /// later input is being evaluated. Returned dependencies are recorded separately by the selected result.
+    fn finish_value_inputs(&mut self, span: Span, dependencies: Vec<LoanId>, mut incoming: Vec<usize>) -> Vec<usize> {
+        for loan in dependencies {
+            let place = self.graph.loans[loan.0].source.clone();
+            incoming = self.event(
+                incoming,
+                Event::Access {
+                    place,
+                    access: Access::Read,
+                    through: Some(loan),
+                },
+                span,
+            );
+        }
+        incoming
     }
 
     /// A selected builtin's input access never supplies a proof about references retained by its result.
@@ -433,11 +497,9 @@ impl Builder<'_> {
         mut incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
         let mut operands = Vec::new();
+        let mut dependencies = Vec::new();
         if let Some(receiver) = receiver {
-            incoming = self.expression(receiver, incoming, false)?;
-            let (evaluated, dependency) = self.retain_operation_operand(receiver, incoming)?;
-            incoming = evaluated;
-            operands.extend(dependency);
+            incoming = self.builtin_read_operand(receiver, incoming, &mut operands, &mut dependencies)?;
         }
         for (index, argument) in arguments.iter().enumerate() {
             let expression = match argument {
@@ -452,12 +514,34 @@ impl Builder<'_> {
             if builtin == Some(BuiltinFnId::IsInstance) && index == 1 {
                 continue;
             }
-            incoming = self.expression(expression, incoming, false)?;
-            let (evaluated, dependency) = self.retain_operation_operand(expression, incoming)?;
-            incoming = evaluated;
-            operands.extend(dependency);
+            incoming = self.builtin_read_operand(expression, incoming, &mut operands, &mut dependencies)?;
         }
-        self.finish_operation(span, operands, incoming)
+        let incoming = self.finish_operation(span, operands, incoming)?;
+        Ok(self.finish_value_inputs(span, dependencies, incoming))
+    }
+
+    /// Read a checked stored operand or evaluate a temporary using the same dependency rules as selected calls.
+    fn builtin_read_operand(
+        &mut self,
+        expression: &Spanned<Expr>,
+        incoming: Vec<usize>,
+        operands: &mut Vec<super::operations::PendingOperand>,
+        dependencies: &mut Vec<LoanId>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        if self.prospective {
+            match self.optional_place(expression)? {
+                None => {
+                    let result = self.evaluate_input_value(expression, incoming, false)?;
+                    dependencies.extend(result.loans);
+                    return Ok(result.incoming);
+                }
+                Some(source) => dependencies.extend_from_slice(self.graph.stored_dependencies(&source.place)),
+            }
+        }
+        let incoming = self.expression(expression, incoming, false)?;
+        let (incoming, dependency) = self.retain_operation_operand(expression, incoming)?;
+        operands.extend(dependency);
+        Ok(incoming)
     }
 
     /// Require an async call to be awaited at its source position so its retained loans have a bounded lifetime.
@@ -839,29 +923,7 @@ impl Builder<'_> {
             });
         }
         let outgoing = self.expression(expression, incoming, true)?;
-        let root = Root::Temporary {
-            owner: self.owner.clone(),
-            expression: expression.span,
-            invocation,
-        };
-        self.graph.permissions.insert(
-            root.clone(),
-            Permission {
-                exclusive: true,
-                writable: true,
-                transferable: true,
-            },
-        );
-        Ok((
-            Path {
-                place: Place {
-                    root,
-                    projection: Vec::new(),
-                },
-                through: None,
-            },
-            outgoing,
-        ))
+        Ok((self.call_temporary(expression.span, invocation), outgoing))
     }
 
     /// A borrowed argument derives its permissions from the evaluated source. Exclusive access and permission to

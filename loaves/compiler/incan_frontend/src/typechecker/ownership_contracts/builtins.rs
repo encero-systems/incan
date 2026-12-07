@@ -20,6 +20,11 @@ use incan_semantics_core::SurfaceFeatureKey;
 
 use super::flow::{Graph, LoanId};
 
+/// Authenticate the receiver loan produced by the selected exclusive Option payload accessor.
+pub(super) fn selects_mutable_option_payload(facts: &TypeCheckInfo, span: Span) -> bool {
+    facts.resolved_builtin_method_call(span) == Some(BuiltinMethodId::Option(OptionMethodId::AsMut))
+}
+
 /// Whether the checked builtin evaluates its receiver and inputs as reads. These families return independent
 /// storage, except for collection elements whose checked result can retain an existing loan.
 pub(super) fn observes_inputs(operation: BuiltinMethodId, arguments: &[CallArg]) -> bool {
@@ -34,6 +39,21 @@ pub(super) fn observes_inputs(operation: BuiltinMethodId, arguments: &[CallArg])
             | BuiltinMethodId::Result(ResultMethodId::IsOk | ResultMethodId::IsErr)
             | BuiltinMethodId::Option(OptionMethodId::Copied)
     ) || (operation == BuiltinMethodId::Dict(DictMethodId::Get) && arguments.len() == 1)
+}
+
+/// Whether the selected Result method consumes its carrier and calls a callback synchronously.
+pub(super) fn transforms_result(operation: BuiltinMethodId) -> bool {
+    matches!(
+        operation,
+        BuiltinMethodId::Result(
+            ResultMethodId::Map
+                | ResultMethodId::MapErr
+                | ResultMethodId::AndThen
+                | ResultMethodId::OrElse
+                | ResultMethodId::Inspect
+                | ResultMethodId::InspectErr
+        )
+    )
 }
 
 /// Whether the selected carrier operation extracts its payload by value.

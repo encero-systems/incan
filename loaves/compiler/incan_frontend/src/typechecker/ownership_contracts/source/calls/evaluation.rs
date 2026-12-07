@@ -4,10 +4,9 @@
 use super::super::super::flow::{InputEvaluation, Invocation, InvocationArgument, ValueUseKind};
 use super::super::super::{InputCall, InputCallKind};
 use super::super::call_results::{conditional_result, plain_result};
+use super::super::retained_results::RetainedResult;
 use super::super::value_uses::OrdinaryArgumentKind;
-use super::super::{
-    Access, Builder, Event, LoanId, OwnershipMode, Path, Permission, Place, ResolvedType, Root, Unavailable,
-};
+use super::super::{Access, Builder, Event, LoanId, OwnershipMode, Path, ResolvedType, Root, Unavailable};
 use super::two_phase::{Reservation, ReservedSlot};
 use crate::ast::{CallArg, Expr, ParamKind, Receiver, Span, Spanned};
 use incan_lang::lang::builtins::BuiltinMethodId;
@@ -214,7 +213,11 @@ impl Builder<'_> {
         if let Some(source) = &source {
             self.constrained.insert(source.root.clone());
         }
-        let dependencies = if let Some(relation) = self.native_result_relation(receiver)? {
+        let dependencies = if self.prospective && source.is_none() {
+            let result = self.evaluate_input_value(receiver, incoming, true)?;
+            incoming = result.incoming;
+            result.loans
+        } else if let Some(relation) = self.native_result_relation(receiver)? {
             let (evaluated, dependencies) = self.evaluate_native_result(receiver, &relation, incoming)?;
             incoming = evaluated;
             dependencies
@@ -259,75 +262,18 @@ impl Builder<'_> {
         // A chained direct view continues on the place its inner call substituted. An aggregate temporary
         // owns distinct storage while retaining the loans carried by that value, so the outer call borrows
         // the temporary and keeps every carried dependency live through invocation.
-        let aggregate = self
-            .call_relation(receiver)?
-            .filter(|relation| !relation.component.is_empty() && relation.carried.is_none());
-        let generic_slot = self.generic_result_slot(receiver);
-        let (evaluated, dependencies) = match (aggregate, generic_slot) {
-            (Some(relation), _) => {
-                let (evaluated, dependencies) = self.evaluate_aggregate_view_call(receiver, relation, incoming)?;
-                (evaluated, Some(dependencies))
-            }
-            (None, Some(slot)) => {
-                let result = self.evaluate_generic_result(receiver, slot, incoming)?;
-                (result.incoming, Some(result.loans))
-            }
-            (None, None) => (incoming, None),
-        };
-        incoming = evaluated;
-        let source = if let Some(dependencies) = dependencies {
-            let root = Root::Temporary {
-                owner: self.owner.clone(),
-                expression: receiver.span,
-                invocation: span,
-            };
-            self.graph.permissions.insert(
-                root.clone(),
-                Permission {
-                    exclusive: true,
-                    writable: true,
-                    transferable: true,
-                },
-            );
-            invocation.receiver_dependencies = dependencies;
-            Path {
-                place: Place {
-                    root,
-                    projection: Vec::new(),
-                },
-                through: None,
-            }
+        let source = if self.prospective {
+            let (source, result) = self.borrowed_call_input(receiver, span, incoming)?;
+            incoming = result.incoming;
+            invocation.receiver_dependencies = result.loans;
+            source
         } else {
-            if let Some(plan) = receiver_value_use {
-                incoming = self.apply_value_use(receiver, plan, incoming)?;
-                let root = Root::Temporary {
-                    owner: self.owner.clone(),
-                    expression: receiver.span,
-                    invocation: span,
-                };
-                self.graph.permissions.insert(
-                    root.clone(),
-                    Permission {
-                        exclusive: true,
-                        writable: true,
-                        transferable: true,
-                    },
-                );
-                Path {
-                    place: Place {
-                        root,
-                        projection: Vec::new(),
-                    },
-                    through: None,
-                }
-            } else {
-                let (source, evaluated) = self.borrowed_input_source(receiver, span, incoming)?;
-                incoming = evaluated;
-                source
-            }
+            let (source, result) = self.executable_borrowed_receiver(receiver, span, receiver_value_use, incoming)?;
+            incoming = result.incoming;
+            invocation.receiver_dependencies = result.loans;
+            source
         };
-        // A `mut self` receiver is Rust's two-phase autoref: outside the whole-body proof it is reserved, as a
-        // shared loan, until the call.
+        // A `mut self` receiver gets its checked reservation in the native borrow profile.
         let mutable = call.receiver == Some(Receiver::Mutable);
         let reserved = mutable && self.checker.native_borrow_pass;
         let loan = self.call_loan(source, mutable && !reserved, mutable && !reserved, receiver.span);
@@ -350,6 +296,48 @@ impl Builder<'_> {
             source_node: Some(source_node),
         });
         Ok(incoming)
+    }
+
+    /// Keep executable admission on its current proof while deriving the receiver's place and dependencies.
+    fn executable_borrowed_receiver(
+        &mut self,
+        receiver: &Spanned<Expr>,
+        span: Span,
+        receiver_value_use: Option<super::super::value_uses::ValueUsePlan>,
+        incoming: Vec<usize>,
+    ) -> Result<(Path, RetainedResult), Unavailable> {
+        let aggregate = self
+            .call_relation(receiver)?
+            .filter(|relation| !relation.component.is_empty() && relation.carried.is_none());
+        let generic_slot = self.generic_result_slot(receiver);
+        let result = match (aggregate, generic_slot) {
+            (Some(relation), _) => {
+                let (evaluated, dependencies) = self.evaluate_aggregate_view_call(receiver, relation, incoming)?;
+                RetainedResult {
+                    incoming: evaluated,
+                    loans: dependencies,
+                }
+            }
+            (None, Some(slot)) => self.evaluate_generic_result(receiver, slot, incoming)?,
+            (None, None) => {
+                if let Some(plan) = receiver_value_use {
+                    RetainedResult {
+                        incoming: self.apply_value_use(receiver, plan, incoming)?,
+                        loans: Vec::new(),
+                    }
+                } else {
+                    let (source, evaluated) = self.borrowed_input_source(receiver, span, incoming)?;
+                    return Ok((
+                        source,
+                        RetainedResult {
+                            incoming: evaluated,
+                            loans: Vec::new(),
+                        },
+                    ));
+                }
+            }
+        };
+        Ok((self.call_temporary(receiver.span, span), result))
     }
 
     /// Evaluate one written argument in its selected slot and record its access, loan, source and evaluation nodes on
@@ -427,13 +415,34 @@ impl Builder<'_> {
         };
         let start_node = self.graph.nodes.len();
         incoming = self.event(incoming, Event::Nothing, expression.span);
-        let (outgoing, loan) = if ordinary || held {
+        let mut dependencies = Vec::new();
+        let mode = argument_mode(access, reserved);
+        let (outgoing, loan) = if self.prospective
+            && let Some(OwnershipMode::Borrowed | OwnershipMode::BorrowedMut) = mode
+        {
+            let (result, loan) = self.evaluate_prospective_loan(
+                expression,
+                span,
+                incoming,
+                mode == Some(OwnershipMode::BorrowedMut),
+                call.parameters[slot].is_mut,
+            )?;
+            dependencies = result.loans;
+            (result.incoming, Some(loan))
+        } else if self.prospective && source.is_none() {
+            let result = self.evaluate_input_value(expression, incoming, true)?;
+            dependencies = result.loans;
+            (result.incoming, None)
+        } else if ordinary || held {
+            if let Some(place) = &source {
+                dependencies.extend_from_slice(self.graph.stored_dependencies(place));
+            }
             (self.expression(expression, incoming, held && !ordinary_read)?, None)
         } else {
             self.call_argument(
                 expression,
                 &call.parameters[slot],
-                argument_mode(access, reserved),
+                mode,
                 ordinary_argument,
                 closed_enum_parameter_observer,
                 selected_result_map_err,
@@ -449,17 +458,12 @@ impl Builder<'_> {
                 incoming,
             )?
         };
-        incoming = outgoing;
-        let source_node = if source.is_some() || loan.is_some() {
-            Some(*incoming.first().filter(|_| incoming.len() == 1).ok_or(Unavailable {
-                span: expression.span,
-                reason: "argument source requires one final evaluated event".into(),
-            })?)
-        } else {
-            None
-        };
-        let end_node = self.graph.nodes.len();
-        incoming = self.event(incoming, Event::Nothing, expression.span);
+        let (evaluation, incoming) = self.finish_argument_evaluation(
+            expression.span,
+            start_node,
+            source.is_some() || loan.is_some(),
+            outgoing,
+        )?;
         if let Some(loan) = loan
             && reserved
         {
@@ -487,14 +491,57 @@ impl Builder<'_> {
             },
             loan,
             source: loan.map(|loan| self.graph.loans[loan.0].source.clone()).or(source),
+            dependencies,
             closed_enum_parameter_observer,
-            evaluation: InputEvaluation {
+            evaluation,
+        });
+        Ok(incoming)
+    }
+
+    /// Borrow an evaluated argument once and carry loans inside its value to invocation completion.
+    fn evaluate_prospective_loan(
+        &mut self,
+        expression: &Spanned<Expr>,
+        invocation: Span,
+        incoming: Vec<usize>,
+        exclusive: bool,
+        writable: bool,
+    ) -> Result<(RetainedResult, LoanId), Unavailable> {
+        let (source, mut result) = self.borrowed_call_input(expression, invocation, incoming)?;
+        let loan = self.call_loan(source, exclusive, writable, expression.span);
+        result.incoming = self.event(result.incoming, Event::Borrow(loan), expression.span);
+        Ok((result, loan))
+    }
+
+    /// Anchor one evaluated argument and its source event before later written inputs can start.
+    fn finish_argument_evaluation(
+        &mut self,
+        span: Span,
+        start_node: usize,
+        has_source: bool,
+        incoming: Vec<usize>,
+    ) -> Result<(InputEvaluation, Vec<usize>), Unavailable> {
+        let source_node = if has_source {
+            let &[source] = incoming.as_slice() else {
+                return Err(Unavailable {
+                    span,
+                    reason: "argument source requires one final evaluated event".into(),
+                });
+            };
+            Some(source)
+        } else {
+            None
+        };
+        let end_node = self.graph.nodes.len();
+        let outgoing = self.event(incoming, Event::Nothing, span);
+        Ok((
+            InputEvaluation {
                 start_node,
                 end_node,
                 source_node,
             },
-        });
-        Ok(incoming)
+            outgoing,
+        ))
     }
 
     /// Only authored, ordinary immutable slots defer to Body IR. Explicit inputs and checked builtin operations
