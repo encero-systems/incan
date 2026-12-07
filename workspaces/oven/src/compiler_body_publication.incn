@@ -56,6 +56,7 @@ from compiler_plan_modules import (
     plan_module_admissions,
     stage_plan_modules,
 )
+from compiler_plan_reads import PlanReads
 from compiler_plan_values import AdmittedPlanModule, RetainedPlanInputs
 from compiler_body_demand_settlement import stage_scalar_lowering
 from compiler_body_fallbacks import fallback_lowering_event, retained_namespace_event
@@ -184,6 +185,7 @@ pub def prepare_compiled_bodies(
     captured_positions: Dict[str, bytes] = {},
     admission_report: Option[Path] = None,
     retained_plans: RetainedPlanInputs = RetainedPlanInputs(),
+    plan_reads: PlanReads = PlanReads(),
     cutoff: EditCutoff = EditCutoff(),
     compiler: str = "",
     mut captured_sources: Dict[str, SourceProjection] = {},
@@ -262,6 +264,7 @@ pub def prepare_compiled_bodies(
         covered,
         admission_report,
         retained_plans,
+        plan_reads,
         cutoff,
         authenticated.scopes,
         plan_admissions,
@@ -554,6 +557,7 @@ def prepare_optional_lowering_records(
     covered: CoveredBodyOwners = CoveredBodyOwners(),
     admission_report: Option[Path] = None,
     retained_plans: RetainedPlanInputs = RetainedPlanInputs(),
+    plan_reads: PlanReads = PlanReads(),
     cutoff: EditCutoff = EditCutoff(),
     scopes: Borrowed[ExecutableScopeInputs],
     plan_admissions: Option[PlanModuleAdmissions],
@@ -621,6 +625,7 @@ def prepare_optional_lowering_records(
             plan_modules,
             [module for module in covered.module_owners.keys()],
             retained_plans,
+            plan_reads,
             cutoff,
             admissions, refusals,
         )?
@@ -1014,6 +1019,7 @@ def prepare_lowering_records(
     admitted: list[AdmittedPlanModule] = [],
     covered_modules: list[str] = [],
     retained_plans: RetainedPlanInputs = RetainedPlanInputs(),
+    plan_reads: PlanReads = PlanReads(),
     cutoff: EditCutoff = EditCutoff(),
     admissions: Borrowed[PlanModuleAdmissions], refusals: Option[PlanRefusalReport] = None,
 ) -> Result[LoweringDemandWork, str]:
@@ -1035,7 +1041,7 @@ def prepare_lowering_records(
         bodies[value.symbol] = value
     scalar = stage_scalar_lowering(
         prepared, source, orders, scope, selected, cutoff, unit, origin, events, bodies, rechecked, fallbacks,
-        namespaces, retained_plans,
+        namespaces, retained_plans, plan_reads,
     )?
     mut plan_keys = scalar.keys
     mut interface_namespace = scalar.namespace
