@@ -96,6 +96,28 @@ pub struct RustAutoTraitImpl {
     pub complete: bool,
 }
 
+/// Explicit Rust implementation polarity as recorded on a declaration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RustImplPolarity {
+    /// The matching implementation proves the predicate.
+    Positive,
+    /// The matching implementation opts out of the predicate.
+    Negative,
+}
+
+/// Exact storage of a Rust declaration's field or enum payload slot, including source-private members.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RustStoredField {
+    /// The declaring variant, when the field is an enum payload.
+    pub variant: Option<String>,
+    /// The field name or tuple index assigned by Rust.
+    pub name: String,
+    /// Native type after resolving projections in the field's declaration environment.
+    pub type_display: String,
+    /// Source accessibility of this slot. Recording it does not grant access.
+    pub visibility: RustVisibility,
+}
+
 /// The indexed key for a native owner's thread-safety evidence. The suffix is unspellable as a Rust path.
 pub fn rust_thread_safety_key(owner: &str) -> String {
     format!("{owner}{THREAD_SAFETY_SUFFIX}")

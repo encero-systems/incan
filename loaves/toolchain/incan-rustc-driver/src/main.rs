@@ -106,7 +106,7 @@ const CHECK_CERTIFICATE: &str = "incan.compiler-check/1\n";
 
 const USAGE: &str = "usage: incan-rustc-driver --unit UNIT CRATE OUTPUT SYSROOT [--certify PATH] [OPTIONS] | --rustc-handoff PATH | \
                      --source-interface UNIT SYSROOT DIRECTORY [OPTIONS] | --dependencies UNIT SYSROOT [OPTIONS] | --compiler-records INSTALLED OUTPUT | \
-                     --check UNIT SYSROOT [--format text|json] [--certify PATH] [--checked-bodies PATH | --checked-body-counts PATH] [--retain-checked-modules] [--editor-document] [OPTIONS] | --explain CODE | --fmt UNIT PATH [--check] | --source-files PATH | --rust-imports UNIT [--source-graph] | --emit-model PATH MODEL incan|json [LABEL] | --editor-loaves UNIT OUTPUT | --codegraph UNIT SYSROOT OUTPUT [INTERFACE] | --read-codegraph GRAPH ROOT GROUP [FIELDS_JSON] | --read-codegraph-origins GRAPH... | --rust-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-compile-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-abi SYSROOT OUTPUT CRATE... [--target TRIPLE] [--extern CRATE=RLIB] [--search DIR] | --resident SOCKET GENERATION READY HOME | --identity SYSROOT | --unit-schema\n\
+                     --check UNIT SYSROOT [--format text|json] [--certify PATH] [--checked-bodies PATH | --checked-body-counts PATH] [--retain-checked-modules] [--editor-document] [OPTIONS] | --explain CODE | --fmt UNIT PATH [--check] | --source-files PATH | --rust-imports UNIT [--source-graph] | --emit-model PATH MODEL incan|json [LABEL] | --editor-loaves UNIT OUTPUT | --codegraph UNIT SYSROOT OUTPUT [INTERFACE] | --read-codegraph GRAPH ROOT GROUP [FIELDS_JSON] | --read-codegraph-origins GRAPH... | --rust-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-compile-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-abi SYSROOT OUTPUT CRATE... [--target TRIPLE] [--extern CRATE=RLIB] [--search DIR] [--timings] | --resident SOCKET GENERATION READY HOME | --identity SYSROOT | --unit-schema\n\
                      OPTIONS: --rustc-arg ARG, --library, --no-codegraph, --inspection, --shared-native DIR, --toolchain-root DIR, --bakery-root DIR, --graph-body-records PATH, --graph-body-output PATH (native artifacts and ABI caches come from UNIT)";
 
 /// Compile an Incan unit (`--unit`, or serially from a `--resident` worker, with rustc in a fresh driver process that
@@ -422,6 +422,7 @@ fn rust_abi(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut externs = Vec::new();
     let mut search = Vec::new();
     let mut target = None;
+    let mut timed = false;
     let mut remaining = rest.iter();
     while let Some(argument) = remaining.next() {
         match argument.as_str() {
@@ -432,19 +433,36 @@ fn rust_abi(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 externs.push((name.to_owned(), std::path::PathBuf::from(path)));
             }
             "--search" => search.push(std::path::PathBuf::from(remaining.next().ok_or(USAGE)?)),
+            "--timings" => timed = true,
             name => {
                 crates.insert(name.to_owned());
             }
         }
     }
-    let facts = rust_facts::extract(rust_facts::RustFactsRequest {
-        sysroot: Path::new(sysroot),
-        target,
-        externs: &externs,
-        search: &search,
-        scope: rust_facts::RustFactsScope::Crates(crates),
-    })?;
-    std::fs::write(output, incan_frontend::rust_abi_cache::encode_rust_abi_cache(&facts)?)?;
+    let (facts, timings) = rust_facts::extract_profiled(
+        rust_facts::RustFactsRequest {
+            sysroot: Path::new(sysroot),
+            target,
+            externs: &externs,
+            search: &search,
+            scope: rust_facts::RustFactsScope::Crates(crates),
+        },
+        timed,
+    )?;
+    let started = timed.then(std::time::Instant::now);
+    let encoded = incan_frontend::rust_abi_cache::encode_native_facts(&facts)?;
+    let write = timed.then(std::time::Instant::now);
+    std::fs::write(output, encoded)?;
+    if let (Some(timings), Some(started), Some(write)) = (timings, started, write) {
+        eprintln!(
+            "Rust ABI seconds\trustc_load={:.6}\tlookup={:.6}\tdeclarations={:.6}\tencode={:.6}\twrite={:.6}",
+            timings.rustc_load.as_secs_f64(),
+            timings.lookup.as_secs_f64(),
+            timings.declarations.as_secs_f64(),
+            (write - started).as_secs_f64(),
+            write.elapsed().as_secs_f64(),
+        );
+    }
     Ok(())
 }
 

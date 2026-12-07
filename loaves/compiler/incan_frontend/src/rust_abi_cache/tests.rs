@@ -1,0 +1,322 @@
+use crate::test_rows::{MutRow, run_mut_rows};
+use std::collections::BTreeMap;
+
+use incan_lang::interop::{
+    RustAssociatedTypeBinding, RustImplementedTrait, RustItemKind, RustItemMetadata, RustModuleChild,
+    RustModuleChildKind, RustModuleInfo, RustTypeInfo, RustVisibility,
+};
+
+use super::{
+    HEADER_LENGTH, LibraryDeclarationKey, LibraryDeclarationKind, NativeDeclaration, NativeFacts,
+    RUST_ABI_CACHE_VERSION, RustAbiCache, RustAbiCacheError, SHIPPED_INDEX_VERSION, ShippedRustAbiCache,
+    encode_native_facts, encode_rust_abi_cache, pack, section_lengths, unpack,
+};
+
+/// Alter only the physical dictionary's hash for the selected declaration kind, leaving its cells intact.
+fn with_unknown_schema(mut bytes: Vec<u8>, kind: LibraryDeclarationKind) -> Result<Vec<u8>, RustAbiCacheError> {
+    let [(index, _), (symbols, _), (stored, raw)] = section_lengths(&bytes)?;
+    let start = HEADER_LENGTH + index + symbols;
+    let end = start + stored;
+    let mut directory = unpack(&bytes[start..end], raw)?;
+    let earlier = (1u16 << (kind.slot() - 1)) - 1;
+    let present = u16::from_le_bytes([directory[0], directory[1]]);
+    let hash_position = 2 + super::position((present & earlier).count_ones())? * 32;
+    directory[hash_position] ^= 0x80;
+    let directory = pack(&directory)?;
+    bytes[36..44].copy_from_slice(&super::widen(directory.len())?.to_le_bytes());
+    bytes.splice(start..end, directory);
+    Ok(bytes)
+}
+
+/// Write the index sections of the selected predecessor. The reader requests those paths without decoding payloads.
+fn predecessor_index(current: &[u8], version: u32) -> Result<Vec<u8>, RustAbiCacheError> {
+    use internal_models_native::library_declaration_index::{
+        encode_library_blocks, encode_library_index, encode_library_symbols,
+    };
+
+    let payload_start = HEADER_LENGTH
+        + section_lengths(current)?
+            .iter()
+            .map(|(stored, _)| stored)
+            .sum::<usize>();
+    let mut cache = RustAbiCache::decode(current)?;
+    for block in &mut cache.directory {
+        block.offset -= super::widen(payload_start)?;
+    }
+    let sections = if version == 14 {
+        let index = cache
+            .index
+            .into_iter()
+            .map(|(path, at)| (path, u64::from(at.block), u64::from(at.offset), u64::from(at.length)))
+            .collect();
+        [
+            encode_library_index(index).map_err(RustAbiCacheError::Record)?,
+            encode_library_symbols(cache.strings).map_err(RustAbiCacheError::Record)?,
+            encode_library_blocks(
+                cache
+                    .directory
+                    .into_iter()
+                    .map(|at| (at.offset, at.length, at.raw_length)),
+            )
+            .map_err(RustAbiCacheError::Record)?,
+        ]
+    } else {
+        let encode_error = |error: postcard::Error| RustAbiCacheError::Record(error.to_string());
+        [
+            postcard::to_allocvec(&cache.index.into_iter().collect::<Vec<_>>()).map_err(encode_error)?,
+            postcard::to_allocvec(&cache.strings).map_err(encode_error)?,
+            postcard::to_allocvec(&cache.directory).map_err(encode_error)?,
+        ]
+    };
+    let stored = sections
+        .iter()
+        .map(|section| pack(section))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut bytes = version.to_le_bytes().to_vec();
+    for (raw, stored) in sections.iter().zip(&stored) {
+        bytes.extend_from_slice(&super::widen(stored.len())?.to_le_bytes());
+        bytes.extend_from_slice(&super::widen(raw.len())?.to_le_bytes());
+    }
+    for section in stored {
+        bytes.extend(section);
+    }
+    bytes.extend_from_slice(&current[payload_start..]);
+    Ok(bytes)
+}
+
+/// A declaration admits its own kind's schema and reports the exact stored and expected hashes on refusal.
+#[test]
+fn a_rust_declaration_names_the_unknown_schema() -> Result<(), String> {
+    use internal_models_native::library_declaration_rows::library_declaration_schema_hash;
+    let path = "provider::VALUE".to_owned();
+    let key = LibraryDeclarationKey {
+        kind: LibraryDeclarationKind::Const,
+        identity: path.clone(),
+    };
+    let mut facts = NativeFacts::from([(
+        path.clone(),
+        RustItemMetadata {
+            canonical_path: path.clone(),
+            definition_path: None,
+            visibility: RustVisibility::Public,
+            kind: RustItemKind::Constant {
+                type_display: "i64".to_owned(),
+            },
+        },
+    )]);
+    facts.declarations.insert(
+        path.clone(),
+        NativeDeclaration {
+            definition: key.clone(),
+            defining_library: "provider".to_owned(),
+            alias: None,
+            exporting_library: None,
+            body_digest: None,
+            references: Vec::new(),
+            fields: Vec::new(),
+        },
+    );
+    let bytes = encode_native_facts(&facts)?;
+    assert!(RustAbiCache::decode(&bytes)?.get(&path)?.is_some());
+    let cache = RustAbiCache::decode_owned(with_unknown_schema(bytes, key.kind)?)?;
+    let Err(refusal) = cache.get(&path) else {
+        return Err("unknown schema was admitted".into());
+    };
+    let expected = library_declaration_schema_hash(key.kind)?.to_vec();
+    let mut actual = expected.clone();
+    actual[0] ^= 0x80;
+    let hex = |bytes: &[u8]| bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let refusal = refusal.to_string();
+    assert!(
+        refusal.contains(&format!(
+            "unknown schema for record `{path}` (const): recorded {}, expected {}",
+            hex(&actual),
+            hex(&expected),
+        )),
+        "{refusal}"
+    );
+    Ok(())
+}
+
+/// A module item whose children repeat the same names, as crate facts do.
+fn module(path: &str, children: usize) -> RustItemMetadata {
+    RustItemMetadata {
+        canonical_path: path.to_owned(),
+        definition_path: Some(format!("{path}::inner")),
+        visibility: RustVisibility::Public,
+        kind: RustItemKind::Module(RustModuleInfo {
+            children: (0..children)
+                .map(|child| RustModuleChild {
+                    name: format!("child_{}", child % 7),
+                    kind_hint: RustModuleChildKind::Function,
+                })
+                .collect(),
+        }),
+    }
+}
+
+/// A type item carrying deliberately large trait facts that an alias-only read must skip.
+fn type_item(path: &str, alias_target: Option<&str>, implementations: usize) -> RustItemMetadata {
+    RustItemMetadata {
+        canonical_path: path.to_owned(),
+        definition_path: None,
+        visibility: RustVisibility::Public,
+        kind: RustItemKind::Type(RustTypeInfo {
+            type_params: vec!["T".to_owned()],
+            alias_target: alias_target.map(str::to_owned),
+            implemented_traits: (0..implementations)
+                .map(|index| RustImplementedTrait {
+                    path: format!("demo::Trait{index}"),
+                    mutable_reference: false,
+                    self_type: format!("{path}<T>"),
+                    type_params: vec!["T".to_owned()],
+                    const_params: Vec::new(),
+                    type_arguments: vec!["T".to_owned()],
+                    bounds: Vec::new(),
+                    associated_type_bindings: vec![RustAssociatedTypeBinding {
+                        name: "Output".to_owned(),
+                        value_path: "T".to_owned(),
+                    }],
+                })
+                .collect(),
+            ..RustTypeInfo::default()
+        }),
+    }
+}
+
+/// Enough items to span several record blocks.
+fn items() -> BTreeMap<String, RustItemMetadata> {
+    (0..3000)
+        .map(|item| {
+            let path = format!("demo::module_{item:04}");
+            (path.clone(), module(&path, 40))
+        })
+        .collect()
+}
+
+#[test]
+fn an_alias_lookup_does_not_restore_the_whole_item() -> Result<(), String> {
+    let alias_path = "demo::Result";
+    let nominal_path = "demo::Container";
+    let items = BTreeMap::from([
+        (
+            alias_path.to_owned(),
+            type_item(alias_path, Some("core::result::Result<T, std::io::Error>"), 10_000),
+        ),
+        (nominal_path.to_owned(), type_item(nominal_path, None, 10_000)),
+    ]);
+    let bytes = encode_rust_abi_cache(&items)?;
+    let cache = RustAbiCache::decode(&bytes)?;
+
+    let alias = cache
+        .get_type_alias(alias_path)?
+        .ok_or_else(|| "the cache omitted its alias item".to_owned())?
+        .into_alias()
+        .ok_or_else(|| "the type alias was classified as another item".to_owned())?;
+
+    assert_eq!(alias.type_params, ["T"]);
+    assert_eq!(alias.target, "core::result::Result<T, std::io::Error>");
+    let nominal = cache
+        .get_type_alias(nominal_path)?
+        .ok_or_else(|| "the cache omitted its nominal item".to_owned())?;
+    assert_eq!(nominal, super::RustTypeAliasLookup::NotAlias);
+    assert_eq!(cache.full_item_restorations(), 0);
+    assert!(cache.get(nominal_path)?.is_some());
+    assert_eq!(cache.full_item_restorations(), 1);
+    Ok(())
+}
+
+#[test]
+fn abi_items_cases() {
+    run_mut_rows(ABI_ITEMS_CASES, items);
+}
+
+const ABI_ITEMS_CASES: &[MutRow<BTreeMap<String, RustItemMetadata>, String>] = &[
+    MutRow {
+        name: "a_cache_round_trips_across_blocks_and_stays_small",
+        check: |items| {
+            let bytes = encode_rust_abi_cache(&items)?;
+            let cache = RustAbiCache::decode(&bytes)?;
+            assert!(cache.directory.len() > 1, "the records span more than one block");
+            assert_eq!(cache.len(), items.len());
+            assert_eq!(cache.get("demo::module_1500")?, items.get("demo::module_1500").cloned());
+            assert_eq!(cache.get("demo::absent")?, None);
+            assert!(cache.covers_crate("demo"));
+            let plain: usize = items
+                .values()
+                .map(|item| postcard::to_allocvec(item).map_or(0, |bytes| bytes.len()))
+                .sum();
+            assert!(
+                bytes.len() * 10 < plain,
+                "{} encoded bytes against {plain} plain",
+                bytes.len()
+            );
+            assert_eq!(cache.into_items()?, items);
+            Ok(())
+        },
+    },
+    MutRow {
+        name: "a_file_backed_cache_reads_records_on_demand",
+        check: |items| {
+            let directory = std::env::temp_dir().join(format!("incan-abi-cache-test-{}", std::process::id()));
+            std::fs::create_dir_all(&directory).map_err(|error| {
+                format!(
+                    "cannot create test ABI cache directory {}: {error}",
+                    directory.display()
+                )
+            })?;
+            let path = directory.join("demo.rustabi");
+            std::fs::write(&path, encode_rust_abi_cache(&items)?)
+                .map_err(|error| format!("cannot write test ABI cache {}: {error}", path.display()))?;
+            let cache = RustAbiCache::open(&path)?;
+            for probe in ["demo::module_0000", "demo::module_2999", "demo::module_0001"] {
+                assert_eq!(cache.get(probe)?, items.get(probe).cloned());
+            }
+            let changed_cache = RustAbiCache::open(&path)?;
+            std::fs::write(&path, b"changed")
+                .map_err(|error| format!("cannot replace test ABI cache {}: {error}", path.display()))?;
+            let changed = changed_cache
+                .get("demo::module_0000")
+                .err()
+                .ok_or_else(|| "a changed file-backed cache was accepted".to_owned())?
+                .to_string();
+            if !changed.contains("read") || !changed.contains(&path.display().to_string()) {
+                return Err(format!("changed ABI cache error lacks operation or path: {changed}"));
+            }
+            std::fs::remove_dir_all(&directory).map_err(|error| {
+                format!(
+                    "cannot remove test ABI cache directory {}: {error}",
+                    directory.display()
+                )
+            })?;
+            Ok(())
+        },
+    },
+    MutRow {
+        name: "an_older_shipped_cache_is_a_miss_and_a_newer_one_is_refused",
+        check: |items| {
+            let current = encode_rust_abi_cache(&items)?;
+            for version in SHIPPED_INDEX_VERSION..RUST_ABI_CACHE_VERSION {
+                let stale_paths = match RustAbiCache::decode_shipped(predecessor_index(&current, version)?)? {
+                    ShippedRustAbiCache::Previous(paths) => paths,
+                    ShippedRustAbiCache::Current(_) => {
+                        return Err(format!("layout {version} was decoded as current records"));
+                    }
+                };
+                assert_eq!(stale_paths, items.keys().cloned().collect());
+            }
+
+            let mut newer = current;
+            newer[0..4].copy_from_slice(&(RUST_ABI_CACHE_VERSION + 1).to_le_bytes());
+            let error = match RustAbiCache::decode_shipped(newer) {
+                Ok(_) => return Err("a newer layout was accepted".to_owned()),
+                Err(error) => error,
+            };
+            assert!(
+                matches!(error, RustAbiCacheError::Version(version) if version == RUST_ABI_CACHE_VERSION + 1),
+                "{error}"
+            );
+            Ok(())
+        },
+    },
+];

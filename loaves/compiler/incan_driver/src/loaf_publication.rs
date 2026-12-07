@@ -45,6 +45,7 @@ use incan_frontend::registry_metadata::{
     CHECKED_REGISTRY_METADATA_SCHEMA_VERSION, CheckedRegistryMetadataModule, CheckedRegistryMetadataPackage,
     CheckedRegistryPackageIdentity, collect_checked_registry_metadata, materialize_registry_reexport_projections,
 };
+use incan_frontend::rust_abi_cache::{LibraryDeclarationKey, LibraryDeclarationKind, NativeDeclaration};
 use incan_frontend::typechecker::{TypeCheckInfo, TypeChecker};
 use incan_lang::interop::{RustItemKind, RustItemMetadata};
 use incan_semantics_core::body_ir::BodyIrModule;
@@ -148,6 +149,7 @@ pub struct PublicationFacts {
     checked_vocabulary: Option<vocab::CheckedVocabularyCapture>,
     /// First inspected fact per exact canonical query path, shared across module visits until ABI publication.
     rust_items: BTreeMap<String, Arc<RustItemMetadata>>,
+    rust_declarations: BTreeMap<String, NativeDeclaration>,
     /// The unit-wide extraction is shared by all checked modules and contributes its storage records once.
     retained_thread_safety: bool,
 }
@@ -164,6 +166,7 @@ impl PublicationFacts {
             alias_modules: Vec::new(),
             registry_modules: Vec::new(),
             rust_items: BTreeMap::new(),
+            rust_declarations: BTreeMap::new(),
             retained_thread_safety: false,
             inspection: false,
             checked_vocabulary: None,
@@ -288,6 +291,11 @@ impl PublicationFacts {
                 self.rust_items
                     .entry(metadata.canonical_path.clone())
                     .or_insert(metadata);
+                if let Some(declaration) = checker.loaves.rust_abi_origin(&path) {
+                    self.rust_declarations
+                        .entry(path)
+                        .or_insert_with(|| Arc::unwrap_or_clone(declaration));
+                }
             }
         }
     }
@@ -358,6 +366,9 @@ impl PublicationFacts {
         }
         manifest.rust_abi =
             LibraryRustAbi::from_items(self.rust_items.into_values().map(Arc::unwrap_or_clone).collect());
+        if let Some(abi) = &mut manifest.rust_abi {
+            abi.declarations = self.rust_declarations;
+        }
         // A project's shared library publishes its package-internal section; no other Loaf does (DD-0007). It lists
         // the defaults its public family leaves required, which the units of its own package may omit.
         if unit.program_checks {
@@ -675,25 +686,37 @@ fn prepare_rust_abi_cache(manifest: &mut LibraryManifest, index_reexports: bool)
         .identity_graph
         .exports
         .iter()
-        .filter_map(|export| export.target_path())
-        .filter(|path| path.first().is_some_and(|root| root == "rust"))
-        .map(|path| path[1..].join("::"))
-        .collect::<BTreeSet<_>>();
+        .filter_map(|export| {
+            let path = export.target_path()?;
+            (path.first().is_some_and(|root| root == "rust"))
+                .then(|| (path[1..].join("::"), export.public_path.join("::")))
+        })
+        .collect::<BTreeMap<_, _>>();
     let Some(abi) = &mut manifest.rust_abi else {
         return Ok(None);
     };
     let indexed = abi
         .items
         .iter()
-        .filter(|item| index_reexports || !public.contains(&item.canonical_path))
+        .filter(|item| index_reexports || !public.contains_key(&item.canonical_path))
         .map(|item| (item.canonical_path.as_str(), item))
         .collect::<BTreeMap<_, _>>();
     if indexed.is_empty() {
         return Ok(None);
     }
+    for (path, identity) in &public {
+        if let Some(declaration) = abi.declarations.get_mut(path) {
+            declaration.alias = Some(LibraryDeclarationKey {
+                kind: LibraryDeclarationKind::Alias,
+                identity: identity.clone(),
+            });
+            declaration.exporting_library = Some(manifest.name.clone());
+        }
+    }
     let bytes =
-        incan_frontend::rust_abi_cache::encode_rust_abi_entries(indexed.into_iter()).map_err(CliError::failure)?;
-    abi.items.retain(|item| public.contains(&item.canonical_path));
+        incan_frontend::rust_abi_cache::encode_selected_rust_abi_entries(indexed.into_iter(), &abi.declarations)
+            .map_err(CliError::failure)?;
+    abi.items.retain(|item| public.contains_key(&item.canonical_path));
     abi.cache_digest = Some(format!("sha256:{:x}", Sha256::digest(&bytes)));
     Ok(Some(bytes))
 }

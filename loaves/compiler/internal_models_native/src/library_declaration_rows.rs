@@ -1,0 +1,396 @@
+//! Language-neutral declaration records, addressed by kind and declaration identity.
+
+use std::collections::BTreeMap;
+use std::sync::LazyLock;
+
+use internal_models_bindings::{Description, Projection, Value, ValueField, description_hash, value_hash};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::crumb_rows::{ModelField, field_value, model_description, operation_budget, required_value};
+use crate::graph_crumb_fields::{decode_graph_row, encode_graph_row};
+
+const LANGUAGE: &[u8] = b"lang__";
+const LIBRARY: &[u8] = b"lib___";
+const EXPORTED: &[u8] = b"pub___";
+const SIGNATURE: &[u8] = b"sig___";
+const REFERENCES: &[u8] = b"refs__";
+const BODY: &[u8] = b"body__";
+const IDENTITY: &[u8] = b"ident_";
+const STORAGE: &[u8] = b"stor__";
+
+/// Declaration kinds shared by the Incan and Rust library facts producers.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub enum LibraryDeclarationKind {
+    Alias,
+    Partial,
+    Model,
+    Class,
+    Function,
+    Trait,
+    Enum,
+    TypeAlias,
+    Newtype,
+    Const,
+    Static,
+    MadePrivateType,
+}
+
+use LibraryDeclarationKind::{
+    Alias, Class, Const, Enum, Function, MadePrivateType, Model, Newtype, Partial, Static, Trait, TypeAlias,
+};
+
+/// Stable key for one declaration in a library or one of its dependency libraries.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct LibraryDeclarationKey {
+    pub kind: LibraryDeclarationKind,
+    pub identity: String,
+}
+
+/// An admitted declaration value. The signature uses the compiler's ordinary checked fact projection.
+/// The body digest authenticates separately demanded native or checked executable content.
+pub struct LibraryDeclarationRow {
+    pub language: String,
+    pub library: String,
+    pub exported: bool,
+    pub signature: Vec<u8>,
+    pub references: Vec<LibraryDeclarationKey>,
+    /// Signature-side information about private or dependent layout slots.
+    pub storage: Option<Vec<u8>>,
+    pub body_digest: Option<Vec<u8>>,
+}
+
+/// Stable model slots used by the declaration set's storage profiles.
+pub const LIBRARY_DECLARATION_KINDS: [LibraryDeclarationKind; 12] = [
+    Alias,
+    Partial,
+    Model,
+    Class,
+    Function,
+    Trait,
+    Enum,
+    TypeAlias,
+    Newtype,
+    Const,
+    Static,
+    MadePrivateType,
+];
+
+impl LibraryDeclarationKind {
+    /// Find a registered declaration kind by its language-independent wire name.
+    pub fn from_name(name: &str) -> Option<Self> {
+        LIBRARY_DECLARATION_KINDS.into_iter().find(|kind| kind.name() == name)
+    }
+
+    /// Stable nonzero slot for this kind. Zero is reserved for source path projections.
+    pub fn slot(self) -> usize {
+        self as usize + 1
+    }
+
+    /// Resolve a storage slot without decoding a declaration value.
+    pub fn from_slot(slot: usize) -> Option<Self> {
+        LIBRARY_DECLARATION_KINDS.get(slot.checked_sub(1)?).copied()
+    }
+
+    /// The registered name shared by the record key and model description.
+    pub fn name(self) -> &'static str {
+        match self {
+            Alias => "alias",
+            Partial => "partial",
+            Model => "model",
+            Class => "class",
+            Function => "function",
+            Trait => "trait",
+            Enum => "enum",
+            TypeAlias => "type-alias",
+            Newtype => "newtype",
+            Const => "const",
+            Static => "static",
+            MadePrivateType => "made-private-type",
+        }
+    }
+}
+
+/// Prepare the language-independent Crumb model and its full description digest for each registered kind.
+struct DeclarationSchema {
+    selector: [u8; 7],
+    description: Description,
+    hash: Vec<u8>,
+}
+
+static SCHEMAS: LazyLock<Result<BTreeMap<LibraryDeclarationKind, DeclarationSchema>, String>> = LazyLock::new(|| {
+    let fields = [
+        ModelField::non_canonical(BODY, "body_digest", "option<binary>"),
+        ModelField::new(IDENTITY, "identity", "string"),
+        ModelField::new(LANGUAGE, "language", "string"),
+        ModelField::new(LIBRARY, "defining_library", "string"),
+        ModelField::new(EXPORTED, "exported", "boolean"),
+        ModelField::new(REFERENCES, "references", "list<tuple<string,string>>"),
+        ModelField::new(SIGNATURE, "signature", "binary"),
+        ModelField::new(STORAGE, "storage", "option<binary>"),
+    ];
+    LIBRARY_DECLARATION_KINDS
+        .into_iter()
+        .map(|kind| {
+            let name = kind.name();
+            let path = format!("compiler.library.{name}");
+            let mut selector = [0; 7];
+            selector[..6].copy_from_slice(&Sha256::digest(path.as_bytes())[..6]);
+            let description = model_description(&selector, &path, &fields);
+            let mut budget = operation_budget(0)?;
+            let hash = description_hash(&description.metadata, &mut budget, false)
+                .map_err(|error| internal_models_bindings::crumb_message(&error))?
+                .digest;
+            Ok((
+                kind,
+                DeclarationSchema {
+                    selector,
+                    description,
+                    hash,
+                },
+            ))
+        })
+        .collect()
+});
+
+/// Encode a canonical declaration row and bind it to its full model description digest.
+pub fn encode_library_declaration(key: &LibraryDeclarationKey, row: LibraryDeclarationRow) -> Result<Vec<u8>, String> {
+    let schema = declaration_schema(key.kind)?;
+    let fields = row.into_fields(&key.identity);
+    let mut encoded = schema.hash.clone();
+    encoded.extend(encode_graph_row(&schema.selector, &schema.description, fields)?);
+    Ok(encoded)
+}
+
+/// Admit one record only. Schema mismatch diagnostics carry both digests before its fields are decoded.
+pub fn decode_library_declaration(
+    key: &LibraryDeclarationKey,
+    encoded: &[u8],
+) -> Result<LibraryDeclarationRow, String> {
+    let (identity, row) = decode_library_declaration_kind(key.kind, &key.identity, encoded)?;
+    if identity != key.identity {
+        return Err(format!(
+            "library declaration `{identity}` does not match `{}`",
+            key.identity
+        ));
+    }
+    Ok(row)
+}
+
+/// Read a declaration of the requested kind from an ordered library export index. The index knows the diagnostic
+/// name while the record supplies the full span-free declaration identity.
+pub fn decode_library_declaration_kind(
+    kind: LibraryDeclarationKind,
+    name: &str,
+    encoded: &[u8],
+) -> Result<(String, LibraryDeclarationRow), String> {
+    let schema = declaration_schema(kind)?;
+    let expected = &schema.hash;
+    let (actual, encoded) = encoded
+        .split_at_checked(expected.len())
+        .ok_or_else(|| format!("truncated schema hash for {} {name}", kind.name()))?;
+    require_library_declaration_schema(kind, name, actual)?;
+    let fields = decode_graph_row(encoded, &schema.selector, &schema.description, 8)?;
+    LibraryDeclarationRow::from_fields(fields)
+}
+
+/// Return the full description hash for a kind's shared logical declaration model.
+pub fn library_declaration_schema_hash(kind: LibraryDeclarationKind) -> Result<&'static [u8], String> {
+    Ok(&declaration_schema(kind)?.hash)
+}
+
+/// Verify the hash selected from a record set's schema dictionary before reading the record.
+pub fn require_library_declaration_schema(
+    kind: LibraryDeclarationKind,
+    name: &str,
+    actual: &[u8],
+) -> Result<(), String> {
+    let expected = library_declaration_schema_hash(kind)?;
+    if actual != expected {
+        return Err(format!(
+            "unknown schema for record `{}` ({}): recorded {}, expected {}",
+            name,
+            kind.name(),
+            crate::hex_text::hexlify(actual),
+            crate::hex_text::hexlify(expected),
+        ));
+    }
+    Ok(())
+}
+
+/// Bind the model description hash and the meaning of the signature, excluding consumer-observable body bytes.
+pub fn library_declaration_semantic_digest(
+    key: &LibraryDeclarationKey,
+    row: LibraryDeclarationRow,
+) -> Result<Vec<u8>, String> {
+    let schema = declaration_schema(key.kind)?;
+    let mut budget = operation_budget(0)?;
+    let digest = value_hash(
+        Value::Record(row.into_fields(&key.identity)),
+        &Projection::Canonical,
+        &mut budget,
+        false,
+    )
+    .map_err(|error| internal_models_bindings::crumb_message(&error))?;
+    let mut semantic = Sha256::new();
+    semantic.update(&schema.hash);
+    semantic.update(key.identity.as_bytes());
+    semantic.update(digest.digest);
+    Ok(semantic.finalize().to_vec())
+}
+
+/// Read the cached Crumb description and its schema hash.
+fn declaration_schema(kind: LibraryDeclarationKind) -> Result<&'static DeclarationSchema, String> {
+    SCHEMAS
+        .as_ref()
+        .map_err(Clone::clone)?
+        .get(&kind)
+        .ok_or_else(|| format!("unknown library declaration kind {}", kind.name()))
+}
+
+impl LibraryDeclarationRow {
+    /// Move the row into its Crumb fields. References are normalized by key and carry no embedded declaration.
+    fn into_fields(mut self, identity: &str) -> Vec<ValueField> {
+        self.references.sort_unstable();
+        self.references.dedup();
+        let references = self.references.into_iter().map(|reference| {
+            Value::Tuple(vec![
+                Value::Text(reference.kind.name().into()),
+                Value::Text(reference.identity),
+            ])
+        });
+        vec![
+            field_value(
+                BODY,
+                self.body_digest
+                    .map_or(Value::NoneValue, |digest| Value::Some(vec![Value::Binary(digest)])),
+                false,
+            ),
+            required_value(IDENTITY, Value::Text(identity.to_owned())),
+            required_value(LANGUAGE, Value::Text(self.language)),
+            required_value(LIBRARY, Value::Text(self.library)),
+            required_value(EXPORTED, Value::Boolean(self.exported)),
+            required_value(REFERENCES, Value::List(references.collect())),
+            required_value(SIGNATURE, Value::Binary(self.signature)),
+            required_value(
+                STORAGE,
+                self.storage
+                    .map_or(Value::NoneValue, |bytes| Value::Some(vec![Value::Binary(bytes)])),
+            ),
+        ]
+    }
+
+    /// Project owned declaration fields once after Crumb admits the row under the shared model.
+    fn from_fields(fields: Vec<ValueField>) -> Result<(String, Self), String> {
+        let fields: [Value; 8] = fields
+            .into_iter()
+            .map(|field| field.value)
+            .collect::<Vec<_>>()
+            .try_into()
+            .map_err(|_| "library declaration has the wrong number of fields")?;
+        let [
+            body,
+            Value::Text(identity),
+            Value::Text(language),
+            Value::Text(library),
+            Value::Boolean(exported),
+            Value::List(references),
+            Value::Binary(signature),
+            storage,
+        ] = fields
+        else {
+            return Err("invalid library declaration fields".to_owned());
+        };
+        let body_digest = optional_bytes(body)?;
+        let storage = optional_bytes(storage)?;
+        let references = references
+            .into_iter()
+            .map(decode_reference)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((
+            identity,
+            Self {
+                language,
+                library,
+                exported,
+                signature,
+                references,
+                storage,
+                body_digest,
+            },
+        ))
+    }
+}
+
+/// Recover a single present Crumb byte string or an absent optional field.
+fn optional_bytes(value: Value) -> Result<Option<Vec<u8>>, String> {
+    let bytes = match value {
+        Value::NoneValue => None,
+        Value::Some(mut items) if items.len() == 1 => match items.pop() {
+            Some(Value::Binary(bytes)) => Some(bytes),
+            _ => return Err("invalid optional declaration bytes".to_owned()),
+        },
+        _ => return Err("invalid optional declaration bytes".to_owned()),
+    };
+    Ok(bytes)
+}
+
+/// Project a reference key, checking its kind without demanding the referenced value.
+fn decode_reference(value: Value) -> Result<LibraryDeclarationKey, String> {
+    let Value::Tuple(parts) = value else {
+        return Err("invalid library declaration reference".to_owned());
+    };
+    let Ok([Value::Text(kind), Value::Text(identity)]) = <[Value; 2]>::try_from(parts) else {
+        return Err("invalid library declaration reference key".to_owned());
+    };
+    let kind = LibraryDeclarationKind::from_name(&kind)
+        .ok_or_else(|| format!("unknown library declaration kind {kind} in reference to {identity}"))?;
+    Ok(LibraryDeclarationKey { kind, identity })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Function, LibraryDeclarationKey, LibraryDeclarationRow, declaration_schema, decode_library_declaration,
+        encode_library_declaration, library_declaration_semantic_digest,
+    };
+
+    /// Schema errors identify the selected record, while body edits preserve its signature digest.
+    #[test]
+    fn library_declaration_records_bind_schema_separately_from_body() -> Result<(), String> {
+        let key = LibraryDeclarationKey {
+            kind: Function,
+            identity: "facet::read_length".into(),
+        };
+        let row = |body_digest| LibraryDeclarationRow {
+            language: "rust".into(),
+            library: "facet".into(),
+            exported: true,
+            signature: b"fn(&str) -> i64".to_vec(),
+            references: Vec::new(),
+            storage: None,
+            body_digest: Some(vec![body_digest; 32]),
+        };
+        let mut encoded = encode_library_declaration(&key, row(1))?;
+        assert_eq!(encoded, encode_library_declaration(&key, row(1))?);
+        assert_eq!(
+            decode_library_declaration(&key, &encoded)?.body_digest,
+            Some(vec![1; 32])
+        );
+        assert_ne!(encoded, encode_library_declaration(&key, row(2))?);
+        assert_eq!(
+            library_declaration_semantic_digest(&key, row(1))?,
+            library_declaration_semantic_digest(&key, row(2))?,
+        );
+        let expected = &declaration_schema(key.kind)?.hash;
+        encoded[0] ^= 1;
+        let error = decode_library_declaration(&key, &encoded)
+            .err()
+            .ok_or("unknown schema was accepted")?;
+        assert!(error.contains(&key.identity));
+        assert!(error.contains(key.kind.name()));
+        assert!(error.contains(&crate::hex_text::hexlify(expected)));
+        assert!(error.contains(&crate::hex_text::hexlify(&encoded[..expected.len()])));
+        Ok(())
+    }
+}
