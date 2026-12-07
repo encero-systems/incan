@@ -16,8 +16,11 @@ pub(super) fn describe_paths(
 ) -> BTreeMap<String, RustItemMetadata> {
     let mut facts = BTreeMap::new();
     let mut pending = Vec::new();
+    let mut thread_safety_roots = HashSet::new();
     for path in paths {
-        if let Some(principal) = path.strip_prefix("dyn ") {
+        if let Some(owner) = incan_lang::interop::metadata::rust_thread_safety_owner(path) {
+            thread_safety_roots.extend(resolve(tcx, owner, false));
+        } else if let Some(principal) = path.strip_prefix("dyn ") {
             if let Some(def) = resolve(tcx, principal, false) {
                 pending.push((path.clone(), def));
             }
@@ -33,6 +36,7 @@ pub(super) fn describe_paths(
             if api_item_is_described(&facts, &path) {
                 continue;
             }
+            thread_safety_roots.insert(def);
             if path.starts_with("dyn ") {
                 if let Some(kind) = object_methods(tcx, def, &mut named) {
                     facts.insert(path.clone(), object_method_metadata(path, kind));
@@ -66,7 +70,13 @@ pub(super) fn describe_paths(
             .filter(|(path, _)| !api_item_is_described(&facts, path))
             .collect();
     }
-    close_api_dependencies(tcx, &mut facts, pending.into_iter().map(|(_, def)| def).collect());
+    close_api_dependencies(
+        tcx,
+        &mut facts,
+        pending.into_iter().map(|(_, def)| def).collect(),
+        &mut thread_safety_roots,
+    );
+    super::thread_safety::retain(tcx, &mut facts, thread_safety_roots);
     facts
 }
 
@@ -76,6 +86,7 @@ pub(super) fn close_api_dependencies(
     tcx: TyCtxt<'_>,
     facts: &mut BTreeMap<String, RustItemMetadata>,
     mut pending: HashSet<DefId>,
+    thread_safety_roots: &mut HashSet<DefId>,
 ) {
     let mut visited = HashSet::new();
     while let Some(def) = pending.iter().next().copied() {
@@ -95,6 +106,7 @@ pub(super) fn close_api_dependencies(
             continue;
         }
         let metadata = describe(tcx, def, &path, &mut pending);
+        thread_safety_roots.insert(def);
         if matches!(metadata.kind, RustItemKind::Trait(_))
             && let Some(kind) = object_methods(tcx, def, &mut pending)
         {
@@ -265,7 +277,9 @@ pub(super) fn describe_crates(tcx: TyCtxt<'_>, crates: &BTreeSet<String>) -> BTr
             },
         );
     }
-    close_api_dependencies(tcx, &mut facts, named);
+    let mut thread_safety_roots = described.into_keys().collect();
+    close_api_dependencies(tcx, &mut facts, named, &mut thread_safety_roots);
+    super::thread_safety::retain(tcx, &mut facts, thread_safety_roots);
     facts
 }
 

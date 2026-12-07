@@ -148,6 +148,8 @@ pub struct PublicationFacts {
     checked_vocabulary: Option<vocab::CheckedVocabularyCapture>,
     /// First inspected fact per exact canonical query path, shared across module visits until ABI publication.
     rust_items: BTreeMap<String, Arc<RustItemMetadata>>,
+    /// The unit-wide extraction is shared by all checked modules and contributes its storage records once.
+    retained_thread_safety: bool,
 }
 
 impl PublicationFacts {
@@ -162,6 +164,7 @@ impl PublicationFacts {
             alias_modules: Vec::new(),
             registry_modules: Vec::new(),
             rust_items: BTreeMap::new(),
+            retained_thread_safety: false,
             inspection: false,
             checked_vocabulary: None,
         }
@@ -233,10 +236,15 @@ impl PublicationFacts {
     /// Retain each exact queried native surface once across checked modules, sharing its inspected metadata until the
     /// Loaf publishes its owned ABI payload. The first record for a canonical path wins, matching
     /// `LibraryRustAbi::from_items`; retaining ABI facts does not grant a source-visible import binding.
-    /// Private trait snapshots are excluded because the consumer's native closure can add implementations and
-    /// associated definitions; explicit public Rust reexports remain part of the declared ABI.
+    /// Retain the bounded extraction's structural records even if this Loaf did not ask a thread-safety question.
+    /// The consumer can then prove the property for a published carrier and its private parts. Private ordinary
+    /// trait snapshots are excluded because the consumer can add implementations and associated definitions.
     fn collect_native_rust_items(&mut self, module: &ParsedModule, checker: &TypeChecker) {
         let mut paths = checker.observed_rust_metadata_queries();
+        if !self.retained_thread_safety {
+            paths.extend(checker.loaves.extracted_thread_safety_paths().map(str::to_owned));
+            self.retained_thread_safety = true;
+        }
         let mut public_paths = BTreeSet::new();
         for declaration in &module.ast.declarations {
             let Declaration::Import(import) = &declaration.node else {

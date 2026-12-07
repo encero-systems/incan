@@ -81,6 +81,7 @@ mod mut_marker;
 mod native_call_state;
 mod native_newtype_facts;
 mod native_storage;
+mod native_thread_safety;
 pub(crate) use native_storage::native_frozen_constructor;
 mod namespace_resolution;
 pub(crate) use namespace_resolution::ResolvedNamespaceMemberKind;
@@ -1114,6 +1115,8 @@ struct NativeQueryState {
     /// it is never cached. Without this cache, an owner's type arguments are re-derived from their displays at every
     /// level of generic nesting, which doubles the work per level.
     native_signature_types: RefCell<HashMap<(String, String), ResolvedType>>,
+    /// Completed closed Send and Sync obligations for the selected Rust facts.
+    thread_safety: RefCell<native_thread_safety::ThreadSafetyAnswers>,
     /// Native iteration protocol calls already selected by this checker, keyed by owner, trait, method and the
     /// source type parameters in scope. Selection scans every implementation of the protocol trait.
     native_iteration_calls: RefCell<HashMap<(String, String, String, String), Option<type_info::RustCheckedCall>>>,

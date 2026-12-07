@@ -29,7 +29,10 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 /// The cache layout's version; a reader refuses any other. Version 10 stores each distinct string once and compresses
 /// the sections and record blocks with Snappy. Version 11 prefixes each item with its small type-alias projection so
 /// speculative alias checks do not restore and retain the complete item.
-pub const RUST_ABI_CACHE_VERSION: u32 = 11;
+pub const RUST_ABI_CACHE_VERSION: u32 = 12;
+
+/// Earliest shipped layout whose index can identify requests for the current extractor.
+const SHIPPED_INDEX_VERSION: u32 = 10;
 
 /// Why a Rust ABI cache cannot be written, opened or read.
 #[derive(Debug, thiserror::Error)]
@@ -128,7 +131,7 @@ impl From<RustAbiCacheError> for String {
 pub(crate) enum ShippedRustAbiCache {
     /// Current records can answer metadata queries directly.
     Current(RustAbiCache),
-    /// Version-10 records are not decoded; their unchanged index keys are re-extracted by the candidate compiler.
+    /// Older records contribute index keys for re-extraction by the current compiler.
     Previous(BTreeSet<String>),
 }
 
@@ -367,7 +370,9 @@ impl RustAbiCache {
     pub(crate) fn decode_shipped(bytes: Vec<u8>) -> Result<ShippedRustAbiCache, RustAbiCacheError> {
         match cache_version(&bytes)? {
             RUST_ABI_CACHE_VERSION => Self::decode_owned(bytes).map(ShippedRustAbiCache::Current),
-            10 => shipped_index_paths(&bytes).map(ShippedRustAbiCache::Previous),
+            version if (SHIPPED_INDEX_VERSION..RUST_ABI_CACHE_VERSION).contains(&version) => {
+                shipped_index_paths(&bytes).map(ShippedRustAbiCache::Previous)
+            }
             version if version < RUST_ABI_CACHE_VERSION => Err(RustAbiCacheError::Unextractable(version)),
             version => Err(RustAbiCacheError::Version(version)),
         }
@@ -563,6 +568,14 @@ impl RustAbiCache {
         self.index.contains_key(path)
     }
 
+    /// List this bounded extraction's separately indexed thread-safety records without decoding any payload.
+    pub(crate) fn thread_safety_paths(&self) -> impl Iterator<Item = &str> {
+        self.index
+            .keys()
+            .map(String::as_str)
+            .filter(|key| incan_lang::interop::metadata::rust_thread_safety_owner(key).is_some())
+    }
+
     /// Whether this complete public-item cache covers a crate's namespace.
     ///
     /// Crate roots themselves need not have an item payload. Their public descendants identify coverage; an empty
@@ -632,7 +645,7 @@ fn section_lengths(header: &[u8]) -> Result<[(usize, usize); 3], RustAbiCacheErr
     encoded_section_lengths(header)
 }
 
-/// Read the three section lengths shared by cache versions 10 and 11 after the caller validates the version.
+/// Read the three section lengths shared by the indexed cache layouts after the caller validates the version.
 fn encoded_section_lengths(header: &[u8]) -> Result<[(usize, usize); 3], RustAbiCacheError> {
     let mut lengths = [(0, 0); 3];
     for (section, slot) in lengths.iter_mut().enumerate() {
@@ -644,7 +657,7 @@ fn encoded_section_lengths(header: &[u8]) -> Result<[(usize, usize); 3], RustAbi
     Ok(lengths)
 }
 
-/// Validate a version-10 cache's unchanged index sections and retain only the paths that need candidate extraction.
+/// Validate a previous cache's unchanged index sections and retain only the paths that need current extraction.
 fn shipped_index_paths(bytes: &[u8]) -> Result<BTreeSet<String>, RustAbiCacheError> {
     let lengths = encoded_section_lengths(bytes)?;
     let mut decoded = Vec::with_capacity(lengths.len());
@@ -793,7 +806,10 @@ mod tests {
         RustModuleChildKind, RustModuleInfo, RustTypeInfo, RustVisibility,
     };
 
-    use super::{RUST_ABI_CACHE_VERSION, RustAbiCache, RustAbiCacheError, ShippedRustAbiCache, encode_rust_abi_cache};
+    use super::{
+        RUST_ABI_CACHE_VERSION, RustAbiCache, RustAbiCacheError, SHIPPED_INDEX_VERSION, ShippedRustAbiCache,
+        encode_rust_abi_cache,
+    };
 
     /// A module item whose children repeat the same names, as crate facts do.
     fn module(path: &str, children: usize) -> RustItemMetadata {
@@ -952,15 +968,17 @@ mod tests {
             name: "an_older_shipped_cache_is_a_miss_and_a_newer_one_is_refused",
             check: |items| {
                 let current = encode_rust_abi_cache(&items)?;
-                let mut older = current.clone();
-                older[0..4].copy_from_slice(&(RUST_ABI_CACHE_VERSION - 1).to_le_bytes());
-                let stale_paths = match RustAbiCache::decode_shipped(older)? {
-                    ShippedRustAbiCache::Previous(paths) => paths,
-                    ShippedRustAbiCache::Current(_) => {
-                        return Err("an older layout was decoded as current records".to_owned());
-                    }
-                };
-                assert_eq!(stale_paths, items.keys().cloned().collect());
+                for version in SHIPPED_INDEX_VERSION..RUST_ABI_CACHE_VERSION {
+                    let mut older = current.clone();
+                    older[0..4].copy_from_slice(&version.to_le_bytes());
+                    let stale_paths = match RustAbiCache::decode_shipped(older)? {
+                        ShippedRustAbiCache::Previous(paths) => paths,
+                        ShippedRustAbiCache::Current(_) => {
+                            return Err(format!("layout {version} was decoded as current records"));
+                        }
+                    };
+                    assert_eq!(stale_paths, items.keys().cloned().collect());
+                }
 
                 let mut newer = current;
                 newer[0..4].copy_from_slice(&(RUST_ABI_CACHE_VERSION + 1).to_le_bytes());

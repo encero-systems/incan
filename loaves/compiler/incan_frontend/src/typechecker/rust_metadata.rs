@@ -72,6 +72,9 @@ impl TypeChecker {
     /// path while rejecting obviously non-item spellings before hitting the metadata cache/extractor.
     pub(super) fn rust_metadata_lookup_path(canonical_path: &str) -> Option<&str> {
         let trimmed = canonical_path.trim();
+        if let Some(owner) = incan_lang::interop::metadata::rust_thread_safety_owner(trimmed) {
+            return (owner == Self::rust_metadata_lookup_path(owner)?).then_some(trimmed);
+        }
         if trimmed == "[]" {
             return Some(trimmed);
         }

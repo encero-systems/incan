@@ -856,12 +856,20 @@ impl LoafIndex {
         self.forget_resolved_rust_items();
     }
 
-    /// Paths whose manifest-authenticated version-10 cache was skipped and must be extracted by this compiler.
+    /// Paths whose authenticated older indexed cache was skipped and must be extracted by this compiler.
     pub fn stale_shipped_rust_paths(&self) -> BTreeSet<String> {
         self.entries
             .values()
             .flat_map(|entry| entry.stale_rust_paths().cloned())
             .collect()
+    }
+
+    /// Native storage records admitted by this unit's bounded extractions, including the private types those
+    /// extractions followed. Publication copies them beside the public types they support.
+    pub fn extracted_thread_safety_paths(&self) -> impl Iterator<Item = &str> {
+        self.rust_fact_caches
+            .iter()
+            .flat_map(|cache| cache.thread_safety_paths())
     }
 
     /// Name the Rust crates the unit declares. Private indexed snapshots do not answer for them, so their facts come

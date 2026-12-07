@@ -591,8 +591,8 @@ A closure passed to a Rust parameter whose bounds require `Send` or `Sync`, such
 - `int`, `float`, `bool`, `str`, `bytes` and the sized numeric types have both.
 - A `list`, `dict`, `set`, `Option`, `Result`, frozen collection or tuple has it when each of its type arguments or elements has it.
 - A model or class has it when every field has it, an enum when every variant payload has it, and a newtype when its underlying type has it.
-- A `rusttype` has it when its declaration adopts it, as in `with Send, Sync`.
-- A Rust `Arc[T]` has `Send` and `Sync` when `T` has both, and a Rust `Mutex[T]` has both when `T` has `Send`. Another Rust type has it when its Rust implementation does.
+- A `rusttype` uses the thread-safety evidence for its Rust backing type.
+- For a Rust type, an explicit implementation decides whether it has the property. When Rust derives the property from the type’s storage, every stored part must have it, including private fields and enum payloads. A shared Rust reference requires `Sync` on its referent for either property. A mutable reference requires the same property on its referent. Rust function pointers have both properties and raw pointers have neither.
 - A borrowed capture never has it.
 
 A capture without the property is refused with ``Captured value 'NAME' of type 'TYPE' lacks retained `MARKER` evidence for this Rust callback``.

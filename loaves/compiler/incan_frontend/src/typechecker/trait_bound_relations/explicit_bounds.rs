@@ -120,6 +120,11 @@ impl TypeChecker {
             // The body signature forwards the symbolic operation. Conformance depends on the eventual carrier.
             return self.active_type_param_name(ty).is_some() || self.supports_inferred_operator(ty, operator);
         }
+        if bound.type_args.is_empty()
+            && let Some(marker) = self.native_thread_marker(&bound.name)
+        {
+            return self.native_thread_safety(ty, marker) != Some(false);
+        }
         if let Some(placeholder_name) = self.active_type_param_name(ty)
             && bound.inferred
         {
@@ -542,6 +547,9 @@ impl TypeChecker {
         // A bound that names a type is satisfied by that type and no other (#1033).
         if let Some(bound_type) = self.bound_names_a_type(bound) {
             return self.expand_type_aliases(ty.clone()) == bound_type;
+        }
+        if let Some(marker) = self.native_thread_marker(bound) {
+            return self.native_thread_safety(ty, marker) != Some(false);
         }
         if let Some(defer) = self.foreign_trait_bound_requires_native_check(bound) {
             return defer;

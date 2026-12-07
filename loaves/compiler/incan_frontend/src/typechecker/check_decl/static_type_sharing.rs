@@ -2,7 +2,6 @@
 
 use std::collections::{HashMap, HashSet};
 
-use incan_lang::interop::{RustItemKind, rust_auto_trait};
 use incan_lang::lang::traits::{self, TraitId};
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 
@@ -42,10 +41,12 @@ impl SharedStaticType<'_> {
                     {
                         return self.reject_carrier(ty, carrier);
                     }
-                    self.unshareable_argument(args).or_else(|| match source {
-                        Some(info) => self.unshareable_nominal_component(name, info),
-                        None => self.reject_native_owner(name, ty),
-                    })
+                    match source {
+                        Some(info) => self
+                            .unshareable_argument(args)
+                            .or_else(|| self.unshareable_nominal_component(name, info)),
+                        None => self.reject_native_owner(ty),
+                    }
                 }
             },
             ResolvedType::Tuple(elements) => self.unshareable_argument(elements),
@@ -60,12 +61,7 @@ impl SharedStaticType<'_> {
                 .checker
                 .lookup_semantic_type_info(name)
                 .and_then(|info| self.unshareable_nominal_component(name, info)),
-            ResolvedType::RustPath(path) if path.contains('<') => {
-                let (owner, arguments) = self.checker.rust_path_base_and_args(path);
-                self.unshareable_argument(&arguments)
-                    .or_else(|| self.reject_native_owner(&owner, ty))
-            }
-            ResolvedType::RustPath(path) => self.reject_native_owner(path, ty),
+            ResolvedType::RustPath(_) => self.reject_native_owner(ty),
             // A function pointer does not store its inputs or output. A type token does not store a value of its
             // represented type. Unresolved annotations have their own diagnostics.
             _ => None,
@@ -123,34 +119,12 @@ impl SharedStaticType<'_> {
             .find_map(|field| self.unshareable_component(&field.ty))
     }
 
-    /// Read the existing rustc proofs for a closed native owner. The extractor tests both auto traits on closed
-    /// owners. An open owner's impl templates describe candidates, so their absence does not prove a refusal.
-    fn reject_native_owner(&self, owner: &str, ty: &ResolvedType) -> Option<String> {
-        if !owner.contains("::") {
-            return None;
-        }
-        let metadata = self.checker.known_rust_metadata_for_path(owner)?;
-        let RustItemKind::Type(info) = &metadata.kind else {
-            return None;
-        };
-        if !info.metadata_completeness.has_trait_impls() || !info.type_params.is_empty() || info.has_const_params {
-            return None;
-        }
-        let mut traits = ThreadTraits::default();
-        for implementation in &info.implemented_traits {
-            if implementation.mutable_reference
-                || !implementation.is_unconditional()
-                || implementation.self_type.trim_start().starts_with('&')
-            {
-                continue;
-            }
-            match rust_auto_trait(&implementation.path) {
-                Some("Send") => traits.send = true,
-                Some("Sync") => traits.sync = true,
-                _ => continue,
-            }
-        }
-        self.reject_carrier(ty, traits)
+    /// Refuse a Rust carrier only when its shared marker proof identifies a negative result.
+    fn reject_native_owner(&self, ty: &ResolvedType) -> Option<String> {
+        ["Send", "Sync"]
+            .into_iter()
+            .any(|marker| self.checker.native_thread_safety(ty, marker) == Some(false))
+            .then(|| self.checker.diagnostic_type(ty))
     }
 }
 
