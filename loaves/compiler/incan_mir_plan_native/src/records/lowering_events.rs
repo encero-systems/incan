@@ -171,9 +171,10 @@ pub struct LoweringRefusal {
     pub refusal: String,
 }
 
-/// The standalone entry key and its complete loss-checked native plan.
+/// A complete loss-checked native plan and the standalone entry product key of a keyed request.
 #[derive(Clone, PartialEq, Eq)]
 pub struct NativeInterface {
+    /// The keyed entry product. A whole-source report has no such product and leaves the field empty.
     pub entry: String,
     pub plan: Vec<u8>,
 }
@@ -485,7 +486,7 @@ fn require_evaluated_refusal_key(key: &str, identity: &str) -> Result<(), String
     Ok(())
 }
 
-/// Bind the keyed entry to the native plan verified by the producer.
+/// Write the producer's verified native plan with its entry binding when it has one.
 pub fn encode_native_interface(value: &NativeInterface) -> Result<Vec<u8>, String> {
     encode_graph_row(
         INTERFACE,

@@ -14,7 +14,9 @@ use crate::file_access;
 use crate::plan_modules::{
     AdmittedProduct, PlanAdmissions, PlanModuleSelection, admitted_page, report_admitted, staged_page_reads,
 };
-use crate::record_plan_outputs::{materialized_settled_events, publication_member_visits, publish_plan_records};
+use crate::record_plan_outputs::{
+    materialized_settled_events, publication_member_visits, publish_plan_records, publish_whole_plan_record,
+};
 use crate::scalar_store::{ProductEvent, record_scalar_inputs, report_scalar, retain_scalar};
 
 /// One request's product store and report directory, with its producer generation, under a fresh root.
@@ -136,8 +138,11 @@ fn plan(functions: Vec<Function>, programs: &[&str]) -> Plan {
 #[test]
 fn fresh_keyed_plan_retains_the_whole_program_function() -> Result<(), String> {
     let request = Request::new("fresh")?;
+    let whole_report = Request::new("whole")?;
     let whole = unit_function("main", 1);
     let unit = plan(vec![whole.clone()], &[]);
+    publish_whole_plan_record(&unit, Path::new(&whole_report.report))?;
+    assert_eq!(whole_report.interface_plan()?, unit);
     let key = retain_product(&request, &unit_function("main", 2), false)?;
     publish_plan_records(&unit, &request.products, &request.report, &request.admissions)?;
     assert_eq!(request.interface_plan()?, unit);
