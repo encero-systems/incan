@@ -20,7 +20,7 @@ This page specifies binding and assignment statements.
 
 ## Rules
 
-- A `let` or `mut` declaration in an inner scope shadows an outer binding of the same name until the end of that scope.
+- A `let` or `mut` declaration introduces a binding in the current scope after its initializer resolves. An existing local or parameter of the same callable that the new declaration hides produces warning `INCAN-T0145`. The warning points to both declarations. A qualified field such as `self.items` is independent of the local name `items`.
 - A reassigned local binding is `mut`. A `static` of the module is reassigned without `mut` (see [Static storage](static_storage.md)).
 - In `a, b = value` and `a = b = value`, each name target follows `name = value`: an existing binding is reassigned, and any other name is declared.
 - In `a, b = value`, when the first target is a name, every target is a name.

@@ -1021,6 +1021,19 @@ const CONST_RUST_ITEM_UNPROVEN: DiagnosticCatalogEntry = DiagnosticCatalogEntry 
     docs_url: Some("https://encero-systems.github.io/incan/language/explanation/consts/"),
 };
 
+const LOCAL_BINDING_SHADOWED: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
+    code: "INCAN-T0145",
+    title: "Local declaration shadows an existing binding",
+    severity: "warning",
+    phase: "typecheck",
+    summary: "An explicit local declaration hides a visible local or parameter in the same callable.",
+    explanation: "The initializer uses the prior binding. After the declaration, its name resolves to the new binding until that declaration's scope ends. The warning identifies both declaration sites.",
+    examples: &["def next(count: int) -> int:\n    let count = count + 1\n    return count"],
+    common_causes: &["A let or mut declaration reuses the name of a local or parameter."],
+    fixes: &["Give the new binding a distinct name if both values are needed."],
+    docs_url: Some("https://encero-systems.github.io/incan/language/reference/assignments/"),
+};
+
 pub(super) const CATALOG: &[DiagnosticCatalogEntry] = &[
     OWNERSHIP_BOUNDARY_UNPROVABLE,
     RESULT_SOURCE_INVALID,
@@ -1048,6 +1061,7 @@ pub(super) const CATALOG: &[DiagnosticCatalogEntry] = &[
     TYPECHECK,
     UNREACHABLE_CODE,
     CONFUSABLE_IDENTIFIER,
+    LOCAL_BINDING_SHADOWED,
     RUST_BORROW_SPELLING,
     SELF_MUTATION_REQUIRES_MUT_SELF,
     VALUE_WITHOUT_PRINTED_FORM,

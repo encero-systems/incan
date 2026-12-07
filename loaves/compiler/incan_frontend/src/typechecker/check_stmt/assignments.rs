@@ -5,6 +5,8 @@ use super::{
     SymbolKind, Type, TypeChecker, VariableInfo, collection_type_id, errors, module_qualified_nominal_name,
 };
 
+use crate::diagnostics::lints;
+
 impl TypeChecker {
     /// Validate an assignment statement, then remember a local bound directly to a module static (see
     /// [`Self::note_static_alias_binding`]).
@@ -493,7 +495,7 @@ impl TypeChecker {
             scope: 0,
         };
         if introduces_binding {
-            self.symbols.define_explicit_shadow(symbol);
+            self.declare_explicit_local(symbol);
         } else {
             self.symbols.define(symbol);
         }
@@ -512,6 +514,16 @@ impl TypeChecker {
         }
         self.consumed_iterator_bindings.remove(&assign.name);
         self.transferred_c_resource_bindings.remove(&assign.name);
+    }
+
+    /// Introduce the new identity after the initializer has resolved, warning about an accessible declaration
+    /// in this callable. A refinement retains the original declaration identity and source span.
+    fn declare_explicit_local(&mut self, symbol: Symbol) {
+        if let Some(previous) = self.symbols.explicit_local_shadow(&symbol.name) {
+            self.warnings
+                .push(lints::local_binding_shadowed(&symbol.name, symbol.span, previous));
+        }
+        self.symbols.define_explicit_shadow(symbol);
     }
 
     /// Require retained ownership evidence for a foreign tuple field bound by value. Explicit references keep
@@ -652,7 +664,7 @@ impl TypeChecker {
             scope: 0,
         };
         if Self::binding_introduces_name(binding) {
-            self.symbols.define_explicit_shadow(symbol);
+            self.declare_explicit_local(symbol);
         } else {
             self.symbols.define(symbol);
         }
