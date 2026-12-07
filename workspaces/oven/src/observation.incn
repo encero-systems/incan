@@ -200,7 +200,7 @@ pub model ObservationClock:
     attempted_directories: set[str] = set()
 
     pub def for_publication(path: Path, input: FileMetadata) -> Self:
-        """Sample past a new output's tick, with one short monotonic budget for the filesystem to advance."""
+        """Sample past a writer's new stamp, with one short monotonic budget for the filesystem to advance."""
         started = Instant.now()
         filesystem = input.filesystem()
         mut clock = ObservationClock()
@@ -212,6 +212,18 @@ pub model ObservationClock:
             sleep(Duration.from_millis(1))
             clock = ObservationClock()
         return clock
+
+    pub def settle(mut self, path: Path, input: FileMetadata) -> bool:
+        """Refresh a writer's stale sample for this filesystem without discarding its other volume observations."""
+        if self.proves(path, input):
+            return true
+        filesystem = input.filesystem()
+        if filesystem not in self.times or not input.advances():
+            return false
+        later = ObservationClock.for_publication(path, input)
+        if filesystem in later.times:
+            self.times[filesystem] = later.times[filesystem]
+        return self.proves(path, input)
 
     pub def proves(mut self, path: Path, input: FileMetadata) -> bool:
         """Keep an immutable generation or put the read beyond the stamp's tick on its own filesystem."""
