@@ -559,6 +559,9 @@ impl TypeCheckInfo {
     /// A module-qualified function keeps its lexical identity and checked function type. A field read needs
     /// storage proof even if one of its recorded facts happens to name a function.
     pub(super) fn immutable_ownership_value(&self, expression: &Spanned<Expr>) -> bool {
+        if self.rust.checked_constants.contains_key(&expression.span) {
+            return true;
+        }
         self.resolved_identity(expression.span)
             .is_some_and(|identity| match expression.node {
                 Expr::Ident(_) | Expr::Field(..) if identity.kind == SemanticSourceTargetKind::Function => {

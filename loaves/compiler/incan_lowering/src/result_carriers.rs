@@ -198,7 +198,7 @@ fn retained_reference_place(
 }
 
 /// Require retained native Copy capability for the exact owned carrier requested by a typed boundary.
-fn native_copy_type(builder: &Builder, ty: &PlanType) -> bool {
+pub(crate) fn native_copy_type(builder: &Builder, ty: &PlanType) -> bool {
     match ty {
         PlanType::Model(owner, _) => match builder.nominals().get(table_position(*owner)) {
             Some(declaration) => {

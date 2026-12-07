@@ -41,6 +41,7 @@ fn explicit_inputs_borrow_existing_storage_and_reborrow_exclusively() -> Result<
             OwnershipFact::Borrow,
             &shared[index],
             IncanInputAccess::Shared,
+            false,
             &span,
         )?;
         assert!(borrowed == RvalueKind::Borrow(owner.clone()));
@@ -50,6 +51,7 @@ fn explicit_inputs_borrow_existing_storage_and_reborrow_exclusively() -> Result<
             OwnershipFact::MutBorrow,
             &exclusive[index],
             IncanInputAccess::Exclusive,
+            false,
             &span,
         )?;
         assert!(written == RvalueKind::MutBorrow(owner.clone()));
@@ -59,6 +61,7 @@ fn explicit_inputs_borrow_existing_storage_and_reborrow_exclusively() -> Result<
             OwnershipFact::Borrow,
             &shared[index],
             IncanInputAccess::Shared,
+            false,
             &span,
         )?;
         let dereferenced = Place {
@@ -73,6 +76,7 @@ fn explicit_inputs_borrow_existing_storage_and_reborrow_exclusively() -> Result<
             OwnershipFact::MutBorrow,
             &exclusive[index],
             IncanInputAccess::Exclusive,
+            false,
             &span,
         )?;
         let RvalueKind::MutBorrow(storage) = reborrow else {
@@ -97,6 +101,7 @@ fn explicit_owned_inputs_never_clone_borrowed_storage() -> Result<(), String> {
         OwnershipFact::Move,
         &ty,
         IncanInputAccess::Owned,
+        false,
         &span,
     )?;
     assert!(moved == RvalueKind::Use(read_place(owner.clone(), true, &span)));
@@ -106,7 +111,9 @@ fn explicit_owned_inputs_never_clone_borrowed_storage() -> Result<(), String> {
         OwnershipFact::Copy,
         OwnershipFact::MutBorrow,
     ] {
-        assert!(explicit_input_operation(&locals, owner.clone(), fact, &ty, IncanInputAccess::Owned, &span).is_err());
+        assert!(
+            explicit_input_operation(&locals, owner.clone(), fact, &ty, IncanInputAccess::Owned, false, &span).is_err()
+        );
     }
     let borrowed = vec![local(PlanType::ListRef(ListLeaf::Int, 1))];
     assert!(
@@ -116,6 +123,7 @@ fn explicit_owned_inputs_never_clone_borrowed_storage() -> Result<(), String> {
             OwnershipFact::Move,
             &ty,
             IncanInputAccess::Owned,
+            false,
             &span
         )
         .is_err()
@@ -143,6 +151,7 @@ fn explicit_nested_loans_keep_paths_and_refuse_shared_ancestors() -> Result<(), 
         OwnershipFact::MutBorrow,
         &PlanType::StringMutRef,
         IncanInputAccess::Exclusive,
+        false,
         &span,
     )?;
     assert!(written == RvalueKind::MutBorrow(nested.clone()));
@@ -153,6 +162,7 @@ fn explicit_nested_loans_keep_paths_and_refuse_shared_ancestors() -> Result<(), 
             OwnershipFact::Move,
             &PlanType::String,
             IncanInputAccess::Owned,
+            false,
             &span
         )
         .is_err()
@@ -167,6 +177,7 @@ fn explicit_nested_loans_keep_paths_and_refuse_shared_ancestors() -> Result<(), 
         OwnershipFact::Borrow,
         &PlanType::StringRef,
         IncanInputAccess::Shared,
+        false,
         &span,
     )?;
     assert!(shared == RvalueKind::Borrow(expected_reference));
@@ -176,6 +187,7 @@ fn explicit_nested_loans_keep_paths_and_refuse_shared_ancestors() -> Result<(), 
         OwnershipFact::Borrow,
         &PlanType::ScalarRef(vec![PlanType::Int]),
         IncanInputAccess::Shared,
+        false,
         &span,
     );
     assert!(
@@ -195,6 +207,7 @@ fn explicit_nested_loans_keep_paths_and_refuse_shared_ancestors() -> Result<(), 
             OwnershipFact::MutBorrow,
             &PlanType::StringMutRef,
             IncanInputAccess::Exclusive,
+            false,
             &span,
         )
         .is_err()
@@ -205,6 +218,7 @@ fn explicit_nested_loans_keep_paths_and_refuse_shared_ancestors() -> Result<(), 
         OwnershipFact::Borrow,
         &PlanType::StringRef,
         IncanInputAccess::Shared,
+        false,
         &span,
     )?;
     assert!(reread == RvalueKind::Borrow(through_shared));
@@ -240,6 +254,7 @@ fn explicit_input_slots_and_facts_cannot_fall_back() -> Result<(), String> {
             fact,
             &exclusive,
             IncanInputAccess::Exclusive,
+            false,
             &span,
         );
         assert!(operation.is_err());
@@ -250,6 +265,7 @@ fn explicit_input_slots_and_facts_cannot_fall_back() -> Result<(), String> {
         OwnershipFact::Borrow,
         &exclusive,
         IncanInputAccess::Shared,
+        false,
         &span,
     );
     assert!(shared_fact.is_err());

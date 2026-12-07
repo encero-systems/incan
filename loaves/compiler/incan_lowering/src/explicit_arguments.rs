@@ -9,6 +9,7 @@ use incan_semantics_core::body_ir::{Body, BodyIrModule, CallableParam, Ownership
 use crate::frame::{Builder, dereferenced_place, place_type, read_place, temporary};
 use crate::numerics::numeric_carrier;
 use crate::plan_indices::table_position;
+use crate::result_carriers::native_copy_type;
 
 /// The access of a body's direct returned view; a carried view returns an owned carrier and has none.
 pub fn direct_view_access(body: &Body) -> Option<IncanInputAccess> {
@@ -99,7 +100,7 @@ pub fn validate_source_input_call(module: &BodyIrModule, builder: &Builder, call
     }
 }
 
-/// Emit a checked move or a fresh loan of the exact selected storage; never call a cloning/materialization helper.
+/// Emit a checked copy, move or fresh loan of the exact selected storage.
 pub fn explicit_place_argument(
     builder: &mut Builder,
     source: Place,
@@ -108,7 +109,9 @@ pub fn explicit_place_argument(
     access: IncanInputAccess,
     span: &SourceSpan,
 ) -> Result<Operand, String> {
-    let operation = explicit_input_operation(&builder.locals, source, fact, expected, access, span)?;
+    let native_copy =
+        access == IncanInputAccess::Owned && fact == OwnershipFact::Copy && native_copy_type(builder, expected);
+    let operation = explicit_input_operation(&builder.locals, source, fact, expected, access, native_copy, span)?;
     if let RvalueKind::Use(operand) = operation {
         return Ok(operand);
     }
@@ -119,7 +122,7 @@ pub fn explicit_place_argument(
 
 /// Require both the checked access fact and the actual carrier before selecting an operation.
 ///
-/// An explicit owned input may consume a whole owner or copy a primitive Copy value. Moving a field remains refused
+/// An explicit owned input may consume a whole owner or copy a verified Copy value. Moving a field remains refused
 /// until partial-move cleanup is represented. Borrowed inputs retain structural field paths and reborrow existing
 /// references; a shared path can never supply an exclusive loan. No conversion or snapshot is implicit.
 pub fn explicit_input_operation(
@@ -128,6 +131,7 @@ pub fn explicit_input_operation(
     fact: OwnershipFact,
     expected: &PlanType,
     access: IncanInputAccess,
+    native_copy: bool,
     span: &SourceSpan,
 ) -> Result<RvalueKind, String> {
     if table_position(source.local) >= locals.len() {
@@ -139,7 +143,7 @@ pub fn explicit_input_operation(
             return Err("unsupported Body IR explicit owned argument carrier mismatch".into());
         }
         if fact == OwnershipFact::Copy
-            && (numeric_carrier(&actual) || matches!(actual, PlanType::Bool | PlanType::Unit))
+            && (native_copy || numeric_carrier(&actual) || matches!(actual, PlanType::Bool | PlanType::Unit))
         {
             return Ok(RvalueKind::Use(read_place(source, false, span)));
         }
