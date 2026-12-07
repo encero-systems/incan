@@ -647,8 +647,8 @@ def source_contents(
             physical = root.resolve().unwrap_or(root)
             entry = Path(unit.source).resolve().unwrap_or(Path(unit.source)).0
             modules = [path for path in collected.read if path != entry and path != unit.source]
-            contents.extend(source_inputs(modules, physical, project, code)?)
-            contents.extend(["absent"] + absent_inputs(collected.absent, physical))
+            contents.extend(source_inputs(modules, physical, project, code, Some(declared))?)
+            contents.extend(["absent"] + absent_inputs(collected.absent, physical, declared))
         None =>
             # A project's shared library reads no test module, so editing a test never rebuilds it.
             modules = [path for path in unit_files(unit, project)? if path != unit.source and path not in unit.excluded_sources]

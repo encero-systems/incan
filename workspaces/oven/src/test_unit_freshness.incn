@@ -604,15 +604,19 @@ def verify_refusal_replay(scratch: Path) -> Result[None, str]:
 
 def verify_relocated_outcomes(scratch: Path) -> Result[None, str]:
     """
-    A refusal and a check report retained in one project replay in a copy at another path in the copy's own locations,
-    byte for byte what a fresh compiler run for the copy prints. The counted compiler names the description and an
-    entry beside it.
+    A refusal and a check report retained in one project replay in a copy with a renamed entry, byte for byte what
+    a fresh run for the copy prints. The counted compiler names the description and the actual entry beside it.
 
     1. Key the same project at two paths: the keys agree, because only content enters them.
     2. Produce each outcome in the first project, replay it in the second, and produce it fresh there with its own store.
     """
     first = fixture(scratch.joinpath("first"))?
-    second = fixture(scratch.joinpath("second"))?
+    mut second = fixture(scratch.joinpath("second"))?
+    second_entry = Path(second.unit.source)
+    renamed = second_entry.parent().joinpath("renamed.incn")
+    write(renamed, read(second_entry)?)?
+    remove(second_entry)?
+    second.unit.source = renamed.0
     attempts = scratch.joinpath("attempts")
     driver = Path(first.toolchain.driver)
     mut script = "#!/bin/sh\n[ \"${3:-}\" = --source-graph ] && exit 2\n[ \"$1\" = --resident ] && exit 1\n"
@@ -620,7 +624,9 @@ def verify_relocated_outcomes(scratch: Path) -> Result[None, str]:
     script += "for argument in \"$@\"; do\n[ \"$previous\" = --certify ] && receipt=$argument\nprevious=$argument\ndone\n"
     script += "certified=check\n[ \"$1\" = --unit ] && certified=refusal\n"
     script += "printf 'incan.compiler-%s/1\\n' \"$certified\" > \"$receipt\"\n"
-    script += "printf 'refused: %s\\n' \"$2\"; printf '%s/src/main.incn:1:1: refused\\n' \"${2%/target/*}\" >&2\nexit 1\n"
+    script += "root=${2%/target/*}; entry=$root/src/main.incn\n"
+    script += "[ -f \"$entry\" ] || entry=$root/src/renamed.incn\n"
+    script += "printf 'refused: %s\\n' \"$2\"; printf '  --> %s:1:1\\n' \"$entry\" >&2\nexit 1\n"
     write(driver, script)?
     make_executable(driver)?
     # 1. Key the same project at two paths: the keys agree, because only content enters them.
@@ -640,7 +646,7 @@ def verify_relocated_outcomes(scratch: Path) -> Result[None, str]:
         expected += "xx"
         assert read(attempts)? == expected, f"the {kind} at another path was not replayed"
         assert replayed == fresh, replayed
-        assert second.root.0 in replayed and first.root.0 not in replayed and replayed != original, replayed
+        assert renamed.0 in replayed and first.root.0 not in replayed and replayed != original, replayed
     return Ok(None)
 
 
@@ -662,6 +668,49 @@ def outcome_streams(
         invocation = ["--unit", description.0, "app", "app.rlib", setup.toolchain.sysroot]
         assert compile_or_replay(setup.unit, selected, invocation, ["--library"], store, key, "test")? == 1
     return Ok(read(Path(f"{console.0}.out"))? + "\n--\n" + read(Path(f"{console.0}.err"))?)
+
+
+pub def test_import_refusal_names_the_requested_entry_after_replay() -> Result[None, str]:
+    """
+    A missing export is refused at the import in the requested file, even when another entry with the same text
+    has already been checked (#3868).
+    """
+    scratch = scratch_directory()?
+    project = io_result(scratch.path().resolve())?
+    write(project.joinpath("loaf.toml"), (
+        '[project]\nname = "entry_diagnostic"\nversion = "0.1.0"\n'
+        + '[project.scripts]\nmain = "src/main.incn"\n'
+    ))?
+    write(project.joinpath("src/main.incn"), "def main() -> None:\n    pass\n")?
+    write(project.joinpath("src/report_again.incn"), 'pub const message: str = "source root"\n')?
+    source = "from crate.report_again import missing_name\n\ndef main() -> None:\n    pass\n"
+    first = project.joinpath("examples/tools/first.incn")
+    second = project.joinpath("examples/tools/second.incn")
+    write(first, source)?
+    write(second, source)?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    bakery = project.joinpath("bakery")
+    fresh = project.joinpath("fresh")
+    for format_name in ["text", "json"]:
+        original = check_missing_import(binary, first, bakery, format_name)?
+        replayed = check_missing_import(binary, second, bakery, format_name)?
+        independent = check_missing_import(binary, second, fresh, format_name)?
+        assert first.0 in original and second.0 not in original, original
+        assert second.0 in replayed and first.0 not in replayed, replayed
+        assert replayed == independent, replayed
+    return Ok(None)
+
+
+def check_missing_import(binary: str, source: Path, bakery: Path, format_name: str) -> Result[str, str]:
+    """Check one entry in the supplied Bakery and return the diagnostic streams after confirming refusal."""
+    mut command = Command.new(binary)
+    command.args(["check", source.0, "--format", format_name]).env("INCAN_BAKERY", bakery.0)
+    output = command.output().map_err((error) => f"cannot check {source.0}: {error}")?
+    report = decoded(output.stdout) + decoded(output.stderr)
+    assert not output.status.success() and "Cannot import `missing_name`" in report, report
+    if format_name == "json":
+        assert "INCAN-I0001" in report, report
+    return Ok(report)
 
 
 def verify_check_replay(scratch: Path) -> Result[None, str]:

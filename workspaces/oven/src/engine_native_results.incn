@@ -20,7 +20,7 @@ pub def stored_program(selected: Snapshot, key: str) -> Result[Option[NativeUnit
 
 
 pub def restore_program(
-    store: Path, unit: NativeUnit, console: str = "", replay_preparation: bool = true,
+    store: Path, unit: NativeUnit, console: str = "", replay_preparation: bool = true, entry: str = "",
 ) -> Result[bool, str]:
     """
     Validate the exact selected launch payload and its required companions, restoring only missing or changed views.
@@ -38,7 +38,9 @@ pub def restore_program(
                 true => unit.preparation
                 false => b""
             if unit.warnings != "":
-                return replay_checked_warnings(store, unit.warnings, executable_project_root(binary), console, preparation)
+                return replay_checked_warnings(
+                    store, unit.warnings, executable_project_root(binary), entry, console, preparation,
+                )
             show_compiler_warnings(preparation, console)?
             return Ok(true)
 

@@ -8,6 +8,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use incan_lang::lang::conventions::{ENTRYPOINT_NAME, RESERVED_COMPILER_NAME_PREFIX};
 use incan_lang::lang::standard_packages::StandardPackageNamespacePolicy;
 use incan_lang::lang::stdlib;
 
@@ -37,24 +38,31 @@ pub fn collect_modules_detailed_with_session(
     let _invocation =
         tracing::trace_span!(target: "incan::invocation", "incan_driver::collect_modules", input = %path.display())
             .entered();
-    let path_segments = entry_module_segments(&session.source_root, &path);
+    let path_segments = entry_module_segments(session, &path);
     collect_modules_detailed_with_session_at_path(path, session, path_segments)
 }
 
 /// The logical module identity of a command's entry file.
 ///
-/// An entry under the source root is the module its path names there. A test or alternate entry must not claim
-/// `main` and collide with an imported `main.incn`: an entry outside the source root, such as a test module under
-/// `tests/`, is named relative to its own directory, as the sibling modules it imports are, so a test that imports
-/// the project's `main` module (`from main import greeting`) stays a module of its own. An entry whose name is only
-/// a directory entrypoint (`mod.incn`, `__init__.incn`) outside the source root is `main`.
-pub fn entry_module_segments(source_root: &Path, path: &Path) -> Vec<String> {
-    logical_module_segments_from_file(source_root, path).unwrap_or_else(|| {
-        path.parent()
-            .and_then(|directory| logical_module_segments_from_file(directory, path))
-            .filter(|segments| !segments.is_empty())
-            .unwrap_or_else(|| vec!["main".to_string()])
-    })
+/// The entry and its neighbors outside the source root have their own internal namespace. Use the same
+/// project-relative directories for both so sibling imports retain their scope, and keep `crate` paths in the source
+/// root's namespace even when the entry and the imported module have the same filename.
+pub fn entry_module_segments(session: &CompilationSession, path: &Path) -> Vec<String> {
+    logical_module_segments_from_file(&session.source_root, path)
+        .unwrap_or_else(|| alternate_module_segments(session, path, &[ENTRYPOINT_NAME.to_string()]))
+}
+
+/// Name a file with no source-root module path, retaining its directory within the project where available.
+fn alternate_module_segments(session: &CompilationSession, path: &Path, fallback: &[String]) -> Vec<String> {
+    let segments = logical_module_segments_from_file(&session.unit().project_root, path)
+        .or_else(|| {
+            path.parent()
+                .and_then(|directory| logical_module_segments_from_file(directory, path))
+        })
+        .filter(|segments| !segments.is_empty());
+    let mut qualified = vec![RESERVED_COMPILER_NAME_PREFIX.to_string()];
+    qualified.extend_from_slice(segments.as_deref().unwrap_or(fallback));
+    qualified
 }
 
 /// Collect one source graph while preserving the caller-proven logical identity of its entry module.
@@ -123,7 +131,7 @@ pub fn collect_source_graph_reads(
     path: PathBuf,
     session: &CompilationSession,
 ) -> (SourceGraphReads, Result<Vec<ParsedModule>, CliDiagnosticFailure>) {
-    let path_segments = entry_module_segments(&session.source_root, &path);
+    let path_segments = entry_module_segments(session, &path);
     let module_name = path_segments.join("_");
     let mut reads = SourceGraphReads::default();
     let collected = collect_modules_detailed_from_seeds(
@@ -143,7 +151,7 @@ pub fn source_file_surface(
     path: PathBuf,
     session: &CompilationSession,
 ) -> Result<(SourceFileSurface, ParsedModule), CliDiagnosticFailure> {
-    let path_segments = entry_module_segments(&session.source_root, &path);
+    let path_segments = entry_module_segments(session, &path);
     let module_name = path_segments.join("_");
     let file_path = path.to_string_lossy().to_string();
     let base_dir = path.parent().unwrap_or(Path::new("."));
@@ -432,7 +440,11 @@ fn collect_file(
             SourceModuleImportResolution::External => continue,
         };
         let dep_path_str = module_ref.file_path.to_string_lossy().to_string();
-        let dep_segments = canonicalize_source_module_segments(&module_ref.path_segments);
+        let dep_segments = if module_ref.in_source_root {
+            canonicalize_source_module_segments(&module_ref.path_segments)
+        } else {
+            alternate_module_segments(session, &module_ref.file_path, &module_ref.path_segments)
+        };
         let dep_name = dep_segments.join("_");
         surface.modules.push(module_ref.file_path.clone());
         seeds.push((dep_path_str, dep_name, dep_segments));

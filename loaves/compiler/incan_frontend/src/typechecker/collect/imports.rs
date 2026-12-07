@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crate::ast::{Ident, ImportDecl, ImportItem, ImportKind, ImportPath, Span};
 use crate::diagnostics::errors;
 use crate::module::{ExportedSymbol, canonicalize_source_module_segments};
-use crate::symbols::{ModuleInfo, Symbol, SymbolId, SymbolKind, SymbolTable, TypeInfo};
+use crate::symbols::{ModuleInfo, ResolvedType, Symbol, SymbolId, SymbolKind, SymbolTable, TypeInfo, VariableInfo};
 use crate::typechecker::collect::loaf_imports::LoafImport;
 use crate::typechecker::{ImportedRegistryDefinitionInfo, PartialProjectionInfo, TypeChecker};
 use incan_lang::lang::stdlib::{self, is_typechecker_only_stdlib};
@@ -38,7 +38,7 @@ impl TypeChecker {
         let refused = self.validate_import_visibility(import, span);
         match &import.kind {
             ImportKind::Module(path) => {
-                self.collect_module_import(path, import.alias.as_ref(), span);
+                self.collect_module_import(path, import.alias.as_ref(), &refused, span);
             }
             ImportKind::From { module, items } => {
                 self.collect_from_imports(module, items, &refused, span);
@@ -109,7 +109,13 @@ impl TypeChecker {
     ///
     /// The import binds the last segment it spells (or its alias); a `std.<namespace>.prelude` path resolves as the
     /// namespace's module.
-    pub(super) fn collect_module_import(&mut self, written_path: &ImportPath, alias: Option<&Ident>, span: Span) {
+    pub(super) fn collect_module_import(
+        &mut self,
+        written_path: &ImportPath,
+        alias: Option<&Ident>,
+        refused: &HashMap<String, Option<ImportPath>>,
+        span: Span,
+    ) {
         let prelude_namespace = Self::stdlib_prelude_import_namespace(written_path);
         let path = prelude_namespace.as_ref().unwrap_or(written_path);
         let name = alias.cloned().unwrap_or_else(|| {
@@ -127,32 +133,43 @@ impl TypeChecker {
         if self.is_unknown_standard_module(path) {
             self.errors
                 .push(errors::unknown_stdlib_module(&path.segments.join("."), span));
-        }
-
-        self.validate_module_import_binding(&name, path.segments.first().map(String::as_str), span);
-        // `import a::b::C` is ambiguous: it can name a module, or an item inside its parent module. Module
-        // resolution already tries the full path and then the parent (see `module::source_import_candidates`), and
-        // symbol collection has to follow the same order or the two disagree about what was imported.
-        if !self.full_path_names_a_module(path) && self.collect_module_import_as_item(path, alias, span) {
             return;
         }
 
-        let normalized_path = canonicalize_source_module_segments(&path.segments);
-        let resolved_path = self.resolved_source_module_path(path);
-        let target_identity = resolved_path.as_deref().and_then(SymbolTable::module_path_identity);
-        let canonical_path = resolved_path.unwrap_or(normalized_path);
-        self.define_import_symbol(name, canonical_path, false, target_identity, span);
-    }
-
-    /// Whether the whole written path names a source module, rather than an item inside its parent.
-    ///
-    /// Checked against the full path only, deliberately: the shared candidate helper also offers the parent, which
-    /// is the reading this is trying to distinguish from.
-    pub(super) fn full_path_names_a_module(&self, path: &ImportPath) -> bool {
-        let key = canonicalize_source_module_segments(&path.segments).join("_");
-        self.dependency_exports.contains_key(&key)
-            || self.dependency_member_symbols.contains_key(&key)
-            || self.dependency_module_path_segments.contains_key(&key)
+        if let Some(item) = path.segments.last()
+            && let Some(exporter) = refused.get(item)
+        {
+            self.recover_refused_source_item(
+                exporter.as_ref(),
+                &ImportItem {
+                    name: item.clone(),
+                    alias: alias.cloned(),
+                },
+                span,
+            );
+            return;
+        }
+        // `import a::b::C` is ambiguous: it can name a module, or an item inside its parent module. Module
+        // resolution already tries the full path and then the parent (see `module::source_import_candidates`), and
+        // symbol collection has to follow the same order or the two disagree about what was imported.
+        if let Some(resolved) = self.resolved_source_module_path(path) {
+            self.validate_module_import_binding(&name, path.segments.first().map(String::as_str), span);
+            let identity = SymbolTable::module_path_identity(&resolved);
+            self.define_import_symbol(name, resolved, false, identity, span);
+            return;
+        }
+        if self.collect_module_import_as_item(path, alias, span) {
+            return;
+        }
+        // These namespaces are supplied by the compiler and never have a source graph node.
+        if Self::is_standard_path(path) && (path.segments.len() == 1 || is_typechecker_only_stdlib(&path.segments))
+            || (!path.is_absolute && path.parent_levels == 0 && path.segments.as_slice() == [stdlib::STDLIB_THIS])
+        {
+            self.validate_module_import_binding(&name, path.segments.first().map(String::as_str), span);
+            self.define_import_symbol(name, path.segments.clone(), false, None, span);
+            return;
+        }
+        self.refuse_unresolved_source_import(path, span);
     }
 
     /// Return the import path of the namespace a `std.<namespace>.prelude` import path names, or `None` for any other
@@ -201,12 +218,10 @@ impl TypeChecker {
             name: item_name.clone(),
             alias: alias.cloned(),
         };
-        let Some(kind) = self.imported_source_dependency_symbol_kind(&parent, &item) else {
+        let Some(owner) = self.resolved_source_module_path(&parent).map(ImportPath::absolute) else {
             return false;
         };
-        let projection = self.imported_source_dependency_partial_projection(&parent, &item);
-        self.define_resolved_source_import_symbol(&parent, &parent, &item, kind, projection, span);
-        true
+        self.materialize_source_dependency_import(&parent, &owner, &item, span)
     }
 
     /// Resolve a source import to the exact module graph node that accepted it.
@@ -218,10 +233,7 @@ impl TypeChecker {
         let base = self.current_module_path.as_deref().unwrap_or_default();
         for candidate in self.dependency_source_import_candidates(base, path) {
             let key = candidate.join("_");
-            if self.dependency_exports.contains_key(&key)
-                || self.dependency_member_symbols.contains_key(&key)
-                || self.dependency_module_path_segments.contains_key(&key)
-            {
+            if self.has_source_module(&key) {
                 return Some(
                     self.dependency_module_path_segments
                         .get(&key)
@@ -231,6 +243,18 @@ impl TypeChecker {
             }
         }
         None
+    }
+
+    /// Return whether the canonical key names a collected source module, including an empty one.
+    fn has_source_module(&self, key: &str) -> bool {
+        self.dependency_module_path_segments.contains_key(key)
+            || self.dependency_exports.contains_key(key)
+            || self.dependency_member_symbols.contains_key(key)
+    }
+
+    /// Check an already selected source namespace's child without resolving from the consumer's directory.
+    pub(in crate::typechecker) fn bound_source_submodule(&self, path: &[String]) -> bool {
+        self.has_source_module(&path.join("_"))
     }
 
     /// Collect a `from module import item, ...` declaration.
@@ -264,31 +288,31 @@ impl TypeChecker {
         if self.is_unknown_standard_module(module) {
             self.errors
                 .push(errors::unknown_stdlib_module(&module.segments.join("."), span));
+            return;
         }
+        let owner = self.resolved_source_module_path(module).map(ImportPath::absolute);
         for item in items {
-            // A refused item binds what its exporting module exports, so its uses report nothing further.
             if let Some(exporter) = refused.get(&item.name) {
-                let bound = exporter
-                    .as_ref()
-                    .is_some_and(|exporter| self.materialize_source_dependency_import(exporter, item, span));
-                if !bound {
-                    self.define_from_import_placeholder(module, item, span);
-                }
+                self.recover_refused_source_item(exporter.as_ref(), item, span);
                 continue;
             }
             if self.materialize_source_submodule_import(module, item, span) {
                 continue;
             }
-            if self.materialize_own_standard_import(module, item, span) {
-                continue;
+            if let Some(owner) = &owner {
+                if self.materialize_source_dependency_import(module, owner, item, span) {
+                    continue;
+                }
+                self.errors.push(errors::import_not_exported(
+                    &item.name,
+                    &module.to_rust_path(),
+                    &[],
+                    span,
+                ));
+            } else {
+                self.refuse_unresolved_source_import(module, span);
             }
-            if self.materialize_source_dependency_import(module, item, span) {
-                continue;
-            }
-            if self.preserve_existing_from_import_symbol(module, item, span) {
-                continue;
-            }
-            self.define_from_import_placeholder(module, item, span);
+            self.recover_refused_source_item(None, item, span);
         }
     }
 
@@ -329,10 +353,12 @@ impl TypeChecker {
     pub(super) fn collect_std_root_import(&mut self, item: &ImportItem, span: Span) {
         let module = vec![stdlib::STDLIB_ROOT.to_string(), item.name.clone()];
         let local_name = Self::import_item_local_name(item);
-        if self.owns_standard_module(&module) {
+        if self.owns_standard_module(&module)
+            && let Some(path) = self.resolved_source_module_path(&ImportPath::simple(module.clone()))
+        {
             self.validate_module_import_binding(&local_name, Some(stdlib::STDLIB_ROOT), span);
-            let target_identity = SymbolTable::module_path_identity(&module);
-            self.define_import_symbol(local_name, module, false, target_identity, span);
+            let target_identity = SymbolTable::module_path_identity(&path);
+            self.define_import_symbol(local_name, path, false, target_identity, span);
             return;
         }
         if let Some(target) = self.standard_loaf_import(&module) {
@@ -342,40 +368,20 @@ impl TypeChecker {
         self.refuse_std_root_member_import(item, span);
     }
 
-    /// Materialize one imported source dependency, preserving package-private implementation facts.
-    pub(super) fn materialize_source_dependency_import(
+    /// Materialize a declaration from the already selected source module. Preserve the written path for codegraph
+    /// presentation while binding type and lowering facts only from the selected owner.
+    fn materialize_source_dependency_import(
         &mut self,
-        module: &ImportPath,
+        written: &ImportPath,
+        owner: &ImportPath,
         item: &ImportItem,
         span: Span,
     ) -> bool {
-        let Some(kind) = self.imported_source_dependency_symbol_kind(module, item) else {
+        let Some(kind) = self.imported_source_dependency_symbol_kind(owner, item) else {
             return false;
         };
-        let projection = self.imported_source_dependency_partial_projection(module, item);
-        self.define_resolved_source_import_symbol(module, module, item, kind, projection, span);
-        true
-    }
-
-    /// Bind an item of one of the program's own standard modules while it is a standard package.
-    ///
-    /// The package's source keeps physical paths such as `registry`, while its public surface is spelled
-    /// `std.registry`; resolve the physical path and require that the checked module graph contains the member.
-    pub(super) fn materialize_own_standard_import(
-        &mut self,
-        module: &ImportPath,
-        item: &ImportItem,
-        span: Span,
-    ) -> bool {
-        if !Self::is_standard_path(module) || !self.owns_standard_module(&module.segments) {
-            return false;
-        }
-        let source_module = ImportPath::absolute(module.segments[1..].to_vec());
-        let Some(kind) = self.imported_source_dependency_symbol_kind(&source_module, item) else {
-            return false;
-        };
-        let projection = self.imported_source_dependency_partial_projection(&source_module, item);
-        self.define_resolved_source_import_symbol(module, &source_module, item, kind, projection, span);
+        let projection = self.imported_source_dependency_partial_projection(owner, item);
+        self.define_resolved_source_import_symbol(written, owner, item, kind, projection, span);
         true
     }
 
@@ -384,107 +390,36 @@ impl TypeChecker {
         item.alias.clone().unwrap_or_else(|| item.name.clone())
     }
 
-    /// Preserve an imported item that has already been materialized as a concrete symbol in this collection pass.
-    ///
-    /// This keeps dependency metadata imports, especially statics, from being rewritten as module path proxies.
-    /// Returns `true` when the caller should skip fallback placeholder materialization.
-    pub(super) fn preserve_existing_from_import_symbol(
-        &mut self,
-        module: &ImportPath,
-        item: &ImportItem,
-        span: Span,
-    ) -> bool {
-        let Some(mut imported_kind) = self.existing_from_import_symbol_kind(&item.name) else {
-            return false;
-        };
-
-        if let SymbolKind::Static(info) = &mut imported_kind {
-            info.is_imported = true;
-        }
-        if let Some(alias) = &item.alias {
-            if self.symbols.lookup(alias).is_none() {
-                self.validate_root_namespace(alias, span);
-                self.record_source_import_target(module, item, alias, &imported_kind);
-                // RFC 120: the alias is a second binding to the already-materialized symbol, so it carries that
-                // symbol's identity rather than minting one of its own.
-                let target_identity = self
-                    .symbols
-                    .lookup(&item.name)
-                    .and_then(|id| self.symbols.identity_of(id).cloned());
-                let mut binding_path = canonicalize_source_module_segments(&module.segments);
-                binding_path.push(item.name.clone());
-                self.symbols.define_import_binding_at_path(
-                    Symbol {
-                        name: alias.clone(),
-                        kind: imported_kind,
-                        span,
-                        scope: 0,
-                    },
-                    target_identity,
-                    binding_path,
-                );
-                self.mark_static_binding_imported(&item.name);
-                return true;
-            }
-        } else {
-            self.record_source_import_target(module, item, &item.name, &imported_kind);
-            self.mark_static_binding_imported(&item.name);
-            return true;
-        }
-        false
+    /// Refuse a source import whose written path has no target in the graph presented to the checker.
+    fn refuse_unresolved_source_import(&mut self, module: &ImportPath, span: Span) {
+        let spelling = incan_module_spelling(module);
+        let file = format!("{}.incn", module.segments.join("/"));
+        self.errors
+            .push(errors::source_module_not_found(&spelling, None, &[file], span));
     }
 
-    /// Retain the canonical identity proven for an imported binding, keyed by the local name the import introduced.
-    ///
-    /// Recorded only when import resolution proves the declaration, so a consumer gets a correct identity or none at
-    /// all. It is deliberately separate from [`crate::typechecker::SourceTargetInfo::module_path`], which keeps its
-    /// existing meaning of the path as written at the import.
-    pub(super) fn record_resolved_import_owner(&mut self, module: &ImportPath, item: &ImportItem, local_name: &str) {
-        let identity = self.dependency_member_identity(module, &item.name);
-        if let Some(identity) = identity {
-            // A binding materialized before this proof starts identity-less; attach the proof to that binding —
-            // and only to an import binding — so reference-side recording never has to reach past the symbol
-            // table to a name-keyed map that a shadowing definition may have made stale.
-            self.symbols.backfill_import_identity(local_name, &identity);
-            self.type_info
-                .declarations
-                .resolved_import_identities
-                .insert(local_name.to_string(), identity);
+    /// Recover from an already refused import without inventing a module for the name.
+    /// A known exporter supplies the real kind for follow-up checking. Otherwise keep an error-recovery value with
+    /// no target identity so its uses cannot be mistaken for module-member lookups.
+    fn recover_refused_source_item(&mut self, exporter: Option<&ImportPath>, item: &ImportItem, span: Span) {
+        if exporter.is_some_and(|exporter| self.materialize_source_dependency_import(exporter, exporter, item, span)) {
+            return;
         }
-    }
-
-    /// Record the codegraph source target an import makes visible under `local_name`.
-    ///
-    /// The recorded `module_path` is the import path as *written*, which is the codegraph's existing contract. The
-    /// module that resolution actually selected is recorded separately by [`Self::record_resolved_import_owner`],
-    /// because the two are not always the same and only the latter may back a declaration identity.
-    pub(super) fn record_source_import_target(
-        &mut self,
-        module: &ImportPath,
-        item: &ImportItem,
-        local_name: &str,
-        kind: &SymbolKind,
-    ) {
-        if let Some(target_kind) = Self::source_target_kind(kind) {
-            self.source_import_targets.insert(
-                local_name.to_string(),
-                crate::typechecker::SourceTargetInfo {
-                    module_path: canonicalize_source_module_segments(&module.segments),
-                    name: item.name.clone(),
-                    kind: target_kind.to_string(),
-                },
-            );
-        }
-        self.record_resolved_import_owner(module, item, local_name);
-    }
-
-    /// Define a fallback module placeholder for one `from module import item` binding.
-    pub(super) fn define_from_import_placeholder(&mut self, module: &ImportPath, item: &ImportItem, span: Span) {
         let name = Self::import_item_local_name(item);
         self.validate_root_namespace(&name, span);
-        let mut path = canonicalize_source_module_segments(&module.segments);
-        path.push(item.name.clone());
-        self.define_import_symbol(name, path, false, None, span);
+        self.symbols.define_import_binding(
+            Symbol {
+                name,
+                kind: SymbolKind::Variable(VariableInfo {
+                    ty: ResolvedType::Unknown,
+                    is_mutable: false,
+                    is_used: true,
+                }),
+                span,
+                scope: 0,
+            },
+            None,
+        );
     }
 
     /// Define one imported item under its local alias after root namespace validation.
@@ -676,7 +611,7 @@ impl TypeChecker {
                 module.clone(),
                 items.iter().map(|item| item.name.clone()).collect::<Vec<_>>(),
             ),
-            ImportKind::Module(path) if !self.full_path_names_a_module(path) => {
+            ImportKind::Module(path) if self.resolved_source_module_path(path).is_none() => {
                 let Some((item_name, parent_segments)) = path.segments.split_last() else {
                     return refused;
                 };
@@ -734,7 +669,10 @@ impl TypeChecker {
                 self.errors
                     .push(errors::import_not_exported_by_module(item_name, &written, &names, span));
             }
-            refused.insert(item_name.clone(), exporters.into_iter().next().map(ImportPath::simple));
+            refused.insert(
+                item_name.clone(),
+                exporters.into_iter().next().map(ImportPath::absolute),
+            );
         }
         refused
     }
@@ -808,32 +746,6 @@ impl TypeChecker {
         } else {
             self.symbols
                 .define_import_binding_at_path(symbol, target_identity, path);
-        }
-    }
-
-    /// Returns the existing symbol kind for a `from ... import ...` item when it resolves to a concrete, non-implicit
-    /// symbol in the current compilation context.
-    pub(super) fn existing_from_import_symbol_kind(&self, name: &str) -> Option<SymbolKind> {
-        let id = self.symbols.lookup(name)?;
-        let sym = self.symbols.get(id)?;
-        if Self::is_implicit_builtin_symbol(sym) {
-            return None;
-        }
-        Some(sym.kind.clone())
-    }
-
-    /// Mark a symbol as an imported static binding when it resolves to `SymbolKind::Static`.
-    ///
-    /// This keeps assignment diagnostics aligned with RFC 052 (`from ... import STATIC` may read/mutate contents but
-    /// must reject rebinding the imported name).
-    pub(super) fn mark_static_binding_imported(&mut self, name: &str) {
-        let Some(id) = self.symbols.lookup(name) else {
-            return;
-        };
-        if let Some(sym) = self.symbols.get_mut(id)
-            && let SymbolKind::Static(info) = &mut sym.kind
-        {
-            info.is_imported = true;
         }
     }
 }

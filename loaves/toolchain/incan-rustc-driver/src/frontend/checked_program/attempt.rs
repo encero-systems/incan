@@ -360,8 +360,8 @@ fn collect_attempt_modules(
     // their spans from the same text; so is every module and hosting conftest of a test batch.
     crate::spans::retain_checked_sources(&collected.sources)?;
     if collected.sources.iter().any(|(file, _)| *file == path) {
-        modules = collect_test_entries(&path, collected.sources, collected.frame.as_deref(), &session)
-            .map_err(|failure| receipt.diagnostic(failure))?;
+        modules =
+            collect_test_entries(&path, collected.sources, &session).map_err(|failure| receipt.diagnostic(failure))?;
         session
             .resolve_rust_facts(&modules)
             .map_err(|error| error.to_string())?;

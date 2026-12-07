@@ -332,7 +332,7 @@ pub def executable_warnings(
     unit: UnitDescription, toolchain: Toolchain, store: Path, key: Key, identity: str, defer_publication: bool,
 ) -> Result[Option[PreparedWarnings], str]:
     """Replay a selected source check or admit a raw source edit which can reuse the native output."""
-    if replay_checked_warnings(store, identity, unit.project_root, toolchain.console)?:
+    if replay_checked_warnings(store, identity, unit.project_root, unit.source, toolchain.console)?:
         return Ok(None)
     path = write_unit(unit, crate_name(unit), None, described_by(key), true, typed=toolchain.typed_unit_descriptions())?
     return check_for_warnings(unit, toolchain, path, store, key, defer_publication)

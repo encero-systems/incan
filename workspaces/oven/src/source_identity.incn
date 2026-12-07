@@ -4,7 +4,9 @@ from std.fs import Path
 from observation import Ledger
 
 
-pub def source_inputs(paths: list[str], root: Path, mut ledger: Ledger, code: bool = false) -> Result[list[str], str]:
+pub def source_inputs(
+    paths: list[str], root: Path, mut ledger: Ledger, code: bool = false, project_root: Option[Path] = None,
+) -> Result[list[str], str]:
     """
     Preserve which source supplies each logical module or included input while excluding its physical root.
 
@@ -14,7 +16,7 @@ pub def source_inputs(paths: list[str], root: Path, mut ledger: Ledger, code: bo
     mut inputs: list[str] = []
     mut bindings: Dict[str, str] = {}
     for path in paths:
-        binding = source_binding(path, root)
+        binding = source_binding(path, root, project_root)
         if binding in bindings:
             if bindings[binding] != path:
                 return Err(f"unit identity refused: ambiguous external source binding {binding}")
@@ -27,11 +29,15 @@ pub def source_inputs(paths: list[str], root: Path, mut ledger: Ledger, code: bo
     return Ok(sorted(inputs))
 
 
-def source_binding(path: str, root: Path) -> str:
-    """A module/input binding within the source inventory, never its absolute checkout or target location."""
+def source_binding(path: str, root: Path, project_root: Option[Path]) -> str:
+    """A source-root binding, or a distinct project-relative binding for files outside the source root."""
     prefix = root.0 + "/"
     if path.startswith(prefix):
         return path[len(prefix):].replace("/", "::")
+    if let Some(project) = project_root:
+        project_prefix = project.0 + "/"
+        if path.startswith(project_prefix):
+            return "..::" + path[len(project_prefix):].replace("/", "::")
     return Path(path).name()
 
 
@@ -43,9 +49,9 @@ pub def entry_scope(source: Path, root: Path) -> str:
     return "root"
 
 
-pub def absent_inputs(paths: list[str], root: Path) -> list[str]:
+pub def absent_inputs(paths: list[str], root: Path, project_root: Path) -> list[str]:
     """The absent lookup paths a source graph depends on, bound like sources so a checkout's location stays out."""
-    return sorted(unique_texts([source_binding(path, root) for path in paths]))
+    return sorted(unique_texts([source_binding(path, root, Some(project_root)) for path in paths]))
 
 
 def unique_texts(values: list[str]) -> list[str]:
