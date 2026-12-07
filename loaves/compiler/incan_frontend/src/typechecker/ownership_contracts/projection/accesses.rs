@@ -9,10 +9,12 @@ use incan_semantics_core::{HirSourceSpan, IncanInputAccess, SemanticSourceTarget
 use super::{CheckedInputBody, flow};
 use crate::ast::{
     AssertKind, AssignmentStmt, BindingKind, CallArg, Condition, Expr, FStringPart, ForStmt, ListEntry, Literal,
-    MatchBody, Spanned, Statement, TupleUnpackStmt,
+    MatchBody, Spanned, Statement,
 };
 use crate::typechecker::ownership_contracts::CallableSource;
 use crate::typechecker::type_info::CheckedCallTarget;
+
+mod assignments;
 
 impl CheckedInputBody<'_> {
     /// Every stored source read and write must exist with its canonical place, access kind and loan route. The
@@ -829,38 +831,6 @@ impl SourceAccesses<'_, '_> {
             }))
     }
 
-    /// Unpacking a call that carries a view in one tuple element evaluates the call; the view's name takes a borrow
-    /// keyed to it, as a view local does, and the other names are new owners of their elements.
-    fn tuple_unpack(&mut self, unpack: &TupleUnpackStmt) -> Result<(), &'static str> {
-        self.expression(&unpack.value, false)?;
-        let call = self.proof.view_call_span(&unpack.value);
-        for (name, &span) in unpack.names.iter().zip(&unpack.name_spans) {
-            let identity = self
-                .proof
-                .facts
-                .resolved_write_identity(span, name)
-                .ok_or("source unpacking lacks a canonical target")?
-                .clone();
-            match self.proof.graph.local_loans.get(&identity) {
-                Some(id) => {
-                    let loan = self
-                        .proof
-                        .graph
-                        .loans
-                        .get(id.0)
-                        .ok_or("unpacked view has no result loan")?;
-                    if loan.span != call {
-                        return Err("unpacked view differs from its initializer call");
-                    }
-                }
-                None => {
-                    self.known.insert(flow::Root::Binding(identity));
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Validate a declaration or whole binding replacement only after its actual initializer has been evaluated.
     fn assignment(&mut self, assignment: &AssignmentStmt) -> Result<(), &'static str> {
         let root = self
@@ -941,35 +911,12 @@ impl SourceAccesses<'_, '_> {
             self.constrained.insert(source.root.clone());
         }
         self.expression(&assignment.value, true)?;
-        if let Some(id) = self.proof.graph.local_loans.get(&root) {
-            let loan = self
-                .proof
-                .graph
-                .loans
-                .get(id.0)
-                .ok_or("source assignment alias loan is absent")?;
-            return self.access(assignment.name_span, &loan.source, Some(*id), flow::Access::Write);
-        }
-        let binding = flow::Root::Binding(root);
-        let known = self.known.contains(&binding);
-        self.known.insert(binding.clone());
         if mode.is_some()
             || source.is_some_and(|(source, through)| through.is_some() || self.constrained.contains(&source.root))
         {
-            self.constrained.insert(binding.clone());
+            self.constrained.insert(flow::Root::Binding(root.clone()));
         }
-        if known || matches!(assignment.binding, BindingKind::Reassign) {
-            self.access(
-                assignment.name_span,
-                &flow::Place {
-                    root: binding,
-                    projection: Vec::new(),
-                },
-                None,
-                flow::Access::Replace,
-            )?;
-        }
-        Ok(())
+        self.name_write(root, assignment.binding, assignment.name_span)
     }
 
     /// A closure binding reads or borrows its captures where it is built, so its graph events are its retained
@@ -1021,6 +968,9 @@ impl SourceAccesses<'_, '_> {
                     return Ok(false);
                 }
                 Statement::Assignment(assignment) => self.assignment(assignment)?,
+                Statement::ChainedAssignment(chain) => {
+                    self.multiple_name_writes(&chain.value, &chain.targets, &chain.target_spans, chain.binding)?
+                }
                 Statement::TupleUnpack(unpack) => self.tuple_unpack(unpack)?,
                 Statement::CompoundAssignment(assignment) => self.compound_assignment(assignment)?,
                 Statement::FieldAssignment(assignment) => self.field_assignment(assignment)?,

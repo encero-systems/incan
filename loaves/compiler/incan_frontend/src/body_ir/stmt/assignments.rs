@@ -1,8 +1,8 @@
 //! Assignment lowering, assignment targets, and field and index assignments.
 
 use super::{
-    BodyBuilder, HirSourceSpan, IncanPrimitiveType, IncanType, ReadCountdown, ResolvedOperatorKind,
-    SemanticSourceTargetKind, ast, bir, count_reads_in_expr, hir_span,
+    BodyBuilder, HirSourceSpan, IncanPrimitiveType, IncanType, ReadCountdown, ResolvedOperatorKind, ast, bir,
+    count_reads_in_expr, hir_span,
 };
 use crate::body_ir::{CompoundIndexRead, CompoundIndexTarget};
 
@@ -37,9 +37,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         let mut ty = self.assignment_binding_type(assignment, span, out);
         // RFC 164: a value assigned to an exclusive borrow replaces what it borrows (`*x = value`), as for
         // `BorrowedMut[T]`; a reference value rebinds the name.
-        let written_through = self.written_through_referent(assignment);
-        if let Some(referent) = &written_through {
-            ty = referent.clone();
+        if let Some(referent) = self.written_through_referent(assignment) {
+            ty = referent;
         }
         let materializes_range = self.expr_has_materialized_range_layout(&assignment.value);
         self.settle_open_result_value(&assignment.value, &ty);
@@ -51,12 +50,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             });
             return;
         }
-        let Some(mut place) = self.assignment_target_place(assignment, ty, remaining, scope, span, out) else {
+        let Some(place) = self.assignment_target_place(assignment, ty, remaining, scope, span, out) else {
             return;
         };
-        if written_through.is_some() {
-            place.projection.push(bir::PlaceElem::Deref);
-        }
         self.finish_assignment(assignment, place, value, materializes_range, span, out);
     }
 
@@ -304,8 +300,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         self.retained_result_binding_type(assignment, ty, out)
     }
 
-    /// Resolve a write through its retained identity before using the existing unqualified-local fallback. A new
-    /// local is declared only at its checked binding span; an unrepresentable canonical target emits a refusal.
+    /// Resolve a plain assignment through the same checked place selection as every other binding write.
     pub(in crate::body_ir) fn assignment_target_place(
         &mut self,
         assignment: &ast::AssignmentStmt,
@@ -315,61 +310,20 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         span: HirSourceSpan,
         out: &mut Vec<bir::Statement>,
     ) -> Option<bir::Place> {
-        let binding_span = hir_span(assignment.name_span);
-        let target_identity = self
-            .type_info
-            .resolved_write_identity(assignment.name_span, &assignment.name)
-            .cloned();
-        let place = match assignment.binding {
-            ast::BindingKind::Inferred | ast::BindingKind::Reassign => {
-                if let Some(identity) = target_identity {
-                    if let Some(alias) = self.input_alias(&identity) {
-                        if !alias.writable {
-                            self.push_unsupported_stmt(
-                                "explicit local alias does not permit writes".to_owned(),
-                                span,
-                                out,
-                            );
-                            return None;
-                        }
-                        alias.place.clone()
-                    } else if let Some(&local) = self.identity_bindings.get(&identity) {
-                        bir::Place::from_local(local)
-                    } else if let Some(global) = self.global_place(identity.clone(), ty.clone()) {
-                        bir::Place::from_global(global)
-                    } else if identity.kind == SemanticSourceTargetKind::Local
-                        && identity.declaration_span == binding_span
-                    {
-                        let local = self.declare_new_local(assignment.name.clone(), ty, scope, binding_span, remaining);
-                        bir::Place::from_local(local)
-                    } else {
-                        self.push_unsupported_stmt(
-                            format!(
-                                "assignment target `{}` has no Body IR place for canonical identity `{}`",
-                                assignment.name,
-                                identity.render_compact()
-                            ),
-                            span,
-                            out,
-                        );
-                        return None;
-                    }
-                } else {
-                    let local = self.bindings.get(&assignment.name).copied().unwrap_or_else(|| {
-                        self.declare_new_local(assignment.name.clone(), ty, scope, binding_span, remaining)
-                    });
-                    bir::Place::from_local(local)
-                }
+        match self.bind_multi_target_name(
+            &assignment.name,
+            ty,
+            assignment.binding,
+            scope,
+            assignment.name_span,
+            remaining,
+        ) {
+            Ok(place) => Some(place),
+            Err(reason) => {
+                self.push_unsupported_stmt(reason, span, out);
+                None
             }
-            ast::BindingKind::Let | ast::BindingKind::Mutable => bir::Place::from_local(self.declare_new_local(
-                assignment.name.clone(),
-                ty,
-                scope,
-                binding_span,
-                remaining,
-            )),
-        };
-        Some(place)
+        }
     }
 
     /// Lower `obj.field = value` (including the compound `obj.field <op>= value` form). The parser already

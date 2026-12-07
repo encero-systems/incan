@@ -23,6 +23,7 @@ This page specifies binding and assignment statements.
 - A `let` or `mut` declaration introduces a binding in the current scope after its initializer resolves. An existing local or parameter of the same callable that the new declaration hides produces warning `INCAN-T0145`. The warning points to both declarations. A qualified field such as `self.items` is independent of the local name `items`.
 - A reassigned local binding is `mut`. A `static` of the module is reassigned without `mut` (see [Static storage](static_storage.md)).
 - In `a, b = value` and `a = b = value`, each name target follows `name = value`: an existing binding is reassigned, and any other name is declared.
+- An assignment to an existing writable local alias declared with `BorrowedMut[T]` writes to its borrowed place. The same place is used for plain assignment, compound assignment, chained assignment, and tuple unpacking.
 - In `a, b = value`, when the first target is a name, every target is a name.
 - The right side of an assignment is evaluated once, before any target is written; a chained assignment of a literal value to targets of different types, below, is the exception.
 - In a chained assignment, each target receives the value in its own type. When the targets have different types, a value built only from literals and empty constructors (`None`, `[]`, `{}`, `list()`, a number) is evaluated once for each target, in that target's type.

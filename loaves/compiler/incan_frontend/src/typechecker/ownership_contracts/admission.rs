@@ -61,6 +61,7 @@ fn input_statements_supported(body: &[Spanned<Statement>], conditionals: bool) -
         | Statement::CompoundAssignment(_)
         | Statement::Expr(_)
         | Statement::Return(_)
+        | Statement::ChainedAssignment(_)
         | Statement::TupleUnpack(_)
         | Statement::Assert(_) => true,
         Statement::If(branch) if conditionals => {

@@ -605,15 +605,23 @@ impl Builder<'_> {
             span: unpack.value.span,
             reason: reason.into(),
         };
-        let relation = self
+        let Some(relation) = self
             .call_relation(&unpack.value)?
-            .filter(|_| self.tuple_carrier(&unpack.value))
-            .ok_or_else(|| unavailable("tuple unpacking needs checked aggregate dependency facts"))?;
-        let aggregate = relation.carried.is_none() && !relation.component.is_empty();
-        let carried = relation
-            .carried
-            .or_else(|| aggregate.then(|| relation.component[0]))
-            .ok_or_else(|| unavailable("tuple unpacking needs checked aggregate dependency facts"))?;
+            .filter(|relation| relation.carried.is_some() || !relation.component.is_empty())
+        else {
+            return self.write_multiple_names(
+                &unpack.value,
+                &unpack.names,
+                &unpack.name_spans,
+                unpack.binding,
+                incoming,
+            );
+        };
+        if !self.tuple_carrier(&unpack.value) {
+            return Err(unavailable("tuple unpacking needs checked aggregate dependency facts"));
+        }
+        let aggregate = relation.carried.is_none();
+        let carried = relation.carried.unwrap_or_else(|| relation.component[0]);
         if unpack.binding == BindingKind::Reassign || unpack.names.len() != unpack.name_spans.len() {
             return Err(unavailable("unpacking a carried view needs new names"));
         }

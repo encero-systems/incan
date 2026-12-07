@@ -76,6 +76,23 @@ impl Builder<'_> {
         if mode.is_some_and(|mode| mode.mode == OwnershipMode::Owned) {
             self.retain_owned_initializer(assignment, &root, source.as_ref(), &incoming)?;
         }
+        if mode.is_some()
+            || source.is_some_and(|source| source.through.is_some() || self.constrained.contains(&source.place.root))
+        {
+            self.constrained.insert(Root::Binding(root.clone()));
+        }
+        self.write_name(root, assignment.binding, assignment.name_span, incoming)
+    }
+
+    /// Retain the checked access of a destination after its value has been evaluated. Aliases write through the
+    /// active loan, existing owners are replaced, and new owners simply enter the graph.
+    fn write_name(
+        &mut self,
+        root: CanonicalSymbolId,
+        binding: BindingKind,
+        span: Span,
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
         if let Some(path) = self.aliases.get(&root).cloned() {
             return Ok(self.event(
                 incoming,
@@ -84,17 +101,12 @@ impl Builder<'_> {
                     access: Access::Write,
                     through: path.through,
                 },
-                assignment.name_span,
+                span,
             ));
         }
         let previously_known = self.graph.permissions.contains_key(&Root::Binding(root.clone()));
-        let place = self.root(&root, assignment.name_span)?;
-        if mode.is_some()
-            || source.is_some_and(|source| source.through.is_some() || self.constrained.contains(&source.place.root))
-        {
-            self.constrained.insert(Root::Binding(root));
-        }
-        if !previously_known && !matches!(assignment.binding, BindingKind::Reassign) {
+        let place = self.root(&root, span)?;
+        if !previously_known && !matches!(binding, BindingKind::Reassign) {
             return Ok(incoming);
         }
         Ok(self.event(
@@ -104,8 +116,39 @@ impl Builder<'_> {
                 access: Access::Replace,
                 through: None,
             },
-            assignment.name_span,
+            span,
         ))
+    }
+
+    /// Evaluate an independent tuple or chained value once, then retain each name's checked write in order.
+    pub(super) fn write_multiple_names(
+        &mut self,
+        value: &Spanned<Expr>,
+        names: &[String],
+        spans: &[Span],
+        binding: BindingKind,
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        if names.len() != spans.len() {
+            return Err(Unavailable {
+                span: value.span,
+                reason: "assignment names lack target spans".into(),
+            });
+        }
+        let mut incoming = self.expression(value, incoming, true)?;
+        for (name, &span) in names.iter().zip(spans) {
+            let identity = self
+                .checker
+                .type_info
+                .resolved_write_identity(span, name)
+                .cloned()
+                .ok_or(Unavailable {
+                    span,
+                    reason: "assignment name lacks its checked identity".into(),
+                })?;
+            incoming = self.write_name(identity, binding, span, incoming)?;
+        }
+        Ok(incoming)
     }
 
     /// Check an annotated local declaration against its checked mode. A borrowed or mutably borrowed local takes a
@@ -511,8 +554,12 @@ impl Builder<'_> {
             })?
             .clone();
         let target = info.resolved_write_type(assignment.name_span, &assignment.name);
+        let scalar_target = match target {
+            Some(ResolvedType::RefMut(referent)) if self.aliases.contains_key(&identity) => Some(referent.as_ref()),
+            target => target,
+        };
         let scalar = matches!(
-            target,
+            scalar_target,
             Some(ResolvedType::Int | ResolvedType::Float | ResolvedType::Numeric(_) | ResolvedType::Bool)
         );
         let checked_local_list = identity.kind == SemanticSourceTargetKind::Local
@@ -773,6 +820,13 @@ impl Builder<'_> {
             Statement::Return(value) => self.return_statement(statement.span, value.as_ref(), incoming),
             Statement::Assignment(assignment) => self.assignment(assignment, statement.span, incoming),
             Statement::TupleUnpack(unpack) => self.tuple_unpack(unpack, incoming),
+            Statement::ChainedAssignment(chain) => self.write_multiple_names(
+                &chain.value,
+                &chain.targets,
+                &chain.target_spans,
+                chain.binding,
+                incoming,
+            ),
             Statement::FieldAssignment(assignment) => self.field_assignment(assignment, incoming),
             Statement::IndexAssignment(assignment) => self.index_assignment(assignment, statement.span, incoming),
             Statement::CompoundAssignment(assignment) => self.compound_assignment(assignment, statement.span, incoming),

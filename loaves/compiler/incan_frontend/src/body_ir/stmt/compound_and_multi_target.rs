@@ -35,51 +35,31 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         out: &mut Vec<bir::Statement>,
     ) {
         let span = hir_span(source_span);
-        let target_identity = self
-            .type_info
-            .resolved_write_identity(compound_assignment.name_span, &compound_assignment.name)
-            .cloned();
         let lhs_ty = self
             .type_info
             .resolved_write_type(compound_assignment.name_span, &compound_assignment.name)
             .map(|ty| self.checked_type(ty))
             .unwrap_or(IncanType::Unknown);
-        let place = if let Some(identity) = target_identity {
-            if let Some(alias) = self.input_alias(&identity) {
-                if !alias.writable {
-                    self.push_unsupported_stmt("explicit local alias does not permit writes".to_owned(), span, out);
-                    return;
-                }
-                Some(alias.place.clone())
-            } else {
-                self.identity_bindings
-                    .get(&identity)
-                    .copied()
-                    .map(bir::Place::from_local)
-                    .or_else(|| self.global_place(identity, lhs_ty.clone()).map(bir::Place::from_global))
+        let lhs_place = match self.existing_name_write_place(
+            &compound_assignment.name,
+            compound_assignment.name_span,
+            &lhs_ty,
+            true,
+        ) {
+            Ok(Some(place)) => place,
+            Ok(None) => {
+                self.push_unsupported_stmt(
+                    format!("compound assignment to unbound name {}", compound_assignment.name),
+                    span,
+                    out,
+                );
+                return;
             }
-        } else {
-            self.bindings
-                .get(&compound_assignment.name)
-                .copied()
-                .map(bir::Place::from_local)
+            Err(reason) => {
+                self.push_unsupported_stmt(reason, span, out);
+                return;
+            }
         };
-        let Some(lhs_place) = place else {
-            self.push_unsupported_stmt(
-                format!("compound assignment to unbound name `{}`", compound_assignment.name),
-                span,
-                out,
-            );
-            return;
-        };
-        if !lhs_place.permits_write() {
-            let target = lhs_place.global().map_or_else(
-                || compound_assignment.name.clone(),
-                |global| global.identity.render_compact(),
-            );
-            self.push_unsupported_stmt(format!("assignment target `{target}` is not writable"), span, out);
-            return;
-        }
 
         // Checked before the operand is lowered, matching the "never partially lower an operator we will refuse" rule
         // the binary path holds to.
@@ -89,16 +69,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
 
         let lhs_ty = lhs_place
             .local_id()
+            .filter(|_| matches!(lhs_place.projection.as_slice(), [] | [bir::PlaceElem::Deref]))
             .and_then(|local| self.locals.get(local.index()).map(|decl| decl.ty.clone()))
             .or_else(|| lhs_place.global().map(|global| global.ty.clone()))
             .unwrap_or(lhs_ty);
         // RFC 164: `x op= y` on an exclusive borrow writes the value it borrows (`*x = *x op y`).
-        let (mut lhs_place, lhs_ty) = (lhs_place, lhs_ty);
         let lhs_ty = match lhs_ty {
-            IncanType::RefMut(referent) if lhs_place.projection.is_empty() && lhs_place.local_id().is_some() => {
-                lhs_place.projection.push(bir::PlaceElem::Deref);
-                *referent
-            }
+            IncanType::RefMut(referent) => *referent,
             other => other,
         };
         let op = compound_assignment.op.binary_op();
@@ -130,7 +107,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             span,
             out,
         );
-        if let Some(local) = lhs_place.local_id() {
+        if let Some(local) = lhs_place.local_id().filter(|_| lhs_place.projection.is_empty()) {
             self.static_aliases.remove(&local);
         }
         out.push(bir::Statement {
@@ -178,48 +155,66 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         remaining: &[ast::Spanned<ast::Statement>],
     ) -> Result<bir::Place, String> {
         let declaration_span = hir_span(target_span);
-        let place = match binding {
-            ast::BindingKind::Inferred | ast::BindingKind::Reassign => {
-                let identity = self.type_info.resolved_write_identity(target_span, name).cloned();
-                if let Some(identity) = identity {
-                    if let Some(&local) = self.identity_bindings.get(&identity) {
-                        return Ok(bir::Place::from_local(local));
-                    }
-                    if let Some(global) = self.global_place(identity.clone(), ty.clone()) {
-                        let place = bir::Place::from_global(global);
-                        return place.permits_write().then_some(place).ok_or_else(|| {
-                            format!("assignment target `{}` is not writable", identity.render_compact())
-                        });
-                    }
-                    if identity.kind != SemanticSourceTargetKind::Local || identity.declaration_span != declaration_span
-                    {
-                        return Err(format!(
-                            "assignment target `{name}` has no Body IR place for canonical identity `{}`",
-                            identity.render_compact()
-                        ));
-                    }
-                    bir::Place::from_local(self.declare_new_local(
-                        name.to_string(),
-                        ty,
-                        scope,
-                        declaration_span,
-                        remaining,
-                    ))
-                } else {
-                    let local = self.bindings.get(name).copied().unwrap_or_else(|| {
-                        self.declare_new_local(name.to_string(), ty, scope, declaration_span, remaining)
-                    });
-                    bir::Place::from_local(local)
-                }
+        if matches!(binding, ast::BindingKind::Inferred | ast::BindingKind::Reassign) {
+            let write_through = !matches!(ty, IncanType::Ref(_) | IncanType::RefMut(_));
+            if let Some(place) = self.existing_name_write_place(name, target_span, &ty, write_through)? {
+                return Ok(place);
             }
-            ast::BindingKind::Let | ast::BindingKind::Mutable => {
-                bir::Place::from_local(self.declare_new_local(name.to_string(), ty, scope, declaration_span, remaining))
+            if let Some(identity) = self.type_info.resolved_write_identity(target_span, name)
+                && (identity.kind != SemanticSourceTargetKind::Local || identity.declaration_span != declaration_span)
+            {
+                return Err(format!(
+                    "assignment target '{name}' has no Body IR place for canonical identity '{}'",
+                    identity.render_compact()
+                ));
             }
+        }
+        Ok(bir::Place::from_local(self.declare_new_local(
+            name.to_string(),
+            ty,
+            scope,
+            declaration_span,
+            remaining,
+        )))
+    }
+
+    /// Resolve an existing target through its checked alias, frame slot, or module storage. An exclusive reference
+    /// held in a frame slot projects its referent for a value write, including by compound or multi-target assignment.
+    fn existing_name_write_place(
+        &self,
+        name: &str,
+        target_span: ast::Span,
+        ty: &IncanType,
+        write_through: bool,
+    ) -> Result<Option<bir::Place>, String> {
+        let identity = self.type_info.resolved_write_identity(target_span, name);
+        if let Some(alias) = identity.and_then(|identity| self.input_alias(identity)) {
+            return alias
+                .writable
+                .then(|| Some(alias.place.clone()))
+                .ok_or_else(|| "explicit local alias does not permit writes".into());
+        }
+        let local = match identity {
+            Some(identity) => self.identity_bindings.get(identity),
+            None => self.bindings.get(name),
         };
-        place
-            .permits_write()
-            .then_some(place)
-            .ok_or_else(|| format!("assignment target `{name}` is not writable"))
+        if let Some(&local) = local {
+            let mut place = bir::Place::from_local(local);
+            if write_through && matches!(self.locals[local.index()].ty, IncanType::RefMut(_)) {
+                place.projection.push(bir::PlaceElem::Deref);
+            }
+            return Ok(Some(place));
+        }
+        let Some(global) = identity.and_then(|identity| self.global_place(identity.clone(), ty.clone())) else {
+            return Ok(None);
+        };
+        let place = bir::Place::from_global(global);
+        if place.permits_write() {
+            Ok(Some(place))
+        } else {
+            let target = identity.map_or_else(|| name.to_owned(), |identity| identity.render_compact());
+            Err(format!("assignment target '{target}' is not writable"))
+        }
     }
 
     /// Lower `a, b = value` / `let a, b = value` into a sequence of single-target `Assign` statements: materialize
@@ -543,6 +538,17 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         if matches!(binding, ast::BindingKind::Let | ast::BindingKind::Mutable) {
             return Ok(None);
         }
+        if let Some(identity) = self.type_info.resolved_write_identity(target_span, name)
+            && self.input_alias(identity).is_some()
+        {
+            return Ok(self
+                .type_info
+                .resolved_write_type(target_span, name)
+                .map(|ty| match self.checked_type(ty) {
+                    IncanType::RefMut(referent) => *referent,
+                    other => other,
+                }));
+        }
         let local = match self.type_info.resolved_write_identity(target_span, name) {
             Some(identity) => match self.identity_bindings.get(identity) {
                 Some(&local) => local,
@@ -563,7 +569,10 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 None => return Ok(None),
             },
         };
-        Ok(self.locals.get(local.index()).map(|declaration| declaration.ty.clone()))
+        Ok(self.locals.get(local.index()).map(|declaration| match &declaration.ty {
+            IncanType::RefMut(referent) => referent.as_ref().clone(),
+            other => other.clone(),
+        }))
     }
 
     /// Record the type one evaluation of a chained value gives each of its nodes for one bound target, as the legacy
