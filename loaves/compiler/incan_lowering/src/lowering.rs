@@ -97,6 +97,34 @@ pub enum UnitPlanning {
     NeedsRuntime(UnitContinuation, Vec<RuntimeRequirement>),
 }
 
+/// One lowering attempt either needs authenticated runtime declarations or has finished reading checked inputs.
+#[allow(clippy::large_enum_variant)]
+pub enum UnitAttempt {
+    /// The driver can return the checked namespaces before completing the native layouts.
+    Ready(ReadyUnit),
+    /// The driver must retain checked inputs and resolve this exact runtime demand before resuming.
+    NeedsRuntime(UnitContinuation, Vec<RuntimeRequirement>),
+}
+
+impl UnitAttempt {
+    /// Complete the standalone planning API, whose caller does not manage resident namespaces.
+    pub(super) fn finish(
+        self,
+        tests: &[String],
+        linked_static_exports: &BTreeMap<CanonicalSymbolId, LinkedStaticAccessors>,
+        published: &mut Vec<NativeUnionDeclaration>,
+    ) -> Result<UnitPlanning, crate::LoweringError> {
+        match self {
+            Self::Ready(ready) => Ok(UnitPlanning::Complete(ready.finish(
+                tests,
+                linked_static_exports,
+                published,
+            )?)),
+            Self::NeedsRuntime(continuation, requests) => Ok(UnitPlanning::NeedsRuntime(continuation, requests)),
+        }
+    }
+}
+
 /// Validate one module, resolving trait implementations against its current slice and retained project authority.
 fn validate_project_module(
     module: &BodyIrModule,
@@ -188,19 +216,17 @@ pub struct UnitInputs<'a> {
     pub member_owners: &'a Arc<BTreeMap<CanonicalSymbolId, String>>,
     pub record_report: Option<String>,
     /// Producer-owned native exports chosen before lowering the Loaf.
-    pub linked_static_exports: &'a BTreeMap<CanonicalSymbolId, LinkedStaticAccessors>,
     pub recorded_layouts: &'a Arc<crate::RecordedLayouts>,
     /// Producer diagnostic facts stay outside reusable native products.
     pub dependency_diagnostics: &'a Arc<incan_semantics_core::executable_representation::ExecutableDiagnosticFacts>,
 }
 
 /// Lower one checked unit by kind; test entries come from session collection, never from naming heuristics here.
-pub fn unit_plan(
+pub fn start_unit_plan(
     modules: &[BodyIrModule],
     inputs: &UnitInputs<'_>,
-    published: &mut Vec<NativeUnionDeclaration>,
     admissions: &mut PlanAdmissions,
-) -> Result<UnitPlanning, crate::LoweringError> {
+) -> Result<UnitAttempt, crate::LoweringError> {
     let kind = inputs.kind;
     if kind != "program" && kind != "library" && kind != "test" {
         return Err(format!("unsupported unit kind {kind}").into());
@@ -209,7 +235,7 @@ pub fn unit_plan(
     for (identity, witness) in inputs.scalar_bodies {
         scalar_index.insert(identity.clone(), witness.clone());
     }
-    lowered_plan(modules, inputs, scalar_index, published, admissions)
+    lowered_plan(modules, inputs, scalar_index, admissions)
 }
 
 /// Freeze program dispatch mappings after layout admission, copying storage once from the still-borrowed module.
@@ -264,9 +290,8 @@ fn lowered_plan(
     modules: &[BodyIrModule],
     inputs: &UnitInputs<'_>,
     scalar_bodies: BTreeMap<CompilerNodeId, String>,
-    published: &mut Vec<NativeUnionDeclaration>,
     admissions: &mut PlanAdmissions,
-) -> Result<UnitPlanning, crate::LoweringError> {
+) -> Result<UnitAttempt, crate::LoweringError> {
     let trace = traced("INCAN_TRACE_LOWERING");
     let sources = inputs.sources;
     let files = inputs.files;
@@ -351,17 +376,10 @@ fn lowered_plan(
         products: instance_products,
     };
     if !requirements.is_empty() {
-        return Ok(UnitPlanning::NeedsRuntime(finishing.into_continuation(), requirements));
+        return Ok(UnitAttempt::NeedsRuntime(finishing.into_continuation(), requirements));
     }
     // 3. Complete instances and publish the plan when no declaration resolution is needed.
-    finish_unit_plan(
-        finishing,
-        inputs.kind,
-        inputs.tests,
-        inputs.linked_static_exports,
-        published,
-        trace,
-    )
+    close_unit_frames(finishing, inputs.kind, trace)
 }
 
 /// A unit's checked inputs prepared for lowering: its contexts, layout tables, inventories and plan roots.
@@ -543,258 +561,7 @@ struct Finishing {
     products: Option<InstanceProducts>,
 }
 
-/// Drain instances from preserved ordinary frames, finalize their layouts and publish one complete plan.
-fn finish_unit_plan(
-    finishing: Finishing,
-    kind: &str,
-    tests: &[String],
-    linked_static_exports: &BTreeMap<CanonicalSymbolId, LinkedStaticAccessors>,
-    published: &mut Vec<NativeUnionDeclaration>,
-    trace: bool,
-) -> Result<UnitPlanning, crate::LoweringError> {
-    let original_nominal_count = finishing.context.nominal_declarations.len();
-    trace_lowering(trace, "generic instances");
-    let (finishing, instance_cells) = match finishing.lower_generic_instances(original_nominal_count)? {
-        Ok(lowered) => lowered,
-        Err((retry, requests)) => return Ok(UnitPlanning::NeedsRuntime(retry, requests)),
-    };
-    let Finishing {
-        template_constructors,
-        constructors,
-        source_context,
-        template_references,
-        mut context,
-        program: retained_program,
-        entry_owner,
-        entry_file,
-        mut intrinsics,
-        closed_carrier_signatures,
-        mut inventories,
-        emitted_frames,
-        mut statics,
-        retained_nominals,
-        owners,
-        sources,
-        files,
-        unions,
-        products,
-    } = finishing;
-    // Generic instances have closed. Only library publication still needs the source templates and frame positions.
-    drop((closed_carrier_signatures, owners, sources, files, unions, products));
-    let retained_constructors = retained_program.constructors.clone();
-    drop(emitted_frames.positions);
-    statics.extend(instance_cells);
-    if context.nominal_declarations.len() != original_nominal_count {
-        let unions = collect_unions(&context);
-        let facts = LayoutFacts::from_module(&context, &unions)?;
-        inventories.models = lower_model_declarations(
-            &retained_constructors,
-            &context,
-            &entry_file,
-            &mut intrinsics,
-            &retained_nominals,
-            kind == "library",
-            0,
-            &facts,
-        )?;
-    }
-    let zip_carriers = runtime_zip_carriers(&retained_constructors, &context, &intrinsics)?;
-    drop(retained_constructors);
-    // Closed frames keep their native layouts. Source readers use the original declaration inventory.
-    Arc::make_mut(&mut context)
-        .nominal_declarations
-        .truncate(original_nominal_count);
-    let sources_count = inventories.enums.len();
-    let selection = if kind == "library" {
-        // Library publication reads the original carrier positions while updating the folded output layouts.
-        inventories.enums.extend(intrinsics.iter().cloned());
-        CompletionSelection::Library(LibraryPublication {
-            template_constructors,
-            constructors,
-            source_context,
-            context,
-            template_references,
-            retained_nominals,
-            retained_program,
-            body_positions: emitted_frames.body_positions,
-            intrinsics,
-            entry_file: &entry_file,
-            linked_static_exports,
-        })
-    } else {
-        drop((
-            template_constructors,
-            source_context,
-            template_references,
-            retained_nominals,
-            emitted_frames.body_positions,
-        ));
-        let futures = validate_futures(&constructors, &context, &intrinsics, &retained_program.recorded);
-        drop((constructors, retained_program));
-        inventories.enums.extend(intrinsics);
-        let entries = select_entries(&context, &entry_owner, kind, tests, &inventories, Some(sources_count));
-        drop(context);
-        CompletionSelection::Entries { futures, entries }
-    };
-    fold_completed_inventories(&mut inventories, sources_count)?;
-
-    // ---- Completed publication ----
-    let (exports, templates, enum_templates, entries) = match selection {
-        CompletionSelection::Library(library) => {
-            publish_local_layouts(&mut inventories.models, &mut inventories.enums);
-            validate_futures(
-                &library.constructors,
-                &library.context,
-                &library.intrinsics,
-                &library.retained_program.recorded,
-            )?;
-            let context = Arc::clone(&library.context);
-            let (exports, templates, enum_templates) = library.publish(&mut inventories, published)?;
-            let entries = select_entries(&context, &entry_owner, kind, tests, &inventories, None)?;
-            (exports, templates, enum_templates, entries)
-        }
-        CompletionSelection::Entries { futures, entries } => {
-            futures?;
-            (Vec::new(), Vec::new(), Vec::new(), entries?)
-        }
-    };
-    let Some(entries) = entries else {
-        return Ok(UnitPlanning::Complete(None));
-    };
-    let planned = completed_plan(
-        entries,
-        &entry_file,
-        inventories,
-        statics,
-        exports,
-        templates,
-        enum_templates,
-        zip_carriers,
-        sources_count,
-    )?;
-    Ok(UnitPlanning::Complete(Some(planned)))
-}
-
-/// Programs and test units carry only entry and coroutine results through carrier folding. A library also needs
-/// its specialized context until its exports and generic layouts have been published.
-#[allow(clippy::large_enum_variant)]
-enum CompletionSelection<'a> {
-    Library(LibraryPublication<'a>),
-    Entries {
-        futures: Result<(), String>,
-        entries: Result<Option<PlanEntries>, String>,
-    },
-}
-
-impl Finishing {
-    /// Lower the generic instances the preserved ordinary frames demand. When they need runtime declarations, return
-    /// the attempt as a continuation with its state from before them restored.
-    fn lower_generic_instances(
-        mut self,
-        original_nominal_count: usize,
-    ) -> Result<Result<(Self, Vec<StaticCell>), (UnitContinuation, Vec<RuntimeRequirement>)>, crate::LoweringError>
-    {
-        let snapshot = RetrySnapshot::take(&self.inventories, &self.intrinsics);
-        let mut instance_cells: Vec<StaticCell> = Vec::new();
-        let mut instances = std::mem::take(&mut self.inventories.instances);
-        let retention = lower_instances(
-            &self.template_constructors,
-            Arc::make_mut(&mut self.context),
-            &self.source_context,
-            &mut self.program,
-            &mut instances,
-            &self.unions,
-            &self.sources,
-            &self.files,
-            &self.owners,
-            &mut self.inventories,
-            &mut self.intrinsics,
-            &mut self.retained_nominals,
-            &mut instance_cells,
-            self.products.as_ref(),
-        )?;
-        let RuntimeRetention::NeedsRuntime(requests) = retention else {
-            // A completed attempt releases the retry-only snapshot before it assembles the published plan.
-            return Ok(Ok((self, instance_cells)));
-        };
-        self.inventories.instances = instances;
-        let layout_inputs_grew = self.context.nominal_declarations.len() != original_nominal_count;
-        let (inventories, intrinsic_layouts) = snapshot.restore(std::mem::take(&mut self.inventories));
-        self.inventories = inventories;
-        self.intrinsics = intrinsic_layouts;
-        let mut retry = self.into_continuation();
-        retry.layout_inputs_grew = layout_inputs_grew;
-        Ok(Err((retry, requests)))
-    }
-}
-
-/// What a library unit's completed plan reads to publish its generic templates, exports and native unions.
-struct LibraryPublication<'a> {
-    template_constructors: Arc<ConstructorIndex>,
-    constructors: Arc<ConstructorIndex>,
-    source_context: Arc<BodyIrModule>,
-    context: Arc<BodyIrModule>,
-    template_references: Vec<String>,
-    retained_nominals: Vec<NominalInstance>,
-    retained_program: ProgramContext,
-    body_positions: Vec<usize>,
-    intrinsics: Vec<EnumDeclaration>,
-    entry_file: &'a str,
-    linked_static_exports: &'a BTreeMap<CanonicalSymbolId, LinkedStaticAccessors>,
-}
-
-impl LibraryPublication<'_> {
-    /// The library's exports with its static accessors, and its generic model and enum templates; its native
-    /// unions go to `published`.
-    fn publish(
-        self,
-        inventories: &mut Inventories,
-        published: &mut Vec<NativeUnionDeclaration>,
-    ) -> Result<
-        (
-            Vec<PlanExport>,
-            Vec<GenericModelDeclaration>,
-            Vec<GenericEnumDeclaration>,
-        ),
-        String,
-    > {
-        let templates = generic_models(
-            &self.template_constructors,
-            &self.source_context,
-            &self.template_references,
-            &self.retained_nominals,
-            self.entry_file,
-        )?;
-        drop((self.template_references, self.retained_nominals));
-        let enum_templates = generic_enums(
-            &self.template_constructors,
-            &self.source_context,
-            &self.context,
-            &mut inventories.enums,
-            &self.intrinsics,
-            self.entry_file,
-        )?;
-        drop(self.template_constructors);
-        let mut exports = loaf_exports(
-            &self.context,
-            &self.body_positions,
-            &self.source_context,
-            &templates,
-            &enum_templates,
-        );
-        drop((self.body_positions, self.source_context));
-        publish_static_accessors(
-            &self.retained_program,
-            self.linked_static_exports,
-            self.entry_file,
-            inventories,
-            &mut exports,
-        )?;
-        drop(self.retained_program);
-        publish_unions(&self.constructors, &self.context, &self.intrinsics, published)?;
-        Ok((exports, templates, enum_templates))
-    }
-}
+include!("completed_unit.rs");
 
 /// What a lowering attempt restores when its instances need runtime declarations: the intrinsic layouts, externals
 /// and instances from before them, and the deferred future callees of the frames it had already lowered.
