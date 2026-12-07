@@ -46,6 +46,7 @@ fn graph_owner_coordinates_are_bounded_and_authenticated() -> Result<(), Box<dyn
     Ok(())
 }
 
+/// Both scope encodings share the same bindings in memory and restore their original bytes and scope order.
 #[test]
 fn namespace_scopes_round_trip_and_restore_shared_bindings() -> Result<(), Box<dyn std::error::Error>> {
     use std::sync::Arc;
@@ -72,6 +73,13 @@ fn namespace_scopes_round_trip_and_restore_shared_bindings() -> Result<(), Box<d
             named_type_identities: Arc::clone(&source.bodies[0].named_type_identities),
         });
     let ordinary = encode_module(&source)?;
+    let (maps, slots) = super::executable_scope_directory(&mut source);
+    assert_eq!(maps.len(), 2);
+    assert_eq!(slots, [0, 0, 1, 0, 0, 0]);
+    for (scope, slot) in super::executable_owner_scopes(&mut source).zip(slots) {
+        assert!(Arc::ptr_eq(scope, &maps[slot]));
+    }
+    assert_eq!(encode_module(&source)?, ordinary);
     let mut legacy_module = source.clone();
     for body in &mut legacy_module.bodies {
         body.named_type_identities = Default::default();
