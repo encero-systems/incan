@@ -355,12 +355,14 @@ impl CheckContext<'_> {
                     self.build_component_interfaces(products, idx, dep_indexes, &deps_for_module);
                 }
                 visit(module, &checker, products.dependency_interfaces[idx].as_deref());
-                products.callable_inputs.record(idx, checker.callable_input_checks());
+                let mut input_checks = checker.callable_input_checks();
                 let receivers = (self.check_receivers || retained.is_some())
                     .then(|| SourceReceivers::checked(module, &checker))
                     .flatten();
                 products.source_receivers.push(receivers.clone());
                 let info = Arc::new(checker.into_type_info());
+                input_checks.extend(info.call_overlap_checks());
+                products.callable_inputs.record(idx, input_checks);
                 if products.defer_warnings {
                     products.callable_inputs.record_migration(idx, &info);
                 }
@@ -539,6 +541,8 @@ impl CheckProducts {
         self.warnings.extend(parser_warning_diagnostics(module));
         self.record_typecheck_warnings(module, warnings);
         self.type_infos.push(Arc::clone(&entry.type_info));
+        self.callable_inputs
+            .record(index, entry.type_info.call_overlap_checks().collect());
         self.callable_inputs.record_migration(index, &entry.type_info);
         self.namespace_bodies.push(None);
     }

@@ -7,8 +7,10 @@ use crate::body_ir::ContextModules;
 use std::collections::{HashMap, HashSet};
 
 use super::{CanonicalSymbolId, IncanPrimitiveType, IncanType, bir};
+use crate::typechecker::TypeCheckInfo;
 use incan_lang::lang::{builtins::BuiltinFnId, types::collections::CollectionTypeId};
 
+mod call_copies;
 mod closure_reads;
 mod consumed_reads;
 mod cursor_reads;
@@ -213,7 +215,7 @@ pub(super) fn retain_modules_with_selected(
     context: ContextModules<'_>,
     selected: &HashSet<CanonicalSymbolId>,
 ) {
-    retain_modules_with_namespaces(modules, context, selected, &[]);
+    retain_modules_with_namespaces(modules, context, selected, &[], &[]);
 }
 
 /// A namespace owns the settled ABI of all its bodies. Re-running inference over its rewritten reads can
@@ -223,6 +225,7 @@ pub(super) fn retain_modules_with_namespaces(
     context: ContextModules<'_>,
     selected: &HashSet<CanonicalSymbolId>,
     restored: &[bool],
+    type_infos: &[&TypeCheckInfo],
 ) {
     let no_candidates = HashSet::new();
     let field_types = FieldTypes::collect(modules, context);
@@ -268,14 +271,26 @@ pub(super) fn retain_modules_with_namespaces(
             }
             match_reads::retain_borrowed_payload_bindings(body, &signatures, &field_types, &candidates);
             loop_reads::retain_borrowed_loop_items(body, &signatures, &field_types, &candidates);
-            retain_body_calls(body, &signatures, &field_types, &candidates);
+            retain_body_calls(
+                body,
+                &signatures,
+                &field_types,
+                &candidates,
+                type_infos.get(index).copied(),
+            );
         }
         // A stored function value uses the same checked forwarder as an ordinary body.
         for storage in &mut module.static_declarations {
             if matches!(storage.ty, IncanType::Function { .. })
                 && let bir::StaticInitializer::Computed(body) = &mut storage.initial
             {
-                retain_body_calls(body, &signatures, &field_types, &candidates);
+                retain_body_calls(
+                    body,
+                    &signatures,
+                    &field_types,
+                    &candidates,
+                    type_infos.get(index).copied(),
+                );
             }
         }
     }
@@ -492,20 +507,31 @@ fn retain_body_calls(
     signatures: &Signatures,
     field_types: &FieldTypes,
     candidates: &HashSet<Candidate>,
+    facts: Option<&TypeCheckInfo>,
 ) {
     closure_reads::retain(body, signatures, field_types, candidates);
-    retain_shared_call_temporaries(body, signatures, field_types, candidates);
-    let locals = &body.locals;
+    retain_shared_call_temporaries(body, signatures, field_types, candidates, facts);
+    let locals = &mut body.locals;
     let mut visited = 0;
     let mut ended = Vec::new();
+    let mut copies = HashMap::new();
     walk_calls_mut(&mut body.block.stmts, &mut |statement| {
         closure_reads::retain_function_item_adapter(statement, locals, signatures, candidates);
+        if let Some(inputs) = facts.and_then(|facts| facts.call_input_overlaps(statement.span)) {
+            let prepared = call_copies::prepare(statement, locals, signatures, field_types, candidates, inputs);
+            if !prepared.is_empty() {
+                copies.insert(statement.span, prepared);
+            }
+        }
         for local in retain_call_loans(statement, locals, signatures, field_types, candidates) {
             ended.push((visited, local));
         }
         visited += 1;
     });
     ended_loans::drop_after_last_loans(body, signatures, candidates, &ended);
+    if !copies.is_empty() {
+        call_copies::insert(&mut body.block.stmts, &mut copies);
+    }
 }
 
 /// Combine linked, previously settled module and current-body signatures without deriving a callable from its name.
@@ -1058,6 +1084,30 @@ fn call_parameter<'a>(
     signatures: &'a Signatures,
     candidates: &HashSet<Candidate>,
 ) -> Option<&'a SignatureParameter> {
+    let (identity, arguments, slot) = call_argument_slot(callee, index)?;
+    let matching = signatures.by_identity.get(identity)?;
+    let mut exact = matching
+        .iter()
+        .filter(|signature| signature.arguments.as_slice() == arguments);
+    if let Some(signature) = exact.next() {
+        if exact.any(|other| !same_parameters(&other.parameters, &signature.parameters, candidates)) {
+            return None;
+        }
+        return signature.parameters.get(slot);
+    }
+    let mut generic = matching.iter().filter(|signature| signature.generic);
+    let signature = generic.next()?;
+    if generic.any(|other| !same_parameters(&other.parameters, &signature.parameters, candidates)) {
+        return None;
+    }
+    signature.parameters.get(slot)
+}
+
+/// Read the same checked declaration and slot for settlement and for linking source overlap positions.
+pub(super) fn call_argument_slot(
+    callee: &bir::Callee,
+    index: usize,
+) -> Option<(&CanonicalSymbolId, &[IncanType], usize)> {
     let (identity, arguments, slot) = match callee {
         bir::Callee::Function(bir::CallableTarget::Named(target)) => (
             target.canonical.as_ref()?,
@@ -1074,20 +1124,7 @@ fn call_parameter<'a>(
         }
         _ => return None,
     };
-    let matching = signatures.by_identity.get(identity)?;
-    let mut exact = matching.iter().filter(|signature| signature.arguments == *arguments);
-    if let Some(signature) = exact.next() {
-        if exact.any(|other| !same_parameters(&other.parameters, &signature.parameters, candidates)) {
-            return None;
-        }
-        return signature.parameters.get(slot);
-    }
-    let mut generic = matching.iter().filter(|signature| signature.generic);
-    let signature = generic.next()?;
-    if generic.any(|other| !same_parameters(&other.parameters, &signature.parameters, candidates)) {
-        return None;
-    }
-    signature.parameters.get(slot)
+    Some((identity, arguments, slot))
 }
 
 /// Record the callee's shared passing decision at each source call. A read of the selected owner, or of a checked

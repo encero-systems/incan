@@ -142,6 +142,7 @@ pub(super) fn protocol_artifacts(value: &ProtocolArtifacts) -> Result<(), NodeBi
 fn collect_protocol_artifacts(value: &ProtocolArtifacts, refusals: &mut Vec<&'static str>) {
     let ProtocolArtifacts {
         explicit_input_calls: _,
+        call_input_overlaps: _,
         // Derived from the checked native calls on restore, so it is never recorded.
         native_input_contracts: _,
         explicit_local_modes: _,

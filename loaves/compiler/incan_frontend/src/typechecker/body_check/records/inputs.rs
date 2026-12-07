@@ -7,6 +7,7 @@ use super::{BodyLocal, Fields, NodeBindingError, Positions, Span, span_of};
 use crate::ast::Receiver;
 use crate::ownership_metadata::SourceSlot;
 use crate::typechecker::ownership_contracts::place_bindings::{PendingAccess, PendingPlaceChecks};
+use crate::typechecker::ownership_contracts::{CallInputOverlap, CallInputOverlaps};
 use crate::typechecker::ownership_contracts::{InputCall, InputCallKind, InputFlow, LocalMode, Unavailable, flow};
 use incan_lang::lang::types::ownership;
 use std::collections::HashMap;
@@ -101,6 +102,9 @@ pub(super) fn project(positions: &Positions, local: &BodyLocal, fields: &mut Fie
         type_fields(&mode.value_type, &mut row)?;
         fields.push(row);
     }
+    for (span, overlaps) in &local.protocols.call_input_overlaps {
+        fields.push(project_call_input_overlaps(positions, *span, overlaps)?);
+    }
     for (owner, flow) in &local.protocols.explicit_input_flow {
         let mut row = vec![
             "input-flow".into(),
@@ -141,6 +145,36 @@ pub(super) fn project(positions: &Positions, local: &BodyLocal, fields: &mut Fie
         fields.push(project_pending_place_checks(positions, pending)?);
     }
     Ok(())
+}
+
+/// Persist source positions and checked copy availability without materializing another passing-mode summary.
+fn project_call_input_overlaps(
+    positions: &Positions,
+    span: Span,
+    overlaps: &CallInputOverlaps,
+) -> Result<Vec<String>, NodeBindingError> {
+    let mut row = vec![
+        "input-call".into(),
+        positions.nodes.anchor(span)?.path,
+        "overlap".into(),
+        "1".into(),
+        positions.identity(&overlaps.target)?,
+        overlaps.pairs.len().to_string(),
+    ];
+    for pair in &overlaps.pairs {
+        row.extend([
+            pair.projected_slot.to_string(),
+            pair.owner_slot.to_string(),
+            positions.nodes.anchor(pair.projected_span)?.path,
+            positions.nodes.anchor(pair.owner_span)?.path,
+        ]);
+        if let Some(ty) = &pair.uncloneable {
+            row.extend(["some".into(), ty.clone()]);
+        } else {
+            row.push("none".into());
+        }
+    }
+    Ok(row)
 }
 
 /// Store the prospective graph independently of the executable input graph, with its exact unresolved slots.
@@ -199,12 +233,58 @@ pub(super) fn restore(positions: &Positions, local: &mut BodyLocal, row: &[Strin
     match (row[0].as_str(), row[2].as_str()) {
         ("input-copy", "types") => restore_input_copy(&mut reader, local, anchor, schema)?,
         ("input-call", "contract") => restore_input_call(&mut reader, local, anchor, schema)?,
+        ("input-call", "overlap") if schema == 1 => restore_call_input_overlaps(&mut reader, local, anchor)?,
         ("input-local", "mode") => restore_input_local(&mut reader, local, anchor, schema)?,
         ("input-flow", "graph") if schema == 7 => restore_pending_place_checks(&mut reader, local, anchor)?,
         ("input-flow", "graph") => restore_input_flow(&mut reader, local, anchor, schema)?,
         _ => return Err(NodeBindingError::MissingNode),
     }
     reader.finish()
+}
+
+/// Rebind each argument to the current source, keeping it inside the selected invocation's range.
+fn restore_call_input_overlaps(
+    reader: &mut Reader<'_>,
+    local: &mut BodyLocal,
+    anchor: Span,
+) -> Result<(), NodeBindingError> {
+    let target = reader.identity()?;
+    let mut pairs = Vec::new();
+    for _ in 0..reader.count()? {
+        let projected_slot = reader.number()?;
+        let owner_slot = reader.number()?;
+        let projected_span = reader.semantic_span()?;
+        let owner_span = reader.semantic_span()?;
+        if projected_slot == owner_slot
+            || [projected_span, owner_span]
+                .iter()
+                .any(|span| span.start < anchor.start || span.end > anchor.end)
+        {
+            return Err(NodeBindingError::MissingNode);
+        }
+        let uncloneable = match reader.token()? {
+            "some" => Some(reader.token()?.to_owned()),
+            "none" => None,
+            _ => return Err(NodeBindingError::MissingNode),
+        };
+        pairs.push(CallInputOverlap {
+            projected_slot,
+            owner_slot,
+            projected_span,
+            owner_span,
+            uncloneable,
+        });
+    }
+    if pairs.is_empty()
+        || local
+            .protocols
+            .call_input_overlaps
+            .insert(anchor, CallInputOverlaps { target, pairs })
+            .is_some()
+    {
+        return Err(NodeBindingError::MissingNode);
+    }
+    Ok(())
 }
 
 /// Rebind advisory events and frame slots to this revision. The executable proof never reads this record.

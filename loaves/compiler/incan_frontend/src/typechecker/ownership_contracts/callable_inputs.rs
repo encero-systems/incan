@@ -12,6 +12,8 @@ use crate::ast::{Expr, Span, Spanned};
 use crate::symbols::{CallableParam, ResolvedType, TypeInfo};
 use crate::typechecker::{TypeCheckInfo, TypeChecker};
 
+use super::CallInputOverlap;
+
 /// A named value can accept a shared input without `Clone` only if its settled frame already borrows the slot.
 struct CallableCloneRequirement<'a> {
     /// Declaration chosen at the conversion site.
@@ -32,11 +34,20 @@ struct CallableCloneRequirement<'a> {
 #[derive(Debug, Clone)]
 pub struct CallableInputCheck {
     target: CanonicalSymbolId,
-    slot: usize,
-    parameter: String,
-    value: String,
-    borrowed: Option<String>,
-    site: Span,
+    requirement: InputRequirement,
+}
+
+/// Source conditions that depend on the exact selected callable's settled input slots.
+#[derive(Debug, Clone)]
+enum InputRequirement {
+    Lend {
+        slot: usize,
+        parameter: String,
+        value: String,
+        borrowed: Option<String>,
+        site: Span,
+    },
+    Overlap(CallInputOverlap),
 }
 
 impl CallableInputCheck {
@@ -51,24 +62,42 @@ impl CallableInputCheck {
         &self,
         frame: Option<&incan_semantics_core::body_ir::Body>,
     ) -> Option<crate::diagnostics::CompileError> {
-        let value = &self.value;
+        let InputRequirement::Lend {
+            slot,
+            parameter,
+            value,
+            borrowed,
+            site,
+        } = &self.requirement
+        else {
+            let InputRequirement::Overlap(pair) = &self.requirement else {
+                return None;
+            };
+            let frame = frame?;
+            let projected = frame.params.get(pair.projected_slot)?.input_access;
+            let owner = frame.params.get(pair.owner_slot)?.input_access;
+            return if projected.is_shared() && matches!(owner, IncanInputAccess::Owned | IncanInputAccess::Inferred) {
+                pair.refusal()
+            } else {
+                None
+            };
+        };
         let target = &self.target.declaration_name;
-        let parameter = &self.parameter;
-        let error = match frame.and_then(|frame| frame.params.get(self.slot)) {
+        let error = match frame.and_then(|frame| frame.params.get(*slot)) {
             Some(parameter) if parameter.input_access.is_shared() => return None,
-            Some(_) => match &self.borrowed {
-                Some(borrowed) => crate::diagnostics::errors::borrowed_value_without_clone(borrowed, value, self.site)
+            Some(_) => match borrowed {
+                Some(borrowed) => crate::diagnostics::errors::borrowed_value_without_clone(borrowed, value, *site)
                     .with_primary_label(format!("parameter '{parameter}' of '{target}' needs its own value")),
                 None => crate::diagnostics::CompileError::type_error(
                     format!("Membership cannot compare {value} because its __eq__ takes ownership of its operand"),
-                    self.site,
+                    *site,
                 )
                 .with_stable_code("INCAN-T0123")
                 .with_note("The searched value must be available to compare against each stored element, and its type cannot be copied"),
             },
             None => crate::diagnostics::CompileError::type_error(
                 format!("Cannot prove that '{target}' borrows its parameter '{parameter}'"),
-                self.site,
+                *site,
             )
             .with_stable_code("INCAN-T0123")
             .with_note("This callable type lends the value, and its type cannot be cloned"),
@@ -479,18 +508,34 @@ impl TypeChecker {
             .into_iter()
             .map(|requirement| CallableInputCheck {
                 target: requirement.target.clone(),
-                slot: requirement.slot,
-                parameter: requirement.parameter.to_owned(),
-                value: self.diagnostic_type(requirement.input),
-                borrowed: (!requirement.membership)
-                    .then(|| self.diagnostic_type(&ResolvedType::Ref(Box::new(requirement.input.clone())))),
-                site: requirement.site,
+                requirement: InputRequirement::Lend {
+                    slot: requirement.slot,
+                    parameter: requirement.parameter.to_owned(),
+                    value: self.diagnostic_type(requirement.input),
+                    borrowed: (!requirement.membership)
+                        .then(|| self.diagnostic_type(&ResolvedType::Ref(Box::new(requirement.input.clone())))),
+                    site: requirement.site,
+                },
             })
             .collect()
     }
 }
 
 impl TypeCheckInfo {
+    /// Only uncloneable projections can change the outcome of a diagnostic-only call. Restore the obligation from
+    /// checked source facts so a callee edit can use the caller's existing checker product.
+    pub fn call_overlap_checks(&self) -> impl Iterator<Item = CallableInputCheck> + '_ {
+        self.protocols.call_input_overlaps.values().flat_map(|call| {
+            call.pairs
+                .iter()
+                .filter(|pair| pair.uncloneable.is_some())
+                .map(|pair| CallableInputCheck {
+                    target: call.target.clone(),
+                    requirement: InputRequirement::Overlap(pair.clone()),
+                })
+        })
+    }
+
     /// Locate the original and contextual types of a held conversion. A named function's contextual type describes
     /// its existing item conversion, so its original declaration remains the authority for selecting its frame.
     pub(crate) fn held_callable_conversion(

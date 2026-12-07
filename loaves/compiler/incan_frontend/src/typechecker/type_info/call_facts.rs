@@ -231,6 +231,8 @@ pub struct IsInstanceTargetInfo {
 pub struct ProtocolArtifacts {
     /// Exact selected input contracts of successful calls, including calls from otherwise ordinary bodies.
     pub(in crate::typechecker) explicit_input_calls: BTreeMap<Span, super::ownership_contracts::InputCall>,
+    /// Checked overlapping arguments retained independently of the executable input-flow proof.
+    pub(crate) call_input_overlaps: BTreeMap<Span, super::ownership_contracts::CallInputOverlaps>,
     /// The contract each native call's selected Rust signature gives it, keyed by that call's callee identity. Derived
     /// from the checked native calls whenever the body's input calls are built or restored, never recorded.
     pub(in crate::typechecker) native_input_contracts:

@@ -258,6 +258,7 @@ impl CheckedImportBindings {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct CallSiteFacts {
     explicit_input_call: Option<super::ownership_contracts::InputCall>,
+    call_input_overlaps: Option<super::ownership_contracts::CallInputOverlaps>,
     checked_rust_call: Option<RustCheckedCall>,
     checked_rust_function_value: Option<RustCheckedCall>,
     body_ir_reexport_call: Option<BodyIrReexportCallInfo>,

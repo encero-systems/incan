@@ -1,0 +1,25 @@
+# behavior: The consuming call reached from a trait default cannot take the owner of its simultaneously lent field (#4162)
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   cannot be cloned
+#   this argument gives away the owner
+
+from rust::std::sync import Mutex
+
+pub def inspect(observed: Mutex[int], owner: tuple[Mutex[int], int]) -> None:
+    println(observed.is_poisoned())
+    retained = Some(owner)
+    println(retained.is_some())
+
+trait Reader:
+    def read(self, owner: tuple[Mutex[int], int]) -> None:
+        inspect(owner.0, owner)
+
+model ReaderImpl with Reader:
+    enabled: bool
+
+def main() -> None:
+    owner: tuple[Mutex[int], int] = (Mutex.new(4), 7)
+    ReaderImpl(enabled=true).read(owner)

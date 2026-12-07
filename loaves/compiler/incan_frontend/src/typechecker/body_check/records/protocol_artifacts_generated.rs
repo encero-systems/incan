@@ -14,6 +14,10 @@ const PROTOCOL_ARTIFACT_SCHEMA: &[ArtifactFieldSchema] = &[
         codec: "legacy",
     },
     ArtifactFieldSchema {
+        name: "call_input_overlaps",
+        codec: "legacy",
+    },
+    ArtifactFieldSchema {
         name: "native_input_contracts",
         codec: "derived",
     },
@@ -67,7 +71,7 @@ const PROTOCOL_ARTIFACT_SCHEMA: &[ArtifactFieldSchema] = &[
     },
 ];
 
-const GENERATOR_SHA256: &str = "65e8959d3b4189bb4817dfe6c3c9be11d2cbf289961778e2853933cb90070a8b";
+const GENERATOR_SHA256: &str = "d7b5e75ec8cdab60750c9e570c13450fa12c5485c79a321030fc4d96c38af102";
 
 /// Project the span-keyed protocol-artifact collections into their `artifact-protocol` rows; legacy, derived and
 /// refused fields are not part of this codec.

@@ -10,7 +10,9 @@ use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOr
 mod admission;
 pub(in crate::typechecker) mod appended_values;
 mod builtins;
+mod call_overlap;
 mod callable_inputs;
+pub(crate) use call_overlap::{CallInputOverlap, CallInputOverlaps};
 pub use callable_inputs::CallableInputCheck;
 mod checked;
 mod copy;

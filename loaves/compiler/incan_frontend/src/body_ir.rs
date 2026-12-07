@@ -201,9 +201,10 @@ pub fn settle_shared_reads_with_namespaces(
     context: &[bir::BodyIrModule],
     selected: &HashSet<CanonicalSymbolId>,
     restored: &[bool],
+    type_infos: &[&TypeCheckInfo],
 ) {
     assert_eq!(modules.len(), restored.len());
-    shared_reads::retain_modules_with_namespaces(modules, context.into(), selected, restored);
+    shared_reads::retain_modules_with_namespaces(modules, context.into(), selected, restored, type_infos);
 }
 
 /// Return the canonical owners whose final Body IR was selected from the graph for this checked module.

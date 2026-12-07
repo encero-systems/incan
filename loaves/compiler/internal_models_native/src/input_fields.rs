@@ -333,6 +333,18 @@ pub(crate) fn input_field_end(field: &CanonicalField) -> Checked<usize> {
             r.tag(&["none", "shared", "exclusive"])?;
             r.pos = parameters_end(r.tokens, r.pos, 0)?;
         }
+        ("input-call", "overlap") => {
+            r.handle()?;
+            for _ in 0..r.count()? {
+                r.number()?;
+                r.number()?;
+                r.handle()?;
+                r.handle()?;
+                if r.present()? {
+                    r.take()?;
+                }
+            }
+        }
         ("input-local", "mode") => {
             r.handle()?;
             r.handle()?;

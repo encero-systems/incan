@@ -190,7 +190,13 @@ fn lower_with_namespaces(
         .flat_map(incan_frontend::body_ir::selected_body_identities)
         .collect::<HashSet<_>>();
     let (context, authored_bodies) = bodies.split_at_mut(authored_start);
-    incan_frontend::body_ir::settle_shared_reads_with_namespaces(authored_bodies, context, &selected, &restored);
+    incan_frontend::body_ir::settle_shared_reads_with_namespaces(
+        authored_bodies,
+        context,
+        &selected,
+        &restored,
+        &type_infos,
+    );
     analysis
         .callable_inputs
         .validate(modules, bodies, warnings.map(|warnings| (analysis, warnings)))

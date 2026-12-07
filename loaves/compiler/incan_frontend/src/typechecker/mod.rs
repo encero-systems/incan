@@ -90,6 +90,7 @@ mod nominal_scope;
 mod nominal_type_param_bounds;
 mod open_native_owners;
 mod ownership_contracts;
+pub(crate) use ownership_contracts::CallInputOverlaps;
 pub use ownership_contracts::{CallableInputCheck, PendingPlaceChecks};
 mod program_check;
 mod rust_metadata;
