@@ -11,7 +11,6 @@ from pub::incan_mir_plan import CHECKED_MEMBER_INSTANCE, LoweringEvent, decode_p
 from pub::internal_models.source_value_records import SOURCE_PROFILE, source_value
 from pub::internal_models.record_scope import MAX_CHECKER_ROW_BYTES, checked_row_family, checked_row_request
 from pub::internal_models.records import (
-    PayloadSelection,
     PreparationEvidence,
     ReadFault,
     ReadReceipt,
@@ -30,6 +29,7 @@ from pub::internal_models.records import (
 from compiler_body_keys import body_key, namespace_key
 from compiler_body_fallbacks import member_event, member_namespace
 from compiler_graph_records import EditCutoff, prepare_evaluation
+pub from compiler_product_requests import prepared_product_request
 from compiler_lowering_order import LoweringOrder, LoweringOrders
 from compiler_namespace_products import (
     ExecutableCallInputs,
@@ -431,19 +431,6 @@ def reads_compiler_generation(family: str) -> bool:
     if family == "declaration" or family == "local" or family == "final":
         return false
     return family != "plan-module"
-
-
-pub def prepared_product_request(key: RecordKey) -> RecordRequest:
-    """Read scalar facts and bind opaque compiler products through their complete semantic digest."""
-    if key.family == EXECUTABLE_SCOPE_FAMILY:
-        selected = PayloadSelection(reference=key.facet, offset=0, length=0)
-        return RecordRequest(key=key, selection=RecordSelection.Payload(selected))
-    if key.family in ["body-ir", "lowering-demand", "plan-function", "namespace", "plan-module"]:
-        selected = PayloadSelection(reference=key.context, offset=0, length=0)
-        return RecordRequest(key=key, selection=RecordSelection.Payload(selected))
-    if checked_row_family(key.family):
-        return RecordRequest(key=key, selection=RecordSelection.Field("value"), byte_limit=MAX_CHECKER_ROW_BYTES)
-    return RecordRequest(key=key, selection=RecordSelection.Field("value"))
 
 
 pub def member_plan_inputs(

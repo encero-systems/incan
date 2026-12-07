@@ -12,6 +12,7 @@ from compiler_body_values import (
     select_body_inventory_except, select_namespace_inventory_except,
 )
 from compiler_graph_records import EditCutoff, EditReaders, PlanImportReach, ReceiptProjectionCache
+from compiler_plan_reads import PlanReads
 from compiler_plan_modules import PlanModuleAdmissions, plan_module_admissions
 from compiler_plan_values import (
     AdmittedPlanModule, RetainedPlanInputs, SelectedPlanModule, plan_reads_changed, select_plan_inventory_except,
@@ -77,6 +78,7 @@ pub model SelectedProgramRecords:
     pub kept_plans: list[SelectedPlanModule]
     pub plan_selection: Option[str]
     pub retained_plans: RetainedPlanInputs
+    pub plan_reads: PlanReads
     pub runtime_key: str
     pub previous_link: Option[PreviousLinkMember]
 
@@ -93,6 +95,7 @@ pub def select_program_records(
     origin = source_origin(ready)
     mut modules: Option[list[str]] = None
     mut plan_reach: Option[PlanImportReach] = None
+    plan_frames = PlanReads()
     if let Some(reach) = source_modules:
         modules = Some(reach)
         plan_reach = Some(PlanImportReach.open(graph, origin, reach, plan_module_origins(ready, reach)))
@@ -124,6 +127,7 @@ pub def select_program_records(
         cutoff,
         reachable_modules=modules,
         compact_authority=request.toolchain.supports_plan_module_selection_digest,
+        plan_reads=plan_frames,
     )?
     covered = plan_modules.covered
     record_work(Operation.EngineSelect, "plan-modules", selecting)
@@ -151,7 +155,7 @@ pub def select_program_records(
     checker_page_count = len(selected_bodies)
     selecting = begin_work()
     scalar_plans = select_plan_inventory_except(graph, origin, invalid_plans, plan_modules.outputs, cutoff=cutoff,
-        plan_reach=plan_reach)?
+        plan_reach=plan_reach, plan_reads=plan_frames)?
     record_work(Operation.EngineSelect, "plan-inventory", selecting)
     selected_bodies.extend(scalar_plans.pages)
     selected_bodies.extend(plan_modules.pages)
@@ -167,7 +171,7 @@ pub def select_program_records(
         origin=origin, bodies=retained_bodies, pages=selected_bodies, checker_page_count=checker_page_count, ranked=checking,
         covered=covered, plan_records=plan_modules.records, kept_plans=plan_modules.kept,
         plan_selection=expected_plan_selection, retained_plans=scalar_plans.retained,
-        runtime_key=runtime_key, previous_link=previous_link,
+        runtime_key=runtime_key, previous_link=previous_link, plan_reads=plan_frames,
     ))
 
 
@@ -240,6 +244,7 @@ pub def stage_program_bodies(
         projected.positioned,
         notes,
         selected.retained_plans,
+        selected.plan_reads,
         cutoff,
         request.record_writer,
         captured_sources,

@@ -6,6 +6,7 @@ from pub::internal_models.records import ReadReceipt, ReadWitness, RecordKey, en
 from compiler_source_projection import positioned_source_key
 from compiler_prepared_records import prepared_product_request
 from compiler_body_keys import IDENTITY_PROFILE, body_key
+from compiler_plan_reads import PlanReads
 from compiler_body_values import CoveredBodyOwners, SelectedBodyPage
 from compiler_graph_records import EditCutoff, InputReaders, OutputSlot, OutputSlots, PlanImportReach, decode_record_key, evaluation_revision, family_slots, reusable_evaluation, reusable_family_records, select_slot_record, slot_output
 from std.primitives.crumb.descriptions import Description
@@ -79,6 +80,7 @@ pub def select_plan_inventory_except(
     keyed_readers: Option[list[str]] = None,
     cutoff: EditCutoff = EditCutoff(),
     plan_reach: Option[PlanImportReach] = None,
+    plan_reads: PlanReads = PlanReads(),
 ) -> Result[PlanFunctionSelection, str]:
     """
     Materialize only witnessed plan functions whose stable declaration owner was not invalidated by this edit. A
@@ -87,7 +89,9 @@ pub def select_plan_inventory_except(
     mut inventory = PlanFunctionSelection(retained=RetainedPlanInputs(snapshot=selected.digest))
     slots = OutputSlots(origin=origin, identity_profile=IDENTITY_PROFILE, excluded=invalid,
         excluded_outputs=admitted_outputs, included=keyed_readers, plan_reach=plan_reach)
-    for record in reusable_family_records(selected, "plan-function", LOWERING_PROFILE, Some(slots), cutoff=cutoff)?:
+    for record in reusable_family_records(
+        selected, "plan-function", LOWERING_PROFILE, Some(slots), cutoff=cutoff, plan_reads=plan_reads,
+    )?:
         # A rechecked reader may probe its old ordinary scalar by the compiler's newly computed full key.
         # A module or entry admission bypasses that lookup and therefore remains unavailable on this path.
         if keyed_readers is not None and not record.key.facet.startswith("body:"):
@@ -112,6 +116,7 @@ pub def carried_lowering_demand(
     plan: RecordKey,
     demand: RecordKey,
     product: bytes,
+    plan_reads: PlanReads,
 ) -> Result[Option[tuple[bytes, str]], str]:
     """
     Carry the exact demand witnessed by an admitted plan whose returned product still matches.
@@ -128,13 +133,13 @@ pub def carried_lowering_demand(
         evidence = retained.digests[encoded]
     else:
         # Ranked readers can supply exact additional scalar pages after the main selection.
-        prior = match reusable_evaluation(graph, plan, LOWERING_PROFILE)?:
+        prior = match reusable_evaluation(graph, plan, LOWERING_PROFILE, plan_reads=plan_reads)?:
             Some(value) => value
             None => return Ok(None)
         evidence = (prior.value_digest, lowering_demand_digest(prior.receipt, demand)?)
     if hexlify(sha256.digest(product)) != evidence[0]:
         return Err("a reused lowering record differs from its selected graph authority")
-    value = match store_result(get(graph, encode_record_key(demand)?))?:
+    value = match plan_reads.demand(graph, encode_record_key(demand)?)?:
         Some(bytes) => bytes
         None => return Err("a reused lowering record has no selected demand")
     return Ok(Some((value, evidence[1])))
@@ -364,11 +369,11 @@ def kept_slot(selected: Snapshot, slot: OutputSlot, recorded: Dict[str, Selected
 
 
 def selected_slot(
-    selected: Snapshot, origin: str, slot: OutputSlot, cutoff: EditCutoff,
+    selected: Snapshot, origin: str, slot: OutputSlot, cutoff: EditCutoff, plan_reads: PlanReads,
 ) -> Result[Option[SelectedSlot], str]:
     """Select one slot afresh and keep what its value and receipt prove."""
     output = slot_output(selected, LOWERING_PROFILE, slot)?
-    record = match select_slot_record(selected, output, LOWERING_PROFILE, cutoff)?:
+    record = match select_slot_record(selected, output, LOWERING_PROFILE, cutoff, plan_reads)?:
         Some(found) => found
         None => return Ok(None)
     value = decode_plan_module(record.value).map_err((error) => f"selected plan-module record refused: {error:?}")?
@@ -491,6 +496,7 @@ pub def select_plan_modules(
     cutoff: EditCutoff = EditCutoff(),
     reachable_modules: Option[list[str]] = None,
     compact_authority: bool = false,
+    plan_reads: PlanReads = PlanReads(),
 ) -> Result[PlanModuleSelection, str]:
     """
     Admit whole every module whose plan record still validates in the selected graph and that this request leaves
@@ -524,7 +530,7 @@ pub def select_plan_modules(
                 ])
                 entry = found
             None =>
-                match selected_slot(selected, origin, slot, cutoff)?:
+                match selected_slot(selected, origin, slot, cutoff, plan_reads)?:
                     Some(fresh) =>
                         entry = fresh.entry
                         plan = fresh.plan
