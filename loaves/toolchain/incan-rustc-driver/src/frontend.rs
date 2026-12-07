@@ -439,11 +439,6 @@ fn graph_body_inputs(
         &unit.project_root,
         output.is_some() && unit.kind == UnitKind::Program && lowers,
     )?;
-    if let Some(output) = output
-        && pages.typed_executable != graph_body_output::typed_executable_output(output)
-    {
-        return Err("selected executable graph input and output formats disagree".into());
-    }
     Ok((records, Some(pages)))
 }
 

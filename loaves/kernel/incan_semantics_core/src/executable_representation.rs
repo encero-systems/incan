@@ -29,13 +29,13 @@ pub use checked_bodies::PublishedBodyRange;
 pub use class_receivers::{ClassReceiverBodies, ClassReceiverMembers};
 pub use linked_layout_codec::{LINKED_LAYOUT_DIGEST_BYTES, LINKED_LAYOUT_WITNESS_BYTES};
 pub use module_codec::{
-    MAX_OWNER_COORDINATES, append_owner_coordinates, decode_module, decode_owner, encode_graph_owner, encode_module,
-    encode_owner, representation_version, require_supported_version, supports_version, validate_required_trait_fields,
+    decode_module, encode_module, representation_version, require_supported_version, supports_version,
+    validate_required_trait_fields,
 };
+/// Bound optional relocation work independently of an executable owner's supported size.
+pub const MAX_OWNER_COORDINATES: usize = 128;
 use module_codec::{append_trait_fields, restore_trait_fields};
-pub use namespace_codec::{
-    decode_namespace_module, encode_namespace_module, executable_owner_scopes, executable_scope_directory,
-};
+pub use namespace_codec::{executable_owner_scopes, executable_scope_directory};
 pub use source_locations::{ExecutableDiagnosticFacts, PublicationSource, PublishedSource};
 use surface_build::malformed;
 pub use surface_build::{
@@ -155,12 +155,10 @@ pub struct EncodedModuleRepresentation {
     pub module: BodyIrModule,
 }
 
-/// One executable owner's checked representation, framed under the same kernel-owned version as module surfaces.
+/// The native checked owner restored from a typed executable record.
 ///
-/// Project records use this frame instead of defining a second Body IR schema. The module identity and logical source
-/// path retain the provenance that a whole-module container otherwise supplies, while [`Body`] remains the one
-/// semantic representation interpreted by checking, lowering and the native adapter.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// The module identity and logical source retain the provenance that a whole-module container otherwise supplies.
+#[derive(Debug, Clone, PartialEq)]
 pub struct EncodedOwnerRepresentation {
     /// Encoded-shape version, checked before the owner is interpreted.
     pub version: u32,
@@ -171,14 +169,11 @@ pub struct EncodedOwnerRepresentation {
     /// Position-free declaration identity used by the compiler record graph.
     pub identity: String,
     /// Exact source coordinates and native binding handles from the producing activation, when authenticated.
-    #[serde(skip)]
     pub physical_inputs: Option<[u8; 32]>,
     /// Previous coordinates in the frontend's stable syntax-path order. Graph-only and bounded independently of the
     /// body.
-    #[serde(skip)]
     pub coordinates: Vec<(u32, u32)>,
     /// Optional graph-only Crumb publication. The compiler's shared owner schema authenticates it before reuse.
-    #[serde(skip)]
     pub call_witness: Option<Vec<u8>>,
     /// The complete checked executable owner.
     pub body: Body,

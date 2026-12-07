@@ -16,7 +16,7 @@ struct ModuleAttachment<'a> {
     module_path: &'a str,
     call_reads: Option<&'a Vec<incan_frontend::body_ir::SettledCallRead>>,
     owners: Option<&'a OwnersBySpan>,
-    scopes: Option<&'a ExecutableScopeRecords>,
+    scopes: &'a ExecutableScopeRecords,
 }
 
 impl GraphBodyOutput {
@@ -41,7 +41,7 @@ impl GraphBodyOutput {
             .map(|(owner, witness)| (owner, witness))
             .collect();
         let owners = owners_by_module(&self.values);
-        let retain = self.published_namespaces && access.is_some();
+        let retain = !self.library_owner_census && access.is_some();
         let mut namespaces = std::collections::HashMap::with_capacity(self.namespaces.len());
         for namespace in &mut self.namespaces {
             if namespaces.insert(namespace.module.clone(), namespace).is_some() {
@@ -53,29 +53,26 @@ impl GraphBodyOutput {
                 continue;
             };
             let module_path = module_path.to_string_lossy().into_owned();
-            let scopes = (self.typed_executable
-                && (namespaces.contains_key(&module_path) || owners.contains_key(&module_path)))
-            .then(|| {
-                ExecutableScopeRecords::pack(&module_path, lowered)
-                    .map_err(|error| format!("checked executable scopes for {module_path}: {error}"))
-            })
-            .transpose()?;
+            let owners = owners.get(&module_path);
+            let mut namespace = namespaces.remove(&module_path);
+            if namespace.is_none() && owners.is_none() {
+                continue;
+            }
+            let scopes = ExecutableScopeRecords::pack(&module_path, lowered)
+                .map_err(|error| format!("checked executable scopes for {module_path}: {error}"))?;
             let attachment = ModuleAttachment {
                 module_path: &module_path,
                 call_reads: call_reads.get(&module_path),
-                owners: owners.get(&module_path),
-                scopes: scopes.as_ref(),
+                owners,
+                scopes: &scopes,
             };
-            let mut namespace = namespaces.remove(&module_path);
             if let Some(namespace) = namespace.as_deref_mut() {
                 attach_namespace(namespace, &attachment, lowered, &lowering, access, &self.values, retain)?;
             }
             let mut referenced_scopes = std::collections::BTreeSet::new();
             let unreferenced = namespace.is_none().then_some(&mut referenced_scopes);
             attach_owner_rows(&mut self.values, &attachment, lowered, unreferenced)?;
-            if let Some(scopes) = scopes {
-                place_scopes(&mut self.scope_values, scopes, namespace, &referenced_scopes)?;
-            }
+            place_scopes(&mut self.scope_values, scopes, namespace, &referenced_scopes)?;
         }
         self.retire_rowless_methods();
         self.retire_shared_identities();
@@ -145,12 +142,9 @@ fn attach_namespace(
             digest: read.digest,
         })
         .collect();
-    namespace.body_ir = match module.scopes {
-        Some(scopes) => encode_graph_executable_namespace(module_path, lowered, &scopes.digests, &scopes.slots)
-            .map_err(|error| format!("checked executable namespace {module_path}: {error}"))?,
-        None => incan_semantics_core::executable_representation::encode_namespace_module(lowered)
-            .map_err(|error| format!("Body IR namespace row output refused: {error}"))?,
-    };
+    namespace.body_ir =
+        encode_graph_executable_namespace(module_path, lowered, &module.scopes.digests, &module.scopes.slots)
+            .map_err(|error| format!("checked executable namespace {module_path}: {error}"))?;
     let mut inputs = Vec::new();
     for body in &lowered.bodies {
         let Some(&witness) = lowering.get(&body.direct_call_id) else {
@@ -266,27 +260,7 @@ fn attach_owner_rows(
         } else {
             None
         };
-        let Some(scopes) = module.scopes else {
-            pending.body_ir = incan_semantics_core::executable_representation::encode_graph_owner(
-                &lowered.module_id,
-                module_path,
-                &pending.identity,
-                body,
-                pending.physical_inputs,
-            )
-            .map_err(|error| format!("Body IR owner row output refused: {error}"))?;
-            if pending.physical_inputs.is_some() && TypeChecker::graph_body_has_scalar_placement(body) {
-                incan_semantics_core::executable_representation::append_owner_coordinates(
-                    &mut pending.body_ir,
-                    &pending.coordinates,
-                );
-            }
-            if let Some(witness) = witness {
-                pending.body_ir.extend_from_slice(&witness);
-            }
-            continue;
-        };
-        let scope_digest = scopes.digests[scopes.slots[body_index]].as_deref();
+        let scope_digest = module.scopes.digests[module.scopes.slots[body_index]].as_deref();
         if let Some(referenced) = referenced_scopes.as_deref_mut() {
             referenced.extend(scope_digest.map(str::to_owned));
         }

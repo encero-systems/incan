@@ -104,9 +104,8 @@ impl incan_frontend::checker_records::GraphBodyRecordSource for GraphBodyRecordP
             ));
         }
         let generation = crate::native_search::FileGeneration::observe(&metadata);
-        let typed = self.namespaces.typed_executable;
         if let Some(generation) = generation
-            && let Some(record) = decoded_pages::observed(generation, identity, typed)
+            && let Some(record) = decoded_pages::observed(generation, identity)
         {
             tracing::trace!(target: "incan::invocation", phase = "checker_page_retained", owner = identity);
             return self.bind_executable_scope(record).map(Some);
@@ -116,7 +115,7 @@ impl incan_frontend::checker_records::GraphBodyRecordSource for GraphBodyRecordP
         .entered();
         let (encoded, generation) = read_checker_page(&path, generation, MAX_PAGE_BYTES)?;
         let digest: [u8; 32] = Sha256::digest(&encoded).into();
-        if let Some(record) = decoded_pages::decoded(digest, identity, generation, typed) {
+        if let Some(record) = decoded_pages::decoded(digest, identity, generation) {
             return self.bind_executable_scope(record).map(Some);
         }
         // Oven writes each page as one owner's Crumb row (`encode_graph_body_values`); the shared codec decodes and
@@ -137,23 +136,12 @@ impl incan_frontend::checker_records::GraphBodyRecordSource for GraphBodyRecordP
         let (frame, scope_digest) = if record.body_ir.is_empty() {
             (None, None)
         } else {
-            let (frame, scope_digest) = if typed {
-                let opened =
-                    incan_frontend::typechecker::executable_frames::open_graph_executable_owner(&record.body_ir)
-                        .map_err(|error| {
-                            incan_frontend::checker_records::RecordAdapterFault::InvalidField(error.to_string())
-                        })?;
-                (opened.frame, opened.scope_digest)
-            } else {
-                let frame = incan_semantics_core::executable_representation::decode_owner(&record.body_ir).map_err(
-                    |error| {
-                        incan_frontend::checker_records::RecordAdapterFault::InvalidField(format!(
-                            "graph Body IR owner frame refused: {error}"
-                        ))
-                    },
-                )?;
-                (frame, None)
-            };
+            let opened = incan_frontend::typechecker::executable_frames::open_graph_executable_owner(&record.body_ir)
+                .map_err(|error| {
+                incan_frontend::checker_records::RecordAdapterFault::InvalidField(error.to_string())
+            })?;
+            let frame = opened.frame;
+            let scope_digest = opened.scope_digest;
             if frame.source.is_empty() || frame.identity != record.identity {
                 return Err(incan_frontend::checker_records::RecordAdapterFault::InvalidField(
                     "graph Body IR owner frame disagrees with its selected identity".into(),
@@ -168,7 +156,7 @@ impl incan_frontend::checker_records::GraphBodyRecordSource for GraphBodyRecordP
             body_ir: frame,
         };
         let page = decoded_pages::DecodedBodyPage { record, scope_digest };
-        decoded_pages::remember(digest, generation, &page, encoded.len(), typed);
+        decoded_pages::remember(digest, generation, &page, encoded.len());
         self.bind_executable_scope(page).map(Some)
     }
 
@@ -177,7 +165,9 @@ impl incan_frontend::checker_records::GraphBodyRecordSource for GraphBodyRecordP
         source: &str,
         changed: &std::collections::BTreeSet<String>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let Some(bakery) = &self.bakery else { return Ok(()) };
+        let Some(bakery) = &self.bakery else {
+            return Ok(());
+        };
         let snapshot = self.root.join("reopen-snapshot.crumb");
         if !snapshot.try_exists().map_err(|error| PeerReopenError::Inspect {
             path: snapshot.clone(),

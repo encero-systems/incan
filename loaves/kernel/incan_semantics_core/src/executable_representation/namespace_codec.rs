@@ -5,81 +5,9 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use crate::CanonicalSymbolId;
-use crate::body_ir::{BodyIrModule, SharedIdentities, share_equal_identity_maps};
-
-use super::{ExecutableRepresentationError, decode_module, encode_module, malformed};
-
-// The editable namespace profile is independent of the published Loaf representation.
-const BODY_SCOPES: &[u8] = b"INCNNS\x01";
-const OWNER_SCOPES: &[u8] = b"INCNNS\x02";
+use crate::body_ir::{BodyIrModule, SharedIdentities};
 
 type Bindings = BTreeMap<String, CanonicalSymbolId>;
-type EncodedScopes = (Vec<Bindings>, Vec<usize>);
-
-/// Encode each distinct owner scope once. The rest of the module uses its ordinary executable encoding.
-/// On return the caller's module has the same bindings, including when encoding fails.
-pub fn encode_namespace_module(module: &mut BodyIrModule) -> Result<Vec<u8>, ExecutableRepresentationError> {
-    let mut scopes = ScopeDirectory::default();
-    let empty = SharedIdentities::default();
-    let slots: Vec<_> = executable_owner_scopes(module)
-        .map(|scope| scopes.add(std::mem::replace(scope, Arc::clone(&empty))))
-        .collect();
-    let encoded = encode_module(module);
-    for (scope, &slot) in executable_owner_scopes(module).zip(&slots) {
-        *scope = Arc::clone(&scopes.maps[slot]);
-    }
-    let encoded = encoded?;
-    let maps: Vec<_> = scopes.maps.iter().map(Arc::as_ref).collect();
-    let mut output = OWNER_SCOPES.to_vec();
-    let directory = postcard::to_allocvec(&(maps, slots)).map_err(|error| malformed(error.to_string()))?;
-    output.reserve(directory.len() + encoded.len());
-    output.extend_from_slice(&directory);
-    output.extend_from_slice(&encoded);
-    Ok(output)
-}
-
-/// Recover each owner scope by reference. Accept the earlier whole-module and body-only directory formats.
-pub fn decode_namespace_module(bytes: &[u8]) -> Result<BodyIrModule, ExecutableRepresentationError> {
-    let (bytes, include_declarations) = if let Some(frame) = bytes.strip_prefix(OWNER_SCOPES) {
-        (frame, true)
-    } else if let Some(frame) = bytes.strip_prefix(BODY_SCOPES) {
-        (frame, false)
-    } else {
-        let mut module = decode_module(bytes)?;
-        share_equal_identity_maps(&mut module.bodies);
-        return Ok(module);
-    };
-    let ((maps, slots), frame) = postcard::take_from_bytes::<EncodedScopes>(bytes)
-        .map_err(|error| malformed(format!("invalid namespace scope directory: {error}")))?;
-    let mut module = decode_module(frame)?;
-    let expected = module.bodies.len()
-        + if include_declarations {
-            module.nominal_declarations.len() + module.enum_declarations.len() + module.type_alias_declarations.len()
-        } else {
-            0
-        };
-    if slots.len() != expected {
-        return Err(malformed("namespace scope count differs from its owner count"));
-    }
-    let maps: Vec<_> = maps.into_iter().map(Arc::new).collect();
-    let mut used = 0;
-    for (scope, slot) in executable_owner_scopes(&mut module).zip(slots) {
-        let Some(map) = maps.get(slot) else {
-            return Err(malformed("namespace owner names an unknown nominal scope"));
-        };
-        if slot > used || !scope.is_empty() {
-            return Err(malformed("namespace nominal scopes have conflicting ownership"));
-        }
-        if slot == used {
-            used += 1;
-        }
-        *scope = Arc::clone(map);
-    }
-    if used != maps.len() {
-        return Err(malformed("namespace scope directory contains unreferenced values"));
-    }
-    Ok(module)
-}
 
 /// Visit the outer bodies, models, enums and aliases in the namespace's scope-directory order.
 /// Nested executable bodies keep their own inline scope facts.

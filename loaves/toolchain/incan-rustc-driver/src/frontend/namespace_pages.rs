@@ -28,7 +28,6 @@ const RETAINED_NAMESPACES: usize = 512;
 struct ProgramScope {
     bakery: PathBuf,
     project: PathBuf,
-    typed_executable: bool,
 }
 
 /// The graph selected these exact immutable producer bytes. Both values survive a fresh request's staging directory.
@@ -97,7 +96,6 @@ pub(super) struct NamespacePages {
     scope: Option<ProgramScope>,
     installed_interfaces: Option<Arc<ResidentInterfaces>>,
     checked: Mutex<HashMap<String, SelectedBody>>,
-    pub(super) typed_executable: bool,
     pub(super) scope_access: GraphScopeAccess,
 }
 
@@ -117,7 +115,7 @@ impl NamespacePages {
             namespace_header_key, namespace_header_reference_filename, namespace_key,
             namespace_layout_candidate_filename, namespace_layout_key, namespace_layout_reference_filename,
         };
-        let typed_executable = GraphScopeAccess::requested(directory)?;
+        GraphScopeAccess::validate_format(directory)?;
         let scope_access = GraphScopeAccess::new(directory, bakery);
         let frames = read_references(
             directory,
@@ -132,7 +130,6 @@ impl NamespacePages {
                 bakery,
                 project,
                 retain_bodies,
-                typed_executable,
                 scope_access,
             ));
         }
@@ -146,7 +143,6 @@ impl NamespacePages {
             Some(Path::new(bakery)),
             project,
             retain_bodies,
-            typed_executable,
             scope_access,
         );
         selection.headers = read_references(directory, &namespace_header_reference_filename(), namespace_header_key)?
@@ -170,13 +166,11 @@ impl NamespacePages {
         bakery: Option<&Path>,
         project: &Path,
         retain_bodies: bool,
-        typed_executable: bool,
         scope_access: GraphScopeAccess,
     ) -> Self {
         let scope = bakery.filter(|_| retain_bodies).map(|bakery| ProgramScope {
             bakery: bakery.to_owned(),
             project: project.to_owned(),
-            typed_executable,
         });
         let installed_interfaces = if let Some(scope) = &scope
             && let Ok(mut resident) = RESIDENT.lock()
@@ -211,7 +205,6 @@ impl NamespacePages {
             scope,
             installed_interfaces,
             checked: Mutex::default(),
-            typed_executable,
             scope_access,
         }
     }
@@ -250,16 +243,12 @@ impl NamespacePages {
                         module = source, bytes = bytes.len(),
                     )
                     .entered();
-                    let body = if self.typed_executable {
-                        let reader = EXECUTABLE_NAMESPACE
-                            .as_ref()
-                            .map_err(|error| RecordAdapterFault::InvalidField(error.clone()))?;
-                        let value = decode_prepared_checked_projection(reader, &bytes)
-                            .map_err(RecordAdapterFault::InvalidField)?;
-                        self.restore_typed_body(value, source, &mut retained.selected.executable_scopes)?
-                    } else {
-                        decode_namespace_body(&bytes)?
-                    };
+                    let reader = EXECUTABLE_NAMESPACE
+                        .as_ref()
+                        .map_err(|error| RecordAdapterFault::InvalidField(error.clone()))?;
+                    let value =
+                        decode_prepared_checked_projection(reader, &bytes).map_err(RecordAdapterFault::InvalidField)?;
+                    let body = self.restore_typed_body(value, source, &mut retained.selected.executable_scopes)?;
                     retained.selected.authored = Some(bytes);
                     body
                 }
@@ -341,9 +330,6 @@ impl NamespacePages {
         source: &str,
         scopes: &mut Vec<ExecutableScopeWitness>,
     ) -> Result<BodyIrModule, RecordAdapterFault> {
-        if !self.typed_executable {
-            return decode_namespace_body(body.0.as_bytes());
-        }
         let reader = EXECUTABLE_NAMESPACE
             .as_ref()
             .map_err(|error| RecordAdapterFault::InvalidField(error.clone()))?;
@@ -521,7 +507,9 @@ impl NamespacePages {
     /// bound; `body` is built only once it will be kept.
     fn keep(&self, source: String, selected: SelectedBody, body: impl FnOnce() -> ResidentBodyIr) {
         let Some(scope) = &self.scope else { return };
-        let Ok(mut resident) = RESIDENT.lock() else { return };
+        let Ok(mut resident) = RESIDENT.lock() else {
+            return;
+        };
         let Some(held) = resident.as_mut().filter(|held| &held.scope == scope) else {
             return;
         };
@@ -568,12 +556,6 @@ fn read_references(
 /// Report a schema refusal identically for both namespace transports.
 fn namespace_codec_error(error: internal_models::CodecFault) -> RecordAdapterFault {
     RecordAdapterFault::InvalidField(format!("graph namespace page refused: {error:?}"))
-}
-
-/// Decode a namespace's encoded Body IR module, reporting a refusal as an invalid graph namespace field.
-fn decode_namespace_body(bytes: &[u8]) -> Result<BodyIrModule, RecordAdapterFault> {
-    incan_semantics_core::executable_representation::decode_namespace_module(bytes)
-        .map_err(|error| RecordAdapterFault::InvalidField(format!("graph namespace Body IR refused: {error}")))
 }
 
 /// Read a complete namespace page staged by an Oven that did not offer store references.
