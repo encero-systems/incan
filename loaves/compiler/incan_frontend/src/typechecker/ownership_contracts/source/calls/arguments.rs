@@ -10,13 +10,14 @@ impl Builder<'_> {
         expression: &Spanned<Expr>,
         parameter: &CallableParam,
         mode: Option<OwnershipMode>,
-        ordinary_callee: bool,
+        ordinary_argument: Option<super::value_uses::OrdinaryArgumentKind>,
         closed_enum_parameter_observer: bool,
         selected_result_map_err: bool,
         accepts_fresh_inferred: bool,
         invocation: Span,
         incoming: Vec<usize>,
     ) -> Result<(Vec<usize>, Option<LoanId>), Unavailable> {
+        let ordinary_callee = matches!(ordinary_argument, Some(super::value_uses::OrdinaryArgumentKind::Direct));
         match mode {
             Some(OwnershipMode::Borrowed | OwnershipMode::BorrowedMut) => {
                 let (source, incoming) = self.borrowed_input_source(expression, invocation, incoming)?;
@@ -85,11 +86,11 @@ impl Builder<'_> {
                 .map(|outgoing| (outgoing, None)),
             // Current-source classification is the one authority for exact independent stored reads. Restored
             // records carry no classification and therefore retain the existing ordinary-argument refusal.
-            None if ordinary_callee
-                && !parameter.is_mut
+            None if !parameter.is_mut
+                && let Some(kind) = ordinary_argument
                 && let Some(plan) = self.classify_value_use(
                     expression,
-                    super::value_uses::ValueUseContext::OrdinaryArgument(parameter),
+                    super::value_uses::ValueUseContext::OrdinaryArgument(parameter, kind),
                 )? =>
             {
                 self.apply_value_use(expression, plan, incoming)

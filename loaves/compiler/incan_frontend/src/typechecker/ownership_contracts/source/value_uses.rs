@@ -10,6 +10,15 @@ use crate::symbols::{CallableParam, TypeInfo};
 
 mod call_results;
 
+/// A checked argument whose inferred value use can be projected from current source.
+#[derive(Clone, Copy)]
+pub(super) enum OrdinaryArgumentKind {
+    /// An ordinary direct declaration can observe or transfer the selected place.
+    Direct,
+    /// A fixed callable slot takes one whole local text value by value.
+    CallbackText,
+}
+
 /// The source context that requests one value classification.
 pub(super) enum ValueUseContext<'a> {
     /// A first unannotated local declaration may own one independently materialized value.
@@ -18,8 +27,8 @@ pub(super) enum ValueUseContext<'a> {
         destination: &'a CanonicalSymbolId,
         source: &'a Path,
     },
-    /// One immutable ordinary parameter observes a value without taking its owner.
-    OrdinaryArgument(&'a CallableParam),
+    /// One immutable ordinary slot observes or transfers its checked value.
+    OrdinaryArgument(&'a CallableParam, OrdinaryArgumentKind),
     /// One exact constructor field stores the classified value.
     ConstructorField(&'a ResolvedType),
     /// One builtin aggregate element owns a fresh call result or a checked transferable place.
@@ -74,12 +83,13 @@ impl Builder<'_> {
                     match_payload: None,
                     result_map_err: None,
                 })),
-            ValueUseContext::OrdinaryArgument(parameter) => {
-                let kind = if self.immutable_projection_read(value, &parameter.ty, true) {
+            ValueUseContext::OrdinaryArgument(parameter, route) => {
+                let direct = matches!(route, OrdinaryArgumentKind::Direct);
+                let kind = if direct && self.immutable_projection_read(value, &parameter.ty, true) {
                     Some(ValueUseKind::Read)
-                } else if self.closed_call_result(value, &parameter.ty) {
+                } else if direct && self.closed_call_result(value, &parameter.ty) {
                     Some(ValueUseKind::CallResult)
-                } else if self.ordinary_move(value, parameter)? {
+                } else if self.ordinary_move(value, parameter, route)? {
                     Some(ValueUseKind::Move)
                 } else {
                     None
@@ -497,9 +507,14 @@ impl Builder<'_> {
         }
     }
 
-    /// Whether one immutable ordinary slot consumes an exact whole owned Parameter once. Borrowed roots, Copy
-    /// values, projections, aliases and previously constrained parameters retain their existing routes.
-    fn ordinary_move(&mut self, value: &Spanned<Expr>, parameter: &CallableParam) -> Result<bool, Unavailable> {
+    /// Classify a whole-value transfer for a direct parameter or a fixed callback text slot. The callback takes
+    /// only independent local storage and shares the constructor's test for a transferable whole local.
+    fn ordinary_move(
+        &mut self,
+        value: &Spanned<Expr>,
+        parameter: &CallableParam,
+        route: OrdinaryArgumentKind,
+    ) -> Result<bool, Unavailable> {
         if parameter.is_mut
             || !self
                 .checker
@@ -522,11 +537,20 @@ impl Builder<'_> {
         {
             return Ok(false);
         }
-        Ok(matches!(&path.place.root, Root::Binding(identity)
-        if identity.kind == SemanticSourceTargetKind::Parameter
-            && self.graph.permissions.get(&path.place.root).is_some_and(|permission| {
-                !permission.exclusive && !permission.writable && permission.transferable
-            })))
+        let Root::Binding(identity) = &path.place.root else {
+            return Ok(false);
+        };
+        Ok(self.graph.permissions.get(&path.place.root).is_some_and(|permission| {
+            permission.transferable
+                && match route {
+                    OrdinaryArgumentKind::Direct => {
+                        identity.kind == SemanticSourceTargetKind::Parameter
+                            && !permission.exclusive
+                            && !permission.writable
+                    }
+                    OrdinaryArgumentKind::CallbackText => self.independent_local(identity, &path.place.root),
+                }
+        }))
     }
 
     /// Whether the checked field consumes an exact whole owner. Explicit owned inputs keep their transfer contract
@@ -567,19 +591,18 @@ impl Builder<'_> {
                         if matches!(self.checker.lookup_type_info(owner), Some(TypeInfo::Enum(_)))
                             || self.source_nominal_identity(owner)
                                 .is_some_and(|identity| identity.kind == SemanticSourceTargetKind::Enum)));
-        let whole_local = identity.kind == SemanticSourceTargetKind::Local
+        let owned_input = self.explicit_owned_input(&path) && !self.copy_value(expected);
+        Ok(transferable && (owned_input || plain_parameter || self.independent_local(identity, &path.place.root)))
+    }
+
+    /// A whole local owns independent storage only while no alias, retained loan, or explicit mode constrains it.
+    fn independent_local(&self, identity: &CanonicalSymbolId, root: &Root) -> bool {
+        identity.kind == SemanticSourceTargetKind::Local
             && !self.aliases.contains_key(identity)
             && !self.graph.local_loans.contains_key(identity)
             && !self.graph.dependent_locals.contains_key(identity)
             && !self.graph.owned_locals.contains_key(identity)
-            && !self.constrained.contains(&path.place.root)
-            && self
-                .graph
-                .permissions
-                .get(&path.place.root)
-                .is_some_and(|permission| permission.transferable);
-        let owned_input = self.explicit_owned_input(&path) && !self.copy_value(expected);
-        Ok(transferable && (owned_input || plain_parameter || whole_local))
+            && !self.constrained.contains(root)
     }
 
     /// Whether one constructor field reads a scalar element from an authenticated independent local snapshot.

@@ -4,6 +4,7 @@
 use super::super::super::flow::{InputEvaluation, Invocation, InvocationArgument, ValueUseKind};
 use super::super::super::{InputCall, InputCallKind};
 use super::super::call_results::{conditional_result, plain_result};
+use super::super::value_uses::OrdinaryArgumentKind;
 use super::super::{
     Access, Builder, Event, LoanId, OwnershipMode, Path, Permission, Place, ResolvedType, Root, Unavailable,
 };
@@ -402,13 +403,18 @@ impl Builder<'_> {
         };
         // An exclusive reborrow of a `&mut` binding is reserved, as a shared loan, until the call.
         let reserved = access == IncanInputAccess::Exclusive && self.reborrowed_exclusive_argument(expression)?;
+        let ordinary_argument = match call.kind {
+            InputCallKind::Ordinary => Some(OrdinaryArgumentKind::Direct),
+            InputCallKind::Indirect if call.indirect_text_slot(slot) => Some(OrdinaryArgumentKind::CallbackText),
+            _ => None,
+        };
         let start_node = self.graph.nodes.len();
         incoming = self.event(incoming, Event::Nothing, expression.span);
         let (outgoing, loan) = self.call_argument(
             expression,
             &call.parameters[slot],
             argument_mode(access, reserved),
-            call.kind == InputCallKind::Ordinary,
+            ordinary_argument,
             closed_enum_parameter_observer,
             selected_result_map_err,
             matches!(call.kind, InputCallKind::Explicit | InputCallKind::Native)

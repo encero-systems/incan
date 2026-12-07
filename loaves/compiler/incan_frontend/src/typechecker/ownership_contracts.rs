@@ -99,6 +99,28 @@ pub(super) struct InputCall {
     pub generic_result_source: Option<crate::ownership_metadata::SourceSlot>,
 }
 
+impl InputCall {
+    /// A fixed, immutable text slot of the selected callback can receive a whole local by value. The checked
+    /// indirect record already holds the authored header even when ordinary ABI lowering needs no header snapshot.
+    fn indirect_text_slot(&self, slot: usize) -> bool {
+        self.kind == InputCallKind::Indirect
+            && self
+                .owner
+                .as_ref()
+                .is_some_and(|owner| owner.origin == self.callee.origin)
+            && self
+                .parameters
+                .get(slot)
+                .is_some_and(|parameter| parameter.ty == ResolvedType::Str)
+            && self.parameters.iter().all(|parameter| {
+                parameter.kind == crate::ast::ParamKind::Normal
+                    && !parameter.is_mut
+                    && !parameter.has_default
+                    && !parameter.is_partial_preset
+            })
+    }
+}
+
 /// Declaration classification is separate from argument access. Ordinary facts are provisional until their body
 /// independently requires an input proof, and cannot replace an explicit contract missing from the declaration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

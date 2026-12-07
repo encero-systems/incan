@@ -625,20 +625,19 @@ impl TypeCheckInfo {
             }
             if call.kind == InputCallKind::Indirect {
                 for (slot, parameter) in call.parameters.iter().enumerate() {
+                    let argument = invocation.arguments.iter().find(|argument| argument.slot == slot);
                     // A closure local passed to a function-typed parameter: checking admits a capturing closure only
                     // where its callee calls it and keeps it no longer.
                     let closure = matches!(parameter.ty, crate::symbols::ResolvedType::Function(..))
-                        && invocation
-                            .arguments
-                            .iter()
-                            .find(|argument| argument.slot == slot)
-                            .is_some_and(|argument| closure_argument(graph, argument));
+                        && argument.is_some_and(|argument| closure_argument(graph, argument));
                     if parameter.is_mut
                         || !(closure
                             || self.checked_function_input(&parameter.ty).is_some()
-                            || self.checked_input_copy_value(owner, &parameter.ty)?)
+                            || self.checked_input_copy_value(owner, &parameter.ty)?
+                            || (call.indirect_text_slot(slot)
+                                && argument.is_some_and(|argument| callback_text_move(graph, argument))))
                     {
-                        return Err("indirect invocation needs checked immutable Copy inputs");
+                        return Err("indirect invocation needs checked immutable input access");
                     }
                 }
             }
@@ -796,6 +795,19 @@ impl TypeCheckInfo {
         }
         Ok(())
     }
+}
+
+/// A callback's inferred text slot consumes the whole source local named by its current-source move fact.
+fn callback_text_move(graph: &flow::Graph, argument: &flow::InvocationArgument) -> bool {
+    matches!(&argument.source, Some(place)
+        if place.projection.is_empty()
+            && matches!(&place.root, flow::Root::Binding(local) if local.kind == SemanticSourceTargetKind::Local))
+        && argument.access == incan_semantics_core::IncanInputAccess::Owned
+        && graph.value_uses.get(&argument.span).is_some_and(|value_use| {
+            value_use.kind == flow::ValueUseKind::Move
+                && matches!(value_use.accesses.as_slice(), [access]
+                    if Some(&access.place) == argument.source.as_ref() && access.through.is_none())
+        })
 }
 
 /// Each argument of a checked invocation has the access its selected parameter grants, or is an inferred slot the
