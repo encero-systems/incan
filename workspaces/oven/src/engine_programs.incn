@@ -403,6 +403,7 @@ def obtain_record_program(
         checker_page_count=selected.checker_page_count,
         recheck_provider_callers=recheck_provider_callers,
         recompile=projected.changes_plan_inputs()?,
+        plan_reads=selected.plan_reads,
     )?
     plan_counts, completed_plan_events = read_completed_plan_report(produced, plan_report, request.report_lowering)?
     if produced.code != 0:
@@ -486,7 +487,7 @@ def settle_record_program(
     retire_compiler_versions(graph, request_transaction, origin, CHECKER_PROFILE)?
     retire_executable_predecessors(graph, request_transaction, origin, CHECKER_PROFILE)?
     retire_compiler_versions(graph, request_transaction, origin, LOWERING_PROFILE)?
-    supersede_outputs(graph, request_transaction)?
+    supersede_outputs(graph, request_transaction, selected.plan_reads)?
     kept_bodies = [body.identity for body in selected.bodies]
     mut retired = 0
     mut graph_readers: list[InputReaders] = []
