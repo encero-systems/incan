@@ -645,3 +645,4 @@ check/refused/borrowed_callback_result_without_source
 check/refused/callback_text_used_after_transfer
 behavior/snapshots_collections_and_strings/condition_lookup_lifetimes
 behavior/snapshots_stdlib/borrowed_sequence_readers
+project/refusals/uncopyable_imported_callable_input
