@@ -353,8 +353,8 @@ impl TypeChecker {
             self.drop_ordinary_input_calls(&identity);
             return;
         }
-        let prospective_only = reports.current_store_stop.is_some();
-        if let Some((stop, view_error_count)) = reports.current_store_stop {
+        let prospective_only = reports.executable_stop.is_some();
+        if let Some((stop, view_error_count)) = reports.executable_stop {
             let pending = place_bindings::settle(warnings, span, graph, &reports.view_errors, &self.type_info);
             self.retain_pending_place_checks(span, pending);
             graph = Err(stop);

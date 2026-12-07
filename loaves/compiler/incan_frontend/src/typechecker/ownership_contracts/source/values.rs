@@ -1,11 +1,12 @@
-//! Access projection for fresh model values and primitive text formatting. Neither route calls user hooks implicitly.
+//! Access projection for computed values and construction from checked sources.
 
 use std::collections::BTreeSet;
 
 use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin};
 
+use super::retained_results::RetainedResult;
 use super::{Builder, ResolvedType, Unavailable};
-use crate::ast::{CallArg, Expr, FStringFormat, FStringPart, ListEntry, Span, Spanned};
+use crate::ast::{CallArg, Expr, ListEntry, Span, Spanned};
 use crate::resolved_type_subst::{substitute_resolved_type, type_param_subst_map};
 use crate::symbols::TypeInfo;
 
@@ -23,50 +24,98 @@ impl Builder<'_> {
         }
     }
 
-    /// Evaluate the call and indices once. A result carrying a source dependency keeps it live through the last
-    /// projection read, while producing a projected value with independent storage.
+    /// Evaluate the checked call and its indices once, then carry any source loan needed by the projected value.
     pub(super) fn read_call_result_projection(
         &mut self,
         expression: &Spanned<Expr>,
         projection: super::call_results::CallResultProjection<'_>,
         incoming: Vec<usize>,
-    ) -> Result<Vec<usize>, Unavailable> {
+    ) -> Result<RetainedResult, Unavailable> {
         let call = projection.call;
-        let mut loans = Vec::new();
-        let mut outgoing = if projection.retains_source {
-            let ty = self.checker.type_info.expr_type(expression.span).ok_or(Unavailable {
-                span: expression.span,
-                reason: "call result projection has no checked type".into(),
-            })?;
-            if self.checker.type_holds_borrow(ty) || self.checker.type_holds_native_loan(ty) {
-                return Err(Unavailable {
-                    span: expression.span,
-                    reason: "call result projection needs checked retained dependency facts".into(),
-                });
-            }
-            if let Some(relation) = self.owned_relation(call)? {
-                let (outgoing, path) = self.evaluate_view_call(call, relation, incoming)?;
-                loans.extend(path.through);
-                outgoing
-            } else {
-                let relation = self.call_relation(call)?.ok_or(Unavailable {
-                    span: call.span,
-                    reason: "call result has no checked source dependency".into(),
-                })?;
-                let (outgoing, dependencies) = self.evaluate_aggregate_view_call(call, relation, incoming)?;
-                loans = dependencies;
-                outgoing
-            }
+        let value = if projection.retains_source {
+            self.evaluate_input_value(call, incoming, false)?
         } else {
-            self.expression(call, incoming, false)?
+            RetainedResult {
+                incoming: self.expression(call, incoming, false)?,
+                loans: Vec::new(),
+            }
         };
-        for index in projection.indices {
-            outgoing = self.expression(index, outgoing, false)?;
+        self.finish_computed_projection(expression, projection.indices, value)
+    }
+
+    /// A computed projection has temporary storage. A result relation on its base determines the loans
+    /// available to the projected value, and the projection grants no write access to their source.
+    pub(super) fn read_computed_projection(
+        &mut self,
+        expression: &Spanned<Expr>,
+        incoming: Vec<usize>,
+    ) -> Result<Option<RetainedResult>, Unavailable> {
+        let (base, index) = match &expression.node {
+            Expr::Index(base, index) if self.checker.type_info.resolved_operator_call(expression.span).is_none() => {
+                (base, Some(index.as_ref()))
+            }
+            Expr::Field(base, _)
+                if super::call_results::stored_projection_identity(&self.checker.type_info, expression).is_some() =>
+            {
+                (base, None)
+            }
+            _ => return Ok(None),
+        };
+        let value = self.evaluate_input_value(base, incoming, false)?;
+        self.finish_computed_projection(expression, index, value).map(Some)
+    }
+
+    /// Recognize a projection before evaluating it so callers can retain its loans without evaluating it twice.
+    pub(super) fn retained_projection(
+        &mut self,
+        expression: &Spanned<Expr>,
+        incoming: Vec<usize>,
+    ) -> Result<Option<RetainedResult>, Unavailable> {
+        if let Expr::Paren(inner) = &expression.node {
+            return self.retained_projection(inner, incoming);
         }
-        for id in loans {
+        if let Some(projection) = super::call_results::call_result_projection(&self.checker.type_info, expression) {
+            return self
+                .read_call_result_projection(expression, projection, incoming)
+                .map(Some);
+        }
+        if matches!(expression.node, Expr::Field(..) | Expr::Index(..)) && self.optional_place(expression)?.is_none() {
+            return self.read_computed_projection(expression, incoming);
+        }
+        Ok(None)
+    }
+
+    /// Independent extracted values end the base's loans at the read. A projected value holding a loan carries it
+    /// into its destination, as it would if the call result had been bound first.
+    pub(super) fn projection_holds_dependency(&self, expression: &Spanned<Expr>) -> bool {
+        self.checker
+            .type_info
+            .expr_type(expression.span)
+            .is_some_and(|ty| self.checker.type_holds_borrow(ty) || self.checker.type_holds_native_loan(ty))
+    }
+
+    /// Identify an authenticated computed projection whose loan lasts past the projection itself.
+    pub(super) fn retaining_call_projection(&self, expression: &Spanned<Expr>) -> bool {
+        let expression = super::super::builtins::view_call(expression);
+        self.projection_holds_dependency(expression)
+            && super::call_results::call_result_projection(&self.checker.type_info, expression)
+                .is_some_and(|projection| projection.retains_source)
+    }
+
+    /// Evaluate index operands before the projection reads the base's retained sources.
+    fn finish_computed_projection<'a>(
+        &mut self,
+        expression: &Spanned<Expr>,
+        indices: impl IntoIterator<Item = &'a Spanned<Expr>>,
+        mut value: RetainedResult,
+    ) -> Result<RetainedResult, Unavailable> {
+        for index in indices {
+            value.incoming = self.expression(index, value.incoming, false)?;
+        }
+        for &id in &value.loans {
             let source = self.graph.loans[id.0].source.clone();
-            outgoing = self.event(
-                outgoing,
+            value.incoming = self.event(
+                value.incoming,
                 super::Event::Access {
                     place: source,
                     access: super::Access::Read,
@@ -75,7 +124,10 @@ impl Builder<'_> {
                 expression.span,
             );
         }
-        Ok(outgoing)
+        if !self.projection_holds_dependency(expression) {
+            value.loans.clear();
+        }
+        Ok(value)
     }
 
     /// A checked tuple evaluates each independent value or transferred element at its written position.
@@ -103,7 +155,7 @@ impl Builder<'_> {
             {
                 incoming = self.apply_value_use(item, plan, incoming)?;
             } else {
-                self.project_store_after(Unavailable {
+                self.project_after_executable_stop(Unavailable {
                     span: item.span,
                     reason: "tuple element needs checked retained-owner projection".into(),
                 })?;
@@ -247,7 +299,7 @@ impl Builder<'_> {
             };
             if !self.fresh_or_copy_field(value) {
                 let Some(place) = self.optional_place(value)? else {
-                    self.project_store_after(Unavailable {
+                    self.project_after_executable_stop(Unavailable {
                         span: value.span,
                         reason: "non-Copy variant payload needs checked ownership transfer materialization".into(),
                     })?;
@@ -460,7 +512,7 @@ impl Builder<'_> {
                 continue;
             }
             if !copy_scalar && !fresh_or_copy_field && !self.allow_fresh_aggregate_elements {
-                self.project_store_after(Unavailable {
+                self.project_after_executable_stop(Unavailable {
                     span: value.span,
                     reason: "list element needs checked retained-owner projection".into(),
                 })?;
@@ -572,7 +624,7 @@ impl Builder<'_> {
                 let borrowed = self
                     .optional_place(value)?
                     .is_some_and(|path| path.through.is_some() || self.borrowed_inputs.contains(&path.place.root));
-                self.project_store_after(Unavailable {
+                self.project_after_executable_stop(Unavailable {
                     span: value.span,
                     reason: if borrowed {
                         super::BORROWED_VALUE_IN_OWNED_FIELD.into()
@@ -626,7 +678,7 @@ impl Builder<'_> {
                     .proves(owner, binding.field_count, &binding.defaulted_slots)
             })
         {
-            self.project_store_after(Unavailable {
+            self.project_after_executable_stop(Unavailable {
                 span,
                 reason: "construction needs declaration-owned fresh defaults for all omitted fields".into(),
             })?;
@@ -880,44 +932,5 @@ impl Builder<'_> {
             }
             _ => false,
         }
-    }
-
-    /// Primitive formatting observes each interpolation in source order and creates a new string. Nominal/native
-    /// display hooks and unsupported format expressions cannot acquire ordinary read semantics through this route.
-    pub(super) fn formatted_text(
-        &mut self,
-        parts: &[FStringPart],
-        span: Span,
-        mut incoming: Vec<usize>,
-    ) -> Result<Vec<usize>, Unavailable> {
-        let mut operands = Vec::new();
-        for part in parts {
-            let FStringPart::Expr { expr, format } = part else {
-                continue;
-            };
-            if !matches!(format, FStringFormat::Display | FStringFormat::Debug)
-                || !matches!(
-                    self.checker.type_info.expr_type(expr.span),
-                    Some(
-                        ResolvedType::Str
-                            | ResolvedType::FrozenStr
-                            | ResolvedType::Int
-                            | ResolvedType::Float
-                            | ResolvedType::Bool
-                            | ResolvedType::Unit
-                    )
-                )
-            {
-                return Err(Unavailable {
-                    span: expr.span,
-                    reason: "formatting needs selected display-hook access facts".into(),
-                });
-            }
-            incoming = self.expression(expr, incoming, false)?;
-            let (evaluated, dependency) = self.retain_operation_operand(expr, incoming)?;
-            incoming = evaluated;
-            operands.extend(dependency);
-        }
-        self.finish_operation(span, operands, incoming)
     }
 }

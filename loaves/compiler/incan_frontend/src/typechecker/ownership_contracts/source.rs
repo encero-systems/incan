@@ -29,6 +29,7 @@ mod closures;
 mod comprehensions;
 mod dictionaries;
 mod matches;
+mod observers;
 mod operations;
 mod retained_results;
 mod returned_payloads;
@@ -180,14 +181,14 @@ struct Builder<'a> {
     /// Returns that do not borrow the declared view source. These are program errors, reported by the caller.
     view_errors: Vec<crate::diagnostics::CompileError>,
     /// The current executable proof stops at this store. The prospective place graph can continue past it.
-    current_store_stop: Option<(Unavailable, usize)>,
+    executable_stop: Option<(Unavailable, usize)>,
 }
 
 /// Diagnostics and the current proof's boundary produced while building a source graph.
 #[derive(Default)]
 pub(super) struct GraphReports {
     pub(super) view_errors: Vec<crate::diagnostics::CompileError>,
-    pub(super) current_store_stop: Option<(Unavailable, usize)>,
+    pub(super) executable_stop: Option<(Unavailable, usize)>,
 }
 
 /// Project a checked callable body against its declaration and local contracts. Calls without selected access
@@ -354,7 +355,7 @@ fn build_graph(
     }
     let result = builder.block(body, vec![0]);
     reports.view_errors = builder.view_errors;
-    reports.current_store_stop = builder.current_store_stop;
+    reports.executable_stop = builder.executable_stop;
     result?;
     Ok(builder.graph)
 }
@@ -457,7 +458,7 @@ impl<'a> Builder<'a> {
             view_in_tuple: false,
             returned_payload_type: None,
             view_errors: Vec::new(),
-            current_store_stop: None,
+            executable_stop: None,
         }
     }
 
@@ -514,6 +515,18 @@ impl<'a> Builder<'a> {
 }
 
 impl Builder<'_> {
+    /// Keep the first unsupported executable access. The same graph can continue for place diagnostics
+    /// without publishing its new facts as part of the executable proof.
+    pub(super) fn project_after_executable_stop(&mut self, stop: Unavailable) -> Result<(), Unavailable> {
+        if self.place_binding_candidates.is_empty() {
+            return Err(stop);
+        }
+        if self.executable_stop.is_none() {
+            self.executable_stop = Some((stop, self.view_errors.len()));
+        }
+        Ok(())
+    }
+
     /// Evaluate an expression in source order. A checked Copy read is not a transfer; ordinary unconstrained values
     /// retain their existing semantics until the separate ordinary-binding migration ships.
     fn expression(
@@ -533,7 +546,9 @@ impl Builder<'_> {
         }
         self.require_operator_call_access(expression)?;
         if let Some(projection) = call_results::call_result_projection(&self.checker.type_info, expression) {
-            return self.read_call_result_projection(expression, projection, incoming);
+            return self
+                .read_call_result_projection(expression, projection, incoming)
+                .map(|result| result.incoming);
         }
         if let Some(outgoing) = self.projected_view_access(expression, &incoming, consume)? {
             return Ok(outgoing);
@@ -672,6 +687,11 @@ impl Builder<'_> {
                 .type_info
                 .selected_equality_input_call(expression.span)
                 .is_none()
+            && self
+                .checker
+                .type_info
+                .selected_length_input_call(expression.span)
+                .is_none()
         {
             return Err(Unavailable {
                 span: expression.span,
@@ -724,7 +744,15 @@ impl Builder<'_> {
         incoming: Vec<usize>,
         consume: bool,
     ) -> Result<Vec<usize>, Unavailable> {
-        let place = self.place(expression)?;
+        let Some(place) = self.optional_place(expression)? else {
+            return self
+                .read_computed_projection(expression, incoming)?
+                .map(|result| result.incoming)
+                .ok_or(Unavailable {
+                    span: expression.span,
+                    reason: "computed value needs checked projection access".into(),
+                });
+        };
         let ty = self.checker.type_info.expr_type(expression.span).ok_or(Unavailable {
             span: expression.span,
             reason: "missing checked access type".into(),
@@ -864,7 +892,7 @@ impl Builder<'_> {
                     .explicit_input_calls
                     .contains_key(&expression.span) =>
             {
-                self.project_store_after(Unavailable {
+                self.project_after_executable_stop(Unavailable {
                     span: expression.span,
                     reason: "call has no selected explicit input access facts".into(),
                 })?;

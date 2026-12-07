@@ -141,6 +141,17 @@ pub(in crate::typechecker) fn same_checked_value_type_in(
 }
 
 impl TypeCheckInfo {
+    /// Identify the selected source length hook and its exact checked receiver slot.
+    pub(super) fn selected_length_input_call(&self, span: crate::ast::Span) -> Option<&InputCall> {
+        let call = self.protocols.explicit_input_calls.get(&span)?;
+        let dispatch = self.resolved_operator_call(span)?;
+        (dispatch.kind == crate::typechecker::ResolvedOperatorKind::Len
+            && self.resolved_identity(span) == Some(&call.callee)
+            && call.receiver.is_some()
+            && call.parameters.is_empty())
+        .then_some(call)
+    }
+
     /// Retain the checked binary equality's exact canonical method and its single receiver-first slot. A selected
     /// operator without that header cannot take a source flow route intended for a Boolean comparison.
     pub(super) fn selected_equality_input_call(&self, span: crate::ast::Span) -> Option<&InputCall> {

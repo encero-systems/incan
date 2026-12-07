@@ -103,18 +103,6 @@ impl Builder<'_> {
         self.copy_value(ty) || self.checker.is_clone_type(value_type(ty))
     }
 
-    /// Record the current proof's first unsupported store at the point where it stops. A prospective graph can
-    /// continue on the same CFG without granting its additional store facts to executable admission.
-    pub(super) fn project_store_after(&mut self, stop: Unavailable) -> Result<(), Unavailable> {
-        if self.place_binding_candidates.is_empty() {
-            return Err(stop);
-        }
-        if self.current_store_stop.is_none() {
-            self.current_store_stop = Some((stop, self.view_errors.len()));
-        }
-        Ok(())
-    }
-
     /// Evaluate one argument against its checked storage type. Fresh aggregate values recurse through their
     /// checked component types. Copy or Clone permits a shared read, whereas a non-copyable place transfers.
     pub(super) fn stored_value(

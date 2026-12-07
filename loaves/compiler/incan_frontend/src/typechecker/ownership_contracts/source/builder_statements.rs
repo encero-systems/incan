@@ -17,6 +17,16 @@ impl Builder<'_> {
         span: Span,
         mut incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
+        // The checker records the checked value type for a discard without introducing a symbol.
+        if assignment.name == "_" && self.checker.type_info.assignment_binding_type(span).is_some() {
+            let value = &assignment.value;
+            return if self.optional_place(value)?.is_some() {
+                self.expression(value, incoming, true)
+            } else {
+                self.evaluate_input_value(value, incoming, true)
+                    .map(|result| result.incoming)
+            };
+        }
         let root = self
             .checker
             .type_info
@@ -336,6 +346,15 @@ impl Builder<'_> {
         if matches!(assignment.value.node, Expr::Closure(..)) {
             let incoming = self.bind_closure(root.clone(), &assignment.value, incoming)?;
             return Ok((incoming, true));
+        }
+        let value = &assignment.value;
+        if self.projection_holds_dependency(value)
+            && let Some(result) = self.retained_projection(value, incoming.clone())?
+        {
+            if !result.loans.is_empty() {
+                self.retain_dependent_local(assignment, root, result.loans, "computed projection")?;
+            }
+            return Ok((result.incoming, true));
         }
         // A lazy builtin result owns its runtime cursor while retaining ordinary graph loans to every stored source.
         let lazy_result = matches!(self.checker.type_info.expr_type(assignment.value.span),

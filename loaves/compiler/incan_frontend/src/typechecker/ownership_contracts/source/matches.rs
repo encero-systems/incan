@@ -71,7 +71,7 @@ impl Builder<'_> {
         }
         let (unmatched, source) = self.match_source(value, incoming, true)?;
         if !self.prospective && matches!(&source, MatchSource::Ordinary(source) if source.loans.is_empty()) {
-            self.project_store_after(Unavailable {
+            self.project_after_executable_stop(Unavailable {
                 span: pattern.span,
                 reason: "pattern condition dependency".into(),
             })?;

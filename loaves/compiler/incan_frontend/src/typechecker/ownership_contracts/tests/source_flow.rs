@@ -741,8 +741,8 @@ fn owned_local_initializers_retain_exact_source_events() -> Result<(), Box<dyn s
     Ok(())
 }
 
-/// Registry-selected primitive observers retain reads after transfer; user functions and nominal hooks do not
-/// acquire the builtin's access contract merely by being named print or len.
+/// Registry-selected observers retain reads after transfer. A nominal length hook retains its method call, and a
+/// user function needs its own checked access contract.
 #[test]
 fn primitive_observers_keep_checked_reads() -> Result<(), Box<dyn std::error::Error>> {
     for source in [
@@ -784,15 +784,19 @@ fn primitive_observers_keep_checked_reads() -> Result<(), Box<dyn std::error::Er
             .iter()
             .any(|error| error.stable_code() == Some("INCAN-T0126"))
     );
-    for source in [
-        "def inspect(value: Borrowed[str], proof: Owned[int] = 0) -> None:\n    user_print(value)\ndef user_print(value: str) -> None:\n    pass\n",
-        "def inspect(value: Borrowed[Measure], proof: Owned[int] = 0) -> int:\n    return len(value)\nclass Measure:\n    def __len__(self) -> int:\n        return 1\n",
-    ] {
-        assert!(
-            source_graph(source)?.is_err(),
-            "unprojected observer admitted: {source}"
-        );
-    }
+    let source = "def inspect(value: Borrowed[str], proof: Owned[int] = 0) -> None:\n    user_print(value)\ndef user_print(value: str) -> None:\n    pass\n";
+    assert!(
+        source_graph(source)?.is_err(),
+        "unprojected observer admitted: {source}"
+    );
+    let source = "def inspect(value: Borrowed[Measure], proof: Owned[int] = 0) -> int:\n    return len(value)\nclass Measure:\n    def __len__(self) -> int:\n        return 1\n";
+    let graph = source_graph(source)?.map_err(|error| format!("{error:?}"))?;
+    assert!(
+        graph
+            .invocations
+            .values()
+            .any(|invocation| { invocation.callee.declaration_name == "__len__" && invocation.receiver.is_some() })
+    );
     let shadowed = checked(
         "def inspect(value: Borrowed[str], proof: Owned[int] = 0) -> None:\n    print(value)\ndef print(value: str) -> None:\n    pass\n",
     )?;

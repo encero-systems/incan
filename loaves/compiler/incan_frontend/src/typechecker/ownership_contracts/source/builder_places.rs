@@ -489,22 +489,40 @@ impl Builder<'_> {
 
     /// Distinguish stored sources from fresh computed values without swallowing missing checked projection facts.
     pub(super) fn optional_place(&mut self, expression: &Spanned<Expr>) -> Result<Option<Path>, Unavailable> {
-        if self.checker.type_info.immutable_ownership_value(expression) {
-            return Ok(None);
-        }
         if super::call_results::call_result_projection(&self.checker.type_info, expression).is_some() {
             return Ok(None);
         }
-        match &expression.node {
-            Expr::Field(_, _) if self.fresh_newtype_slot(expression).is_some() => Ok(None),
-            Expr::Ident(_) | Expr::SelfExpr | Expr::Field(_, _) | Expr::Index(_, _) => self.place(expression).map(Some),
-            Expr::Paren(inner) => self.optional_place(inner),
-            Expr::MethodCall(..)
-                if super::super::builtins::byte_slice_view(&self.checker.type_info, expression).is_some() =>
-            {
-                self.place(expression).map(Some)
+        let mut root = expression;
+        let mut projected = false;
+        loop {
+            if self.checker.type_info.immutable_ownership_value(root) {
+                return Ok(None);
             }
-            _ => Ok(None),
+            match &root.node {
+                Expr::Field(_, _) if self.fresh_newtype_slot(root).is_some() => return Ok(None),
+                Expr::Paren(base) => root = base,
+                Expr::Field(base, _) | Expr::Index(base, _) => {
+                    projected = true;
+                    root = base;
+                }
+                Expr::Ident(_) | Expr::SelfExpr => return self.place(expression).map(Some),
+                Expr::MethodCall(..) => {
+                    let Some(receiver) = super::super::builtins::byte_slice_view(&self.checker.type_info, root) else {
+                        break;
+                    };
+                    root = receiver;
+                }
+                _ => break,
+            }
         }
+        // Continue evaluating a computed value for place diagnostics when the executable proof cannot yet
+        // authenticate its shape.
+        if projected && !self.prospective {
+            match self.place(expression) {
+                Ok(path) => return Ok(Some(path)),
+                Err(stop) => self.project_after_executable_stop(stop)?,
+            }
+        }
+        Ok(None)
     }
 }
