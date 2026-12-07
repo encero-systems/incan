@@ -2,57 +2,34 @@
 
 from pub::incan_platform.store import stage_put
 from std.fs import Path
-from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from std.environ import get_or
 from rust::std::rc import Rc
 from rust::std::mem import drop, take
 from engine_body_selection import body_reading, select_bodies, trust_mark_key
 from engine_capture import BuildEpoch, InputRole, SelectedHome
-from bakery import fact_file
 from bakery_records import Fact
 from bakery_roots import register_root
 from check_pages import check_page_directory, keep_check_pages
-from compiler_body_publication import (
-    LoweringDemandWork,
-    PreparedCompiledBodies,
-    PreparedSourceInputs,
-    prepare_compiled_bodies,
-    source_origin,
-)
-from compiler_body_values import (
-    CoveredBodyOwners,
-    SelectedBodyPage,
-    SelectedBodyRecord,
-    body_owners_reading,
-    encode_body_inventory,
-    reached_namespaces,
-    select_body_inventory_except,
-    select_namespace_inventory_except,
-)
-from compiler_plan_values import (
-    AdmittedPlanModule, LOWERING_PROFILE, RetainedPlanInputs, SelectedPlanModule, stage_plan_selection,
-    select_plan_inventory_except, plan_reads_changed, select_plan_modules,
-)
-from compiler_plan_modules import PlanModuleAdmissions, plan_module_admissions
+from compiler_body_publication import LoweringDemandWork, PreparedSourceInputs, source_origin
+from compiler_body_values import body_owners_reading
+from compiler_plan_values import LOWERING_PROFILE, stage_plan_selection
 from compiler_source_projection import SourceProjection
 from compiler_worker import relay_preparation_console
 from compiler_graph_records import (
-    EditCutoff, EditReaders, InputReaders, PlanImportReach, ReceiptProjectionCache,
+    EditCutoff, EditReaders, InputReaders, ReceiptProjectionCache,
     retire_compiler_versions, retire_executable_predecessors, supersede_outputs,
 )
-from compiler_body_fallbacks import plan_module_origins
 from compiler_owner_retirement import retire_stale_readers
 from graph_read_demands import note_graph_demand
 from engine_epochs import load_epoch
 pub from engine_program_records import NativeUnit, ProgramOutcome, SealedProgram
 pub from engine_native_results import restore_program
-from engine_native_results import executable_payload, stored_program, unit_record
+from engine_native_results import executable_payload, stored_program
 from engine_program_records import (
     RestoredProgramSelection, SELECTION_KEY, encode_selection, program_key, program_view,
     selected_program_handle,
 )
-from features import FeatureRequest
 from home import StandardPackage, configured_stdlib, dependency_artifact_dir
 from resident_endpoints import prepare_directory
 from incan_units import (
@@ -63,11 +40,11 @@ from project_library import planned_program
 from provider_body_work import ProviderBodyTotal, ProviderBodyWork
 from selected_provider_call_shapes import ProviderCallShapeSelection
 from pub::incan_platform.store import (
-    EXPECT_REPAIR, HOME_VIEW, PreparedPayload, Snapshot, SnapshotAdmission, Transaction, begin, commit, get, put,
+    EXPECT_REPAIR, HOME_VIEW, PreparedPayload, Snapshot, SnapshotAdmission, Transaction, begin, commit, put,
 )
 from compile_time_trust import MISSING_TRUST_CODE
 from engine_overlay import OverlayDiagnostic, is_editor_view
-from store_path_conversion import pin_payload, snapshot, store_path
+from store_path_conversion import snapshot, store_path
 from toolchain import Toolchain, load_toolchain, toolchain_directory
 from unit import UnitDescription, describe, with_c_abi_target
 from engine_unit_options import decode_unit_options
@@ -76,11 +53,8 @@ from unit_compiler import (
     CheckerRecordCounts,
     CompletedPlanEvents,
     PlanRecordCounts,
-    checker_record_counts,
-    checker_record_report_path,
     crate_name,
     graph_body_output_path,
-    plan_record_counts,
     plan_record_report_path,
 )
 from unit_rust import compile_library_unit, prepare_native
@@ -93,18 +67,19 @@ from shared_link import development_link, linkage_key
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
 from pub::internal_models.checker_records import CHECKER_PROFILE
-from compiler_ranked_build import RankedBuildInputs
 from engine_lowering_evidence import LoweringWork
 from trace_adapter import request_label
-from compiler_reopened_peers import selection as reopen_selection
-from pub::internal_models.executable_body_wire import EXECUTABLE_GRAPH_FORMAT, EXECUTABLE_GRAPH_INPUT
-from std.primitives.text import copy_frozen_bytes
 from pub::incan_platform.path_components import names_no_entry
-from compiler_runtime_requirements import (
-    RUNTIME_REQUIREMENTS, RUNTIME_REQUIREMENTS_REPORT, runtime_requirements_key, stage_runtime_recipe,
-)
-from files import json_text, read_bytes
 from pub::incan_platform.error_text import io_result, store_result
+pub from engine_program_staging import selected_program
+from engine_program_staging import (
+    RecordProgramRequest,
+    SelectedProgramRecords,
+    read_completed_plan_report,
+    select_program_records,
+    stage_program_bodies,
+)
+
 
 pub model CheckOutcome:
     """One compiler check completion and the console frame containing its text or JSON report."""
@@ -222,40 +197,6 @@ def prepared_for(
     stops before compile-time code that no trust entry covers, and the stop names what lacks trust (RFC 117).
     """
     return prepare_native(described, toolchain, is_editor_view(view), provider_work)
-
-
-model RecordProgramRequest:
-    """The inputs already bound to this program before the records producer runs."""
-
-    store: Path
-    view: str
-    epoch: BuildEpoch
-    unit: UnitDescription
-    toolchain: Toolchain
-    compiled_key: Key
-    selector: Option[str]
-    console: str
-    epoch_reads: int
-    record_writer: str
-    listing_refusals: bool
-    report_lowering: bool
-
-
-model SelectedProgramRecords:
-    """The pinned inputs carried from selection into native execution and checked-record publication."""
-
-    origin: str
-    bodies: list[SelectedBodyRecord]
-    pages: list[SelectedBodyPage]
-    checker_page_count: int
-    ranked: Option[RankedBuildInputs]
-    covered: CoveredBodyOwners
-    plan_records: list[AdmittedPlanModule]
-    kept_plans: list[SelectedPlanModule]
-    plan_selection: Option[str]
-    retained_plans: RetainedPlanInputs
-    runtime_key: str
-    previous_link: Option[PreviousLinkMember]
 
 
 pub def obtain(
@@ -485,114 +426,6 @@ def obtain_record_program(
     )
 
 
-def select_program_records(
-    request: Borrowed[RecordProgramRequest], graph: Borrowed[Snapshot], projected: Borrowed[PreparedSourceInputs],
-    invalid: list[str], mut reached: BorrowedMut[EditReaders], carried: set[str], source_modules: Option[list[str]],
-    previous_view: Borrowed[Option[Snapshot]], shared_link: bool,
-    mut receipts: BorrowedMut[ReceiptProjectionCache], provider_shapes: Borrowed[ProviderCallShapeSelection],
-) -> Result[SelectedProgramRecords, str]:
-    """Select checked bodies, plans and native witnesses from the same view before starting the worker."""
-    let ready: Borrowed[UnitDescription] = request.unit
-    listing_refusals = request.listing_refusals
-    origin = source_origin(ready)
-    mut modules: Option[list[str]] = None
-    mut plan_reach: Option[PlanImportReach] = None
-    if let Some(reach) = source_modules:
-        modules = Some(reach)
-        plan_reach = Some(PlanImportReach.open(graph, origin, reach, plan_module_origins(ready, reach)))
-    # Each selection stage before the unit request is one span, so an edit's fixed selection cost is measured.
-    mut selecting = begin_work()
-    invalid_namespaces = reached_namespaces(reached.direct, CHECKER_PROFILE)
-    # Only an evaluation that reads a record this edit changed, or reads such an evaluation, can be stale; every other
-    # selected evaluation is valid by the graph it is selected from. Listing refusals validates every owner.
-    if reached.cutoff.active:
-        reached.cutoff.carried = carried
-    let cutoff: Borrowed[EditCutoff] = reached.cutoff
-    namespaces = select_namespace_inventory_except(
-        graph, CHECKER_PROFILE, origin, invalid_namespaces, receipts,
-        request.toolchain.namespace_references and request.toolchain.closure_anchors, cutoff, use_layouts=true, reachable_modules=modules,
-    )?
-    record_work(Operation.EngineSelect, "namespace-inventory", selecting)
-    selecting = begin_work()
-    # A checked owner travels once when its exact plan slot and its whole checked namespace are both admitted.
-    plan_reads = plan_reads_changed(reached.direct)
-    invalid_plans = sorted([owner for owner in plan_reads.keys()])
-    positioned = set([key.identity for key in projected.keys if key.family == "source-positioned" and key.origin == origin])
-    plan_modules = select_plan_modules(
-        graph,
-        origin,
-        invalid_namespaces,
-        invalid + invalid_plans,
-        namespaces.complete,
-        positioned,
-        cutoff,
-        reachable_modules=modules,
-        compact_authority=request.toolchain.supports_plan_module_selection_digest,
-    )?
-    covered = plan_modules.covered
-    record_work(Operation.EngineSelect, "plan-modules", selecting)
-    selecting = begin_work()
-    retained_bodies = select_body_inventory_except(
-        graph, CHECKER_PROFILE, origin, invalid + [owner for owner in covered.owners.keys()], mint_body_ir=true,
-        cutoff=cutoff, plan_reach=plan_reach,
-    )?
-    mut selected_bodies = encode_body_inventory(retained_bodies)?
-    selected_bodies.append(SelectedBodyPage(key=EXECUTABLE_GRAPH_INPUT, value=copy_frozen_bytes(EXECUTABLE_GRAPH_FORMAT)))
-    record_work(Operation.EngineSelect, "body-inventory", selecting)
-    mut previous_link: Option[PreviousLinkMember] = None
-    if shared_link:
-        if let Some(selected) = previous_view:
-            previous_link = previous_link_member(request.store, selected)?
-    mut checking: Option[RankedBuildInputs] = None
-    if not listing_refusals and len(invalid) > 0:
-        checking = Some(RankedBuildInputs(
-            graph=graph, projected=projected.transaction, origin=origin, invalid=invalid,
-            changes=projected.keys + [key for key in provider_shapes.uncaptured.values()], covered=covered, plan_reads=plan_reads,
-        ))
-    if graph.generation > 0:
-        selected_bodies.append(reopen_selection(graph, origin)?)
-    selected_bodies.extend(namespaces.pages)
-    checker_page_count = len(selected_bodies)
-    selecting = begin_work()
-    scalar_plans = select_plan_inventory_except(graph, origin, invalid_plans, plan_modules.outputs, cutoff=cutoff,
-        plan_reach=plan_reach)?
-    record_work(Operation.EngineSelect, "plan-inventory", selecting)
-    selected_bodies.extend(scalar_plans.pages)
-    selected_bodies.extend(plan_modules.pages)
-    mut expected_plan_selection: Option[str] = None
-    if let Some(authority) = plan_modules.authority:
-        expected_plan_selection = Some(authority.digest)
-        selected_bodies.append(authority)
-    runtime_key = runtime_requirements_key(origin, ready.source, ready.profile)
-    if not listing_refusals:
-        if let Some(requirements) = store_result(get(graph, runtime_key))?:
-            selected_bodies.append(SelectedBodyPage(key=RUNTIME_REQUIREMENTS, value=requirements))
-    return Ok(SelectedProgramRecords(
-        origin=origin, bodies=retained_bodies, pages=selected_bodies, checker_page_count=checker_page_count, ranked=checking,
-        covered=covered, plan_records=plan_modules.records, kept_plans=plan_modules.kept,
-        plan_selection=expected_plan_selection, retained_plans=scalar_plans.retained,
-        runtime_key=runtime_key, previous_link=previous_link,
-    ))
-
-
-def read_completed_plan_report(
-    produced: Borrowed[Made], plan_report: Path, report_lowering: bool,
-) -> Result[tuple[PlanRecordCounts, Option[CompletedPlanEvents]], str]:
-    """Read only this execution's report and retain events only for a successful native bake."""
-    # A bakery hit does not plan, even when it checked invalidated owners before returning the executable.
-    mut plan_counts = PlanRecordCounts()
-    mut completed_plan_events: Option[CompletedPlanEvents] = None
-    if produced.evaluations > 0:
-        reading_plan_sidecars = begin_work()
-        counts, events = plan_record_counts(
-            plan_report, produced.code == 0 and produced.native_bakes == 1, report_lowering=report_lowering,
-        )?
-        plan_counts = counts
-        completed_plan_events = events
-        record_work(Operation.EngineSidecarAuthentication, plan_report.0, reading_plan_sidecars)
-    return Ok((plan_counts, completed_plan_events))
-
-
 def settle_record_program(
     request: RecordProgramRequest, graph: Snapshot, projected: PreparedSourceInputs,
     mut captured_sources: Dict[str, SourceProjection], reached: EditReaders, unmarked: bool,
@@ -722,84 +555,6 @@ def settle_record_program(
             sealed=sealed,
         ),
     )
-
-
-def stage_program_bodies(
-    request: Borrowed[RecordProgramRequest], produced: Borrowed[Made], transaction: Transaction, graph: Borrowed[Snapshot],
-    projected: Borrowed[PreparedSourceInputs], mut captured_sources: Dict[str, SourceProjection], cutoff: EditCutoff,
-    selected: Borrowed[SelectedProgramRecords], body_output: Path, records: Path, plan_report: Path,
-    completed_plan_events: Option[CompletedPlanEvents], provider_shapes: ProviderCallShapeSelection,
-) -> Result[tuple[PreparedCompiledBodies, CheckerRecordCounts, int], str]:
-    """Stage this activation's checked products and any Plan products in the request transaction."""
-    let ready: Borrowed[UnitDescription] = request.unit
-    mut request_transaction = transaction
-    mut plan_output: Option[Path] = None
-    mut notes: Option[Path] = None
-    mut admissions: Option[PlanModuleAdmissions] = None
-    mut plan_module_reuses = 0
-    if produced.native_bakes == 1:
-        admission_report = records.joinpath("admissions")
-        accepted = admit_program_plans(produced, graph, selected, admission_report)?
-        plan_module_reuses = len(accepted.restored_modules(whole_only=true))
-        admissions = Some(accepted)
-        notes = Some(admission_report)
-        plan_output = Some(plan_report)
-        runtime_report = records.joinpath(RUNTIME_REQUIREMENTS_REPORT)
-        if runtime_report.is_file():
-            requirements = read_bytes(runtime_report)?
-            stage_runtime_recipe(request_transaction, graph, selected.runtime_key, requirements)?
-    # The compiler's report names the bodies it restored; a selected record it refused was checked afresh.
-    let checked: Borrowed[Option[Path]] = produced.checked_output
-    output = match checked:
-        Some(current) => Path(current.0)
-        None => body_output
-    reading_checker_sidecar = begin_work()
-    checker_counts = checker_record_counts(output)?
-    record_work(
-        Operation.EngineSidecarAuthentication,
-        checker_record_report_path(output).0,
-        reading_checker_sidecar,
-    )
-    bodies = prepare_compiled_bodies(
-        request_transaction,
-        ready,
-        output,
-        plan_output,
-        Some(graph),
-        selected.bodies,
-        checker_counts.restored,
-        selected.plan_records,
-        checker_counts.restored_body_ir,
-        selected.covered,
-        projected.keys,
-        projected.positioned,
-        notes,
-        selected.retained_plans,
-        cutoff,
-        request.record_writer,
-        captured_sources,
-        plan_admissions=admissions,
-        completed_plan_events=completed_plan_events,
-        report_roots=produced.native_bakes == 1 and request.report_lowering, provider_shapes=provider_shapes,
-        ranked_methods=produced.ranked_methods,
-    )?
-    return Ok((bodies, checker_counts, plan_module_reuses))
-
-
-def admit_program_plans(
-    produced: Borrowed[Made], graph: Borrowed[Snapshot], selected: Borrowed[SelectedProgramRecords],
-    admission_report: Path,
-) -> Result[PlanModuleAdmissions, str]:
-    """Bind the bake's Plan admissions to the authority offered to that dispatch."""
-    reading = begin_work()
-    dispatched = produced.plan_module_selection_digest
-    if dispatched is not None and dispatched != selected.plan_selection:
-        return Err("successful Plan dispatch differs from the selected module authority")
-    admissions = match dispatched:
-        Some(digest) => plan_module_admissions(admission_report, Some(graph), selected.plan_records, Some(digest))?
-        None => plan_module_admissions(admission_report, None, [], None)?
-    record_work(Operation.EngineSidecarAuthentication, admission_report.0, reading)
-    return Ok(admissions)
 
 
 pub def prepare_program(
@@ -1099,54 +854,6 @@ pub def read_program(store: Path, handle: str) -> Result[Option[NativeUnit], str
     """Read one finalized descriptor by handle; damaged schema and missing selected payloads refuse."""
     view = program_view(handle)?
     return selected_program(store_result(snapshot(store, view))?, handle)
-
-
-pub def selected_program(selected: Snapshot, handle: str) -> Result[Option[NativeUnit], str]:
-    """Read a descriptor from the exact immutable view whose generation the execution pin protects."""
-    if selected.view != program_view(handle)?:
-        return Err("native program handle belongs to another virtual view")
-    note_graph_demand("program-handle", selected, program_key(handle))
-    return stored_program(selected, program_key(handle))
-
-
-model PreviousLinkMember:
-    """One staged locator and the lease that protects its content name while the compiler uses it."""
-
-    page: SelectedBodyPage
-    payload: PreparedPayload
-
-
-def previous_link_member(store: Path, selected: Snapshot) -> Result[Option[PreviousLinkMember], str]:
-    """Find the authenticated regular-object member of the previous program selected in this exact view."""
-    if let Some(handle) = selected_program_handle(selected)?:
-        unit = match selected_program(selected, handle)?:
-            Some(found) => found
-            None => return Err("selected native descriptor is missing")
-        if let Some(fact) = unit_record(store, unit)?:
-            return regular_link_member(store, fact, Path(unit.binary).name() + ".native-objects.json")
-    return Ok(None)
-
-
-def regular_link_member(store: Path, fact: Fact, relative: str) -> Result[Option[PreviousLinkMember], str]:
-    """Stage one exact selected regular-object member by content name, preserving the existing missing-member path."""
-    members = [file for file in fact.files if file.path == relative]
-    if len(members) == 0:
-        return Ok(None)
-    if len(members) != 1 or members[0].program:
-        return Err("the previous native unit has an invalid regular-object member")
-    path = match fact_file(store, fact, relative):
-        Some(found) => found
-        None => return Err("the previous native unit has lost its regular-object member")
-    digest = members[0].digest
-    payload = store_result(pin_payload(store, digest))?
-    if not path.is_file():
-        return Ok(None)
-    locator = JsonValue.object({"path": JsonValue.string(path.0), "sha256": JsonValue.string(digest)})
-    encoded = json_text(locator)?.encode("utf-8")
-    if len(encoded) > 16_384:
-        return Err("the previous native link locator is too large")
-    page = SelectedBodyPage(key="native-link-predecessor.json", value=encoded)
-    return Ok(Some(PreviousLinkMember(page=page, payload=payload)))
 
 
 def require_captured_file(path: Path, recorded: FileMetadata) -> Result[None, str]:
