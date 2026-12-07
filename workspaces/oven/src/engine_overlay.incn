@@ -27,6 +27,7 @@ from json_fields import array_value, required_items
 pub const EDITOR_VIEW_PREFIX: str = "editor-"
 # The schema of the editor document a check report carries for its root module.
 pub const EDITOR_DOCUMENT_SCHEMA: str = "incan.editor-document/1"
+const MIRROR_FILE_LIMIT: int = 8192
 
 
 pub model OverlayDiagnostic:
@@ -103,6 +104,14 @@ pub model MirroredFile:
     pub destination: FileMetadata
 
 
+model MirrorWrite:
+    """One observation awaiting proof after the mirror wrote its destination."""
+
+    pub key: str
+    pub source: FileMetadata
+    pub destination: FileMetadata
+
+
 pub model OverlayMirror:
     """The open editor connection's metadata for one mirrored project. Source bytes stay in the overlay files."""
 
@@ -146,11 +155,14 @@ pub def mirror_into(
         while not names_current_directory(parent.0) and parent.0 not in virtual_directories:
             virtual_directories.add(parent.0)
             parent = parent.parent()
-    mut written = mirror_directory(state, program, overlay, "", buffers)?
+    mut pending: list[MirrorWrite] = []
+    mut written = mirror_directory(state, program, overlay, "", buffers, pending)?
     for path in buffers.keys():
         if write_if_changed(overlay.joinpath(path), buffers[path].encode("utf-8"))?:
             written += 1
     remove_absent(program, overlay, "", buffers, virtual_directories)?
+    if len(pending) > 0:
+        retain_writes(state, overlay, pending)?
     trace(f"overlay mirror read {state.read_files} disk sources, {state.read_bytes} source bytes, wrote {written} files")
     return Ok(written)
 
@@ -161,6 +173,7 @@ def mirror_directory(
     destination: Path,
     relative: str,
     buffers: Dict[str, str],
+    mut pending: list[MirrorWrite],
 ) -> Result[int, str]:
     """Mirror one directory, observing each source entry once and opening only files whose generations changed."""
     mut written = 0
@@ -175,14 +188,21 @@ def mirror_directory(
             continue
         if let Some(before) = file_metadata(entry)?:
             if before.is_directory():
-                written += mirror_directory(state, entry, destination.joinpath(name), path, buffers)?
+                written += mirror_directory(state, entry, destination.joinpath(name), path, buffers, pending)?
             elif before.is_file():
-                if mirror_file(state, entry, destination.joinpath(name), path, before)?:
+                if mirror_file(state, entry, destination.joinpath(name), path, before, pending)?:
                     written += 1
     return Ok(written)
 
 
-def mirror_file(mut state: OverlayMirror, source: Path, destination: Path, key: str, before: FileMetadata) -> Result[bool, str]:
+def mirror_file(
+    mut state: OverlayMirror,
+    source: Path,
+    destination: Path,
+    key: str,
+    before: FileMetadata,
+    mut pending: list[MirrorWrite],
+) -> Result[bool, str]:
     """Reuse a settled source only while both observed generations still agree with the verified copy."""
     if let Some(Some(previous)) = state.files.get(key):
         if previous.source == before and file_metadata(destination)? == Some(previous.destination):
@@ -194,11 +214,40 @@ def mirror_file(mut state: OverlayMirror, source: Path, destination: Path, key: 
     state.read_files += 1
     state.read_bytes += len(content)
     written = write_if_changed(destination, content)?
-    if settled and file_metadata(source)? == Some(before):
+    if settled and can_retain(state, key) and file_metadata(source)? == Some(before):
         if let Some(after) = file_metadata(destination)?:
-            if state.clock.proves(destination, after) and (key in state.files or len(state.files) < 8192):
+            if written:
+                if key in state.files or len(pending) < MIRROR_FILE_LIMIT:
+                    pending.append(MirrorWrite(key=key, source=before, destination=after))
+            elif state.clock.proves(destination, after):
                 state.files[key] = Some(MirroredFile(source=before, destination=after))
     return Ok(written)
+
+
+def retain_writes(mut state: OverlayMirror, overlay: Path, pending: list[MirrorWrite]) -> Result[None, str]:
+    """Settle a batch of written destinations together, with one wait for each destination filesystem."""
+    mut newest: Dict[str, tuple[int, int]] = {}
+    mut index = 0
+    for written in pending:
+        volume = written.destination.filesystem()
+        tick = max([written.destination.modified_ns, written.destination.changed_ns])
+        if volume not in newest or tick > newest[volume][1]:
+            newest[volume] = (index, tick)
+        index += 1
+    for selected, _tick in newest.values():
+        path = overlay.joinpath(pending[selected].key)
+        _ = state.clock.settle(path, pending[selected].destination)
+    for written in pending:
+        path = overlay.joinpath(written.key)
+        if can_retain(state, written.key) and state.clock.proves(path, written.destination):
+            if file_metadata(path)? == Some(written.destination):
+                state.files[written.key] = Some(MirroredFile(source=written.source, destination=written.destination))
+    return Ok(None)
+
+
+def can_retain(state: OverlayMirror, key: str) -> bool:
+    """Bound the session's metadata while allowing existing paths to be refreshed."""
+    return key in state.files or len(state.files) < MIRROR_FILE_LIMIT
 
 
 def remove_absent(
