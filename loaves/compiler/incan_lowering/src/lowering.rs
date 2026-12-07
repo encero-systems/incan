@@ -495,7 +495,7 @@ impl Finishing {
 }
 
 /// The entry position, refused before any table is indexed by it.
-fn checked_entry(modules: &[BodyIrModule], entry: i64) -> Result<usize, String> {
+pub(super) fn checked_entry(modules: &[BodyIrModule], entry: i64) -> Result<usize, String> {
     match usize::try_from(entry) {
         Ok(position) if position < modules.len() => Ok(position),
         _ => Err("invalid Body IR project entry".into()),
@@ -1229,8 +1229,8 @@ pub fn validate_plan_inputs(
     if sources.len() != modules.len() || files.len() != modules.len() {
         return Err("invalid Body IR project source provenance".into());
     }
-    validate_program_entry_selection(modules, entry, retained)?;
-    validate_conversion_placement(modules, entry)?;
+    validate_program_entry_selection(modules.iter(), &modules[entry], retained)?;
+    validate_conversion_placement(modules.iter(), entry)?;
     for module in modules {
         validate_project_module(module, modules, retained)?;
     }

@@ -833,17 +833,17 @@ pub(crate) fn frame_label(body: &Body) -> String {
 }
 
 /// Apply standalone entry naming against the current modules or their already validated retained bodies.
-pub fn validate_program_entry_selection(
-    modules: &[BodyIrModule],
-    entry: usize,
+pub fn validate_program_entry_selection<'a>(
+    modules: impl Iterator<Item = &'a BodyIrModule> + Clone,
+    entry: &BodyIrModule,
     retained: &BodyIrModule,
 ) -> Result<(), String> {
-    for identity in &modules[entry].program_entrypoints {
+    for identity in &entry.program_entrypoints {
         let Some(owner) = canonical_module_identity(identity) else {
             return Err("selected program entry has no canonical module".into());
         };
         let mut found = false;
-        if let Some(module) = modules.iter().find(|module| module.module_id.path() == owner) {
+        if let Some(module) = modules.clone().find(|module| module.module_id.path() == owner) {
             found = validate_selected_entry_body(module, identity)?;
         }
         if !found {
