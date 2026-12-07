@@ -17,6 +17,18 @@ pub(super) struct RuntimeDependencyContext {
     pub(super) layout_modules: Vec<BodyIrModule>,
 }
 
+impl RuntimeDependencyContext {
+    /// Retire the runtime resolver once lowering can issue no further demands. A library still uses its Loaf
+    /// declarations to prepare the install record; that reader does not need the full decoded Rust items.
+    pub(super) fn retire_runtime_resolver(&mut self, keep_for_install: bool) {
+        if keep_for_install {
+            self.loaves.release_resolved_rust_items();
+        } else {
+            drop(std::mem::take(&mut self.loaves));
+        }
+    }
+}
+
 // Completing a checked program's dependency context: selected defaults and native layouts, runtime requirements bound
 // to their generations, prepared layouts merged and dependency modules installed. Included by `checked_program.rs`.
 
