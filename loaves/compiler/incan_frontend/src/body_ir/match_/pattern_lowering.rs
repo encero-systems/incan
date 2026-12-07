@@ -225,14 +225,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         saved_bindings: &mut Vec<(String, Option<bir::LocalId>)>,
     ) -> Option<bir::Pattern> {
         let identity = self.type_info.resolved_identity(name.span)?.clone();
-        let incan_semantics_core::SymbolOrigin::RustCrate(path) = &identity.origin else {
-            return None;
-        };
-        let layout = self.type_info.rust.checked_enums.get(&path.join("::"))?;
-        let (_, types, names) = layout
-            .variants
-            .iter()
-            .find(|(variant, _, _)| *variant == identity.declaration_name)?;
+        let (types, names) = self.type_info.checked_rust_variant_payload(&identity)?;
         let mut fields = vec![bir::Pattern::Wildcard; types.len()];
         for (position, arg) in args.iter().enumerate() {
             let (slot, pattern) = match arg {

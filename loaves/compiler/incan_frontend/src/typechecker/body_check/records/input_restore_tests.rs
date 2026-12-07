@@ -5,6 +5,46 @@ use std::collections::BTreeMap;
 use super::super::{BodyLocal, Positions, fixture};
 use super::{InputFlow, Reader, restore};
 
+/// A checked pattern names a source-frame binding independently of the call-parameter records in the same graph.
+#[test]
+fn prospective_pattern_transfer_roundtrips_its_selected_binding() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"def read[T](_value: T) -> int:
+    return 1
+
+def observe[T](value: Option[Generator[int]], other: T, pair: tuple[int, int]) -> int:
+    left, right = pair
+    first = read(other)
+    if let Some(selected) = value:
+        if let Some(_) = value:
+            return first + left + right + read(other)
+    return left
+"#;
+    let (program, checker, owner) = fixture(source, "observe")?;
+    let view = checker.checked_body(owner).ok_or("missing prospective body")?;
+    let pending = view.local.protocols.pending_place_checks.get(&owner).ok_or_else(|| {
+        format!(
+            "missing source obligations: {:#?}, {:#?}",
+            view.warnings, view.diagnostics
+        )
+    })?;
+    let positions = Positions::for_local(&checker, &program, owner, &view.local)?;
+    let row = super::project_pending_place_checks(&positions, pending)?;
+    assert_eq!(row[3], "8");
+    let mut restored = BodyLocal {
+        owner,
+        ..BodyLocal::default()
+    };
+    restore(&positions, &mut restored, &row)?;
+    let replayed = restored
+        .protocols
+        .pending_place_checks
+        .get(&owner)
+        .ok_or("missing replayed pattern obligation")?;
+    assert_eq!(replayed.graph.pattern_reads, pending.graph.pattern_reads);
+    assert_eq!(super::project_pending_place_checks(&positions, replayed)?, row);
+    Ok(())
+}
+
 /// A pending ordinary-input check retains the checked tuple slots and read-only index across replay.
 #[test]
 fn prospective_input_graph_roundtrips_tuple_places() -> Result<(), Box<dyn std::error::Error>> {
