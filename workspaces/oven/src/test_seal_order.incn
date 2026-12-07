@@ -10,7 +10,8 @@ from engine_endpoint import connect_with
 from engine_messages import Message, Stop
 from engine_wire import zero_id
 from files import parse_json, write
-from scratch import scratch_directory
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from std.testing import fixture as test_fixture
 from json_fields import required_int
 from pub::incan_platform.error_text import io_result
 
@@ -163,3 +164,11 @@ def flushed_between(spans: list[Span], seal: Span, view: Span) -> bool:
         if flush.start >= seal.start and flush.end <= view.start:
             return true
     return false
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

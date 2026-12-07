@@ -14,7 +14,6 @@ from std.environ import get_or
 from std.fs import Path
 from pub::incan_platform.ipc import Connection, dial_live
 from files import discard_file
-from home import owners_dir
 from publication import publish
 from unit_freshness import fingerprint
 
@@ -71,20 +70,19 @@ pub model Endpoint:
         discard_file(Path(self.ready))
 
 
-pub def withdraw_worker_sockets() -> Result[int, str]:
+pub def withdraw_worker_sockets(directory: Path) -> Result[int, str]:
     """
-    Remove every socket of the home's compiler workers and count them; a worker retires once nothing reaches it.
+    Remove every compiler socket owned by this directory. A worker retires once nothing reaches it.
 
     1. Each worker's starter recorded where it listens, so a worker under another runtime directory is found as well.
     2. A worker started before such records listens under this environment's runtime directory.
     """
-    directory = owners_dir()?
     if not directory.is_dir():
         return Ok(0)
     prefix = Path(socket_prefix(directory.0)?)
     named = prefix.name()
     mut withdrawn = 0
-    # 1. A recorded socket goes only when its name carries this home's prefix, whatever directory it is in.
+    # 1. A recorded socket goes only when its name carries this owner's prefix, whatever directory it is in.
     for entry in directory.iterdir().map_err((error) => f"cannot {error.message()}")?:
         if not entry.name().startswith(WORKER_RECORD):
             continue

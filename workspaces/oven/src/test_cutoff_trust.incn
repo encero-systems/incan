@@ -11,8 +11,9 @@ from std.json import JsonValue
 from files import make_directory, write
 from json_fields import required_int
 from lowering_record_fixtures import command_proof
-from scratch import scratch_directory
-from test_engine_connections import linked_home, owner_stop
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from std.testing import fixture as test_fixture
+from engine_protocol_fixtures import linked_home, owner_stop
 
 
 pub def test_a_signature_one_project_changes_is_checked_again_for_another_project() -> Result[None, str]:
@@ -180,3 +181,11 @@ def finished(project: Path, child: Child) -> Result[Ran, str]:
 def binary() -> str:
     """The Oven these tests run: the engine under test, or the installed one."""
     return get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

@@ -15,7 +15,8 @@ from std.json import JsonValue
 from files import make_directory, write
 from local_admission import loaf_entries
 from lowering_record_fixtures import command_proof, proof_count, stop_example_engine
-from scratch import scratch_directory
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from std.testing import fixture as test_fixture
 from pub::incan_platform.error_text import io_result
 
 
@@ -452,3 +453,11 @@ def binary() -> str:
 def oven() -> str:
     """The `oven` command beside the engine under test."""
     return Path(binary()).parent().joinpath("oven").0
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

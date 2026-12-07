@@ -5,7 +5,8 @@ from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
 from files import make_directory, read, write
-from scratch import scratch_directory
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from std.testing import fixture as test_fixture
 from pub::incan_platform.error_text import io_result
 
 
@@ -182,3 +183,11 @@ def require_no_exchange(root: Path, project: Path) -> Result[None, str]:
             assert not path.name().startswith("scheduler-"), path.0
             assert not path.name().startswith("oven-rust-units-"), path.0
     return Ok(None)
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

@@ -11,7 +11,8 @@ from engine_wire import zero_id
 from files import json_text, parse_json, write
 from json_fields import required_flag, required_int, required_items, required_text
 from rust_target import decoded
-from scratch import scratch_directory
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from std.testing import fixture as test_fixture
 from error_text import json_result
 from pub::incan_platform.error_text import io_result
 
@@ -326,3 +327,11 @@ def stop_engine(binary: str, store: Path) -> Result[None, str]:
     _ = channel.receive().map_err((refusal) => refusal.detail)?
     _ = channel.transport.close()
     return Ok(None)
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

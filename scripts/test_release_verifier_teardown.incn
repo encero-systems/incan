@@ -12,6 +12,7 @@ from std.environ import get_or
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from check_support import io_result, make_directory, write
+from pub::incan_platform.resident_processes import remove_resident_scratch
 from release_residents import ReleaseResidents
 from release_verifier_teardown import finish_installed_verifier
 
@@ -72,14 +73,7 @@ def test_seed_build_residents_retire_before_the_next_phase() -> Result[None, str
     home = io_result(Path(get_or("INCAN_HOME", "")).resolve())?
     oven = home.joinpath("bin/incan")
     bakery = root.joinpath("seed bakery")
-    source = root.joinpath("main.incn")
-    write(source, "def main() -> None:\n    println(\"release source tool\")\n")?
-    mut build = Command.new(oven.0)
-    build.args(["build", source.0, "--profile", "release"])
-    build.env("INCAN_HOME", home.0).env("INCAN_BAKERY", bakery.0).env("OVEN_ENGINE_BINARY", oven.0)
-    report = build.output().map_err((error) => str(error))?
-    if not report.status.success():
-        return Err(RustString.from_utf8_lossy(report.stderr).into_owned())
+    build_with_residents(home, oven, bakery, root.joinpath("main.incn"))?
 
     before = seed_processes(home, bakery)?
     residents = ReleaseResidents(oven=oven, home=home, bakery=bakery.0)
@@ -91,6 +85,58 @@ def test_seed_build_residents_retire_before_the_next_phase() -> Result[None, str
     assert " --internal-engine-settlement " in listing, "the seed build started no settlement"
     assert " --resident " in listing, "the seed build started no compiler worker"
     assert len(after) == 0, f"seed-home residents survived retirement: {after}"
+    return Ok(None)
+
+
+def test_a_step_retires_its_private_bakery_before_removing_it() -> Result[None, str]:
+    """Keep the shared compiler home and Bakery live while the step retires its own engine and settlement."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = io_result(temporary.path().resolve())?
+    home = io_result(Path(get_or("INCAN_HOME", "")).resolve())?
+    oven = home.joinpath("bin/incan")
+    shared = root.joinpath("shared bakery")
+    private = root.joinpath("oven test scratch")
+    make_directory(private)?
+    _ = io_result(temporary.persist())?
+    checked = exercise_private_scratch(oven, home, shared, private)
+    residents = ReleaseResidents(oven=oven, home=home, bakery=shared.0)
+    outcome = residents.finish(checked)
+    remove_resident_scratch(oven, root)?
+    return outcome
+
+
+def exercise_private_scratch(oven: Path, home: Path, shared: Path, private: Path) -> Result[None, str]:
+    """Start product residents in both scopes and independently observe them around the deletion."""
+    store = private.joinpath("nested bakery")
+    build_with_residents(home, oven, shared, private.parent().joinpath("shared.incn"))?
+    build_with_residents(home, oven, store, private.joinpath("main.incn"))?
+    before = seed_processes(home, store)?
+    listing = "\n".join(before)
+    shared_before = seed_processes(home, shared)?
+    remove_resident_scratch(oven, private)?
+    assert not private.exists(), private.0
+    after = seed_processes(home, store)?
+    shared_after = seed_processes(home, shared)?
+    println(f"private and shared compiler residents:\n{listing}\nafter private scratch deletion:\n{"\n".join(after)}")
+    assert " --internal-engine " in listing, "the private build started no engine"
+    assert " --internal-engine-settlement " in listing, "the private build started no settlement"
+    assert " --resident " in listing, "the build started no compiler worker"
+    assert [row for row in after if store.0 in row] == [], f"private Bakery residents survived: {after}"
+    assert len(shared_before) >= 3
+    assert shared_after == shared_before, f"the step stopped shared residents: {shared_after}"
+    return Ok(None)
+
+
+def build_with_residents(home: Path, oven: Path, bakery: Path, source: Path) -> Result[None, str]:
+    """Compile a real release unit using the selected Bakery and the installed compiler home."""
+    write(source, "def main() -> None:\n    println(\"release source tool\")\n")?
+    mut build = Command.new(oven.0)
+    build.args(["build", source.0, "--profile", "release"])
+    build.env("INCAN_HOME", home.0).env("INCAN_BAKERY", bakery.0).env("OVEN_ENGINE_BINARY", oven.0)
+    report = build.output().map_err((error) => str(error))?
+    if not report.status.success():
+        return Err(RustString.from_utf8_lossy(report.stderr).into_owned())
+
     return Ok(None)
 
 

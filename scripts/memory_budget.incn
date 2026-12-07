@@ -12,7 +12,7 @@ contract runner, and the 6 GiB lowering budget (`LOWERING_RESERVATION_BYTES`) to
 """
 
 from rust::std::env import args
-from rust::std::fs import File, remove_dir_all
+from rust::std::fs import File
 from rust::std::process import Child, Command, Stdio, exit
 from rust::std::string import String as RustString
 from rust::std::thread import sleep
@@ -20,6 +20,7 @@ from rust::std::time import Duration, Instant, SystemTime, UNIX_EPOCH
 from std.fs import Path
 from std.json import JsonValue
 from pub::incan_platform.probes import ProcessResource, parse_process_table, process_table
+from pub::incan_platform.resident_processes import remove_resident_scratch
 from check_support import (
     io_result,
     json_result,
@@ -32,7 +33,6 @@ from check_support import (
 )
 from oven_tests import LOWERING_RESERVATION_BYTES
 from release_programs import bundle_programs
-from release_residents import ReleaseResidents
 
 pub const MIB: int = 1048576
 pub const DEFAULT_BUDGET_MIB: int = 2048
@@ -395,18 +395,13 @@ def measure_once(
     prefix = options.output.joinpath(f"memory-{planned.name}-{run}")
     outcome = sample_command(options, planned, run, source, bakery, prefix)
     # This measurement owns only its Bakery; the installed verifier's other gates still share its compiler home.
-    residents = ReleaseResidents(oven=Path(options.oven), home=run_root, bakery=bakery.0)
-    if let Err(message) = residents.retire():
+    if let Err(message) = remove_resident_scratch(Path(options.oven), run_root):
         match outcome:
             Err(reason) => return Err(reason + "\n" + message)
             Ok(_) => return Err(message)
-    cleanup = remove_dir_all(run_root.0).map_err((error) => f"cannot remove {run_root.0}: {error}")
     match outcome:
-        Err(message) =>
-            cleanup?
-            return Err(message)
+        Err(message) => return Err(message)
         Ok(result) =>
-            cleanup?
             if result.status != 0:
                 return Err(f"{planned.name} run {run} exited {result.status}; log: {prefix.0}.log")
             return Ok(result)

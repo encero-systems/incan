@@ -4,7 +4,8 @@ from std.environ import get_or
 from std.fs import Path
 from files import json_text, parse_json, read_bytes, write
 from lowering_record_fixtures import lowering_example_run, proof_count, stop_example_engine
-from scratch import scratch_directory
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from std.testing import fixture as test_fixture
 from json_fields import required_text
 from pub::incan_platform.error_text import io_result
 
@@ -76,3 +77,11 @@ def project_layout_witnesses(trace: Path, module: str) -> Result[int, str]:
             if key == module:
                 count += 1
     return Ok(count)
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

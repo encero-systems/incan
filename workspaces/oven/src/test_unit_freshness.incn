@@ -17,7 +17,8 @@ from observation import file_digest, file_metadata
 from rust_target import decoded
 from testing import tests_binary
 from standalone_rust import standalone_crates
-from scratch import scratch_directory
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from std.testing import fixture as test_fixture
 from shared_link import linkage_key
 from rust_freshness import compilation_observations, inputs_unchanged, library_key, relocate_dependencies
 from rust_build import linking
@@ -1052,3 +1053,11 @@ pub def test_a_concurrent_lock_refresh_is_no_rust_compile_input() -> Result[None
     write(source, "pub fn value() -> i32 { 2 }\n")?
     assert not inputs_unchanged(dependencies, observations, Some(setup.root), arguments)?
     return Ok(None)
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

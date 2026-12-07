@@ -10,7 +10,8 @@ from files import parse_json, read, write
 from observation import file_digest
 from engine_protocol_fixtures import json_text_is, stop_engine
 from lowering_record_fixtures import FINGERPRINT_NAME_COLUMN, FINGERPRINT_VALUE_COLUMN, command_proof, proof_count
-from scratch import scratch_directory
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from std.testing import fixture as test_fixture
 from error_text import json_result
 from json_fields import required_flag, required_text, string_value
 from pub::incan_platform.error_text import io_result
@@ -370,3 +371,11 @@ def issued_hash_counts(root: Path, trace: Path, seen: list[str], main: CallableO
     if len(found) != 1:
         return Err("the new program linker and its changed regular source operand were not uniquely observed")
     return Ok(found[0])
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

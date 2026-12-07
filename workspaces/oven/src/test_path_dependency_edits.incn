@@ -22,7 +22,8 @@ from lowering_record_fixtures import (
     report_fixture_build,
     stop_example_engine,
 )
-from scratch import scratch_directory
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from std.testing import fixture as test_fixture
 from rust_argument_borrow_return_fixture import (
     rechecked_application_owners, require_retained_dependency_reader, write_borrowing_provider,
 )
@@ -546,3 +547,11 @@ pub def test_editing_a_class_body_reaches_its_child_without_rechecking_its_calle
     assert proof_count(extended.report, "unit_evaluations")? >= 1
     assert proof_count(ordinary.report, "body_evaluations")? == 0, json_text(ordinary.report)?
     return Ok(None)
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

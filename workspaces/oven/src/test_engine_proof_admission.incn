@@ -6,7 +6,8 @@ from std.environ import get_or
 from std.fs import Path
 from engine_protocol_fixtures import stop_engine
 from files import make_directory, parse_json, read, write
-from scratch import scratch_directory
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from std.testing import fixture as test_fixture
 from json_fields import required_text
 from pub::incan_platform.error_text import io_result
 
@@ -85,3 +86,11 @@ def check_manifest_reads(trace: Path, store: Path) -> Result[None, str]:
             assert reads == 0, f"proof preparation reopened the authenticated manifest {reads} times"
             return Ok(None)
     return Err("both requests must be observed in the settlement process")
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

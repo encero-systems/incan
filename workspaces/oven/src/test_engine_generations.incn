@@ -10,7 +10,8 @@ from engine_endpoint import connect_with
 from engine_messages import Message, Stop
 from engine_state import Identity
 from engine_wire import zero_id
-from scratch import scratch_directory
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from std.testing import fixture as test_fixture
 from pub::incan_platform.error_text import io_result
 
 
@@ -48,3 +49,11 @@ def stop(store: Path, identity: Identity, binary: str) -> Result[None, str]:
         _ => return Err("the engine did not stop")
     _ = channel.transport.close()
     return Ok(None)
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

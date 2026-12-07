@@ -8,7 +8,8 @@ from std.json import JsonValue
 from pub::incan_platform.store import begin, commit, keys, put
 from files import make_directory, parse_json, read, read_bytes, write
 from lowering_record_fixtures import stop_example_engine
-from scratch import scratch_directory, wait_past_tick
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory, wait_past_tick
+from std.testing import fixture as test_fixture
 from store_path_conversion import snapshot
 from error_text import json_result
 from json_fields import required_text
@@ -180,3 +181,11 @@ def outcome_payload(key: str, store: Path) -> Result[bool, str]:
 def trace_text(row: JsonValue, key: str) -> Result[str, str]:
     """Read a required trace field as text without coercing bad evidence."""
     return required_text(row, key)
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

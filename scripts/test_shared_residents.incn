@@ -27,9 +27,13 @@ def test_a_resident_is_shared_through_the_store_or_home_it_names() -> Result[Non
     engine = "/homes/verify/bin/incan --internal-engine /stores/builder id profile service compiler 60"
     settlement = "/homes/verify/bin/incan --internal-engine-settlement /homes/verify/bakery producer records g"
     worker = "/homes/verify/bin/incan-rustc-driver --resident /run/c.sock g /run/c.ready /homes/verify/owners"
+    console = "/stores/builder/engine/console"
+    snapshot = f"/homes/verify/bin/incan-rustc-driver --resident /run/s.sock g /run/s.ready {console}"
+    snapshot_worker = f"{snapshot} {console}/snapshot-authorities/identity"
     assert shared_resident(engine, places)
     assert shared_resident(settlement, places)
     assert shared_resident(worker, places)
+    assert shared_resident(snapshot_worker, places)
     assert not shared_resident("/homes/verify/bin/incan --internal-engine /tmp/home/bakery id p s c 60", places)
     assert not shared_resident("/homes/verify/bin/incan --internal-engine /stores/builder-2 id p s c 60", places)
     assert not shared_resident("/homes/verify/bin/incan build /stores/builder/project", places)
@@ -93,7 +97,7 @@ def sharing(root: Path, store: Path, shared: bool) -> Result[list[Invocation], s
 def start_resident(root: Path, store: str) -> Result[None, str]:
     """As the starting invocation: start a resident of `store` in its own group, as an engine starts, then linger."""
     mut command = Command.new("/bin/sh")
-    command.args(["-c", "sleep 30; :", "--internal-engine", store])
+    command.args(["-c", "sleep 30; :", "--internal-engine", store, "id", "profile", "service", "compiler", "60"])
     command.stdin(Stdio.null()).stdout(Stdio.null()).stderr(Stdio.null()).process_group(0)
     child = command.spawn().map_err((error) => str(error))?
     write(root, "resident.pid", str(child.id()))?

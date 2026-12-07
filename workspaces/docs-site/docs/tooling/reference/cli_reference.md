@@ -344,7 +344,7 @@ Formats one or more files or directory trees, or the current directory without `
 
 ## `oven owner stop`
 
-Stops the resident processes of the selected Incan home: every engine serving its bakery, whatever toolchain generation started it, and its compiler workers. An engine first finishes the request it is serving. The command returns once every engine has exited, and exits `1` when an engine still runs after 600 seconds. The command withdraws each compiler worker's socket; a worker that nothing can reach retires after the requests it already holds. The command prints `stopped N engine(s) and M compiler worker(s)`. An engine also retires on its own once it has served nothing for 600 seconds.
+Stops every engine serving the selected Bakery, whatever toolchain generation started it. `INCAN_BAKERY` selects the Bakery for this invocation when set. An engine finishes the request it is serving before it exits. The command waits for the engines to exit and exits `1` when an engine still runs after 600 seconds. It withdraws the sockets of the compiler workers owned by the selected Bakery and by the Incan home. Those workers finish the requests they already hold and retire. On success the command prints `stopped N engine(s) and M compiler worker(s)`. An engine also retires on its own once it has served nothing for 600 seconds.
 
 ## Engine resources
 

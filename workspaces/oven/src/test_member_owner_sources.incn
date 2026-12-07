@@ -7,7 +7,8 @@ from std.fs import Path
 from compiler_source_projection import compiled_owner_source, project_source, signature_record
 from files import make_directory, write
 from lowering_record_fixtures import stop_example_engine
-from scratch import scratch_directory
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from std.testing import fixture as test_fixture
 
 
 const SHAPES: str = """pub model Square:
@@ -132,3 +133,11 @@ def run_reader(binary: str, app: Path, store: Path, entry: str) -> Result[str, s
     if not outcome.status.success():
         return Err(from_utf8(outcome.stderr).map_err((error) => str(error))?)
     return from_utf8(outcome.stdout).map_err((error) => str(error))
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

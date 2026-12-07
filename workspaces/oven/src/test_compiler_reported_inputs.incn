@@ -10,7 +10,8 @@ from std.hash import sha256
 from std.json import JsonValue
 from files import make_directory, read, write
 from lowering_record_fixtures import command_proof, proof_count, stop_example_engine
-from scratch import scratch_directory, wait_past_tick, wait_past_ticks
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory, wait_past_tick, wait_past_ticks
+from std.testing import fixture as test_fixture
 
 
 const OBSERVED_MARKER: str = "run22-observed-4d7f0a2e8b3c5a1d"
@@ -407,3 +408,11 @@ def require_replay(report: JsonValue, stage: str) -> Result[None, str]:
     for counter in ["source_reads", "source_hashes", "unit_evaluations", "native_bakes"]:
         assert proof_count(report, counter)? == 0, f"{stage}: {counter}"
     return Ok(None)
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

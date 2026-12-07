@@ -987,13 +987,13 @@ pub def stop_child_process_tree(
     child: Rc[RefCell[Child]],
     observed: ReleaseTermination,
     name: str,
-    spared: list[int] = [],
+    spared: Result[list[int], str] = Ok([]),
 ) -> Result[None, str]:
-    """Stop and reap one child plus every descendant captured while it ran or still visible, except `spared` pids."""
+    """Reap the child and stop confirmed descendants outside `spared`. An unknown exclusion leaves descendants alone."""
     root = int(child.borrow().id())
-    merged = merge_release_terminations(observed, observe_release_processes(root))
-    kept = [member for member in merged.members if member.pid not in spared]
-    termination = ReleaseTermination(root=root, members=kept, census_error=merged.census_error)
+    termination = match spared:
+        Ok(protected) => unprotected_termination(observed, root, protected)
+        Err(message) => ReleaseTermination(root=root, members=[], census_error=Some(message))
     signal_release_termination(termination)
     reap_error = match child.borrow_mut().wait():
         Ok(_) => None
@@ -1001,6 +1001,13 @@ pub def stop_child_process_tree(
 
     require_release_termination(termination, reap_error)?
     return Ok(None)
+
+
+def unprotected_termination(observed: ReleaseTermination, root: int, spared: list[int]) -> ReleaseTermination:
+    """Merge in the current process tree and exclude known protected processes and their descendants."""
+    merged = merge_release_terminations(observed, observe_release_processes(root))
+    kept = [member for member in merged.members if member.pid not in spared]
+    return ReleaseTermination(root=root, members=kept, census_error=merged.census_error)
 
 
 def signal_release_process(target: ReleaseSignal, signal: str) -> None:

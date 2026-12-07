@@ -11,7 +11,8 @@ from native_driver_facts import retain_binary_pair
 from intake import ManifestReader
 from invocation_identity import invocation_facts
 from observation import file_digest, load_ledger
-from scratch import scratch_directory, wait_past_ticks
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory, wait_past_ticks
+from std.testing import fixture as test_fixture
 from rust_bakery import rust_unit_name
 from rust_freshness import dependency_inputs, reconciled_rust_key
 from rust_units import (
@@ -1029,3 +1030,11 @@ def standard_build(project: Path, stdlib: Path) -> Result[Output, str]:
     command.arg("build").arg(project.0).arg("--profile").arg("release").current_dir(project.0)
     command.env("INCAN_STDLIB", stdlib.0).env("OVEN_TRACE", "-").env_remove("INCAN_ENGINE_TRACE").stdin(Stdio.null())
     return command.output().map_err((error) => f"cannot run {binary}: {error}")
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

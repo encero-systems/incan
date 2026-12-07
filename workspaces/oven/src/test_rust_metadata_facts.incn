@@ -9,9 +9,9 @@ from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
 from files import make_directory, read, write
-from lowering_record_fixtures import lowering_example_run, proof_count, stop_example_engine
-from scratch import scratch_directory
-from test_whole_unit_records import metadata_native_starts
+from lowering_record_fixtures import lowering_example_run, metadata_native_starts, proof_count, stop_example_engine
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from std.testing import fixture as test_fixture
 from pub::incan_platform.error_text import io_result
 
 
@@ -374,3 +374,11 @@ def build(app: Path, store: Path) -> Result[None, str]:
 def binary() -> str:
     """The Oven these tests run: the engine under test, or the installed one."""
     return get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()
