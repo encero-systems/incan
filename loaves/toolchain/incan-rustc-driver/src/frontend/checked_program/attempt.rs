@@ -43,6 +43,7 @@ pub(super) fn checked_attempt(
     let library = unit.kind == UnitKind::Library;
     let package_identity = unit.package.as_str();
     let observes_graph = request.graph_body_output.is_some();
+    let collects_codegraph = library && request.collect_codegraph;
     let AnalyzedAttempt {
         session,
         modules,
@@ -50,7 +51,9 @@ pub(super) fn checked_attempt(
         mut observers,
         mut analysis,
         entry,
-    } = analyzed_attempt(request, graph_body_records, library && request.collect_codegraph)?;
+    } = analyzed_attempt(request, graph_body_records, collects_codegraph)?;
+    // The checked facts own the Rust information they use. Subsequent dependency discovery reads Loaf declarations.
+    session.loaves().release_resolved_rust_items();
     let body_ir_inputs_invocation = tracing::trace_span!(
         target: "incan::invocation",
         "incan_rustc_driver::prepare_body_ir_inputs"
@@ -94,7 +97,12 @@ pub(super) fn checked_attempt(
             library.then_some(package_identity),
         )
         .map_err(|failure| request.receipt.diagnostic(failure))?;
+    drop(inheritance);
     drop(body_ir_inputs_invocation);
+    if observes_graph {
+        // Return freed checker workspace before allocating the authored Body IR.
+        incan_platform::release_free_heap();
+    }
 
     let mut program = ProgramBodies::reaching(resolved, unit, entry);
     let restored = restored_modules(unit, &modules, &analysis);
@@ -113,6 +121,10 @@ pub(super) fn checked_attempt(
         &mut requested,
         &checked_local,
     )?;
+    if observes_graph && !collects_codegraph {
+        analysis.release_source_check_facts();
+        incan_platform::release_free_heap();
+    }
     let string_conversion_contract = incan_frontend::body_ir::compilation_string_conversion_contract(
         modules.iter().map(|module| &module.ast),
         session.loaves(),
@@ -139,23 +151,26 @@ pub(super) fn checked_attempt(
         SettledReads::Settled(reads, inputs) => (reads, inputs),
     };
     let body_evaluations = observers.body_evaluations;
-    let (cacheable_bodies, member_owners) = observers.publish(
+    let (graph_body_output, cacheable_bodies, member_owners) = observers.prepare_publication(
         &modules,
         &mut program.bodies[own..],
         &analysis,
         &reads_by_module,
         settled_inputs.as_ref(),
-        graph_body_records,
     )?;
+    drop(reads_by_module);
+    drop(settled_inputs);
+    // The compatibility codegraph can still inspect the analysis. Ordinary graph rows own all their inputs.
+    let codegraph_analysis = collects_codegraph.then_some(analysis);
+    graph_body_output.publish(graph_body_records)?;
     let (graph, retained_namespaces) = program.checked_retention(
         unit,
         &session,
         &modules,
-        &analysis,
+        codegraph_analysis,
         &restored,
         &rebound,
         graph_body_records,
-        library && request.collect_codegraph,
         request.resident && unit.kind == UnitKind::Program && !request.inspection,
     )?;
     program.sources.extend(modules.into_iter().map(|module| module.source));
@@ -477,18 +492,18 @@ impl AttemptObservers {
         Ok(analysis)
     }
 
-    /// Witness the lowering inputs, attach the settled Body IR to the graph output and publish it; return the
-    /// witnesses and the generic members the output selected.
-    fn publish(
+    /// Witness the lowering inputs and attach the settled Body IR. The resulting graph rows can be published after
+    /// the analysis is released.
+    fn prepare_publication(
         self,
         modules: &[incan_frontend::ParsedModule],
         own_bodies: &mut [BodyIrModule],
         analysis: &CompilationAnalysis,
         reads_by_module: &BTreeMap<String, Vec<incan_frontend::body_ir::SettledCallRead>>,
         settled_inputs: Option<&incan_frontend::body_ir::SettledCallInputs>,
-        graph_body_records: &incan_frontend::checker_records::GraphBodyRecords,
     ) -> Result<
         (
+            graph_body_output::GraphBodyOutput,
             Vec<(incan_semantics_core::CompilerNodeId, String)>,
             BTreeMap<CanonicalSymbolId, String>,
         ),
@@ -499,8 +514,7 @@ impl AttemptObservers {
         graph_body_output.attach_body_ir(modules, own_bodies, &cacheable_bodies, reads_by_module, settled_inputs)?;
         let member_owners =
             graph_body_output.selected_generic_members(modules, own_bodies, analysis, &cacheable_bodies)?;
-        graph_body_output.publish(graph_body_records)?;
-        Ok((cacheable_bodies, member_owners))
+        Ok((graph_body_output, cacheable_bodies, member_owners))
     }
 }
 
@@ -612,20 +626,19 @@ impl ProgramBodies {
         unit: &UnitDescription,
         session: &CompilationSession,
         modules: &[incan_frontend::ParsedModule],
-        analysis: &CompilationAnalysis,
+        codegraph_analysis: Option<CompilationAnalysis>,
         restored: &BTreeSet<String>,
         rebound: &BTreeSet<PathBuf>,
         graph_body_records: &incan_frontend::checker_records::GraphBodyRecords,
-        collect_codegraph: bool,
         retain_namespaces: bool,
     ) -> Result<(Option<Vec<u8>>, Vec<RetainedNamespaceBody>), String> {
         let own = self.loaf_modules;
-        let graph = if collect_codegraph {
+        let graph = if let Some(analysis) = codegraph_analysis {
             Some(checked_codegraph(
                 unit,
                 session,
                 modules,
-                analysis,
+                &analysis,
                 &mut self.bodies[own..],
             )?)
         } else {

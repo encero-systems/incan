@@ -1,8 +1,8 @@
 //! Graph body output and provenance fixture controls.
 
-use super::{GraphBodyOutput, canonical_lowering_inputs, fallback_identity};
+use super::{GraphBodyOutput, canonical_lowering_inputs, fallback_identity, publish_rows};
 
-/// Explicit sidecar roots resolve aliases and refuse missing roots; an inactive collector needs neither.
+/// Explicit sidecar roots resolve aliases and refuse missing roots. Failed publication removes its incomplete staging.
 #[test]
 fn sidecar_root_resolves_aliases_and_refuses_missing_roots() -> Result<(), Box<dyn std::error::Error>> {
     let root = std::env::temp_dir().join(format!("incan-graph-root-{}", std::process::id()));
@@ -24,6 +24,15 @@ fn sidecar_root_resolves_aliases_and_refuses_missing_roots() -> Result<(), Box<d
     };
     assert!(refused.contains("cannot resolve graph body project root"));
     assert!(GraphBodyOutput::prepare(None, missing, false).is_ok());
+    let rows = root.join("rows");
+    let failed = publish_rows(&rows, None, None, Default::default(), |staging| {
+        std::fs::write(staging.join("00000000.crumb"), b"first row").map_err(|error| error.to_string())?;
+        Err("second row refused".into())
+    });
+    assert_eq!(failed, Err("second row refused".into()));
+    assert!(!rows.exists());
+    let entries = std::fs::read_dir(&root)?.collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(entries.len(), 2, "an incomplete sidecar staging directory was kept");
     std::fs::remove_dir_all(root)?;
     Ok(())
 }

@@ -676,6 +676,8 @@ impl GraphBodyOutput {
         if let Some(error) = self.error.take() {
             return Err(error);
         }
+
+        // ---- Canonical order and companion reports ----
         self.values
             .sort_by(|left, right| (&left.module, &left.identity).cmp(&(&right.module, &right.identity)));
         self.fallbacks.sort_by(|left, right| {
@@ -683,50 +685,8 @@ impl GraphBodyOutput {
         });
         self.namespaces.sort_by(|left, right| left.module.cmp(&right.module));
         let report = self.checker_report(selected)?;
+        let body_count = self.values.len();
         let body_ir_bytes: usize = self.values.iter().map(|value| value.body_ir.len()).sum();
-        let values: Vec<internal_models::CompiledBodyValue> = self
-            .values
-            .into_iter()
-            .map(|value| internal_models::CompiledBodyValue {
-                module: value.module,
-                name: value.name,
-                identity: value.identity,
-                declaration: value.declaration,
-                local: value.local,
-                r#final: value.final_value,
-                body_ir: value.body_ir,
-                dependency_reads: value.dependency_reads,
-                scope_names: value.scope_names,
-            })
-            .collect();
-        let fallbacks: Vec<internal_models::CompiledBodyFallback> = self
-            .fallbacks
-            .into_iter()
-            .map(|fallback| internal_models::CompiledBodyFallback {
-                module: fallback.module,
-                name: fallback.name,
-                identity: fallback.identity,
-                reason: fallback.reason,
-                dependency_reads: fallback.dependency_reads,
-            })
-            .collect();
-        let framed = self.published_namespaces;
-        let namespaces = self
-            .namespaces
-            .into_iter()
-            .map(|value| value.encode(framed, selected))
-            .collect::<Result<Vec<_>, _>>()?;
-        let body_count = values.len();
-        let outputs = internal_models::CompiledBodyOutputs {
-            namespaces,
-            values,
-            fallbacks,
-        };
-        let rows = internal_models::encode_compiled_body_rows(&outputs).map_err(|error| {
-            format!(
-                "compiled graph output refused: {error:?} ({body_count} owner rows, {body_ir_bytes} raw Body IR bytes)"
-            )
-        })?;
         let import_order = self
             .import_closures
             .map(|closures| {
@@ -745,7 +705,51 @@ impl GraphBodyOutput {
                 internal_models::encode_method_lookups(&rows)
             })
             .transpose()?;
-        publish_rows(&path, rows, import_order, methods, self.scope_values)?;
+
+        // ---- One encoded row at a time ----
+        publish_rows(&path, import_order, methods, self.scope_values, |directory| {
+            let mut codec = internal_models_native::compiled_body_rows::CompiledBodyRowEncoder::default();
+            let mut index = 0;
+            let mut write = |row: Result<Vec<u8>, internal_models_native::CodecFault>| {
+                let row = row.map_err(|error| {
+                    format!(
+                        "compiled graph output refused: {error:?} ({body_count} owner rows, {body_ir_bytes} raw Body IR bytes)"
+                    )
+                })?;
+                let page = directory.join(format!("{index:08}.crumb"));
+                std::fs::write(&page, row)
+                    .map_err(|error| format!("cannot write compiled graph output {}: {error}", page.display()))?;
+                index += 1;
+                Ok::<_, String>(())
+            };
+            for namespace in self.namespaces {
+                let namespace = namespace.encode(self.published_namespaces, selected)?;
+                write(codec.namespace(std::borrow::Cow::Owned(namespace)))?;
+            }
+            for value in self.values {
+                write(codec.value(std::borrow::Cow::Owned(internal_models::CompiledBodyValue {
+                    module: value.module,
+                    name: value.name,
+                    identity: value.identity,
+                    declaration: value.declaration,
+                    local: value.local,
+                    r#final: value.final_value,
+                    body_ir: value.body_ir,
+                    dependency_reads: value.dependency_reads,
+                    scope_names: value.scope_names,
+                })))?;
+            }
+            for fallback in self.fallbacks {
+                write(codec.fallback(&internal_models::CompiledBodyFallback {
+                    module: fallback.module,
+                    name: fallback.name,
+                    identity: fallback.identity,
+                    reason: fallback.reason,
+                    dependency_reads: fallback.dependency_reads,
+                }))?;
+            }
+            Ok(())
+        })?;
         publish(&checker_report_path(&path), vec![report])
     }
 }
@@ -1001,20 +1005,22 @@ fn publish(path: &Path, frames: Vec<Vec<u8>>) -> Result<(), String> {
         .map_err(|error| format!("cannot publish compiled graph output {}: {error}", path.display()))
 }
 
-/// Replace one compiler sidecar with a directory holding one independently bounded Crumb row per file.
+/// Write an independently bounded row per file and expose the directory only after every row succeeds.
 fn publish_rows(
     path: &Path,
-    rows: Vec<Vec<u8>>,
     import_order: Option<Vec<u8>>,
     methods: Option<Vec<u8>>,
     scopes: BTreeMap<String, Vec<u8>>,
+    write_rows: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
     let parent = path.parent().ok_or("compiled graph output has no parent directory")?;
     std::fs::create_dir_all(parent)
         .map_err(|error| format!("cannot create compiled graph output {}: {error}", parent.display()))?;
-    let temporary = path.with_extension(format!("pending-{}", std::process::id()));
-    std::fs::create_dir(&temporary)
-        .map_err(|error| format!("cannot create compiled graph output {}: {error}", temporary.display()))?;
+    let staging = tempfile::Builder::new()
+        .prefix("compiled-output-")
+        .tempdir_in(parent)
+        .map_err(|error| format!("cannot create compiled graph output {}: {error}", path.display()))?;
+    let temporary = staging.path();
     if let Some(bytes) = import_order {
         let page = temporary.join("import-closures.crumb");
         std::fs::write(&page, bytes)
@@ -1032,12 +1038,8 @@ fn publish_rows(
             std::fs::write(&page, value).map_err(|error| format!("cannot write {}: {error}", page.display()))?;
         }
     }
-    for (index, row) in rows.into_iter().enumerate() {
-        let page = temporary.join(format!("{index:08}.crumb"));
-        std::fs::write(&page, row)
-            .map_err(|error| format!("cannot write compiled graph output {}: {error}", page.display()))?;
-    }
-    std::fs::rename(&temporary, path)
+    write_rows(temporary)?;
+    std::fs::rename(temporary, path)
         .map_err(|error| format!("cannot publish compiled graph output {}: {error}", path.display()))
 }
 

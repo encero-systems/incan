@@ -67,6 +67,14 @@ impl CompilationAnalysis {
         &self.semantic_snapshots_by_path
     }
 
+    /// Release source facts after Body IR construction and dependency diagnostics have consumed them.
+    /// Namespace admission and its lowering witnesses remain available to graph publication.
+    pub fn release_source_check_facts(&mut self) {
+        self.source_receivers = Vec::new();
+        self.type_info_by_path.clear();
+        self.type_info_by_module_path.clear();
+    }
+
     /// Return a whole-module Body IR record admitted with this source namespace.
     pub fn namespace_body_for_path(&self, path: &Path) -> Option<&incan_semantics_core::body_ir::BodyIrModule> {
         self.namespace_body_by_path.get(path).map(Arc::as_ref)
