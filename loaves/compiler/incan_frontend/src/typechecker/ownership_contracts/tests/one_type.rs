@@ -309,7 +309,7 @@ fn assert_lookalike_joinpaths_are_refused(
             route,
             &checker,
             "owned_child",
-            "call result needs retained dependency facts",
+            "temporary argument needs retained dependency facts",
         )?;
     }
 
@@ -325,7 +325,7 @@ fn assert_lookalike_joinpaths_are_refused(
             route,
             &checker,
             "owned_child",
-            "call result needs retained dependency facts",
+            "temporary argument needs retained dependency facts",
         )?;
     }
 
@@ -341,7 +341,7 @@ fn assert_lookalike_joinpaths_are_refused(
             route,
             &checker,
             "owned_child",
-            "call result needs retained dependency facts",
+            "temporary argument needs retained dependency facts",
         )?;
     }
     Ok(())

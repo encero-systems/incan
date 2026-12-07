@@ -15,6 +15,7 @@ use incan_lang::lang::types::ownership;
 use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess, SemanticSourceTargetKind, SymbolOrigin};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+mod prospective_receiver;
 mod result_headers;
 
 struct Signature<'a> {
@@ -144,29 +145,6 @@ impl TypeChecker {
         if let Some(call) = call {
             self.type_info.protocols.explicit_input_calls.insert(span, call);
         }
-    }
-
-    /// Retain a selected generated or builtin zero-argument member's receiver for prospective graph analysis.
-    pub(in crate::typechecker) fn record_prospective_receiver_input_call(&mut self, span: Span, access: Receiver) {
-        let Some(owner) = self.current_body_identity().cloned() else {
-            return;
-        };
-        let Some(callee) = self.type_info.resolved_identity(span).cloned() else {
-            return;
-        };
-        self.type_info.protocols.explicit_input_calls.insert(
-            span,
-            super::InputCall {
-                site: span,
-                kind: super::InputCallKind::Ordinary,
-                prospective_only: true,
-                owner: Some(owner),
-                callee,
-                parameters: Vec::new(),
-                receiver: Some(access),
-                generic_result_source: None,
-            },
-        );
     }
 
     /// Retain a successful call through a callable parameter or an explicitly typed held value. Ordinary local

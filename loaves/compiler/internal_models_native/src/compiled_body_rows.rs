@@ -468,7 +468,13 @@ fn encode_compiled_body_fallback(fallback: &CompiledBodyFallback) -> Result<Vec<
         return encoded_row(&fallback_description(false), record(FALLBACK_SELECTOR, fields));
     }
     require_row_room(fallback.module.len() + fallback.name.len() + dependency_read_bytes(&fallback.dependency_reads))?;
-    fields.insert(0, required_value(b"deps__", Value::List(flattened_dependency_reads(&fallback.dependency_reads)?)));
+    fields.insert(
+        0,
+        required_value(
+            b"deps__",
+            Value::List(flattened_dependency_reads(&fallback.dependency_reads)?),
+        ),
+    );
     encoded_row(&fallback_description(true), record(READING_FALLBACK_SELECTOR, fields))
 }
 

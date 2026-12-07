@@ -231,7 +231,10 @@ fn a_rust_value_is_refused_an_index_rust_declares_no_implementation_for() -> Res
 #[test]
 fn a_generic_index_is_typed_through_the_index_s_own_implementation() -> Result<(), Box<dyn std::error::Error>> {
     let errors = native_check(&native_program("rows()[0]"))?;
-    assert!(errors.is_empty(), "`rows()[0]` is typed through `usize`'s `Pick<[T]>`: {errors:?}");
+    assert!(
+        errors.is_empty(),
+        "`rows()[0]` is typed through `usize`'s `Pick<[T]>`: {errors:?}"
+    );
     Ok(())
 }
 
@@ -247,18 +250,29 @@ fn a_rust_index_or_slice_the_facts_give_no_output_for_is_refused() -> Result<(),
         let errors = native_check(&source)?;
         assert_eq!(errors.len(), 1, "one refusal of `{expression}`: {errors:?}");
         let start = source.find(expression).ok_or("the source has no such expression")?;
-        assert_eq!((errors[0].span.start, errors[0].span.end), (start, start + expression.len()));
-        assert!(errors[0].message.contains(message), "`{expression}`: {}", errors[0].message);
+        assert_eq!(
+            (errors[0].span.start, errors[0].span.end),
+            (start, start + expression.len())
+        );
+        assert!(
+            errors[0].message.contains(message),
+            "`{expression}`: {}",
+            errors[0].message
+        );
     }
     Ok(())
 }
 
 /// Both a default integer literal and an explicit `usize` select the existing native index implementation.
 #[test]
-fn an_int_index_meets_a_declared_integer_index_as_a_rust_method_argument_does() -> Result<(), Box<dyn std::error::Error>> {
+fn an_int_index_meets_a_declared_integer_index_as_a_rust_method_argument_does() -> Result<(), Box<dyn std::error::Error>>
+{
     for expression in ["table()[0]", "table()[0usize]"] {
         let errors = native_check(&native_program(expression))?;
-        assert!(errors.is_empty(), "`{expression}` is typed by the declared `Output`: {errors:?}");
+        assert!(
+            errors.is_empty(),
+            "`{expression}` is typed by the declared `Output`: {errors:?}"
+        );
     }
     Ok(())
 }
