@@ -141,6 +141,7 @@ mod ranges;
 #[cfg(test)]
 mod record_codec_parity;
 mod record_plan_outputs;
+pub use record_plan_outputs::publish_whole_plan_record;
 mod record_positions;
 mod redo_counts;
 mod reflection;
