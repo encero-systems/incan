@@ -119,7 +119,7 @@ pub(super) fn project_receivers(
 }
 
 /// A getter or instance method is in the physical declaration of the owner whose receiver its frame takes.
-fn declares_receiver(owner: &CanonicalSymbolId, body: &Body) -> bool {
+pub(super) fn declares_receiver(owner: &CanonicalSymbolId, body: &Body) -> bool {
     body.locals
         .first()
         .is_some_and(|local| matches!(local.origin, LocalOrigin::Receiver { .. }))

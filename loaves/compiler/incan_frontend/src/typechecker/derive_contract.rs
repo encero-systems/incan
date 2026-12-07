@@ -15,14 +15,15 @@
 //!
 //! A type that defines a dunder is also refused when it derives what provides the same behavior (#1872): `__str__`
 //! with `Display`, `__eq__` or `__ne__` with `Eq` or `PartialEq`, and an ordering dunder with `Ord` or `PartialOrd`,
-//! each also through a derive that implies it or through `@rust.derive(...)`, and a `__str__` inherited from a class or
-//! supplied by an adopted trait with `Display`. The generated program would implement the trait twice, or give the
-//! dunder's operator a different meaning from the derived ones.
+//! each also through a derive that implies it or through `@rust.derive(...)`. A comparison dunder inherited from a
+//! class conflicts in the same way. An inherited `__str__` or one supplied by an adopted trait also conflicts with
+//! `Display`. The generated program would implement the trait twice, or give the dunder's operator a different
+//! meaning from the derived ones.
 //!
 //! The automatic `Clone` and `Debug` of a model, class or enum are refused separately (`INCAN-T0113`), and a member
 //! type the relation cannot decide is never refused.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::TypeChecker;
 use super::collect::decorators::{decorators_named, positional_derive_names};
@@ -30,7 +31,7 @@ use super::derive_requirements::DeriveSupport;
 use crate::ast::{Decorator, MethodDecl, Receiver, Span, Spanned};
 use crate::diagnostics::CompileError;
 use crate::diagnostics::errors::{self, DerivedMember};
-use crate::symbols::{MethodInfo, ResolvedType, TypeInfo};
+use crate::symbols::{ClassInfo, MethodInfo, ResolvedType, TypeInfo};
 use incan_lang::lang::decorators::DecoratorId;
 use incan_lang::lang::derives::{self, DeriveId};
 use incan_lang::lang::keywords::{self, KeywordId};
@@ -141,7 +142,7 @@ impl TypeChecker {
         }
         self.refuse_partial_order_without_equality(kind, name, &written, &type_params);
         self.refuse_mismatched_dunder_signatures(name, &info, methods, &type_params);
-        self.refuse_dunders_beside_their_derives(kind, name, &written, methods);
+        self.refuse_dunders_beside_their_derives(kind, name, decorators, &written, methods, &info);
     }
 
     /// Find a comparison method relevant to `derive` whose declared signature only supplies an operator.
@@ -254,7 +255,7 @@ impl TypeChecker {
         }
     }
 
-    /// Refuse each dunder the type defines beside a derive that provides the same behavior (#1872).
+    /// Refuse each declared or inherited comparison dunder beside a derive that provides the same behavior.
     ///
     /// A written derive counts together with what it implies, so `__eq__` beside `@derive(Ord)` is refused; a builtin
     /// derive spelled in `@rust.derive(...)` counts as written.
@@ -262,39 +263,61 @@ impl TypeChecker {
         &mut self,
         kind: DerivedKind,
         name: &str,
+        decorators: &[Spanned<Decorator>],
         written: &[WrittenDerive],
         methods: &[Spanned<MethodDecl>],
+        info: &TypeInfo,
     ) {
         let rust_derives = self
             .local_derive_facts
             .get(name)
             .map(|facts| facts.rust_builtin_derives.clone())
             .unwrap_or_default();
+        if written.is_empty() && rust_derives.is_empty() {
+            return;
+        }
+        let rust_span = decorators_named(decorators, &self.symbols, DecoratorId::RustDerive)
+            .next()
+            .map_or_else(Span::default, |decorator| decorator.span);
         let providers = written
             .iter()
-            .map(|derive| (derive.spelling.as_str(), derive.id))
-            .chain(rust_derives.iter().map(|id| (derives::as_str(*id), *id)))
+            .map(|derive| (derive.spelling.as_str(), derive.id, derive.span))
+            .chain(rust_derives.iter().map(|id| (derives::as_str(*id), *id, rust_span)))
             .collect::<Vec<_>>();
-        for method in methods {
-            let dunder = method.node.name.as_str();
+        let declared = methods
+            .iter()
+            .map(|method| (method.node.name.as_str(), None, Some(method.span)));
+        let inherited = magic_methods::COMPARISON_DUNDERS.iter().filter_map(|dunder| {
+            let TypeInfo::Class(class) = info else { return None };
+            let method = class.methods.get(dunder.canonical)?;
+            if method.alias_of.is_some() {
+                return None;
+            }
+            let owner = self.inherited_comparison_owner(class, method)?;
+            Some((dunder.canonical, Some(owner), None))
+        });
+        let mut conflicts = Vec::new();
+        for (dunder, ancestor, method_span) in declared.chain(inherited) {
             let Some(conflicting) = conflicting_derive(dunder) else {
                 continue;
             };
-            let provider = providers.iter().find(|(_, id)| {
+            let provider = providers.iter().find(|(_, id, _)| {
                 std::iter::once(*id)
                     .chain(derives::implied_derives(*id).iter().copied())
                     .any(|provided| provided == conflicting)
             });
-            if let Some((spelling, _)) = provider {
-                self.errors.push(errors::dunder_conflicts_with_derive(
+            if let Some((spelling, _, span)) = provider {
+                conflicts.push(errors::dunder_conflicts_with_derive(
                     kind.keyword(),
                     name,
                     dunder,
                     spelling,
-                    method.span,
+                    ancestor,
+                    method_span.unwrap_or(*span),
                 ));
             }
         }
+        self.errors.extend(conflicts);
         // A `__str__` inherited from a class the type extends or supplied by a trait it adopts gives the type its
         // display as a declared one does, so it conflicts with a derived `Display` too.
         let str_method = magic_methods::as_str(MagicMethodId::Str);
@@ -307,9 +330,37 @@ impl TypeChecker {
                 name,
                 str_method,
                 display.spelling.as_str(),
+                None,
                 display.span,
             ));
         }
+    }
+
+    /// Name the ancestor whose checked declaration encloses this method. A compiled class can publish its
+    /// inherited methods in its own lookup table, but each retains its original declaration identity.
+    fn inherited_comparison_owner<'a>(&'a self, class: &'a ClassInfo, method: &MethodInfo) -> Option<&'a str> {
+        let member = method.identity.as_ref()?;
+        let mut seen = HashSet::new();
+        let mut parent = class.extends.as_deref();
+        while let Some(name) = parent.filter(|name| seen.insert(*name)) {
+            let owner = self.symbols.module_type_identity(name).or_else(|| {
+                self.public_library_type_identities
+                    .get(name)
+                    .and_then(|identity| identity.canonical.as_ref())
+            });
+            if let Some(owner) = owner
+                && owner.origin == member.origin
+                && owner.declaration_span.start <= member.declaration_span.start
+                && member.declaration_span.end <= owner.declaration_span.end
+            {
+                return Some(&owner.declaration_name);
+            }
+            let TypeInfo::Class(ancestor) = self.lookup_semantic_type_info(name)? else {
+                return None;
+            };
+            parent = ancestor.extends.as_deref();
+        }
+        None
     }
 
     /// Return the builtin derives written in the declaration's `@derive(...)` decorators, in order.

@@ -84,8 +84,8 @@ fn owns_member(owner: &NominalDeclaration, member: &incan_semantics_core::Canoni
         && member.declaration_span.end <= owner.canonical.declaration_span.end
 }
 
-/// Retarget the receiver and its local aliases. Ordinary parameters and values of the parent type keep their
-/// original contracts, so passing the child to a function requiring the parent still cannot bind that argument.
+/// Retarget the receiver, written `Self` parameters and result, and aliases of those inputs. An explicitly
+/// named parent type keeps its original contract.
 fn instantiate_body(
     body: &Body,
     receiver: &IncanType,
@@ -103,38 +103,41 @@ fn instantiate_body(
     } else {
         close_owner_body_at(body, parameters, arguments)?
     };
-    for local in receiver_aliases(body) {
-        result.locals[local].ty = receiver.clone();
-    }
     result.params[0].ty = receiver.clone();
-    Ok(result)
-}
-
-/// Track inferred locals initialized directly from the receiver or an earlier alias. A declared parameter or
-/// another value of the same nominal type has no receiver provenance.
-fn receiver_aliases(body: &Body) -> BTreeSet<usize> {
-    let mut aliases = BTreeSet::from([0]);
+    result.return_type.bind_self_type(receiver);
+    let mut aliases = BTreeMap::from([(0, 0)]);
+    for parameter in result.params.iter_mut().skip(1) {
+        if parameter.ty.bind_self_type(receiver) {
+            let local = parameter.local.index();
+            result.locals[local].ty = parameter.ty.clone();
+            aliases.insert(local, local);
+        }
+    }
     collect_receiver_aliases(body, &body.block, &mut aliases);
-    aliases
+    result.locals[0].ty = receiver.clone();
+    for (local, source) in aliases {
+        if local != source {
+            result.locals[local].ty = result.locals[source].ty.clone();
+        }
+    }
+    Ok(result)
 }
 
 /// Collect receiver aliases in the frame's nested blocks. Their local identities carry lexical scope, including
 /// when two arms use the same source name. A nested callable has its own frame and is not visited here.
-fn collect_receiver_aliases(body: &Body, block: &Block, aliases: &mut BTreeSet<usize>) {
+fn collect_receiver_aliases(body: &Body, block: &Block, aliases: &mut BTreeMap<usize, usize>) {
     for statement in &block.stmts {
         match &statement.kind {
             StatementKind::Assign {
                 place,
                 rvalue: Rvalue::Use(Operand::Place(read)),
-            } if place.projection.is_empty()
-                && read.place.projection.is_empty()
-                && read.place.local_id().is_some_and(|id| aliases.contains(&id.index())) =>
-            {
-                if let Some(local) = place.local_id().and_then(|id| body.locals.get(id.index()))
-                    && local.ty == body.locals[0].ty
+            } if place.projection.is_empty() && read.place.projection.is_empty() => {
+                if let Some(source) = read.place.local_id().and_then(|id| aliases.get(&id.index()).copied())
+                    && let Some(local) = place.local_id().and_then(|id| body.locals.get(id.index()))
+                    && local.ty == body.locals[source].ty
                     && matches!(local.origin, LocalOrigin::UserBinding | LocalOrigin::Temporary)
                 {
-                    aliases.insert(local.id.index());
+                    aliases.insert(local.id.index(), source);
                 }
             }
             StatementKind::If {
