@@ -2,6 +2,9 @@
 
 use std::collections::BTreeMap;
 
+use incan_lang::lang::magic_methods::{self, ComparisonDunderId};
+use incan_lang::lang::stdlib;
+use incan_lang::lang::traits::TraitId;
 use incan_lang::lang::types::ownership::OwnershipMode;
 use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess, SemanticSourceTargetKind, SymbolOrigin};
 
@@ -138,6 +141,60 @@ pub(in crate::typechecker) fn same_checked_value_type_in(
 }
 
 impl TypeCheckInfo {
+    /// Retain the checked binary equality's exact canonical method and its single receiver-first slot. A selected
+    /// operator without that header cannot take a source flow route intended for a Boolean comparison.
+    pub(super) fn selected_equality_input_call(&self, span: crate::ast::Span) -> Option<&InputCall> {
+        let call = self.protocols.explicit_input_calls.get(&span)?;
+        let dispatch = self.resolved_operator_call(span)?;
+        (dispatch.kind == crate::typechecker::ResolvedOperatorKind::Binary
+            && magic_methods::comparison_from_str(&dispatch.method) == Some(ComparisonDunderId::Eq)
+            && self.expr_type(span) == Some(&crate::symbols::ResolvedType::Bool)
+            && self.resolved_identity(span) == Some(&call.callee)
+            && call.receiver.is_some()
+            && call.parameters.len() == 1)
+            .then_some(call)
+    }
+
+    /// Identify the standard Eq equality selected for an operator. The canonical declaration ties it to its stdlib
+    /// owner, so an authored method with the same name never inherits the slot's shared access.
+    pub(crate) fn is_standard_equality_operator(&self, span: crate::ast::Span) -> bool {
+        let Some(operator) = self.resolved_operator_call(span) else {
+            return false;
+        };
+        let Some(identity) = self.resolved_identity(span) else {
+            return false;
+        };
+        if operator.kind != crate::typechecker::ResolvedOperatorKind::Binary
+            || magic_methods::comparison_from_str(&operator.method) != Some(ComparisonDunderId::Eq)
+            || identity.kind != SemanticSourceTargetKind::Method
+            || identity.declaration_name != operator.method
+        {
+            return false;
+        }
+        stdlib::STDLIB_TRAIT_METHOD_MODULES
+            .iter()
+            .find(|entry| entry.owner == stdlib::StdlibTraitMethodOwner::Trait(TraitId::Eq))
+            .is_some_and(|entry| match &identity.origin {
+                SymbolOrigin::Module(path) => path
+                    .iter()
+                    .map(String::as_str)
+                    .eq(entry.module_segments.iter().copied()),
+                SymbolOrigin::Package { library, module_path } => {
+                    let package = entry
+                        .module_segments
+                        .get(1)
+                        .and_then(|name| stdlib::find_namespace(name))
+                        .and_then(|namespace| namespace.package);
+                    package == Some(library.as_str())
+                        && module_path
+                            .iter()
+                            .map(String::as_str)
+                            .eq(entry.module_segments.iter().skip(1).copied())
+                }
+                _ => false,
+            })
+    }
+
     /// Resolve one checked nominal spelling to its retained declaration identity. An exact key is authoritative;
     /// a leaf-name fallback exists only when every retained match is the same canonical declaration. Distinct
     /// same-leaf declarations therefore refuse instead of depending on map iteration order.
@@ -411,6 +468,15 @@ impl TypeCheckInfo {
             return Ok(access);
         }
         let access = crate::ownership_metadata::slot_input_access(contract, slot, &parameter.ty)?;
+        if access == IncanInputAccess::Inferred
+            && slot == 0
+            && !parameter.is_mut
+            && call.receiver == Some(crate::ast::Receiver::Immutable)
+            && self.selected_equality_input_call(call.site).is_some()
+            && self.is_standard_equality_operator(call.site)
+        {
+            return Ok(IncanInputAccess::InferredShared);
+        }
         if access == IncanInputAccess::Inferred
             && call.kind == InputCallKind::Ordinary
             && parameter.is_mut

@@ -389,6 +389,19 @@ impl Builder<'_> {
         receiver: Option<&Spanned<Expr>>,
         arguments: &[CallArg],
         span: Span,
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        self.apply_selected_call(receiver, arguments, None, span, incoming)
+    }
+
+    /// Bind an operator's single right operand directly to slot zero. Written calls use their existing binder;
+    /// both surfaces keep the receiver and argument loans live through the same invocation event.
+    pub(super) fn apply_selected_call(
+        &mut self,
+        receiver: Option<&Spanned<Expr>>,
+        arguments: &[CallArg],
+        right_operand: Option<&Spanned<Expr>>,
+        span: Span,
         mut incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
         self.require_awaited(span)?;
@@ -437,11 +450,11 @@ impl Builder<'_> {
             selected_result_map_err,
             path_join_independent_result,
         } = self.call_result_shape(call, contract, view.is_some(), receiver, arguments, span)?;
-        let mut paired = TypeChecker::arguments_with_parameter_slots(&call.parameters, arguments)
-            .into_iter()
-            .enumerate()
-            .collect::<Vec<_>>();
-        if paired.len() != arguments.len() {
+        let paired = match right_operand {
+            Some(right) => vec![(right, Some(0))],
+            None => TypeChecker::arguments_with_parameter_slots(&call.parameters, arguments),
+        };
+        if paired.len() != arguments.len() + usize::from(right_operand.is_some()) {
             return Err(Unavailable {
                 span,
                 reason: "unpacked call requires checked argument expansion".into(),
@@ -450,6 +463,7 @@ impl Builder<'_> {
         // ---- Existing call evaluation policy, separate from written provenance ----
         // `call` admits only unqualified fixed calls; the language reference defines declaration-order evaluation
         // for that surface. A method retains written order. Do not change this when adding ownership requests.
+        let mut paired = paired.into_iter().enumerate().collect::<Vec<_>>();
         if receiver.is_none() && call.kind != super::super::InputCallKind::Indirect {
             paired.sort_by_key(|(_, (_, slot))| *slot);
         }

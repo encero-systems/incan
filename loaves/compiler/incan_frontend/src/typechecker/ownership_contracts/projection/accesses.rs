@@ -355,39 +355,79 @@ impl SourceAccesses<'_, '_> {
                 Some(CallArg::Positional(value) | CallArg::Named(_, value)) => value,
                 _ => return Err("source access call has no fixed written argument"),
             };
-            // A closure local passed on first uses the borrow it holds, then is read itself.
-            if argument.access == IncanInputAccess::Inferred
-                && let Some(closure) = self.closure_callee(value)
-            {
-                let loans: Vec<_> = closure.loans.iter().map(|(_, id)| *id).collect();
-                self.closure_capture_accesses(value.span, &loans)?;
-            }
-            if argument.access == IncanInputAccess::Inferred
-                && matches!(value.node, Expr::Closure(..))
-                && receiver.is_some_and(|receiver| {
-                    self.proof
-                        .capture_free_result_map_err_callback(invocation_span, receiver, arguments)
-                })
-            {
-                continue;
-            }
-            let source = self.place(value)?;
-            match argument.access {
-                IncanInputAccess::Owned => {
-                    if let Some((place, _)) = source {
-                        self.constrained.insert(place.root);
-                    }
-                    self.expression(value, true)?;
-                }
-                IncanInputAccess::Shared | IncanInputAccess::InferredShared | IncanInputAccess::Exclusive
-                    if source.is_some() => {}
-                IncanInputAccess::Shared | IncanInputAccess::InferredShared | IncanInputAccess::Exclusive => {
-                    self.expression(value, true)?
-                }
-                IncanInputAccess::Inferred => self.expression(value, false)?,
-            }
+            self.invocation_argument(invocation_span, receiver, argument, value, arguments)?;
         }
         Ok(())
+    }
+
+    /// Authenticate a written argument's exact source expression and replay its selected access.
+    fn invocation_argument(
+        &mut self,
+        invocation_span: HirSourceSpan,
+        receiver: Option<&Spanned<Expr>>,
+        argument: &flow::InvocationArgument,
+        value: &Spanned<Expr>,
+        arguments: &[CallArg],
+    ) -> Result<(), &'static str> {
+        if argument.span != value.span {
+            return Err("source access argument differs from its checked expression");
+        }
+        // A closure local passed on first uses the borrow it holds, then is read itself.
+        if argument.access == IncanInputAccess::Inferred
+            && let Some(closure) = self.closure_callee(value)
+        {
+            let loans: Vec<_> = closure.loans.iter().map(|(_, id)| *id).collect();
+            self.closure_capture_accesses(value.span, &loans)?;
+        }
+        if argument.access == IncanInputAccess::Inferred
+            && matches!(value.node, Expr::Closure(..))
+            && receiver.is_some_and(|receiver| {
+                self.proof
+                    .capture_free_result_map_err_callback(invocation_span, receiver, arguments)
+            })
+        {
+            return Ok(());
+        }
+        let source = self.place(value)?;
+        match argument.access {
+            IncanInputAccess::Owned => {
+                if let Some((place, _)) = source {
+                    self.constrained.insert(place.root);
+                }
+                self.expression(value, true)?;
+            }
+            IncanInputAccess::Shared | IncanInputAccess::InferredShared | IncanInputAccess::Exclusive
+                if source.is_some() => {}
+            IncanInputAccess::Shared | IncanInputAccess::InferredShared | IncanInputAccess::Exclusive => {
+                self.expression(value, true)?
+            }
+            IncanInputAccess::Inferred => self.expression(value, false)?,
+        }
+        Ok(())
+    }
+
+    /// A selected equality must keep the original left receiver and its single right operand at slot zero.
+    fn equality_access(
+        &mut self,
+        span: HirSourceSpan,
+        left: &Spanned<Expr>,
+        right: &Spanned<Expr>,
+    ) -> Result<(), &'static str> {
+        let invocation = self
+            .proof
+            .graph
+            .invocations
+            .get(&span)
+            .ok_or("selected equality has no invocation")?;
+        let [argument] = invocation.arguments.as_slice() else {
+            return Err("selected equality has no single right operand");
+        };
+        let loan = invocation.receiver.and_then(|loan| self.proof.graph.loans.get(loan.0));
+        if argument.slot != 0 || argument.written_position != 0 || !loan.is_some_and(|loan| loan.span == left.span) {
+            return Err("selected equality operands differ from the checked invocation");
+        }
+        self.fresh_method_receiver(left, invocation)?;
+        self.invocation_argument(span, Some(left), argument, right, &[])
     }
 
     /// Visit source expressions according to the producer's actual evaluation policy. Borrowing a stored place
@@ -424,8 +464,12 @@ impl SourceAccesses<'_, '_> {
                 }
             }
             Expr::Binary(left, _, right) => {
-                self.expression(left, false)?;
-                self.expression(right, false)?;
+                if self.proof.facts.selected_equality_input_call(expression.span).is_some() {
+                    self.equality_access(expression.span, left, right)?;
+                } else {
+                    self.expression(left, false)?;
+                    self.expression(right, false)?;
+                }
             }
             Expr::FString(parts) => {
                 for part in parts {

@@ -2,6 +2,55 @@
 
 use super::{InputFlow, ResolvedType, TypeChecker, checked, flow, source, source_graph};
 
+/// Authored equality retains its declared exclusive slot instead of receiving standard Eq's shared read.
+#[test]
+fn selected_equality_retains_authored_operand_access() -> Result<(), Box<dyn std::error::Error>> {
+    let checker = checked(
+        r#"class Label:
+    pub name: str
+
+    def __eq__(self, mut other: BorrowedMut[str]) -> Owned[bool]:
+        other = "changed"
+        return true
+
+def same(label: Borrowed[Label], mut text: BorrowedMut[str], proof: Owned[int] = 0) -> bool:
+    return label == text
+"#,
+    )?;
+    for (span, operator) in &checker.type_info.calls.resolved_operator_calls {
+        assert!(
+            checker.type_info.selected_equality_input_call(*span).is_some(),
+            "operator {operator:?} at {span:?}: type {:?}, identity {:?}, input {:?}, errors {:?}",
+            checker.type_info.expr_type(*span),
+            checker.type_info.resolved_identity(*span),
+            checker.type_info.protocols.explicit_input_calls.get(span),
+            checker.errors,
+        );
+    }
+    assert!(checker.errors.is_empty(), "{:?}", checker.errors);
+    let graph = checker
+        .type_info
+        .protocols
+        .explicit_input_flow
+        .iter()
+        .find_map(|(owner, proof)| match proof {
+            InputFlow::Checked { graph, .. } if owner.declaration_name == "same" => Some(graph),
+            _ => None,
+        })
+        .ok_or("missing checked equality body")?;
+    let invocation = graph
+        .invocations
+        .values()
+        .next()
+        .ok_or("missing selected equality invocation")?;
+    let [argument] = invocation.arguments.as_slice() else {
+        return Err("equality must have one written operand".into());
+    };
+    assert_eq!(argument.slot, 0);
+    assert_eq!(argument.access, incan_semantics_core::IncanInputAccess::Exclusive);
+    Ok(())
+}
+
 /// Immutable module constants are values outside a callable's storage graph. Mutable module static storage and
 /// every other unsupported root keep the existing exact refusal instead of acquiring synthetic local permissions.
 #[test]

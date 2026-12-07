@@ -192,12 +192,13 @@ fn contains(outer: HirSourceSpan, inner: HirSourceSpan) -> bool {
 }
 
 impl CheckedInputBody<'_> {
-    /// Reconstruct fixed argument association from the AST and selected canonical parameters. Persisted vector
-    /// order and source spans alone cannot authorize another written argument or a different physical owner.
+    /// Reconstruct fixed argument association from the AST and selected canonical parameters. The binary right
+    /// operand supplies slot zero directly. Stored spans alone cannot authorize a different argument or owner.
     pub(super) fn validate_call_expression(
         &self,
         span: HirSourceSpan,
         arguments: &[CallArg],
+        right_operand: Option<&Spanned<Expr>>,
     ) -> Result<(), &'static str> {
         let call = self
             .facts
@@ -210,10 +211,11 @@ impl CheckedInputBody<'_> {
             .invocations
             .get(&span)
             .ok_or("selected call has no retained evaluation")?;
-        let mut paired = TypeChecker::arguments_with_parameter_slots(&call.parameters, arguments)
-            .into_iter()
-            .enumerate()
-            .collect::<Vec<_>>();
+        let pairs = match right_operand {
+            Some(right) => vec![(right, Some(0))],
+            None => TypeChecker::arguments_with_parameter_slots(&call.parameters, arguments),
+        };
+        let mut paired = pairs.into_iter().enumerate().collect::<Vec<_>>();
         if call.kind != super::super::InputCallKind::Indirect && invocation.receiver_evaluation.is_none() {
             paired.sort_by_key(|(_, (_, slot))| *slot);
         }

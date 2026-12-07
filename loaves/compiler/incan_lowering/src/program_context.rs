@@ -31,6 +31,8 @@ pub struct ProgramContext {
     pub display_functions: Arc<Vec<DisplayFunction>>,
     pub statics: Arc<Vec<StaticDeclaration>>,
     pub comparison_functions: Arc<Vec<Vec<String>>>,
+    /// Source enum positions whose native Plan layout retained a checked equality bridge.
+    pub enum_equality_bridges: Arc<BTreeSet<i64>>,
     pub union_types: Arc<BTreeSet<IncanType>>,
     /// Layouts are immutable after specialization; frames retain shared owners rather than copying checked tables.
     pub nominals: Arc<Vec<NominalDeclaration>>,
@@ -59,6 +61,7 @@ pub fn synthetic_program_context(module: &BodyIrModule, constructors: Arc<Constr
         display_functions: Arc::new(Vec::new()),
         statics: Arc::new(module.static_declarations.clone()),
         comparison_functions: Arc::new(Vec::new()),
+        enum_equality_bridges: Arc::default(),
         union_types: Arc::new(BTreeSet::new()),
         nominals: Arc::new(module.nominal_declarations.clone()),
         constructors,

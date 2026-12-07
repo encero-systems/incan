@@ -611,6 +611,11 @@ impl Builder<'_> {
                 .type_info
                 .held_function_call_target(expression.span)
                 .is_none()
+            && self
+                .checker
+                .type_info
+                .selected_equality_input_call(expression.span)
+                .is_none()
         {
             return Err(Unavailable {
                 span: expression.span,
@@ -774,6 +779,14 @@ impl Builder<'_> {
         right: &Spanned<Expr>,
         incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
+        if self
+            .checker
+            .type_info
+            .selected_equality_input_call(expression.span)
+            .is_some()
+        {
+            return self.apply_selected_call(Some(left), &[], Some(right), expression.span, incoming);
+        }
         let builtin_list_concat = self.builtin_list_concat_argument(expression);
         let incoming = if builtin_list_concat {
             self.builtin_list_concat_operand(left, incoming)?

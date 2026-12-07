@@ -7,6 +7,24 @@ use crate::symbols::{CallableParam, ResolvedType};
 use incan_lang::lang::types::ownership::OwnershipMode;
 use incan_semantics_core::CanonicalSymbolId;
 
+/// Present a native reference by its referent only at a slot whose selected ownership contract admits that loan.
+pub(in crate::typechecker) fn view_argument_value<'a>(
+    contract: &crate::ownership_metadata::CheckedOwnershipContract,
+    slot: usize,
+    actual: &'a ResolvedType,
+) -> Option<&'a ResolvedType> {
+    let mode = contract
+        .modes
+        .iter()
+        .find(|mode| mode.component.parameter == Some(slot) && mode.component.children.is_empty())?
+        .mode;
+    match (mode, actual) {
+        (OwnershipMode::Borrowed, ResolvedType::Ref(value) | ResolvedType::RefMut(value))
+        | (OwnershipMode::BorrowedMut, ResolvedType::RefMut(value)) => Some(value),
+        _ => None,
+    }
+}
+
 impl TypeChecker {
     /// Present each argument bound to a direct `Borrowed[T]` or `BorrowedMut[T]` slot of the selected declaration by
     /// its value type when it is a native reference whose access that mode admits: `&T` or `&mut T` for a shared
@@ -39,15 +57,8 @@ impl TypeChecker {
                 CallArg::PositionalUnpack(_) | CallArg::KeywordUnpack(_) => break,
             };
             let Some(slot) = slot else { continue };
-            let mode = contract
-                .modes
-                .iter()
-                .find(|mode| mode.component.parameter == Some(slot) && mode.component.children.is_empty())
-                .map(|mode| mode.mode);
-            let value = match (mode, actual) {
-                (Some(OwnershipMode::Borrowed), ResolvedType::Ref(value) | ResolvedType::RefMut(value))
-                | (Some(OwnershipMode::BorrowedMut), ResolvedType::RefMut(value)) => value.as_ref(),
-                _ => continue,
+            let Some(value) = view_argument_value(contract, slot, actual) else {
+                continue;
             };
             presented.get_or_insert_with(|| arg_types.to_vec())[position] = value.clone();
         }

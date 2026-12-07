@@ -52,6 +52,11 @@ pub(crate) struct CheckedInputInvocation<'a> {
 }
 
 impl<'a> CheckedInputBody<'a> {
+    /// Identify a source invocation that this body proved, including an ordinary operator slot with checked loans.
+    pub(crate) fn has_invocation(&self, span: HirSourceSpan) -> bool {
+        self.graph.invocations.contains_key(&span)
+    }
+
     /// Select exactly the call already authenticated in this body's flow. Missing or unsupported source facts
     /// refuse rather than recovering access from the native signature or the spelling of the function.
     pub(crate) fn invocation(

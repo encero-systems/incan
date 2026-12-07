@@ -233,6 +233,7 @@ pub fn program_context(
         display_functions: Arc::new(display),
         statics: Arc::new(module.static_declarations.clone()),
         comparison_functions: Arc::new(comparisons),
+        enum_equality_bridges: Arc::default(),
         union_types: union_index(unions),
         nominals: Arc::new(module.nominal_declarations.clone()),
         constructors: constructors.clone(),
@@ -917,7 +918,15 @@ fn initial_plan_layouts(
     trace_lowering(trace, "enum declarations");
     let mut enums = lower_enum_declarations(&constructors, context, file, intrinsics)?;
     attach_enum_comparisons(&constructors, context, &mut enums, intrinsics)?;
-    let program = program_context(constructors, body_indices, context, intrinsics, unions, overflow_checks)?;
+    let mut program = program_context(constructors, body_indices, context, intrinsics, unions, overflow_checks)?;
+    program.enum_equality_bridges = Arc::new(
+        enums
+            .iter()
+            .enumerate()
+            .filter(|(_, declaration)| !declaration.comparison_methods.is_empty())
+            .map(|(index, _)| plan_index(index))
+            .collect(),
+    );
     Ok((models, enums, program))
 }
 

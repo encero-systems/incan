@@ -255,6 +255,10 @@ impl CheckedInputBody<'_> {
             Expr::Binary(left, _, right) => {
                 self.visit_operation_expression(left, parameters, execution, seen)?;
                 self.visit_operation_expression(right, parameters, execution, seen)?;
+                if self.facts.selected_equality_input_call(expression.span).is_some() {
+                    self.authenticate_method_receiver(expression, left)?;
+                    return self.record_invocation(expression.span, &[], Some(right), seen);
+                }
                 self.require_operation(
                     expression.span,
                     &[left.as_ref(), right.as_ref()],
@@ -367,7 +371,7 @@ impl CheckedInputBody<'_> {
             return self.require_operation(expression.span, &operands, parameters, execution, seen);
         }
         if self.facts.protocols.explicit_input_calls.contains_key(&expression.span) {
-            self.record_invocation(expression.span, arguments, seen)?;
+            self.record_invocation(expression.span, arguments, None, seen)?;
         }
         Ok(())
     }
@@ -426,7 +430,7 @@ impl CheckedInputBody<'_> {
         {
             self.authenticate_method_receiver(expression, receiver)?;
         }
-        self.record_invocation(expression.span, arguments, seen)
+        self.record_invocation(expression.span, arguments, None, seen)
     }
 
     /// Prove that a checked borrowed receiver names the written place or its authenticated chained temporary.
@@ -484,9 +488,10 @@ impl CheckedInputBody<'_> {
         &self,
         span: HirSourceSpan,
         arguments: &[CallArg],
+        right_operand: Option<&Spanned<Expr>>,
         seen: &mut SourceCoverage,
     ) -> Result<(), &'static str> {
-        self.validate_call_expression(span, arguments)?;
+        self.validate_call_expression(span, arguments, right_operand)?;
         if !seen.invocations.insert(span) {
             return Err("source call has duplicate retained evaluation");
         }
