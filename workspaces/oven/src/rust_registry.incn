@@ -290,7 +290,7 @@ def registry_unit(item: JsonValue, entries: str, closure_directory: Path) -> Res
             entry=entry,
             dependencies=registry_dependencies(item)?,
             profile=registry_text(item, "profile")?,
-            recorded=item.get("dependencies") != None,
+            recorded=item.get("dependencies") is not None,
             name=registry_text(item, "name")?,
             kind=registry_text(item, "kind")?,
             crate_hash=registry_text(item, "crate_hash")?,

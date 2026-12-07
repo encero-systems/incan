@@ -1154,7 +1154,7 @@ def verify_closure_readings(path: Path) -> Result[None, str]:
             assert false, "linking fields must exclude unrelated receipt payloads"
         None => pass
     assert json_text(readings.read(path)?)? == json_text(first)?
-    assert first.get("externs") != None
+    assert first.get("externs") is not None
     assert native_bindings(path, readings)? == [("serde", "libserde.rlib")]
     write(path, "{\"externs\":[[\"missing_artifact\"]]}")?
     match native_bindings(path, readings):

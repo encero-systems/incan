@@ -159,7 +159,8 @@ pub def test_one_reading_covers_each_graphs_origins_once() -> Result[None, str]:
     answer = f"{{\"graph\":\"{first.0}\",\"origins\":[{origin}]}}\n{{\"graph\":\"{second.0}\",\"origins\":[]}}\n"
     origins = parse_origins(answer)?
     assert len(origins[first.0]) == 1
-    assert parse(origins[first.0][0]).unwrap().get("library") != None
+    origin_document = json_result(parse(origins[first.0][0]))?
+    assert origin_document.get("library") is not None
     assert len(origins[second.0]) == 0
     assert len(origin_reads([GraphUnit(path=absent, root=temporary.path())])) == 0
     return Ok(None)

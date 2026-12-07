@@ -451,7 +451,9 @@ impl TypeChecker {
             TypeInfo::Enum(en) => {
                 declared(&en.derives, &en.traits) || Self::enum_automatic_derives(en).contains(&derive)
             }
-            TypeInfo::Newtype(newtype) => !newtype.is_rusttype && declared(&newtype.derives, &newtype.traits),
+            TypeInfo::Newtype(newtype) => {
+                !newtype.is_rusttype && self.newtype_declared_derive(newtype, derive) == Some(true)
+            }
             TypeInfo::Builtin | TypeInfo::TypeAlias => false,
         }
     }
@@ -471,7 +473,32 @@ impl TypeChecker {
         derive: DeriveId,
     ) -> Option<bool> {
         let local = self.local_derive_facts.get(name);
-        let mut provided = derive_names
+        let native = local
+            .into_iter()
+            .flat_map(|facts| facts.rust_builtin_derives.iter().copied());
+        let complete = local.is_some_and(|facts| !facts.has_unclassified_rust_derive);
+        self.derive_from_declaration(derive_names, trait_names, native, complete, derive)
+    }
+
+    /// Resolve a newtype's derives using the evidence carried by its declaration across module and Loaf boundaries.
+    fn newtype_declared_derive(&self, info: &NewtypeInfo, derive: DeriveId) -> Option<bool> {
+        let native = info
+            .rust_builtin_derives
+            .iter()
+            .filter_map(|name| derives::from_str(name));
+        self.derive_from_declaration(&info.derives, &info.traits, native, info.derive_list_complete, derive)
+    }
+
+    /// Combine the source and native derive lists with trait adoptions and the builtin implication table.
+    fn derive_from_declaration(
+        &self,
+        derive_names: &[String],
+        trait_names: &[String],
+        native: impl Iterator<Item = DeriveId>,
+        complete: bool,
+        derive: DeriveId,
+    ) -> Option<bool> {
+        let provided = derive_names
             .iter()
             .filter_map(|spelling| self.builtin_derive_named(spelling))
             .chain(
@@ -480,21 +507,12 @@ impl TypeChecker {
                     .filter_map(|spelling| self.builtin_derive_bound(spelling))
                     .filter(|adopted| *adopted != DeriveId::Hash),
             )
-            .collect::<Vec<_>>();
-        if let Some(facts) = local {
-            provided.extend(facts.rust_builtin_derives.iter().copied());
-        }
-        let implied = provided
-            .iter()
-            .flat_map(|id| derives::implied_derives(*id).iter().copied())
-            .collect::<Vec<_>>();
-        if provided.contains(&derive) || implied.contains(&derive) {
+            .chain(native)
+            .any(|id| id == derive || derives::implied_derives(id).contains(&derive));
+        if provided {
             return Some(true);
         }
-        match local {
-            Some(facts) if !facts.has_unclassified_rust_derive => Some(false),
-            _ => None,
-        }
+        complete.then_some(false)
     }
 
     /// Resolve an `@derive(...)` spelling, including an import alias, to the builtin derive it names.
@@ -511,8 +529,7 @@ impl TypeChecker {
 
     /// Whether a non-`rusttype` newtype implements `derive`: its explicit derives first, then what lowering adds.
     ///
-    /// A missing `Clone` or `Debug` is known only for a newtype declared in this module without an unclassified
-    /// `@rust.derive(...)`; elsewhere the answer is unknown.
+    /// An omitted derive is known to be absent only when the producer classified the entire selection.
     pub(super) fn newtype_derive(
         &self,
         name: &str,
@@ -520,7 +537,8 @@ impl TypeChecker {
         derive: DeriveId,
         visiting: &mut Vec<String>,
     ) -> Option<bool> {
-        if self.declared_derive(name, &info.derives, &info.traits, derive) == Some(true) {
+        let declared = self.newtype_declared_derive(info, derive);
+        if declared == Some(true) {
             return Some(true);
         }
         match derive {
@@ -529,15 +547,9 @@ impl TypeChecker {
                 if self.newtype_automatic_derive(name, info, derive, visiting) {
                     return Some(true);
                 }
-                // A newtype declared elsewhere may carry the derive through `@rust.derive(...)`, which its manifest
-                // does not record; only a local declaration's derive list is complete.
-                let complete = self
-                    .local_derive_facts
-                    .get(name)
-                    .is_some_and(|facts| !facts.has_unclassified_rust_derive);
-                complete.then_some(false)
+                declared
             }
-            _ => self.declared_derive(name, &info.derives, &info.traits, derive),
+            _ => declared,
         }
     }
 

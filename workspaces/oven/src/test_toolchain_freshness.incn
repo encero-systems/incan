@@ -165,8 +165,8 @@ def check_pack_source_evidence(scratch: Path) -> Result[None, str]:
         unit,
         scratch.joinpath("stage"),
     )?
-    assert portable.get("source") == None, "a source-free producer gained an empty source archive"
-    assert portable.get("checksum") == None, "a source-free producer gained an empty source checksum"
+    assert portable.get("source") is None, "a source-free producer gained an empty source archive"
+    assert portable.get("checksum") is None, "a source-free producer gained an empty source checksum"
 
     digest = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     mut checksum_only = unit
@@ -177,7 +177,7 @@ def check_pack_source_evidence(scratch: Path) -> Result[None, str]:
         checksum_only,
         scratch.joinpath("stage"),
     )?
-    assert identified.get("source") == None, "a checksum-only producer gained a source archive"
+    assert identified.get("source") is None, "a checksum-only producer gained a source archive"
     assert required_text(identified, "checksum")? == digest
 
     archive = scratch.joinpath("registry/legacy.loaf")

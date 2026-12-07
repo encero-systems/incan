@@ -272,7 +272,7 @@ pub fn guarded_collection_call(
     if parameters.len() != operands.len() {
         return Err("unsupported Body IR guarded collection arity".into());
     }
-    refuse_undisplayed_key(&receiver.collection, operation)?;
+    refuse_undisplayed_key(builder, &receiver.collection, operation)?;
     let mut admitted = Vec::with_capacity(operands.len());
     for (operand, parameter) in operands.into_iter().zip(&parameters) {
         match owned_runtime_operand(builder, operand, parameter, span)? {

@@ -338,11 +338,11 @@ def admit_toolchain(document: JsonValue, directory: Path) -> Result[list[Path], 
     # 1. Packed native references carry both identities even when their registry store is read-only.
     for native in required_items(document, "externs")?:
         path = Path(located(directory, required_text(native, "path")?))
-        if native.get("unit_identity") != None:
+        if native.get("unit_identity") is not None:
             import_payload(path, required_text(native, "unit_identity")?, required_text(native, "payload_digest")?)?
         elif record_path(path).is_file():
             import_publication(path)?
-        if native.get("unit_identity") != None or record_path(path).is_file():
+        if native.get("unit_identity") is not None or record_path(path).is_file():
             paths[path.0] = path
         for artifact in admit_provider(path.parent())?:
             paths[artifact.0] = artifact
@@ -388,7 +388,7 @@ def admit_registry(document: JsonValue, directory: Path) -> Result[list[Path], s
         declared = required_text(native, "path")?
         artifact = Path(located(closure_root, declared))
         mut expected = ""
-        if native.get("payload_digest") != None:
+        if native.get("payload_digest") is not None:
             expected = required_text(native, "payload_digest")?
         import_payload(artifact, identity, expected)?
         # A compiler home links the installed registry. Published native dependencies can address the same
@@ -494,7 +494,7 @@ def optional_compiler_records(document: JsonValue, directory: Path) -> Result[Op
             if root == "" or digest == "":
                 return Err(["compiler_records"])
             mut top = ""
-            if value.get("directory") != None:
+            if value.get("directory") is not None:
                 top = text_field(value, "directory", ["compiler_records"])?
                 if top == "":
                     return Err(["compiler_records", "directory"])
@@ -503,7 +503,7 @@ def optional_compiler_records(document: JsonValue, directory: Path) -> Result[Op
 
 def optional_path(document: JsonValue, key: str, directory: Path) -> Result[str, list[str]]:
     """Locate an optional recorded input without treating an empty path as the toolchain directory."""
-    if document.get(key) == None:
+    if document.get(key) is None:
         return Ok("")
     value = text_field(document, key, [])?
     if value == "":
@@ -513,7 +513,7 @@ def optional_path(document: JsonValue, key: str, directory: Path) -> Result[str,
 
 def optional_text(document: JsonValue, key: str) -> Result[str, list[str]]:
     """Read an absent optional text field as empty without accepting another JSON type."""
-    if document.get(key) == None:
+    if document.get(key) is None:
         return Ok("")
     return text_field(document, key, [])
 

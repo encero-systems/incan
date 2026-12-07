@@ -102,7 +102,7 @@ pub def read_view(directory: Path) -> Result[Option[ViewSelection], str]:
         return Ok(None)
     document = read_json(previous)?
     identity = required_text(document, "identity")?
-    if document.get("layout") == None:
+    if document.get("layout") is None:
         return Ok(Some(ViewSelection(identity=identity, legacy=true)))
     layout = required_text(document, "layout")?
     if layout == "":

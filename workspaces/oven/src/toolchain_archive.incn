@@ -1056,7 +1056,7 @@ def manifest_paths(document: JsonValue) -> Result[list[str], str]:
     for key in ["driver", "registry_units"]:
         paths.append(required_text(document, key)?)
     for key in ["registry_lock", "c_compiler"]:
-        if document.get(key) != None:
+        if document.get(key) is not None:
             paths.append(required_text(document, key)?)
     for key in ["rust_abi", "search"]:
         for value in required_items(document, key)?:

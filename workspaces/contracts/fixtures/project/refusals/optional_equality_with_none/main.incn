@@ -1,0 +1,17 @@
+# behavior: Equality with None still requires the optional payload to support equality (#4157)
+# cli-commands:
+#   check src/main.incn
+#   build src/main.incn
+#   run src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   'Option[JsonValue]' does not support '=='
+#   'Option[JsonValue]' does not support '!='
+#   Test presence with `is None` or `is not None`
+
+from std.json import JsonValue
+
+def main() -> None:
+    document = JsonValue.object({})
+    println(document.get("missing") == None)
+    println((None) != document.get("missing"))

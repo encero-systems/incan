@@ -626,8 +626,8 @@ def test_a_relink_drops_the_bundle_compiler_record_pin() -> Result[None, str]:
     _ = install_driver(toolchain, built, linker, sysroot.0, fixture_standard_abi)?
     text = read(toolchain.joinpath("toolchain.json"))?
     manifest = json_result(JsonValue.parse(text))?
-    assert manifest.get("compiler_records") == None, text
-    assert manifest.get("unit_descriptor_schema") == None, text
+    assert (manifest.get("compiler_records") is None), text
+    assert (manifest.get("unit_descriptor_schema") is None), text
     return Ok(None)
 
 

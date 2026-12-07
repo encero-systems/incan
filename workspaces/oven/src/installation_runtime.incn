@@ -158,7 +158,7 @@ pub def installed_runtime(
             None => ""
             Some(value) => value.as_str().unwrap_or("")
         if schema.startswith("incan.installed-rust-runtime/"):
-            if selected != None:
+            if selected is not None:
                 return Err(f"{document.path}: duplicate installed Rust runtime")
             selected = Some(decode_runtime(toolchain, document, schema)?)
     return Ok(selected)

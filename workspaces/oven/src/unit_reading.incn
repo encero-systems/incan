@@ -102,7 +102,7 @@ def flag(value: JsonValue, name: str) -> Result[bool, str]:
 
 def optional_flag(value: JsonValue, name: str) -> Result[bool, str]:
     """Read the optional provider-facade marker, whose absent value is false in the unit schema."""
-    if value.get(name) == None:
+    if value.get(name) is None:
         return Ok(false)
     return flag(value, name)
 

@@ -38,7 +38,7 @@ pub from std.io import IoError
 from std.primitives.fs.path import PrimitivePath, filesystem_capacity
 
 
-@derive(Clone)
+@derive(Clone, Eq, Hash, Display)
 pub type Path = newtype str:
     """
     Filesystem path value.

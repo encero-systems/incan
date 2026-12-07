@@ -308,8 +308,14 @@ impl TypeChecker {
     /// Called once the operator's dunders have not resolved it: `==`, `!=` and list membership need `PartialEq` and the
     /// orderings need `PartialOrd`, of the operand and of every type inside it, as the generated comparison does. For
     /// membership `ty` is the list's element type. A type the derive relation cannot decide is accepted. Returns
-    /// whether the comparison was refused.
-    pub(super) fn refuse_comparison_without_derive(&mut self, ty: &ResolvedType, op: BinaryOp, span: Span) -> bool {
+    /// whether the comparison was refused. An optional equality with a literal `None` also gets a presence hint.
+    pub(super) fn refuse_comparison_without_derive(
+        &mut self,
+        ty: &ResolvedType,
+        op: BinaryOp,
+        compares_option_to_none: bool,
+        span: Span,
+    ) -> bool {
         let Some(derive) = comparison_operator_derive(op) else {
             return false;
         };
@@ -345,8 +351,13 @@ impl TypeChecker {
             dunder,
             span,
         );
-        self.errors
-            .push(self.explain_operator_only_comparison(error, &holder, derive));
+        let error = self.explain_operator_only_comparison(error, &holder, derive);
+        let error = if compares_option_to_none {
+            error.with_hint("Test presence with `is None` or `is not None`")
+        } else {
+            error
+        };
+        self.errors.push(error);
         true
     }
 

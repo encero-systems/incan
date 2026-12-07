@@ -432,7 +432,7 @@ def require_coherent_installed_generation(facets: list[LocalFacet], request: Rus
         mut native: Option[BuiltUnit] = None
         if declared.kind != "":
             native = require_coherent_installed_producer(facet, declared, request, verified, search)?
-            if native == None:
+            if native is None:
                 unavailable[facet.key()] = declared.crate_name
                 continue
         mut selected = native

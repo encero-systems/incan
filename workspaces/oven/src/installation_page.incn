@@ -395,7 +395,7 @@ def capture(
     runtime = match staged_runtime:
         Some(verified) => Some(verified)
         None => rebind_install_runtime(directory, alias)?
-    proof = capture_driver_proof(intake, installed, runtime != None)?
+    proof = capture_driver_proof(intake, installed, runtime is not None)?
     if let Some(driver) = proof:
         document = driver_document(installed.driver, driver)
         profiles = driver_profiles(installed, [document])?

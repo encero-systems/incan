@@ -365,6 +365,8 @@ impl TypeChecker {
                     traits: nt.traits.iter().map(|trait_ref| trait_ref.node.name.clone()).collect(),
                     trait_adoptions: Vec::new(),
                     derives: Vec::new(),
+                    rust_builtin_derives: Vec::new(),
+                    derive_list_complete: false,
                     method_aliases: HashMap::new(),
                     methods: HashMap::new(),
                     method_overloads: HashMap::new(),

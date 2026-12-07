@@ -188,16 +188,14 @@ fn rejected_nominal_name(declarations: &[NominalDeclaration], name: &str) -> Str
     name.to_owned()
 }
 
-/// Admit a retained model as a set element or dictionary key with derived Hash and derived or selected Eq.
+/// Admit a model key by its checked carrier and retain the same native slot and symbol as any other model value.
 pub fn hashed_element(declarations: &[NominalDeclaration], ty: &IncanType) -> Result<ListLeaf, String> {
-    if let IncanType::Named(name) = ty {
-        for (index, declaration) in declarations.iter().enumerate() {
-            if declaration.name == *name
-                && model_equality(declaration)
-                && has_derive(&declaration.derives, DeriveId::Hash)
-            {
-                return Ok(ListLeaf::Model(plan_index(index), name.clone()));
-            }
+    if let IncanType::Named(name) = ty
+        && let Ok(PlanType::Model(index, symbol)) = named_model_type(declarations, name)
+    {
+        let declaration = &declarations[table_position(index)];
+        if model_equality(declaration) && has_derive(&declaration.derives, DeriveId::Hash) {
+            return Ok(ListLeaf::Model(index, symbol));
         }
     }
     primitive_leaf(ty, true)
