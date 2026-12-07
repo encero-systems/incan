@@ -50,7 +50,7 @@ from relink_home import (
     require_one_generation,
     stopped_before_commit,
 )
-from relink_seed import SEED_SOURCE_OPTION, select_seed_source
+from relink_seed import SEED_SOURCE_OPTION, native_sources_changed, select_seed_source
 from relink_source import (
     OvenSourceDecision, ask_oven_sources, oven_source_decision, record_oven_source, require_oven_sources,
 )
@@ -220,11 +220,10 @@ pub def run(relink: Relink) -> Result[DriverBuild, str]:
     A home relink (`install`) leaves the home holding what a release install holds, its Oven and compiler of one
     generation, and writes nothing the home's installation holds before its commit:
 
-    1. Select the seed source for a version step and ask for this tree's Oven source identity. The seed builds the
-       support helper before it publishes new providers. On a version step, it builds the driver against those
-       candidate providers in a private home.
-    2. When the home's Oven has a different or unavailable source identity, build this tree's Oven. On a version
-       step it uses the same private provider home as the driver.
+    1. When the version or installed support sources change, select the seed source and build the support helper.
+       Publish source-matched providers in a private home and build the driver against them.
+    2. When the home's Oven has a different or unavailable source identity, build this tree's Oven using the same
+       provider home as the driver.
     3. Start a candidate home beside the installation, as a release starts its candidate home from its seed, with that
        Oven or the home's own, and install the driver there.
     4. Rebuild the support crates and the standard Loaves there with the relinked compiler.
@@ -240,13 +239,17 @@ pub def run(relink: Relink) -> Result[DriverBuild, str]:
     mut seed_version: str = TOOLCHAIN_VERSION
     if relink.install:
         seed_version = manifest_text(manifest, "name")?
-    version_step = seed_version != TOOLCHAIN_VERSION
+    mut rebuild_native = seed_version != TOOLCHAIN_VERSION
+    if relink.install and not rebuild_native:
+        rebuild_native = native_sources_changed(relink.repo, toolchain)?
     mut source: Option[OvenSourceDecision] = None
     builder = relink.compiler_builder()
     context = standard_context(relink.built_by(Path(builder)))?
     mut tools = context
     if relink.standard:
-        seed = select_seed_source(relink.repo, Path(relink.helper_home), relink.seed_source, seed_version)?
+        seed = select_seed_source(
+            relink.repo, Path(relink.helper_home), relink.seed_source, seed_version, rebuild_native,
+        )?
         if seed != "":
             tools = context.with_repo(seed_tool_source(relink, seed)?)
     if relink.install and get_or("INCAN_DRIVER_INSTALL", "1") != "0":
@@ -256,9 +259,9 @@ pub def run(relink: Relink) -> Result[DriverBuild, str]:
     if relink.standard:
         helper = Some(build_support_tool(tools, Path(relink.helper_home))?)
     compiler_home = relink.compiler_home()
-    prepared = prepare_relink_build(relink, context, tools, toolchain, seed_version, helper)?
+    prepared = prepare_relink_build(relink, context, tools, toolchain, seed_version, helper, rebuild_native)?
     outcome = compile_relink(relink, prepared, sysroot, source, started)
-    if version_step:
+    if rebuild_native:
         remove_resident_scratch(Path(builder), prepared.home)?
     built, before_compile, compiled, schema, conductor = outcome?
     if get_or("INCAN_DRIVER_INSTALL", "1") == "0":
@@ -295,14 +298,14 @@ pub def run(relink: Relink) -> Result[DriverBuild, str]:
 
 def prepare_relink_build(
     relink: Relink, context: NativeContext, tools: NativeContext, toolchain: Path, seed_version: str,
-    helper: Option[Path],
+    helper: Option[Path], rebuild_native: bool,
 ) -> Result[NativeContext, str]:
-    """Prepare the selected compiler home, publishing the candidate source providers only on a version step."""
-    if seed_version == TOOLCHAIN_VERSION:
+    """Refresh the compiler home or publish a private source-matched native generation."""
+    if not rebuild_native:
         refresh_compiler_home(context.builder, relink.toolchain_home, relink.compiler_home(), relink.seed_driver_home)?
         return Ok(tools)
     match helper:
-        None => return Err("a relink across toolchain versions requires the native support builder")
+        None => return Err("rebuilding the native generation requires the native support builder")
         Some(support) =>
             temporary = io_result(TemporaryDirectory.try_new())?
             scratch = io_result(temporary.persist())?

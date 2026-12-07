@@ -1,4 +1,4 @@
-"""Select authenticated seed sources for the first support helper across a toolchain version step."""
+"""Compare installed native sources and select authenticated seed sources for the first support helper."""
 
 from rust::std::process import Command
 from std.encoding.hex import hexlify
@@ -9,7 +9,7 @@ from std.toml import TomlValue
 from pub::incan_platform.native_source_evidence import (
     SOURCE_PROOFS, dependency_inputs, fingerprint, recorded_sources_part, relative_source_binding,
 )
-from check_support import read, required_items, required_text
+from check_support import io_result, read, required_items, required_text
 from release_helpers import SEED_GENERATION_SOURCES, command_text, require_commit
 from release_support import TOOLCHAIN_VERSION, installed_toolchain
 
@@ -19,25 +19,26 @@ pub const SEED_SOURCE_OPTION: str = "SELFBUILD_SEED_SOURCE"
 model NativeSourceProof:
     """The selected producer's project, crate, source inventory and recorded digest."""
 
+    project: str
     crate_name: str
     paths: list[str]
     digest: str
 
 
 pub def select_seed_source(
-    repo: Path, helper_home: Path, explicit: str, previous: str,
+    repo: Path, helper_home: Path, explicit: str, previous: str, rebuild_native: bool = false,
 ) -> Result[str, str]:
     """
     Resolve the seed commit before any relink build.
 
     1. Honor an explicit commit, including for a same-version relink.
-    2. At a version step, read the first helper's installed native producer proofs.
+    2. For a native generation rebuild, read the first helper's installed native producer proofs.
     3. Find the nearest ancestor with the same recorded source contents within the two versions.
     """
     # 1. An explicit commit has the same authority as a release's --seed-source.
     if explicit != "":
         return require_commit(repo, explicit, SEED_SOURCE_OPTION)
-    if previous == "" or previous == TOOLCHAIN_VERSION:
+    if not rebuild_native and (previous == "" or previous == TOOLCHAIN_VERSION):
         return Ok("")
     # 2. The helper links this installation's native providers.
     toolchain = installed_toolchain(helper_home)?
@@ -63,10 +64,28 @@ def read_source_proof(directory: Path) -> Result[str, str]:
     return Ok("")
 
 
-def installed_proofs(repo: Path, toolchain: Path) -> Result[list[NativeSourceProof], str]:
+pub def native_sources_changed(repo: Path, toolchain: Path) -> Result[bool, str]:
+    """Compare the candidate's actual source bytes against the installed support producers' input proofs."""
+    for proof in installed_proofs(repo, toolchain, false)?:
+        project = repo.joinpath(proof.project)
+        mut facts: list[str] = []
+        for path in proof.paths:
+            source = project.joinpath(path)
+            if not source.is_file():
+                return Ok(true)
+            bytes = io_result(source.read_bytes())?
+            facts.append(f"{relative_source_binding(path)} {hexlify(sha256.digest(bytes))}")
+        if fingerprint(sorted(facts))? != proof.digest:
+            return Ok(true)
+    return Ok(false)
+
+
+def installed_proofs(repo: Path, toolchain: Path, require_all: bool = true) -> Result[list[NativeSourceProof], str]:
     """Read the selected artifact and producer proof for each native project the seed source overlays."""
     manifest = JsonValue.parse(read(toolchain.joinpath("toolchain.json"))?).map_err((error) => error.message())?
     externs = required_items(manifest, "externs")?
+    if len(externs) == 0 and not require_all:
+        return Ok([])
     mut proofs: list[NativeSourceProof] = []
     for project in SEED_GENERATION_SOURCES:
         text = read(repo.joinpath(project).joinpath("loaf.toml"))?
@@ -75,6 +94,8 @@ def installed_proofs(repo: Path, toolchain: Path) -> Result[list[NativeSourcePro
         for entry in externs:
             if required_text(entry, "name")? == crate_name:
                 artifacts.append(toolchain.joinpath(required_text(entry, "path")?))
+        if len(artifacts) == 0 and not require_all:
+            continue
         if len(artifacts) != 1:
             return Err(f"expected one installed native producer for {crate_name} in {toolchain.0}")
         producer = artifacts[0].parent()
@@ -87,7 +108,7 @@ def installed_proofs(repo: Path, toolchain: Path) -> Result[list[NativeSourcePro
             if "" in components or "." in components or ".." in components:
                 return Err(f"the installed native producer for {crate_name} has a nonportable source path: {path}")
         unique_paths = sorted(list(set(paths)))
-        proofs.append(NativeSourceProof(crate_name=crate_name, paths=unique_paths, digest=digest))
+        proofs.append(NativeSourceProof(project=project, crate_name=crate_name, paths=unique_paths, digest=digest))
     return Ok(proofs)
 
 
