@@ -881,7 +881,7 @@ def check_collection_before_selection() -> Result[None, str]:
             handle,
             root.joinpath("console").0,
             receipts,
-            Some(captured.epoch),
+            captured.epoch,
             "collection-proof",
             Some(captured.selected),
         )?
