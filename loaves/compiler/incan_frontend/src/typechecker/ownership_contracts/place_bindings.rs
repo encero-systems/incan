@@ -97,7 +97,7 @@ impl TypeChecker {
 
 /// Follow checked storage identities. A field selected as a property or an index selected as a value-producing
 /// operation does not name storage, even if the expression underneath it does.
-fn checked_place(facts: &TypeCheckInfo, value: &Spanned<Expr>) -> bool {
+pub(super) fn checked_place(facts: &TypeCheckInfo, value: &Spanned<Expr>) -> bool {
     use crate::symbols::ResolvedType;
     use incan_lang::lang::types::collections::{self, CollectionTypeId};
     match &value.node {
@@ -332,10 +332,17 @@ fn findings(graph: &mut Graph, owner: Span, facts: &TypeCheckInfo) -> Result<BTr
             } else if aggregate_accesses.contains(&index) {
                 Event::Nothing
             } else if let Event::Access { place, access, through } = &node.event {
-                let (place, parent) = projection.place(place, &graph.loans)?;
+                let store_read = graph.prospective_store_reads.contains(&index);
+                let projected_place = projection.place(place, &graph.loans);
+                if !store_read && projected_place.is_none() {
+                    return None;
+                }
+                let (place, parent) = projected_place.unwrap_or_else(|| (place.clone(), None));
                 Event::Access {
                     place,
-                    access: if parent.is_some() && *access == Access::Replace {
+                    access: if store_read {
+                        Access::Read
+                    } else if parent.is_some() && *access == Access::Replace {
                         Access::Write
                     } else {
                         *access

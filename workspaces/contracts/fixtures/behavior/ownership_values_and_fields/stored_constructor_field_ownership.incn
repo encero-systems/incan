@@ -1,0 +1,23 @@
+# behavior: Storing a projected text field records a read and preserves current place-declaration behavior (#3531).
+# expect-stdout:
+#   1
+#   title
+#   title
+# expect-stderr-once:
+#   the owner is changed while this loan is live
+
+model Source:
+    count: int
+    title: str
+
+model Entry:
+    title: str
+
+def main() -> None:
+    mut source = Source(count=1, title="title")
+    let count = source.count
+    item = Entry(title=source.title)
+    source.count = 2
+    println(count)
+    println(item.title)
+    println(source.title)

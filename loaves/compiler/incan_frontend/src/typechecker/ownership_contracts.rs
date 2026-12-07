@@ -332,7 +332,7 @@ impl TypeChecker {
             native::retain_native_input_calls(&mut self.type_info.protocols, &self.type_info.rust, &identity, body);
         }
         self.native_borrow_pass = borrow_conflicts_only;
-        let (graph, view_errors) = source::build_reporting_views(
+        let (mut graph, mut reports) = source::build_reporting_views(
             self,
             callable,
             span,
@@ -342,14 +342,20 @@ impl TypeChecker {
         );
         self.native_borrow_pass = false;
         if !needs_input_flow {
-            place_bindings::settle(warnings, span, graph, &view_errors, &self.type_info);
+            place_bindings::settle(warnings, span, graph, &reports.view_errors, &self.type_info);
             self.drop_ordinary_input_calls(&identity);
             return;
         }
-        let view_refused = !view_errors.is_empty();
-        self.errors.extend(view_errors);
+        let prospective_only = reports.current_store_stop.is_some();
+        if let Some((stop, view_error_count)) = reports.current_store_stop {
+            place_bindings::settle(warnings, span, graph, &reports.view_errors, &self.type_info);
+            graph = Err(stop);
+            reports.view_errors.truncate(view_error_count);
+        }
+        let view_refused = !reports.view_errors.is_empty();
+        self.errors.extend(reports.view_errors);
         let mut output = self.settled_input_flow(graph, view_refused, borrow_conflicts_only, span);
-        if !place_bindings.is_empty() {
+        if !place_bindings.is_empty() && !prospective_only {
             place_bindings::settle_input(warnings, span, &mut output, &self.type_info);
         }
         // A conflict-only profile does not make an otherwise ordinary body require executable admission.

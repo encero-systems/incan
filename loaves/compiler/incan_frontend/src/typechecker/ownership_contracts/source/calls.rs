@@ -3,6 +3,7 @@
 //! dependencies and unresolved adaptations refuse this profile until their own facts are available.
 
 use super::call_results::{plain_result, primitive_display};
+use super::stores::{BuiltinInput, builtin_input};
 use super::{
     Access, Builder, Event, Loan, LoanId, LoanKind, OwnershipMode, Path, Permission, Place, Projection, ResolvedType,
     Root, Unavailable,
@@ -174,9 +175,8 @@ impl Builder<'_> {
         Ok(incoming)
     }
 
-    /// A supported builtin collection or carrier method reads or changes its receiver place after evaluating its
-    /// arguments. A collection element is fresh or Copy until values moved into a collection gain checked transfer
-    /// materialization.
+    /// A supported builtin collection or carrier method reads or changes its receiver after evaluating its
+    /// arguments. The selected builtin determines which of those inputs become receiver storage.
     pub(super) fn builtin_place_method(
         &mut self,
         receiver: &Spanned<Expr>,
@@ -191,7 +191,8 @@ impl Builder<'_> {
         } else {
             self.borrowed_input_source(receiver, span, incoming)?
         };
-        for argument in arguments {
+        let operation = self.checker.type_info.resolved_builtin_method_call(span);
+        for (index, argument) in arguments.iter().enumerate() {
             let CallArg::Positional(value) = argument else {
                 return Err(Unavailable {
                     span,
@@ -203,11 +204,23 @@ impl Builder<'_> {
                 && !self.transparent_selected_call_argument(value)
                 && !self.builtin_list_concat_argument(value)
             {
-                return Err(Unavailable {
+                self.project_store_after(Unavailable {
                     span: value.span,
                     reason: "a non-Copy builtin method argument needs checked ownership transfer materialization"
                         .into(),
-                });
+                })?;
+                let slot = operation
+                    .and_then(|method| builtin_input(method, self.checker.type_info.expr_type(receiver.span), index))
+                    .ok_or(Unavailable {
+                        span: value.span,
+                        reason: "builtin method store has no checked argument slot".into(),
+                    })?;
+                incoming = match slot {
+                    BuiltinInput::Store(destination) => self.stored_value(value, destination, incoming)?,
+                    BuiltinInput::Extend(element) => self.extend_stored_values(value, element, incoming)?,
+                    BuiltinInput::Observe => self.expression(value, incoming, false)?,
+                };
+                continue;
             }
             incoming = self.expression(value, incoming, false)?;
         }
