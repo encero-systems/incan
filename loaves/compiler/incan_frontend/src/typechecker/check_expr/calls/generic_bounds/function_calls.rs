@@ -432,6 +432,23 @@ impl TypeChecker {
                 !explicit_type_args.is_empty(),
             );
         }
+        if explicit_type_args.is_empty() && self.errors.len() == errors_before_call {
+            self.refuse_unsettled_call_type_params(
+                OpenTypeParamCall {
+                    callee: func_name,
+                    method: false,
+                    declaration: callee_identity.as_ref(),
+                    type_params: &info.type_params,
+                    bound_details: &info.type_param_bound_details,
+                    params: &info.params,
+                    return_type: &info.return_type,
+                    args,
+                    bindings: &type_bindings,
+                    span: call_span,
+                },
+                false,
+            );
+        }
         if explicit_arity_ok && self.errors.len() == errors_before_call {
             self.retain_body_ir_parameter_requirements(&resolved_params, args, callee_identity.as_ref());
             let templates =

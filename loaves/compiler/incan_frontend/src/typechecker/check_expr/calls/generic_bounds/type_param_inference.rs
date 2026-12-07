@@ -237,10 +237,8 @@ impl TypeChecker {
             return self.iterable_protocol_element_type(actual).map(|element| vec![element]);
         }
         match actual {
-            ResolvedType::Named(name) => self.instantiated_trait_args_for_type(name, &[], &bound.name),
-            ResolvedType::Generic(name, arguments) => {
-                self.instantiated_trait_args_for_type(name, arguments, &bound.name)
-            }
+            ResolvedType::Named(name) => self.unique_nominal_trait_arguments(name, &[], bound),
+            ResolvedType::Generic(name, arguments) => self.unique_nominal_trait_arguments(name, arguments, bound),
             ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) => self.source_bound_arguments(inner, bound),
             ResolvedType::SelfType => self.active_trait_self_bound(bound).map(|active| active.type_args),
             _ => None,

@@ -177,6 +177,21 @@ pub struct CallArtifacts {
     pub body_ir_generic_newtype_constructors: HashMap<crate::ast::Span, CanonicalSymbolId>,
 }
 
+impl CallArtifacts {
+    /// Select the arguments consumed by the executable call. An associated method's own arguments take priority
+    /// over any factory facts that may also include the receiver's parameters.
+    pub(crate) fn executable_type_arguments(&self, span: Span, associated: bool) -> Option<&[ResolvedType]> {
+        let native = self.body_ir_call_type_arguments.get(&span);
+        let monomorph = self.call_site_monomorph_type_args.get(&span);
+        if associated {
+            monomorph.or(native)
+        } else {
+            native.or(monomorph)
+        }
+        .map(Vec::as_slice)
+    }
+}
+
 /// The `message()` call one displayed `Error` adopter renders through (#1778).
 ///
 /// Resolved by the checker exactly as a written `value.message()` call: through the adopter's own method, a trait

@@ -115,7 +115,7 @@ impl TypeChecker {
         identity: Option<&CanonicalSymbolId>,
         written_type_arguments: bool,
     ) {
-        let names = body_ir_type_parameter_names(info);
+        let names = body_ir_type_parameter_names(&info.type_params, &info.type_param_bound_details);
         if names.is_empty()
             || args
                 .iter()
@@ -228,7 +228,7 @@ impl TypeChecker {
                 self.type_info.calls.inferred_call_result_types.insert(span, result);
             }
         } else {
-            self.retain_open_source_call(info, &names, &bindings, span, identity);
+            self.retain_open_source_call(info, &names, &bindings, legacy_bindings, span, identity);
         }
     }
 
@@ -548,9 +548,12 @@ impl TypeChecker {
 }
 
 /// The Body IR names of a function's type parameters, distinguishing bounded and Rust-capability-bounded binders.
-fn body_ir_type_parameter_names(info: &FunctionInfo) -> Vec<String> {
-    crate::body_ir_parameter_names::parameter_names(info.type_params.iter().map(|name| {
-        let bounds = info.type_param_bound_details.get(name);
+pub(super) fn body_ir_type_parameter_names(
+    parameters: &[String],
+    bound_details: &HashMap<String, Vec<TypeBoundInfo>>,
+) -> Vec<String> {
+    crate::body_ir_parameter_names::parameter_names(parameters.iter().map(|name| {
+        let bounds = bound_details.get(name);
         (
             name.as_str(),
             bounds.is_some_and(|bounds| !bounds.is_empty()),

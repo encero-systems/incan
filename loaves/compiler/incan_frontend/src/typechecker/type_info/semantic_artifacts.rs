@@ -221,9 +221,13 @@ pub struct ExpressionArtifacts {
 #[derive(Debug, Clone)]
 pub(crate) struct BodyIrOpenCall {
     pub span: Span,
+    /// Selected source function for a refusal if its lexical constraints leave a parameter open.
+    pub target: CanonicalSymbolId,
     pub parameters: Vec<String>,
     pub result: ResolvedType,
     pub bindings: HashMap<String, ResolvedType>,
+    /// Parameters already fixed by the caller's checked arguments or result context.
+    pub checked_parameters: Vec<usize>,
     /// This complete lexical group has passed explicit destination settlement.
     pub settled: bool,
     pub invalidated: bool,
