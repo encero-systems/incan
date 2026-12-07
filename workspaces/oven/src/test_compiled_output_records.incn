@@ -49,7 +49,9 @@ from compiler_body_values import (
 )
 from compiler_captured_sources import publish_captured_source_inputs
 from compiler_body_projection import projection_refusals
-from compiler_body_publication import prepare_captured_source_inputs, prepare_compiled_bodies, publish_compiled_bodies
+from compiler_body_publication import (
+    CapturedPosition, prepare_captured_source_inputs, prepare_compiled_bodies, publish_compiled_bodies,
+)
 from engine_capture import (
     CaptureOutcome, CaptureRequest, CapturedInput, InputRole, InputSelection, admitted_home, capture,
 )
@@ -693,6 +695,11 @@ def verify_linked_capture(mut unit: UnitDescription, root: Path) -> Result[None,
     assert len(declarations) == 2, "symlinked roots dropped captured declaration witnesses"
     assert declarations[0].origin == "app" and declarations[0].identity == "src/main.incn"
     assert declarations[1].origin == "provider" and declarations[1].identity == "lib"
+    assert len(prepared.positioned) == 2, "a fresh capture dropped a positioned write"
+    for slot in prepared.positioned.keys():
+        match prepared.positioned[slot]:
+            CapturedPosition.Staged(write) => assert write.as_ref().key == slot
+            _ => return Err("a fresh capture did not retain its staged write")
     first = store_result(commit(prepared.transaction))?
     path = paths[0]
     original = io_result(path.read_text("utf-8", "strict"))?
@@ -707,7 +714,9 @@ def verify_linked_capture(mut unit: UnitDescription, root: Path) -> Result[None,
     assert len(carried.keys) == 0, "an unchanged capture reported changed source records"
     assert len(carried.positioned) == 2, "an unchanged capture dropped a positioned record"
     for slot in carried.positioned.keys():
-        assert Some(carried.positioned[slot]) == store_result(get(first, slot))?
+        match carried.positioned[slot]:
+            CapturedPosition.Carried(value) => assert Some(value) == store_result(get(first, slot))?
+            _ => return Err("an unchanged capture did not keep its selected value")
     capture_keys = [
         encode_record_key(captured_source_key("app", "src/main.incn"))?,
         encode_record_key(captured_source_key("provider", "lib"))?,
