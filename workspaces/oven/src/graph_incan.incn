@@ -33,7 +33,7 @@ from unit_freshness import (
     vocabulary_facts,
 )
 from bakery_views import read_view
-from observation import observe
+from observation import observe, settle_watched_publication
 from unit_compiler import crate_name, run_compiler, write_unit
 from toolchain import NativeCrate, Toolchain
 from unit import UnitDescription, UnitLoaf, describe
@@ -259,7 +259,10 @@ pub def publish_prepared_graph(
     exported = replay_key(key)
     if staleness([graph], stamp, exported)? != "":
         publish_binary(graph, read_bytes(cached)?)?
+        settle_watched_publication(graph)?
         record(stamp, exported, [graph])?
+        # The proof and payload receipt also changed directory membership.
+        settle_watched_publication(directory)?
     return Ok(Some(observe(graph)?.stamp))
 
 
