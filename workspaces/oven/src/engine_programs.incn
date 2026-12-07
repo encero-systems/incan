@@ -280,6 +280,7 @@ pub def obtain(
     if preparation.whole != "":
         mut outcome = whole_unit_program(
             store, selector, ready, toolchain, console, preparation.whole, epoch_reads, view_retry, indexed_retry,
+            report_lowering,
         )?
         return Ok(finish_prepared_program(outcome, preparation.provider_bodies, preparation.diagnostics))
     compiled_key = match preparation.key:
@@ -659,7 +660,7 @@ def requested_unit(
     return Ok(described)
 
 
-def whole_unit_reason(ready: UnitDescription, unit_options: str) -> Result[str, str]:
+pub def whole_unit_reason(ready: UnitDescription, unit_options: str) -> Result[str, str]:
     """
     Why the records producer cannot give this unit per-declaration records, or empty when it can. Each reason is a gap
     the producer has yet to close; until it does, the engine compiles the unit whole, keyed by its full inputs.
@@ -698,6 +699,7 @@ def whole_unit_program(
     epoch_reads: int,
     view_retry: Option[NativeUnit],
     indexed_retry: Option[NativeUnit],
+    report_lowering: bool,
 ) -> Result[ProgramOutcome, str]:
     """
     Compile a unit the records producer cannot give per-declaration records whole, through the unit compiler the first
@@ -724,8 +726,16 @@ def whole_unit_program(
         return Err(compiled_key.refusal)
     key = linkage_key(compiled_key, development_link(ready, true))?
     binary = program_binary(ready)
+    report_attempt = whole_plan_report(ready, toolchain, compiled_key, report_lowering)?
+    let report_lease: Borrowed[Option[TemporaryDirectory]] = report_attempt
+    report_directory = match report_lease:
+        Some(attempt) => Some(attempt.path())
+        None => None
+    if let Some(report) = report_directory:
+        ask_installed_read_report(report)?
     produced = obtain_executable(
         ready, toolchain, binary, compiled_key, true, Some(store), true,
+        report_directory=report_directory,
         retry=program_retry(view_retry, indexed_retry, key.digest),
     )?
     if produced.code != 0:
@@ -747,22 +757,26 @@ def whole_unit_program(
     if produced.transaction is not None:
         sealed = Some(SealedProgram(fact=fact, binary=binary.0, shared=development_link(ready, true)))
     indexed = index_program(store, selector, unit, produced.transaction)?
-    return Ok(
-        ProgramOutcome(
-            code=0,
-            unit=Some(unit),
-            evaluations=produced.evaluations,
-            native_bakes=produced.native_bakes,
-            console=console,
-            epoch_reads=epoch_reads,
-            transaction=indexed,
-            claim=produced.claim,
-            prepared_warnings=produced.prepared_warnings,
-            sealed=sealed,
-            checker_reuse=summary,
-            whole_unit=whole,
-        ),
+    mut outcome = ProgramOutcome(
+        code=0,
+        unit=Some(unit),
+        evaluations=produced.evaluations,
+        native_bakes=produced.native_bakes,
+        console=console,
+        epoch_reads=epoch_reads,
+        transaction=indexed,
+        claim=produced.claim,
+        prepared_warnings=produced.prepared_warnings,
+        sealed=sealed,
+        checker_reuse=summary,
+        whole_unit=whole,
     )
+    if let Some(report) = report_directory:
+        reads, demands = installed_read_report(report)?
+        outcome.frame_reads = reads
+        outcome.graph_demands = demands
+    drop(report_attempt)
+    return Ok(outcome)
 
 
 pub def view_sealed(store: Path, sealed: Option[SealedProgram]) -> Result[None, str]:
@@ -889,6 +903,17 @@ def request_epoch(store: Path, revision: str, captured: Option[BuildEpoch], hand
     match captured:
         Some(epoch) => return Ok(epoch)
         None => return load_epoch(store, revision, program_view(handle)?)
+
+
+def whole_plan_report(
+    unit: UnitDescription, toolchain: Toolchain, key: Key, requested: bool,
+) -> Result[Option[TemporaryDirectory], str]:
+    """Keep the explicitly requested whole plan report private for the compiler activation that produces it."""
+    if not requested:
+        return Ok(None)
+    parent = plan_record_report_path(unit, key, toolchain.typed_unit_descriptions()).parent()
+    io_result(parent.mkdir(true, true))?
+    return Ok(Some(io_result(TemporaryDirectory.try_new_with("plan-report-", "", Some(parent)))?))
 
 
 def produced_fact(found: Option[Fact]) -> Result[Fact, str]:
