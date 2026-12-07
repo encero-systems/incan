@@ -147,10 +147,10 @@ fn explicit_input_variant_payload_accepts_only_fresh_closed_calls() -> Result<()
     Ok(())
 }
 
-/// A builtin list slice with a closed borrow-free result reads its checked base and bounds. A user-selected slice
-/// operator continues through the selected-call refusal rather than borrowing builtin list semantics.
+/// A builtin slice with a borrow-free result reads its checked base and bounds. A user-selected slice operator
+/// continues through the selected-call refusal.
 #[test]
-fn explicit_input_list_slice_requires_builtin_borrow_free_facts() -> Result<(), Box<dyn std::error::Error>> {
+fn explicit_input_slice_requires_builtin_borrow_free_facts() -> Result<(), Box<dyn std::error::Error>> {
     let accepted = checked(
         "def inspect(rows: Borrowed[list[list[str]]], proof: Owned[int] = 0) -> int:\n    return len(rows[1:])\n",
     )?;
@@ -162,6 +162,28 @@ fn explicit_input_list_slice_requires_builtin_borrow_free_facts() -> Result<(), 
             .explicit_input_flow
             .iter()
             .any(|(owner, flow)| { owner.declaration_name == "inspect" && matches!(flow, InputFlow::Checked { .. }) })
+    );
+
+    let plain = checked("def tail(text: Borrowed[str]) -> str:\n    return text[1:]\n")?;
+    assert!(plain.errors.is_empty(), "{:?}", plain.errors);
+    let graph = source_graph(
+        "def tail(text: Borrowed[str], start: int, end: int, step: int) -> Owned[str]:\n    return text[start:end:step]\n",
+    )?
+    .map_err(|error| error.reason)?;
+    let accesses: Vec<_> = graph
+        .nodes
+        .iter()
+        .filter_map(|node| match &node.event {
+            flow::Event::Access { place, access, .. } => match &place.root {
+                flow::Root::Binding(identity) => Some((identity.declaration_name.as_str(), *access)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        accesses,
+        ["text", "start", "end", "step"].map(|name| (name, flow::Access::Read))
     );
 
     let refused = checked(

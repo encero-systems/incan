@@ -556,7 +556,7 @@ impl Builder<'_> {
             Expr::Binary(left, operation, right) => {
                 self.binary_expression(expression, left, operation, right, incoming)
             }
-            Expr::Slice(base, slice) => self.builtin_list_slice(base, slice, expression.span, incoming),
+            Expr::Slice(base, slice) => self.builtin_slice(base, slice, expression.span, incoming),
             Expr::ListComp(comprehension) => self.list_comprehension(comprehension, expression.span, incoming),
             Expr::DictComp(comprehension) => self.dict_comprehension(comprehension, expression.span, incoming),
             Expr::Surface(surface) if super::builtins::awaited(surface).is_some() => {
@@ -852,9 +852,9 @@ impl Builder<'_> {
         Ok(outgoing)
     }
 
-    /// A checker-selected builtin list slice reads its stored base and Copy bounds, then returns fresh storage. A
-    /// selected user operator was refused before dispatch, and reference-carrying elements need dependency facts.
-    fn builtin_list_slice(
+    /// A checked builtin text or list slice reads its base and Copy bounds, then returns fresh storage. A selected
+    /// user operator needs callable access facts, and reference-carrying list elements need dependency facts.
+    fn builtin_slice(
         &mut self,
         base: &Spanned<Expr>,
         slice: &crate::ast::SliceExpr,
@@ -863,24 +863,22 @@ impl Builder<'_> {
     ) -> Result<Vec<usize>, Unavailable> {
         let base_ty = self.checker.type_info.expr_type(base.span).ok_or(Unavailable {
             span,
-            reason: "list slice has no checked base type".into(),
+            reason: "slice has no checked base type".into(),
         })?;
         let result_ty = self.checker.type_info.expr_type(span).ok_or(Unavailable {
             span,
-            reason: "list slice has no checked result type".into(),
+            reason: "slice has no checked result type".into(),
         })?;
-        let builtin_list = |ty: &ResolvedType| {
-            matches!(ty, ResolvedType::Generic(name, arguments)
+        let builtin_list = base_ty == result_ty
+            && matches!(base_ty, ResolvedType::Generic(name, arguments)
                 if collections::from_str(name) == Some(CollectionTypeId::List) && arguments.len() == 1)
-        };
-        if base_ty != result_ty
-            || !builtin_list(base_ty)
-            || self.checker.type_holds_borrow(result_ty)
-            || self.checker.type_holds_native_loan(result_ty)
-        {
+            && !self.checker.type_holds_borrow(result_ty)
+            && !self.checker.type_holds_native_loan(result_ty);
+        let builtin_text = *result_ty == ResolvedType::Str && self.checker.is_builtin_text_slice_base(base_ty);
+        if !builtin_list && !builtin_text {
             return Err(Unavailable {
                 span,
-                reason: "slice needs builtin borrow-free list facts".into(),
+                reason: "slice needs builtin borrow-free list or text facts".into(),
             });
         }
         let mut outgoing = self.expression(base, incoming, false)?;

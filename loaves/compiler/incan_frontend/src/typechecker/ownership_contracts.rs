@@ -91,6 +91,11 @@ pub(super) enum InputCallKind {
 impl TypeChecker {
     /// Return the runtime value beneath one canonical ownership wrapper in a checked type position.
     pub(in crate::typechecker) fn explicit_ownership_value_type(&self, ty: &ResolvedType) -> Option<ResolvedType> {
+        self.explicit_ownership_value_type_ref(ty).cloned()
+    }
+
+    /// Inspect the runtime value beneath one canonical ownership wrapper without copying its type.
+    pub(super) fn explicit_ownership_value_type_ref<'ty>(&self, ty: &'ty ResolvedType) -> Option<&'ty ResolvedType> {
         let ResolvedType::Generic(name, arguments) = ty else {
             return None;
         };
@@ -98,7 +103,7 @@ impl TypeChecker {
         let [underlying] = arguments.as_slice() else {
             return None;
         };
-        Some(underlying.clone())
+        Some(underlying)
     }
 
     /// The body writer starts with isolated references. Retain the prepared parameter bindings before statement
