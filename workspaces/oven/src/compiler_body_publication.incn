@@ -1,9 +1,7 @@
 """Publish successful compiler body outputs into the ranked record graph."""
 
-from pub::incan_platform.trace import enter_producer, finish_producer
 from std.fs import Path
 from pub::incan_mir_plan import INTERFACE_REPORT, LoweringEvent, decode_lowering_event, decode_lowering_refusal, decode_native_interface
-from pub::incan_mir_plan import LoweringDemands, decode_plan_function_record
 from pub::incan_platform.store import Snapshot, Transaction, begin, commit, get, stage_delete, stage_put
 from pub::internal_models import (
     CompiledBodyDependencyRead,
@@ -52,15 +50,14 @@ from compiler_prepared_records import PreparedBodyRecordSource
 pub from compiler_prepared_records import prepared_product_request
 from compiler_namespace_products import ExecutableCallInputs
 from compiler_lowering_order import LoweringOrders
-from compiler_lowering_sources import LoweringBody, add_fresh_lowering_witnesses, body_value, lowering_event_source
+from compiler_lowering_sources import LoweringBody, add_fresh_lowering_witnesses, body_value
 from compiler_plan_modules import (
     PlanModuleAdmissions,
-    StagedPlan,
     plan_module_admissions,
     stage_plan_modules,
-    staged_plan,
 )
-from compiler_plan_values import AdmittedPlanModule, RetainedPlanInputs, carried_lowering_demand
+from compiler_plan_values import AdmittedPlanModule, RetainedPlanInputs
+from compiler_body_demand_settlement import stage_scalar_lowering
 from compiler_body_fallbacks import fallback_lowering_event, retained_namespace_event
 from compiler_body_projection import (
     dependency_projection_refusal,
@@ -1034,91 +1031,13 @@ def prepare_lowering_records(
         if value.symbol in bodies:
             return Err("multiple graph-eligible Body IR owners have the same canonical identity")
         bodies[value.symbol] = value
-    namespace_files = [namespace.module for namespace in namespaces]
-    mut member_inputs: Dict[str, tuple[str, str]] = {}
-    for namespace in namespaces:
-        for witness in namespace.member_witnesses:
-            if len(witness) != 3 or witness[0] in member_inputs:
-                return Err("ambiguous compiled namespace member in the lowering request")
-            member_inputs[witness[0]] = (namespace.module, witness[1])
-    mut plan_keys: list[RecordKey] = []
-    mut staged: list[StagedPlan] = []
-    mut interface_namespace = 0
-    mut demands = LoweringDemands.new()
-    mut work = LoweringDemandWork()
-    # Scalar demand and plan suppliers settle before the entry-binding contribution reads main's demand.
-    for event in events:
-        if event.role == "entry":
-            continue
-        event_identity = event.identity
-        witness = match lowering_event_source(
-            source,
-            orders,
-            selected,
-            cutoff,
-            unit,
-            origin,
-            event,
-            bodies,
-            rechecked,
-            fallbacks,
-            namespace_files,
-            member_inputs,
-        )?:
-            Some(value) => value
-            None => continue
-
-        key = event.key
-        function = event.function
-        product = event.product
-        identity = witness.identity
-        position = witness.order
-        if position.rank > interface_namespace:
-            interface_namespace = position.rank
-        demand_key = body_key("lowering-demand", origin, identity, function, key)
-        plan_key = body_key("plan-function", origin, identity, "body:" + function, key)
-        mut demand_value: bytes = b""
-        mut expected_digest = ""
-        mut carried: Option[tuple[bytes, str]] = None
-        if event.reused:
-            carried = carried_lowering_demand(selected, retained_plans, plan_key, demand_key, product)?
-        match carried:
-            Some(value) =>
-                demand_value = value[0]
-                expected_digest = value[1]
-                work.reuses += 1
-            None =>
-                attempt = enter_producer("oven", "lowering-demand", identity, key)
-                record = decode_plan_function_record(product)?
-                demand_value = demands.encode(record.inputs, record.function)?
-                finish_producer(attempt, "produced")
-                work.evaluations += 1
-        demand_receipt = source.receipt(scope, demand_key, witness.body_reads, position.evidence)?
-        _ = prepare_evaluation(
-            prepared,
-            "lowering-demand-" + identity,
-            ProducerRank(namespace=position.rank, stage=ProducerStage.LoweringDemand, dependency=0),
-            demand_value,
-            demand_receipt,
-            expected_value_digest=expected_digest,
-        )?
-        source.add(encode_record_key(demand_key)?, demand_value)
-        plan_receipt = source.receipt(
-            scope,
-            plan_key,
-            [prepared_product_request(demand_key)] + witness.signature_reads,
-            position.evidence,
-        )?
-        _ = prepare_evaluation(
-            prepared,
-            "plan-function-" + identity,
-            ProducerRank(namespace=position.rank, stage=ProducerStage.PlanFunction, dependency=0),
-            product,
-            plan_receipt,
-        )?
-        source.add(encode_record_key(plan_key)?, product)
-        plan_keys.append(plan_key)
-        staged.append(staged_plan(witness.module, event, identity, event_identity, function, key, plan_key, position)?)
+    scalar = stage_scalar_lowering(
+        prepared, source, orders, scope, selected, cutoff, unit, origin, events, bodies, rechecked, fallbacks,
+        namespaces, retained_plans,
+    )?
+    mut plan_keys = scalar.keys
+    mut interface_namespace = scalar.namespace
+    work = LoweringDemandWork(evaluations=scalar.evaluations, reuses=scalar.reuses)
     for event in events:
         if event.role != "entry":
             continue
@@ -1181,7 +1100,7 @@ def prepare_lowering_records(
         selected,
         origin,
         rechecked,
-        staged,
+        scalar.plans,
         admissions,
         admitted,
         cutoff,
