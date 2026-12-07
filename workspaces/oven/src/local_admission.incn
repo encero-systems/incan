@@ -19,12 +19,14 @@ from git_pins import GitPins, LocalPin
 from git_store import GitStore
 from loaf_sources import LoafSelection, loaf_archive_entries, loaf_sources, named_documents, source_root_for
 from manifest_intent import ManifestSnapshot, decoded_manifest, intent_from_snapshot
-from observation import trace
+from observation import ObservationClock, trace
 from source_archive_codec import TarEntry, archive_digest
 from error_text import intake_result
 
 
-pub def admit_local(mut pins: GitPins, directory: Path, snapshot: ManifestSnapshot) -> Result[LocalPin, str]:
+pub def admit_local(
+    mut pins: GitPins, directory: Path, snapshot: ManifestSnapshot, mut clock: BorrowedMut[ObservationClock],
+) -> Result[LocalPin, str]:
     """
     Admit the local Loaf at `directory`, whose manifest is `snapshot`, by copy, unless an admission already answers,
     and return the pin that admits it.
@@ -56,7 +58,7 @@ pub def admit_local(mut pins: GitPins, directory: Path, snapshot: ManifestSnapsh
         digest = archive_digest(entries)?
         if digest != pin.digest:
             return Err(changed_refusal(pin, recorder, digest))
-        _ = store.admit(directory, name, entries)?
+        _ = store.admit(directory, name, entries, clock)?
         pins.pin_local(pin, "")
         return Ok(pin)
     # 3. A first admission, or one `oven update` asked for.
@@ -64,7 +66,7 @@ pub def admit_local(mut pins: GitPins, directory: Path, snapshot: ManifestSnapsh
         return Err(not_pinned(name, directory))
     entries = loaf_archive_entries(directory, loaf_sources(selection)?, snapshot.evidence.raw_bytes)?
     trace(f"local Loaf {name} at {directory.0}: {len(entries)} selected files")
-    digest = store.admit(directory, name, entries)?
+    digest = store.admit(directory, name, entries, clock)?
     line = admission_line(name, directory, entries, digest)
     admitted = LocalPin(name=name, directory=directory.0, digest=digest)
     pins.pin_local(admitted, line)
