@@ -61,10 +61,10 @@ struct Origins {
     origins: Vec<String>,
 }
 
-/// Encode compiler-owned facts without persisting JSON, physical source roots or span-bearing declaration IDs.
-pub fn encode_graph(records: &[CodegraphRecord], root: &Path) -> Result<Vec<u8>, GraphArtifactError> {
+/// Consume compiler-owned facts as their portable rows are encoded.
+pub fn encode_graph(records: Vec<CodegraphRecord>, root: &Path) -> Result<Vec<u8>, GraphArtifactError> {
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let ids = paths::identities(records, &root)?;
+    let ids = paths::identities(&records, &root)?;
     let mut fields = BTreeMap::new();
     let mut payload = Vec::new();
     let mut entries = Vec::with_capacity(records.len());
@@ -95,6 +95,7 @@ pub fn encode_graph(records: &[CodegraphRecord], root: &Path) -> Result<Vec<u8>,
         });
         payload.extend_from_slice(&bytes);
     }
+    drop(ids);
     let mut names: Vec<_> = fields.into_iter().collect();
     names.sort_by_key(|(_, index)| *index);
     let index = Index {
@@ -105,20 +106,30 @@ pub fn encode_graph(records: &[CodegraphRecord], root: &Path) -> Result<Vec<u8>,
         schema_version: crate::CODEGRAPH_SCHEMA_VERSION,
         origins: origins.into_iter().collect(),
     };
-    let mut bytes = GRAPH_ARTIFACT_VERSION.to_le_bytes().to_vec();
+    let mut prefix = GRAPH_ARTIFACT_VERSION.to_le_bytes().to_vec();
     for section in [
         postcard::to_allocvec(&origins).map_err(|error| GraphArtifactError::Malformed(error.to_string()))?,
         postcard::to_allocvec(&index).map_err(|error| GraphArtifactError::Malformed(error.to_string()))?,
     ] {
-        bytes.extend_from_slice(
+        prefix.extend_from_slice(
             &u64::try_from(section.len())
                 .map_err(|error| GraphArtifactError::Malformed(error.to_string()))?
                 .to_le_bytes(),
         );
-        bytes.extend_from_slice(&section);
+        prefix.extend_from_slice(&section);
     }
-    bytes.extend_from_slice(&payload);
-    Ok(bytes)
+    drop(index);
+    drop(origins);
+    // The index needs the encoded row sizes. Once it is ready, move the rows within their own buffer.
+    let payload_length = payload.len();
+    let prefix_length = prefix.len();
+    payload
+        .try_reserve_exact(prefix_length)
+        .map_err(|error| GraphArtifactError::Malformed(error.to_string()))?;
+    payload.resize(payload_length + prefix_length, 0);
+    payload.copy_within(..payload_length, prefix_length);
+    payload[..prefix_length].copy_from_slice(&prefix);
+    Ok(payload)
 }
 
 /// Read a graph file's package origins from the bytes ahead of its record index: the version, then the origins section.
@@ -432,17 +443,17 @@ mod tests {
                 degraded: false,
             }),
         ];
-        let encoded = encode_graph(&records, Path::new("."))?;
+        let mut expected = records
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<Result<Vec<_>, _>>()?;
+        let encoded = encode_graph(records, Path::new("."))?;
         let graph = GraphArtifact::decode(&encoded)?;
         for entry in &graph.index.entries {
             let offset = usize::try_from(entry.offset)?;
             let length = usize::try_from(entry.length)?;
             assert_eq!(&graph.payload[offset..offset + length][..4], b"CRMB");
         }
-        let mut expected = records
-            .iter()
-            .map(serde_json::to_value)
-            .collect::<Result<Vec<_>, _>>()?;
         for value in &mut expected {
             super::paths::restore(value, Path::new("."));
         }
@@ -575,7 +586,7 @@ mod tests {
 
     #[test]
     fn the_origins_index_holds_what_a_full_decode_of_the_records_collects() -> Result<(), Box<dyn std::error::Error>> {
-        let graph = GraphArtifact::decode(&encode_graph(&origin_records()?, Path::new("."))?)?;
+        let graph = GraphArtifact::decode(&encode_graph(origin_records()?, Path::new("."))?)?;
         let expected = vec![
             package("lib_a", "m"),
             package("lib_b", "n"),
@@ -589,7 +600,7 @@ mod tests {
 
     #[test]
     fn the_origins_read_decodes_no_reference_call_or_import_record() -> Result<(), Box<dyn std::error::Error>> {
-        let mut encoded = encode_graph(&origin_records()?, Path::new("."))?;
+        let mut encoded = encode_graph(origin_records()?, Path::new("."))?;
         let graph = GraphArtifact::decode(&encoded)?;
         let reference = graph
             .index
@@ -608,7 +619,7 @@ mod tests {
 
     #[test]
     fn a_graph_without_the_origins_index_is_refused_with_its_reason() -> Result<(), Box<dyn std::error::Error>> {
-        let mut encoded = encode_graph(&origin_records()?, Path::new("."))?;
+        let mut encoded = encode_graph(origin_records()?, Path::new("."))?;
         encoded[..4].copy_from_slice(&2u32.to_le_bytes());
         let Err(refusal) = GraphArtifact::decode(&encoded) else {
             return Err("a version 2 graph was read".into());
@@ -624,7 +635,7 @@ mod tests {
     #[test]
     fn a_graph_file_answers_its_origins_from_the_bytes_ahead_of_its_records() -> Result<(), Box<dyn std::error::Error>>
     {
-        let encoded = encode_graph(&origin_records()?, Path::new("."))?;
+        let encoded = encode_graph(origin_records()?, Path::new("."))?;
         let graph = GraphArtifact::decode(&encoded)?;
         let directory = std::env::temp_dir().join(format!("incan-codegraph-origins-{}", std::process::id()));
         std::fs::create_dir_all(&directory)?;

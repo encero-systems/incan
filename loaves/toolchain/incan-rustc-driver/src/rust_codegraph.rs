@@ -15,6 +15,8 @@ use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+const STAGED_GRAPH: &str = "graph";
+
 /// Analyze a Rust invocation and publish only a complete checked graph. Failed analysis never creates a cache entry.
 pub fn export(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     run(arguments, false)
@@ -25,7 +27,7 @@ pub fn compile(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     run(arguments, true)
 }
 
-/// One observer serves inspection and compilation; the latter publishes a graph only after code generation succeeds.
+/// Stage graph bytes while analysis is available and publish only after the requested compilation succeeds.
 fn run(arguments: &[String], codegen: bool) -> Result<(), Box<dyn std::error::Error>> {
     let [output, root, rustc_arguments @ ..] = arguments else {
         return Err("usage: --rust-codegraph OUTPUT ROOT RUSTC_ARGS...".into());
@@ -33,24 +35,22 @@ fn run(arguments: &[String], codegen: bool) -> Result<(), Box<dyn std::error::Er
     let mut args = vec!["incan-rustc-driver".to_owned()];
     args.extend_from_slice(rustc_arguments);
     let mut callbacks = Observer {
-        root: root.clone(),
-        records: Vec::new(),
+        root,
+        output: Path::new(output),
+        graph: None,
         codegen,
+        timing: crate::native_timing::Timing::requested(),
     };
     let capture = crate::native_timing::Capture::begin();
     let analyzed = rustc_driver::catch_fatal_errors(|| rustc_driver::run_compiler(&args, &mut callbacks));
     drop(capture);
     analyzed.map_err(|_| "Rust analysis failed; no graph was published")?;
+    callbacks.timing.mark("rust_graph_compiler_finished");
+    let graph = callbacks.graph.ok_or("Rust analysis produced no graph")??;
     if codegen {
         canonicalize_rlib(rustc_arguments)?;
     }
-    if callbacks.records.is_empty() {
-        return Err("Rust analysis produced no graph".into());
-    }
-    write_graph(
-        output,
-        &incan_codegraph::artifact::encode_graph(&callbacks.records, std::path::Path::new(root))?,
-    )?;
+    publish_graph(callbacks.output, graph)?;
     Ok(())
 }
 
@@ -333,53 +333,76 @@ fn canonical_member_name(length: usize, digest: &[u8; 32]) -> Result<Vec<u8>, Bo
     Ok(name)
 }
 
-/// Publish encoded Rust graph bytes and retain the requested path in any filesystem refusal.
-fn write_graph(output: &str, bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
-    std::fs::write(output, bytes).map_err(|error| format!("cannot write Rust codegraph {output}: {error}").into())
+/// Write the graph once on the output filesystem, where a failed compile can discard it without publishing it.
+fn stage_graph(output: &Path, bytes: &[u8]) -> Result<tempfile::TempDir, String> {
+    let parent = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let refusal = |error| format!("cannot write Rust codegraph {}: {error}", output.display());
+    let stage = tempfile::tempdir_in(parent).map_err(refusal)?;
+    std::fs::write(stage.path().join(STAGED_GRAPH), bytes).map_err(refusal)?;
+    Ok(stage)
 }
 
-/// Retain records outside rustc's arena; the caller decides whether this invocation continues through codegen.
-struct Observer {
-    root: String,
-    records: Vec<CodegraphRecord>,
+/// Make the complete graph visible after rustc and archive canonicalization have succeeded.
+fn publish_graph(output: &Path, stage: tempfile::TempDir) -> Result<(), String> {
+    std::fs::rename(stage.path().join(STAGED_GRAPH), output)
+        .map_err(|error| format!("cannot write Rust codegraph {}: {error}", output.display()))
+}
+
+/// Carry only the staged graph path into native compilation. Dropping it retires an unpublished graph.
+struct Observer<'a> {
+    root: &'a str,
+    output: &'a Path,
+    graph: Option<Result<tempfile::TempDir, String>>,
     /// Compilation continues only for an ordinary unit build; inspection remains analysis-only.
     codegen: bool,
+    timing: crate::native_timing::Timing,
 }
 
-impl rustc_driver::Callbacks for Observer {
+impl rustc_driver::Callbacks for Observer<'_> {
     /// Give hand-written Rust invocations the same opt-in phase diagnostics as Incan's native boundary.
     fn config(&mut self, config: &mut interface::Config) {
-        crate::native_timing::Timing::requested().configure(config);
+        self.timing.configure(config);
         crate::cross_target::configure(config);
         if self.codegen {
             config.override_queries = Some(|_session, providers| crate::native_timing::provide_codegen(providers));
         }
     }
 
-    /// Extract only after name resolution and type checking succeeded; method targets come from typeck results.
+    /// Extract checked facts while type tables are available, then release the graph heap before LLVM starts.
     fn after_analysis(&mut self, _compiler: &interface::Compiler, tcx: TyCtxt<'_>) -> rustc_driver::Compilation {
-        self.records.push(CodegraphRecord::Header(CodegraphHeaderRecord {
+        let mut records = vec![CodegraphRecord::Header(CodegraphHeaderRecord {
             schema_version: CODEGRAPH_SCHEMA_VERSION,
             compiler_version: incan_lang::version::INCAN_VERSION.to_owned(),
             mode: CodegraphMode::Strict,
-            root_path: self.root.clone(),
+            root_path: self.root.to_owned(),
             languages: vec![CodegraphLanguage::Rust],
             package: Some(CodegraphPackage {
                 name: std::env::var("CARGO_PKG_NAME")
                     .ok()
                     .or_else(|| Some(tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).to_string())),
                 version: std::env::var("CARGO_PKG_VERSION").ok(),
-                root_path: Some(self.root.clone()),
+                root_path: Some(self.root.to_owned()),
             }),
             semantic_contexts: Vec::new(),
             degraded: false,
-        }));
+        })];
         // Identities must print identically in a defining crate and a consumer, regardless of reexports or aliases.
         with_resolve_crate_name!(with_no_trimmed_paths!(with_no_visible_paths!({
-            crate::rust_graph_records::declarations(tcx, &mut self.records);
-            crate::rust_graph_bodies::references(tcx, &mut self.records);
+            crate::rust_graph_records::declarations(tcx, &mut records);
+            crate::rust_graph_bodies::references(tcx, &mut records);
         })));
-        if self.codegen {
+        self.timing.mark("rust_graph_facts_captured");
+        let graph = incan_codegraph::artifact::encode_graph(records, Path::new(self.root))
+            .map_err(|error| error.to_string())
+            .and_then(|bytes| stage_graph(self.output, &bytes));
+        incan_platform::release_free_heap();
+        self.timing.mark("rust_graph_heap_released");
+        let staged = graph.is_ok();
+        self.graph = Some(graph);
+        if self.codegen && staged {
             rustc_driver::Compilation::Continue
         } else {
             rustc_driver::Compilation::Stop
@@ -389,7 +412,7 @@ impl rustc_driver::Callbacks for Observer {
 
 #[cfg(test)]
 mod tests {
-    use super::{ARCHIVE_MAGIC, canonicalize_archive, write_graph};
+    use super::{ARCHIVE_MAGIC, canonicalize_archive, publish_graph, stage_graph};
 
     /// One `ar` member header: the name field, zero times and owners, and the payload size.
     fn header(name: &str, size: usize) -> Vec<u8> {
@@ -454,21 +477,23 @@ mod tests {
         Ok(())
     }
 
-    /// A graph publication failure identifies the exact output that could not be written.
+    /// Staging preserves the previous graph until publication and names an unusable output path.
     #[test]
-    fn write_refusal_names_output_path() -> Result<(), Box<dyn std::error::Error>> {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let output = std::env::current_dir()?
-            .join(format!("incan-absent-codegraph-parent-{unique}"))
-            .join("unit.incngraph")
-            .display()
-            .to_string();
-        match write_graph(&output, b"graph") {
-            Err(error) if error.to_string().contains(&output) => Ok(()),
-            Err(error) => Err(format!("write refusal omitted `{output}`: {error}").into()),
-            Ok(()) => Err(format!("unexpectedly wrote graph to `{output}`").into()),
+    fn graph_stays_staged_until_publication() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let output = directory.path().join("unit.incngraph");
+        std::fs::write(&output, b"old graph")?;
+        drop(stage_graph(&output, b"unpublished graph")?);
+        let graph = stage_graph(&output, b"new graph")?;
+        assert_eq!(std::fs::read(&output)?, b"old graph");
+        publish_graph(&output, graph)?;
+        assert_eq!(std::fs::read(&output)?, b"new graph");
+
+        let output = directory.path().join("absent").join("unit.incngraph");
+        match stage_graph(&output, b"graph") {
+            Err(error) if error.contains(output.to_string_lossy().as_ref()) => Ok(()),
+            Err(error) => Err(format!("write refusal omitted `{}`: {error}", output.display()).into()),
+            Ok(_) => Err(format!("unexpectedly staged graph for `{}`", output.display()).into()),
         }
     }
 }

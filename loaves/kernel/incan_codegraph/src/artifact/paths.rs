@@ -9,8 +9,8 @@ use sha2::{Digest, Sha256};
 use super::GraphArtifactError;
 use crate::CodegraphRecord;
 
-/// Map declarations from compiler-proven span-free identities and make every other local linkage opaque. File and
-/// call occurrence IDs remain export-local; their source anchors live separately in Loaf-relative span fields.
+/// Map only the links that need rewriting. File and call occurrence IDs remain export-local; their source anchors
+/// live separately in Loaf-relative span fields.
 pub(super) fn identities(
     records: &[CodegraphRecord],
     root: &Path,
@@ -28,10 +28,10 @@ pub(super) fn identities(
             _ => None,
         })
         .unwrap_or_default();
+    let root = root.to_string_lossy();
     let mut result = BTreeMap::new();
     for record in records {
-        let value = serde_json::to_value(record)?;
-        let Some(id) = value.get("id").and_then(Value::as_str) else {
+        let Some(id) = linkage_id(record) else {
             continue;
         };
         let identity = match record {
@@ -40,11 +40,10 @@ pub(super) fn identities(
             {
                 serde_json::to_vec(&declaration.stable_identity)?
             }
-            _ if id.contains(root.to_string_lossy().as_ref()) => {
-                id.replace(root.to_string_lossy().as_ref(), "@loaf").into_bytes()
-            }
+            _ if id.contains(root.as_ref()) => id.replace(root.as_ref(), "@loaf").into_bytes(),
             _ => {
-                result.insert(id.to_owned(), id.to_owned());
+                // Preserve the last occurrence's decision even when it leaves a repeated ID unchanged.
+                result.remove(id);
                 continue;
             }
         };
@@ -55,6 +54,29 @@ pub(super) fn identities(
         result.insert(id.to_owned(), format!("graph:{:x}", digest.finalize()));
     }
     Ok(result)
+}
+
+/// Borrow the export-local link key directly from the record. The header has no link key.
+fn linkage_id(record: &CodegraphRecord) -> Option<&str> {
+    let id = match record {
+        CodegraphRecord::Header(_) => return None,
+        CodegraphRecord::File(record) => &record.id,
+        CodegraphRecord::Namespace(record) => &record.id,
+        CodegraphRecord::Module(record) => &record.id,
+        CodegraphRecord::Declaration(record) => &record.id,
+        CodegraphRecord::Import(record) => &record.id,
+        CodegraphRecord::Export(record) => &record.id,
+        CodegraphRecord::Reference(record) => &record.id,
+        CodegraphRecord::Call(record) => &record.id,
+        CodegraphRecord::Containment(record) => &record.id,
+        CodegraphRecord::Diagnostic(record) => &record.id,
+        CodegraphRecord::Registry(record) => &record.id,
+        CodegraphRecord::CBinding(record) => &record.id,
+        CodegraphRecord::CBindingCall(record) => &record.id,
+        CodegraphRecord::CBindingFacade(record) => &record.id,
+        CodegraphRecord::Capability(record) => &record.id,
+    };
+    Some(id)
 }
 
 /// Relativize a source anchor lexically, including legitimate shared sources outside a Loaf's own directory.

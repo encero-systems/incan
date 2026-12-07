@@ -54,7 +54,7 @@ fn export(
     }
     std::fs::write(
         output,
-        incan_codegraph::artifact::encode_graph(&records, &unit.project_root)?,
+        incan_codegraph::artifact::encode_graph(records, &unit.project_root)?,
     )?;
     Ok(())
 }
