@@ -63,6 +63,7 @@ pub class PreparedBodyRecordSource with RecordSource:
 
     scope: ReadScope
     values: Dict[str, bytes] = {}
+    positioned_bodies: Dict[str, RecordKey] = {}
     executable_scope_digests: Dict[str, str] = {}
     # The unit's compiler generation record: every receipt this source authenticates also reads it, so a checked
     # record is reused only under the compiler that wrote it.
@@ -80,6 +81,18 @@ pub class PreparedBodyRecordSource with RecordSource:
     pub def add(mut self, key: str, value: bytes) -> None:
         """Make one exact pending value available to later producers in the same transaction."""
         self.values[key] = value
+
+    pub def add_positioned_body(mut self, key: RecordKey, value: bytes) -> Result[None, str]:
+        """Publish the current frame to the transaction and identify the owner whose demand may need rebinding."""
+        self.add(encode_record_key(key)?, value)
+        self.positioned_bodies[key.identity] = key
+        return Ok(None)
+
+    pub def positioned_body(self, identity: str) -> Option[RecordKey]:
+        """Find the exact frame staged by the current compiler dispatch, if it reported this owner."""
+        if identity in self.positioned_bodies:
+            return Some(self.positioned_bodies[identity])
+        return None
 
     pub def add_verified_executable_scope(mut self, key: str, digest: str) -> None:
         """Remember the complete digest checked before the transaction staged this scope."""
@@ -101,6 +114,7 @@ pub class PreparedBodyRecordSource with RecordSource:
         """Bind the same staged values to the next producer profile without weakening its read-scope check."""
         scope = ReadScope(snapshot=self.scope.snapshot, profile=profile)
         return PreparedBodyRecordSource(scope=scope, values=self.values, compiler=self.compiler,
+            positioned_bodies=self.positioned_bodies,
             executable_scope_digests=self.executable_scope_digests)
 
     pub def receipt(

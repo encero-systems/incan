@@ -754,7 +754,8 @@ pub fn closed_scalar_scopes(
     scopes
 }
 
-/// Record plain scalar calls through checked declarations. Primitive printing needs no display implementation lookup.
+/// Record plain scalar calls through checked declarations, including operands of formatting that selected no
+/// source display method.
 fn collect_scalar_lookup_names(
     value: &crate::ast::Spanned<crate::ast::Expr>,
     function: &crate::ast::FunctionDecl,
@@ -762,7 +763,7 @@ fn collect_scalar_lookup_names(
     facts: &crate::typechecker::TypeCheckInfo,
     names: &mut BTreeSet<String>,
 ) -> bool {
-    use crate::ast::{CallArg, Expr};
+    use crate::ast::{CallArg, Expr, FStringFormat, FStringPart};
     use crate::symbols::ResolvedType;
     use incan_lang::lang::builtins::BuiltinFnId;
     use incan_semantics_core::SemanticSourceTargetKind;
@@ -783,6 +784,17 @@ fn collect_scalar_lookup_names(
     match &value.node {
         Expr::Literal(_) => true,
         Expr::Ident(name) => function.params.iter().any(|p| p.node.name == *name),
+        Expr::FString(parts) => parts.iter().all(|part| match part {
+            FStringPart::Literal(_) => true,
+            FStringPart::Expr {
+                expr,
+                format: FStringFormat::Display | FStringFormat::Debug,
+            } => {
+                !facts.calls.source_display_methods.contains_key(&expr.span)
+                    && collect_scalar_lookup_names(expr, function, origin, facts, names)
+            }
+            FStringPart::Expr { .. } => false,
+        }),
         Expr::Call(callee, type_args, args) if type_args.is_empty() => {
             let Expr::Ident(name) = &callee.node else { return false };
             let print = facts.resolved_builtin_call(value.span) == Some(BuiltinFnId::Print);

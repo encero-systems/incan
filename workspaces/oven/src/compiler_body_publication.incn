@@ -225,9 +225,7 @@ pub def prepare_compiled_bodies(
         provider_shapes,
     )?
     staging_bodies = begin_work()
-    mut body_roots = BodyRootSelection(enabled=report_roots)
-    if report_roots:
-        body_roots.restored = set(restored_body_ir)
+    mut body_roots = BodyRootSelection(enabled=report_roots, restored=set(restored_body_ir))
     published = stage_compiled_body_values(
         staged.transaction,
         staged.source,
@@ -442,7 +440,10 @@ def stage_compiled_body_values(
             body_frame,
             body_ir_receipt,
         )?
-        source.add(encode_record_key(body_ir_key)?, body_frame)
+        if value.identity in body_roots.restored:
+            source.add_positioned_body(body_ir_key, body_frame)?
+        else:
+            source.add(encode_record_key(body_ir_key)?, body_frame)
         body_roots.published(body_ir_key, value.name)
         published += 1
     return Ok(published)

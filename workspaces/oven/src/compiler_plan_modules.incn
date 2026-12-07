@@ -30,6 +30,7 @@ from compiler_graph_records import (
     retire_output,
 )
 from compiler_plan_values import AdmittedPlanModule, LOWERING_PROFILE, admitted_plan, canonical_digest
+from compiler_positioned_demands import refresh_positioned_demand
 from compiler_prepared_records import PreparedBodyRecordSource, prepared_product_request
 from jec import begin as begin_work, record as record_work
 from error_text import encoding_result
@@ -364,6 +365,22 @@ def bind_source_position(source: PreparedBodyRecordSource, origin: str, file: st
     return Ok(None)
 
 
+def settle_module_positions(
+    mut prepared: Transaction, mut source: PreparedBodyRecordSource, scope: ReadScope, graph: Snapshot,
+    module: Borrowed[AdmittedPlanModule], admission: Borrowed[AdmittedModule],
+) -> Result[None, str]:
+    """Settle the demands of functions carried by both complete and partial positioned module admission."""
+    admitted = set([function.function for function in admission.functions])
+    for function in module.plan.functions:
+        if function.function in admitted:
+            plan = body_key("plan-function", module.key.origin, function.identity, "body:" + function.function, function.key)
+            encoded = encode_record_key(plan)?
+            if encoded not in module.proofs:
+                return Err("positioned module does not witness its admitted scalar")
+            refresh_positioned_demand(prepared, source, scope, graph, plan, module.proofs[encoded])?
+    return Ok(None)
+
+
 def rebind_complete_module(
     mut prepared: Transaction, mut source: PreparedBodyRecordSource, scope: ReadScope, graph: Snapshot,
     module: Borrowed[AdmittedPlanModule], note: AdmittedModule, order: LoweringOrder,
@@ -476,6 +493,9 @@ pub def stage_plan_modules(
         graph = match selected:
             Some(value) => value
             None => return Err("a restored module has no selected graph")
+        if not module.placement_current:
+            if let Some(scalar) = note:
+                settle_module_positions(prepared, source, scope, graph, module, scalar)?
         if compact:
             require_reconciled_graph(prepared, graph, module)?
             if not module.placement_current:
