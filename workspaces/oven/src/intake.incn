@@ -221,7 +221,7 @@ model ManifestStore:
         for dependency in dependencies:
             mut edge = dependency.clone()
             field = environment + ["dependencies", dependency.alias]
-            source = self.git.read_source(root, dependency).map_err(
+            source = self.git.read_source(root, dependency, self.clock).map_err(
                 (reason) => edge_refusal(evidence, field, reason),
             )?
             if let Some(found) = source:
@@ -276,7 +276,9 @@ model ManifestStore:
         if not awaiting or directory.0 == self.root or not directory.joinpath("loaf.toml").is_file():
             return Ok(None)
         snapshot = self.snapshot(directory)?
-        pin = admit_local(self.git, directory, snapshot).map_err((reason) => edge_refusal(evidence, field, reason))?
+        pin = admit_local(self.git, directory, snapshot, self.clock).map_err(
+            (reason) => edge_refusal(evidence, field, reason),
+        )?
         copy = self.git.admitted_source_of(pin).map_err((reason) => edge_refusal(evidence, field, reason))?
         _ = self.project(copy, self.snapshot(copy)?)?
         return Ok(Some(copy))

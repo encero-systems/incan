@@ -7,7 +7,7 @@ from std.json import JsonValue
 from std.toml import TomlValue
 from codegen import rust_iteration
 from features import FeatureRequest
-from files import json_text, parse_json, read
+from files import json_text, make_directory, parse_json, read
 from git_store import GitStore
 from graph_cache import GraphUnit, cache_file, graph_view_stamp, is_unchecked, tree_inputs
 from graph_incan import (
@@ -27,7 +27,7 @@ from home import dependency_artifact_dir
 from intake import ManifestReader, library_source, read_project
 from loaf_local_graph import LocalDemand, LocalFacet, local_facets, root_purpose
 from publication import publish
-from observation import trace
+from observation import file_metadata, note_variable, settle_watched_publication, trace
 from rust_activation import DependencyDomain
 from rust_bakery import stored_library
 from rust_units import build_dependencies, compile_rust_library
@@ -306,6 +306,7 @@ def prepare_project_graph(
     if len(trust.missing) > 0:
         return Err(trust.stop())
     # 3. Native libraries exist before the Incan units are checked, and each unit is checked after its dependencies.
+    prepare_admitted_targets(facets, root)?
     mut built: Dict[str, BuiltUnit] = {}
     if requires_vocabulary_execution(facets, reader)?:
         built = build_dependencies(request, facets, false)?
@@ -341,6 +342,23 @@ def prepare_project_graph(
             registry=available,
         ),
     )
+
+
+def prepare_admitted_targets(facets: list[LocalFacet], root: Path) -> Result[None, str]:
+    """
+    Establish an admitted dependency's ignored output directory before native preparation observes its source census.
+    The later view lock and checked-unit description use this directory. Creating it after the census changes the
+    observed source root even though none of the selected source entries changed.
+    """
+    if let Some(store) = GitStore.existing()?:
+        for facet in facets:
+            if facet.project != root.0 and store.pinned_root(facet.project) is not None:
+                source = Path(facet.project)
+                target = source.joinpath("target")
+                if not target.is_dir():
+                    make_directory(target)?
+                    settle_watched_publication(source)?
+    return Ok(None)
 
 
 def source_graphs(
