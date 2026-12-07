@@ -13,11 +13,11 @@ use super::{
 };
 
 mod call_inputs;
-pub(in crate::typechecker) use call_inputs::PendingAccess;
 pub use call_inputs::PendingPlaceChecks;
+pub(in crate::typechecker) use call_inputs::{PendingAccess, PendingSlot};
 
 impl TypeCheckInfo {
-    /// Place-binding warnings that need the settled input mode of a selected source callable.
+    /// Place-binding warnings that need a selected callable's settled input or pattern binding fact.
     pub fn pending_place_checks(&self) -> impl Iterator<Item = &std::sync::Arc<PendingPlaceChecks>> {
         self.protocols.pending_place_checks.values()
     }
@@ -272,7 +272,7 @@ pub(super) fn settle(
     None
 }
 
-/// Keep a completed projected graph only when a diagnostic still depends on a settled callable input.
+/// Keep a completed projected graph only when a diagnostic depends on a settled source access.
 fn settle_warnings(
     warnings: &mut Vec<CompileError>,
     owner: Span,
@@ -282,23 +282,23 @@ fn settle_warnings(
     let result = project(&mut graph).and_then(|projection| {
         let first = projection.first;
         let analysis = analyze(&graph, first, owner)?;
-        let calls = call_inputs::required(&graph, &analysis, facts);
-        Ok((first, analysis, calls))
+        let accesses = call_inputs::required(&graph, &analysis, facts);
+        Ok((first, analysis, accesses))
     });
     match result {
-        Ok((first, analysis, calls)) if calls.is_empty() => {
+        Ok((first, analysis, accesses)) if accesses.is_empty() => {
             publish(
                 warnings,
                 owner,
                 Ok(migration_findings(&graph, &analysis, first, facts, &BTreeSet::new())),
             );
         }
-        Ok((first, _, calls)) => {
+        Ok((first, _, accesses)) => {
             return Some(PendingPlaceChecks::new(
                 owner,
                 graph,
                 first,
-                calls,
+                accesses,
                 candidates(warnings),
             ));
         }

@@ -1,0 +1,27 @@
+# behavior: Tuple indexing and unpacking preserve a payload's dependence on its original owner
+# expect-stdout:
+#   7
+#   8
+
+model Entry:
+    key: str
+
+model Selection[R]:
+    entry: R
+
+def select(entry: Borrowed[Entry]) -> Selection[Borrowed[Entry]] from entry:
+    """Keep the original entry in a selection."""
+    return Selection[Borrowed[Entry]](entry=entry)
+
+def pair(entry: Borrowed[Entry]) -> Tuple[int, Selection[Borrowed[Entry]]] from entry:
+    """Pair a count with a selection that keeps the entry."""
+    return (3, select(entry))
+
+def main() -> None:
+    """Read the same key via the two tuple selection forms."""
+    entry = Entry(key="read")
+    retained = pair(entry)
+    selected = retained[1]
+    count, unpacked = pair(entry)
+    println(count + len(selected.entry.key))
+    println(len(selected.entry.key) + len(unpacked.entry.key))
