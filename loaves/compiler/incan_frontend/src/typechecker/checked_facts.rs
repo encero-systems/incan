@@ -303,8 +303,7 @@ impl TypeChecker {
         };
         if matches!(destination, ResolvedType::Ref(_) | ResolvedType::RefMut(_))
             || !self.borrowed_source_value_materializes(value_ty)
-            || self.retain_borrowed_rust_copy(inner)
-            || self.is_clone_type(inner)
+            || !self.borrowed_inner_needs_clone(inner)
         {
             return false;
         }
@@ -314,6 +313,11 @@ impl TypeChecker {
             span,
         ));
         true
+    }
+
+    /// Whether an independent read of a borrowed value lacks both a retained Rust Copy proof and Clone.
+    pub(in crate::typechecker) fn borrowed_inner_needs_clone(&mut self, inner: &ResolvedType) -> bool {
+        !self.retain_borrowed_rust_copy(inner) && !self.is_clone_type(inner)
     }
 
     /// Record the final checked type selected for one assignment binding.

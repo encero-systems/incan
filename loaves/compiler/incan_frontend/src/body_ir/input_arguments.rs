@@ -188,7 +188,23 @@ impl BodyBuilder<'_, '_> {
                     let place = self.lower_expr_to_place(expression, scope, out);
                     self.authenticate_input_place(&place, &root, &fields, &elements)?;
                     let place = self.through_borrow_local(place, argument.access);
-                    self.explicit_place_operand(place, &ty, argument.access, expression)?
+                    if argument.snapshot {
+                        self.consume_input_source_read(expression, &place);
+                        let fact = if self.reads_as_copy(&ty) {
+                            bir::OwnershipFact::Copy
+                        } else {
+                            bir::OwnershipFact::Clone
+                        };
+                        self.push_assign_temp(
+                            bir::Rvalue::Use(bir::Operand::place(place, fact, false)),
+                            ty,
+                            scope,
+                            hir_span(expression.span),
+                            out,
+                        )
+                    } else {
+                        self.explicit_place_operand(place, &ty, argument.access, expression)?
+                    }
                 }
                 Some(CheckedInputSource::CarriedLocal) => {
                     return Err("explicit input argument cannot use a retained carrier local proof".into());

@@ -10,6 +10,7 @@ use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOr
 mod admission;
 pub(in crate::typechecker) mod appended_values;
 mod builtins;
+mod call_snapshots;
 mod callable_inputs;
 mod checked;
 mod copy;

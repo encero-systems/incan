@@ -247,8 +247,8 @@ impl CheckedInputBody<'_> {
     }
 
     /// Require the exact carriers consumed by the first direct-call materializer. A richer source graph is useful
-    /// for diagnostics but does not authorize an indexed adaptation or implicit non-Copy repair. A method receiver
-    /// is borrowed from existing owner storage; a temporary receiver needs its own bounded owner.
+    /// for diagnostics and authorizes an independent read when a later argument transfers its source. Other indexed
+    /// adaptations need their own authority. A temporary method receiver needs its own bounded owner.
     fn validate_direct_call_storage(&self) -> Result<(), &'static str> {
         for (span, invocation) in &self.graph.invocations {
             if let Some(receiver) = invocation.receiver {
@@ -280,7 +280,7 @@ impl CheckedInputBody<'_> {
                 .explicit_input_calls
                 .get(span)
                 .ok_or("missing explicit call facts")?;
-            for argument in &invocation.arguments {
+            for (position, argument) in invocation.arguments.iter().enumerate() {
                 let parameter = call
                     .parameters
                     .get(argument.slot)
@@ -310,6 +310,7 @@ impl CheckedInputBody<'_> {
                     })
                     && !argument.closed_enum_parameter_observer
                     && !super::projection::closure_argument(self.graph, argument)
+                    && !self.argument_needs_snapshot(argument, &invocation.arguments[position + 1..])
                 {
                     return Err("ordinary non-Copy input requires its inferred access proof");
                 }

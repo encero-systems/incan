@@ -31,6 +31,8 @@ pub(crate) struct CheckedInputArgument {
     pub written_position: usize,
     pub access: IncanInputAccess,
     pub source: Option<CheckedInputSource>,
+    /// The earlier argument must be evaluated into owned storage before a later transfer.
+    pub snapshot: bool,
 }
 
 /// A method receiver borrowed for one invocation: shared for `self`, exclusive for `mut self`.
@@ -74,7 +76,7 @@ impl<'a> CheckedInputBody<'a> {
             .get(&span)
             .ok_or("explicit invocation has no checked parameters")?;
         let mut arguments = Vec::with_capacity(invocation.arguments.len());
-        for argument in &invocation.arguments {
+        for (position, argument) in invocation.arguments.iter().enumerate() {
             let source = if let Some(producer) = self.native_reference_argument(argument) {
                 Some(CheckedInputSource::NativeReference(producer))
             } else {
@@ -86,6 +88,7 @@ impl<'a> CheckedInputBody<'a> {
                 written_position: argument.written_position,
                 access: argument.access,
                 source,
+                snapshot: self.argument_needs_snapshot(argument, &invocation.arguments[position + 1..]),
             });
         }
         let receiver = if invocation.receiver_owned {
@@ -117,6 +120,36 @@ impl<'a> CheckedInputBody<'a> {
             receiver,
             declaration_order: call.kind != super::super::InputCallKind::Indirect && call.receiver.is_none(),
             indirect: call.kind == super::super::InputCallKind::Indirect,
+        })
+    }
+
+    /// An implicit read needs storage of its own only when the caller's checked evaluation of a later argument
+    /// transfers an overlapping place. The graph supplies both evaluation intervals and their source operations.
+    pub(in crate::typechecker::ownership_contracts) fn argument_needs_snapshot(
+        &self,
+        argument: &flow::InvocationArgument,
+        later: &[flow::InvocationArgument],
+    ) -> bool {
+        let Some(source) = argument
+            .source
+            .as_ref()
+            .filter(|_| argument.access == IncanInputAccess::Inferred && argument.loan.is_none())
+        else {
+            return false;
+        };
+        later.iter().any(|next| {
+            self.graph
+                .nodes
+                .get(next.evaluation.start_node..next.evaluation.end_node)
+                .is_some_and(|nodes| {
+                    nodes.iter().any(|node| {
+                        matches!(&node.event, flow::Event::Access {
+                        place,
+                        access: flow::Access::Move,
+                        through: None,
+                    } if source.overlaps(place))
+                    })
+                })
         })
     }
 

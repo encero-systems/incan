@@ -366,6 +366,7 @@ impl Builder<'_> {
             span,
             selected_result_map_err,
             path_join_independent_result,
+            snapshots_source,
         } = *site;
         let slot = slot.ok_or(Unavailable {
             span: expression.span,
@@ -406,24 +407,29 @@ impl Builder<'_> {
         let reserved = access == IncanInputAccess::Exclusive && self.reborrowed_exclusive_argument(expression)?;
         let start_node = self.graph.nodes.len();
         incoming = self.event(incoming, Event::Nothing, expression.span);
-        let (outgoing, loan) = self.call_argument(
-            expression,
-            &call.parameters[slot],
-            argument_mode(access, reserved),
-            call.kind == InputCallKind::Ordinary,
-            closed_enum_parameter_observer,
-            selected_result_map_err,
-            matches!(call.kind, InputCallKind::Explicit | InputCallKind::Native)
-                || (call.kind == InputCallKind::Ordinary
-                    && self
-                        .checker
-                        .type_info
-                        .constructor_field_binding(expression.span)
-                        .is_some())
-                || path_join_independent_result,
-            span,
-            incoming,
-        )?;
+        let snapshot = snapshots_source && access == IncanInputAccess::Inferred && source.is_some();
+        let (outgoing, loan) = if snapshot {
+            (self.expression(expression, incoming, false)?, None)
+        } else {
+            self.call_argument(
+                expression,
+                &call.parameters[slot],
+                argument_mode(access, reserved),
+                call.kind == InputCallKind::Ordinary,
+                closed_enum_parameter_observer,
+                selected_result_map_err,
+                matches!(call.kind, InputCallKind::Explicit | InputCallKind::Native)
+                    || (call.kind == InputCallKind::Ordinary
+                        && self
+                            .checker
+                            .type_info
+                            .constructor_field_binding(expression.span)
+                            .is_some())
+                    || path_join_independent_result,
+                span,
+                incoming,
+            )?
+        };
         incoming = outgoing;
         let source_node = if source.is_some() || loan.is_some() {
             Some(*incoming.first().filter(|_| incoming.len() == 1).ok_or(Unavailable {
@@ -520,6 +526,8 @@ pub(super) struct CallSite<'a> {
     pub(super) span: Span,
     pub(super) selected_result_map_err: bool,
     pub(super) path_join_independent_result: bool,
+    /// A later argument transfers storage that this argument may read.
+    pub(super) snapshots_source: bool,
 }
 
 /// The invocation being built for a call, the loans it holds, and its reserved two-phase loans.

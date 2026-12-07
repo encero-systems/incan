@@ -479,13 +479,23 @@ impl Builder<'_> {
                 )?
             };
         }
-        for (written_position, (expression, slot)) in paired {
+        let inputs = self.checker.type_info.snapshot_inputs(
+            span,
+            arguments,
+            receiver.is_none() && call.kind != super::super::InputCallKind::Indirect,
+        );
+        for (position, (written_position, (expression, slot))) in paired.into_iter().enumerate() {
             let site = CallSite {
                 call,
                 contract,
                 span,
                 selected_result_map_err,
                 path_join_independent_result,
+                snapshots_source: self
+                    .checker
+                    .type_info
+                    .later_argument_transfer(expression, &inputs[position + 1..])
+                    .is_some(),
             };
             let tracking = (&mut invocation, &mut loans, &mut reservations);
             incoming = self.evaluate_call_argument(&site, written_position, expression, slot, incoming, tracking)?;

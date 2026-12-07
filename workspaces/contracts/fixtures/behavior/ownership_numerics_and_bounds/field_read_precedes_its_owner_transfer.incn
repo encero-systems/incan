@@ -1,0 +1,12 @@
+# behavior: A field read keeps its evaluated value when a later argument transfers its owner (#4158).
+# expect-stdout:
+
+model Toolchain:
+    driver: str
+
+def invoke(driver: str, toolchain: Option[Toolchain]) -> None:
+    pass
+
+def main() -> None:
+    toolchain = Toolchain(driver="rustc")
+    invoke(toolchain.driver, Some(toolchain))

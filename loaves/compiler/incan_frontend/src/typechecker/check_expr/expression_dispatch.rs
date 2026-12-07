@@ -18,6 +18,7 @@ impl TypeChecker {
     /// resolved its callee, its arguments for `mut` parameters whose changes reach the caller are recorded for the
     /// module-level `INCAN-T0117` decision.
     pub fn check_expr(&mut self, expr: &Spanned<Expr>) -> ResolvedType {
+        let errors_before = self.errors.len();
         self.refuse_mut_params_held_in(expr);
         let namespace_positions = self.enter_namespace_positions(expr);
         let ty = match &expr.node {
@@ -132,6 +133,9 @@ impl TypeChecker {
 
         // Record for downstream stages (lowering/codegen).
         self.record_expr_type(expr.span, ty.clone());
+        if self.errors.len() == errors_before {
+            self.check_argument_snapshots(expr);
+        }
         self.retain_body_ir_result_value(expr, &ty);
         self.refuse_capturing_callables_held_in(expr);
         ty
@@ -327,6 +331,9 @@ impl TypeChecker {
             self.refuse_collection_literal_without_one_member(&ty, expected, expr.span);
         }
         self.record_expr_type(expr.span, ty.clone());
+        if self.errors.len() == errors_before {
+            self.check_argument_snapshots(expr);
+        }
         self.retain_body_ir_result_value(expr, &ty);
         self.retain_body_ir_value_destination(expr, &ty, expected);
         self.refuse_capturing_callables_held_in(expr);
