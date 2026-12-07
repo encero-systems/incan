@@ -7,6 +7,7 @@ from crate.trace.schema import Clock, Operation, WorkObserver
 from crate.store.failure_kind import StoreFailure
 from crate.store.index import IndexError, unreadable_kind
 from crate.store.path import StoreIoError, StorePath as Path
+from crate.store.segment_data import SegmentData
 
 static WORK: WorkObserver = WorkObserver()
 
@@ -121,6 +122,22 @@ pub def place_synced(target: Path, data: bytes) -> Result[None, StoreError]:
     writing = begin_work()
     temporary.store_write_bytes(data).map_err((error) => io_failure(temporary, error))?
     record_work(Operation.StoreFileWrite, target.value, writing)
+    return replace_synced(temporary, target)
+
+
+pub def place_segment(target: Path, data: SegmentData) -> Result[str, StoreError]:
+    """Write and hash a segment beside its staging name before synchronizing and publishing that name."""
+    ensure_directory(target.parent())?
+    temporary = target.at(f"{target.value}.{id()}.tmp")
+    writing = begin_work()
+    name = temporary.store_write_segment(data).map_err((error) => io_failure(temporary, error))?
+    record_work(Operation.StoreFileWrite, target.value, writing)
+    replace_synced(temporary, target)?
+    return Ok(name)
+
+
+def replace_synced(temporary: Path, target: Path) -> Result[None, StoreError]:
+    """Order the complete object and preserve its publication boundaries before installing its staging name."""
     boundary = publication_kind(target)
     publication_boundary(f"{boundary}-written")
     sync_file(temporary)?

@@ -4,6 +4,7 @@ from std.primitives.hash import sha256
 from std.primitives.locking import LockGuard
 from std.primitives.views import MappedFile
 from crate.store.path import MemoryFile, StoreContext, StoreContextRef, StorePath, StorePathOps, store_context
+from crate.store.segment_data import SegmentData
 
 
 static roots: int = 0
@@ -34,6 +35,7 @@ def _operations() -> StorePathOps:
         create_directory=_create_directory,
         read_all=_read_all,
         write_all=_write_all,
+        write_segment=_write_segment,
         children=_children,
         length=_length,
         copy=_copy,
@@ -190,6 +192,13 @@ def _write_all(context: StoreContextRef, path: str, data: bytes) -> Result[None,
     _install(current, path, mapping)
     _restore(context, current)
     return Ok(None)
+
+
+def _write_segment(context: StoreContextRef, path: str, data: SegmentData) -> Result[str, str]:
+    """Store one immutable memory object and return the same content name as disk placement."""
+    image, name = data.materialize(true)?
+    _write_all(context, path, image)?
+    return Ok(name)
 
 
 def _children(context: StoreContextRef, path: str) -> Result[list[str], str]:
