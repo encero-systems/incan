@@ -62,6 +62,7 @@ from crate.store.files import (
     io_failure,
     natural,
     place_selection,
+    place_segment,
     place_synced,
     publication_boundary,
     record_work,
@@ -74,6 +75,7 @@ from crate.store.manifest import MANIFEST_SCHEMA, VIEW_KEY_WORD, VIEW_ROOT_WORD,
 pub from crate.store.manifest import manifest_path
 from crate.store.path import StorePath as Path
 from crate.store.pending import pending_writes
+from crate.store.segment_data import SegmentData
 
 const FORMAT: str = "incan.segment-store/4"
 # A store written before index packs; this version reads its page files, and its first commit marks it with `FORMAT`.
@@ -1022,10 +1024,9 @@ def stage_view(
     `store_pages_stage` span is its pages' placement; the request's own span is the pack's installation.
     """
     staging = begin_work()
-    encoded = encoded_frames(writes)?
+    data, encoded = encoded_frames(writes)?
     delta = staged.joinpath("delta.seg")
-    place_synced(delta, encoded.data)?
-    segment = install_segment(root, encoded.data, delta)?
+    segment = install_segment(root, delta, data)?
     record_work(Operation.StoreDeltaStage, delta.value, staging)
     publication_boundary("segment-installed")
     paging = begin_work()
@@ -1061,12 +1062,9 @@ def with_view(views: Borrowed[list[ViewRoot]], view: str, index: str) -> list[Vi
     return [ViewRoot(view=name, root=by_name[name]) for name in sorted([name for name in by_name.keys()])]
 
 
-pub def install_segment(root: Path, data: bytes, source: Path) -> Result[str, StoreError]:
-    """
-    Install a segment under its content name from `source`, a synced file holding exactly `data`; an existing object
-    must hold exactly those bytes.
-    """
-    name = hexlify(sha256.digest(data))
+pub def install_segment(root: Path, source: Path, data: SegmentData) -> Result[str, StoreError]:
+    """Write, synchronize and install a segment by its content name, verifying an existing object before reuse."""
+    name = place_segment(source, data)?
     target = root.joinpath("segments").joinpath(f"{name}.seg")
     ensure_directory(target.parent())?
     if target.is_file():
