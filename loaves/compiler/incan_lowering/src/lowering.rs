@@ -591,40 +591,55 @@ fn finish_unit_plan(
             0,
         )?;
     }
-    let zip_carriers = finish_instance_layouts(
-        &constructors,
-        &retained_constructors,
-        Arc::make_mut(&mut context),
-        original_nominal_count,
-        &mut inventories,
-        &mut intrinsics,
-        kind,
-    )?;
-    // ---- Completed publication ----
-    let (exports, templates, enum_templates) = if kind == "library" {
-        LibraryPublication {
-            template_constructors: &template_constructors,
-            constructors: &constructors,
-            source_context: &source_context,
-            context: &context,
-            template_references: &template_references,
-            retained_nominals: &retained_nominals,
-            retained_program: &retained_program,
-            emitted_frames: &emitted_frames,
-            intrinsics: &intrinsics,
-            entry_file: &entry_file,
-            linked_static_exports,
-        }
-        .publish(&mut inventories, published)?
+    let zip_carriers = runtime_zip_carriers(&retained_constructors, &context, &intrinsics)?;
+    // Closed frames keep their native layouts. Source readers use the original declaration inventory.
+    Arc::make_mut(&mut context)
+        .nominal_declarations
+        .truncate(original_nominal_count);
+    let sources_count = inventories.enums.len();
+    inventories.enums.extend(intrinsics.iter().cloned());
+    let selection = if kind == "library" {
+        CompletionSelection::Library(context)
     } else {
-        (Vec::new(), Vec::new(), Vec::new())
+        let futures = validate_futures(&constructors, &context, &intrinsics);
+        let entries = select_entries(&context, &entry_owner, kind, tests, &inventories, Some(sources_count));
+        drop(context);
+        CompletionSelection::Entries { futures, entries }
     };
-    let sources_count = inventories.enums.len() - intrinsics.len();
+    fold_completed_inventories(&mut inventories, sources_count)?;
+
+    // ---- Completed publication ----
+    let (exports, templates, enum_templates, entries) = match selection {
+        CompletionSelection::Library(context) => {
+            publish_local_layouts(&mut inventories.models, &mut inventories.enums);
+            validate_futures(&constructors, &context, &intrinsics)?;
+            let (exports, templates, enum_templates) = LibraryPublication {
+                template_constructors: &template_constructors,
+                constructors: &constructors,
+                source_context: &source_context,
+                context: &context,
+                template_references: &template_references,
+                retained_nominals: &retained_nominals,
+                retained_program: &retained_program,
+                emitted_frames: &emitted_frames,
+                intrinsics: &intrinsics,
+                entry_file: &entry_file,
+                linked_static_exports,
+            }
+            .publish(&mut inventories, published)?;
+            let entries = select_entries(&context, &entry_owner, kind, tests, &inventories, None)?;
+            (exports, templates, enum_templates, entries)
+        }
+        CompletionSelection::Entries { futures, entries } => {
+            futures?;
+            (Vec::new(), Vec::new(), Vec::new(), entries?)
+        }
+    };
+    let Some(entries) = entries else {
+        return Ok(UnitPlanning::Complete(None));
+    };
     let planned = completed_plan(
-        &context,
-        &entry_owner,
-        kind,
-        tests,
+        entries,
         &entry_file,
         inventories,
         statics,
@@ -634,7 +649,17 @@ fn finish_unit_plan(
         zip_carriers,
         sources_count,
     )?;
-    Ok(UnitPlanning::Complete(planned))
+    Ok(UnitPlanning::Complete(Some(planned)))
+}
+
+/// Programs and test units carry only entry and coroutine results through carrier folding. A library also needs
+/// its specialized context until its exports and generic layouts have been published.
+enum CompletionSelection {
+    Library(Arc<BodyIrModule>),
+    Entries {
+        futures: Result<(), String>,
+        entries: Result<Option<PlanEntries>, String>,
+    },
 }
 
 impl Finishing {
@@ -958,13 +983,49 @@ pub(crate) fn layout_tables(
     Ok((constructors, body_indices, unions, intrinsics))
 }
 
-/// Admit the completed unit's test and program entries, then transfer its owned native inventories into the plan.
-#[allow(clippy::too_many_arguments)]
-fn completed_plan(
+/// The selected native roots after source entry and test validation.
+struct PlanEntries {
+    tests: Vec<String>,
+    programs: Vec<String>,
+}
+
+/// Validate the checked roots while the body context is live. Before the fold, test return carriers still use
+/// their lowering positions.
+fn select_entries(
     context: &BodyIrModule,
     entry_owner: &str,
     kind: &str,
     tests: &[String],
+    inventories: &Inventories,
+    unfolded_sources: Option<usize>,
+) -> Result<Option<PlanEntries>, String> {
+    let (has_main, declares_main) = main_selection(context, entry_owner);
+    let tests = collected_test_entries(
+        context,
+        entry_owner,
+        tests,
+        &inventories.functions,
+        &inventories.enums,
+        unfolded_sources,
+    )?;
+    let programs = if kind == "program" {
+        if !has_main {
+            if declares_main {
+                return Err("unsupported Body IR selected main representation".into());
+            }
+            return Ok(None);
+        }
+        selected_program_entries(context)?
+    } else {
+        Vec::new()
+    };
+    Ok(Some(PlanEntries { tests, programs }))
+}
+
+/// Transfer native inventories and selected roots into the plan and fold its remaining storage and templates.
+#[allow(clippy::too_many_arguments)]
+fn completed_plan(
+    entries: PlanEntries,
     file: &str,
     inventories: Inventories,
     statics: Vec<StaticCell>,
@@ -973,19 +1034,7 @@ fn completed_plan(
     enum_templates: Vec<GenericEnumDeclaration>,
     zip_carriers: Vec<ZipCarrier>,
     sources: usize,
-) -> Result<Option<Plan>, String> {
-    let (has_main, declares_main) = main_selection(context, entry_owner);
-    let test_entries = collected_test_entries(context, entry_owner, tests, &inventories.functions, &inventories.enums)?;
-    let mut program_entries: Vec<String> = Vec::new();
-    if kind == "program" && !has_main {
-        if declares_main {
-            return Err("unsupported Body IR selected main representation".into());
-        }
-        return Ok(None);
-    }
-    if kind == "program" {
-        program_entries = selected_program_entries(context)?;
-    }
+) -> Result<Plan, String> {
     let planned = Plan {
         enums: inventories.enums,
         models: inventories.models,
@@ -994,50 +1043,18 @@ fn completed_plan(
         span: source_span(file, 1, 1),
         statics,
         exports,
-        tests: test_entries,
+        tests: entries.tests,
         zip_carriers,
-        programs: program_entries,
+        programs: entries.programs,
         generic_models: templates,
         generic_enums: enum_templates,
     };
     // The inventories were folded when the last carrier was appended; storage and templates are folded here.
-    Ok(Some(fold_carrier_positions(planned, plan_index(sources))?))
+    fold_carrier_positions(planned, plan_index(sources))
 }
 
-/// Retain closed storage, restore the source inventory, then finalize with its paired index.
-fn finish_instance_layouts(
-    original_constructors: &ConstructorIndex,
-    retained_constructors: &ConstructorIndex,
-    context: &mut BodyIrModule,
-    original_nominal_count: usize,
-    inventories: &mut Inventories,
-    intrinsics: &mut Vec<EnumDeclaration>,
-    kind: &str,
-) -> Result<Vec<ZipCarrier>, String> {
-    let zip_carriers = runtime_zip_carriers(retained_constructors, context, intrinsics)?;
-    // Closed frames keep their native layouts; source exports retain the original declaration inventory.
-    context.nominal_declarations.truncate(original_nominal_count);
-    finalize_plan_layouts(
-        original_constructors,
-        context,
-        inventories,
-        intrinsics,
-        kind == "library",
-    )?;
-    Ok(zip_carriers)
-}
-
-/// Publish completed layouts and validate callable and coroutine storage after every instance has contributed.
-fn finalize_plan_layouts(
-    constructors: &ConstructorIndex,
-    context: &BodyIrModule,
-    inventories: &mut Inventories,
-    intrinsics: &mut Vec<EnumDeclaration>,
-    publish: bool,
-) -> Result<(), String> {
-    // Instance lowering can append carriers needed by a callable or coroutine capture.
-    let sources = inventories.enums.len();
-    inventories.enums.extend(intrinsics.iter().cloned());
+/// Fold the closed inventories, retaining fold refusals ahead of the coroutine and entry selection results.
+fn fold_completed_inventories(inventories: &mut Inventories, sources: usize) -> Result<(), String> {
     // No carrier is appended after this point, so each carrier position takes its place in the plan's enum table.
     fold_function_slots(
         &mut inventories.functions,
@@ -1045,12 +1062,7 @@ fn finalize_plan_layouts(
         &mut inventories.enums,
         &mut inventories.externals,
         plan_index(sources),
-    )?;
-    if publish {
-        publish_local_layouts(&mut inventories.models, &mut inventories.enums);
-    }
-    validate_futures(constructors, context, intrinsics)?;
-    Ok(())
+    )
 }
 
 /// The immutable source context with its matching constructor index, module provenance and specialized layouts.
