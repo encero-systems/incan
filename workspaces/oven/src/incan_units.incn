@@ -19,9 +19,9 @@ from rust::std::process import Command
 from std.fs import Path
 from std.primitives.locking import LockGuard
 from rust::std::rc import Rc
-from pub::internal_models.executable_body_wire import EXECUTABLE_GRAPH_INPUT
 from pub::incan_platform.process_lease import ProcessLease, held
 from pub::incan_platform.store import Transaction
+from pub::internal_models.overload_members import MethodLookup
 from bakery import (
     bakery,
     claim,
@@ -177,6 +177,8 @@ pub model Made:
     pub native_bakes: int = 0
     # Fresh checked graph products from a request that reused its executable.
     pub checked_output: Option[Path] = None
+    # Fresh membership from owners evaluated by the ranked checker and restored by the native invocation.
+    pub ranked_methods: Dict[str, list[MethodLookup]] = {}
     # The compact Plan selection of this successful compiler dispatch, if it used one.
     pub plan_module_selection_digest: Option[str] = None
     # The selected unit's fact. A deferred executable bake also carries its unpublished record transaction and the producer claim,
@@ -375,17 +377,15 @@ def bake_executable(
     """Compile a missing executable and preserve its producer claim through publication."""
     # 4. A failed bake publishes nothing; its staging directory goes with it.
     mut selected_pages = graph_body_records
+    mut ranked_methods: Dict[str, list[MethodLookup]] = {}
     if let Some(inputs) = ranked:
         mut pages: list[SelectedBodyPage] = []
         if let Some(retained) = selected_pages:
             pages = retained
-        match ranked_build_pages(store, inputs, toolchain, unit, key, pages)?:
-            Some(ranked_pages) =>
-                pages.extend(ranked_pages)
-                selected_pages = Some(pages)
-            None =>
-                # Keep the executable wire format while the compiler rebuilds all reusable data from source.
-                selected_pages = Some([page for page in pages if page.key == EXECUTABLE_GRAPH_INPUT])
+        products = ranked_build_pages(store, inputs, toolchain, unit, key, pages)?
+        pages.extend(products.pages)
+        ranked_methods = products.methods
+        selected_pages = Some(pages)
     estimate, reason = match prior_bake(store, unit_name(unit)):
         Ok(Some(size)) => (size, "inputs changed")
         _ => (0, "no stored build")
@@ -436,6 +436,7 @@ def bake_executable(
                 launch=output,
                 evaluations=1,
                 native_bakes=1,
+                ranked_methods=ranked_methods,
                 plan_module_selection_digest=completed.plan_module_selection_digest,
                 fact=Some(prepared.fact),
                 transaction=Some(prepared.transaction),

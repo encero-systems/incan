@@ -117,7 +117,9 @@ pub def command_proof(output: bytes) -> Result[JsonValue, str]:
     return parse_json(lines[0])
 
 
-pub def report_fixture_build(binary: str, project: Path, store: Path, trace: Option[Path] = None) -> Result[JsonValue, str]:
+pub def report_fixture_build(
+    binary: str, project: Path, store: Path, trace: Option[Path] = None, allow_place_binding_warning: bool = false,
+) -> Result[JsonValue, str]:
     """Build one fixture through the records engine and decode its requested report."""
     mut command = Command.new(binary)
     command.arg("build")
@@ -129,7 +131,8 @@ pub def report_fixture_build(binary: str, project: Path, store: Path, trace: Opt
     outcome = command.output().map_err((error) => str(error))?
     output = from_utf8(outcome.stdout).map_err((error) => str(error))?
     errors = from_utf8(outcome.stderr).map_err((error) => str(error))?
-    if not outcome.status.success() or (errors != "" and (trace is None or "warning[INCAN-T0125]" not in errors)):
+    permits_warning = (trace is not None or allow_place_binding_warning) and "warning[INCAN-T0125]" in errors
+    if not outcome.status.success() or (errors != "" and not permits_warning):
         return Err(f"checker report fixture: status={outcome.status.code()} stdout={output} stderr={errors}")
     return command_proof(outcome.stdout)
 

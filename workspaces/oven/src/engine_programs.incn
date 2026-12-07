@@ -781,6 +781,7 @@ def stage_program_bodies(
         plan_admissions=admissions,
         completed_plan_events=completed_plan_events,
         report_roots=produced.native_bakes == 1 and request.report_lowering, provider_shapes=provider_shapes,
+        ranked_methods=produced.ranked_methods,
     )?
     return Ok((bodies, checker_counts, plan_module_reuses))
 

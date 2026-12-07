@@ -37,7 +37,7 @@ from pub::internal_models.executable_body_wire import prepare_executable_owner_r
 from compiler_executable_scopes import ExecutableScopeInputs, stage_executable_scopes
 from pub::internal_models.executable_scope import executable_scope_key
 from compiler_namespace_layouts import stage_namespace_layout
-from pub::internal_models.overload_members import MethodReads
+from pub::internal_models.overload_members import MethodLookup, MethodReads
 from compiler_method_lookups import method_inputs
 pub from compiler_captured_sources import (
     PreparedSourceInputs,
@@ -191,6 +191,7 @@ pub def prepare_compiled_bodies(
     completed_plan_events: Option[CompletedPlanEvents] = None,
     report_roots: bool = false,
     provider_shapes: ProviderCallShapeSelection = ProviderCallShapeSelection(),
+    ranked_methods: Dict[str, list[MethodLookup]] = {},
 ) -> Result[PreparedCompiledBodies, str]:
     """
     Stage one successful compiler sidecar through source projections and witnessed checker evaluations.
@@ -204,7 +205,7 @@ pub def prepare_compiled_bodies(
     3. Stage local, final and Body IR evaluations in the caller's request transaction.
     """
     # 1. The sidecar is invocation output, not an authority until this graph publication succeeds.
-    authenticated = authenticate_compiled_bodies(unit, output, retained, restored, restored_body_ir, covered)?
+    authenticated = authenticate_compiled_bodies(unit, output, retained, restored, restored_body_ir, covered, ranked_methods)?
     origin = authenticated.origin
     owner_evaluations = authenticated.owner_evaluations
     owner_reuses = authenticated.owner_reuses
