@@ -24,7 +24,7 @@ def test_exact_stderr_matches_placeholders_line_for_line() -> Result[None, str]:
     project = Path("/example/project")
     source = f"from {project.0}/leaf\n"
     duration = "finished in 0.02s\n"
-    version = "version 0.6.0-dev.14\n"
+    version = "version 0.6.0-dev.15\n"
     outcome = Outcome(stdout=duration, stderr=source + duration + version, code=Some(0))
     assert compare("library", header, outcome, project) == []
 

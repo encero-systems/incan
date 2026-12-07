@@ -101,7 +101,7 @@ pub def test_a_missing_clippy_names_the_steps_that_add_it() -> None:
     missing clippy names both steps that add it: clippy for the pinned Rust toolchain, then the toolchain installed
     again.
     """
-    refusal = missing_clippy(Path("/toolchains/0.6.0-dev.14/sysroot/bin/clippy-driver"))
+    refusal = missing_clippy(Path("/toolchains/0.6.0-dev.15/sysroot/bin/clippy-driver"))
     steps = ["rustup component add --toolchain 1.98.0 clippy", "incan toolchain install"]
     named = ["clippy-driver does not exist"] + steps
     for part in named + ["the copy of the pinned Rust toolchain it took when it was installed"]:
