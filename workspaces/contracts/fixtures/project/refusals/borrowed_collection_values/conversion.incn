@@ -1,0 +1,4 @@
+def main() -> None:
+    values: Dict[str, u8] = {"key": 3u8}
+    let value: Borrowed[int] = values["key"]
+    println(value)

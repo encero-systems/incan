@@ -224,7 +224,10 @@ impl TypeCheckInfo {
 
     /// The returned view of the explicit-input call at `span`, read from its selected input contract; `None` when the
     /// call is not explicit, its contract is unavailable, or it returns no view.
-    fn selected_returned_view(&self, span: HirSourceSpan) -> Option<crate::ownership_metadata::ReturnedView<'_>> {
+    pub(in crate::typechecker::ownership_contracts) fn selected_returned_view(
+        &self,
+        span: HirSourceSpan,
+    ) -> Option<crate::ownership_metadata::ReturnedView<'_>> {
         let call = self.protocols.explicit_input_calls.get(&span)?;
         let contract = self.selected_input_contract(call).ok()?;
         crate::ownership_metadata::returned_view(contract).ok()?

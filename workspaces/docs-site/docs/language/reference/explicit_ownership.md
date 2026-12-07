@@ -77,7 +77,9 @@ def fail[E](error: Owned[E]) -> Result[None, E]:
 
 ## Locals
 
-A local declared `Borrowed[T]` or `BorrowedMut[T]` is an alias of a checked local or stored-field place. Reads and writes use that original place; the alias does not allocate an independent value or acquire a separate drop obligation. Assigning through a writable alias writes through to its target; it does not retarget the alias. Reading a Copy referent produces a value. Reading a non-Copy referent retains the borrow and cannot transfer or return its ownership.
+A local declared `Borrowed[T]` or `BorrowedMut[T]` aliases a checked place, such as a local, a stored field, a list element, or a dictionary entry. A shared borrow can follow nested indices and fields, including through a call that returns a view with a checked source. Reads and writes use the selected place. The alias has no independent value or separate drop obligation. Assigning through a writable alias writes through to its target. Reading a Copy referent produces a value. Reading a non-Copy referent retains the borrow and cannot transfer or return its ownership.
+
+A subscript that produces a value, such as a list slice or a lookup on a dictionary returned by value, is refused as a borrow initializer with `INCAN-T0123`. A borrow of a stored element requires its stored type. An implicit value conversion, such as widening a dictionary entry from `u8` to `int`, also produces `INCAN-T0123`. Bind the computed or converted value to a local first, then borrow from it.
 
 A local `Owned[T]` initializer creates independent destination storage. A whole non-Copy source transfers and cannot be used afterward; a Copy source remains usable. A fresh initializer supplies its new value directly. Initializing from a shared non-Copy source or from a source with a conflicting live borrow is refused.
 

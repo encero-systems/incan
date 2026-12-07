@@ -91,7 +91,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             );
             self.replacing_local = Some((local, self.loop_scopes.len()));
         }
-        let mut value = self.lower_boundary_value(&assignment.value, Some(ty), scope, out);
+        let mut value = self.lower_local_borrow_initializer(assignment, ty, scope, out);
         self.replacing_local = enclosing_replacement;
         if let Some(local) = replacement {
             if let Some(mut reads) = reads {
