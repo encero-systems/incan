@@ -586,6 +586,7 @@ impl TypeCheckInfo {
             stable_declaration_context: self.references.stable_declaration_contexts.remove(&key),
             callable_params: self.calls.call_site_callable_params.remove(&key),
             monomorph_type_args: self.calls.call_site_monomorph_type_args.remove(&key),
+            membership_operand_checks: self.calls.membership_operand_checks.remove(&key),
             body_ir_constructor_type: self.calls.body_ir_constructor_types.remove(&key),
             body_ir_generic_newtype_constructor: self.calls.body_ir_generic_newtype_constructors.remove(&key),
             body_ir_call_type_arguments: self.calls.body_ir_call_type_arguments.remove(&key),
@@ -608,6 +609,7 @@ impl TypeCheckInfo {
         self.rust.checked_function_values.remove(&key);
         self.calls.body_ir_reexport_calls.remove(&key);
         self.calls.body_ir_string_slice_members.remove(&key);
+        self.calls.membership_operand_checks.remove(&key);
         self.calls.body_ir_constructor_types.remove(&key);
         self.calls.body_ir_generic_newtype_constructors.remove(&key);
         self.calls.body_ir_call_type_arguments.remove(&key);
@@ -677,6 +679,11 @@ impl TypeCheckInfo {
             facts.stable_declaration_context,
         );
         put(&mut self.calls.call_site_callable_params, key, facts.callable_params);
+        put(
+            &mut self.calls.membership_operand_checks,
+            key,
+            facts.membership_operand_checks,
+        );
         put(
             &mut self.calls.call_site_monomorph_type_args,
             key,

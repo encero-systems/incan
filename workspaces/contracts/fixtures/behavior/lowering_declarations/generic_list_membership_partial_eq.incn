@@ -1,0 +1,26 @@
+# behavior: Generic list membership accepts floats and models with only PartialEq (#4160)
+# expect-stdout:
+#   true
+#   true
+#   true
+#   true
+
+@derive(PartialEq)
+model Reading:
+    value: float
+
+
+def has[T](key: T, values: list[T]) -> bool:
+    return key in values
+
+
+def lacks[T](key: T, values: list[T]) -> bool:
+    return key not in values
+
+
+def main() -> None:
+    reading = Reading(value=1.0)
+    println(has(reading, [Reading(value=1.0)]))
+    println(lacks(reading, [Reading(value=2.0)]))
+    println(has(1.0, [1.0]))
+    println(lacks(1.0, [2.0]))

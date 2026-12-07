@@ -100,6 +100,8 @@ pub struct CallArtifacts {
     /// Checker and Body IR retain the same source range and expansion context. Generated calls at one original
     /// location therefore keep independent bindings without changing diagnostic coordinates.
     pub call_site_monomorph_type_args: HashMap<crate::ast::Span, Vec<ResolvedType>>,
+    /// Concrete membership operands that require the settled equality frame to prove shared access.
+    pub(in crate::typechecker) membership_operand_checks: HashMap<crate::ast::Span, Vec<ResolvedType>>,
     /// Checked target facts for compiler-owned `isinstance(value, Target)` calls, keyed by the full call span.
     ///
     /// `Target` is source syntax for a type rather than a runtime argument. Retaining the resolved type, optional

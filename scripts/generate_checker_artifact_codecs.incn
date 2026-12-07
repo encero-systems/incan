@@ -40,6 +40,7 @@ def call_fields() -> list[ArtifactField]:
         ArtifactField(name="resolved_builtin_method_calls", codec="legacy"),
         ArtifactField(name="fixed_unpack_plans", codec="fixed-unpack"),
         ArtifactField(name="call_site_monomorph_type_args", codec="legacy"),
+        ArtifactField(name="membership_operand_checks", codec="legacy"),
         ArtifactField(name="isinstance_targets", codec="manual"),
         ArtifactField(name="call_site_callable_params", codec="legacy"),
         ArtifactField(name="race_arm_binding_types", codec="span-type"),
@@ -321,7 +322,7 @@ mod generated_tests {
 
         let source = include_bytes!("../../../../../../../scripts/generate_checker_artifact_codecs.incn");
         assert_eq!(format!("{:x}", Sha256::digest(source)), GENERATOR_SHA256);
-        assert_eq!(CALL_ARTIFACT_SCHEMA.len(), 37);
+        assert_eq!(CALL_ARTIFACT_SCHEMA.len(), 38);
     }
 
     #[test]

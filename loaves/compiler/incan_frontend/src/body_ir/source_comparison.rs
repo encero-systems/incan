@@ -1,11 +1,11 @@
 //! Body IR-only native ABI facts for checked standard comparison implementations.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 
-use incan_semantics_core::body_ir::{Body, BodyIrModule, LocalOrigin};
-use incan_semantics_core::{
-    CanonicalSymbolId, IncanPrimitiveType, IncanType, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin,
-};
+use incan_lang::lang::derives::{self, DeriveId};
+use incan_lang::lang::magic_methods::{self, MagicMethodId};
+use incan_semantics_core::body_ir::{BodyIrModule, TraitImplementation};
+use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin};
 
 /// Recognize a standard comparison slot by its checked provider identity, never an ambient method spelling.
 pub(super) fn is_standard_slot(identity: &CanonicalSymbolId, name: &str) -> bool {
@@ -40,53 +40,17 @@ pub fn required_published_defaults(modules: &[BodyIrModule]) -> BTreeSet<Canonic
         .collect()
 }
 
-/// Retain legacy's borrowed other operand only for a concrete nominal or enum body selected for standard Eq's
-/// native slot. The checker and legacy tables remain untouched. An ordinary same-spelled member or incomplete signature
-/// grants no ABI.
-pub(super) fn retain_equality_borrows(module: &mut BodyIrModule, selected: &HashSet<CanonicalSymbolId>) {
-    for implementation in &module.trait_implementations {
-        if !is_standard_slot(&implementation.method, "__eq__") || implementation.implementation == implementation.method
-        {
-            continue;
-        }
-        let nominal = module
-            .nominal_declarations
-            .iter()
-            .find(|owner| owner.canonical == implementation.owner);
-        let name = if let Some(owner) = nominal {
-            if !matches!(
-                owner.canonical.kind,
-                SemanticSourceTargetKind::Model | SemanticSourceTargetKind::Class | SemanticSourceTargetKind::Newtype
-            ) || !owner.type_parameters.is_empty()
-            {
-                continue;
-            }
-            &owner.name
-        } else if let Some(owner) = module
-            .enum_declarations
-            .iter()
-            .find(|owner| owner.canonical == implementation.owner)
-        {
-            if !owner.type_parameters.is_empty() {
-                continue;
-            }
-            &owner.name
-        } else {
-            continue;
-        };
-        let Some(body) = module
-            .bodies
-            .iter_mut()
-            .find(|body| body.canonical.as_ref() == Some(&implementation.implementation))
-        else {
-            continue;
-        };
-        let retained = body
-            .canonical
-            .as_ref()
-            .is_some_and(|identity| selected.contains(identity))
-            || retain_equality_body(body, &implementation.owner, name);
-        if !retained {
+/// Whether the checker selected an authored body for the standard equality slot.
+pub(super) fn authored_equality(implementation: &TraitImplementation) -> bool {
+    is_standard_slot(&implementation.method, magic_methods::as_str(MagicMethodId::Eq))
+        && implementation.implementation != implementation.method
+}
+
+/// Record each checked equality witness on its declaring layout without altering the source callable.
+/// A checked adoption in the original prefix owns its slot. An implicit operator does not replace a declared derive.
+pub(super) fn retain_equality_witnesses(module: &mut BodyIrModule, declared_slots: usize) {
+    for (index, implementation) in module.trait_implementations.iter().enumerate() {
+        if !authored_equality(implementation) {
             continue;
         }
         if let Some(owner) = module
@@ -94,46 +58,17 @@ pub(super) fn retain_equality_borrows(module: &mut BodyIrModule, selected: &Hash
             .iter_mut()
             .find(|owner| owner.canonical == implementation.owner)
         {
-            owner.comparison_equality = Some(implementation.implementation.clone());
+            if index < declared_slots
+                || !owner
+                    .derives
+                    .iter()
+                    .filter_map(|derive| derives::from_str(derive))
+                    .any(|derive| {
+                        derive == DeriveId::PartialEq || derives::implied_derives(derive).contains(&DeriveId::PartialEq)
+                    })
+            {
+                owner.comparison_equality = Some(implementation.implementation.clone());
+            }
         }
     }
-}
-
-/// Apply a selected concrete standard equality contract to its own body. The caller has authenticated the standard
-/// slot, checked owner shape and implementation identity; success separately authorizes the owner's equality facet.
-/// No nominal inventory or other body is read or mutated here.
-pub(super) fn retain_equality_body(body: &mut Body, owner: &CanonicalSymbolId, name: &str) -> bool {
-    let Some(parameter) = body.params.get(1) else {
-        return false;
-    };
-    let owned = parameter.ty.clone();
-    let IncanType::Named(parameter_name) = &owned else {
-        return false;
-    };
-    let selected = body.named_type_identities.get(parameter_name);
-    let canonical_key = incan_semantics_core::body_ir::nominal_carrier_key(owner);
-    let exact_owner = selected == Some(owner)
-        || (selected.is_none() && (parameter_name == name || canonical_key.as_ref() == Some(parameter_name)));
-    if !body.type_parameters.is_empty()
-        || body.params.len() != 2
-        || body.return_type != IncanType::Primitive(IncanPrimitiveType::Bool)
-        || !exact_owner
-        || body.params[1].mutable
-        || !body
-            .locals
-            .first()
-            .is_some_and(|local| matches!(local.origin, LocalOrigin::Receiver { mutable: false }))
-    {
-        return false;
-    }
-    let parameter = &mut body.params[1];
-    let Some(local) = body.locals.get_mut(parameter.local.index()) else {
-        return false;
-    };
-    if local.ty != owned || local.origin != LocalOrigin::Parameter {
-        return false;
-    }
-    parameter.ty = IncanType::Ref(Box::new(owned));
-    local.ty = parameter.ty.clone();
-    true
 }

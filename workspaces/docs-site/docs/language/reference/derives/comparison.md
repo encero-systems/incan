@@ -16,7 +16,7 @@ A comparison operator is available through a derive below, an adopted trait, or 
 
 - **Provides**: `==` and `!=`.
 - **Provided by**: `@derive(PartialEq)`; `PartialEq` in `@rust.derive(...)`; `Eq` and `Ord`, which imply it; a `__eq__(self, other: Self) -> bool` method; an `enum` with automatic equality whose payload types are numbers, `bool`, `str` or `bytes`, or a `list`, `set`, `dict`, `Option`, `Result` or tuple of those.
-- **Behavior**: derived equality holds when every field is equal. Authored equality uses `__eq__`.
+- **Behavior**: derived equality holds when every field is equal. Authored equality uses `__eq__`. List membership (`value in values` and `value not in values`) compares each tested stored element against `value`, as `values.count(value)` does. Each comparison supplies the searched value explicitly. When `__eq__` takes ownership of that operand, each comparison receives its own copy. Membership is refused for a searched value that cannot be copied in this case.
 - **Dunder**: as for `Eq`.
 - **Requires**: every field type implements `PartialEq`.
 

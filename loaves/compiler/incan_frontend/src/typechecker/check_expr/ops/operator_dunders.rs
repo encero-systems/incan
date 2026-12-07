@@ -313,14 +313,18 @@ impl TypeChecker {
         let Some(derive) = comparison_operator_derive(op) else {
             return false;
         };
-        let DeriveSupport::Missing(holder) = self.derive_support(ty, derive) else {
+        let support = if matches!(op, BinaryOp::In | BinaryOp::NotIn) && matches!(ty, ResolvedType::Function(..)) {
+            DeriveSupport::Missing(ty.clone())
+        } else {
+            self.derive_support(ty, derive)
+        };
+        let DeriveSupport::Missing(holder) = support else {
             return false;
         };
-        // The catalog derive that provides the operator; `Eq` and `Ord` bring `PartialEq` and `PartialOrd` with them.
-        let providing_derive = if derive == DeriveId::PartialEq {
-            DeriveId::Eq
-        } else {
-            DeriveId::Ord
+        let providing_derive = match op {
+            BinaryOp::In | BinaryOp::NotIn => DeriveId::PartialEq,
+            _ if derive == DeriveId::PartialEq => DeriveId::Eq,
+            _ => DeriveId::Ord,
         };
         // Membership compares items with `==`, so its dunder is `__eq__`.
         let dunder_op = if matches!(op, BinaryOp::In | BinaryOp::NotIn) {

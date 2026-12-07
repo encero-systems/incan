@@ -968,12 +968,19 @@ fn lower_authored_modules(
     session: &CompilationSession,
     bodies: &mut Vec<BodyIrModule>,
     files: &mut Vec<String>,
+    receipt: &RefusalReceipt,
 ) -> Result<BTreeSet<PathBuf>, String> {
     let _invocation =
         tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::build_body_ir", modules = modules.len())
             .entered();
     let own = bodies.len();
-    let rebound = incan_driver::body_ir::lower_compilation_modules(modules, analysis, session, bodies)?;
+    let rebound =
+        incan_driver::body_ir::lower_compilation_modules(modules, analysis, session, bodies).map_err(|error| {
+            match error {
+                incan_driver::body_ir::BodyIrError::CallableInputs(failure) => receipt.diagnostic(*failure),
+                error => error.to_string(),
+            }
+        })?;
     for (module, body_ir) in modules.iter().zip(&bodies[own..]) {
         validate_retained_storage(&module.ast, &body_ir)
             .map_err(|error| format!("{}: {error}", module.file_path.display()))?;

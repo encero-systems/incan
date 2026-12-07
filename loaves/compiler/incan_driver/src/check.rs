@@ -7,6 +7,7 @@
 //! in the session, and the check reports which top-level function bodies it restored and which it checked afresh.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use incan_frontend::checked_document;
 use incan_frontend::checker_records::GraphBodyRecords;
@@ -241,7 +242,7 @@ fn check_report_observed(
     let mut roots = vec![unit.project_root.as_path()];
     roots.extend(resolved_root.as_deref());
     let mut bodies = CheckedBodies::default();
-    let imports = SourceModuleImports::new(&modules, session.own_standard_package());
+    let imports = Arc::new(SourceModuleImports::new(&modules, session.own_standard_package()));
     let mut retained = retained.filter(|_| {
         unit.kind == UnitKind::Program
             && unit.vocab.is_none()
@@ -262,18 +263,14 @@ fn check_report_observed(
         .then(|| modules.iter().position(|module| module.file_path == unit.source))
         .flatten();
     let mut captured = None;
-    let mut callable_errors = Vec::new();
     let typecheck = session
         .typecheck_unit(
             &modules,
             None,
             &imports,
-            &mut |module, checker, interface| {
+            &mut |module, checker, _| {
                 bodies.observe(&roots, module, checker);
                 observe(module, checker);
-                if interface.is_some() {
-                    callable_errors.extend(callable_clone_diagnostics(unit, module, checker));
-                }
                 if observed.is_some_and(|index| std::ptr::eq(module, &modules[index])) {
                     captured = Some(checked_document::editor_document(module, checker));
                 }
@@ -284,20 +281,21 @@ fn check_report_observed(
             },
         )
         .and_then(|mut checked| {
-            if callable_errors.is_empty() {
-                session
-                    .check_receiver_inheritance(&modules, &checked)
-                    .map_err(|mut failure| {
-                        failure.warnings = std::mem::take(&mut checked.warnings);
-                        failure
-                    })?;
-                Ok(checked)
-            } else {
-                Err(CliDiagnosticFailure {
-                    diagnostics: callable_errors,
-                    related_sources: Default::default(),
-                    warnings: checked.warnings,
-                })
+            let warnings = std::mem::take(&mut checked.warnings);
+            let result: Result<(), CliDiagnosticFailure> = (|| {
+                session.check_receiver_inheritance(&modules, &checked)?;
+                if !checked.callable_inputs.is_empty() {
+                    let analysis = session.analysis_from_checked(&modules, imports, false, checked)?;
+                    crate::body_ir::check_callable_inputs(&modules, &analysis, &session)?;
+                }
+                Ok(())
+            })();
+            match result {
+                Ok(()) => Ok(warnings),
+                Err(mut failure) => {
+                    failure.warnings = warnings;
+                    Err(failure)
+                }
             }
         });
     if let Some(cache) = retained {
@@ -314,10 +312,10 @@ fn check_report_observed(
         editor_document::complete(captured, &session, &modules, failed)
     });
     let mut report = match typecheck {
-        Ok(checked) => DiagnosticReport {
+        Ok(warnings) => DiagnosticReport {
             schema_version: CHECK_REPORT_SCHEMA_VERSION,
             ok: true,
-            diagnostics: stable_diagnostics_from(&checked.warnings),
+            diagnostics: stable_diagnostics_from(&warnings),
             human_message: None,
             reproducible: true,
             bodies: CheckedBodies::default(),
@@ -328,28 +326,6 @@ fn check_report_observed(
     report.bodies = bodies;
     report.editor_document = editor_document;
     Ok(report)
-}
-
-/// Attribute a settled named function's input refusal to its source conversion expression.
-fn callable_clone_diagnostics<'a>(
-    unit: &UnitDescription,
-    module: &'a ParsedModule,
-    checker: &TypeChecker,
-) -> impl Iterator<Item = CliDiagnostic> + 'a {
-    checker
-        .check_callable_clone_requirements(
-            module,
-            &unit.package,
-            (unit.kind == UnitKind::Library).then_some(unit.package.as_str()),
-            unit.kind == UnitKind::Test,
-        )
-        .into_iter()
-        .map(|error| CliDiagnostic {
-            file_path: module.file_path.to_string_lossy().into_owned(),
-            source: module.source.clone(),
-            phase: diagnostics::DiagnosticPhase::Typecheck,
-            error,
-        })
 }
 
 /// Evaluate one ranked reader with the unit's real imported interfaces, Rust facts and source-level checker.

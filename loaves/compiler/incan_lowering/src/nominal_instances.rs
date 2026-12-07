@@ -453,6 +453,9 @@ fn selected_owner_body(
     {
         return true;
     }
+    if instance.declaration.comparison_equality.as_ref() == Some(identity) {
+        return true;
+    }
     for implementation in &module.trait_implementations {
         if implementation.owner != instance.declaration.canonical || implementation.implementation != *identity {
             continue;

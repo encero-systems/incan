@@ -11,6 +11,7 @@ mod admission;
 pub(in crate::typechecker) mod appended_values;
 mod builtins;
 mod callable_inputs;
+pub use callable_inputs::CallableInputCheck;
 mod checked;
 mod copy;
 pub(super) mod defaults;

@@ -210,6 +210,7 @@ pub(super) fn project_calls(
     }
     for (selector, values) in [
         ("monomorphs", &local.calls.call_site_monomorph_type_args),
+        ("membership-operands", &local.calls.membership_operand_checks),
         ("type-arguments", &local.calls.body_ir_call_type_arguments),
     ] {
         for (span, arguments) in values {

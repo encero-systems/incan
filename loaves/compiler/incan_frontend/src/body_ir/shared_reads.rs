@@ -332,7 +332,14 @@ fn candidate_parameters(
         let trait_implementations = module
             .trait_implementations
             .iter()
+            .filter(|implementation| !super::source_comparison::authored_equality(implementation))
             .map(|implementation| implementation.implementation.clone())
+            .collect::<HashSet<_>>();
+        let equalities = module
+            .trait_implementations
+            .iter()
+            .filter(|implementation| super::source_comparison::authored_equality(implementation))
+            .map(|implementation| &implementation.implementation)
             .collect::<HashSet<_>>();
         let method_partial_targets = module
             .nominal_declarations
@@ -356,7 +363,12 @@ fn candidate_parameters(
                 continue;
             }
             for (parameter_index, parameter) in body.params.iter().enumerate() {
-                if parameter_is_candidate(body, parameter, rule, &copy_nominals) {
+                let equality_operand = parameter_index == 1
+                    && body
+                        .canonical
+                        .as_ref()
+                        .is_some_and(|identity| equalities.contains(identity));
+                if parameter_is_candidate(body, parameter, rule, &copy_nominals, equality_operand) {
                     candidates.insert((module_index, body_index, parameter_index));
                 }
             }
@@ -439,6 +451,7 @@ fn parameter_is_candidate(
     parameter: &bir::CallableParam,
     rule: InputRule,
     copy_nominals: &HashSet<CanonicalSymbolId>,
+    equality_operand: bool,
 ) -> bool {
     let shareable = match rule {
         InputRule::Base => !matches!(
@@ -449,7 +462,10 @@ fn parameter_is_candidate(
                 | IncanType::TypeVar(_)
                 | IncanType::SelfType
         ),
-        InputRule::NeverConsumed => parameter.ty.has_shared_executable_form(),
+        InputRule::NeverConsumed => {
+            parameter.ty.has_shared_executable_form()
+                || (equality_operand && matches!(parameter.ty, IncanType::Generic { .. }))
+        }
     };
     parameter.input_access == incan_semantics_core::IncanInputAccess::Inferred
         && parameter.kind == incan_semantics_core::IncanCallableParamKind::Normal
@@ -457,7 +473,7 @@ fn parameter_is_candidate(
             .params
             .iter()
             .all(|input| input.kind == incan_semantics_core::IncanCallableParamKind::Normal)
-        && matches!(parameter.default, bir::CallableParamDefault::Required)
+        && (equality_operand || matches!(parameter.default, bir::CallableParamDefault::Required))
         && !parameter.mutable
         && !parameter.native_owned
         && !parameter.ty.abi_v0_facts().ownership.is_trivially_copy()
