@@ -21,7 +21,10 @@ from pub::internal_models.overload_members import MethodLookup
 from pub::internal_models.records import ReadWitness, RecordKey, encode_record_key
 from compiler_body_keys import IDENTITY_PROFILE
 from compiler_body_values import CoveredBodyOwners, SelectedBodyPage, SelectedBodyRecord, encode_body_inventory, select_body_inventory_of, select_checking_pairs
-from compiler_graph_records import OutputSlots, decode_record_key, evaluation_authority, family_outputs
+from compiler_graph_records import (
+    NAMESPACE_ORDER_FAMILY, OutputSlots, decode_record_key, evaluation_authority, family_outputs, namespace_order_key,
+)
+from graph_read_demands import note_graph_demand
 from compiler_record_envelopes import RankedActivation, RankedCheckingSweep
 from compiler_snapshot import StagedSnapshot, stage_selected_snapshot
 from compiler_worker import activate_record
@@ -39,7 +42,6 @@ from unit_freshness import Key
 from pub::incan_platform.error_text import store_result
 
 
-const CERTIFICATE_FAMILY: str = "incan.compiler.namespace-order"
 const RECEIPT_FAMILY: str = "incan.engine.receipt"
 const COMPLETION_FAMILY: str = "incan.compiler.completed-checking"
 
@@ -99,6 +101,12 @@ def required(graph: Snapshot, key: str) -> Result[bytes, str]:
         None => return Err("ranked compiler preparation lost " + key)
 
 
+def required_namespace_order(graph: Snapshot, key: str) -> Result[bytes, str]:
+    """Witness the exact rank certificate before preparing the selected owner."""
+    note_graph_demand("namespace-order", graph, key)
+    return required(graph, key)
+
+
 def changed_owner(graph: Snapshot, prior: RecordKey, captured: Borrowed[Dict[str, bytes]]) -> Result[Option[BuildOwner], str]:
     """Select only a changed complete source whose earlier checker discovered a closed local environment."""
     # The standalone ranked producer currently selects a free declaration. Concrete method records are
@@ -118,8 +126,8 @@ def changed_owner(graph: Snapshot, prior: RecordKey, captured: Borrowed[Dict[str
     basis = decode_read_receipt(encoded)?
     if basis.preparation.output != prior or basis.scope.profile != CHECKER_PROFILE:
         return Err("ranked compiler receipt belongs to another owner")
-    certificate_key = CERTIFICATE_FAMILY + "\t" + basis.preparation.rank_certificate
-    certificate = required(graph, certificate_key)?
+    certificate_key = namespace_order_key(basis.preparation.rank_certificate)
+    certificate = required_namespace_order(graph, certificate_key)?
     order = decode_namespace_order(certificate, prior.origin)?
     if order.evidence != basis.preparation.rank_certificate or len(order.members) != 1:
         return Err("ranked compiler basis has inconsistent namespace authority")
@@ -184,7 +192,7 @@ pub def contextual_ranked_pages(inputs: Borrowed[RankedBuildInputs], prior: Reco
     certificate = receipt.preparation.rank_certificate
     if certificate == "compiled-check":
         return Ok([])
-    encoded = required(inputs.graph, CERTIFICATE_FAMILY + "\t" + certificate)?
+    encoded = required_namespace_order(inputs.graph, namespace_order_key(certificate))?
     order = decode_namespace_order(encoded, prior.origin)?
     if order.evidence != certificate or order.rank != evaluation.namespace:
         return Err("contextual checking certificate differs from its completed evaluation")
@@ -235,7 +243,7 @@ def submit(store: Path, view: str, toolchain: Toolchain, owner: Borrowed[BuildOw
         stage_put(staging, key, owner.inputs[key])
     stage_put(staging, envelope_key(DEMAND_FAMILY, demand_root)?, demand)
     exact = store_result(commit(staging))?
-    roots = [CHECKING_BASIS, CERTIFICATE_FAMILY, RECEIPT_FAMILY, COMPLETION_FAMILY, DEMAND_FAMILY, PREPARED_FAMILY,
+    roots = [CHECKING_BASIS, NAMESPACE_ORDER_FAMILY, RECEIPT_FAMILY, COMPLETION_FAMILY, DEMAND_FAMILY, PREPARED_FAMILY,
         WORK_FAMILY, "module-header", "owner-source", "owner-census", "scope-name", "prior-declaration", "declaration", "local"]
     lease = stage_selected_snapshot(compiler_home()?, Path(toolchain.console).parent(), bakery_location()?, store, exact, roots, SNAPSHOT_FORMAT_PROFILE)?
     mut stage = ProducerStage.CheckBody

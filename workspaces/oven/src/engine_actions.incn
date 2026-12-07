@@ -27,7 +27,7 @@ from engine_faults import FaultBoundary, fault_at
 from engine_proofs import retain, prepare_report
 from pub::incan_platform.store import (
     Publication, PublicationOrder, SnapshotAdmission, Transaction, begin as begin_selection, commit,
-    read_counts, measure_frame_reads, finish_frame_reads,
+    read_counts, measure_frame_reads, finish_frame_reads, begin_request_reads, end_request_reads,
 )
 from observation import FileDigest, trace
 from jec import begin, record
@@ -164,9 +164,11 @@ def measured_program(
     count_frozen_work([toolchain, standard])
     reading = read_counts()
     begin_graph_demands(pending.proofs)
+    begin_request_reads()
     measure_frame_reads(pending.proofs)
     produced_result = produce_program(store, admission, pending, console, channel, receipts, announce)
     frame_reads = finish_frame_reads()
+    end_request_reads()
     graph_demands = finish_graph_demands()
     frozen = finish_frozen_counting()
     read = read_counts()
@@ -180,8 +182,8 @@ def measured_program(
     produced.store_index_bytes_checked = read.index_bytes_checked - reading.index_bytes_checked
     produced.store_digest_only_payload_bytes = read.digest_only_payload_bytes - reading.digest_only_payload_bytes
     produced.store_digest_only_reads = read.digest_only_reads - reading.digest_only_reads
-    produced.frame_reads = frame_reads
-    produced.graph_demands = graph_demands
+    produced.frame_reads.extend(frame_reads)
+    produced.graph_demands.extend(graph_demands)
     counters.frozen.stats += frozen.stats
     counters.frozen.reads += frozen.reads
     counters.frozen.hashes += frozen.hashes
@@ -452,6 +454,7 @@ def settled_check(store: Path, mut admission: SnapshotAdmission, pending: Pendin
     begin_graph_demands(pending.proofs)
     if pending.proofs:
         note_graph_demand("capture-mode", pending.capture.snapshot, pending.capture.revision)
+    begin_request_reads()
     measure_frame_reads(pending.proofs)
     result = check_program(
         store,
@@ -467,6 +470,7 @@ def settled_check(store: Path, mut admission: SnapshotAdmission, pending: Pendin
         pending.origin,
     )
     frame_reads = finish_frame_reads()
+    end_request_reads()
     graph_demands = finish_graph_demands()
     read = read_counts()
     outcome = result?

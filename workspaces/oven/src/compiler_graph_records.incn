@@ -496,7 +496,9 @@ pub class PlanImportReach:
         if certificate in self.groups:
             return Ok(self.groups[certificate])
         mut included = true
-        if let Some(value) = store_result(get(selected, namespace_order_key(certificate)))?:
+        key = namespace_order_key(certificate)
+        note_graph_demand("namespace-order", selected, key)
+        if let Some(value) = store_result(get(selected, key))?:
             order = decode_namespace_order(value, self.origin)?
             if order.evidence != certificate:
                 return Err("plan namespace certificate differs from its content identity")
@@ -1150,9 +1152,12 @@ pub def evaluation_record_key(profile: str, output: str) -> str:
     return "incan.engine.evaluation\t" + identity
 
 
+pub const NAMESPACE_ORDER_FAMILY: str = "incan.compiler.namespace-order"
+
+
 pub def namespace_order_key(certificate: str) -> str:
     """Name the namespace order page that a producer's preparation certifies."""
-    return "incan.compiler.namespace-order\t" + certificate
+    return NAMESPACE_ORDER_FAMILY + "\t" + certificate
 
 
 pub def output_index_key(profile: str, output: str) -> Result[str, str]:

@@ -1,5 +1,7 @@
 """Select and publish paired local/final body values through the compiler evaluation graph."""
 
+from graph_read_demands import note_graph_demand
+
 from std.encoding.hex import hexlify
 from std.primitives.hash import sha256
 from pub::incan_platform.store import Snapshot, get
@@ -131,7 +133,9 @@ pub def select_namespace_inventory_except(
         if certificate == "compiled-check":
             continue
         if certificate not in orders:
-            page = store_result(get(selected, "incan.compiler.namespace-order\t" + certificate))?
+            key = "incan.compiler.namespace-order\t" + certificate
+            note_graph_demand("namespace-order", selected, key)
+            page = store_result(get(selected, key))?
             match page:
                 None => continue
                 Some(value) =>
