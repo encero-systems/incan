@@ -276,11 +276,12 @@ pub struct SourceInputs {
 }
 
 /// Borrow the current checked runtime delta without copying the entry module or its source into a retry.
-pub struct RecordedRuntimeInputs<'a> {
+pub struct RuntimeInputs<'a> {
     pub modules: &'a [BodyIrModule],
     pub sources: &'a [String],
     pub files: &'a [String],
-    pub selected: &'a [usize],
+    /// Ordered positions in the checked program. Replay already supplies the exact slice.
+    pub selected: Option<&'a [usize]>,
     pub entry: usize,
     pub kind: &'a str,
     pub tests: &'a [String],
@@ -334,21 +335,45 @@ pub fn resume_unit_plan(
     kind: &str,
     published: &mut Vec<NativeUnionDeclaration>,
 ) -> Result<UnitPlanning, LoweringError> {
-    let mut unit = inputs.unit(entry, kind);
-    // A resumed attempt never reads keyed products again: its frames were captured by the first attempt.
-    unit.scalar_products = None;
-    unit.record_report = None;
-    lowering::resume_unit_plan(continuation, modules, &unit, published)
+    let entry = lowering::checked_entry(modules, entry)?;
+    if inputs.sources.len() != modules.len() || inputs.files.len() != modules.len() {
+        return Err("invalid Body IR project source provenance".into());
+    }
+    resume_selected_runtime_plan(
+        continuation,
+        &RuntimeInputs {
+            modules,
+            sources: &inputs.sources,
+            files: &inputs.files,
+            selected: None,
+            entry,
+            kind,
+            tests: &inputs.tests,
+            package_versions: &inputs.package_versions,
+            linked_static_exports: &inputs.linked_static_exports,
+            dependency_diagnostics: &inputs.dependency_diagnostics,
+        },
+        published,
+    )
+}
+
+/// Validate the ordinary retry selection and resume its preserved frames over borrowed checked modules.
+pub fn resume_selected_runtime_plan(
+    continuation: UnitContinuation,
+    inputs: &RuntimeInputs<'_>,
+    published: &mut Vec<NativeUnionDeclaration>,
+) -> Result<UnitPlanning, LoweringError> {
+    lowering::resume_runtime_selection(continuation, inputs, true, published)
 }
 
 /// Complete a recorded runtime batch within the current request's lowering attempt. The driver authenticated
 /// the batch against the current Loaf closure and confirmed it was exactly the selection of the ordinary frames.
 pub fn complete_recorded_runtime_plan(
     continuation: UnitContinuation,
-    inputs: &RecordedRuntimeInputs<'_>,
+    inputs: &RuntimeInputs<'_>,
     published: &mut Vec<NativeUnionDeclaration>,
 ) -> Result<UnitPlanning, LoweringError> {
-    lowering::complete_recorded_runtime_plan(continuation, inputs, published)
+    lowering::resume_runtime_selection(continuation, inputs, false, published)
 }
 
 /// Collect every body's first refusal, or all of one selected body's, for the refusal census.
