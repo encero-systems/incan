@@ -402,7 +402,7 @@ impl TypeChecker {
         self.apply_branch_refinements(incoming_refinements);
 
         let cond_ty = self.check_expr(expr);
-        self.validate_truthiness_condition(&cond_ty, expr.span);
+        self.validate_truthiness_condition(&cond_ty, expr);
         self.available_c_abi_output_slots
             .extend(self.c_abi_output_slots_available_for_condition(expr));
         let true_narrowing = self.condition_branch_narrowing(expr);

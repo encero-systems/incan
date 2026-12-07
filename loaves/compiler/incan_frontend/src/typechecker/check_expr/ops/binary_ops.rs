@@ -656,16 +656,10 @@ impl TypeChecker {
         {
             let args = vec![CallArg::Positional(right.clone())];
             let arg_types = vec![right_ty.clone()];
-            if let Some(ret) =
-                self.resolve_operator_dunder(&left_ty, method, &args, &arg_types, span, Some(&ResolvedType::Bool))
-            {
+            if let Some(ret) = self.resolve_operator_dunder(&left_ty, method, &args, &arg_types, span, None) {
                 self.type_info
                     .record_resolved_operator_call(span, method, ResolvedOperatorKind::Binary);
-                if !self.types_compatible(&ret, &ResolvedType::Bool) {
-                    self.errors
-                        .push(errors::type_mismatch("bool", &self.diagnostic_type(&ret), span));
-                }
-                ResolvedType::Bool
+                ret
             } else if !self.is_generic_placeholder_type(&left_ty)
                 && (matches!(op, BinaryOp::Lt | BinaryOp::Gt | BinaryOp::LtEq | BinaryOp::GtEq)
                     || self.type_has_any_operator_method(&left_ty, comparison_dunders(), span))
@@ -731,6 +725,12 @@ impl TypeChecker {
             if !text_probe_for_text_member && self.types_compatible(&left_ty, member_ty) {
                 // A numeric probe of a narrower type is widened to the member type where it is lowered.
                 self.record_read_destination_if_compatible(left.span, &left_ty, member_ty);
+                self.refuse_operator_only_comparison(
+                    member_ty,
+                    incan_lang::lang::derives::DeriveId::PartialEq,
+                    &op.to_string(),
+                    span,
+                );
             } else if !text_probe_for_text_member && !matches!(left_ty, ResolvedType::Unknown) {
                 self.errors.push(errors::type_mismatch(
                     &self.diagnostic_type(member_ty),

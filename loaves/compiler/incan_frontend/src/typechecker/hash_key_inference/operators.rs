@@ -31,7 +31,7 @@ pub(super) fn scanned_operator(operator: BinaryOp) -> Option<OperatorId> {
 }
 
 /// Return the builtin capability that supplies this comparison.
-fn comparison_requirement(operator: OperatorId) -> Option<DeriveId> {
+pub(in crate::typechecker) fn comparison_requirement(operator: OperatorId) -> Option<DeriveId> {
     match operator {
         OperatorId::EqEq | OperatorId::NotEq => Some(DeriveId::PartialEq),
         OperatorId::Lt | OperatorId::LtEq | OperatorId::Gt | OperatorId::GtEq => Some(DeriveId::PartialOrd),

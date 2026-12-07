@@ -1,0 +1,12 @@
+pub model Expression:
+    pub text: str
+
+    def __bool__(self) -> bool:
+        return self.text != ""
+
+
+pub model Column:
+    pub name: str
+
+    def __eq__(self, other: str) -> Expression:
+        return Expression(text=f"{self.name} == {other}")

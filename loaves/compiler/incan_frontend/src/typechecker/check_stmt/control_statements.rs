@@ -46,7 +46,7 @@ impl TypeChecker {
             // ---- Context: ordinary boolean `while` condition ----
             Condition::Expr(expr) => {
                 let cond_ty = self.check_expr(expr);
-                self.validate_truthiness_condition(&cond_ty, expr.span);
+                self.validate_truthiness_condition(&cond_ty, expr);
 
                 self.symbols.enter_scope(ScopeKind::Block);
                 self.push_loop_context(LoopContextKind::Statement, None, span);
@@ -371,7 +371,9 @@ impl TypeChecker {
         match &assert_stmt.kind {
             AssertKind::Condition(condition) => {
                 let cond_ty = self.check_expr(condition);
-                if !self.types_compatible(&cond_ty, &ResolvedType::Bool) {
+                if let Some(error) = self.non_boolean_comparison_condition(&cond_ty, condition) {
+                    self.errors.push(error);
+                } else if !self.types_compatible(&cond_ty, &ResolvedType::Bool) {
                     self.errors.push(errors::type_mismatch(
                         "bool",
                         &self.diagnostic_type(&cond_ty),

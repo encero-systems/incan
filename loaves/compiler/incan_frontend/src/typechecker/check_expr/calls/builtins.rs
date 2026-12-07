@@ -700,12 +700,14 @@ impl TypeChecker {
             DeriveSupport::Supported | DeriveSupport::Unknown => inner.clone(),
         };
         let holder_is_declared = self.is_user_operator_receiver(&holder);
-        self.errors.push(errors::sorted_element_not_ordered(
+        let error = errors::sorted_element_not_ordered(
             &self.diagnostic_type(&inner),
             &self.diagnostic_type(&holder),
             holder_is_declared,
             call_span,
-        ));
+        );
+        self.errors
+            .push(self.explain_operator_only_comparison(error, &holder, DeriveId::Ord));
         ResolvedType::Unknown
     }
 

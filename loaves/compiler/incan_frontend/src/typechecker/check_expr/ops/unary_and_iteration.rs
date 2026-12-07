@@ -145,9 +145,18 @@ impl TypeChecker {
 
     /// Validate a boolean control-flow condition using RFC 068 structural `__bool__` when needed. Preserve its
     /// receiver's original value identity separately for Body IR; legacy keeps the synthetic method's reference.
-    pub(in crate::typechecker) fn validate_truthiness_condition(&mut self, cond_ty: &ResolvedType, span: Span) {
+    pub(in crate::typechecker) fn validate_truthiness_condition(
+        &mut self,
+        cond_ty: &ResolvedType,
+        condition: &Spanned<Expr>,
+    ) {
+        let span = condition.span;
         let key = span;
         self.type_info.protocols.body_ir_truthiness_receivers.remove(&key);
+        if let Some(error) = self.non_boolean_comparison_condition(cond_ty, condition) {
+            self.errors.push(error);
+            return;
+        }
         if self.types_compatible(cond_ty, &ResolvedType::Bool) || matches!(cond_ty, ResolvedType::Unknown) {
             return;
         }
@@ -187,6 +196,39 @@ impl TypeChecker {
 
         self.errors
             .push(errors::type_mismatch("bool", &self.diagnostic_type(cond_ty), span));
+    }
+
+    /// Require a direct comparison used as a condition to return `bool`. Parentheses retain the inner dispatch
+    /// identity and the diagnostic covers the full condition.
+    pub(in crate::typechecker) fn non_boolean_comparison_condition(
+        &self,
+        ty: &ResolvedType,
+        condition: &Spanned<Expr>,
+    ) -> Option<crate::diagnostics::CompileError> {
+        if matches!(ty, ResolvedType::Bool | ResolvedType::Unknown) {
+            return None;
+        }
+        let mut comparison = condition;
+        while let Expr::Paren(inner) = &comparison.node {
+            comparison = inner;
+        }
+        let dispatch = self.type_info.resolved_operator_call(comparison.span)?;
+        if dispatch.kind != ResolvedOperatorKind::Binary
+            || magic_methods::comparison_from_str(&dispatch.method).is_none()
+        {
+            return None;
+        }
+        Some(
+            crate::diagnostics::CompileError::type_error(
+                format!(
+                    "Comparison method `{}` returns `{}` where a condition requires `bool`",
+                    dispatch.method,
+                    self.diagnostic_type(ty)
+                ),
+                condition.span,
+            )
+            .with_hint("Use a comparison that returns bool, or call a method that tests the comparison result"),
+        )
     }
 
     /// Resolve `len(x)` for a user-defined receiver through `__len__(self) -> int`.

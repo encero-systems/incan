@@ -477,7 +477,7 @@ impl TypeChecker {
     /// Type-check an expression-form `if`, including RFC 068 truthiness validation for its condition.
     pub(in crate::typechecker::check_expr) fn check_if_expr(&mut self, if_expr: &IfExpr, _span: Span) -> ResolvedType {
         let cond_ty = self.check_expr(&if_expr.condition);
-        self.validate_truthiness_condition(&cond_ty, if_expr.condition.span);
+        self.validate_truthiness_condition(&cond_ty, &if_expr.condition);
 
         self.symbols.enter_scope(ScopeKind::Block);
         self.check_statement_block(&if_expr.then_body);

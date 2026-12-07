@@ -170,10 +170,12 @@ impl TypeChecker {
                     self.diagnostic_type(&literal_ty)
                 }
             };
-            self.errors.push(errors::pattern_literal_type_mismatch(
-                &self.diagnostic_type(&position_ty),
-                &found,
-                span,
+            let error = errors::pattern_literal_type_mismatch(&self.diagnostic_type(&position_ty), &found, span);
+            self.errors.push(self.add_operator_comparison_context(
+                error,
+                &position_ty,
+                incan_lang::lang::derives::DeriveId::Eq,
+                Some("Bind the value in the pattern and use a guard that returns bool"),
             ));
             return;
         }

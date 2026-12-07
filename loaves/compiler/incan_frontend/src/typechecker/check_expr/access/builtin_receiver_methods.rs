@@ -452,7 +452,15 @@ impl TypeChecker {
                 list_ty(element.clone())
             }
             list_methods::ListMethodId::Pop => element,
-            list_methods::ListMethodId::Contains => ResolvedType::Bool,
+            list_methods::ListMethodId::Contains => {
+                self.refuse_operator_only_comparison(
+                    &element,
+                    incan_lang::lang::derives::DeriveId::PartialEq,
+                    call.method,
+                    call.span,
+                );
+                ResolvedType::Bool
+            }
             list_methods::ListMethodId::Swap
             | list_methods::ListMethodId::Reserve
             | list_methods::ListMethodId::ReserveExact
