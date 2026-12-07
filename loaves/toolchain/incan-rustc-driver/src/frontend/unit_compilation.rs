@@ -194,6 +194,7 @@ impl CheckedUnit<'_> {
                 .map(|path| path.to_string_lossy().into_owned()),
             &mut runtime_records,
             &mut plan_admissions,
+            &self.dependencies.graph_body_records,
         )?;
         let surface = fragments
             .zip(program.manifest.as_ref())
@@ -210,6 +211,13 @@ impl CheckedUnit<'_> {
                 Ok::<_, String>(surface)
             })
             .transpose()?;
+        // The compiled Loaf surface publishes checked implementation bodies from the authored modules.
+        if program.manifest.is_some() {
+            checked_program::return_retained_namespaces(program, &self.dependencies.graph_body_records);
+            self.dependencies.graph_body_records.settle_namespace_retention();
+            drop(std::mem::take(&mut program.modules));
+            incan_platform::release_free_heap();
+        }
         self.timing.mark("plan_lowered");
         let tests = crate::test_unit::report(&program.tests, &plan.tests)?;
         if let Some(report) = &self.dependencies.plan_record_report {
@@ -275,8 +283,6 @@ impl CheckedUnit<'_> {
             closure,
         )?;
         self.timing.mark("native_inputs_prepared");
-        checked_program::return_retained_namespaces(&mut self.program, &dependencies.graph_body_records);
-        dependencies.graph_body_records.settle_namespace_retention();
         let body_evaluations = self.program.body_evaluations;
         let captured_texts = checked_program::take_captured_texts(&mut self.program);
         drop(self.program);
