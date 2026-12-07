@@ -573,12 +573,17 @@ fn finish_unit_plan(
         emitted_frames,
         mut statics,
         retained_nominals,
-        ..
+        owners,
+        sources,
+        files,
+        unions,
+        products,
     } = finishing;
-    // The completed attempt needs no carrier signatures to assemble the published plan.
-    drop(closed_carrier_signatures);
-    statics.extend(instance_cells);
+    // Generic instances have closed. Only library publication still needs the source templates and frame positions.
+    drop((closed_carrier_signatures, owners, sources, files, unions, products));
     let retained_constructors = retained_program.constructors.clone();
+    drop(emitted_frames.positions);
+    statics.extend(instance_cells);
     if context.nominal_declarations.len() != original_nominal_count {
         let unions = collect_unions(&context);
         let facts = LayoutFacts::from_module(&context, &unions)?;
@@ -594,16 +599,39 @@ fn finish_unit_plan(
         )?;
     }
     let zip_carriers = runtime_zip_carriers(&retained_constructors, &context, &intrinsics)?;
+    drop(retained_constructors);
     // Closed frames keep their native layouts. Source readers use the original declaration inventory.
     Arc::make_mut(&mut context)
         .nominal_declarations
         .truncate(original_nominal_count);
     let sources_count = inventories.enums.len();
-    inventories.enums.extend(intrinsics.iter().cloned());
     let selection = if kind == "library" {
-        CompletionSelection::Library(context)
+        // Library publication reads the original carrier positions while updating the folded output layouts.
+        inventories.enums.extend(intrinsics.iter().cloned());
+        CompletionSelection::Library(LibraryPublication {
+            template_constructors,
+            constructors,
+            source_context,
+            context,
+            template_references,
+            retained_nominals,
+            retained_program,
+            body_positions: emitted_frames.body_positions,
+            intrinsics,
+            entry_file: &entry_file,
+            linked_static_exports,
+        })
     } else {
+        drop((
+            template_constructors,
+            source_context,
+            template_references,
+            retained_nominals,
+            emitted_frames.body_positions,
+        ));
         let futures = validate_futures(&constructors, &context, &intrinsics, &retained_program.recorded);
+        drop((constructors, retained_program));
+        inventories.enums.extend(intrinsics);
         let entries = select_entries(&context, &entry_owner, kind, tests, &inventories, Some(sources_count));
         drop(context);
         CompletionSelection::Entries { futures, entries }
@@ -612,23 +640,16 @@ fn finish_unit_plan(
 
     // ---- Completed publication ----
     let (exports, templates, enum_templates, entries) = match selection {
-        CompletionSelection::Library(context) => {
+        CompletionSelection::Library(library) => {
             publish_local_layouts(&mut inventories.models, &mut inventories.enums);
-            validate_futures(&constructors, &context, &intrinsics, &retained_program.recorded)?;
-            let (exports, templates, enum_templates) = LibraryPublication {
-                template_constructors: &template_constructors,
-                constructors: &constructors,
-                source_context: &source_context,
-                context: &context,
-                template_references: &template_references,
-                retained_nominals: &retained_nominals,
-                retained_program: &retained_program,
-                emitted_frames: &emitted_frames,
-                intrinsics: &intrinsics,
-                entry_file: &entry_file,
-                linked_static_exports,
-            }
-            .publish(&mut inventories, published)?;
+            validate_futures(
+                &library.constructors,
+                &library.context,
+                &library.intrinsics,
+                &library.retained_program.recorded,
+            )?;
+            let context = Arc::clone(&library.context);
+            let (exports, templates, enum_templates) = library.publish(&mut inventories, published)?;
             let entries = select_entries(&context, &entry_owner, kind, tests, &inventories, None)?;
             (exports, templates, enum_templates, entries)
         }
@@ -656,8 +677,9 @@ fn finish_unit_plan(
 
 /// Programs and test units carry only entry and coroutine results through carrier folding. A library also needs
 /// its specialized context until its exports and generic layouts have been published.
-enum CompletionSelection {
-    Library(Arc<BodyIrModule>),
+#[allow(clippy::large_enum_variant)]
+enum CompletionSelection<'a> {
+    Library(LibraryPublication<'a>),
     Entries {
         futures: Result<(), String>,
         entries: Result<Option<PlanEntries>, String>,
@@ -691,11 +713,11 @@ impl Finishing {
             &mut instance_cells,
             self.products.as_ref(),
         )?;
-        self.inventories.instances = instances;
         let RuntimeRetention::NeedsRuntime(requests) = retention else {
             // A completed attempt releases the retry-only snapshot before it assembles the published plan.
             return Ok(Ok((self, instance_cells)));
         };
+        self.inventories.instances = instances;
         let layout_inputs_grew = self.context.nominal_declarations.len() != original_nominal_count;
         let (inventories, intrinsic_layouts) = snapshot.restore(std::mem::take(&mut self.inventories));
         self.inventories = inventories;
@@ -708,15 +730,15 @@ impl Finishing {
 
 /// What a library unit's completed plan reads to publish its generic templates, exports and native unions.
 struct LibraryPublication<'a> {
-    template_constructors: &'a ConstructorIndex,
-    constructors: &'a ConstructorIndex,
-    source_context: &'a BodyIrModule,
-    context: &'a BodyIrModule,
-    template_references: &'a [String],
-    retained_nominals: &'a [NominalInstance],
-    retained_program: &'a ProgramContext,
-    emitted_frames: &'a EmittedFrames,
-    intrinsics: &'a [EnumDeclaration],
+    template_constructors: Arc<ConstructorIndex>,
+    constructors: Arc<ConstructorIndex>,
+    source_context: Arc<BodyIrModule>,
+    context: Arc<BodyIrModule>,
+    template_references: Vec<String>,
+    retained_nominals: Vec<NominalInstance>,
+    retained_program: ProgramContext,
+    body_positions: Vec<usize>,
+    intrinsics: Vec<EnumDeclaration>,
     entry_file: &'a str,
     linked_static_exports: &'a BTreeMap<CanonicalSymbolId, LinkedStaticAccessors>,
 }
@@ -737,35 +759,39 @@ impl LibraryPublication<'_> {
         String,
     > {
         let templates = generic_models(
-            self.template_constructors,
-            self.source_context,
-            self.template_references,
-            self.retained_nominals,
+            &self.template_constructors,
+            &self.source_context,
+            &self.template_references,
+            &self.retained_nominals,
             self.entry_file,
         )?;
+        drop((self.template_references, self.retained_nominals));
         let enum_templates = generic_enums(
-            self.template_constructors,
-            self.source_context,
-            self.context,
+            &self.template_constructors,
+            &self.source_context,
+            &self.context,
             &mut inventories.enums,
-            self.intrinsics,
+            &self.intrinsics,
             self.entry_file,
         )?;
+        drop(self.template_constructors);
         let mut exports = loaf_exports(
-            self.context,
-            &self.emitted_frames.body_positions,
-            self.source_context,
+            &self.context,
+            &self.body_positions,
+            &self.source_context,
             &templates,
             &enum_templates,
         );
+        drop((self.body_positions, self.source_context));
         publish_static_accessors(
-            self.retained_program,
+            &self.retained_program,
             self.linked_static_exports,
             self.entry_file,
             inventories,
             &mut exports,
         )?;
-        publish_unions(self.constructors, self.context, self.intrinsics, published)?;
+        drop(self.retained_program);
+        publish_unions(&self.constructors, &self.context, &self.intrinsics, published)?;
         Ok((exports, templates, enum_templates))
     }
 }
