@@ -567,6 +567,7 @@ impl Builder<'_> {
             Expr::Tuple(items) | Expr::Set(items) if items.iter().any(|item| self.is_loop_item_value(item)) => {
                 self.consumed_values(items, incoming)
             }
+            Expr::Tuple(items) => self.tuple_construction(items, expression.span, incoming),
             Expr::List(entries) => {
                 let values = entries.iter().map(|entry| match entry {
                     crate::ast::ListEntry::Element(value) | crate::ast::ListEntry::Spread(value) => value,

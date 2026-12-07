@@ -10,6 +10,40 @@ use crate::resolved_type_subst::{substitute_resolved_type, type_param_subst_map}
 use crate::symbols::TypeInfo;
 
 impl Builder<'_> {
+    /// A checked tuple evaluates each independent value or transferred element at its written position.
+    pub(super) fn tuple_construction(
+        &mut self,
+        items: &[Spanned<Expr>],
+        span: Span,
+        mut incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        let components = self
+            .checker
+            .type_info
+            .expr_type(span)
+            .and_then(ResolvedType::tuple_elements)
+            .filter(|types| types.len() == items.len())
+            .ok_or(Unavailable {
+                span,
+                reason: "tuple construction needs checked component types".into(),
+            })?;
+        for (item, expected) in items.iter().zip(components) {
+            if self.fresh_or_copy_field(item) {
+                incoming = self.expression(item, incoming, false)?;
+            } else if let Some(plan) =
+                self.classify_value_use(item, super::value_uses::ValueUseContext::AggregateElement(expected))?
+            {
+                incoming = self.apply_value_use(item, plan, incoming)?;
+            } else {
+                return Err(Unavailable {
+                    span: item.span,
+                    reason: "tuple element needs checked retained-owner projection".into(),
+                });
+            }
+        }
+        Ok(incoming)
+    }
+
     /// Mark constructor arguments whose selected stored field is itself a view type. This is the direct-field form of
     /// the older generic-carrier projection below; both use the checked argument-slot binding and declaration order.
     pub(super) fn constructor_view_fields(&self, span: Span) -> Option<Vec<bool>> {
@@ -364,9 +398,8 @@ impl Builder<'_> {
         Ok(incoming)
     }
 
-    /// A complete model or class field binding, declared in this project or by a provider, constructs fresh storage
-    /// after evaluating supplied values in written order. Only proven closed defaults can omit caller accesses. Native
-    /// constructors and non-Copy place transfer require separate proofs.
+    /// A complete source constructor field binding constructs fresh storage after evaluating and transferring its
+    /// supplied values in written order. Only proven closed defaults can omit caller accesses.
     pub(super) fn model_construction(
         &mut self,
         callee: &Spanned<Expr>,

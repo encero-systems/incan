@@ -1,0 +1,8 @@
+# behavior: A plain owned field cannot store a borrowed input in an owned result (#4199)
+# expect-diagnostic: INCAN-T0123
+
+model Tag:
+    pub name: str
+
+def make(name: Borrowed[str]) -> Owned[Tag]:
+    return Tag(name=name)

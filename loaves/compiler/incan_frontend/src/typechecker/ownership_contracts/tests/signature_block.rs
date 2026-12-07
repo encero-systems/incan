@@ -704,8 +704,8 @@ fn signature_block_refuses_payload_variant_callback_fresh_ordinary_route() -> Re
     )
 }
 
-/// Constructor fields consume exact whole transferable values once. Borrowed and explicitly owned parameters do not
-/// borrow this route, and a second use after the admitted move remains a checked T0126 conflict.
+/// Constructor fields consume exact whole transferable values once. Borrowed inputs remain refused, and a second
+/// use after either an explicit or inferred move remains a checked T0126 conflict.
 #[test]
 fn signature_block_classifies_enum_parameter_and_local_list_moves() -> Result<(), Box<dyn std::error::Error>> {
     let enum_value = checked(
@@ -724,15 +724,14 @@ fn signature_block_classifies_enum_parameter_and_local_list_moves() -> Result<()
         source::BORROWED_VALUE_IN_OWNED_FIELD,
         "family",
     )?;
-    require_unavailable(
+    let owned_value = checked(
         "enum Family:\n    Local\nmodel Field:\n    family: Family\ndef collect(seed: Owned[int], family: Owned[Family]) -> Field:\n    return Field(family=family)\n",
-        "collect",
-        "non-Copy constructor field needs checked ownership transfer materialization",
-        "family",
     )?;
+    require_checked(&owned_value, "collect")?;
 
     for source in [
         "enum Family:\n    Local\nmodel Field:\n    family: Family\ndef collect(seed: Owned[int], family: Family) -> Field:\n    first = Field(family=family)\n    second = Field(family=family)\n    return second\n",
+        "model Field:\n    value: str\ndef collect(value: Owned[str]) -> Field:\n    first = Field(value=value)\n    return Field(value=value)\n",
     ] {
         let checker = checked(source)?;
         assert!(

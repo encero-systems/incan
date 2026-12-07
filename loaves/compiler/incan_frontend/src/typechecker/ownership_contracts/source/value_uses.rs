@@ -22,7 +22,7 @@ pub(super) enum ValueUseContext<'a> {
     OrdinaryArgument(&'a CallableParam),
     /// One exact constructor field stores the classified value.
     ConstructorField(&'a ResolvedType),
-    /// One builtin aggregate element owns an exact fresh call result or field-only stored projection.
+    /// One builtin aggregate element owns a fresh call result or a checked transferable place.
     AggregateElement(&'a ResolvedType),
     /// One selected builtin call observes a direct independent source-call result as its receiver.
     CallReceiver { invocation: Span, arguments: &'a [CallArg] },
@@ -529,9 +529,8 @@ impl Builder<'_> {
             })))
     }
 
-    /// Whether one constructor field consumes a whole plain string or enum parameter, or one exact unaliased local.
-    /// Local mutability does not prevent final transfer; the persisted Move constrains the root against later
-    /// reuse.
+    /// Whether the checked field consumes an exact whole owner. Explicit owned inputs keep their transfer contract
+    /// for every non-Copy type. The retained Move constrains the root against later reuse.
     fn constructor_move(&mut self, value: &Spanned<Expr>, expected: &ResolvedType) -> Result<bool, Unavailable> {
         if !self
             .checker
@@ -579,7 +578,8 @@ impl Builder<'_> {
                 .permissions
                 .get(&path.place.root)
                 .is_some_and(|permission| permission.transferable);
-        Ok(transferable && (plain_parameter || whole_local))
+        let owned_input = self.explicit_owned_input(&path) && !self.copy_value(expected);
+        Ok(transferable && (owned_input || plain_parameter || whole_local))
     }
 
     /// Whether one constructor field reads a scalar element from an authenticated independent local snapshot.
@@ -590,8 +590,7 @@ impl Builder<'_> {
         Ok(matches!(value.node, Expr::Index(..)))
     }
 
-    /// Whether one aggregate element consumes an exact field-only stored projection. This preserves the existing
-    /// list-element transfer semantics: it is a Move, not an inferred Clone-like read.
+    /// Whether an aggregate element consumes an exact owned input or field-only stored projection.
     fn aggregate_move(&mut self, value: &Spanned<Expr>, expected: &ResolvedType) -> Result<bool, Unavailable> {
         if !self
             .checker
@@ -606,6 +605,9 @@ impl Builder<'_> {
         let Some(path) = self.optional_place(value)? else {
             return Ok(false);
         };
+        if self.explicit_owned_input(&path) {
+            return Ok(!self.copy_value(expected));
+        }
         Ok(path.through.is_none()
             && !self.borrowed_inputs.contains(&path.place.root)
             && matches!(&path.place.root,
@@ -623,6 +625,21 @@ impl Builder<'_> {
                 .permissions
                 .get(&path.place.root)
                 .is_some_and(|permission| permission.transferable))
+    }
+
+    /// A declaration-constrained parameter can transfer its non-Copy whole value only under an owned input mode.
+    /// Borrowed parameters and paths through a loan have no transfer permission.
+    fn explicit_owned_input(&self, path: &Path) -> bool {
+        path.through.is_none()
+            && path.place.projection.is_empty()
+            && matches!(&path.place.root, Root::Binding(identity)
+                if identity.kind == SemanticSourceTargetKind::Parameter)
+            && self.declared_constrained_inputs.contains(&path.place.root)
+            && self
+                .graph
+                .permissions
+                .get(&path.place.root)
+                .is_some_and(|permission| permission.transferable)
     }
 
     /// Whether one exact selected call, optionally unwrapped by `?`, has a dependency-free result equal to the
