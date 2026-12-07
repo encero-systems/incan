@@ -853,25 +853,36 @@ def test_start_error_drains_every_owned_process_tree() -> Result[None, str]:
             log=logs.joinpath("002-completed.log"),
         ),
     )
+    # A missing working directory can surface as a child exit. A NUL argument is rejected before a child starts.
+    invalid_argument = RustString.from_utf8(b"\0").map_err((error) => str(error))?
     planned.append(
         Invocation(
-            arguments=["-c", "exit 0"],
-            directory=root.joinpath("absent").0,
+            arguments=["-c", invalid_argument],
+            directory=root.0,
             reservation=GIB,
             log=logs.joinpath("003-cannot-start.log"),
         ),
     )
-    message = refusal(run_all_failures("/bin/sh", planned, 3, 0))
-    assert message.contains("cannot start `/bin/sh`"), message
-    assert root.joinpath("stopped-0").exists()
-    assert root.joinpath("stopped-1").exists()
+    message = match run_all_failures("/bin/sh", planned, 3, 0):
+        Ok(failed) => return Err(f"expected a start error for invocation 3, got failed child positions {failed}")
+        Err(reason) => reason
+    expected = "Oven test invocation 3: cannot start `/bin/sh`:"
+    assert message.startswith(expected), f"unexpected start error for invocation 3: {message}"
+    assert not message.contains("; "), f"start-error cleanup also reported an error: {message}"
     pids = [
         read_pid(root.joinpath("root-0.pid"))?,
         read_pid(root.joinpath("child-0.pid"))?,
         read_pid(root.joinpath("root-1.pid"))?,
         read_pid(root.joinpath("child-1.pid"))?,
     ]
-    assert live_pids(pids)? == [], f"start-error cleanup left processes alive: {pids}"
+    surviving = live_pids(pids)?
+    for index in range(2):
+        shell_pid = pids[index * 2]
+        child_pid = pids[index * 2 + 1]
+        assert shell_pid not in surviving, f"tree {index} shell PID {shell_pid} is still live"
+        assert child_pid not in surviving, f"tree {index} child PID {child_pid} is still live"
+        marker = root.joinpath(f"stopped-{index}")
+        assert marker.exists(), f"tree {index} shell PID {shell_pid} exited without its TERM marker"
     return Ok(None)
 
 
