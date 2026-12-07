@@ -82,7 +82,6 @@ pub enum DriverError {
 struct Callbacks {
     /// The unstable features the unit's description declares; this session enables them and no others.
     features: Vec<String>,
-    plan: Arc<Plan>,
     library_facades: Vec<crate::library_exports::LibraryFacade>,
     search: Vec<rustc_session::search_paths::SearchPath>,
     shared: Vec<String>,
@@ -96,8 +95,8 @@ struct Callbacks {
     /// A program has no consumers of its item paths, so its callables may live in per-file modules. A library's paths
     /// are published, and a test harness selects each test by its module path.
     partition: bool,
-    /// Record-backed native definitions and their complete per-definition tracked inputs.
-    reader: Arc<PlanReader>,
+    /// Record-backed definitions and tracked inputs transferred to the compiler thread at session creation.
+    reader: Option<Arc<PlanReader>>,
     external_verification: external_verification::VerifiedExternals,
 }
 
@@ -131,6 +130,8 @@ pub fn compile(
     plan_record_report: Option<&Path>,
     compact_definitions: Vec<incan_mir_plan_native::AdmittedDefinition>,
     previous_link_locator: Option<&Path>,
+    captured_sources: Option<PathBuf>,
+    captured_texts: BTreeMap<String, String>,
 ) -> Result<(), DriverError> {
     ensure_no_active_plan()?;
     let mut timing = crate::native_timing::Timing::requested();
@@ -165,10 +166,10 @@ pub fn compile(
     timing.mark("shared_dependencies");
 
     // ---- Fresh rustc session and planned MIR ----
-    let plan = Arc::new(plan);
-    let reader = Arc::new(
-        PlanReader::new(Arc::clone(&plan), plan_record_report, compact_definitions).map_err(DriverError::Invocation)?,
-    );
+    let _capture =
+        crate::spans::captured_source_scope(captured_sources, captured_texts).map_err(DriverError::Invocation)?;
+    let reader =
+        PlanReader::new(Arc::new(plan), plan_record_report, compact_definitions).map_err(DriverError::Invocation)?;
     reader.write_fingerprint_report()?;
     *FAILURE.lock().map_err(|_| DriverError::State)? = None;
     let all = externs.iter().chain(&shared).cloned().collect::<Vec<_>>();
@@ -204,7 +205,6 @@ pub fn compile(
     timing.mark("native_arguments");
     let mut callbacks = Callbacks {
         features,
-        plan,
         library_facades,
         search,
         shared: shared.iter().map(|(name, _)| name.clone()).collect(),
@@ -215,7 +215,7 @@ pub fn compile(
         codegen_started: None,
         completed_objects: completed.as_mut().and_then(|capture| capture.backend_input()),
         partition: kind == UnitKind::Program,
-        reader,
+        reader: Some(Arc::new(reader)),
         external_verification: std::mem::take(&mut *compilation),
     };
     let compiled = run_plan_compiler(&args, &mut callbacks);
@@ -851,6 +851,8 @@ pub def owned(limit: int) -> bool:
             None,
             Vec::new(),
             None,
+            None,
+            Default::default(),
         )?;
         assert!(output.is_file());
         Ok(())
