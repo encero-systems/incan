@@ -23,6 +23,7 @@ from compiler_graph_records import (
 from compiler_owner_retirement import retire_stale_readers
 from graph_read_demands import note_graph_demand
 from engine_epochs import load_epoch
+from installed_read_report import ask_installed_read_report, installed_read_report
 pub from engine_program_records import NativeUnit, ProgramOutcome, SealedProgram
 pub from engine_native_results import restore_program
 from engine_native_results import executable_payload, stored_program
@@ -394,6 +395,8 @@ def obtain_record_program(
     records = admission_root.joinpath("products")
     report_attempt = io_result(TemporaryDirectory.try_new_with("plan-report-", "", Some(report_parent)))?
     plan_report = report_attempt.path()
+    if request.report_lowering:
+        ask_installed_read_report(plan_report)?
     selected_bodies = take(selected.pages)
     checking = take(selected.ranked)
     produced = obtain_executable(
@@ -421,10 +424,15 @@ def obtain_record_program(
         )
     drop(previous_payload)
     drop(held_view)
-    return settle_record_program(
+    mut outcome = settle_record_program(
         request, graph, projected, captured_sources, selection.reached, selection.reading.unmarked, selected,
         produced, key, binary, body_output, records, plan_report, plan_counts, completed_plan_events, provider_shapes,
-    )
+    )?
+    if request.report_lowering:
+        reads, demands = installed_read_report(plan_report)?
+        outcome.frame_reads = reads
+        outcome.graph_demands = demands
+    return Ok(outcome)
 
 
 def settle_record_program(

@@ -8,7 +8,7 @@ use std::sync::PoisonError;
 
 use serde::Deserialize;
 
-use super::{RecordSet, installed, read_value, record_failure, unreadable, valid_digest};
+use super::{RecordSet, installed, record_failure, unreadable, valid_digest, validate_payload_directory};
 use crate::library_manifest::LibraryManifest;
 use crate::loaf_index::lazy_entry::Summary;
 use crate::loaf_index::{LoafIdentity, LoafIndexError};
@@ -79,9 +79,10 @@ pub(super) fn read_summary(set: &RecordSet, dir: &Path, name: &str) -> Result<Op
             ),
         ));
     }
-    let value = read_value(&set.root, &entry.value)
+    validate_payload_directory(&set.root).map_err(|reason| unreadable(dir, name, reason))?;
+    let value = set
+        .read_record(entry)
         .map_err(|reason| unreadable(dir, name, record_failure(&entry.key, reason)))?;
-    set.count_read(&entry.key, value.len());
     let metadata: Metadata = LibraryManifest::decode_compiler_record_value(&value)
         .map_err(|error| unreadable(dir, name, format!("invalid compiler-record metadata: {error}")))?;
     if metadata.name != name {
@@ -145,8 +146,10 @@ fn load_capabilities(
         if entries.len() != 1 || entry.key != key || entry.value != entry.revision {
             return Err("ambiguous or mismatched compiler contributors record".into());
         }
-        let bytes = read_value(&set.root, &entry.value).map_err(|reason| record_failure(&entry.key, reason))?;
-        set.count_read(&entry.key, bytes.len());
+        validate_payload_directory(&set.root)?;
+        let bytes = set
+            .read_record(entry)
+            .map_err(|reason| record_failure(&entry.key, reason))?;
         capabilities::decode(&bytes, profile, names)?
     } else {
         BTreeMap::new()

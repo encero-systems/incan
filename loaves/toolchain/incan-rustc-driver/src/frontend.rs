@@ -651,7 +651,7 @@ fn check_compilation_source(
     collect_codegraph: bool,
 ) -> Result<CheckedProgram, Box<dyn std::error::Error>> {
     let parent = tracing::Span::current();
-    let checked = incan_frontend::compiler_stack::run_on_compiler_stack(move || {
+    let check = incan_frontend::loaf_index::InstalledRecordReads::on_current_activation(move || {
         let _parent = parent.enter();
         receipt.checked_warnings(|| {
             checked_modules(
@@ -666,6 +666,7 @@ fn check_compilation_source(
             )
         })
     });
+    let checked = incan_frontend::compiler_stack::run_on_compiler_stack(check);
     match checked {
         Ok(program) => Ok(program),
         Err(error) => {

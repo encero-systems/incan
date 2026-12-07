@@ -31,12 +31,19 @@ pub(super) fn compile_unit(
     timing.mark("unit_descriptor");
     let source_path = unit.source.clone();
     let _invocation = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::compile_unit", input = %source_path.display()).entered();
+    let report = arguments[4..]
+        .windows(2)
+        .find(|pair| pair[0] == "--plan-record-report")
+        .map(|pair| Path::new(&pair[1]));
+    let installed_reads = incan_frontend::loaf_index::InstalledRecordReads::begin(report);
     let mut checked = check_unit(arguments, unit, resident, timing)?;
     if census_complete(&mut checked.program, checked.kind, checked.overflow_checks)? {
+        installed_reads.finish()?;
         return Ok(UnitCompiled::InProcess);
     }
     let receipt = checked.receipt.clone();
     let lowered = receipt.checked_warnings(|| checked.lower())?;
+    installed_reads.finish()?;
     checked.compile_native(lowered, arguments, hands_off)
 }
 

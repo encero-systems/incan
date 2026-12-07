@@ -369,7 +369,10 @@ pub def prior_bake(store: Path, name: str) -> Result[Option[int], str]:
 
 def prior_fact(store: Path, identity: str) -> Result[Option[Fact], str]:
     """Read the largest Fact for the selected identity without verifying its payloads."""
-    match get(snapshot(store).map_err(store_failure)?, record_key(identity)).map_err(store_failure)?:
+    selected = snapshot(store).map_err(store_failure)?
+    key = record_key(identity)
+    note_graph_demand("bakery-staging-estimate", selected, key)
+    match get(selected, key).map_err(store_failure)?:
         None => return Ok(None)
         Some(value) =>
             variants = checked_rows(identity, value)?
