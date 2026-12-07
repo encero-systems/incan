@@ -42,7 +42,7 @@ pub struct Body {
     pub name: String,
     /// Full source span of the declaration this body was lowered from.
     pub span: HirSourceSpan,
-    /// Fully resolved source return type used to validate direct-execution results.
+    /// Checked source result used to validate direct execution. An instance template can retain a written `Self`.
     pub return_type: IncanType,
     /// Signature representation facts retained from the checker. Older representations have no such proof;
     /// consumers must refuse callable signatures when this is absent rather than assume function-pointer coercion.
@@ -118,6 +118,33 @@ pub struct Body {
     /// never re-applies it, so the executable representation of a Loaf keeps its layout.
     #[serde(skip)]
     pub native_attributes: Vec<NativeAttribute>,
+}
+
+impl Body {
+    /// Borrow the declaring nominal receiver that closes an instance signature.
+    pub fn declaring_receiver_type(&self) -> Option<&IncanType> {
+        declaring_receiver_type(&self.locals)
+    }
+
+    /// Close written `Self` for direct execution on the declaring receiver. Inherited copies bind to their own
+    /// receivers before reaching this boundary. Trait defaults keep their open receiver until adoption.
+    pub fn bind_declaring_receiver_signature(&mut self) {
+        let Some(receiver) = declaring_receiver_type(&self.locals) else {
+            return;
+        };
+        for parameter in self.params.iter_mut().skip(1) {
+            parameter.ty.bind_self_type(receiver);
+        }
+        self.return_type.bind_self_type(receiver);
+    }
+}
+
+/// Read a concrete instance receiver without borrowing the frame's adjustable signature.
+fn declaring_receiver_type(locals: &[LocalDecl]) -> Option<&IncanType> {
+    locals
+        .first()
+        .filter(|local| matches!(local.origin, LocalOrigin::Receiver { .. }) && local.ty != IncanType::SelfType)
+        .map(|local| &local.ty)
 }
 
 /// The checked adoption used to specialize a default body; nominal and method instances subsequently close its types.

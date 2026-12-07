@@ -440,7 +440,8 @@ pub(super) fn lower_method_body(
         .get(&decl_span);
     let mut type_parameters = owner_parameter_names(receiver_ty, owner_name, lowering_facts.type_info);
     type_parameters.extend(method.type_params.iter().map(|parameter| parameter.name.clone()));
-    let owner_return_type = method_return_type(binding, &type_parameters, receiver_ty, lowering_facts);
+    let return_template = method_return_type(binding, &type_parameters, lowering_facts);
+    let owner_return_type = close_self_type(return_template.clone(), receiver_ty);
     let mut builder = BodyBuilder::new(lowering_facts, owner_return_type.clone());
     if let Some(owner) = binding.and_then(|binding| binding.identity.as_ref()) {
         builder.input_body = lowering_facts.type_info.checked_input_body(owner);
@@ -450,7 +451,10 @@ pub(super) fn lower_method_body(
     builder.retain_newtype_implementation(owner_name);
     let root_scope = builder.new_scope(None, hir_span(decl_span));
 
-    let (params, param_locals) = lower_method_parameters(
+    let class_receiver = method.receiver.is_some()
+        && parameter_types::retained_nominal_identity(owner_name, lowering_facts.type_info)
+            .is_some_and(|owner| owner.kind == incan_semantics_core::SemanticSourceTargetKind::Class);
+    let (mut params, param_locals, self_parameters) = lower_method_parameters(
         &mut builder,
         method,
         binding,
@@ -458,6 +462,7 @@ pub(super) fn lower_method_body(
         body_stmts,
         decl_span,
         root_scope,
+        class_receiver,
     );
     retain_parameter_ownership(&mut builder, &params, true);
     prepare_result_relations(&mut builder, binding, &params, method.receiver.is_some());
@@ -483,6 +488,15 @@ pub(super) fn lower_method_body(
         lowering_facts.type_info,
     ));
     let returned_view = result_dependency(&builder);
+    // A view of the entire receiver returns that place's value type in its declaring frame. Its checked source
+    // slot lets an inherited frame retarget the view together with the receiver.
+    let views_receiver = builder
+        .returned_view
+        .as_ref()
+        .is_some_and(|source| source.view.slot == 0 && source.view.component.is_empty() && source.fields.is_empty());
+    for (slot, template) in self_parameters {
+        params[slot].ty = template;
+    }
     Some(bir::Body {
         trait_default_instantiation: None,
         nominal_instantiation: Vec::new(),
@@ -493,7 +507,11 @@ pub(super) fn lower_method_body(
         implements: implemented_traits(binding, lowering_facts),
         name: method.name.clone(),
         span: hir_span(decl_span),
-        return_type: owner_return_type,
+        return_type: if class_receiver && !views_receiver {
+            return_template
+        } else {
+            owner_return_type
+        },
         checked_input_profile,
         explicit_input_bindings: std::mem::take(&mut builder.input_local_bindings),
         returned_view,
@@ -640,15 +658,13 @@ fn function_return_type(
         .unwrap_or(IncanType::Unknown)
 }
 
-/// Resolve a method's checked return in its owner context. Nominal `Self` returns close like `Self` parameters;
-/// trait defaults retain their open receiver and absent checked bindings remain unknown.
+/// Resolve the checked result in its declaration context, retaining written `Self` for receiver instantiation.
 fn method_return_type(
     binding: Option<&FunctionBindingInfo>,
     type_parameters: &[String],
-    receiver_ty: &IncanType,
     facts: &BodyIrLoweringFacts<'_, '_>,
 ) -> IncanType {
-    let ty = binding
+    binding
         .map(|binding| {
             parameter_types::checked_context_type(
                 &returned_value(binding, facts),
@@ -657,13 +673,8 @@ fn method_return_type(
                 facts.runtime_type_conflicts,
             )
         })
-        .map(|ty| close_self_type(ty, receiver_ty))
-        .unwrap_or(IncanType::Unknown);
-    if ty == IncanType::SelfType {
-        receiver_ty.clone()
-    } else {
-        carried_return_type(binding, ty, facts)
-    }
+        .map(|ty| carried_return_type(binding, ty, facts))
+        .unwrap_or(IncanType::Unknown)
 }
 
 /// A returned view's body returns its source's value type; the view's access travels as the body's returned view.
@@ -756,7 +767,8 @@ fn declare_function_parameters(
 }
 
 /// Declare the optional receiver first, then every ordinary parameter, before evaluating any defaults. The
-/// checked receiver closes ordinary `Self` parameter types; rest parameters retain their own checked carrier.
+/// checked receiver closes the parameter locals. Class signatures separately retain each written `Self` parameter
+/// so their inherited frames can bind it to a new receiver.
 fn lower_method_parameters(
     builder: &mut BodyBuilder<'_, '_>,
     method: &ast::MethodDecl,
@@ -765,7 +777,8 @@ fn lower_method_parameters(
     body: &[ast::Spanned<ast::Statement>],
     decl_span: ast::Span,
     scope: bir::ScopeId,
-) -> (Vec<bir::CallableParam>, Vec<bir::LocalId>) {
+    class_receiver: bool,
+) -> (Vec<bir::CallableParam>, Vec<bir::LocalId>, Vec<(usize, IncanType)>) {
     let mut params = Vec::with_capacity(method.params.len() + 1);
     let mut param_locals = Vec::with_capacity(method.params.len() + 1);
     if let Some(receiver) = method.receiver {
@@ -789,6 +802,7 @@ fn lower_method_parameters(
         });
     }
     let mut ordinary_param_locals = Vec::with_capacity(method.params.len());
+    let mut self_parameters = Vec::new();
     for (index, param) in method.params.iter().enumerate() {
         let ty = binding
             .and_then(|b| b.params.get(index))
@@ -803,6 +817,11 @@ fn lower_method_parameters(
             .unwrap_or(IncanType::Unknown);
         let ty = if param.node.kind != ast::ParamKind::Normal {
             builder.checked_rest_parameter_type(param)
+        } else if class_receiver && ty.contains_self_type() {
+            let mut closed = ty.clone();
+            closed.bind_self_type(receiver_ty);
+            self_parameters.push((index + 1, ty));
+            closed
         } else {
             close_self_type(ty, receiver_ty)
         };
@@ -819,7 +838,7 @@ fn lower_method_parameters(
         scope,
         &mut params,
     );
-    (params, param_locals)
+    (params, param_locals, self_parameters)
 }
 
 /// Attach callable parameter contracts to already declared locals in source order. Default lowering sees the
@@ -918,42 +937,11 @@ pub(super) fn owner_self_type(owner_name: &str, owner_type_params: &[ast::TypePa
 ///
 /// Only a trait default keeps `Self` open: its receiver type is `Self` itself, so closing changes nothing there, and
 /// trait specialization closes it for each adopter.
-pub(super) fn close_self_type(ty: IncanType, receiver_ty: &IncanType) -> IncanType {
-    match ty {
-        IncanType::SelfType => receiver_ty.clone(),
-        IncanType::Generic { base, args } => IncanType::Generic {
-            base,
-            args: args.into_iter().map(|arg| close_self_type(arg, receiver_ty)).collect(),
-        },
-        IncanType::Function { params, return_type } => IncanType::Function {
-            params: params
-                .into_iter()
-                .map(|parameter| incan_semantics_core::IncanCallableParam {
-                    ty: close_self_type(parameter.ty, receiver_ty),
-                    ..parameter
-                })
-                .collect(),
-            return_type: Box::new(close_self_type(*return_type, receiver_ty)),
-        },
-        IncanType::Tuple(elements) => IncanType::Tuple(
-            elements
-                .into_iter()
-                .map(|element| close_self_type(element, receiver_ty))
-                .collect(),
-        ),
-        IncanType::Ref(inner) => IncanType::Ref(Box::new(close_self_type(*inner, receiver_ty))),
-        IncanType::RefMut(inner) => IncanType::RefMut(Box::new(close_self_type(*inner, receiver_ty))),
-        IncanType::TypeToken(inner) => IncanType::TypeToken(Box::new(close_self_type(*inner, receiver_ty))),
-        IncanType::NativeArray { element, length } => IncanType::NativeArray {
-            element: Box::new(close_self_type(*element, receiver_ty)),
-            length,
-        },
-        IncanType::NativePointer { mutable, pointee } => IncanType::NativePointer {
-            mutable,
-            pointee: Box::new(close_self_type(*pointee, receiver_ty)),
-        },
-        other => other,
+pub(super) fn close_self_type(mut ty: IncanType, receiver_ty: &IncanType) -> IncanType {
+    if *receiver_ty != IncanType::SelfType {
+        ty.bind_self_type(receiver_ty);
     }
+    ty
 }
 
 /// Read declaration binders from the explicit owner frame, preserving the trait registry for a `Self` receiver.

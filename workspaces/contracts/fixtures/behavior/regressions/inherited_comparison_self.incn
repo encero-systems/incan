@@ -1,0 +1,38 @@
+# behavior: An inherited comparison takes the child's Self, and an override keeps its own behavior (#4178)
+# expect-stdout:
+#   true
+#   true
+#   true
+#   false
+#   8
+
+class Parent:
+    pub value: int
+
+    def __eq__(self, other: Self) -> bool:
+        return true
+
+    def __ne__(self, other: Self) -> bool:
+        return self.value != other.value
+
+    def __lt__(self, other: Self) -> bool:
+        return self.value < other.value
+
+    pub def choose(self, other: Self) -> Self:
+        chosen = other
+        return chosen
+
+class Child extends Parent:
+    pub tag: int
+
+class Override extends Child:
+    def __eq__(self, other: Self) -> bool:
+        return false
+
+
+def main() -> None:
+    println(Child(value=2, tag=1) == Child(value=1, tag=1))
+    println(Child(value=1, tag=1) != Child(value=2, tag=1))
+    println(Child(value=1, tag=1) < Child(value=2, tag=1))
+    println(Override(value=1, tag=1) == Override(value=1, tag=1))
+    println(Child(value=1, tag=1).choose(Child(value=2, tag=8)).tag)

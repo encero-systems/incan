@@ -250,6 +250,48 @@ pub fn substitute_type_parameters<'a>(
 }
 
 impl IncanType {
+    /// Whether this type still contains a written receiver-dependent leaf.
+    pub fn contains_self_type(&self) -> bool {
+        match self {
+            Self::SelfType => true,
+            Self::Generic { args, .. } | Self::Tuple(args) => args.iter().any(Self::contains_self_type),
+            Self::Function { params, return_type } => {
+                return_type.contains_self_type() || params.iter().any(|parameter| parameter.ty.contains_self_type())
+            }
+            Self::Ref(inner)
+            | Self::RefMut(inner)
+            | Self::TypeToken(inner)
+            | Self::NativeArray { element: inner, .. }
+            | Self::NativePointer { pointee: inner, .. } => inner.contains_self_type(),
+            _ => false,
+        }
+    }
+
+    /// Close written `Self` leaves against a checked receiver without changing explicitly named types.
+    /// Return whether the type contained a receiver-dependent leaf.
+    pub fn bind_self_type(&mut self, receiver: &Self) -> bool {
+        match self {
+            Self::SelfType => {
+                *self = receiver.clone();
+                true
+            }
+            Self::Generic { args, .. } | Self::Tuple(args) => args
+                .iter_mut()
+                .fold(false, |bound, argument| argument.bind_self_type(receiver) | bound),
+            Self::Function { params, return_type } => params
+                .iter_mut()
+                .fold(return_type.bind_self_type(receiver), |bound, parameter| {
+                    parameter.ty.bind_self_type(receiver) | bound
+                }),
+            Self::Ref(inner)
+            | Self::RefMut(inner)
+            | Self::TypeToken(inner)
+            | Self::NativeArray { element: inner, .. }
+            | Self::NativePointer { pointee: inner, .. } => inner.bind_self_type(receiver),
+            _ => false,
+        }
+    }
+
     /// Return unstable ABI v0 metadata scaffolding for this type.
     ///
     /// The result is intentionally conservative. It records identity, ownership/drop policy, representation category,

@@ -380,7 +380,11 @@ fn retain_body_types(body: &mut bir::Body, facts: Option<&TypeCheckInfo>) {
         qualify_type(&mut local.ty, checked.as_ref(), identities);
     }
     for parameter in &mut body.params {
-        parameter.ty = body.locals[parameter.local.index()].ty.clone();
+        if parameter.ty.contains_self_type() {
+            qualify_type(&mut parameter.ty, None, identities);
+        } else {
+            parameter.ty = body.locals[parameter.local.index()].ty.clone();
+        }
         retain_default(&mut parameter.default, identities);
     }
     retain_statements(&mut body.block.stmts, identities);

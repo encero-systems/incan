@@ -2,7 +2,9 @@
 
 This page specifies `Eq`, `PartialEq`, `Ord`, `PartialOrd` and `Hash`, and the types a `set` element or `dict` key may have. The derive catalog and the automatic derives are in [Derives and traits](../derives_and_traits.md).
 
-A comparison operator is available through a derive below, an adopted trait, or a dunder declared on the left operand's type. A declared dunder accepts its declared operand type and yields its declared return type. The signatures below apply to trait implementations. An operator the type does not provide is refused (`INCAN-T0001`), and so is a derive on a type that does not meet its **Requires** entry. See [Custom behavior](custom_behavior.md#dunders) for operator signatures.
+A comparison operator is available through a derive below, an adopted trait, or a dunder the left operand's type declares or inherits. A dunder accepts its declared operand type and yields its declared return type. In an inherited method, `Self` names the receiving class in parameters and results. The signatures below apply to trait implementations. An operator the type does not provide is refused (`INCAN-T0001`), and so is a derive on a type that does not meet its **Requires** entry. See [Custom behavior](custom_behavior.md#dunders) for operator signatures.
+
+A type that declares or inherits `__eq__` or `__ne__` cannot derive `Eq`, `PartialEq`, or `Ord` (`INCAN-T0001`). A type that declares or inherits `__lt__`, `__le__`, `__gt__`, or `__ge__` cannot derive `Ord` or `PartialOrd` (`INCAN-T0001`). These rules also apply to `@rust.derive(...)`. A refusal for an inherited dunder names the class that declares it.
 
 ## Eq
 
@@ -10,7 +12,7 @@ A comparison operator is available through a derive below, an adopted trait, or 
 - **Provided by**: `@derive(Eq)` or `@derive(Ord)`; `Eq` or `Ord` in `@rust.derive(...)`; adopting `std.derives.comparison.Eq` and defining `__eq__`; adopting `std.derives.comparison.Ord` and defining `__eq__` and `__lt__`; a fieldless or value `enum` with automatic equality, or an `enum` whose payloads have the `Eq` shapes listed under [automatic derives](../derives_and_traits.md#automatic-derives). An `enum` with an operator-only `__eq__` does not get automatic equality.
 - **Behavior**: derived equality holds when every field is equal. Authored equality uses `__eq__`.
 - **Dunder**: `__eq__(self, other: Self) -> bool` defines `==`, and `__ne__(self, other: Self) -> bool` defines `!=`. Adopting `Eq` supplies `__ne__` as `not self.__eq__(other)`. With an operator-only `__eq__`, `!=` requires its own `__ne__`.
-- **Requires**: every field type implements `Eq`. A type does not both define `__eq__` and derive `Eq` (`INCAN-T0001`).
+- **Requires**: every field type implements `Eq`.
 
 ## PartialEq
 
@@ -26,7 +28,7 @@ A comparison operator is available through a derive below, an adopted trait, or 
 - **Provided by**: `@derive(Ord)`; `Ord` in `@rust.derive(...)`; adopting `std.derives.comparison.Ord` and defining `__eq__` and `__lt__`.
 - **Behavior**: derived ordering compares fields in declaration order. Authored ordering uses its declared comparison methods.
 - **Dunder**: `__lt__`, `__le__`, `__gt__` and `__ge__`, each `(self, other: Self) -> bool`, define `<`, `<=`, `>` and `>=`. Adopting `Ord` supplies `__le__`, `__gt__` and `__ge__` from `__lt__` and `__eq__`.
-- **Requires**: every field type implements `Ord`. A type does not both define `__lt__` and derive `Ord` (`INCAN-T0001`).
+- **Requires**: every field type implements `Ord`.
 - **Refused**: `sorted(values)` over a `list` whose element type does not implement `Ord` (`INCAN-T0001`).
 
 ## PartialOrd

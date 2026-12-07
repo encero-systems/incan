@@ -138,7 +138,7 @@ impl<'a> PublicationAudit<'a> {
             current_callable: None,
             replacement_bindings,
             original_callables,
-            trait_self: false,
+            receiver_self: false,
             type_parameters: BTreeSet::new(),
             library,
             eligible,
@@ -206,7 +206,7 @@ impl<'a> PublicationAudit<'a> {
     pub(super) fn ty(&mut self, ty: &IncanType) -> Result<(), CoverageReason> {
         match ty {
             IncanType::NativePointer { .. } | IncanType::NativeCChar => Err(CoverageReason::UnsupportedConstruct),
-            IncanType::SelfType if self.trait_self => Ok(()),
+            IncanType::SelfType if self.receiver_self => Ok(()),
             IncanType::TypeVar(name) if self.type_parameters.contains(name) => Ok(()),
             IncanType::Primitive(_) | IncanType::Never | IncanType::Decimal { .. } | IncanType::NativeBuiltin(_) => {
                 Ok(())

@@ -1,0 +1,30 @@
+# behavior: A concrete model's name and Self name the same parameter type in its comparison body (#4179)
+# expect-stdout:
+#   true
+#   true
+
+model Reading:
+    name: str
+
+    def __eq__(self, other: Self) -> bool:
+        return self.name == consume(other)
+
+
+def consume(value: Owned[Reading]) -> str:
+    return value.name
+
+
+model NamedReading:
+    name: str
+
+    def __eq__(self, other: NamedReading) -> bool:
+        return self.name == consume_named(other)
+
+
+def consume_named(value: Owned[NamedReading]) -> str:
+    return value.name
+
+
+def main() -> None:
+    println(Reading(name="sample") == Reading(name="sample"))
+    println(NamedReading(name="sample") == NamedReading(name="sample"))

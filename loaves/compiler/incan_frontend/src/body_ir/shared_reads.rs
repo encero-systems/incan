@@ -453,9 +453,10 @@ fn parameter_is_candidate(
     copy_nominals: &HashSet<CanonicalSymbolId>,
     equality_operand: bool,
 ) -> bool {
+    let ty = declaring_parameter_type(body, parameter);
     let shareable = match rule {
         InputRule::Base => !matches!(
-            parameter.ty,
+            ty,
             IncanType::Ref(_)
                 | IncanType::RefMut(_)
                 | IncanType::Function { .. }
@@ -463,8 +464,7 @@ fn parameter_is_candidate(
                 | IncanType::SelfType
         ),
         InputRule::NeverConsumed => {
-            parameter.ty.has_shared_executable_form()
-                || (equality_operand && matches!(parameter.ty, IncanType::Generic { .. }))
+            ty.has_shared_executable_form() || (equality_operand && matches!(ty, IncanType::Generic { .. }))
         }
     };
     parameter.input_access == incan_semantics_core::IncanInputAccess::Inferred
@@ -476,8 +476,8 @@ fn parameter_is_candidate(
         && (equality_operand || matches!(parameter.default, bir::CallableParamDefault::Required))
         && !parameter.mutable
         && !parameter.native_owned
-        && !parameter.ty.abi_v0_facts().ownership.is_trivially_copy()
-        && !is_copy_nominal(body, &parameter.ty, copy_nominals)
+        && !ty.abi_v0_facts().ownership.is_trivially_copy()
+        && !is_copy_nominal(body, ty, copy_nominals)
         && shareable
         && !body
             .locals
@@ -596,7 +596,7 @@ fn body_signature(body: &bir::Body, owner: Option<(usize, usize)>) -> Option<Sig
                     Some(bir::LocalOrigin::Receiver { mutable: true }) => {
                         IncanType::RefMut(Box::new(parameter.ty.clone()))
                     }
-                    _ => parameter.ty.clone(),
+                    _ => declaring_parameter_type(body, parameter).clone(),
                 },
                 access: parameter.input_access,
                 candidate: owner.map(|(module, body)| (module, body, parameter_index)),
@@ -605,6 +605,17 @@ fn body_signature(body: &bir::Body, owner: Option<(usize, usize)>) -> Option<Sig
             })
             .collect(),
     })
+}
+
+/// Access settlement reads the concrete value in the declaration's frame. A written `Self` in the signature
+/// remains open for inheritance and cannot change the declaring body's existing access classification.
+fn declaring_parameter_type<'a>(body: &'a bir::Body, parameter: &'a bir::CallableParam) -> &'a IncanType {
+    if parameter.ty.contains_self_type()
+        && let Some(local) = body.locals.get(parameter.local.index())
+    {
+        return &local.ty;
+    }
+    &parameter.ty
 }
 
 /// Whether a callable's result may hold a loan of its input `index`. A returned view and an owned result's dependency

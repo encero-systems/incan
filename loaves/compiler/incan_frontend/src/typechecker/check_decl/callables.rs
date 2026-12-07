@@ -224,6 +224,7 @@ impl TypeChecker {
             &func.params,
             self.signature_keeps_explicit_borrows(&func.params, &route.result, route.source),
             super::ownership_contracts::direct_function_boundary(func),
+            None,
         );
         let return_type = self.resolve_callable_return_annotation(&route.result, route.source.is_some());
         if let Some(source) = route.native_source {
@@ -244,7 +245,7 @@ impl TypeChecker {
             &resolved_param_types,
         );
         for (slot, (param, resolved_ty)) in func.params.iter().zip(resolved_param_types).enumerate() {
-            self.bind_checked_callable_parameter(param, resolved_ty, slot);
+            self.bind_checked_callable_parameter(param, resolved_ty, slot, None);
         }
 
         // ---- Yield and native-call contexts ----
@@ -328,7 +329,7 @@ impl TypeChecker {
             &resolved_param_types,
         );
         for (slot, (param, resolved_ty)) in func.params.iter().zip(resolved_param_types).enumerate() {
-            self.bind_checked_callable_parameter(param, resolved_ty, slot);
+            self.bind_checked_callable_parameter(param, resolved_ty, slot, None);
         }
 
         // ---- Body context: recover the accepted return and native-call owners without declaration validation ----
@@ -603,11 +604,13 @@ impl TypeChecker {
     /// Publish one execution-frame parameter after all declaration-owned defaults have checked. Explicit input
     /// obligations retain their declaration metadata while the body sees the underlying value. A `mut` binding
     /// cannot upgrade shared access; executable storage remains separately gated until lowering honors the mode.
+    /// Method bodies bind the receiver's type wherever the published parameter signature names `Self`.
     pub(super) fn bind_checked_callable_parameter(
         &mut self,
         param: &Spanned<Param>,
         resolved_ty: ResolvedType,
         slot: usize,
+        receiver: Option<&ResolvedType>,
     ) {
         let input = self
             .current_body_identity()
@@ -634,6 +637,10 @@ impl TypeChecker {
             self.note_native_borrow_body();
         }
         let value_type = input.map_or(resolved_ty, |contract| contract.underlying);
+        let value_type = match receiver {
+            Some(receiver) => Self::concretize_self_type_in_annotation(&value_type, receiver),
+            None => value_type,
+        };
         let ty = local_type_for_param(param.node.kind, value_type);
         self.validate_protected_builtin_binding(&param.node.name, param.span);
         if writable {
@@ -695,6 +702,7 @@ impl TypeChecker {
         params: &[Spanned<Param>],
         explicit_borrows: bool,
         defer_inputs: bool,
+        receiver: Option<&ResolvedType>,
     ) -> Vec<ResolvedType> {
         params
             .iter()
@@ -716,6 +724,10 @@ impl TypeChecker {
                 let value_ty = self
                     .explicit_ownership_value_type(&param_ty)
                     .unwrap_or_else(|| param_ty.clone());
+                let value_ty = match receiver {
+                    Some(receiver) => Self::concretize_self_type_in_annotation(&value_ty, receiver),
+                    None => value_ty,
+                };
                 self.check_work.callable_defaults += 1;
                 let default_ty = self.check_expr_with_expected(default, Some(&value_ty));
                 if !self.types_compatible(&default_ty, &value_ty)
