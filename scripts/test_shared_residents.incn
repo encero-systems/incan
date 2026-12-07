@@ -44,7 +44,12 @@ def test_a_resident_is_shared_through_the_store_or_home_it_names() -> Result[Non
         None =>
             assert false, "a complete process row was not read"
     assert process_row("header only") is None
-    assert shared_places(["", "/stores/builder"]) == ["/stores/builder"]
+    named = shared_places("/homes/verify", "/stores/builder", "/scratch/step")
+    assert "/homes/verify" in named and "/stores/builder" in named and "/scratch/step" in named
+    assert "" not in named
+    inherited = get_or("INCAN_BAKERY", "")
+    if inherited != "":
+        assert inherited in named
     return Ok(None)
 
 

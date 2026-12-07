@@ -303,7 +303,7 @@ def run(options: Options) -> Result[str, str]:
     root = repository_root()?
     logs = options.evidence.joinpath("oven-tests")
     make_directory(logs)?
-    bakery = selected_builder_bakery(get_or("INCAN_BUILDER_BAKERY", ""), get_or("INCAN_BUILDER_HOME", ""))
+    bakery = release_builder_bakery()
     temporary = step_scratch()?
     scratch = temporary.path()
     planned = invocations(root, options.evidence, logs, options.jobs, bakery, scratch.0)?
@@ -354,8 +354,8 @@ pub def invocations(
     A nonempty `builder_bakery` names the Bakery selected for installed verification. Oven sources, release-profile
     Loaf tests, and their nested commands use it to find any unit whose full identity matches. The installed Oven
     step's compile-ahead prepares the shared project library in that same Bakery. A nonempty `scratch` is the
-    directory every invocation's tests make their scratch directories in. The builder bakery and the installed home
-    (`INCAN_HOME`) are the places whose residents the invocations share.
+    directory every invocation's tests make their scratch directories in. The step owns that scratch. The installed
+    home and shared Bakeries keep their residents for the surrounding verification.
     """
     mut planned: list[Invocation] = []
     oven = root.joinpath("workspaces/oven")
@@ -370,7 +370,7 @@ pub def invocations(
         shared["INCAN_BAKERY"] = builder_bakery
     if scratch != "":
         shared["OVEN_TEST_SCRATCH"] = scratch
-    residents = shared_places([builder_bakery, get_or("INCAN_HOME", ""), scratch])
+    residents = shared_places(get_or("INCAN_HOME", ""), builder_bakery, scratch)
     for source in sources:
         if not source.is_file():
             return Err("Oven test sources are absent")
@@ -392,6 +392,11 @@ pub def invocations(
         planned_loaf.loaf = loaf.0
         planned.append(planned_loaf)
     return Ok(planned)
+
+
+pub def release_builder_bakery() -> str:
+    """Select the Bakery the release names for its installed tests, or none outside a release."""
+    return selected_builder_bakery(get_or("INCAN_BUILDER_BAKERY", ""), get_or("INCAN_BUILDER_HOME", ""))
 
 
 pub def selected_builder_bakery(selected: str, builder_home: str) -> str:

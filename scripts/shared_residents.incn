@@ -2,6 +2,7 @@
 
 from rust::std::process import Command, Stdio
 from rust::std::string import String as RustString
+from std.environ import get_or
 from std.fs import Path
 from pub::incan_platform.resident_processes import resident_within
 from release_support import ReleaseTermination, release_descendant_pids
@@ -18,16 +19,19 @@ pub model ProcessLine:
     pub command: str
 
 
-pub def shared_places(named: list[str]) -> list[str]:
-    """Each nonempty place as named and, where a link leads elsewhere, as resolved, as a resident may name it."""
+pub def shared_places(home: str, builder_bakery: str, scratch: str = "") -> list[str]:
+    """
+    Preserve the shared compiler home, the inherited and builder Bakeries, and any scratch the caller owns.
+    Include both the named and resolved paths a resident may report.
+    """
     mut places: list[str] = []
-    for place in named:
-        if place == "":
+    for place in [home, get_or("INCAN_BAKERY", ""), builder_bakery, scratch]:
+        if place == "" or place in places:
             continue
         places.append(place)
         match Path(place).resolve():
             Ok(resolved) =>
-                if resolved.0 != place:
+                if resolved.0 not in places:
                     places.append(resolved.0)
             Err(_) => pass
     return places
