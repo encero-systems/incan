@@ -5,6 +5,7 @@ use super::{
     TypeChecker, builtin_traits, callables, derives, errors, is_hash_key_bound, substitute_resolved_type,
 };
 use crate::typechecker::hash_key_inference::{inferred_operator, operator_requirement_refusal};
+use crate::typechecker::rust_trait_applicability::RustTraitApplicability;
 
 impl TypeChecker {
     /// Project a generic `CallableN` bound into the contextual function type used to check a callback argument.
@@ -469,7 +470,7 @@ impl TypeChecker {
                             self.errors.push(error);
                             continue;
                         }
-                        let error = self
+                        let mut error = self
                             .unsatisfied_display_bound(func_name, type_param, &bound.name, actual_ty, call_span)
                             .unwrap_or_else(|| {
                                 errors::generic_bound_not_satisfied(
@@ -482,6 +483,14 @@ impl TypeChecker {
                                     call_span,
                                 )
                             });
+                        if let Some(RustTraitApplicability::DoesNotApply(requirement)) =
+                            self.imported_rust_bound_applicability(actual_ty, bound, bindings)
+                        {
+                            error = error.with_note(format!(
+                                "Required bound does not hold: {}",
+                                self.rust_trait_requirement_display(&requirement),
+                            ));
+                        }
                         self.errors.push(error);
                     }
                 }

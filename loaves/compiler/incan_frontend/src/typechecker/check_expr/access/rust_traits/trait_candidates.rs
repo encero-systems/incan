@@ -43,9 +43,9 @@ impl TypeChecker {
     /// Resolve one trait method only when its self template, inputs, and expected output close every impl binder.
     /// A method's own result parameters may stay open for the local's first typed use, recorded explicitly so an
     /// equally named source binder cannot supply an accidental binding.
-    /// Impl predicates remain native obligations: this selects an exact trait reference, and the adapter verifies
-    /// that rustc can satisfy it before emitting MIR. A method bound whose closed associated equality contradicts the
-    /// value its subject supplies excludes the reference; other competing equally ranked references remain ambiguous.
+    /// Applicability is checked on the selected closed trait reference. A method bound whose closed associated equality
+    /// contradicts the value its subject supplies excludes the reference; other competing equally ranked references
+    /// remain ambiguous.
     pub(super) fn retained_trait_candidate(
         &self,
         implementation: &RustImplementedTrait,
@@ -381,6 +381,14 @@ impl TypeChecker {
         if has_receiver != value_receiver {
             return None;
         }
+        if self.refuse_rust_trait_call(
+            &selected.path,
+            &selected.arguments,
+            selected.signature.type_params.len(),
+            call.span,
+        ) {
+            return Some(ResolvedType::Unknown);
+        }
         if let Some(result) = self.watch_open_rust_trait_result(&call, &selected) {
             return Some(result);
         }
@@ -697,10 +705,7 @@ impl TypeChecker {
     }
 
     /// Locate primitive and nominal metadata for a closed trait obligation without changing ordinary method priority.
-    pub(in crate::typechecker::check_expr::access) fn rust_bound_owner_item_path(
-        &self,
-        ty: &ResolvedType,
-    ) -> Option<String> {
+    pub(in crate::typechecker) fn rust_bound_owner_item_path(&self, ty: &ResolvedType) -> Option<String> {
         match ty {
             ResolvedType::Int => Some("i64".to_owned()),
             ResolvedType::Float => Some("f64".to_owned()),

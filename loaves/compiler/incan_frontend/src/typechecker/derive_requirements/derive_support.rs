@@ -147,25 +147,15 @@ impl TypeChecker {
         }
     }
 
-    /// Admit native Clone and Copy only from a complete metadata record's unconditional implementation. Conditional
-    /// templates and absent facts remain unknown; a type name or the presence of a similarly named method is never
-    /// proof.
+    /// Ask the closed native trait relation for the proof needed to materialize an owned Rust value.
     pub(super) fn native_derive_support(&self, ty: &ResolvedType, derive: DeriveId) -> DeriveSupport {
-        let paths = derives::rust_ownership_trait_paths(derive);
-        if paths.is_empty() {
-            return DeriveSupport::Unknown;
-        }
-        let Some((path, _, _, _)) = self.rust_identity_for_type(ty) else {
-            return DeriveSupport::Unknown;
-        };
-        let Some(metadata) = self.rust_item_metadata_for_complete_type(&path) else {
-            return DeriveSupport::Unknown;
-        };
-        let proven = paths.iter().any(|path| {
-            let definition = self.rust_definition_for_path(path);
-            Self::rust_type_metadata_implements_trait(&metadata, path, definition.as_deref())
-        });
-        if proven {
+        use crate::typechecker::rust_trait_applicability::RustTraitApplicability;
+        if derives::rust_ownership_trait_paths(derive).first().is_some_and(|path| {
+            matches!(
+                self.rust_trait_applicability(ty, path, &[]),
+                RustTraitApplicability::Applies
+            )
+        }) {
             DeriveSupport::Supported
         } else {
             DeriveSupport::Unknown

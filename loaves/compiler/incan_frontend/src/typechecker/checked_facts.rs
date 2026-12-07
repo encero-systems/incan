@@ -232,8 +232,8 @@ impl TypeChecker {
         )
     }
 
-    /// Whether `inner` is a Rust type whose metadata proves `Copy`. An owned use of a borrowed one copies it, never
-    /// calls its `Clone` (which may be observable), so its `Copy` layout is retained for Body IR to read.
+    /// Retain the declaration-wide Copy layout for an owned use of a borrowed Rust value. The layout is keyed by
+    /// the nominal declaration, so a proof for a single generic application cannot mark the entire layout Copy.
     fn retain_borrowed_rust_copy(&mut self, inner: &ResolvedType) -> bool {
         let ResolvedType::RustPath(path) = inner else {
             return false;
@@ -247,6 +247,9 @@ impl TypeChecker {
         let RustItemKind::Type(info) = &metadata.kind else {
             return false;
         };
+        if !info.type_params.is_empty() {
+            return false;
+        }
         self.retain_rust_copy_owner(path, info);
         true
     }

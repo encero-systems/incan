@@ -431,6 +431,7 @@ check/refused/capability_bound_missing
 check/refused/index_argument_before_its_list_transfers
 check/refused/arc_argument_before_its_tuple_transfers
 check/refused/argument_before_owned_parameter_transfers
+check/refused/imported_rust_trait_bound_does_not_hold
 check/refused/mutex_argument_before_its_tuple_transfers
 check/refused/mutation_without_mut
 check/refused/native_named_payload
@@ -439,6 +440,7 @@ check/refused/rust_and_standard_type_mismatch
 check/refused/rust_function_expected_mismatch
 check/refused/rust_function_inferred_mismatch
 check/refused/rust_impl_inferred_mismatch
+check/refused/rust_trait_impl_bound_does_not_hold
 check/refused/rust_mutable_receiver_requires_mut
 check/refused/std_async_missing_import
 check/refused/std_reflection_missing_import
@@ -467,6 +469,9 @@ interop/calls/native_generic_calls
 interop/calls/native_guarded_option_handles
 interop/calls/native_receivers_and_traits
 interop/calls/reused_non_clone_native_owner_refused
+interop/calls/rust_trait_applicability
+interop/calls/rust_trait_undecided_arrays
+interop/calls/rust_trait_undecided_auto_traits
 interop/calls/source_result_with_native_payload
 interop/cli/rust_derived_clone_path_on_newtype_and_model
 interop/codegen/rust_core_string_slice_add_assign

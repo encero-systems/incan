@@ -8,6 +8,7 @@ use super::{
     substitute_resolved_type,
 };
 use crate::typechecker::hash_key_inference::inferred_operator;
+use crate::typechecker::rust_trait_applicability::RustTraitApplicability;
 use crate::{numeric_adapters::numeric_op_from_ast, typechecker::numeric_type_id_for_compat};
 
 impl TypeChecker {
@@ -44,7 +45,7 @@ impl TypeChecker {
         {
             return GenericBoundTarget::Trait;
         }
-        match self.foreign_trait_bound_requires_native_check(bound) {
+        match self.imported_rust_bound_is_trait(bound) {
             Some(true) => return GenericBoundTarget::Trait,
             Some(false) => return GenericBoundTarget::Type,
             None => {}
@@ -131,8 +132,12 @@ impl TypeChecker {
         {
             return !matches!(self.derive_support(ty, derive), DeriveSupport::Missing(_));
         }
-        if let Some(defer) = self.foreign_trait_bound_requires_native_check(&bound.name) {
-            return defer;
+        if let Some(is_trait) = self.imported_rust_bound_is_trait(&bound.name) {
+            return is_trait
+                && !matches!(
+                    self.imported_rust_bound_applicability(ty, bound, bindings),
+                    Some(RustTraitApplicability::DoesNotApply(_))
+                );
         }
         if let Some(placeholder_name) = self.active_type_param_name(ty) {
             return self.active_type_param_satisfies_bound_info(placeholder_name, bound, bindings);
@@ -543,8 +548,14 @@ impl TypeChecker {
         if let Some(bound_type) = self.bound_names_a_type(bound) {
             return self.expand_type_aliases(ty.clone()) == bound_type;
         }
-        if let Some(defer) = self.foreign_trait_bound_requires_native_check(bound) {
-            return defer;
+        if let Some(is_trait) = self.imported_rust_bound_is_trait(bound) {
+            return is_trait
+                && !self.imported_rust_bound_path(bound).is_some_and(|path| {
+                    matches!(
+                        self.rust_trait_applicability(ty, &path, &[]),
+                        RustTraitApplicability::DoesNotApply(_)
+                    )
+                });
         }
         if bound == builtin_traits::as_str(TraitId::Awaitable) {
             return self.type_satisfies_awaitable_bound(ty, None);
@@ -664,12 +675,8 @@ impl TypeChecker {
             .then_some(derive)
     }
 
-    /// Keep imported Rust bounds at the native validation boundary rather than requiring an Incan trait adoption.
-    ///
-    /// Rust decides whether the lowered scalar, container, or model implements the foreign trait. This does not
-    /// prove an implementation: lowering must retain the bound, and native compilation remains required. Positive
-    /// non-trait metadata rejects the bound; local Incan traits never enter this path, even when names coincide.
-    pub(super) fn foreign_trait_bound_requires_native_check(&self, bound: &str) -> Option<bool> {
+    /// Identify foreign bounds before applying source-trait conformance. Known non-trait Rust items answer false.
+    fn imported_rust_bound_is_trait(&self, bound: &str) -> Option<bool> {
         // Absolute Rust paths are produced from resolved imports and retained in checked provider signatures.
         // Native Incan module paths use dot notation, so this does not bypass nominal source-trait validation.
         if bound.starts_with("::") {
@@ -684,5 +691,28 @@ impl TypeChecker {
                 .as_ref()
                 .is_none_or(|metadata| matches!(metadata.kind, incan_lang::interop::RustItemKind::Trait(_))),
         )
+    }
+
+    /// Resolve an imported Rust bound with its call-site arguments. Missing evidence keeps the native obligation.
+    pub(in crate::typechecker) fn imported_rust_bound_applicability(
+        &self,
+        ty: &ResolvedType,
+        bound: &TypeBoundInfo,
+        bindings: &HashMap<String, ResolvedType>,
+    ) -> Option<RustTraitApplicability> {
+        let path = self.imported_rust_bound_path(&bound.name)?;
+        let arguments = bound
+            .type_args
+            .iter()
+            .map(|arg| substitute_resolved_type(arg, bindings))
+            .collect::<Vec<_>>();
+        Some(self.rust_trait_applicability(ty, &path, &arguments))
+    }
+
+    /// Resolve a Rust bound's retained provider path or its local Rust import alias.
+    fn imported_rust_bound_path(&self, name: &str) -> Option<String> {
+        name.strip_prefix("::")
+            .map(str::to_owned)
+            .or_else(|| self.rust_import_path_for_local_name(name))
     }
 }

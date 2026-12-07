@@ -92,6 +92,7 @@ mod ownership_contracts;
 mod program_check;
 mod rust_metadata;
 mod rust_signatures;
+mod rust_trait_applicability;
 mod signature_bounds;
 mod static_dependencies;
 mod static_initializer_writes;

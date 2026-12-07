@@ -494,7 +494,7 @@ impl Builder<'_> {
                 snapshots_source: self
                     .checker
                     .type_info
-                    .later_argument_transfer(expression, &inputs[position + 1..])
+                    .later_argument_transfer(expression, inputs[position + 1..].iter().copied())
                     .is_some(),
             };
             let tracking = (&mut invocation, &mut loans, &mut reservations);

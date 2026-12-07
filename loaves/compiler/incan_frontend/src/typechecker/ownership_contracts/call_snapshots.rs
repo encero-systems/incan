@@ -37,7 +37,10 @@ impl TypeChecker {
             if self.is_copy_type(ty) {
                 continue;
             }
-            if let Some(transfer) = self.type_info.later_argument_transfer(expression, &inputs[index + 1..]) {
+            if let Some(transfer) = self
+                .type_info
+                .later_argument_transfer(expression, inputs[index + 1..].iter().copied())
+            {
                 let ty = ty.clone();
                 if self.borrowed_inner_needs_clone(&ty) {
                     self.errors.push(
@@ -93,12 +96,13 @@ impl TypeCheckInfo {
     }
 
     /// Find a subsequent argument that takes the earlier read's storage using only checked caller-visible facts.
-    pub(super) fn later_argument_transfer(
+    pub(crate) fn later_argument_transfer<'a>(
         &self,
         earlier: &Spanned<Expr>,
-        later: &[(&Spanned<Expr>, IncanInputAccess)],
+        later: impl IntoIterator<Item = (&'a Spanned<Expr>, IncanInputAccess)>,
     ) -> Option<Span> {
-        if later.is_empty() {
+        let mut later = later.into_iter().peekable();
+        if later.peek().is_none() {
             return None;
         }
         let mut projection = Vec::new();
@@ -118,8 +122,8 @@ impl TypeCheckInfo {
                     .zip(other.iter())
                     .all(|(left, right)| left.is_none() || right.is_none() || left == right)
         };
-        later.iter().find_map(|(argument, access)| {
-            self.argument_records_transfer(argument, *access == IncanInputAccess::Owned, &overlaps)
+        later.find_map(|(argument, access)| {
+            self.argument_records_transfer(argument, access == IncanInputAccess::Owned, &overlaps)
                 .then_some(argument.span)
         })
     }

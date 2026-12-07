@@ -603,4 +603,5 @@ Checking also refuses these Rust calls and types:
 - `INCAN-T0105`: a Rust associated call that leaves its owner's type arguments open when nothing later fixes them. A local bound to such a call, as in `mut table = HashMap.new()`, takes them from its first use that depends on them.
 - `INCAN-T0120`: a return or field type that names a Rust type borrowing data. A parameter type may name one.
 - A call of an unsafe Rust function: ``Unsafe Rust call `rust::PATH` is unsupported: unsafe interop is out of scope``.
-- An owned use of a Rust value whose type has no retained `Clone` implementation.
+- `INCAN-T0001`: a Rust trait method call whose concrete receiver fails a required implementation bound according to the retained Rust facts. When those facts cannot decide whether the implementation applies, the native build decides.
+- An owned use of a borrowed Rust value whose concrete type has no retained proof of `Copy` or `Clone`. Conditional implementations supply that proof when their bounds hold, including bounds on defaulted type arguments.

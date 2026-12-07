@@ -342,11 +342,12 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             order
         });
         let pending_start = self.pending_argument_reads.len();
+        let evaluated_argument = |position| match &evaluation {
+            Some(order) => order[position],
+            None => (position, &planned[position]),
+        };
         for position in 0..planned.len() {
-            let (written_position, (slot, expr)) = match &evaluation {
-                Some(order) => order[position],
-                None => (position, &planned[position]),
-            };
+            let (written_position, (slot, expr)) = evaluated_argument(position);
             let reference = match slot_types.get(*slot) {
                 Some(IncanType::Ref(_)) => Some(false),
                 Some(IncanType::RefMut(_)) => Some(true),
@@ -372,7 +373,18 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             } else {
                 operand = self.owned_parameter_operand(expr, operand);
                 operand = self.retain_owned_native_argument(expr, operand, scope, out);
-                operand = self.retain_evaluated_value_read(expr, operand, scope, out);
+                let later = (position + 1..planned.len()).map(|index| {
+                    use incan_semantics_core::IncanInputAccess;
+                    let (_, (slot, expression)) = evaluated_argument(index);
+                    let access = match slot_types.get(*slot) {
+                        Some(IncanType::Ref(_)) => IncanInputAccess::Shared,
+                        Some(IncanType::RefMut(_)) => IncanInputAccess::Exclusive,
+                        _ if mut_slots.get(*slot).copied().unwrap_or(false) => IncanInputAccess::Exclusive,
+                        _ => IncanInputAccess::Inferred,
+                    };
+                    (*expression, access)
+                });
+                operand = self.retain_call_argument_value(expr, operand, later, scope, out);
             }
             self.retain_pending_operand_read(&operand);
             if let Some(entry) = lowered.get_mut(*slot) {
@@ -405,6 +417,30 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             }
         };
         Ok((operands, binding))
+    }
+
+    /// Materialize an inferred input before a later argument transfers its owner. The checking relation identifies
+    /// the same overlapping source place. Reserving that place until the call instead would clone the later owner.
+    fn retain_call_argument_value<'a>(
+        &mut self,
+        expression: &ast::Spanned<ast::Expr>,
+        mut operand: bir::Operand,
+        later: impl Iterator<Item = (&'a ast::Spanned<ast::Expr>, incan_semantics_core::IncanInputAccess)>,
+        scope: bir::ScopeId,
+        out: &mut Vec<bir::Statement>,
+    ) -> bir::Operand {
+        if let bir::Operand::Place(read) = &mut operand
+            && matches!(read.fact, bir::OwnershipFact::Borrow | bir::OwnershipFact::Clone)
+            && self.type_info.later_argument_transfer(expression, later).is_some()
+        {
+            let ty = self.resolve_ty(expression.span);
+            if !matches!(ty, IncanType::Ref(_) | IncanType::RefMut(_)) {
+                read.fact = bir::OwnershipFact::Clone;
+                read.last_use = false;
+                return self.push_assign_temp(bir::Rvalue::Use(operand), ty, scope, hir_span(expression.span), out);
+            }
+        }
+        self.retain_evaluated_value_read(expression, operand, scope, out)
     }
 
     /// Keep a local owner's deferred operand read live until the enclosing operation is fully evaluated.

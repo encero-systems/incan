@@ -180,6 +180,8 @@ def wrap[T](value: T) -> int:                           # refused: Stream(item=v
 
 A function or method acquires the bounds required by a trait in its parameter or return type when the trait is instantiated with the callable's own type parameter. The bounds hold in the body and apply to the type argument at each call.
 
+A call that supplies a concrete type argument to an imported Rust trait bound is refused when retained Rust facts disprove the bound (`INCAN-T0001`). The native build decides obligations those facts cannot settle.
+
 ```incan
 trait DataSet[T with Clone]:
     def item(self) -> T: ...

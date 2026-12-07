@@ -581,7 +581,7 @@ impl TypeChecker {
 
     /// Instantiate a checked Rust signature structurally so Incan argument identities survive the foreign boundary.
     /// Rendering an Incan model into a Rust display must not replace its retained declaration with a bare name.
-    pub(in crate::typechecker::check_expr) fn instantiate_rust_signature_type(
+    pub(in crate::typechecker) fn instantiate_rust_signature_type(
         &self,
         ty: &ResolvedType,
         parameters: &[String],

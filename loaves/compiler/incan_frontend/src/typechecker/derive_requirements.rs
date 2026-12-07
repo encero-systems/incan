@@ -15,7 +15,7 @@
 //!   (`INCAN-T0114`, #1758).
 //!
 //! The relation answers [`DeriveSupport::Unknown`] rather than guess: for a type parameter, a Rust-origin type without
-//! an unconditional native Clone proof, a `rusttype`, a runtime type the registry records nothing for, and a derive of
+//! a retained native Clone proof, a `rusttype`, a runtime type the registry records nothing for, and a derive of
 //! a type declared in another module that its manifest does not list, since a manifest may not list every derive. The
 //! refusals never refuse on an unknown answer.
 

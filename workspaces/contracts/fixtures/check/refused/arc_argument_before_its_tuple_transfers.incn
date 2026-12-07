@@ -1,5 +1,5 @@
-# behavior: The earlier argument needs an independent value before its owner transfers (#4158).
-# expect-diagnostic: INCAN-T0126
+# behavior: The earlier argument clones an independent Arc before its owner transfers (#4158, #4159).
+# expect-accepted:
 
 from rust::std::sync import Arc, Mutex
 

@@ -100,7 +100,7 @@ pub fn cloned_collection(builder: &mut Builder, place: Place, span: &SourceSpan)
     Ok(read_place(output, true, span))
 }
 
-/// Read checked literal operands before the collection module constructs their exact layout.
+/// Read checked literal operands or snapshot a borrowed collection for a destination that owns its storage.
 pub fn collection_assignment(
     builder: &mut Builder,
     destination: Place,
@@ -116,7 +116,14 @@ pub fn collection_assignment(
     }
     match value {
         Rvalue::Use(value) => {
-            let argument = value_operand(builder, value, span)?;
+            let mut argument = value_operand(builder, value, span)?;
+            if let incan_mir_plan_native::OperandKind::Copy(place) = &argument.kind {
+                let source = place_type(&builder.locals, place);
+                let target = place_type(&builder.locals, &destination);
+                if source != target && collection_owned(&source) == target {
+                    argument = cloned_collection(builder, place.clone(), span)?;
+                }
+            }
             transfer_collection(builder, &destination, argument, span)
         }
         Rvalue::Aggregate(kind, elements) => {

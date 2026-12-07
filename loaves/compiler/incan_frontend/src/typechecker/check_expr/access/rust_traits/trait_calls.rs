@@ -142,8 +142,7 @@ impl TypeChecker {
     }
 
     /// Infer a receiver-free trait function's Self from its destination and its declared method binders from inputs.
-    /// Close associated projections before validation, retaining source declaration types structurally rather than
-    /// replacing an inferred model with a parsed Rust display. Rustc verifies the selected native trait obligations.
+    /// Close associated projections and check the inferred trait reference before retaining the call for rustc.
     pub(in crate::typechecker::check_expr::access) fn resolve_rust_trait_associated_call(
         &mut self,
         call: &RustTraitQualifiedCall<'_>,
@@ -192,6 +191,9 @@ impl TypeChecker {
         ));
         let errors_before = self.errors.len();
         let path = format!("{}::{}", call.rust_path, call.method);
+        if self.refuse_rust_trait_call(&path, &arguments, original.type_params.len(), call.span) {
+            return Some(ResolvedType::Unknown);
+        }
         self.validate_rust_method_call(&path, &signature, call.args, call.arg_types, false, call.span);
         let mut result = if Self::rust_display_const_parameters(&original.return_type)
             .iter()
@@ -276,8 +278,8 @@ impl TypeChecker {
     }
 
     /// Select a declared native trait method for a concrete receiver, dynamic receiver or bounded parameter.
-    /// The explicit trait path establishes the declaration; checked arguments and destination close its binders,
-    /// while native compilation verifies the exact instantiated signature and obligations before constructing MIR.
+    /// The explicit trait path establishes the declaration. Checked arguments and destination close its binders
+    /// for the applicability check and native compilation.
     pub(in crate::typechecker::check_expr::access) fn resolve_rust_declared_trait_method(
         &mut self,
         call: RustPathMethodCall<'_>,
@@ -380,6 +382,14 @@ impl TypeChecker {
             returns_self: false,
             open_parameters: Vec::new(),
         };
+        if self.refuse_rust_trait_call(
+            &selected.path,
+            &selected.arguments,
+            original.type_params.len(),
+            call.span,
+        ) {
+            return Some(ResolvedType::Unknown);
+        }
         let errors_before = self.errors.len();
         let result = self.validate_rust_method_call(
             &selected.path,

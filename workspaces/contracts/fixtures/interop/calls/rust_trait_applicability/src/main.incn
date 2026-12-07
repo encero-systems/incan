@@ -1,0 +1,101 @@
+# behavior: Closed Rust ownership and trait calls use conditional implementations, defaults, and checked source derives, and leave an uncovered downstream implementation to Rust (#4159, #4161).
+# expect-stdout:
+#   2
+#   2
+#   1
+#   2
+#   4
+#   true
+#   true
+#   true
+#   true
+#   9
+#   9
+
+from rust::std::boxed import Box
+from rust::std::clone import Clone as RustClone
+from rust::std::collections import HashMap
+from rust::std::cmp import Eq as RustEq, PartialEq as RustPartialEq
+from rust::std::net import Ipv4Addr
+from rust::std::num import Wrapping
+from rust::std::rc import Rc
+from rust::std::sync import Arc, Mutex
+from rust::foreign_payload import Payload, new_payload, read_payload
+from rust::toml import Value
+
+@derive(Eq)
+model Key:
+    number: int
+
+def copy_arc(value: Borrowed[Arc[int]]) -> Arc[int]:
+    """Take an owned snapshot of the shared allocation."""
+    return value
+
+def copy_rc(value: Borrowed[Rc[int]]) -> Rc[int]:
+    """Take an owned snapshot of the shared allocation."""
+    return value
+
+def copy_map(value: Borrowed[HashMap[str, int]]) -> HashMap[str, int]:
+    """Copy the entries and the map's defaulted hasher and allocator."""
+    return value
+
+def copy_locked(value: Borrowed[Arc[Mutex[int]]]) -> Arc[Mutex[int]]:
+    """Copy the shared pointer without needing a clone of its mutex."""
+    return value
+
+def copy_box(value: Borrowed[Box[int]]) -> Box[int]:
+    """Copy the box and its payload."""
+    return value
+
+def copy_wrapping(value: Borrowed[Wrapping[int]]) -> Wrapping[int]:
+    """Materialize an owned wrapper from its conditional Clone implementation."""
+    return value
+
+def copy_address(value: Borrowed[Ipv4Addr]) -> Ipv4Addr:
+    """Copy a Rust value through its retained Copy implementation."""
+    return value
+
+def copy_toml(value: Borrowed[Value]) -> Value:
+    """Copy a value described by the registry Loaf's retained facts."""
+    return value
+
+def requires_eq[T with RustEq](value: Borrowed[T]) -> bool:
+    """Admit a type whose native equality satisfies the declared bound."""
+    return true
+
+def requires_clone[T with RustClone](value: Borrowed[T]) -> int:
+    """Keep the bound on a type whose implementation comes from its downstream payload crate."""
+    return 9
+
+def main() -> None:
+    arc = Arc.new(4)
+    copied_arc = copy_arc(arc)
+    println(Arc.strong_count(copied_arc))
+    assert Arc.strong_count(copied_arc.clone()) == 3
+    rc = Rc.new(4)
+    copied_rc = copy_rc(rc)
+    println(Rc.strong_count(copied_rc))
+    assert Rc.strong_count(copied_rc.clone()) == 3
+    mut table = HashMap.new[str, int]()
+    table.insert("key", 4)
+    copied_table = copy_map(table)
+    println(copied_table.len())
+    assert copied_table.clone().len() == 1
+    locked = Arc.new(Mutex.new(4))
+    copied_locked = copy_locked(locked)
+    println(Arc.strong_count(copied_locked))
+    assert Arc.strong_count(copied_locked.clone()) == 3
+    boxed = Box.new(4)
+    copied_box = copy_box(boxed)
+    println(copied_box.clone())
+    wrapped: Wrapping[int] = Wrapping(4)
+    copied_wrapper = copy_wrapping(wrapped)
+    println(copied_wrapper.eq(wrapped))
+    println(copy_address(Ipv4Addr.new(127u8, 0u8, 0u8, 1u8)).is_loopback())
+    println(copy_toml(Value.Boolean(true)).is_bool())
+    key: Box[Key] = Box.new(Key(number=4))
+    println(requires_eq(key))
+    payload: Box[Payload] = new_payload()
+    copied_payload = payload.clone()
+    println(read_payload(copied_payload))
+    println(requires_clone(payload))

@@ -1,0 +1,14 @@
+# behavior: A call refuses a model without the equality required by its declared Rust bound (#4161).
+# expect-diagnostic: INCAN-T0001
+
+from rust::std::cmp import Eq as RustEq
+
+model WithoutEquality:
+    name: str
+
+def needs_eq[T with RustEq](value: T) -> int:
+    """Declare the equality requirement even though the body does not use it."""
+    return 1
+
+def main() -> None:
+    println(needs_eq(WithoutEquality(name="status")))
