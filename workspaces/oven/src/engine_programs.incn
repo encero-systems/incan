@@ -404,8 +404,7 @@ def obtain_record_program(
     let ready: Borrowed[UnitDescription] = request.unit
     let toolchain: Borrowed[Toolchain] = request.toolchain
     report_parent = plan_record_report_path(ready, request.compiled_key, toolchain.typed_unit_descriptions()).parent()
-    typed = toolchain.typed_unit_descriptions()
-    body_output = graph_body_output_path(ready, request.compiled_key, typed, toolchain.graph_executable_crumb)
+    body_output = graph_body_output_path(ready, request.compiled_key)
     if request.compiled_key.refusal != "":
         return Err(request.compiled_key.refusal)
     # Diagnosis has a separate native identity: a normal successful unit is not proof that all bodies were rechecked.
@@ -836,8 +835,6 @@ pub def prepare_program(
     if ready.trust_stop != "":
         return Err(ready.trust_stop)
     mut whole = whole_unit_reason(ready, unit_options)?
-    if whole == "" and not toolchain.graph_executable_crumb:
-        whole = "compiler predates typed executable graph records"
     if whole == "" and shared and ready.project_library is None:
         whole = "shared library refused"
     mut key: Option[Key] = None

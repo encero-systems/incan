@@ -15,7 +15,7 @@ from pub::internal_models import (
 )
 from pub::internal_models.checker_records import CHECKER_PROFILE, CheckedFamily
 from std.fs import Path
-from checker_record_fixtures import empty_checker_record
+from checker_record_fixtures import empty_checker_record, executable_owner
 from compiler_body_publication import prepare_captured_source_inputs, prepare_compiled_bodies, publish_compiled_bodies
 from compiler_body_values import body_owners_reading
 from compiler_source_projection import compiler_generation_record
@@ -56,7 +56,7 @@ pub def test_a_checked_record_is_withdrawn_once_under_another_compiler() -> Resu
                     declaration=empty_checker_record(identity, CheckedFamily.Declaration)?,
                     local=empty_checker_record(identity, CheckedFamily.Local)?,
                     final=empty_checker_record(identity, CheckedFamily.Final)?,
-                    body_ir=b"owner-frame",
+                    body_ir=executable_owner("src/main.incn", "main", identity)?,
                     dependency_reads=[],
                 ),
             ],
@@ -139,7 +139,7 @@ def main_value() -> Result[CompiledBodyValue, str]:
         declaration=empty_checker_record(identity, CheckedFamily.Declaration)?,
         local=empty_checker_record(identity, CheckedFamily.Local)?,
         final=empty_checker_record(identity, CheckedFamily.Final)?,
-        body_ir=b"owner-frame", dependency_reads=[read],
+        body_ir=executable_owner("src/main.incn", "main", identity)?, dependency_reads=[read],
     ))
 
 

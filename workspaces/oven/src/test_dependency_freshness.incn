@@ -1068,7 +1068,8 @@ def verify_toolchain_interface_admission(scratch: Path, toolchain: Toolchain) ->
             toolchain.sysroot,
         ), "rust_abi": JsonValue.array([JsonValue.string(path) for path in toolchain.rust_abi]), "externs": JsonValue.array(
             [native.to_json() for native in toolchain.externs],
-        ), "search": JsonValue.array([]), "registry_units": JsonValue.string("registry/closure.json"), "codegraph_on_request": JsonValue.bool(
+        ), "graph_executable_crumb": JsonValue.bool(true),
+        "search": JsonValue.array([]), "registry_units": JsonValue.string("registry/closure.json"), "codegraph_on_request": JsonValue.bool(
             true,
         )},
     )

@@ -12,6 +12,7 @@ from std.json import JsonValue
 from std.toml import TomlValue
 from std.tempfile import TemporaryDirectory
 from pub::internal_models.namespace_order import LIBRARY_OWNER_OUTPUT_SUFFIX
+from pub::internal_models.executable_body_wire import executable_graph_output_marker
 from bakery import (
     bakery,
     claim,
@@ -246,7 +247,9 @@ def select_library(
 
     let private: Borrowed[Option[TemporaryDirectory]] = capture
     rows = match private:
-        Some(directory) => Some(directory.path().joinpath("library-local" + LIBRARY_OWNER_OUTPUT_SUFFIX))
+        Some(directory) => Some(
+            directory.path().joinpath("library-local" + executable_graph_output_marker() + LIBRARY_OWNER_OUTPUT_SUFFIX),
+        )
         None => None
     warning_file = staged.joinpath(".checked-warnings")
     warning_companion = match warnings:

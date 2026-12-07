@@ -6,6 +6,10 @@ from native_closure_input import NativeClosureInput
 from compiler_record_admission import CompilerRecordPin
 
 
+pub const GRAPH_EXECUTABLE_FIELD: str = "graph_executable_crumb"
+pub const GRAPH_EXECUTABLE_REQUIRED: str = "Toolchain requires graph_executable_crumb=true. Relink the toolchain."
+
+
 pub model NativeCrate:
     """One crate a unit may name: its crate name and its library."""
 
@@ -75,7 +79,6 @@ pub model Toolchain:
     pub unit_descriptor_crumb: bool = false
     # The unit schema the compiler reads, named by its newest field; one from before schemas were named names none.
     pub unit_descriptor_schema: str = ""
-    pub graph_executable_crumb: bool = false
     pub compiler_record_export_crumb: bool = false
     pub namespace_references: bool = false
     pub retain_checked_modules: bool = false
@@ -113,7 +116,6 @@ pub model Toolchain:
             worker_protocol_crumb=self.worker_protocol_crumb,
             unit_descriptor_crumb=self.unit_descriptor_crumb,
             unit_descriptor_schema=self.unit_descriptor_schema,
-            graph_executable_crumb=self.graph_executable_crumb,
             compiler_record_export_crumb=self.compiler_record_export_crumb,
             namespace_references=self.namespace_references,
             retain_checked_modules=self.retain_checked_modules,
@@ -152,7 +154,6 @@ pub model InstalledCompiler:
     pub unit_descriptor_crumb: bool = false
     # The unit schema the compiler reads, named by its newest field; one from before schemas were named names none.
     pub unit_descriptor_schema: str = ""
-    pub graph_executable_crumb: bool = false
     pub compiler_record_export_crumb: bool = false
     pub namespace_references: bool = false
     pub retain_checked_modules: bool = false
@@ -194,7 +195,6 @@ pub model InstalledCompiler:
             worker_protocol_crumb=self.worker_protocol_crumb,
             unit_descriptor_crumb=self.unit_descriptor_crumb,
             unit_descriptor_schema=self.unit_descriptor_schema,
-            graph_executable_crumb=self.graph_executable_crumb,
             compiler_record_export_crumb=self.compiler_record_export_crumb,
             namespace_references=self.namespace_references,
             retain_checked_modules=self.retain_checked_modules,

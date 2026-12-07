@@ -1,7 +1,7 @@
 """Compiler output publication: successful compiles publish reusable body pairs, executable reads require the current
 callee contract, and a rechecked namespace reads the imports whose bodies were retained."""
 
-from checker_record_fixtures import empty_checker_record
+from checker_record_fixtures import empty_checker_record, executable_namespace, executable_owner
 from compiler_graph_record_fixtures import required
 from store_selection_records import read_binding
 from pub::incan_platform.store import (
@@ -221,7 +221,7 @@ def publish_test_body_pair(
                     declaration=declaration,
                     local=local,
                     final=final,
-                    body_ir=b"owner-frame",
+                    body_ir=executable_owner("src/main.incn", "main", identity)?,
                     dependency_reads=[
                         CompiledBodyDependencyRead(
                             package=None,
@@ -295,7 +295,7 @@ def check_dependency_refusals(
                     declaration=declaration,
                     local=local,
                     final=final,
-                    body_ir=b"owner-frame",
+                    body_ir=executable_owner("src/main.incn", "main", identity)?,
                     dependency_reads=[
                         CompiledBodyDependencyRead(
                             package=Some("provider"),
@@ -327,7 +327,7 @@ def check_dependency_refusals(
                 declaration=declaration,
                 local=local,
                 final=final,
-                body_ir=b"owner-frame",
+                body_ir=executable_owner("src/main.incn", "main", identity)?,
                 dependency_reads=[
                     CompiledBodyDependencyRead(
                         package=Some("provider"),
@@ -581,7 +581,7 @@ pub def test_a_rechecked_namespace_reads_imports_whose_bodies_were_retained() ->
         module="main.incn",
         interface=b"interface",
         semantic_interface=b"01234567890123456789012345678901",
-        body_ir=b"namespace-frame",
+        body_ir=executable_namespace("main.incn")?,
         dependencies=["helper.incn"],
     )
     output = scratch.path().joinpath("compiled-body-output")
@@ -646,7 +646,7 @@ pub def test_overloads_of_one_spelling_share_one_declaration_slot() -> Result[No
         declaration=empty_checker_record(identity, CheckedFamily.Declaration)?,
         local=empty_checker_record(identity, CheckedFamily.Local)?,
         final=empty_checker_record(identity, CheckedFamily.Final)?,
-        body_ir=b"owner-frame",
+        body_ir=executable_owner("main.incn", "main", identity)?,
         dependency_reads=[
             CompiledBodyDependencyRead(package=None, module="helper", name="cast", identity=first, reference_subject="expr:main#60..67"),
             CompiledBodyDependencyRead(package=None, module="helper", name="cast", identity=second, reference_subject="expr:main#70..79"),
@@ -964,7 +964,7 @@ pub def test_a_published_namespace_has_a_header_beside_its_frame() -> Result[Non
         module="main.incn",
         interface=b"interface",
         semantic_interface=b"01234567890123456789012345678901",
-        body_ir=b"namespace-frame",
+        body_ir=executable_namespace("main.incn")?,
         dependencies=[],
         identity_proof=b"compiler identity proof",
     )

@@ -34,7 +34,8 @@ from store_selection_records import encode_binding
 from compiler_graph_records import EditCutoff, prepare_evaluation, reusable_evaluation
 from compiler_publication_local_receipts import PublicationLocalReceipts
 from compiler_body_authentication import AuthenticatedCompiledBodies, authenticate_compiled_bodies
-from compiler_executable_metadata import predecessor_owner_metadata, selected_owner_metadata_reader, typed_owner_metadata
+from compiler_executable_metadata import typed_owner_metadata
+from pub::internal_models.executable_body_wire import prepare_executable_owner_reader
 from compiler_executable_scopes import ExecutableScopeInputs, stage_executable_scopes
 from pub::internal_models.executable_scope import executable_scope_key
 from compiler_namespace_layouts import stage_namespace_layout
@@ -319,7 +320,7 @@ def stage_compiled_scope_and_namespaces(
     dependencies = namespace_dependency_reads(
         staged.projections, authenticated.outputs.values, authenticated.outputs.fallbacks, retained,
         authenticated.restored_owners, selected, staged.editable_packages, origin, cutoff, local_receipts,
-        provider_shapes, authenticated.scopes.typed,
+        provider_shapes,
     )?
     for slot in dependencies.retained.keys():
         staged.source.add(slot, dependencies.retained[slot])
@@ -521,7 +522,7 @@ def stage_compiled_namespaces(
 
 
 def namespace_record(namespace: CompiledNamespaceValue) -> Result[bytes, str]:
-    """Use the durable record the compiler produced or seal a predecessor's unframed fields."""
+    """Use the published record or seal the same typed executable payload with its checked namespace fields."""
     if len(namespace.published_record) > 0:
         return Ok(namespace.published_record)
     return encode_graph_namespace_value(
@@ -583,7 +584,7 @@ def prepare_optional_lowering_records(
         if refusals is None:
             body_roots.enabled = false
         rescued = body_roots.select_rescued(
-            selected, origin, demanded, covered, plan_modules, admissions, retained, fresh, scopes.typed, cutoff=cutoff,
+            selected, origin, demanded, covered, plan_modules, admissions, retained, fresh, cutoff=cutoff,
         )?
         if len(rescued) != len(demanded):
             found = set([record.identity for record in rescued])
@@ -861,15 +862,15 @@ def lowering_witnesses(
     add_fresh_lowering_witnesses(
         witnesses, witnessed, projections, fresh, unit, origin, orders, scopes, provider_shapes,
     )?
-    reader = selected_owner_metadata_reader(scopes.typed and len(retained) > 0)?
+    if len(retained) == 0:
+        return Ok(Ok(witnesses))
+    reader = prepare_executable_owner_reader()?
     for record in retained:
         if record.identity in witnessed:
             continue
         if len(record.body_ir) == 0:
             continue
-        decoded = match reader:
-            Some(prepared) => typed_owner_metadata(prepared, record.body_ir)?
-            None => predecessor_owner_metadata(record.body_ir)?
+        decoded = typed_owner_metadata(reader, record.body_ir)?
         if decoded.identity != record.identity:
             return Err("retained Body IR disagrees with its graph owner")
 

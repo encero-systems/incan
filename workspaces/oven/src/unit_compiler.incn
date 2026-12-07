@@ -195,9 +195,7 @@ pub def compile_prepared_unit_completion(
             if let Err(reason) = trace_staged_namespace_references(path, records_path, records, size):
                 trace(f"namespace reference observation incomplete for {path.0}: {reason}")
         native += ["--plan-record-products", records_path.0]
-        output_path = graph_body_output_path(
-            unit, key, toolchain.typed_unit_descriptions(), toolchain.graph_executable_crumb,
-        )
+        output_path = graph_body_output_path(unit, key)
         discard_graph_body_output(output_path)?
         discard_file(checker_record_report_path(output_path))
         native += ["--graph-body-output", output_path.0]
@@ -351,8 +349,7 @@ pub def check_executable_records(
     if page_count <= 0 or page_count > len(records):
         return Err(f"invalidated owners have no bounded checker page selection: {page_count} pages for {len(records)} records")
     path = write_unit(unit, crate_name(unit), None, described_by(key), true, typed=toolchain.typed_unit_descriptions())?
-    typed = toolchain.typed_unit_descriptions()
-    name = graph_body_output_path(unit, key, typed, toolchain.graph_executable_crumb).name()
+    name = graph_body_output_path(unit, key).name()
     output = directory.parent().joinpath(name)
     _ = write_selected_record_pages(directory, unit, records, None, limit=Some(page_count))?
     product_arguments = ["--graph-body-records", directory.0, "--graph-body-output", output.0]
@@ -458,16 +455,11 @@ pub def checked_body_counts(report: Path) -> Result[CheckedBodyCounts, str]:
     return Ok(CheckedBodyCounts(checked=checked, reused=reused, decoded=decoded))
 
 
-pub def graph_body_output_path(unit: UnitDescription, key: Key, typed: bool, executable_crumb: bool = false) -> Path:
-    """Name the invocation sidecar written beside this exact described unit without publishing another descriptor."""
+pub def graph_body_output_path(unit: UnitDescription, key: Key) -> Path:
+    """Name the typed executable sidecar using this unit's descriptor key."""
     directory = Path(unit.project_root).joinpath("target").joinpath("incan").joinpath("units")
-    description = descriptor_path(directory, described_by(key), typed)
-    if typed:
-        mut prefix = ""
-        if executable_crumb:
-            prefix = executable_graph_output_marker()
-        return Path(description.0 + prefix + ".published" + scope_output_suffix())
-    return Path(f"{description.0}.graph-body-output")
+    description = descriptor_path(directory, described_by(key), true)
+    return Path(description.0 + executable_graph_output_marker() + ".published" + scope_output_suffix())
 
 
 pub def checker_record_counts(output: Path, issued_unit: Option[Path] = None) -> Result[CheckerRecordCounts, str]:

@@ -22,7 +22,7 @@ Its description is `toolchain.json` (`incan.toolchain/1`) in the generation the 
 - `closure_anchors`: this compiler accepts `--toolchain-root` and `--bakery-root` and publishes anchored native
   closures. Its absence keeps those options away from a driver that predates them, as in a release's source closure,
   which the preceding release's driver builds.
-- `graph_executable_crumb` enables typed checked owner and namespace values with snapshot-bound scope records.
+- `graph_executable_crumb` must be true for typed checked owners and namespaces with snapshot-bound scope records.
 - `targets`: the targets this release supports besides its host (RFC 163); a cross build selects one with `--target`.
 - `target`, in a target support component (`targets/<triple>/toolchain.json`): the triple it compiles for. Its `driver`
   and `sysroot` are the host's; its natives, standard Loaves, registry closure and ABI caches are the target's.
@@ -49,6 +49,7 @@ from json_fields import array, field, strings, text_field, required_items, requi
 from native_closure_input import NativeClosureInput
 from compiler_record_admission import CompilerRecordPin
 pub from toolchain_types import NativeCrate, Toolchain
+from toolchain_types import GRAPH_EXECUTABLE_FIELD, GRAPH_EXECUTABLE_REQUIRED
 from payload_types import PayloadAdmission
 from unit_publication import (
     import_payload,
@@ -278,6 +279,8 @@ def parsed_toolchain(directory: Path) -> Result[tuple[Toolchain, JsonValue], str
 
 pub def described_toolchain(document: JsonValue, directory: Path) -> Result[Toolchain, str]:
     """The toolchain a description names, located in `directory`, without admitting anything it names."""
+    if not optional_flag(document, GRAPH_EXECUTABLE_FIELD).map_err((_) => GRAPH_EXECUTABLE_REQUIRED)?:
+        return Err(GRAPH_EXECUTABLE_REQUIRED)
     return toolchain_of(document, directory).map_err((failed) => f"`{".".join(failed)}` is missing or malformed")
 
 
@@ -466,7 +469,6 @@ def toolchain_of(document: JsonValue, directory: Path) -> Result[Toolchain, list
             captured_source_inputs=optional_flag(document, "captured_source_inputs")?,
             worker_protocol_crumb=optional_flag(document, "worker_protocol_crumb")?,
             unit_descriptor_crumb=optional_flag(document, "unit_descriptor_crumb")?,
-            graph_executable_crumb=optional_flag(document, "graph_executable_crumb")?,
             compiler_record_export_crumb=optional_flag(document, "compiler_record_export_crumb")?,
             namespace_references=optional_flag(document, "namespace_references")?,
             retain_checked_modules=optional_flag(document, "retain_checked_modules")?,

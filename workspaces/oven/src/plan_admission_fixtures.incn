@@ -118,7 +118,7 @@ pub def verify_report_only_owner_reads(
     verify_incomplete_report_reads_no_bodies(graph, body, module, note, covered)?
     begin_graph_demands(true)
     result = selection.select_rescued(
-        Some(graph), body.origin, demanded, covered, [module], admissions, retained, fresh, true,
+        Some(graph), body.origin, demanded, covered, [module], admissions, retained, fresh,
     )
     demands = finish_graph_demands()
     assert len([item for item in demands if item.role == "evaluation-value" and item.key == body_key_text]) == 1
@@ -147,7 +147,7 @@ def verify_incomplete_report_reads_no_bodies(
     fresh: set[str] = set()
     begin_graph_demands(true)
     result = selection.select_rescued(
-        Some(graph), body.origin, [], covered, [expanded], admissions, retained, fresh, true
+        Some(graph), body.origin, [], covered, [expanded], admissions, retained, fresh
     )
     demands = finish_graph_demands()
     body_slots = [item for item in demands if item.role == "output-slot" and "\tbody-ir\t" in item.key]
@@ -157,7 +157,7 @@ def verify_incomplete_report_reads_no_bodies(
 
     begin_graph_demands(true)
     rescue = selection.select_rescued(
-        Some(graph), body.origin, [body.identity], covered, [expanded], admissions, retained, fresh, true
+        Some(graph), body.origin, [body.identity], covered, [expanded], admissions, retained, fresh
     )
     rescued_demands = finish_graph_demands()
     rescued = rescue?
