@@ -1,5 +1,6 @@
 """Overlay requests: an editor view per project view, a mirrored overlay root and diagnostics in document coordinates."""
 
+from rust::std::time import Instant
 from std.fs import Path
 from engine_overlay import (
     OverlayMirror,
@@ -12,7 +13,7 @@ from engine_overlay import (
 )
 from files import json_text
 from overlay_request import parse_serve, parse_served
-from scratch import scratch_directory, wait_past_tick, wait_past_ticks
+from scratch import scratch_directory, wait_past_ticks
 from pub::incan_platform.error_text import io_result
 
 
@@ -53,14 +54,18 @@ pub def test_the_overlay_root_mirrors_the_program_and_places_the_buffer() -> Res
     edited_buffer = buffer + "# next edit\n"
     assert mirror_into(mirror, program, overlay, "main.incn", edited_buffer)? == 1
     assert mirror.read_files == 0 and mirror.read_bytes == 0
-    write(overlay.joinpath("helper.incn"), "pub def value() -> int:\n    return 8\n")?
-    assert mirror_into(mirror, program, overlay, "main.incn", edited_buffer)? == 1
-    assert mirror.read_files == 1
-    assert read(overlay.joinpath("helper.incn"))? == "pub def value() -> int:\n    return 2\n"
-    wait_past_tick(overlay.joinpath("helper.incn"))?
+    mut requests: list[int] = []
+    for _sample in range(31):
+        write(overlay.joinpath("helper.incn"), "pub def value() -> int:\n    return 8\n")?
+        started = Instant.now()
+        repaired = mirror_into(mirror, program, overlay, "main.incn", edited_buffer)?
+        requests.append(int(started.elapsed().as_nanos()))
+        assert repaired == 1 and mirror.read_files == 1
+        assert read(overlay.joinpath("helper.incn"))? == "pub def value() -> int:\n    return 2\n"
+    ordered = sorted(requests)
+    println(f"editor mirror repair: n={len(ordered)}, median={ordered[15]} ns, worst={ordered[30]} ns")
     assert mirror_into(mirror, program, overlay, "main.incn", edited_buffer)? == 0
-    assert mirror_into(mirror, program, overlay, "main.incn", edited_buffer)? == 0
-    assert mirror.read_files == 0 and mirror.read_bytes == 0
+    assert mirror.read_files == 0 and mirror.read_bytes == 0, "an unchanged mirror reread the repaired source"
     return Ok(None)
 
 
