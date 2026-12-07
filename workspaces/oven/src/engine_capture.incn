@@ -708,7 +708,7 @@ model Capture:
         mut dependency = LocalDependency(alias="", path=entry)
         if let Some(request) = git_request_of(entry):
             dependency = LocalDependency(alias="", path="", git=Some(request))
-        match self.git.read_source(root, dependency, resolve=false)?:
+        match self.git.read_source(root, dependency, self.clock, resolve=false)?:
             Some(found) => return Ok(Some(found.directory.0))
             None => return Ok(None)
 
