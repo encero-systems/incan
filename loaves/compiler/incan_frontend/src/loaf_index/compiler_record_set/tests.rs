@@ -79,7 +79,7 @@ fn documented_contract() -> Result<LibraryContractMetadata, Box<dyn std::error::
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut checker = crate::typechecker::TypeChecker::new();
     checker
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
     let module = collect_checked_api_metadata(&program, &checker, vec!["prices".to_owned()]);
     Ok(LibraryContractMetadata {
@@ -134,7 +134,7 @@ fn surfaced_library_for(name: &str, source: &str) -> Result<LibraryManifest, Box
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut checker = crate::typechecker::TypeChecker::new();
     checker
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
     let exports = crate::library_exports::collect_checked_public_exports(&program, &checker);
     let mut manifest = LibraryManifest::from_checked_exports(name, "0.1.0", &exports);
@@ -148,6 +148,7 @@ fn surfaced_library_for(name: &str, source: &str) -> Result<LibraryManifest, Box
     manifest.contract_metadata.executable_representation = Some(ExecutableRepresentationExport {
         representation_version: 1,
         content_digest: content_name(b"prices bodies"),
+        receiver_section: None,
     });
     Ok(manifest)
 }
@@ -199,6 +200,7 @@ fn sealed_ranges_read_only_the_requested_trait_and_refuse_changed_bytes_and_wron
     manifest.contract_metadata.executable_representation = Some(ExecutableRepresentationExport {
         representation_version: representation_version(&bytes)?,
         content_digest: content_name(&bytes),
+        receiver_section: None,
     });
     let path = dir.join("prices.incnbody");
     fs::write(&path, &bytes)?;
@@ -537,7 +539,9 @@ const TESTS_TEMPDIR_CASES: &[MutRow<tempfile::TempDir, Box<dyn std::error::Error
             let mut manifest = surfaced_library()?;
             let registration = super::VocabExports {
                 metadata_version: incan_vocab::VOCAB_METADATA_VERSION,
-                unit_identity: content_name(b"checked registration"),
+                provenance: crate::library_manifest::VocabProvenance::Native {
+                    unit_identity: content_name(b"checked registration"),
+                },
                 crate_path: "src/lib.incn".to_string(),
                 package_name: manifest.name.clone(),
                 keyword_registrations: Vec::new(),
@@ -580,8 +584,11 @@ const TESTS_TEMPDIR_CASES: &[MutRow<tempfile::TempDir, Box<dyn std::error::Error
             let mut unsupported = registration;
             unsupported.metadata_version += 1;
             assert!(
-                super::VocabExports::decode_compiler_record_value(&unsupported.encode_compiler_record_value()?)
-                    .is_err()
+                super::VocabExports::decode_compiler_record_value(
+                    &unsupported.encode_compiler_record_value()?,
+                    &manifest.name
+                )
+                .is_err()
             );
             Ok(())
         },

@@ -23,6 +23,7 @@ use crate::layout_types::{native_source_type, shared_receiver_type};
 use crate::list_values::element_read;
 use crate::lists::{is_exclusive_borrow, is_list};
 use crate::matches::enum_payload_read;
+use crate::model_construction::retained_model_constant;
 use crate::models::model_place;
 use crate::newtype_constants::numeric_newtype_literal;
 use crate::numerics::{numeric_carrier, numeric_constant};
@@ -125,6 +126,9 @@ pub fn scalar_operand(builder: &mut Builder, value: &SourceOperand, span: &Sourc
             let layout = builder_type(builder, ty)?;
             if is_tuple_type(&layout) {
                 return retained_tuple_constant(builder, layout, elements, span);
+            }
+            if let PlanType::Model(owner, _) = &layout {
+                return retained_model_constant(builder, table_position(*owner), layout, elements, span);
             }
             frozen_collection_literal(builder, constant, span)
         }

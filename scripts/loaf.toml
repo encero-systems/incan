@@ -1,6 +1,6 @@
 [project]
 name = "incan_release_scripts"
-version = "0.6.0-dev.13"
+version = "0.6.0-dev.14"
 description = "Incan repository checks, release production and development utilities"
 
 [project.scripts]
@@ -8,6 +8,7 @@ memory_budget = "memory_budget.incn"
 
 [dependencies]
 incan_platform = { path = "../loaves/platform" }
+incan_registry_contract = { path = "../loaves/toolchain/incan_registry_contract" }
 
 [envs.test.dependencies]
 internal_models = { path = "../loaves/compiler/internal_models" }

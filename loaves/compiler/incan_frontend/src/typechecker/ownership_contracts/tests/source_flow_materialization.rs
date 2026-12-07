@@ -459,7 +459,7 @@ fn omitted_fields_follow_the_declaring_constructor_across_modules() -> Result<()
     )?;
     let mut checker = TypeChecker::new();
     checker
-        .check_with_imports(&consumer, &[("provider", &provider)])
+        .check_test_program_with_imports(&consumer, &[("provider", &provider)])
         .map_err(|errors| format!("{errors:?}"))?;
     assert!(
         checker

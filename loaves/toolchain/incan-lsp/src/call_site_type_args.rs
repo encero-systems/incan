@@ -78,6 +78,38 @@ pub(crate) fn offset_in_call_site_type_argument_list(source: &str, offset: usize
     open < offset && offset < close
 }
 
+/// Check whether the expression before the bracket is bound as a value in the editor's checked document.
+/// Syntax alone only establishes the candidates and cannot select type completion for an indexed value.
+pub(crate) fn checked_index_at_offset(
+    program: &Program,
+    occurrences: &[incan_syntax::editor_document::Occurrence],
+    offset: usize,
+) -> bool {
+    use incan_semantics_core::SemanticSourceTargetKind::{Const, Field, Local, Parameter, Property, Static};
+
+    incan_syntax::ast_walk::any_expr_in_program(program, |expr| {
+        let Expr::Call(callee, types, _) = expr else {
+            return false;
+        };
+        let Some((subscript, base)) = callee.bracket_callee() else {
+            return false;
+        };
+        base.span.end < offset
+            && offset < subscript.span.end
+            && (types.is_empty()
+                || occurrences.iter().any(|occurrence| {
+                    occurrence.priority == 0
+                        && occurrence.span.start >= base.span.start
+                        && occurrence.span.end == base.span.end
+                        && occurrence.span.expansion == base.span.expansion
+                        && matches!(
+                            occurrence.identity.kind,
+                            Const | Field | Local | Parameter | Property | Static
+                        )
+                }))
+    })
+}
+
 // ---- Innermost [`Spanned<Type>`] under cursor inside a call ----
 
 /// Return the smallest parsed type node that contains `offset`.
@@ -230,7 +262,7 @@ fn call_site_type_in_expr(expr: &Spanned<Expr>, offset: usize) -> Option<&Spanne
                 .iter()
                 .find_map(|arg| call_site_type_in_expr(&arg.value, offset))
         }
-        Expr::Paren(inner) => call_site_type_in_expr(inner, offset),
+        Expr::Paren(inner) | Expr::BracketCallee(inner) => call_site_type_in_expr(inner, offset),
         Expr::Constructor(_, args) => scan_call_args(args, offset),
         Expr::FString(parts) => parts.iter().find_map(|p| {
             if let incan_syntax::ast::FStringPart::Expr { expr, .. } = p {

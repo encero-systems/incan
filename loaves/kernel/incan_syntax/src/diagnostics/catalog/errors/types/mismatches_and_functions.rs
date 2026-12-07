@@ -323,6 +323,54 @@ pub fn local_partial_type_param_unfixed(target: &str, type_param: &str, span: Sp
     ))
 }
 
+/// Type error for a call whose callee is a value of a type that cannot be called (#3847).
+///
+/// `value` is the callee as the program spells it (`LIMIT`, `self.limit`, `helpers.LIMIT`); a callee with no such
+/// spelling, such as the result of another call, is named by its type alone.
+pub fn value_not_callable(value: Option<&str>, type_name: &str, span: Span) -> CompileError {
+    let message = match value {
+        Some(value) => format!("'{value}' has type '{type_name}', which cannot be called"),
+        None => format!("A value of type '{type_name}' cannot be called"),
+    };
+    CompileError::type_error(message, span).with_hint("Remove the parentheses to use the value, or call a function")
+}
+
+/// Type error for a call whose callee is a module: a module is a namespace, not a value (#3847).
+pub fn module_not_callable(module: &str, span: Span) -> CompileError {
+    CompileError::type_error(format!("'{module}' is a module, which cannot be called"), span)
+        .with_hint(format!("Call a function the module declares: {module}.name(...)"))
+}
+
+/// Type error for a name that denotes a module read as a value: a module is a namespace, which cannot be bound, passed,
+/// returned or stored (#3918).
+pub fn module_used_as_value(module: &str, span: Span) -> CompileError {
+    CompileError::type_error(format!("'{module}' is a module, which is not a value"), span)
+        .with_hint(format!("Use a member the module declares: {module}.name"))
+}
+
+/// Refuse an expression of an accepted body that the checker left without a type (#3918). It is a gap in the
+/// compiler: the program is refused at the expression instead of being passed on untyped. `INCAN-T0139` is its
+/// stable code.
+pub fn expression_without_type(span: Span) -> CompileError {
+    CompileError::type_error(
+        "the compiler could not determine the type of this expression".to_string(),
+        span,
+    )
+    .with_stable_code("INCAN-T0139")
+    .with_primary_label("no type was determined here")
+    .with_hint("this is a gap in the compiler, not an error in your program: please report it with this expression")
+}
+
+/// Refuse an otherwise accepted declaration whose value type is still unknown after use-driven checking (#3918).
+pub fn binding_without_type(name: &str, span: Span) -> CompileError {
+    CompileError::type_error(format!("the compiler could not determine the type of '{name}'"), span)
+        .with_stable_code("INCAN-T0139")
+        .with_primary_label("no type was determined for this binding")
+        .with_hint(
+            "Write a type annotation that determines this binding's type. For a closure, annotate its function type.",
+        )
+}
+
 /// Type error for using a type-like name in value position.
 pub fn type_name_used_as_value(name: &str, span: Span) -> CompileError {
     CompileError::type_error(format!("Cannot use type '{name}' as a value"), span)

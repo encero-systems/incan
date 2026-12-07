@@ -19,17 +19,23 @@ impl TypeChecker {
     /// module-level `INCAN-T0117` decision.
     pub fn check_expr(&mut self, expr: &Spanned<Expr>) -> ResolvedType {
         self.refuse_mut_params_held_in(expr);
+        let namespace_positions = self.enter_namespace_positions(expr);
         let ty = match &expr.node {
             Expr::Ident(name) => self.check_ident(name, expr.span),
             Expr::Literal(lit) => self.check_literal(lit, expr.span),
             Expr::SelfExpr => self.check_self(expr.span),
             Expr::Binary(left, op, right) => self.check_binary(left, *op, right, expr.span),
             Expr::Unary(op, operand) => self.check_unary(*op, operand, expr.span),
+            Expr::Call(callee, type_args, args) if callee.bracket_callee().is_some() => self
+                .check_bracketed_call(callee, type_args, args, expr.span, None)
+                .unwrap_or(ResolvedType::Unknown),
+            Expr::BracketCallee(inner) => self.check_expr(inner),
             Expr::Call(callee, type_args, args) => {
                 let errors_before = self.errors.len();
                 let ty = self.check_call(callee, type_args, args, expr.span);
                 self.retain_body_ir_reexport_call(expr, errors_before, &ty);
                 self.record_mut_arguments(MutArgumentCallee::Function(callee), expr.span, args);
+                self.require_copyable_static_arguments(args, expr.span);
                 self.retain_body_ir_empty_list_use(expr, errors_before);
                 ty
             }
@@ -40,8 +46,8 @@ impl TypeChecker {
                 let errors_before = self.errors.len();
                 let ty = self.check_method_call(base, method, type_args, args, expr.span);
                 self.record_mut_arguments(MutArgumentCallee::Method { receiver: base, method }, expr.span, args);
+                self.require_copyable_static_arguments(args, expr.span);
                 self.retain_body_ir_empty_list_use(expr, errors_before);
-                self.retain_body_ir_string_slice_call(expr, errors_before);
                 ty
             }
             Expr::Partial(partial) => self.check_partial_expr(partial, expr.span),
@@ -60,10 +66,7 @@ impl TypeChecker {
             Expr::Set(elems) => self.check_set(elems),
             Expr::Paren(inner) => self.check_expr(inner),
             Expr::Constructor(name, args) => self.check_constructor(name, args, expr.span),
-            Expr::FString(parts) => {
-                self.check_fstring_parts(parts);
-                ResolvedType::Str
-            }
+            Expr::FString(parts) => self.check_fstring_parts(parts),
             Expr::Yield(inner) => {
                 let context = self.current_yield_context.clone();
                 match context {
@@ -88,8 +91,8 @@ impl TypeChecker {
                                 self.record_value_destination_if_compatible(inner.span, &yield_ty, &element_ty);
                             } else {
                                 self.errors.push(errors::type_mismatch(
-                                    &element_ty.to_string(),
-                                    &yield_ty.to_string(),
+                                    &self.diagnostic_type(&element_ty),
+                                    &self.diagnostic_type(&yield_ty),
                                     inner.span,
                                 ));
                             }
@@ -106,7 +109,10 @@ impl TypeChecker {
                 end,
                 inclusive: _,
             } => self.check_range_expr(start, end),
-            Expr::VocabBlock(block) if block.not_checked => ResolvedType::Unknown,
+            Expr::VocabBlock(block) if block.not_checked => {
+                self.type_info.expressions.unchecked_vocabulary_spans.insert(expr.span);
+                ResolvedType::Unknown
+            }
             Expr::VocabBlock(block) => {
                 self.errors.push(CompileError::type_error(
                     format!(
@@ -117,8 +123,12 @@ impl TypeChecker {
                 ));
                 ResolvedType::Unknown
             }
-            Expr::Embedded(fragment) => self.check_embedded_fragment_expr(fragment),
+            Expr::Embedded(fragment) => {
+                self.type_info.expressions.unchecked_vocabulary_spans.insert(expr.span);
+                self.check_embedded_fragment_expr(fragment)
+            }
         };
+        self.leave_namespace_positions(namespace_positions);
 
         // Record for downstream stages (lowering/codegen).
         self.record_expr_type(expr.span, ty.clone());
@@ -129,6 +139,14 @@ impl TypeChecker {
 
     /// Type-check an expression used as a type-owned receiver, such as `Type.method()` or `Enum.Variant`.
     pub fn check_type_receiver_expr(&mut self, expr: &Spanned<Expr>) -> ResolvedType {
+        if self
+            .prepared_bracket_receiver
+            .as_ref()
+            .is_some_and(|(span, _)| *span == expr.span)
+            && let Some((_, ty)) = self.prepared_bracket_receiver.take()
+        {
+            return ty;
+        }
         self.type_receiver_spans.push(expr.span);
         let ty = self.check_expr(expr);
         self.type_receiver_spans.pop();
@@ -242,11 +260,20 @@ impl TypeChecker {
                 self.check_unary_with_expected(*op, operand, expr.span, Some(expected_ty))
             }
             (Expr::Try(inner), Some(expected_ty)) => self.check_try_with_expected(inner, expr.span, Some(expected_ty)),
+            (Expr::Call(callee, type_args, args), Some(expected_ty)) if callee.bracket_callee().is_some() => self
+                .check_bracketed_call(callee, type_args, args, expr.span, Some(expected_ty))
+                .unwrap_or(ResolvedType::Unknown),
             (Expr::Call(callee, type_args, args), Some(expected_ty)) => {
-                self.check_call_with_contextual_facts(expr, callee, type_args, args, expected_ty)
+                let namespace_positions = self.enter_namespace_positions(expr);
+                let ty = self.check_call_with_contextual_facts(expr, callee, type_args, args, expected_ty);
+                self.leave_namespace_positions(namespace_positions);
+                ty
             }
             (Expr::MethodCall(base, method, type_args, args), Some(expected_ty)) => {
-                self.check_method_call_with_contextual_facts(expr, base, method, type_args, args, expected_ty)
+                let namespace_positions = self.enter_namespace_positions(expr);
+                let ty = self.check_method_call_with_contextual_facts(expr, base, method, type_args, args, expected_ty);
+                self.leave_namespace_positions(namespace_positions);
+                ty
             }
             (Expr::Tuple(items), Some(ResolvedType::Unit)) if items.is_empty() => ResolvedType::Unit,
             (Expr::Tuple(items), Some(expected_ty)) => self.check_tuple_with_expected(items, expected_ty),
@@ -274,11 +301,27 @@ impl TypeChecker {
                     if let Some(fixed) = self.fix_open_rust_binding_by_destination(expr, expected) {
                         ty = fixed;
                     }
+                    if self.contextual_function_item(expr.span, &ty, expected)
+                        || self.contextual_held_function(expr, &ty, expected)
+                    {
+                        return expected.clone();
+                    }
                 }
                 return self.retain_declared_conversion(expr, &ty, expected);
             }
         };
 
+        self.retain_expected_expression(expr, ty, expected, errors_before)
+    }
+
+    /// Record the checked expression and retain its conversion and value destination for Body IR.
+    fn retain_expected_expression(
+        &mut self,
+        expr: &Spanned<Expr>,
+        ty: ResolvedType,
+        expected: Option<&ResolvedType>,
+        errors_before: usize,
+    ) -> ResolvedType {
         // A literal whose elements already failed to check is not refused a second time for its open type.
         if matches!(expr.node, Expr::List(_) | Expr::Dict(_) | Expr::Tuple(_)) && self.errors.len() == errors_before {
             self.refuse_collection_literal_without_one_member(&ty, expected, expr.span);
@@ -287,6 +330,13 @@ impl TypeChecker {
         self.retain_body_ir_result_value(expr, &ty);
         self.retain_body_ir_value_destination(expr, &ty, expected);
         self.refuse_capturing_callables_held_in(expr);
+        if self.errors.len() == errors_before
+            && let Some(expected) = expected
+            && !matches!(expr.node, Expr::Closure(..))
+            && self.contextual_held_function(expr, &ty, expected)
+        {
+            return expected.clone();
+        }
         self.retain_declared_conversion(expr, &ty, expected)
     }
 
@@ -305,7 +355,6 @@ impl TypeChecker {
         let ty = self.check_method_call_with_expected(base, method, type_args, args, expr.span, Some(expected_ty));
         self.record_mut_arguments(MutArgumentCallee::Method { receiver: base, method }, expr.span, args);
         self.retain_body_ir_empty_list_use(expr, errors_before);
-        self.retain_body_ir_string_slice_call(expr, errors_before);
         ty
     }
 

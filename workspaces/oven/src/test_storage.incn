@@ -4,6 +4,7 @@ counted once, ended attempts kept only for their window, and a status that attri
 """
 
 from rust::std::fs import remove_dir_all
+from rust::std::os::unix::fs import symlink
 from std.fs import Path
 from std.json import JsonValue
 from bakery import claim, find, prior_size, seal, staging
@@ -461,8 +462,9 @@ pub def test_the_storage_root_selects_the_bakery_and_incan_bakery_overrides_it()
     """
     `[storage] root` selects the bakery, relative to the configuration file's directory or absolute, and names its
     file as the source; without it the bakery is `bakery` in the home. `INCAN_BAKERY` overrides it for one invocation,
-    needs no home and leaves the file unchanged, and status names it as the location's source. An empty or non-string
-    root is refused with the file, the key and the accepted form, never replaced by the default.
+    needs no home and leaves the file unchanged, and status names it as the location's source. A link selects the
+    directory it names, whether or not the Bakery exists yet. An empty or non-string root is refused with the file, the
+    key and the accepted form, never replaced by the default.
     """
     scratch = scratch_directory()?
     home = scratch.path().joinpath("home")
@@ -487,6 +489,10 @@ pub def test_the_storage_root_selects_the_bakery_and_incan_bakery_overrides_it()
     assert read(file)? == configured, "the override rewrote the configuration file"
     unhomed = select_bakery(chosen.0, Err("no home directory"))?
     assert unhomed.path.0 == chosen.0 and unhomed.source == "INCAN_BAKERY"
+    linked = scratch.path().joinpath("chosen-link")
+    symlink(chosen.0, linked.0).map_err((error) => str(error))?
+    assert select_bakery(linked.0, Ok(home))?.path.0 == chosen.0
+    assert select_bakery(linked.joinpath("later").0, Ok(home))?.path.0 == chosen.joinpath("later").0
     status = store_status(selected)?
     document = status_document(status)
     assert text(document, ["store"]) == chosen.0 and text(document, ["store_source"]) == "INCAN_BAKERY"

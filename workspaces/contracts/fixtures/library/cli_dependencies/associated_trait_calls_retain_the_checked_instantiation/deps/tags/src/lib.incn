@@ -1,0 +1,26 @@
+"""Tags."""
+
+
+pub trait Tag[T]:
+    """Anything tagged."""
+
+    def make() -> Self: ...
+
+
+pub model Boxed with (Tag[int], Tag[str]):
+    """A boxed value."""
+
+    pub n: int = 0
+
+    def make() -> Self:
+        """The int maker."""
+        return Boxed(n=1)
+
+    def make() -> Self:
+        """The str maker."""
+        return Boxed(n=2)
+
+
+pub def make_text[T with Tag[str]]() -> T:
+    """Make a value using the checked string adoption."""
+    return T.make()

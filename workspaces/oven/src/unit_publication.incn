@@ -6,7 +6,7 @@ from std.hash import sha256
 from files import json_text, read_bytes, read_json
 from json_fields import array_value, required_text, string_value
 from std.json import JsonValue
-from observation import Observation, file_digest, observe
+from observation import Observation, file_digest, matches_recorded_digest, observe
 from publication import publish, publish_binary
 from pub::internal_models.unit_admission import encode_unit_admission, decode_unit_admission
 from home_paths import home
@@ -14,6 +14,7 @@ from payload_types import PayloadAdmission
 from frozen_inputs import payload as frozen_payload
 from frozen_inputs import admit_registry_stores, cached_registry_store, read as frozen_document, registry_selection
 from error_text import json_result
+from rust_fact_values import fact_digest
 
 pub const PUBLICATION_SCHEMA: str = "incan.oven.unit-publication/1"
 
@@ -74,9 +75,20 @@ pub def verified_payload(path: Path) -> Result[PayloadAdmission, str]:
             return Err(reason)
     if admitted_registry_identity(path)? == Some(record.identity):
         return Ok(record)
-    if observe(path)?.stamp != record.observation:
-        return Err(f"{path.0}: published payload changed; admission is required")
-    return Ok(record)
+    if let Some(proof) = current_payload(path, record)?:
+        return Ok(proof)
+    return Err(f"{path.0}: published payload changed; admission is required")
+
+
+def current_payload(path: Path, mut proof: PayloadAdmission) -> Result[Option[PayloadAdmission], str]:
+    """Rebind an earlier loose receipt only after checking its digest against the current stable file."""
+    current = observe(path)?.stamp
+    if not matches_recorded_digest(path, proof.observation, current, proof.payload)?:
+        return Ok(None)
+    if current != proof.observation:
+        proof.observation = current
+        write_imported(path, proof)?
+    return Ok(Some(proof))
 
 
 pub def relocate_payload(path: Path, admission: PayloadAdmission) -> Result[None, str]:
@@ -122,11 +134,13 @@ pub def record_verified_payload(
     observation: str,
     provenance: list[str] = [],
     refusal: str = "",
+    published_at: Option[Path] = None,
 ) -> Result[None, str]:
     """
     Publish a digest already verified under the caller's producer lock, without reading the payload again.
 
     The caller must supply the exact file observation held across verification; a replacement refuses publication.
+    When a containing directory is staged, name its final path while observing the file in staging.
     """
     if observe(path)?.stamp != observation:
         return Err(f"{path.0}: verified payload changed before publication")
@@ -135,7 +149,16 @@ pub def record_verified_payload(
         previous = read_json(record_path(path))?
         if required_text(previous, "unit")? == identity and required_text(previous, "payload")? == payload:
             origins = source_provenance(previous)?
-    return publish_record(record_path(path), path, identity, payload, observation, origins, refusal)
+    return publish_record(
+        record_path(path),
+        path,
+        identity,
+        payload,
+        observation,
+        origins,
+        refusal,
+        published_at=published_at,
+    )
 
 
 pub def source_origins(path: Path) -> Result[list[str], str]:
@@ -159,10 +182,9 @@ pub def published_identity(path: Path) -> Result[str, str]:
         if let Some(entry) = admitted_registry_identity(path)?:
             return Ok(entry)
         return Err(missing_producer(path))
-    proof = read_evidence(record, path)?
-    if observe(path)?.stamp != proof.observation:
-        return Err(f"{path.0}: published payload changed; admission is required")
-    return accepted_identity(proof)
+    if let Some(proof) = current_payload(path, read_evidence(record, path)?)?:
+        return accepted_identity(proof)
+    return Err(f"{path.0}: published payload changed; admission is required")
 
 
 def accepted_identity(proof: PayloadAdmission) -> Result[str, str]:
@@ -184,20 +206,24 @@ pub def admitted_registry_identity(path: Path) -> Result[Option[str], str]:
     The identity of the registry entry an artifact belongs to: `<store>/entries/sha256-<digest>/artifacts/<file>`
     names entry `sha256:<digest>`. Registry stores are content-named, so the entry directory is the producer identity.
     """
+    if let Some((store, entry)) = registry_entry_location(path):
+        if registry_store_admitted(store.0)?:
+            return Ok(Some(entry))
+    return Ok(None)
+
+
+pub def registry_entry_location(path: Path) -> Option[Tuple[Path, str]]:
+    """Read the entry encoded by a portable registry locator. Its owning receipt must authenticate the entry."""
     artifacts = path.parent()
     entry = artifacts.parent()
+    store = entry.parent()
     name = entry.name()
-    if artifacts.name() != "artifacts" or entry.parent().name() != "entries" or not name.startswith("sha256-"):
-        return Ok(None)
-    if not registry_store_admitted(entry.parent().0)?:
-        return Ok(None)
-    digest = name[len("sha256-"):]
-    if len(digest) != 64:
-        return Ok(None)
-    for character in digest:
-        if character not in "0123456789abcdef":
-            return Ok(None)
-    return Ok(Some(f"sha256:{digest}"))
+    if artifacts.name() != "artifacts" or store.name() != "entries" or not name.startswith("sha256-"):
+        return None
+    identity = "sha256:" + name[len("sha256-"):]
+    if not fact_digest(identity):
+        return None
+    return Some((store, identity))
 
 
 pub def import_payload(path: Path, identity: str, expected_payload: str = "") -> Result[None, str]:
@@ -356,16 +382,18 @@ def publish_record(
     provenance: list[str] = [],
     refusal: str = "",
     retained_facts: str = "",
+    published_at: Option[Path] = None,
 ) -> Result[None, str]:
     """
     Publish the same three-way identity record for a local producer or an admitted imported payload.
 
     A library manifest's record also carries the semantic facts its compiler published for exactly these bytes.
     """
+    location = published_at.unwrap_or(path)
     mut document = JsonValue.object(
         {"schema": JsonValue.string(PUBLICATION_SCHEMA), "unit": JsonValue.string(identity), "payload": JsonValue.string(
             payload,
-        ), "provenance": JsonValue.string(path.0), "observation": JsonValue.string(observation), "source_provenance": JsonValue.array(
+        ), "provenance": JsonValue.string(location.0), "observation": JsonValue.string(observation), "source_provenance": JsonValue.array(
             [JsonValue.string(origin) for origin in provenance],
         ), "refusal": JsonValue.string(refusal)},
     )
@@ -405,10 +433,10 @@ pub def published_facts(path: Path) -> Result[Option[str], str]:
     record = available_record(path)?
     if not record.is_file():
         return Ok(None)
-    proof = read_evidence(record, path)?
-    if proof.observation != observe(path)?.stamp or proof.facts == "":
-        return Ok(None)
-    return Ok(Some(proof.facts))
+    if let Some(proof) = current_payload(path, read_evidence(record, path)?)?:
+        if proof.facts != "":
+            return Ok(Some(proof.facts))
+    return Ok(None)
 
 
 pub def recorded_refusal(document: JsonValue) -> Result[str, str]:

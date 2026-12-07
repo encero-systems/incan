@@ -1,3 +1,14 @@
 """Republish nominal types from a dependency Loaf."""
 
+import pub::linked_nodes as nodes
 pub from pub::linked_nodes import LinkedNode, LinkedState
+
+
+pub model NodeReader:
+    """Return a node owned by the linked Loaf."""
+
+    pub value: int
+
+    pub def read(self) -> nodes.LinkedNode:
+        """Return the node for the stored value."""
+        return LinkedNode(value=self.value)

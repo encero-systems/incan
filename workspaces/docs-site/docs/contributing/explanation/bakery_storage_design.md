@@ -465,6 +465,8 @@ APFS supports clone-style sharing; Linux's reflink operation is conditional on t
 
 Do not hardlink canonical payloads into a path a build tool may mutate. Permissions that the same user can change are not a COW boundary. Executables/dylibs also need their platform loader/signing/relative-library layout preserved; test relocated execution rather than assuming any content-hash filename is runnable. A view is disposable presentation, never compilation authority or a second payload cache.
 
+When Oven publishes an editable payload view, a same-filesystem witness must follow the file's modification and status-change timestamps before the publisher can retain its digest receipt. Oven samples immediately and gives the clock a 16 ms retry budget per file or directory publication. Directory views settle their private copies together before the directory moves into place. If the publisher runs out of time, the next verification reads and hashes the payload. The first verification with a later witness retains the receipt.
+
 ### 7.5 Status: home and project views (BE-01)
 
 What holds today, against the architecture's [BE-01](build_engine_architecture.md#key-decisions):
@@ -504,6 +506,18 @@ begin compilation(selected input snapshot, exact plan profile)
 Checking cache applicability is itself indexed. Do not recursively revalidate every transitive dependency of every read. The selected input/Loaf snapshot is fixed, source changes provide seeds, the reverse-edge index finds readers, and rank orders the affected closure. Newly demanded work follows the same producer contract. A result computed under a stale mutable input is rejected at publication or explicitly retained only under its original immutable derivation, never bound to the current plan incorrectly.
 
 An unchanged build can skip graph activation when its selected inputs have a valid unchanged witness. This does not prove that arbitrary edited filesystem sources are unchanged without observation: source hashes, reliable change notifications with overflow recovery, or another explicit freshness contract are still required. mtimes alone cannot become the authority merely to claim O(1).
+
+For editable files and directories, Oven reuses an equal filesystem stamp only when it proved that the stamp was older than the retained observation. A temporary witness on the same physical filesystem is sampled before the file read or directory listing. The stamp must precede the witness in filesystem time, which puts the observation beyond the stamp's granule without guessing its duration from timestamp digits or the host clock.
+
+Oven finds scratch on the input's filesystem. It can use the configured temporary directory or the Incan home's scratch when they share the input's filesystem. On macOS, the file manager can supply volume-local replacement scratch. Oven compares the followed object's real filesystem ID, which distinguishes APFS Data from the boot snapshot even when their device numbers agree. On Linux, Oven can use the system temporary directories or ask a writable directory on the input's device for an unnamed inode. When a read-only mount shares a device with writable scratch, that scratch can supply the clock. A read-only mount can still expose edits made elsewhere.
+
+On macOS, Oven verifies the APFS boot snapshot using the mount's snapshot and read-only flags and its volume UUID. The followed object's real filesystem ID must match that mount before its observed inode is bound to the snapshot generation. The generation is part of the retained observation and must match when the object is used again. The same principle applies to admitted content identities.
+
+When a frozen input crosses an installation boundary, Oven authenticates its path and content identity. Earlier filesystem observations omit the Darwin volume field. Oven compares the fields both forms carry and requires authenticated content before accepting them as equivalent. A loose receipt that uses the earlier form must verify the bytes before it records the new observation. Editable reuse still requires the full current stamp and its freshness proof.
+
+Oven observes the input again when it cannot establish either proof, including when a volume offers no writable scratch, supplies zero timestamps, or leaves the root inode of a FAT volume on Linux unchanged.
+
+The filesystem's stamps define the boundary. On ext4, a write through a shared mapping can change the bytes visible to a reader before the kernel advances the inode's stamps, even after the writer unmaps the file and closes it. Changes that the filesystem leaves invisible to the stamp, including tools that restore the entire observed stamp, are outside this contract.
 
 For dependencies, Loaf namespace roots are already frozen and admitted. Resolve a binding, read the requested slot/signature, and load a body only for operations that actually require it, such as generic instantiation. Do not hydrate the Loaf to discover that a single export exists.
 

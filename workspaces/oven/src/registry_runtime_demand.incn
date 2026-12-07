@@ -1,0 +1,49 @@
+"""A compiled registry demand restricted to the versions its toolchain declares."""
+
+from registry_units import RegistryDemand, RegistryUnit
+from pub::incan_registry_contract.registry_offers import RegistryOffers
+from semver_req import compare_version_order, parse_version
+
+
+pub model RuntimeRegistryDemand:
+    """One demand and its permitted version/default pairs when it came through an installed supply."""
+
+    pub demand: RegistryDemand
+    pub versions: Option[Dict[str, bool]]
+
+    pub def selected_version(self, mode: str) -> Result[Option[str], str]:
+        """Choose the version from the offer before considering which producer artifacts are present."""
+        if mode == "":
+            return Ok(None)
+        match self.versions:
+            None => return Ok(None)
+            Some(versions) =>
+                candidates = sorted([version for version in versions.keys()])
+                mut selected = str(candidates[0])
+                for candidate in candidates[1:]:
+                    order = compare_version_order(parse_version(candidate)?, parse_version(selected)?)
+                    if (mode == "lowest" and order < 0) or (mode == "newest" and order > 0):
+                        selected = candidate
+                return Ok(Some(selected))
+
+    pub def qualifies(self, unit: Borrowed[RegistryUnit]) -> Result[bool, str]:
+        """Test the unit using the selected package's default definition and retain normal producer checks."""
+        match self.versions:
+            None => return unit.qualifies(self.demand.selection)
+            Some(versions) =>
+                if unit.loaf != self.demand.selection.loaf or unit.version not in versions:
+                    return Ok(false)
+                return Ok(self.demand.selection.features_covered_by(unit.features, versions[unit.version]))
+
+
+pub def restrict_demands(
+    demands: list[RegistryDemand], offers: Option[RegistryOffers],
+) -> Result[list[RuntimeRegistryDemand], str]:
+    """Resolve the declared supply once per root before searching compiled producer combinations."""
+    match offers:
+        None => return Ok([RuntimeRegistryDemand(demand=demand, versions=None) for demand in demands])
+        Some(supply) =>
+            return Ok([
+                RuntimeRegistryDemand(demand=demand, versions=Some(supply.permitted_versions(demand.selection)?))
+                for demand in demands
+            ])

@@ -192,23 +192,34 @@ pub(super) fn lower_static_initializer_body(
 }
 
 /// Lower a computed constant's initializer as a computed static's: a body with no parameters that returns the value,
-/// under the constant's own identity and declaration-span ids. A constant's initializer has no effects and nothing
-/// writes it, so running it once where the module initializes its storage observes what every read observes.
+/// under the constant's identity and declaration span. Frozen fields use retained data, so initialization only builds
+/// the surrounding model and its handles.
 pub(super) fn lower_constant_initializer_body(
     item: &ast::ConstDecl,
     decl_span: ast::Span,
     canonical: &CanonicalSymbolId,
     ty: &IncanType,
+    baked: Option<bir::Constant>,
     lowering_facts: &BodyIrLoweringFacts<'_, '_>,
 ) -> bir::Body {
     let mut builder = BodyBuilder::new(lowering_facts, ty.clone());
     builder.type_overrides.insert(item.value.span, ty.clone());
     let root_scope = builder.new_scope(None, hir_span(decl_span));
-    let source = [ast::Spanned::new(
-        ast::Statement::Return(Some(item.value.clone())),
-        item.value.span,
-    )];
-    let stmts = lower_declaration_statements(&mut builder, None, &source, root_scope, hir_span(decl_span));
+    let stmts = match baked {
+        Some(value) => vec![bir::Statement {
+            kind: bir::StatementKind::Return {
+                value: Some(bir::Operand::Constant(value)),
+            },
+            span: hir_span(item.value.span),
+        }],
+        None => {
+            let source = [ast::Spanned::new(
+                ast::Statement::Return(Some(item.value.clone())),
+                item.value.span,
+            )];
+            lower_declaration_statements(&mut builder, None, &source, root_scope, hir_span(decl_span))
+        }
+    };
     finish_static_initializer_body(builder, canonical, ty, root_scope, hir_span(decl_span), stmts)
 }
 
@@ -233,6 +244,7 @@ pub(super) fn finish_static_initializer_body(
         decl_id: direct_call_id.clone(),
         direct_call_id,
         canonical: Some(canonical.clone()),
+        implements: Vec::new(),
         name: canonical.declaration_name.clone(),
         span,
         return_type: ty.clone(),
@@ -340,6 +352,7 @@ pub(super) fn lower_function_body(
         decl_id,
         direct_call_id,
         canonical: binding.and_then(|binding| binding.identity.clone()),
+        implements: Vec::new(),
         name: function.name.clone(),
         span: hir_span(decl_span),
         return_type: owner_return_type,
@@ -431,6 +444,7 @@ pub(super) fn lower_method_body(
     let mut builder = BodyBuilder::new(lowering_facts, owner_return_type.clone());
     if let Some(owner) = binding.and_then(|binding| binding.identity.as_ref()) {
         builder.input_body = lowering_facts.type_info.checked_input_body(owner);
+        builder.retain_callable_method_transfer_subjects(method);
     }
     builder.type_parameters = type_parameters;
     builder.retain_newtype_implementation(owner_name);
@@ -476,6 +490,7 @@ pub(super) fn lower_method_body(
         decl_id,
         direct_call_id,
         canonical: binding.and_then(|binding| binding.identity.clone()),
+        implements: implemented_traits(binding, lowering_facts),
         name: method.name.clone(),
         span: hir_span(decl_span),
         return_type: owner_return_type,
@@ -554,6 +569,18 @@ fn shared_method_chain(lowering_facts: &BodyIrLoweringFacts<'_, '_>, decl_span: 
         .method_decorator_receiver_slots
         .get(&decl_span)
         .is_some_and(|slot| !slot.mutable)
+}
+
+/// The trait instantiations checking paired the method with; none for a method that implements no trait method.
+fn implemented_traits(
+    binding: Option<&FunctionBindingInfo>,
+    lowering_facts: &BodyIrLoweringFacts<'_, '_>,
+) -> Vec<bir::ImplementedTrait> {
+    binding
+        .and_then(|binding| binding.identity.as_ref())
+        .and_then(|identity| lowering_facts.type_info.declarations.implemented_traits.get(identity))
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// Whether a decorator rebinds `owner_name.method` in a shape the direct method lowering does not support.
@@ -898,6 +925,16 @@ pub(super) fn close_self_type(ty: IncanType, receiver_ty: &IncanType) -> IncanTy
             base,
             args: args.into_iter().map(|arg| close_self_type(arg, receiver_ty)).collect(),
         },
+        IncanType::Function { params, return_type } => IncanType::Function {
+            params: params
+                .into_iter()
+                .map(|parameter| incan_semantics_core::IncanCallableParam {
+                    ty: close_self_type(parameter.ty, receiver_ty),
+                    ..parameter
+                })
+                .collect(),
+            return_type: Box::new(close_self_type(*return_type, receiver_ty)),
+        },
         IncanType::Tuple(elements) => IncanType::Tuple(
             elements
                 .into_iter()
@@ -906,6 +943,15 @@ pub(super) fn close_self_type(ty: IncanType, receiver_ty: &IncanType) -> IncanTy
         ),
         IncanType::Ref(inner) => IncanType::Ref(Box::new(close_self_type(*inner, receiver_ty))),
         IncanType::RefMut(inner) => IncanType::RefMut(Box::new(close_self_type(*inner, receiver_ty))),
+        IncanType::TypeToken(inner) => IncanType::TypeToken(Box::new(close_self_type(*inner, receiver_ty))),
+        IncanType::NativeArray { element, length } => IncanType::NativeArray {
+            element: Box::new(close_self_type(*element, receiver_ty)),
+            length,
+        },
+        IncanType::NativePointer { mutable, pointee } => IncanType::NativePointer {
+            mutable,
+            pointee: Box::new(close_self_type(*pointee, receiver_ty)),
+        },
         other => other,
     }
 }

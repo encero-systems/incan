@@ -67,10 +67,10 @@ impl TypeChecker {
         Some(Spanned::new(node, annotation.span))
     }
 
-    /// RFC 164: a borrow mode nested where no contract applies is the native reference, as `&T` is there. Inside a
-    /// callable type or a Rust type's arguments that holds in every annotation role; below the top of a parameter or
-    /// local binding annotation it holds everywhere (`everywhere`). A top-level mode, a returned view and a stored
-    /// view keep their contract mode, so the root itself is never respelled here. `None` when nothing changes.
+    /// RFC 164: a borrow mode nested where no contract applies is the native reference, as `&T` is there. Rust
+    /// type arguments and ordinary nested callable types allow native references in every annotation role. A
+    /// supported callable input, top-level mode, returned view or stored view retains its input or view contract.
+    /// `None` when nothing changes.
     pub(super) fn native_nested_borrows(&self, annotation: &Spanned<Type>, everywhere: bool) -> Option<Spanned<Type>> {
         self.respell_nested_borrows(annotation, false, everywhere)
     }
@@ -118,7 +118,21 @@ impl TypeChecker {
             }
             Type::Tuple(items) => Type::Tuple(children(native || everywhere, items)?),
             Type::Function(parameters, result) => {
-                let respelled_parameters = children(true, parameters);
+                let respelled: Vec<_> = parameters
+                    .iter()
+                    .map(|parameter| {
+                        let callable_input = matches!(&parameter.node, Type::Generic(name, args)
+                            if args.len() == 1 && self.explicit_ownership_mode(name) == Some(OwnershipMode::Borrowed));
+                        self.respell_nested_borrows(parameter, !callable_input, everywhere)
+                    })
+                    .collect();
+                let respelled_parameters = respelled.iter().any(Option::is_some).then(|| {
+                    respelled
+                        .into_iter()
+                        .zip(parameters)
+                        .map(|(new, old)| new.unwrap_or_else(|| old.clone()))
+                        .collect()
+                });
                 let respelled_result = inner(true, result);
                 if respelled_parameters.is_none() && respelled_result.is_none() {
                     return None;
@@ -238,7 +252,7 @@ impl TypeChecker {
     /// Resolve an annotation whose outer ownership mode, when `defer` selects it, is checked by its declaration's
     /// contract instead of being refused here. With `carried`, the mode of one `Result` or `Option` payload, or of one
     /// tuple element, is deferred the same way, for a view carried in the result. Other nested modes are always
-    /// refused.
+    /// refused. In the checking pass, collection key requirements are validated at their written type spans.
     pub(super) fn resolve_type_checked_deferring(
         &mut self,
         ty: &Spanned<Type>,
@@ -307,21 +321,37 @@ impl TypeChecker {
                 .push(errors::rust_crate_root_used_as_type(name.as_str(), &info.path, ty.span));
             return ResolvedType::Unknown;
         }
+        let resolved = self.resolve_unexpanded_annotation(&ty.node);
+        if self.validate_source_type_names {
+            self.refuse_written_type_bounds(ty, &resolved);
+        }
+        let resolved = self.expand_type_aliases(resolved);
+        // Only the checking pass sees every declaration's derives; collection may resolve a name declared further on.
+        if self.validate_source_type_names {
+            self.refuse_unhashable_collection_keys(ty, Some(&resolved));
+        }
+        resolved
+    }
+
+    /// Resolve an annotation against the declaring checker's established bindings and module-member proofs.
+    ///
+    /// Checking prepares the proofs and validates the annotation before calling this resolver. An API projection
+    /// that has no retained composite type can use the same proofs without reopening source or checking again.
+    pub(crate) fn resolve_known_annotation(&self, annotation: &Type) -> ResolvedType {
+        self.expand_type_aliases(self.resolve_unexpanded_annotation(annotation))
+    }
+
+    /// Resolve annotation names and canonical carriers while each written alias still has its own argument list.
+    pub(super) fn resolve_unexpanded_annotation(&self, annotation: &Type) -> ResolvedType {
         let resolved = resolve_type_with_rust_arg_renderer(
-            &ty.node,
+            annotation,
             &self.symbols,
             &|arg| self.render_provider_aware_rust_arg(arg),
             &|arg| self.qualify_native_source_argument(arg),
             &|segments| self.qualified_type_annotation_resolved_type(segments),
         );
         let resolved = self.normalize_union_member_identity(resolved);
-        let resolved = self.retain_qualified_annotation_nominals(&ty.node, resolved);
-        let resolved = self.expand_type_aliases(resolved);
-        // Only the checking pass sees every declaration's derives; collection may resolve a name declared further on.
-        if self.validate_source_type_names {
-            self.refuse_unhashable_collection_keys(ty, &resolved);
-        }
-        resolved
+        self.retain_qualified_annotation_nominals(annotation, resolved)
     }
 
     /// Defer the first supported result mode at any aggregate depth while refusing every other ownership wrapper.
@@ -346,12 +376,7 @@ impl TypeChecker {
                     self.refuse_result_ownership_except(argument, defer, deferred);
                 }
             }
-            Type::Function(parameters, result) => {
-                for parameter in parameters {
-                    self.refuse_result_ownership_except(parameter, defer, deferred);
-                }
-                self.refuse_result_ownership_except(result, defer, deferred);
-            }
+            Type::Function(..) => self.refuse_unimplemented_ownership_annotation(annotation),
             Type::Ref(inner) | Type::RefMut(inner) | Type::MutParam(inner) => {
                 self.refuse_result_ownership_except(inner, defer, deferred);
             }
@@ -372,9 +397,8 @@ impl TypeChecker {
     /// Retain the canonical nominal selected at each module-qualified annotation node.
     ///
     /// The shared resolver intentionally returns the type a direct import would bind, but a module-only import has no
-    /// lexical type binding that can recover that declaration later. Preserve the checker-proven carrier at the exact
-    /// dotted node, including nested generic arguments, so two providers declaring the same leaf name remain distinct
-    /// and compatibility never guesses from the written path.
+    /// lexical type binding that can recover that declaration later. Preserve the checker-proven declaration key at
+    /// each dotted node, including nested generic arguments, so same-spelled types stay distinct.
     fn retain_qualified_annotation_nominals(&self, written: &Type, resolved: ResolvedType) -> ResolvedType {
         match (written, resolved) {
             (Type::Dotted(segments), resolved) => self.retain_qualified_nominal(segments, resolved),
@@ -427,11 +451,22 @@ impl TypeChecker {
         }
     }
 
-    /// Replace a dotted nominal's direct-import spelling with its checker-proven canonical carrier.
+    /// Keep a Loaf's proven binding so exports retain its exact artifact and declaration. Source module declarations
+    /// use their canonical carrier, which also distinguishes local declarations that share a name.
     fn retain_qualified_nominal(&self, segments: &[String], resolved: ResolvedType) -> ResolvedType {
         let Some(reference) = self.type_info.qualified_type_reference(&segments.join(".")) else {
             return resolved;
         };
+        if let ResolvedType::Named(binding) | ResolvedType::Generic(binding, _) = &resolved
+            && self
+                .public_library_type_identities
+                .get(binding)
+                .is_some_and(|identity| {
+                    identity.canonical.as_ref() == Some(&reference.identity) && identity.selected_provider.is_some()
+                })
+        {
+            return resolved;
+        }
         let Some(carrier) = incan_semantics_core::body_ir::nominal_carrier_key(&reference.identity) else {
             return resolved;
         };

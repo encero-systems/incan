@@ -1,0 +1,16 @@
+# behavior: Generic newtype construction propagates the hook's validation error (#3875)
+# expect-exit: 101
+# expect-stderr-contains:
+#   at least one item is required
+
+type NonEmpty[T] = newtype list[T]:
+    def from_underlying(values: list[T]) -> Result[Self, ValidationError]:
+        if len(values) == 0:
+            return Err(ValidationError("at least one item is required"))
+        return Ok(NonEmpty[T](values))
+
+
+def main() -> None:
+    accepted = NonEmpty[int]([7])
+    assert accepted.0[0] == 7
+    _refused = NonEmpty[int]([])

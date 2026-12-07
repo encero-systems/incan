@@ -1,0 +1,31 @@
+# behavior: Only the fixed-offset directive accepts a colon modifier in civil datetime text (#3610)
+# expect-stdout:
+#   unknown format directive %:d
+#   unknown format directive %:H
+#   unknown format directive %:F
+#   +0530 +05:30
+#   +05:30
+#   +05:30
+
+from std.datetime import Date, DateTimeError, DateTimeOffset, Time
+
+
+def main() -> Result[None, DateTimeError]:
+    """Reject colon modifiers on date and time directives and retain fixed offset text."""
+    date = Date.from_fields(2026, 11, 30)?
+    match date.strftime("%:d"):
+        Ok(text) => println(text)
+        Err(error) => println(error.message())
+    match Time.strptime("10", "%:H"):
+        Ok(time) => println(time.isoformat())
+        Err(error) => println(error.message())
+    match Date.strptime("2026-11-30", "%:F"):
+        Ok(parsed) => println(parsed.isoformat())
+        Err(error) => println(error.message())
+    offset = DateTimeOffset.fromisoformat("2026-11-30T12:00:00+05:30")?
+    println(offset.strftime("%z %:z")?)
+    compact = DateTimeOffset.strptime("2026-11-30 +0530", "%F %:z")?
+    separated = DateTimeOffset.strptime("2026-11-30 +05:30", "%F %:z")?
+    println(compact.strftime("%:z")?)
+    println(separated.strftime("%:z")?)
+    return Ok(None)

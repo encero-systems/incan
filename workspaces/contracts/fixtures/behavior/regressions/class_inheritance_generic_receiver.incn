@@ -1,0 +1,26 @@
+# behavior: A generic child stores its inherited fields once and uses the parent's receiver-dependent methods and local self aliases (#4021)
+# expect-stdout:
+#   17
+#   tag
+
+class Parent:
+    pub value: int
+
+    pub def hook(self) -> int:
+        return self.value
+
+    pub def read(self) -> int:
+        same = self
+        return same.hook()
+
+class Child[T] extends Parent:
+    pub tag: T
+
+    pub def hook(self) -> int:
+        return self.value + 10
+
+
+def main() -> None:
+    child = Child(value=7, tag="tag")
+    println(child.read())
+    println(child.tag)

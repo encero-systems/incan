@@ -518,7 +518,11 @@ impl ReservedNameWalk {
                 self.expr(start);
                 self.expr(end);
             }
-            Expr::Unary(_, inner) | Expr::Try(inner) | Expr::Paren(inner) | Expr::Field(inner, _) => self.expr(inner),
+            Expr::Unary(_, inner)
+            | Expr::Try(inner)
+            | Expr::Paren(inner)
+            | Expr::Field(inner, _)
+            | Expr::BracketCallee(inner) => self.expr(inner),
             Expr::Yield(inner) => {
                 if let Some(inner) = inner {
                     self.expr(inner);
@@ -679,7 +683,7 @@ mod tests {
         let program = crate::parser::parse(&tokens).map_err(|errors| std::io::Error::other(format!("{errors:?}")))?;
         let mut checker = TypeChecker::new();
         checker
-            .check_program(&program)
+            .check_test_program(&program)
             .map_err(|errors| format!("{errors:?}"))?;
         Ok(checker)
     }

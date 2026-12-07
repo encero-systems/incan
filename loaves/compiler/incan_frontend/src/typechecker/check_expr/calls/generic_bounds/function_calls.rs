@@ -5,6 +5,7 @@ use super::{
     OpenTypeParamCall, ResolvedType, Span, Spanned, Type, TypeChecker, errors, first_open_type_param,
     substitute_resolved_type, type_param_subst_map_call_site,
 };
+use crate::typechecker::ResolvedMethodDispatch;
 
 impl TypeChecker {
     /// Check one method call after overload/trait resolution proved the selected declaration.
@@ -21,6 +22,7 @@ impl TypeChecker {
         arg_types: &[ResolvedType],
         call_site_span: Span,
         receiver_ty: &ResolvedType,
+        source_trait: Option<&str>,
         expected_return_ty: Option<&ResolvedType>,
     ) -> ResolvedType {
         let identity = method_info.identity.clone();
@@ -28,10 +30,14 @@ impl TypeChecker {
         let declared_params = method_info.params.clone();
         let returns_receiver = method_info.receiver.is_some() && method_info.return_type == ResolvedType::SelfType;
         if let Some(identity) = identity.clone() {
-            self.type_info.record_resolved_identity(call_site_span, identity);
+            self.record_selected_method_identity(&method_info, receiver_ty, source_trait, call_site_span, identity);
         }
         let first_error = self.errors.len();
         self.refuse_inaccessible_method(method, &method_info, receiver_ty, call_site_span);
+        let declaring_receiver = match (&identity, receiver) {
+            (Some(member), None) => self.inherited_associated_receiver(receiver_ty, member),
+            _ => None,
+        };
         let result = self.check_generic_method_call(
             method,
             method_info,
@@ -39,7 +45,7 @@ impl TypeChecker {
             args,
             arg_types,
             call_site_span,
-            receiver_ty,
+            declaring_receiver.as_ref().unwrap_or(receiver_ty),
             expected_return_ty,
         );
         let site = call_site_span;
@@ -60,6 +66,38 @@ impl TypeChecker {
             self.attach_related_declaration_to_new_errors(first_error, &identity);
         }
         result
+    }
+
+    /// Record the checked method under its source declaration. A trait dispatch can select a supertrait of the
+    /// receiver, so references to the same method must share the declaring trait's identity.
+    fn record_selected_method_identity(
+        &mut self,
+        method: &MethodInfo,
+        receiver: &ResolvedType,
+        source_trait: Option<&str>,
+        span: Span,
+        identity: CanonicalSymbolId,
+    ) {
+        let mut receiver = receiver;
+        while let ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) = receiver {
+            receiver = inner;
+        }
+        let declaring_trait = source_trait.or_else(|| {
+            if method.owner.is_some() {
+                return None;
+            }
+            let ResolvedMethodDispatch::Trait { trait_name, .. } = &self.type_info.resolved_method_call(span)?.dispatch;
+            Some(trait_name.as_str())
+        });
+        let owner = declaring_trait.or(match receiver {
+            ResolvedType::Named(owner) | ResolvedType::Generic(owner, _) => Some(owner.as_str()),
+            _ => None,
+        });
+        if let Some(owner) = owner.map(str::to_owned) {
+            self.record_nominal_member_identity(&owner, span, identity);
+        } else {
+            self.type_info.record_resolved_identity(span, identity);
+        }
     }
 
     /// Attach one already-resolved declaration to errors produced while validating its call surface.
@@ -329,8 +367,11 @@ impl TypeChecker {
             self.type_info
                 .record_call_site_callable_params(call_span, &resolved_params);
         }
+        let project_source = callee_identity
+            .as_ref()
+            .is_some_and(|identity| self.callable_source_is_in_current_project(identity));
         self.emit_explicit_bound_errors(
-            func_name,
+            (func_name, project_source),
             &info.type_param_bounds,
             &info.type_param_bound_details,
             &instantiation,

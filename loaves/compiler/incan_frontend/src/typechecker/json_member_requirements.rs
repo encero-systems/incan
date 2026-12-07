@@ -31,26 +31,6 @@ enum JsonFormGap {
     Builtin(String),
 }
 
-/// Return the spelling of a builtin type with no JSON form, `decimal` or a frozen type (#1561), or `None` for any other
-/// type.
-///
-/// Neither the decimal runtime type nor the frozen types implement the JSON protocols, so a declaration that holds one
-/// and provides `Serialize` or `Deserialize` cannot build. Their contents are not searched: the type itself has no
-/// form.
-pub(in crate::typechecker) fn builtin_type_without_json_form(ty: &ResolvedType) -> Option<String> {
-    match ty {
-        ResolvedType::FrozenStr
-        | ResolvedType::FrozenBytes
-        | ResolvedType::FrozenList(_)
-        | ResolvedType::FrozenSet(_)
-        | ResolvedType::FrozenDict(_, _) => Some(ty.to_string()),
-        ResolvedType::Generic(name, _) if numerics::decimal_constructor_from_str(name).is_some() => {
-            Some(ty.to_string())
-        }
-        _ => None,
-    }
-}
-
 /// The source name of a `std.serde.json` protocol trait, for diagnostics.
 fn protocol_name(protocol: StdlibJsonTraitId) -> &'static str {
     match protocol {
@@ -60,6 +40,21 @@ fn protocol_name(protocol: StdlibJsonTraitId) -> &'static str {
 }
 
 impl TypeChecker {
+    /// Name the decimal or frozen type that directly lacks a JSON form, preserving any nested declaration names.
+    pub(super) fn builtin_type_without_json_form(&self, ty: &ResolvedType) -> Option<String> {
+        match ty {
+            ResolvedType::FrozenStr
+            | ResolvedType::FrozenBytes
+            | ResolvedType::FrozenList(_)
+            | ResolvedType::FrozenSet(_)
+            | ResolvedType::FrozenDict(_, _) => Some(self.diagnostic_type(ty)),
+            ResolvedType::Generic(name, _) if numerics::decimal_constructor_from_str(name).is_some() => {
+                Some(self.diagnostic_type(ty))
+            }
+            _ => None,
+        }
+    }
+
     /// Return whether one trait spelling names the `std.serde.json` `protocol` trait.
     ///
     /// The spelling is resolved to its declaring module and source name as a bound is
@@ -130,18 +125,19 @@ impl TypeChecker {
     /// Return the first type inside a member type of a declaration that provides `protocol` which certainly has no JSON
     /// form for it, or `None` when every part has, or may have, one.
     ///
-    /// `decimal` and the frozen types have none ([`builtin_type_without_json_form`]). Collections, `Option`, `Result`
-    /// and tuples carry their elements, and a generic nominal needs its type arguments to provide the trait too. A
-    /// `model` or `class` is decided by [`Self::nominal_certainly_lacks_json_form`]. An `enum` or newtype that does
-    /// not provide the trait itself is searched through its payloads or underlying value, which it serializes; one
-    /// that provides it is checked at its own declaration. `visiting` stops a type that contains itself.
+    /// `decimal` and the frozen types have none ([`Self::builtin_type_without_json_form`]). Collections, `Option`,
+    /// `Result` and tuples carry their elements, and a generic nominal needs its type arguments to provide the
+    /// trait too. A `model` or `class` is decided by [`Self::nominal_certainly_lacks_json_form`]. An `enum` or
+    /// newtype that does not provide the trait itself is searched through its payloads or underlying value, which
+    /// it serializes; one that provides it is checked at its own declaration. `visiting` stops a type that contains
+    /// itself.
     fn member_type_without_json_form(
         &self,
         ty: &ResolvedType,
         protocol: StdlibJsonTraitId,
         visiting: &mut Vec<String>,
     ) -> Option<JsonFormGap> {
-        if let Some(builtin) = builtin_type_without_json_form(ty) {
+        if let Some(builtin) = self.builtin_type_without_json_form(ty) {
             return Some(JsonFormGap::Builtin(builtin));
         }
         match ty {
@@ -220,8 +216,8 @@ impl TypeChecker {
                         owner_kind,
                         owner_name,
                         *member,
-                        &member_ty.to_string(),
-                        &holder,
+                        &self.diagnostic_type(member_ty),
+                        self.diagnostic_nominal_name(&holder),
                         protocol_name(protocol),
                         *span,
                     ),
@@ -229,7 +225,7 @@ impl TypeChecker {
                         owner_kind,
                         owner_name,
                         *member,
-                        &member_ty.to_string(),
+                        &self.diagnostic_type(member_ty),
                         &holder,
                         protocol_name(protocol),
                         *span,

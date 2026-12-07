@@ -1,0 +1,12 @@
+# behavior: Rust borrowed text converted to a string keeps its inferred text operations (#2250)
+# expect-stdout:
+#   éx
+
+from rust::defect_probe import item
+
+def main() -> None:
+    record = item()
+    name = record.name().to_string()
+    prefix = "node-"
+    if name.startswith(prefix):
+        println(name[len(prefix):])

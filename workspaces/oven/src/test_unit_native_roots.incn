@@ -60,6 +60,9 @@ def verify_relocated_incan_closure() -> Result[None, str]:
     app += "def main() -> None:\n    println(value() + bridged())\n"
     for checkout in ["one", "two"]:
         project = root.joinpath(checkout)
+        make_directory(project)?
+        # The three Loaves are members of one workspace, so the provider's edit reaches its consumers.
+        write(project.joinpath("loaf.toml"), "[workspace]\nmembers = [\"provider\", \"bridge\", \"app\"]\n")?
         write_loaf(project, "provider", "", provider)?
         write_loaf(project, "bridge", "provider={path='../provider'}\n", bridge)?
         write_loaf(project, "app", "provider={path='../provider'}\nbridge={path='../bridge'}\n", app)?

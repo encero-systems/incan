@@ -1,0 +1,148 @@
+"""Retire release-owned Oven residents through the selected home's ordinary owner command."""
+
+from rust::std::thread import sleep
+from rust::std::time import Duration
+from std.environ import get_or
+from std.fs import Path
+from pub::incan_platform.resident_processes import ENGINE_ROLE, SETTLEMENT_ROLE, ResidentProcess, engine_store
+from pub::incan_platform.resident_processes import process_rows, snapshot_worker_bakery, stop, worker_home
+from pub::incan_platform.toolchain_location import TOOLCHAINS
+from check_support import io_result
+
+# With their listening sockets withdrawn, compiler workers have ten seconds to exit.
+const POLL_LIMIT: int = 100
+
+
+pub model ReleaseResidents:
+    """The launcher, home, and work Bakery used by a release phase."""
+
+    pub oven: Path
+    pub home: Path
+    pub bakery: str = ""
+    # The installed verifier can launch the same private executable in several additional bakeries.
+    pub private_oven: bool = false
+    # A release's contract cases can select their own Bakery under the census scratch tree.
+    pub scratch: Option[Path] = None
+
+    @staticmethod
+    pub def build(oven: Path, home: Path) -> ReleaseResidents:
+        """Use the same Bakery override the release's build children inherit."""
+        return ReleaseResidents(oven=oven, home=home, bakery=get_or("INCAN_BAKERY", ""))
+
+    pub def finish[T](self, outcome: Result[T, str]) -> Result[T, str]:
+        """Retire the phase's residents even on refusal and preserve both failures if retirement also fails."""
+        match self.retire():
+            Ok(_) => return outcome
+            Err(message) =>
+                match outcome:
+                    Ok(_) => return Err(message)
+                    Err(reason) => return Err(reason + "\n" + message)
+
+    pub def retire(self) -> Result[None, str]:
+        """
+        1. Find the phase's Bakeries and ask Oven to stop their engines and withdraw the home's compiler sockets.
+        2. Wait for the process census to clear, refusing with the home and each remaining process if it does not.
+        """
+        # 1. A private installation also owns the stores its executable served in nested verification.
+        scope = ResidentScope.locate(self).map_err((error) => f"cannot locate residents of {self.home.0}: {error}")?
+        mut failures: list[str] = []
+        for bakery in scope.bakeries:
+            if bakery in scope.stores and not Path(bakery).is_dir():
+                failures.append(f"live residents name missing Bakery {bakery}")
+                continue
+            if let Err(message) = stop(self.oven, scope.home, bakery):
+                failures.append(message)
+
+        # 2. The command waits for engines. The compiler sockets are asynchronous and need a bounded wait here.
+        left = scope.wait().map_err((error) => f"cannot verify residents of {self.home.0}: {error}")?
+        for process in left:
+            failures.append(f"PID {process.pid} {process.command}")
+        if len(failures) != 0:
+            return Err(f"cannot retire residents of {self.home.0}: {"; ".join(failures)}")
+        return Ok(None)
+
+
+model ResidentScope:
+    """The home and canonical paths that identify its residents in a process census."""
+
+    home: Path
+    bakeries: list[str]
+    stores: list[str]
+    ovens: list[str]
+
+    @staticmethod
+    def locate(residents: ReleaseResidents) -> Result[ResidentScope, str]:
+        """Resolve the Bakery selection and collect any nested stores of the private installed executable."""
+        home = io_result(residents.home.resolve())?
+        oven = residents.oven
+        mut ovens: list[str] = []
+        mut bakeries = [residents.bakery]
+        if residents.private_oven or (residents.bakery == "" and home.joinpath("config.toml").is_file()):
+            ovens = [oven.0, io_result(oven.resolve())?.0]
+        mut stores: list[str] = []
+        path = match residents.bakery:
+            "" => home.joinpath("bakery")
+            named => Path(named)
+        if path.exists():
+            stores.append(io_result(path.resolve())?.0)
+        for bakery in nested_stores(residents, home)?:
+            if bakery not in stores:
+                stores.append(bakery)
+                bakeries.append(bakery)
+        return Ok(ResidentScope(home=home, bakeries=bakeries, stores=stores, ovens=ovens))
+
+    def wait(self) -> Result[list[ResidentProcess], str]:
+        """Observe exit without signaling any process."""
+        for _attempt in range(POLL_LIMIT):
+            live = self.live()?
+            if len(live) == 0:
+                return Ok(live)
+            sleep(Duration.from_millis(100))
+        return self.live()
+
+    def live(self) -> Result[list[ResidentProcess], str]:
+        """Find the Bakery's engines and settlements and the home's compiler workers."""
+        return Ok([process for process in process_rows()? if self.owns(process.command)])
+
+    def owns(self, command: str) -> bool:
+        """Identify compilers by their owner directory even when their executable came from another home."""
+        if let Some(home) = worker_home(command):
+            return home == self.home.0
+        if let Some(store) = engine_store(command):
+            return store in self.stores or private_store(command, self.ovens) is not None
+        if let Some(store) = snapshot_worker_bakery(command):
+            if store in self.stores:
+                return true
+        return command.startswith(self.home.joinpath(TOOLCHAINS).0 + "/")
+
+
+def private_store(command: str, ovens: list[str]) -> Option[str]:
+    """Read the Bakery only from an engine or settlement of this exact private executable."""
+    for oven in ovens:
+        if command.startswith(oven + ENGINE_ROLE) or command.startswith(oven + SETTLEMENT_ROLE):
+            return engine_store(command)
+    return None
+
+
+def nested_stores(residents: ReleaseResidents, home: Path) -> Result[list[str], str]:
+    """Find stores used by the private verifier or the seed launcher within this release's census scratch."""
+    mut scratch = ""
+    if let Some(path) = residents.scratch:
+        if path.is_dir():
+            scratch = io_result(path.resolve())?.0 + "/"
+    if not residents.private_oven and scratch == "":
+        return Ok([])
+    oven = residents.oven
+    ovens = [oven.0, io_result(oven.resolve())?.0]
+    toolchains = home.joinpath(TOOLCHAINS).0 + "/"
+    mut stores: list[str] = []
+    for process in process_rows()?:
+        if let Some(bakery) = private_store(process.command, ovens):
+            if residents.private_oven or bakery.startswith(scratch):
+                stores.append(bakery)
+        if let Some(bakery) = snapshot_worker_bakery(process.command):
+            installed = residents.private_oven and process.command.startswith(toolchains)
+            census = scratch != "" and bakery.startswith(scratch)
+            if installed or census:
+                stores.append(bakery)
+    return Ok(stores)

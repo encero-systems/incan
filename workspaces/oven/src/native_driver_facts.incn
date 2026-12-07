@@ -8,7 +8,7 @@ from bakery import fact_member, find_executable_payload
 from bakery_records import Fact, layout_fact_text
 from files import json_text, parse_json
 from home_paths import select_bakery
-from observation import FileMetadata, file_metadata
+from observation import FileMetadata, file_metadata, matches_recorded_digest
 from payload_types import PayloadAdmission
 from rust_bakery import rust_unit_name
 from unit_publication import verified_payload
@@ -76,7 +76,11 @@ def selected_view(path: Path) -> Result[tuple[PayloadAdmission, FileMetadata], s
     info = match file_metadata(path)?:
         Some(found) => found
         None => return Err(f"native binary view is missing: {path.0}")
-    if admission.refusal != "" or not info.is_file() or info.stamp() != admission.observation:
+    if (
+        admission.refusal != ""
+        or not info.is_file()
+        or not matches_recorded_digest(path, admission.observation, info.stamp(), admission.payload)?
+    ):
         return Err(f"native binary view no longer has its published generation: {path.0}")
     return Ok((admission, info))
 

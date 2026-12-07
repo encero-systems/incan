@@ -1,0 +1,7 @@
+# behavior: Checking refuses a path Loaf method that passes an inherited receiver as its declaring class (#4024)
+# expect-diagnostic: INCAN-T0001
+
+from pub::parents import Parent
+
+class Child extends Parent:
+    pub tag: int

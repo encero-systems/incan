@@ -1,0 +1,19 @@
+# behavior: a generic newtype can infer Never as the type it wraps (#3987)
+# expect-stdout:
+#   first
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+type Record[T] = newtype T
+
+def build[T](witness: () -> T) -> Record[T]:
+    """Call the witness to produce the specialized payload."""
+    return Record[T](witness())
+
+def main() -> None:
+    """Specialize the newtype and exit while evaluating its payload."""
+    println("first")
+    _item = build(() => exit(3))
+    println("after")

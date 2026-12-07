@@ -5,6 +5,7 @@ from store_selection_records import read_binding
 from std.encoding.hex import hexlify
 from std.fs import Path
 from bakery_records import Fact, claim_file, decode_unit_variants, record_key, staging_root, store_failure
+from bakery_views import layout_identity
 from files import make_directory, read
 from observation import trace
 from publication import publish
@@ -106,11 +107,12 @@ pub def leased_units(store: Path) -> Result[list[str], str]:
     return Ok(leased)
 
 
-pub def collect(store: Path, keep_days: int) -> Result[Collected, str]:
+pub def collect(store: Path, keep_days: int, installed: list[Path] = []) -> Result[Collected, str]:
     """
     Reclaim unreachable immutable storage and abandoned unit staging without invalidating readers or producers.
 
-    1. Expire the unit records that only superseded or orphaned registrations used.
+    1. Expire the unit records that only superseded or orphaned registrations used; the `installed` libraries are a
+       root of their own.
     2. Reclaim the layouts and payloads that no current record or live lease names.
     3. Clear abandoned staging, and count the unit records that remain.
 
@@ -119,7 +121,7 @@ pub def collect(store: Path, keep_days: int) -> Result[Collected, str]:
     remains accepted for CLI compatibility and does not expire a registration.
     """
     # 1. Expiry only removes records from the current snapshot; step 2 then finds their payloads unreachable.
-    expired = expire_unregistered(store)?
+    expired = expire_unregistered(store, installed)?
     trace(
         f"bakery {store.0}: registration collection (keep-days {keep_days} unused), expired {expired.records}/{expired.roots}",
     )
@@ -161,19 +163,21 @@ model Registrations:
     leased: list[str] = []
 
 
-def expire_unregistered(store: Path) -> Result[Expired, str]:
+def expire_unregistered(store: Path, installed: list[Path] = []) -> Result[Expired, str]:
     """
     Expire the unit records that only superseded or orphaned registrations used.
 
     1. Read every project's registrations and the running programs' leases; a project whose directory is gone is
-       orphaned, and its registrations retire.
+       orphaned, and its registrations retire. The units whose libraries the installation links are live, whichever
+       project registered them.
     2. A candidate that a live registration or a lease reaches, directly or through the records it reaches, stays. A
        record no registration ever named, such as one the installed toolchain supplied, is never a candidate.
     3. Remove the expired records, and the name entries that select them, in one transaction; then the orphaned
        projects' registrations. The superseded log keeps only the candidates a lease alone kept, for a later collection.
     """
     # 1. Registrations and leases are read before the snapshot, so a result registered meanwhile can only keep more.
-    registrations = read_registrations(store)?
+    mut registrations = read_registrations(store)?
+    registrations.live += installed_units(store, installed)?
     # 2. Reachability is read from one snapshot, so a record and what it reaches are judged together.
     current = snapshot(store).map_err(store_failure)?
     reaches = unit_reaches(current)?
@@ -219,6 +223,28 @@ def unique_lines(lines: list[str]) -> list[str]:
         if line not in kept:
             kept.append(line)
     return kept
+
+
+def installed_units(store: Path, installed: list[Path]) -> Result[list[str], str]:
+    """
+    The units whose library layouts in `store` hold an installed library: the installation is their root, even after
+    the checkout a relink built them from is gone.
+    """
+    libraries = store.joinpath("libraries").0
+    mut layouts: list[str] = []
+    for library in installed:
+        if library.parent().parent().0 == libraries:
+            layouts.append(library.parent().name())
+    if len(layouts) == 0:
+        return Ok([])
+    facts = unit_facts(store)?
+    mut units: list[str] = []
+    for identity in facts.keys():
+        for fact in facts[identity]:
+            if layout_identity(fact, false)? in layouts:
+                units.append(identity)
+                break
+    return Ok(units)
 
 
 def expiring(registrations: Registrations, reaches: dict[str, list[str]]) -> dict[str, bool]:

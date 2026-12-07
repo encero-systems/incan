@@ -33,6 +33,8 @@ pub struct CensusInputs<'a> {
     pub kind: &'a str,
     pub package_versions: &'a BTreeMap<String, String>,
     pub overflow_checks: bool,
+    /// Reuse the same producer coordinates and coverage reasons as the compile request.
+    pub dependency_diagnostics: &'a Arc<incan_semantics_core::executable_representation::ExecutableDiagnosticFacts>,
 }
 
 /// Collect every body's first refusal rather than only the program's first, for the direct-route census.
@@ -111,6 +113,7 @@ fn body_refusals(modules: &[BodyIrModule], inputs: &CensusInputs<'_>) -> Result<
         false,
         &mut inventories,
     )?;
+    program.dependency_diagnostics = Arc::clone(inputs.dependency_diagnostics);
     let mut refusals = Vec::new();
     let selected = ordinary_refusals(
         &context,

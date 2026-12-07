@@ -1,0 +1,7 @@
+# behavior: A model refuses an unknown trait in a type parameter bound even without a method body (#3866)
+# expect-diagnostic: INCAN-T0001
+
+import std.derives.comparison as comparison
+
+pub model Holder[T with comparison.DefinitelyMissing]:
+    pub value: T

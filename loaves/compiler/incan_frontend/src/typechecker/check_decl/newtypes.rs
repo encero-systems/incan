@@ -11,7 +11,6 @@ impl TypeChecker {
     /// checked construction hooks, and member bodies.
     pub(super) fn check_newtype(&mut self, nt: &NewtypeDecl, program: Option<&Program>) {
         self.symbols.enter_scope(ScopeKind::Block);
-        self.refuse_unbounded_newtype_members(nt);
 
         for param in &nt.type_params {
             self.symbols.define_with_target_kind(
@@ -24,7 +23,8 @@ impl TypeChecker {
                 SemanticSourceTargetKind::GenericBinder,
             );
         }
-        self.validate_type_param_bound_type_names(&nt.type_params);
+        self.check_declaration_type_param_bounds(&nt.type_params);
+        self.enter_owner_bound_scope(&nt.type_params);
         self.refuse_unsupported_callable_markers(
             &nt.type_params,
             CallableMarkerOwner::Nominal {
@@ -103,12 +103,12 @@ impl TypeChecker {
         self.check_method_partials(&nt.name, &nt.method_partials);
 
         if let Some(TypeInfo::Newtype(info)) = self.lookup_type_info(&nt.name).cloned() {
-            let method_spans = Self::method_decl_spans_by_name(&nt.methods);
             self.validate_multi_instantiation_trait_surface(
                 &nt.name,
                 &resolved_trait_adoptions,
                 &info.method_overloads,
-                &method_spans,
+                &[],
+                &nt.methods,
             );
         }
         if !nt.is_rusttype {
@@ -122,6 +122,7 @@ impl TypeChecker {
             );
         }
 
+        self.current_type_param_bound_details.pop();
         self.symbols.exit_scope();
     }
 
@@ -298,6 +299,7 @@ impl TypeChecker {
                         &boundary_ty,
                         &rusttype_ty,
                         adapter_sig.receiver.is_some(),
+                        adapter_sig.identity,
                     );
                 }
             }
@@ -409,8 +411,9 @@ impl TypeChecker {
             self.errors.push(errors::invalid_newtype_validation_hook(
                 &nt.name,
                 &format!(
-                    "parameter type must be the newtype underlying type '{underlying}', found '{}'",
-                    param.ty
+                    "parameter type must be the newtype underlying type '{}', found '{}'",
+                    self.diagnostic_type(underlying),
+                    self.diagnostic_type(&param.ty)
                 ),
                 method_span,
             ));
@@ -434,7 +437,8 @@ impl TypeChecker {
                 &nt.name,
                 &format!(
                     "return type must be Result[{}, ValidationError], found '{}'",
-                    nt.name, method_info.return_type
+                    nt.name,
+                    self.diagnostic_type(&method_info.return_type)
                 ),
                 method_span,
             ));

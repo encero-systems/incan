@@ -2,13 +2,10 @@
 
 use super::{
     BuiltinCollectionHelperId, CallArg, CallableParam, CollectionTypeId, CompileError, EnumVariantInstantiation, Expr,
-    HashMap, IdentKind, MemberBindingSurface, MethodArgumentContext, MethodCallSite, PublicModuleConstructorContext,
-    ResolvedType, ResultMethodId, RustItemInfo, RustItemKind, RustPathMethodCall, SymbolKind, TypeChecker, TypeInfo,
-    ValueEnumGeneratedCall, bytes_methods, canonical_public_library_type_name, collection_helpers, collection_type_id,
-    errors, list_methods, magic_methods, result_methods, string_methods,
+    HashMap, IdentKind, MemberBindingSurface, MethodArgumentContext, MethodCallSite, ResolvedType, ResultMethodId,
+    RustItemKind, RustPathMethodCall, SymbolKind, TypeChecker, TypeInfo, ValueEnumGeneratedCall, bytes_methods,
+    collection_helpers, collection_type_id, errors, list_methods, magic_methods, result_methods, string_methods,
 };
-use crate::typechecker::ResolvedNamespaceMemberKind;
-use incan_lang::interop::{compiler_owned_function_signature, metadata_free_function_signature};
 
 impl TypeChecker {
     /// Check compiler-known receiver forms before the general receiver and argument passes.
@@ -308,7 +305,7 @@ impl TypeChecker {
                 .method_info_for_owner(name, call.method)
                 .and_then(|info| info.identity.clone())
             {
-                self.type_info.record_resolved_identity(call.span, identity);
+                self.record_nominal_member_identity(name, call.span, identity);
             }
             self.check_call_args(call.args);
             if !self.checking_registry_entry_static_initializer {
@@ -347,171 +344,6 @@ impl TypeChecker {
             return Some(ResolvedType::Named("RegistrySubject".to_string()));
         }
         None
-    }
-
-    /// Select an imported module's concrete member, retaining canonical identity and partial projection before checking
-    /// it.
-    pub(super) fn check_module_method_call(&mut self, call: &MethodCallSite<'_>) -> Option<ResolvedType> {
-        let (module_name, module_path) = self.imported_module_for_expr(call.base)?;
-        self.record_module_namespace_reference(call.base.span, &module_path);
-        if let Some((head, head_span)) = Self::dotted_namespace_head(call.base) {
-            let _ = self.check_ident(head, head_span);
-        }
-        let resolved = match self.resolve_module_namespace_member(&module_path, call.method) {
-            Ok(resolved) => resolved,
-            Err(failure) => {
-                self.report_namespace_resolution_failure(failure, call.span);
-                return Some(ResolvedType::Unknown);
-            }
-        };
-        let identity = resolved.canonical.clone();
-        let surface_rust_item = resolved.surface_rust_item.clone();
-        let kind = match resolved.kind {
-            ResolvedNamespaceMemberKind::Symbol(kind) => kind,
-            ResolvedNamespaceMemberKind::SurfaceType(surface) => {
-                return Some(self.check_module_surface_constructor(
-                    surface,
-                    identity,
-                    surface_rust_item,
-                    call.type_args,
-                    call.args,
-                    call.span,
-                    call.span,
-                ));
-            }
-            ResolvedNamespaceMemberKind::Method(_) => return Some(ResolvedType::Unknown),
-        };
-        let callable = format!("{module_name}.{}", call.method);
-        if let Some(library) = resolved.public_library.as_deref()
-            && let Some((_, rest)) = self.loaf_module(&module_path)
-            && let Some(projection) =
-                self.lookup_pub_library_module_partial_projection(library, &rest, call.method, &callable)
-        {
-            self.type_info.record_partial_projection(projection);
-        }
-        if let Some(identity) = resolved.canonical {
-            self.type_info.record_resolved_identity(call.span, identity);
-        }
-        Some(self.check_module_method_target(
-            call,
-            &callable,
-            kind,
-            resolved.source_module_path.unwrap_or_default(),
-            resolved.source_name,
-            resolved.public_library,
-        ))
-    }
-
-    /// Validate the selected imported callable and retain its declared binding signature for downstream Body IR.
-    ///
-    /// The declaration may not be in the caller's scope, so lowering must consume these selected parameters rather than
-    /// re-derive them from the module qualifier and display spelling.
-    pub(super) fn check_module_method_target(
-        &mut self,
-        call: &MethodCallSite<'_>,
-        callable: &str,
-        kind: SymbolKind,
-        source_module_path: Vec<String>,
-        source_name: String,
-        public_library: Option<String>,
-    ) -> ResolvedType {
-        match (kind, public_library) {
-            (SymbolKind::Function(info), _) => {
-                self.record_source_target(call.span, source_module_path, source_name, "function");
-                self.type_info
-                    .record_call_site_callable_params_exact(call.span, &info.params);
-                let errors_before_call = self.errors.len();
-                let result = self.validate_stdlib_module_function_call(
-                    callable,
-                    &info,
-                    call.type_args,
-                    call.args,
-                    call.span,
-                    call.expected_return_ty,
-                );
-                let identity = self.type_info.resolved_identity(call.span).cloned();
-                self.check_capturing_call_arguments(identity.as_ref(), callable, &info.params, call.args);
-                self.retain_body_ir_async_call_target(
-                    info.is_async,
-                    call.method,
-                    call.span,
-                    call.span,
-                    errors_before_call,
-                );
-                result
-            }
-            (SymbolKind::FunctionOverloads(overloads), _) => {
-                self.record_source_target(call.span, source_module_path, source_name, "function");
-                self.validate_function_overload_call_with_callee_span(
-                    callable,
-                    &overloads,
-                    call.type_args,
-                    call.args,
-                    call.span,
-                    Some(call.span),
-                    call.expected_return_ty,
-                )
-            }
-            (SymbolKind::Type(info @ (TypeInfo::Model(_) | TypeInfo::Class(_) | TypeInfo::Newtype(_))), library) => {
-                let canonical = if let Some(library) = library {
-                    let root_len = self.loaf_binding_root(&library).len();
-                    let mut source_type_path = source_module_path.iter().skip(root_len).cloned().collect::<Vec<_>>();
-                    source_type_path.push(source_name.clone());
-                    canonical_public_library_type_name(&library, &source_type_path.join("::"))
-                } else {
-                    source_name.clone()
-                };
-                let source_kind = Self::source_target_kind_for_type_info(&info).unwrap_or("type");
-                self.record_source_target(call.span, source_module_path, source_name, source_kind);
-                self.check_public_module_type_constructor_call(
-                    PublicModuleConstructorContext {
-                        display_name: callable,
-                        canonical_name: &canonical,
-                        type_info: &info,
-                    },
-                    call.type_args,
-                    call.args,
-                    call.span,
-                    call.span,
-                )
-            }
-            (SymbolKind::RustItem(info), _) => self.check_module_rust_function_call(&info, call),
-            _ => ResolvedType::Unknown,
-        }
-    }
-
-    /// Check a module member that re-exports a Rust function (`pub from rust::... import f`, called `module.f(...)`)
-    /// against the same Rust signature a call of the imported name selects, so its arguments are checked and its
-    /// result type and checked Rust call reach lowering. A re-exported Rust record (`module.Record(field=...)`) is
-    /// built from its layout as the imported name builds it. Any other Rust item keeps its unchecked `Unknown` result.
-    fn check_module_rust_function_call(&mut self, info: &RustItemInfo, call: &MethodCallSite<'_>) -> ResolvedType {
-        let path = info.path.as_str();
-        let metadata = info.metadata.clone().or_else(|| self.rust_item_metadata_for_path(path));
-        if compiler_owned_function_signature(path).is_none()
-            && let Some(RustItemKind::Type(layout)) = metadata.as_deref().map(|metadata| &metadata.kind)
-            && let Some(result) = self.check_rust_type_constructor_call(path, layout, call.args, call.span, None)
-        {
-            return result;
-        }
-        let signature = match (compiler_owned_function_signature(path), metadata.as_deref()) {
-            (Some(signature), _) => Some(signature),
-            (None, Some(metadata)) => match &metadata.kind {
-                RustItemKind::Function(signature) => Some(signature.clone()),
-                _ => None,
-            },
-            (None, None) => metadata_free_function_signature(path),
-        };
-        let Some(signature) = signature else {
-            return ResolvedType::Unknown;
-        };
-        self.validate_rust_function_call_with_type_arguments(
-            path,
-            &signature,
-            call.type_args,
-            call.args,
-            call.span,
-            call.expected_return_ty,
-        )
     }
 
     /// Resolve a native array/slice method or an already selected Rust receiver without repeating source dispatch.
@@ -607,10 +439,9 @@ impl TypeChecker {
 
     /// Check a trait default's open `Self` receiver against its declared slot rather than a concrete implementation.
     ///
-    /// Standard-library source keeps the checked result open while retaining the slot, signature and declared result
-    /// for Body IR, unless the declared result names neither `Self` nor a type parameter: such a result is the same
-    /// type in every adopter, so it is the call's type, and `?` or an operator can use it (#3153). Other source uses
-    /// the existing generic-method validation (#1561).
+    /// A call on `self` of a method the trait or one of its supertraits declares is typed by that declaration through
+    /// the generic-method validation, wherever the trait lives (#1561, #3894). Standard-library source also retains
+    /// the declared parameters as the call's slot for Body IR.
     pub(super) fn check_trait_self_method_call(
         &mut self,
         call: &MethodCallSite<'_>,
@@ -621,7 +452,7 @@ impl TypeChecker {
             return None;
         }
         if let Some(trait_name) = self.current_trait_name.clone()
-            && let Some(info) = self.trait_method_info_resolved(&trait_name, call.method, call.span)
+            && let Some((declaring_trait, info)) = self.trait_method_with_origin(&trait_name, call.method, call.span)
         {
             if let Some(identity) = &info.identity {
                 self.type_info
@@ -632,18 +463,10 @@ impl TypeChecker {
             if self.checks_standard_library_source() {
                 self.type_info
                     .traits
-                    .self_method_result_types
-                    .insert(call.span, info.return_type.clone());
-                self.type_info
-                    .traits
                     .self_method_params
                     .insert(call.span, info.params.clone());
-                if is_closed_trait_result(&info.return_type) {
-                    return Some(info.return_type.clone());
-                }
-                return Some(ResolvedType::Unknown);
             }
-            return Some(self.check_generic_method_call(
+            return Some(self.check_resolved_generic_method_call(
                 call.method,
                 info,
                 call.type_args,
@@ -651,6 +474,7 @@ impl TypeChecker {
                 arg_types,
                 call.span,
                 base_ty,
+                Some(&declaring_trait),
                 call.expected_return_ty,
             ));
         }
@@ -757,7 +581,7 @@ impl TypeChecker {
                 .record_call_site_callable_params_exact(call.span, &parameters);
         }
         if let Some(identity) = identity {
-            self.type_info.record_resolved_identity(call.span, identity);
+            self.record_nominal_member_identity(enum_name, call.span, identity);
         }
         let refused = (construction.is_none() && self.errors.len() == errors_before_payloads)
             .then(|| self.refuse_open_enum_construction(call, base_ty, arg_types))
@@ -783,28 +607,5 @@ impl TypeChecker {
             (Some(carrier), ResolvedType::Generic(_, arguments)) => ResolvedType::Generic(carrier, arguments),
             (_, result) => result,
         })
-    }
-}
-
-/// Whether a trait method's declared result names neither `Self`, a type parameter nor an unknown part, so it is the
-/// same type in every adopter of the trait (#3153).
-fn is_closed_trait_result(ty: &ResolvedType) -> bool {
-    match ty {
-        ResolvedType::SelfType | ResolvedType::TypeVar(_) | ResolvedType::Unknown | ResolvedType::CallSiteInfer => {
-            false
-        }
-        ResolvedType::FrozenList(inner)
-        | ResolvedType::FrozenSet(inner)
-        | ResolvedType::TypeToken(inner)
-        | ResolvedType::Ref(inner)
-        | ResolvedType::RefMut(inner) => is_closed_trait_result(inner),
-        ResolvedType::FrozenDict(key, value) => is_closed_trait_result(key) && is_closed_trait_result(value),
-        ResolvedType::Generic(_, arguments) | ResolvedType::Tuple(arguments) => {
-            arguments.iter().all(is_closed_trait_result)
-        }
-        ResolvedType::Function(params, result) => {
-            params.iter().all(|param| is_closed_trait_result(&param.ty)) && is_closed_trait_result(result)
-        }
-        _ => true,
     }
 }

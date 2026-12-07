@@ -1,0 +1,28 @@
+# behavior: arithmetic evaluates its left operand, then ends the program at a right operand of type Never (#3862)
+# expect-stdout:
+#   left
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+
+def note(label: str, value: int) -> int:
+    """
+    Print `label` and return `value`.
+
+    Args:
+        label: The text to print.
+        value: The value to return.
+
+    Returns:
+        The value.
+    """
+    println(label)
+    return value
+
+
+def main() -> None:
+    """Add a value that does not return to a computed one."""
+    value = note("left", 1) + exit(3)
+    println(value)

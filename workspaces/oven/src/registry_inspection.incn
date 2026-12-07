@@ -9,6 +9,7 @@ the registry definition and its entries.
 
 from rust::incan_loaf_names import artifact_stem
 from std.fs import Path
+from view_lock import read_view_locks
 from std.json import JsonValue
 from files import read_json
 from unit import UnitLoaf
@@ -54,6 +55,7 @@ pub def inspect_registry(name: str, local: JsonValue, loaves: list[UnitLoaf]) ->
     3. Print the document.
     """
     # 1. A dependency publishing another registry schema is named in the refusal instead of read.
+    held = read_view_locks([loaf.dir for loaf in loaves])?
     mut all = candidates(local, true)?
     mut unavailable: list[str] = []
     for loaf in loaves:

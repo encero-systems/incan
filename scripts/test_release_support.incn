@@ -54,13 +54,13 @@ from release_support import (
     release_process_tree,
     reclaim_paths,
     record_tree_sample,
-    release_receipt,
     release_rust_cache_root,
     reserved_admitted,
     require_candidate_census,
     run_step,
     same_bytes,
     seed_toolchain_directory,
+    verification_toolchain,
     signal_release_termination,
     start_background_step,
     tree_bytes,
@@ -69,6 +69,7 @@ from release_support import (
 )
 from reference_cache import census_inputs
 from release_helpers import install_program
+from release_registry_fixture import assert_stage_registry_pin_transition
 from release_verification_fixture import assert_installed_verification_retention
 from release_verifier_teardown import finish_installed_verifier
 from relocated_sysroot import RelocatedRust, shared_relocated_sysroot
@@ -81,7 +82,12 @@ from verify_installation import (
 )
 from relink_driver import absolute_manifest
 from release import validate_seed_bridge
-from registry_checksums import REGISTRY_CHECKSUMS, checksummed_closure, is_sha256, write_checksummed_registry
+from release_receipts import release_receipt
+from registry_checksums import REGISTRY_CHECKSUMS, checksummed_closure, is_sha256, prepare_seed_registry
+from registry_supply import qualify_registry_modes
+from registry_resolution_screen import screen_registry
+from pub::incan_registry_contract import RegistryRequest
+from pub::incan_registry_contract.declared_supply import RegistryOffer
 from check_support import (
     io_result,
     json_result,
@@ -321,6 +327,9 @@ def test_completed_installed_verification_releases_its_engines_and_unit_lease() 
     make_directory(oven.parent())?
     installed = Path(get_or("INCAN", get_or("INCAN_HOME", "") + "/bin/incan"))
     _ = io_result(installed.copy(oven, true, true))?
+    home = oven.parent().parent()
+    toolchains = Path(get_or("INCAN_HOME", "")).joinpath("toolchains")
+    io_result(home.joinpath("toolchains").symlink_to(toolchains))?
     outer = verifier_program(root.joinpath("outer/main.incn"), NESTED_VERIFICATION)?
     inner = verifier_program(root.joinpath("inner/main.incn"), "def main() -> None:\n    println(\"nested\")\n")?
     warm = start_warm_engine_control(installed, root, inner)?
@@ -333,6 +342,7 @@ def test_completed_installed_verification_releases_its_engines_and_unit_lease() 
             executable=oven.0,
             arguments=["run", outer.0],
             environment={
+                "INCAN_HOME": home.0,
                 "INCAN_BAKERY": bakery.0,
                 "PROOF_OVEN": oven.0,
                 "PROOF_INNER": inner.0,
@@ -389,14 +399,18 @@ def verifier_program(path: Path, content: str) -> Result[Path, str]:
 
 
 def start_warm_engine_control(installed: Path, root: Path, program: Path) -> Result[Path, str]:
-    """Use the same Oven bytes under a sibling executable path and retain its ordinary idle worker as a control."""
-    executable = root.joinpath("private  verification/verification-home/bin/incan-editor")
+    """Keep the same Oven bytes and ordinary idle workers in an independent home as a control."""
+    home = root.joinpath("control-home")
+    executable = home.joinpath("bin/incan")
+    make_directory(executable.parent())?
+    toolchains = Path(get_or("INCAN_HOME", "")).joinpath("toolchains")
+    io_result(home.joinpath("toolchains").symlink_to(toolchains))?
     _ = io_result(installed.copy(executable, true, true))?
     status = run_step(Step(
         name="warm-engine-control",
         executable=executable.0,
         arguments=["run", program.0],
-        environment={"INCAN_BAKERY": root.joinpath("editor-bakery").0},
+        environment={"INCAN_HOME": home.0, "INCAN_BAKERY": root.joinpath("editor-bakery").0},
         remove_environment=[],
         directory=Some(program.parent()),
         log=root.joinpath("editor.log"),
@@ -629,13 +643,16 @@ def test_one_installed_candidate_census_keeps_seed_inventory_and_passes() -> Res
 
 
 def test_receipt_keeps_refusal_evidence_distinct_from_success() -> Result[None, str]:
-    """The stable receipt carries exact phase, compiler mode, artifacts, counts, and parity state."""
+    """
+    The stable receipt carries exact phase, compiler mode, artifacts, counts, and parity state. A running receipt has
+    no exit code, so it never reads as a refusal.
+    """
     receipt = release_receipt(
         SHA,
         "aarch64-apple-darwin",
         "passed",
         "complete",
-        0,
+        Some(0),
         42,
         JsonValue.object({"total": JsonValue.int(99)}),
         {"incan": JsonValue.string("abc")},
@@ -654,6 +671,12 @@ def test_receipt_keeps_refusal_evidence_distinct_from_success() -> Result[None, 
     total_bytes = json_result(total.expect_int())?
     assert total_bytes == 99
     assert required_flag(receipt, "baseline_parity")?
+    running = release_receipt(
+        SHA, "aarch64-apple-darwin", "running", "source-closure", None, 1, JsonValue.null(), {}, "native",
+        JsonValue.null(), JsonValue.null(), JsonValue.null(),
+    )
+    assert required_text(running, "outcome")? == "running"
+    assert json_result(running.require("exit_code"))?.is_null()
     return Ok(None)
 
 
@@ -1059,6 +1082,7 @@ def test_a_seed_of_an_earlier_version_is_read_by_its_own_toolchain_directory() -
     write(seed.joinpath("toolchains/0.6.0-dev.8/toolchain.json"), "{}")?
     assert seed_toolchain_directory(seed)? == "toolchains/0.6.0-dev.8"
     assert seed_toolchain_directory(seed)? != TOOLCHAIN_DIRECTORY
+    assert verification_toolchain(seed)?.0 == seed.joinpath("toolchains/0.6.0-dev.8").0
     # 2. Nothing installed, or more than one generation, names no seed.
     empty = temporary.path().joinpath("empty")
     make_directory(empty.joinpath("toolchains"))?
@@ -1072,6 +1096,35 @@ def test_a_seed_of_an_earlier_version_is_read_by_its_own_toolchain_directory() -
         Ok(found) => return Err(f"a seed home with two toolchains selected {found}")
         Err(reason) =>
             assert "0.6.0-dev.7, 0.6.0-dev.8" in reason, reason
+    return Ok(None)
+
+
+def test_registry_supply_requires_a_compiled_root_for_each_resolved_mode() -> Result[None, str]:
+    """A compiled root linked against a different admissible version covers only its own resolved mode."""
+    closure = json_result(JsonValue.parse("""{"units": [
+        {"entry":"old","loaf":"crates-io/tempfile","version":"3.27.0","features":["default"],
+         "dependencies":[{"entry":"getrandom-0.4.3"}]},
+        {"entry":"new","loaf":"crates-io/tempfile","version":"3.27.0","features":["default"],
+         "dependencies":[{"entry":"getrandom-0.3.4"}]},
+        {"entry":"getrandom-0.3.4","loaf":"crates-io/getrandom","version":"0.3.4","features":[],"dependencies":[]},
+        {"entry":"getrandom-0.4.3","loaf":"crates-io/getrandom","version":"0.4.3","features":[],"dependencies":[]}
+    ]}"""))?
+    offers = [RegistryOffer(
+        request=RegistryRequest(loaf="crates-io/tempfile", requirement="3", features=[]),
+        version="3.27.0", defines_default=true,
+    )]
+    target = "aarch64-apple-darwin"
+    requirement = RegistryRequest(loaf="crates-io/getrandom", requirement=">=0.3.0, <0.5", features=[])
+    screened = screen_registry(offers, closure, {"crates-io/tempfile@3.27.0": [requirement]}, target)?
+    assert len(screened.demands) == 1
+    assert len(screened.entries) == 0
+    assert qualify_registry_modes(closure, offers, {"old": {"newest"}}, target).is_err()
+    qualified = qualify_registry_modes(closure, offers, {"old": {"newest"}, "new": {"lowest"}}, target)?
+    rows = required_items(qualified, "units")?
+    assert [json_result(item.expect_str())? for item in required_items(rows[0], "resolved_modes")?] == ["newest"]
+    assert [json_result(item.expect_str())? for item in required_items(rows[1], "resolved_modes")?] == ["lowest"]
+    dependencies = required_items(rows[1], "dependencies")?
+    assert [required_text(edge, "entry")? for edge in dependencies] == ["getrandom-0.3.4"]
     return Ok(None)
 
 
@@ -1105,7 +1158,8 @@ def test_the_release_s_registry_closure_records_each_unit_s_pinned_checksum() ->
     manifest = "{\"name\": \"" + TOOLCHAIN_VERSION + "\", \"registry_units\": \"" + seed_closure + "\"}\n"
     write(candidate.joinpath("toolchain.json"), manifest)?
     # 1. The candidate's closure carries each unit's pin; the seed's stays as it was.
-    write_checksummed_registry(candidate, pins)?
+    pinned = json_result(JsonValue.parse(read(pins)?))?
+    prepare_seed_registry(candidate, pinned, [], "aarch64-apple-darwin")?
     written = json_result(JsonValue.parse(read(candidate.joinpath("registry/closure.json"))?))?
     units: list[JsonValue] = required_items(written, "units")?
     mut recorded: list[str] = []
@@ -1128,7 +1182,6 @@ def test_the_release_s_registry_closure_records_each_unit_s_pinned_checksum() ->
                 "{\"units\": [{\"loaf\": \"crates-io/rand\", \"version\": \"0.9.2\"}, {\"loaf\": \"crates-io/libc\", " + "\"version\": \"0.2.190\"}]}",
             ),
     )?
-    pinned = json_result(JsonValue.parse(pins_text))?
     match checksummed_closure(unpinned, pinned):
         Ok(_) => return Err("a closure with an unpinned Loaf version was accepted")
         Err(reason) =>
@@ -1156,7 +1209,8 @@ def test_the_release_s_registry_closure_records_each_unit_s_pinned_checksum() ->
             assert is_sha256(value), f"{REGISTRY_CHECKSUMS} pins {loaf} {version} to `{value}`"
             count += 1
     assert count > 0, f"{REGISTRY_CHECKSUMS} pins nothing"
-    return require_repacked_registry_archive(temporary.path())
+    require_repacked_registry_archive(temporary.path())?
+    return assert_stage_registry_pin_transition(temporary.path().joinpath("pin-transition"))
 
 
 def require_repacked_registry_archive(root: Path) -> Result[None, str]:
@@ -1181,7 +1235,8 @@ def require_repacked_registry_archive(root: Path) -> Result[None, str]:
     manifest_text = "{\"registry_units\":\"" + seed_closure.0 + "\"}"
     write(candidate.joinpath("toolchain.json"), manifest_text)?
 
-    write_checksummed_registry(candidate, pins)?
+    policy = json_result(JsonValue.parse(read(pins)?))?
+    prepare_seed_registry(candidate, policy, [], "aarch64-apple-darwin")?
     written = read(candidate.joinpath("registry/closure.json"))?
     document = json_result(JsonValue.parse(written))?
     units = required_items(document, "units")?
@@ -1209,7 +1264,8 @@ def require_repacked_writer_refusal(root: Path, pins: Path, closure: str, reason
     manifest = candidate.joinpath("toolchain.json")
     before = "{\"registry_units\":\"" + seed.0 + "\"}"
     write(manifest, before)?
-    match write_checksummed_registry(candidate, pins):
+    policy = json_result(JsonValue.parse(read(pins)?))?
+    match prepare_seed_registry(candidate, policy, [], "aarch64-apple-darwin"):
         Ok(_) => return Err(f"the release writer accepted the invalid {reason_text} candidate")
         Err(reason) => assert reason_text in reason, reason
     assert read(manifest)? == before

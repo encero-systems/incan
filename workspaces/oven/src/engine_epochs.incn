@@ -10,6 +10,7 @@ from std.hash import sha256
 from engine_epoch_records import encode_epoch, encode_head, read_epoch, read_head
 from engine_capture import (
     BuildEpoch,
+    CapturedInput,
     CaptureRequest,
     CaptureCounters,
     CaptureOutcome,
@@ -21,6 +22,7 @@ from engine_capture import (
     selected_home,
 )
 from engine_messages import Submit
+from compiler_observations import CompilerObservations
 from engine_overlay import is_editor_view
 from pub::incan_platform.store import (
     Lookup, Snapshot, SnapshotAdmission, Transaction, begin_compared, commit, lookup, owned, put,
@@ -28,12 +30,14 @@ from pub::incan_platform.store import (
 from store_path_conversion import snapshot, store_path
 from features import FeatureRequest
 from observation import SourceReading, children, observe, trace
+from rust_freshness import refresh_environment
 from unit import describe, discovered_project
 from unit_freshness import collect_program_reach, fingerprint
 from unit_sources import SourceGraph, recorded_reach
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
 from pub::incan_platform.error_text import store_result
+from pub::incan_platform.path_components import names_current_directory
 
 
 pub model CapturedRequest:
@@ -60,6 +64,10 @@ pub model CapturedRequest:
     pub project_library: bool = false
     # The authority doing this capture shares changed bytes only for this activation.
     pub readings: Option[Rc[Dict[str, SourceReading]]] = None
+    # A missing or changed native witness set must be resolved before announcing a replayable identity.
+    pub refresh_compiler_inputs: bool = false
+    pub rust_reach: bool = false
+    pub frozen: list[str] = []
 
 
 pub def capture_submit(store: Path, submit: Submit) -> Result[CapturedRequest, str]:
@@ -88,26 +96,105 @@ pub def prepare_admitted_submit(
     canonical_source: Option[Path] = None,
 ) -> Result[CapturedRequest, str]:
     """Prepare this request's authoritative inputs without publishing them."""
-    match prepare_capture(admission, submit, discover_standalone, canonical_source, false)?:
-        Some(captured) => return Ok(captured)
-        None => return Err("authoritative capture returned no input epoch")
+    observed = observe_submit(admission, submit, discover_standalone, canonical_source)?
+    return required_capture(observed)
 
 
 pub def probe_submit(mut admission: SnapshotAdmission, submit: Submit) -> Result[Option[CapturedRequest], str]:
     """Select an unchanged caller-local epoch, leaving changed source reads to the producing service."""
-    return prepare_capture(admission, submit, false, None, true)
+    observed = observe_submit(admission, submit, probe_only=true)?
+    if let Some(found) = observed:
+        return found.finish()
+    return Ok(None)
 
 
-def prepare_capture(
-    mut admission: SnapshotAdmission, submit: Submit, discover_standalone: bool, canonical_source: Option[Path],
-    probe_only: bool,
-) -> Result[Option[CapturedRequest], str]:
+pub def required_capture(observed: Option[ObservedSubmit]) -> Result[CapturedRequest, str]:
+    """Complete an authoritative capture after reconciling any requested environment witnesses."""
+    if let Some(found) = observed:
+        if let Some(captured) = found.finish()?:
+            return Ok(captured)
+    return Err("authoritative capture returned no input epoch")
+
+
+pub model ObservedSubmit:
+    """One request's source capture, before settling its environment witnesses and epoch identity."""
+
+    captured: CapturedRequest
+    outcome: CaptureOutcome
+    probe_only: bool
+    check_only: bool
+    defer_compiler_inputs: bool
+
+    @staticmethod
+    pub def create(
+        captured: CapturedRequest, outcome: CaptureOutcome, probe_only: bool, check_only: bool,
+        defer_compiler_inputs: bool,
+    ) -> ObservedSubmit:
+        """Bind the capture and the mode that can finish its witnesses."""
+        return ObservedSubmit(
+            captured=captured, outcome=outcome, probe_only=probe_only, check_only=check_only,
+            defer_compiler_inputs=defer_compiler_inputs,
+        )
+
+    pub def needs_environment(self) -> bool:
+        """Request invocation values only for a native Rust reach or its existing named witnesses."""
+        if self.captured.rust_reach:
+            return true
+        if let Some(environment) = self.captured.epoch.compiler_environment:
+            return self.outcome != CaptureOutcome.Changed and len(environment) > 0
+        return false
+
+    pub def finish(self) -> Result[Option[CapturedRequest], str]:
+        """Resolve the current witnesses and stage the epoch only when its input evidence changes."""
+        mut environment: Option[list[tuple[str, str]]] = None
+        if self.defer_compiler_inputs and not self.check_only and self.needs_environment():
+            environment = self.read_environment()?
+        mut captured = self.captured
+        mut outcome = self.outcome
+        if let Some(observed) = environment:
+            if captured.epoch.compiler_environment != Some(observed):
+                captured.epoch.compiler_environment = Some(observed)
+                outcome = CaptureOutcome.Changed
+        native = not self.check_only and (captured.rust_reach or captured.epoch.compiler_environment is not None)
+        upgrade = native and captured.epoch.compiler_environment is None
+        if outcome == CaptureOutcome.Unchanged and captured.identity != "" and not upgrade:
+            captured.encodings = 0
+            captured.commits = 0
+            captured.identity_encodings = 0
+            return Ok(Some(captured))
+        if self.probe_only:
+            return Ok(None)
+        captured.refresh_compiler_inputs = native and (
+            upgrade or outcome == CaptureOutcome.Changed or captured.identity == ""
+        )
+        if captured.refresh_compiler_inputs and self.defer_compiler_inputs:
+            captured.encodings = 0
+            captured.identity_encodings = 0
+            return Ok(Some(captured))
+        publishing = begin_work()
+        captured.identity = captured.epoch.identity()?
+        stage_epoch(captured)?
+        record_work(Operation.EngineCaptureEncode, captured.epoch.roots[0], publishing)
+        return Ok(Some(captured))
+
+    def read_environment(self) -> Result[Option[list[tuple[str, str]]], str]:
+        """Hash only names in the previous capture, after the caller's values have arrived."""
+        if let Some(environment) = self.captured.epoch.compiler_environment:
+            return Ok(Some(refresh_environment(environment)?))
+        return Ok(None)
+
+
+pub def observe_submit(
+    mut admission: SnapshotAdmission,
+    submit: Submit,
+    discover_standalone: bool = false,
+    canonical_source: Option[Path] = None,
+    probe_only: bool = false,
+    defer_compiler_inputs: bool = false,
+) -> Result[Option[ObservedSubmit], str]:
     """
-    Capture a file request and prepare its revision without publishing any part of the request.
-
     1. Validate the supported request selection and read its previous captured revision.
     2. Capture through the single metadata-first capture implementation.
-    3. Stage the epoch and request head together; unchanged requests encode and publish nothing.
     """
     # 1. This stage accepts one program file and one profile, with no implicit option fallbacks.
     if submit.command not in ["run", "build", "check"]:
@@ -128,8 +215,14 @@ def prepare_capture(
     admitted = selected.admitted
     # Checks and editor saves need the source bodies. Other builds and runs can select a declared shared provider.
     project_library = submit.command != "check" and not is_editor_view(submit.view)
+    # Earlier heads cached manifest declarations without Rust facet edges. Reobserve those inputs once on upgrade.
     inputs = [
-        "settled-source-observation/4", str(project_library), submit.view, source.0, submit.input_selection, admitted.pin,
+        "settled-source-observation/5",
+        str(project_library),
+        submit.view,
+        source.0,
+        submit.input_selection,
+        admitted.pin,
     ]
     head = f"incan.engine.capture-head\t{fingerprint(inputs)?}"
     before = store_result(admission.open(submit.view))?
@@ -148,9 +241,10 @@ def prepare_capture(
         whole_unit=true,
         reach=reach,
         project_library=project_library,
+        defer_environment=defer_compiler_inputs,
     )
     checking = begin_work()
-    captured = capture(request, previous, admitted, 0, probe_only)?
+    captured = capture(request, previous, admitted, probe_only)?
     record_work(Operation.EngineCaptureInputs, source.0, checking)
     match captured.epoch:
         None =>
@@ -158,51 +252,18 @@ def prepare_capture(
                 return Ok(None)
             return Err(f"capture could not settle inputs: {captured.unstable}")
         Some(epoch) =>
-            if captured.outcome == CaptureOutcome.Unchanged and prior_identity != "":
-                return Ok(
-                    Some(CapturedRequest(
-                        epoch=epoch,
-                        revision=prior_revision,
-                        identity=prior_identity,
-                        snapshot=before,
-                        counters=captured.counters,
-                        selected=selected,
-                        reach=request.reach,
-                        project_library=project_library,
-                        encodings=0,
-                        commits=0,
-                        identity_encodings=0,
-                        head=head,
-                    )),
-                )
-            if probe_only:
-                return Ok(None)
-            # 3. Metadata belongs to a captured revision, while the epoch's semantic identity excludes it.
-            publishing = begin_work()
-            encoded = encode_epoch(epoch)?
-            revision = hexlify(sha256.digest(encoded))
-            identity = epoch.identity()?
-            mut transaction = begin_compared(before)
-            transaction = put(transaction, epoch_key(revision), encoded)
-            transaction = put(transaction, head, encode_head(revision, identity)?)
-
-            record_work(Operation.EngineCaptureEncode, source.0, publishing)
-            return Ok(
-                Some(CapturedRequest(
-                    epoch=epoch,
-                    revision=revision,
-                    identity=identity,
-                    snapshot=before,
-                    head=head,
-                    transaction=Some(transaction),
-                    first=prior_revision == "",
-                    counters=captured.counters,
-                    selected=selected,
-                    reach=request.reach,
-                    project_library=project_library,
-                    readings=captured.readings,
-                )),
-            )
+            return Ok(Some(ObservedSubmit.create(
+                captured=CapturedRequest(
+                    epoch=epoch, revision=prior_revision, identity=prior_identity, snapshot=before, head=head,
+                    first=prior_revision == "", counters=captured.counters, selected=selected, reach=request.reach,
+                    project_library=project_library, readings=captured.readings,
+                    rust_reach=captured.rust_reach, frozen=captured.frozen,
+                ),
+                outcome=captured.outcome,
+                probe_only=probe_only,
+                check_only=submit.command == "check",
+                defer_compiler_inputs=defer_compiler_inputs,
+            )))
 
 
 def first_standalone_reach(source: Path, profile: str, selected: Borrowed[SelectedHome]) -> Result[Option[SourceGraph], str]:
@@ -249,7 +310,7 @@ pub def after_projection(captured: CapturedRequest) -> Result[CapturedRequest, s
         if let Some(graphed) = graph_published(captured)?:
             return Ok(graphed)
     # 3. The reach the request was captured with.
-    checked = capture(recaptured(captured, captured.reach), Some(captured.epoch), captured.selected.admitted, 0)?
+    checked = capture(recaptured(captured, captured.reach), Some(captured.epoch), captured.selected.admitted)?
     match checked.epoch:
         None => return Err("inputs did not settle before request publication")
         Some(epoch) =>
@@ -297,12 +358,65 @@ pub def initial_program_epoch(
     return stage_epoch(captured)
 
 
+pub def admit_compiler_inputs(
+    mut captured: BorrowedMut[CapturedRequest], observed: CompilerObservations,
+) -> Result[None, str]:
+    """Extend the graph capture with exactly the additional reads proved by the selected native producers."""
+    inputs = take(captured.epoch.inputs)
+    mut by_path = {item.path: item for item in inputs if item.role != InputRole.Compiler}
+    old = {item.path: item.digest for item in inputs if item.role == InputRole.Compiler}
+    absent = take(captured.epoch.absent)
+    captured.epoch.absent = [item for item in absent if item.role != InputRole.Compiler]
+    missing = set([item.path for item in captured.epoch.absent])
+    frozen = set(captured.frozen + captured.epoch.admitted)
+    for path in observed.files.keys():
+        file = observed.files[path]
+        if path in missing or (path in by_path and by_path[path].digest != file.digest):
+            return Err(f"Rust compiler observed different contents of captured input {path}")
+        if path in old and old[path] != file.digest:
+            return Err(f"Rust compiler input changed after capture: {path}")
+        if path in by_path or below_frozen_root(Path(path), frozen):
+            continue
+        by_path[path] = CapturedInput(
+            path=path, role=InputRole.Compiler, digest=file.digest, metadata=file.metadata,
+            settled=file.settled,
+        )
+    captured.epoch.inputs = [by_path[path] for path in sorted([path for path in by_path.keys()])]
+    if captured.rust_reach or len(observed.environment) > 0 or len(observed.files) > 0:
+        captured.epoch.compiler_environment = Some([
+            (name, observed.environment[name]) for name in sorted([name for name in observed.environment.keys()])
+        ])
+    else:
+        captured.epoch.compiler_environment = None
+    publishing = begin_work()
+    captured.identity = captured.epoch.identity()?
+    captured.identity_encodings += 1
+    captured.encodings += 1
+    captured.refresh_compiler_inputs = false
+    stage_epoch(captured)?
+    record_work(Operation.EngineCaptureEncode, captured.epoch.roots[0], publishing)
+    return Ok(None)
+
+
+def below_frozen_root(path: Path, frozen: set[str]) -> bool:
+    """Keep immutable native inputs covered by their admission rather than a new editable witness."""
+    mut current = path
+    while not names_current_directory(current.0):
+        if current.0 in frozen:
+            return true
+        parent = current.parent()
+        if parent.0 == current.0:
+            break
+        current = parent
+    return false
+
+
 def graph_published(captured: CapturedRequest) -> Result[Option[CapturedRequest], str]:
     """The request refreshed with its unit's newly recorded graph reach, when that reach captures the same identity."""
     reach = recorded_reach(Path(captured.epoch.roots[0]), captured.epoch.selection.profile)
     if reach is None:
         return Ok(None)
-    graphed = capture(recaptured(captured, reach), Some(captured.epoch), captured.selected.admitted, 0)?
+    graphed = capture(recaptured(captured, reach), Some(captured.epoch), captured.selected.admitted)?
     match graphed.epoch:
         None => return Ok(None)
         Some(epoch) =>

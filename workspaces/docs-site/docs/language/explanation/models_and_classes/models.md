@@ -75,6 +75,7 @@ Rules:
     - A field **without** a default is required at construction time.
     - A field **with** a default may be omitted (the default is used).
 - **Type checking**: default expressions must be compatible with the field type.
+- **Names in a default**: fields are not names in scope, in a default or in a method; a method reads them through `self`. A name in a default means what it means in the declaring module, so `stamp: str = stamp("default")` calls the module's `stamp` function.
 - **Declaration order**: a field type or a method signature may name a model, class, enum, trait or type alias declared further down the same module; a method returning a model declared after its owner gives callers that model's fields like any other.
 
 ### Field visibility on a public model

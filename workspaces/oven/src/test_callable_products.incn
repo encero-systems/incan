@@ -5,12 +5,11 @@ is read for its vocabulary once per generation.
 
 from std.fs import Path
 from std.json import JsonValue
-from rust::std::thread import sleep
-from rust::std::time import Duration
 from callable_products import desugared_by_a_dependency, retain_callable_products
 from files import json_text
 from freshness_fixtures import fixture, write
-from scratch import scratch_directory
+from manifest_vocabulary import manifest_vocabulary
+from scratch import scratch_directory, wait_past_tick
 from trace_adapter import count_work, finish_counting
 from unit import UnitLoaf
 
@@ -61,8 +60,7 @@ pub def test_an_edit_decodes_no_dependency_manifest_the_build_before_decoded() -
     setup = fixture(scratch.path())?
     dependency = Path(setup.unit.loaves[0].dir)
     manifest = dependency.joinpath("dep.incnlib")
-    # A published manifest has settled by the time a build reads it.
-    sleep(Duration.from_secs(3))
+    wait_past_tick(manifest)?
     count_work(dependency.0)
     assert not desugared_by_a_dependency(setup.unit)?
     before = finish_counting()
@@ -74,7 +72,7 @@ pub def test_an_edit_decodes_no_dependency_manifest_the_build_before_decoded() -
     # The Loaf republished with vocabulary: another generation, read once and then answered from that reading.
     identity = "abababababababababababababababababababababababababababababababab"
     write(manifest, f"{{\"vocab\": {{\"metadata_version\": 1, \"unit_identity\": \"{identity}\"}}}}")?
-    sleep(Duration.from_secs(3))
+    wait_past_tick(manifest)?
     count_work(dependency.0)
     assert desugared_by_a_dependency(setup.unit)?
     republished = finish_counting()
@@ -83,6 +81,21 @@ pub def test_an_edit_decodes_no_dependency_manifest_the_build_before_decoded() -
     again = finish_counting()
     assert republished.decodes == 1, f"the republished manifest was decoded {republished.decodes} times"
     assert again.decodes == 0, f"the republished manifest was decoded again {again.decodes} times"
+    # A checked-only manifest publishes vocabulary by the same typed metadata version.
+    digest = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+    vocab = f"{{\"metadata_version\": 1, \"checked_source\": {{\"export_digest\": \"{digest}\"}}}}"
+    write(manifest, f"{{\"vocab\": {vocab}}}")?
+    wait_past_tick(manifest)?
+    count_work(dependency.0)
+    observed = manifest_vocabulary(manifest)?
+    assert observed.published and observed.desugarer.is_null()
+    checked = finish_counting()
+    count_work(dependency.0)
+    reused = manifest_vocabulary(manifest)?
+    assert reused.published and reused.desugarer.is_null()
+    retained = finish_counting()
+    assert checked.decodes == 1, f"the checked manifest was decoded {checked.decodes} times"
+    assert retained.decodes == 0, f"the checked manifest was decoded again {retained.decodes} times"
     return Ok(None)
 
 
@@ -133,4 +146,6 @@ pub def test_a_changed_loaf_rust_facet_changes_the_lowering_context() -> Result[
     assert initial.lowering_context is not None, "the selection named no lowering context"
     assert resigned.lowering_context != initial.lowering_context, "a Rust-facet signature change kept the lowering context"
     assert removed.lowering_context != resigned.lowering_context, "a removed Rust-facet function kept the lowering context"
+    assert resigned.rust_facts_context != initial.rust_facts_context, "the checker kept a changed Rust ABI"
+    assert removed.rust_facts_context != resigned.rust_facts_context, "the checker kept a removed Rust function"
     return Ok(None)

@@ -285,9 +285,13 @@ impl CheckedInputBody<'_> {
                     .parameters
                     .get(argument.slot)
                     .ok_or("missing explicit call parameter")?;
+                let value_type = self
+                    .facts
+                    .checked_function_input(&parameter.ty)
+                    .map_or(&parameter.ty, |(_, value)| value);
                 let copy = if matches!(argument.access, IncanInputAccess::Owned | IncanInputAccess::Inferred) {
                     self.facts
-                        .checked_input_copy_value(self.canonical_owner(), &parameter.ty)?
+                        .checked_input_copy_value(self.canonical_owner(), value_type)?
                 } else {
                     false
                 };

@@ -15,6 +15,8 @@ use incan_lang::lang::stdlib;
 use crate::diagnostics::CliDiagnosticFailure;
 use crate::error::{CliError, CliResult};
 use crate::modules::SourceModuleImports;
+pub use crate::typecheck::receiver_inheritance::ReceiverSelection;
+use crate::typecheck::receiver_inheritance::{SourceReceivers, has_extension};
 use crate::typecheck::{TypecheckedModules, typecheck_modules};
 use crate::unit::UnitDescription;
 use incan_frontend::ast::{Program, Span};
@@ -37,6 +39,7 @@ mod static_storage_tests;
 #[derive(Debug, Clone)]
 pub struct CompilationAnalysis {
     pub(crate) imports: Arc<SourceModuleImports>,
+    source_receivers: Vec<Option<Arc<SourceReceivers>>>,
     type_info_by_path: BTreeMap<PathBuf, Arc<TypeCheckInfo>>,
     type_info_by_module_path: BTreeMap<Vec<String>, Arc<TypeCheckInfo>>,
     semantic_snapshots_by_path: BTreeMap<PathBuf, incan_semantics_core::SemanticModuleSnapshot>,
@@ -67,6 +70,37 @@ impl CompilationAnalysis {
     /// Return a whole-module Body IR record admitted with this source namespace.
     pub fn namespace_body_for_path(&self, path: &Path) -> Option<&incan_semantics_core::body_ir::BodyIrModule> {
         self.namespace_body_by_path.get(path).map(Arc::as_ref)
+    }
+
+    /// Project the inheritance demands the native request adds to its ordinary Loaf declaration roots.
+    pub fn receiver_selection(
+        &self,
+        modules: &[ParsedModule],
+        package: &str,
+    ) -> Result<ReceiverSelection, CliDiagnosticFailure> {
+        ReceiverSelection::collect(
+            modules,
+            &self.source_receivers,
+            |index| Ok(self.namespace_body_for_path(&modules[index].file_path)),
+            package,
+        )
+    }
+
+    /// Validate inherited receiver arguments in the same authenticated selection the request passes to lowering.
+    pub fn validate_receiver_inheritance(
+        &self,
+        selection: &ReceiverSelection,
+        modules: &[ParsedModule],
+        published: &[incan_semantics_core::body_ir::BodyIrModule],
+        package: Option<&str>,
+    ) -> Result<(), CliDiagnosticFailure> {
+        selection.validate(
+            modules,
+            &self.source_receivers,
+            |index| Ok(self.namespace_body_for_path(&modules[index].file_path)),
+            published,
+            package,
+        )
     }
 
     /// Return lowering witnesses carried by complete namespaces admitted in this analysis pass.
@@ -127,6 +161,8 @@ impl CallableBodySource for BTreeMap<PathBuf, incan_frontend::declaration_interf
 pub struct CompilationSession {
     /// Where Rust facts no ABI cache holds come from, when the compiler can read them.
     rust_facts_source: Option<Arc<dyn RustFactsSource>>,
+    /// Whether this session checks source metadata without native verification or worker expansion.
+    checked_metadata: bool,
     /// Native vocabulary workers and pure responses shared across cloned sessions.
     pub(crate) vocab_runtime: Arc<Mutex<vocab_desugar_pass::NativeDesugarerRuntime>>,
     /// Node-local expansion failures retained while the rest of each module undergoes ordinary checking.
@@ -227,6 +263,7 @@ impl CompilationSession {
         };
         Ok(Self {
             rust_facts_source: None,
+            checked_metadata: false,
             vocab_runtime: Arc::default(),
             desugar_diagnostics: Arc::default(),
             source_root: unit.source_root.clone(),
@@ -242,6 +279,20 @@ impl CompilationSession {
             callable_body_reuse: Arc::new(BTreeMap::new()),
             graph_body_records: incan_frontend::checker_records::GraphBodyRecords::default(),
         })
+    }
+
+    /// Open the shared source checker with admitted Rust ABI caches and opaque worker-owned syntax.
+    ///
+    /// Source metadata keeps checked C declarations without probing their native headers and layouts. Local Rust crates
+    /// Oven found no admitted facts for are marked, so the checker refuses their imported items.
+    pub fn for_checked_metadata(unit: &UnitDescription, caches: Vec<PathBuf>) -> CliResult<Self> {
+        let mut session = Self::new(unit)?.with_rust_facts(&RustFactsSetup { caches, source: None })?;
+        session.checked_metadata = true;
+        let loaves = Arc::make_mut(&mut session.loaves);
+        for unadmitted in &unit.unadmitted_rust {
+            loaves.mark_unadmitted_rust(unadmitted.clone());
+        }
+        Ok(session)
     }
 
     /// The unit as Oven describes it.
@@ -325,9 +376,23 @@ impl CompilationSession {
             "incan_driver::resolve_rust_facts"
         )
         .entered();
+        if self.checked_metadata && self.unit.rust_facts.is_some() {
+            return self.resolve_admitted_rust_facts(paths);
+        }
         let Some(source) = self.rust_facts_source.clone() else {
             return Ok(());
         };
+        let uncovered = self.uncovered_rust_paths(paths)?;
+        if uncovered.is_empty() {
+            return Ok(());
+        }
+        let cache = source.facts(&uncovered).map_err(CliError::failure)?;
+        Arc::make_mut(&mut self.loaves).add_rust_fact_cache(&uncovered, Arc::new(cache));
+        Ok(())
+    }
+
+    /// The paths of `paths`, and of stale shipped caches, that no Loaf or ABI cache holds, once every cache read held.
+    fn uncovered_rust_paths(&self, paths: &BTreeSet<String>) -> CliResult<BTreeSet<String>> {
         let uncovered = paths
             .iter()
             .cloned()
@@ -337,11 +402,33 @@ impl CompilationSession {
         self.loaves
             .validate_demands()
             .map_err(|error| CliError::failure(error.to_string()))?;
+        Ok(uncovered)
+    }
+
+    /// Checked metadata starts no native work: the paths no cache holds take the extraction a build of the project
+    /// admitted for the same request, from the facts index Oven placed beside the description. Bindings that only
+    /// identify the old build are withheld from lookup. Without an extraction, each uncovered crate is marked as
+    /// having no admitted facts, and the checker refuses its imported items.
+    fn resolve_admitted_rust_facts(&mut self, paths: &BTreeSet<String>) -> CliResult<()> {
+        let uncovered = self.uncovered_rust_paths(paths)?;
         if uncovered.is_empty() {
             return Ok(());
         }
-        let cache = source.facts(&uncovered).map_err(CliError::failure)?;
-        Arc::make_mut(&mut self.loaves).add_rust_fact_cache(&uncovered, Arc::new(cache));
+        let loaves = Arc::make_mut(&mut self.loaves);
+        match crate::rust_abi::admitted_path_facts(&self.unit, &uncovered) {
+            Some(admitted) => {
+                for name in admitted.withheld {
+                    loaves.mark_unadmitted_rust(incan_frontend::unadmitted_rust::UnadmittedRustCrate::missing(&name));
+                }
+                loaves.add_rust_fact_cache(&uncovered, Arc::new(admitted.cache));
+            }
+            None => {
+                for crate_name in uncovered.iter().filter_map(|path| path.split("::").next()) {
+                    let missing = incan_frontend::unadmitted_rust::UnadmittedRustCrate::missing(crate_name);
+                    loaves.mark_unadmitted_rust(missing);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -383,13 +470,12 @@ impl CompilationSession {
             Option<&incan_frontend::typechecker::ModuleDependencyInterface>,
         ),
     ) -> Result<CompilationAnalysis, CliDiagnosticFailure> {
-        let checked = self.typecheck_unit(
-            modules,
-            package,
-            &imports,
-            visit,
-            crate::typecheck::TypecheckOutput::Full,
-        )?;
+        let output = if self.checked_metadata {
+            crate::typecheck::TypecheckOutput::SourceMetadata
+        } else {
+            crate::typecheck::TypecheckOutput::Full
+        };
+        let checked = self.typecheck_unit(modules, package, &imports, visit, output)?;
         let mut lowering_namespaces = checked.lowering_namespaces;
         let mut namespace_package_roots = checked.namespace_package_roots;
         let mut namespace_bodies = checked.namespace_bodies;
@@ -418,6 +504,7 @@ impl CompilationSession {
         }
         Ok(CompilationAnalysis {
             imports,
+            source_receivers: checked.source_receivers,
             type_info_by_path,
             type_info_by_module_path,
             semantic_snapshots_by_path,
@@ -446,42 +533,85 @@ impl CompilationSession {
             modules = header_admitted.iter().filter(|admitted| **admitted).count(),
         )
         .entered();
-        let refused = |message: String| {
-            CliDiagnosticFailure::single(
-                "",
-                "",
-                diagnostics::CompileError::new(message, Span::default()),
-                diagnostics::DiagnosticPhase::Typecheck,
-            )
-        };
         for ((module, admitted), body) in modules.iter().zip(header_admitted).zip(bodies.iter_mut()) {
             if !admitted {
                 continue;
             }
-            let source = module
-                .file_path
-                .strip_prefix(&self.unit.project_root)
-                .map(|path| path.to_string_lossy().into_owned())
-                .map_err(|_| {
-                    refused(format!(
-                        "admitted namespace {} is outside the project",
-                        module.file_path.display()
-                    ))
-                })?;
-            let record = self
-                .graph_body_records
-                .namespace(&source)
-                .map_err(|error| refused(format!("graph namespace `{source}` refused: {error:?}")))?
-                .ok_or_else(|| {
-                    refused(format!(
-                        "graph namespace `{source}` was admitted by its header but has no frame"
-                    ))
-                })?;
+            let record = self.admitted_namespace_body(module)?;
             lowering_namespaces.push(Arc::clone(&record.header));
             package_roots.extend(record.header.package_roots.iter().cloned());
             *body = Some(record.body_ir);
         }
         Ok(())
+    }
+
+    /// Open exactly the graph frame authorized by an already admitted namespace header.
+    fn admitted_namespace_body(
+        &self,
+        module: &ParsedModule,
+    ) -> Result<incan_frontend::checker_records::GraphNamespaceRecord, CliDiagnosticFailure> {
+        let refused = |message: String| {
+            CliDiagnosticFailure::single(
+                "",
+                "",
+                diagnostics::CompileError::new(message, Span::default()),
+                diagnostics::DiagnosticPhase::Tooling,
+            )
+        };
+        let source = module
+            .file_path
+            .strip_prefix(&self.unit.project_root)
+            .map_err(|_| {
+                refused(format!(
+                    "admitted namespace {} is outside the project",
+                    module.file_path.display()
+                ))
+            })?
+            .to_string_lossy();
+        self.graph_body_records
+            .namespace(&source)
+            .map_err(|error| refused(format!("graph namespace `{source}` refused: {error:?}")))?
+            .ok_or_else(|| {
+                refused(format!(
+                    "graph namespace `{source}` was admitted by its header but has no frame"
+                ))
+            })
+    }
+
+    /// Validate the same receiver selection as a native request, without demanding the ordinary callable roots of
+    /// a check-only request. Replayed source namespaces are opened only when they own a selected fact.
+    pub(crate) fn check_receiver_inheritance(
+        &self,
+        modules: &[ParsedModule],
+        checked: &TypecheckedModules,
+    ) -> Result<(), CliDiagnosticFailure> {
+        if !modules.iter().any(has_extension) {
+            return Ok(());
+        }
+        let retained = (0..modules.len())
+            .map(|_| std::cell::OnceCell::new())
+            .collect::<Vec<_>>();
+        let namespace = |index: usize| {
+            if checked.header_admitted[index] {
+                retained[index]
+                    .get_or_init(|| self.admitted_namespace_body(&modules[index]))
+                    .as_ref()
+                    .map(|record| Some(&record.body_ir))
+                    .map_err(Clone::clone)
+            } else {
+                Ok(checked.namespace_bodies[index].as_ref())
+            }
+        };
+        let selection = ReceiverSelection::collect(modules, &checked.source_receivers, namespace, &self.unit.package)?;
+        let admitted = incan_frontend::executable_resolution::resolve_loaf_declarations_for_inheritance(
+            self.loaves(),
+            &BTreeSet::new(),
+            selection.parents(),
+            &BTreeSet::new(),
+            &Default::default(),
+        )
+        .map_err(|error| selection.unavailable(modules, error.to_string()))?;
+        selection.validate(modules, &checked.source_receivers, namespace, &admitted.modules, None)
     }
 
     /// Check the unit once and combine retained expansion errors with ordinary diagnostics and warnings.
@@ -651,26 +781,33 @@ impl CompilationSession {
         if self.unit.vocabulary {
             crate::vocabulary::validate_source(&ast, &self.unit, file_path)?;
         }
-        let file_path_display = file_path.to_string_lossy();
         {
-            let mut runtime = self.vocab_runtime.lock().map_err(|_| {
-                vec![diagnostics::CompileError::new(
-                    "vocabulary runtime owner is poisoned".to_string(),
-                    Span::default(),
-                )]
-            })?;
-            runtime.configure(
-                self.unit.vocab_admissions.clone(),
-                self.unit.project_root.clone(),
-                self.unit.vocab_policy.clone(),
-                self.unit.covered_by.clone(),
-            );
-            let expansion = vocab_desugar_pass::desugar_program_vocab_blocks_with_runtime(
-                &mut ast,
-                Some(file_path_display.as_ref()),
-                &self.loaves,
-                &mut runtime,
-            );
+            let mut runtime = if self.checked_metadata {
+                None
+            } else {
+                Some(self.vocab_runtime.lock().map_err(|_| {
+                    vec![diagnostics::CompileError::new(
+                        "vocabulary runtime owner is poisoned".to_string(),
+                        Span::default(),
+                    )]
+                })?)
+            };
+            let expansion = if let Some(runtime) = runtime.as_deref_mut() {
+                runtime.configure(
+                    self.unit.vocab_admissions.clone(),
+                    self.unit.project_root.clone(),
+                    self.unit.vocab_policy.clone(),
+                    self.unit.covered_by.clone(),
+                );
+                vocab_desugar_pass::desugar_program_vocab_blocks_with_runtime(
+                    &mut ast,
+                    Some(file_path.to_string_lossy().as_ref()),
+                    &self.loaves,
+                    runtime,
+                )
+            } else {
+                vocab_desugar_pass::retain_unexpanded_vocab_blocks(&mut ast, &self.loaves)
+            };
             let mut retained = self.desugar_diagnostics.lock().map_err(|_| {
                 vec![diagnostics::CompileError::new(
                     "vocabulary diagnostic owner is poisoned".into(),

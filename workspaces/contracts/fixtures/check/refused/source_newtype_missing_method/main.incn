@@ -1,0 +1,9 @@
+# behavior: a newtype returned by another source module refuses a method its declaration does not expose (#3840)
+# expect-diagnostic: INCAN-T0001
+
+import labels
+
+
+def main() -> None:
+    println(labels.label().text())
+    labels.label().missing()

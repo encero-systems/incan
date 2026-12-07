@@ -2,13 +2,13 @@
 //! call reads and assemble its Body IR, or name the modules a changed read reopens.
 
 use super::{
-    BTreeMap, BTreeSet, BodyIrModule, CanonicalSymbolId, CheckedProgram, CompilationAnalysis, CompilationSession,
-    LibraryManifest, PathBuf, PublicationFacts, RefusalReceipt, RetainedNamespaceBody, RootOrigin,
+    BTreeMap, BTreeSet, BodyIrModule, CanonicalSymbolId, CheckedProgram, CheckedSourceMetadata, CompilationAnalysis,
+    CompilationSession, LibraryManifest, PathBuf, PublicationFacts, RefusalReceipt, RetainedNamespaceBody, RootOrigin,
     RuntimeDependencyContext, RustFactsSetup, UnitDescription, UnitKind, callable_products, canonical_lowering_inputs,
-    checked_local_identities, collect_library_modules_detailed_with_session, collect_modules_detailed_with_session,
-    collect_test_entries, complete_dependency_context, graph_body_output, load_loaf_modules, lower_authored_modules,
-    program_entrypoints, required_loaf_identities, retained_body_call_requirements, retained_generated_member_owners,
-    retained_namespace_bodies, runtime_declarations, settle_lowering_witnesses, validate_module_declarations,
+    checked_local_identities, collect_test_entries, complete_dependency_context, graph_body_output, load_loaf_modules,
+    lower_authored_modules, program_entrypoints, required_loaf_identities, retained_body_call_requirements,
+    retained_generated_member_owners, retained_namespace_bodies, runtime_declarations, settle_lowering_witnesses,
+    validate_module_declarations,
 };
 
 pub(super) enum CheckedAttempt {
@@ -29,6 +29,8 @@ pub(super) struct AttemptRequest<'a> {
     pub(super) graph_body_output: Option<PathBuf>,
     pub(super) collect_codegraph: bool,
     pub(super) inspection: bool,
+    /// Check the library's sources for its checked metadata only: no Rust facts and no native verification.
+    pub(super) checked_metadata: bool,
 }
 
 /// Check the selected program and collect the current imports, physical owners and Body IR for this attempt.
@@ -57,7 +59,13 @@ pub(super) fn checked_attempt(
     let manifest = match observers.publication.take() {
         Some(publication) => Some(
             publication
-                .library_manifest(&modules, &modules[entry], unit, &session.contract_model_bundles)
+                .library_manifest(
+                    &modules,
+                    &modules[entry],
+                    unit,
+                    &analysis,
+                    &session.contract_model_bundles,
+                )
                 .map_err(|error| error.to_string())?,
         ),
         None => None,
@@ -65,7 +73,27 @@ pub(super) fn checked_attempt(
     let mut requested = required_loaf_identities(&modules, &analysis, package_identity)?;
     let checked_local = checked_local_identities(manifest.as_ref());
     let (runtime_callable_bindings, runtime_binding_scopes) = runtime_declarations(&session, manifest.as_ref())?;
-    let resolved = load_loaf_modules(session.loaves(), &requested, &checked_local, &Default::default())?;
+    let inheritance = analysis
+        .receiver_selection(&modules, package_identity)
+        .map_err(|failure| request.receipt.diagnostic(failure))?;
+    requested.extend(inheritance.parents().iter().cloned());
+    let resolved = incan_frontend::executable_resolution::resolve_loaf_declarations_for_inheritance(
+        session.loaves(),
+        &requested,
+        inheritance.parents(),
+        &checked_local,
+        &Default::default(),
+    )
+    .map_err(incan_driver::body_ir::BodyIrError::LoafDeclaration)
+    .map_err(|error| super::executable_diagnostics::checked_requirement(error, &modules, &analysis, &[], entry))?;
+    analysis
+        .validate_receiver_inheritance(
+            &inheritance,
+            &modules,
+            &resolved.modules,
+            library.then_some(package_identity),
+        )
+        .map_err(|failure| request.receipt.diagnostic(failure))?;
     drop(body_ir_inputs_invocation);
 
     let mut program = ProgramBodies::reaching(resolved, unit, entry);
@@ -151,6 +179,22 @@ pub(super) fn checked_attempt(
     Ok(CheckedAttempt::Complete(program))
 }
 
+/// Check a library once for its checked source metadata: analysis only, with no Body IR and no native products.
+pub(super) fn source_metadata_attempt(request: &AttemptRequest<'_>) -> Result<CheckedSourceMetadata, String> {
+    let _invocation = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::checked_modules", input = %request.unit.source.display()).entered();
+    let records = incan_frontend::checker_records::GraphBodyRecords::default();
+    let AnalyzedAttempt {
+        session,
+        modules,
+        mut observers,
+        analysis,
+        entry,
+        ..
+    } = analyzed_attempt(request, &records, true)?;
+    let path = modules[entry].file_path.clone();
+    super::source_metadata::finish(&session, &path, &modules, &analysis, observers.publication.take())
+}
+
 /// An attempt's collected modules, analyzed with every observer watching.
 struct AnalyzedAttempt {
     session: CompilationSession,
@@ -174,10 +218,26 @@ fn analyzed_attempt(
         resident,
         receipt,
         inspection,
+        checked_metadata,
         ..
     } = *request;
-    let (path, mut session, modules, tests) =
-        collect_attempt_modules(unit, rust, resident, receipt, graph_body_records)?;
+    let CollectedAttempt {
+        path,
+        mut session,
+        modules,
+        tests,
+        publication,
+    } = collect_attempt_modules(
+        AttemptSession {
+            unit,
+            rust,
+            resident,
+            receipt,
+            inspection,
+            checked_metadata,
+        },
+        graph_body_records,
+    )?;
     let library = unit.kind == UnitKind::Library;
     let mut observers = AttemptObservers {
         callable_products: callable_products::CallableProducts::prepare(unit, &mut session),
@@ -186,7 +246,7 @@ fn analyzed_attempt(
             unit.project_root.clone(),
             library,
         )?,
-        publication: library.then(|| PublicationFacts::new(unit.package.as_str()).for_inspection(inspection)),
+        publication,
         body_evaluations: 0,
     };
     let imports = {
@@ -239,43 +299,59 @@ fn restored_modules(
         .collect()
 }
 
+/// How one attempt opens its session and selects its sources.
+struct AttemptSession<'a> {
+    unit: &'a UnitDescription,
+    rust: &'a RustFactsSetup,
+    resident: bool,
+    receipt: &'a RefusalReceipt,
+    inspection: bool,
+    checked_metadata: bool,
+}
+
+/// An attempt's resolved entry, open session, collected modules and tests, and its library publication.
+struct CollectedAttempt {
+    path: PathBuf,
+    session: CompilationSession,
+    modules: Vec<incan_frontend::ParsedModule>,
+    tests: Vec<crate::test_unit::CollectedTest>,
+    publication: Option<PublicationFacts>,
+}
+
 /// Resolve the source, open the session for its unit, and collect its modules, test entries included.
 fn collect_attempt_modules(
-    unit: &UnitDescription,
-    rust: &RustFactsSetup,
-    resident: bool,
-    receipt: &RefusalReceipt,
+    attempt: AttemptSession<'_>,
     graph_body_records: &incan_frontend::checker_records::GraphBodyRecords,
-) -> Result<
-    (
-        PathBuf,
-        CompilationSession,
-        Vec<incan_frontend::ParsedModule>,
-        Vec<crate::test_unit::CollectedTest>,
-    ),
-    String,
-> {
+) -> Result<CollectedAttempt, String> {
+    let AttemptSession {
+        unit,
+        rust,
+        resident,
+        receipt,
+        inspection,
+        checked_metadata,
+    } = attempt;
     let path = unit
         .source
         .canonicalize()
         .map_err(|error| format!("cannot resolve source {}: {error}", unit.source.display()))?;
     // The resident process already keeps immutable readings. Its full canonical index needs no on-disk lookup
-    // footprint, whose directory census would otherwise be repeated before and after every source edit.
-    let session = if resident {
-        CompilationSession::new(unit)
+    // footprint, whose directory census would otherwise be repeated before and after every source edit. Checked
+    // metadata reads the source graph alone, so it opens no Rust facts.
+    let mut session = if checked_metadata {
+        CompilationSession::for_checked_metadata(unit, rust.caches.clone())
     } else {
-        CompilationSession::for_native_program(unit)
-    };
-    let mut session = session
-        .and_then(|session| session.with_rust_facts(rust))
-        .map_err(|error| error.to_string())?;
-    session.set_graph_body_records(graph_body_records.clone());
-    let mut modules = if unit.kind == UnitKind::Library {
-        collect_library_modules_detailed_with_session(path.clone(), &session)
-    } else {
-        collect_modules_detailed_with_session(path.clone(), &session)
+        let session = if resident {
+            CompilationSession::new(unit)
+        } else {
+            CompilationSession::for_native_program(unit)
+        };
+        session.and_then(|session| session.with_rust_facts(rust))
     }
-    .map_err(|failure| receipt.diagnostic(failure))?;
+    .map_err(|error| error.to_string())?;
+    session.set_graph_body_records(graph_body_records.clone());
+    let (mut modules, publication) =
+        super::library_sources::collect_attempt(&path, &session, receipt, inspection, checked_metadata)?;
     session
         .resolve_rust_facts(&modules)
         .map_err(|error| error.to_string())?;
@@ -290,7 +366,13 @@ fn collect_attempt_modules(
             .resolve_rust_facts(&modules)
             .map_err(|error| error.to_string())?;
     }
-    Ok((path, session, modules, collected.tests))
+    Ok(CollectedAttempt {
+        path,
+        session,
+        modules,
+        tests: collected.tests,
+        publication,
+    })
 }
 
 /// The attempt's source graph: its unit, entry, modules and their imports.
@@ -431,6 +513,7 @@ struct ProgramBodies {
     loaf_modules: usize,
     entry: usize,
     package_versions: BTreeMap<String, String>,
+    diagnostics: incan_semantics_core::executable_representation::ExecutableDiagnosticFacts,
     layout_admissions: incan_frontend::executable_resolution::LinkedLayoutAdmissions,
     reached_loaves: BTreeMap<String, Vec<Vec<CanonicalSymbolId>>>,
 }
@@ -458,6 +541,7 @@ impl ProgramBodies {
             loaf_modules,
             entry: entry + loaf_modules,
             package_versions,
+            diagnostics: resolved.diagnostics,
             layout_admissions: resolved.layout_admissions,
             reached_loaves: resolved.entries,
         }
@@ -488,14 +572,28 @@ impl ProgramBodies {
             return Ok(());
         }
         requested.extend(retained_requirements);
-        let resolved = load_loaf_modules(session.loaves(), requested, checked_local, &self.layout_admissions)?;
+        let authored = &self.bodies[self.loaf_modules..];
+        let resolved = load_loaf_modules(session.loaves(), requested, checked_local, &self.layout_admissions).map_err(
+            |error| {
+                super::executable_diagnostics::checked_requirement(
+                    error,
+                    modules,
+                    analysis,
+                    authored,
+                    self.entry - self.loaf_modules,
+                )
+            },
+        )?;
         self.layout_admissions.extend(resolved.layout_admissions);
         self.package_versions.extend(resolved.package_versions);
+        self.diagnostics = resolved.diagnostics;
         self.reached_loaves = resolved.entries;
         let mut authored = self.bodies.split_off(self.loaf_modules);
         let authored_files = self.files.split_off(self.loaf_modules);
         self.entry = self.entry - self.loaf_modules + resolved.modules.len();
-        self.bodies = resolved.modules;
+        let mut dependency_modules = resolved.modules;
+        super::inheritance::retain_provider_receivers(&mut self.bodies, &mut dependency_modules);
+        self.bodies = dependency_modules;
         self.loaf_modules = self.bodies.len();
         self.files = self
             .bodies
@@ -725,6 +823,7 @@ impl AttemptProducts {
                         .collect(),
                     checked_local: checked_local.clone(),
                     package_versions: program.package_versions,
+                    diagnostics: std::sync::Arc::new(program.diagnostics),
                     layout_admissions: program.layout_admissions,
                     package: package_identity.to_owned(),
                     layout_modules: Vec::new(),

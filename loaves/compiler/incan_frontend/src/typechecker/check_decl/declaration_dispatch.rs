@@ -291,7 +291,8 @@ impl TypeChecker {
                 SemanticSourceTargetKind::GenericBinder,
             );
         }
-        self.validate_type_param_bound_type_names(&alias.type_params);
+        self.check_declaration_type_param_bounds(&alias.type_params);
+        self.enter_owner_bound_scope(&alias.type_params);
         self.refuse_unsupported_callable_markers(
             &alias.type_params,
             CallableMarkerOwner::Nominal {
@@ -300,6 +301,7 @@ impl TypeChecker {
             },
         );
         let _ = self.resolve_type_checked(&alias.target);
+        self.current_type_param_bound_details.pop();
         self.symbols.exit_scope();
     }
 
@@ -331,8 +333,8 @@ impl TypeChecker {
                 && !self.types_compatible(&actual, &param.ty)
             {
                 self.errors.push(errors::type_mismatch(
-                    &param.ty.to_string(),
-                    &actual.to_string(),
+                    &self.diagnostic_type(&param.ty),
+                    &self.diagnostic_type(&actual),
                     arg.value.span,
                 ));
             }
@@ -471,8 +473,8 @@ impl TypeChecker {
                     && !self.types_compatible(&actual, &expected_ty)
                 {
                     self.errors.push(errors::type_mismatch(
-                        &expected_ty.to_string(),
-                        &actual.to_string(),
+                        &self.diagnostic_type(&expected_ty),
+                        &self.diagnostic_type(&actual),
                         arg.value.span,
                     ));
                 }

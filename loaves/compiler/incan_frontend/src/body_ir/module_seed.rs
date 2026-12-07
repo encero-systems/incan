@@ -58,6 +58,7 @@ pub(super) fn build_module_seed_observed(
         fieldless_enum_declarations,
         value_enum_declarations,
     } = collect_declaration_skeletons(program, &module_identity, type_info);
+    super::class_inheritance::include_provider_members(&mut nominal_declarations, context);
     let local_enum_declarations = collect_visible_enum_declarations(&enum_declarations, context);
     let local_receiver_methods = collect_local_receiver_methods(program, type_info);
     // Immutable values bind to retained layout skeletons before deferred defaults are attached.
@@ -108,7 +109,8 @@ pub(super) fn build_module_seed_observed(
     defaults::attach_nominal_field_defaults(program, &mut nominal_declarations, &lowering_facts);
     defaults::attach_method_partial_defaults(program, &mut nominal_declarations, &lowering_facts);
     let mut bodies = lower_source_bodies(program, &lowering_facts, include_inline_tests, observer);
-    let mut static_declarations = collect_source_storage(program, &lowering_facts, &constant_declarations);
+    let mut static_declarations =
+        collect_source_storage(program, &lowering_facts, &constant_declarations, &nominal_declarations);
     let decorated_bindings =
         decorated_bindings::collect(program, &lowering_facts, &mut bodies, &mut static_declarations);
     record_built_bodies(type_info, &bodies);
@@ -117,6 +119,7 @@ pub(super) fn build_module_seed_observed(
     registry_effects::collect(program, &lowering_facts, &mut static_declarations);
     let published_callables = published_callables::collect(program, &bodies);
     bir::BodyIrModule {
+        inherited_receiver_bodies: Vec::new(),
         published_callables,
         runtime_callable_bindings: Vec::new(),
         runtime_binding_scopes: Vec::new(),
@@ -221,9 +224,10 @@ pub(super) fn collect_source_storage(
     program: &ast::Program,
     facts: &BodyIrLoweringFacts<'_, '_>,
     constants: &[bir::ConstantDeclaration],
+    nominals: &[bir::NominalDeclaration],
 ) -> Vec<bir::StaticDeclaration> {
     let mut declarations = collect::collect_statics(program, facts);
-    declarations.extend(collect::collect_computed_constants(program, facts, constants));
+    declarations.extend(collect::collect_computed_constants(program, facts, constants, nominals));
     declarations
 }
 
@@ -393,6 +397,7 @@ pub(super) fn retain_module_representations(
     selected: &HashSet<CanonicalSymbolId>,
 ) {
     source_comparison::retain_equality_borrows(module, selected);
+    retain_authored_standard_dispatch(module, type_info);
     let opaque_carriers = opaque_returns::collect(module, type_info);
     // Retain source trait annotations before local opaque propagation replaces return types with model witnesses.
     trait_values::retain_inputs(module, program, type_info, context, selected);
@@ -401,6 +406,30 @@ pub(super) fn retain_module_representations(
     nominal_carriers::retain(module, type_info, context, selected);
     primitive_adapters::retain(module);
     union_layouts::retain(module);
+}
+
+/// Publish implicit standard implementations after selecting native comparison bridges. These slots dispatch through
+/// their source bodies with the original input contract. A written adoption already has its own checked record.
+fn retain_authored_standard_dispatch(module: &mut bir::BodyIrModule, type_info: &TypeCheckInfo) {
+    for checked in &type_info.declarations.authored_standard_implementations {
+        let owner_retained = module
+            .nominal_declarations
+            .iter()
+            .any(|declaration| declaration.canonical == checked.owner)
+            || module
+                .enum_declarations
+                .iter()
+                .any(|declaration| declaration.canonical == checked.owner);
+        if owner_retained
+            && !module.trait_implementations.iter().any(|record| {
+                record.owner == checked.owner
+                    && record.method == checked.method
+                    && record.slot_arguments == checked.slot_arguments
+            })
+        {
+            module.trait_implementations.push(checked.clone());
+        }
+    }
 }
 
 /// Collect the identity-bearing leaves of `ty` with their structural paths below `path`, through generic arguments and

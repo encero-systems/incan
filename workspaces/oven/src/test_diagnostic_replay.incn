@@ -1,12 +1,14 @@
-"""Compilation warnings survive executable reuse and follow the source into a copied project."""
+"""Compilation warnings follow selected results across reused dependencies, modules, and projects."""
 
 from rust::std::process import Command
 from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
+from std.json import JsonValue
 from files import make_directory, write
-from lowering_record_fixtures import stop_example_engine
-from scratch import scratch_directory
+from lowering_record_fixtures import command_proof, proof_count, stop_example_engine
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from std.testing import fixture as test_fixture
 from pub::incan_platform.error_text import io_result
 
 
@@ -54,3 +56,111 @@ def program_warnings(binary: str, project: Path, store: Path) -> Result[bytes, s
         return Err(f"{project.0}: {errors}")
     assert outcome.stdout == b"4\n"
     return Ok(outcome.stderr)
+
+
+pub def test_release_replays_dependency_and_unchanged_module_diagnostics() -> Result[None, str]:
+    """Keep the original diagnostic locations across unchanged and edited requests through the same Bakery."""
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    kept = root.joinpath("kept")
+    fresh = root.joinpath("fresh")
+    mut result = compare_release_diagnostics(binary, root, kept, fresh)
+    for store in [kept, fresh]:
+        if store.is_dir():
+            if let Err(reason) = stop_example_engine(binary, store):
+                if result.is_ok():
+                    result = Err(reason)
+    return result
+
+
+def compare_release_diagnostics(binary: str, root: Path, kept: Path, fresh: Path) -> Result[None, str]:
+    """Measure the dependency warning on an unchanged hit and the module warning after a dependency body edit."""
+    app = root.joinpath("app")
+    leaf = write_warning_workspace(root)?
+    before, initial_work = release_diagnostics(binary, app, kept, "before\nprovider\nconsumer\n")?
+    unchanged, unchanged_work = release_diagnostics(binary, app, kept, "before\nprovider\nconsumer\n")?
+    write(leaf, "pub def label() -> str:\n    return \"after!\"\n")?
+    edited, edited_work = release_diagnostics(binary, app, kept, "after!\nprovider\nconsumer\n")?
+    io_result(app.joinpath("target").remove_tree())?
+    independent, fresh_work = release_diagnostics(binary, app, fresh, "after!\nprovider\nconsumer\n")?
+
+    before_text = from_utf8(before).map_err((error) => str(error))?
+    fresh_text = from_utf8(independent).map_err((error) => str(error))?
+    for diagnostics in [before_text, fresh_text]:
+        for location in ["provider/src/lib.incn:3:14", "app/src/steady.incn:3:14"]:
+            if location not in diagnostics or "INCAN-T0125" not in diagnostics:
+                return Err(f"the cold build did not report {location}:\n{diagnostics}")
+    if unchanged != before or edited != independent:
+        unchanged_text = from_utf8(unchanged).map_err((error) => str(error))?
+        edited_text = from_utf8(edited).map_err((error) => str(error))?
+        initial_bodies = proof_count(initial_work, "body_evaluations")?
+        unchanged_bodies = proof_count(unchanged_work, "body_evaluations")?
+        edited_bodies = proof_count(edited_work, "body_evaluations")?
+        fresh_bodies = proof_count(fresh_work, "body_evaluations")?
+        return Err(
+            f"initial ({initial_bodies} bodies):\n{before_text}\n"
+            + f"unchanged ({unchanged_bodies} bodies):\n{unchanged_text}\n"
+            + f"edited ({edited_bodies} bodies):\n{edited_text}\n"
+            + f"independent ({fresh_bodies} bodies):\n{fresh_text}",
+        )
+    for metric in ["body_evaluations", "native_bakes"]:
+        if proof_count(unchanged_work, metric)? != 0:
+            return Err(f"the unchanged run repeated {metric}")
+    if proof_count(edited_work, "body_ir_evaluations")? != 0:
+        return Err("the dependency edit evaluated the unchanged application's Body IR again")
+    if proof_count(edited_work, "body_evaluations")? >= proof_count(fresh_work, "body_evaluations")?:
+        return Err("the edited run repeated the independent build's body checking")
+    return Ok(None)
+
+
+def write_warning_workspace(root: Path) -> Result[Path, str]:
+    """Create a three-Loaf workspace with a warning in the provider and one in an unchanged app module."""
+    for member in ["app", "provider", "leaf"]:
+        io_result(root.joinpath(f"{member}/src").mkdir(true, true))?
+    write(root.joinpath("loaf.toml"), "[workspace]\nmembers = [\"app\", \"provider\", \"leaf\"]\n")?
+    write(
+        root.joinpath("app/loaf.toml"),
+        "[project]\nname = \"warning_app\"\nversion = \"0.1.0\"\n"
+        + "[project.scripts]\nmain = \"src/main.incn\"\n"
+        + "[dependencies]\nprovider = { path = \"../provider\" }\nleaf = { path = \"../leaf\" }\n",
+    )?
+    write(root.joinpath("provider/loaf.toml"), "[project]\nname = \"provider\"\nversion = \"0.1.0\"\n")?
+    write(root.joinpath("leaf/loaf.toml"), "[project]\nname = \"leaf\"\nversion = \"0.1.0\"\n")?
+    leaf = root.joinpath("leaf/src/lib.incn")
+    write(leaf, "pub def label() -> str:\n    return \"before\"\n")?
+    write(root.joinpath("provider/src/lib.incn"), copying_function("provided", "provider"))?
+    write(root.joinpath("app/src/steady.incn"), copying_function("steady", "consumer"))?
+    write(
+        root.joinpath("app/src/main.incn"),
+        "from pub::leaf import label\nfrom pub::provider import provided\nfrom crate.steady import steady\n\n"
+        + "def main() -> None:\n    println(label())\n    println(provided())\n    println(steady())\n",
+    )?
+    return Ok(leaf)
+
+
+def copying_function(name: str, value: str) -> str:
+    """A stable copy diagnostic in the named function, with a value the executable must print."""
+    return f"pub def {name}() -> str:\n    fields = [\"{value}\"]\n    picked = fields[0]\n    return picked\n"
+
+
+def release_diagnostics(binary: str, app: Path, store: Path, expected: str) -> Result[tuple[bytes, JsonValue], str]:
+    """Run the release program through the resident engine and return its diagnostic stream and proof."""
+    mut command = Command.new(binary)
+    command.args(["run", "src/main.incn", "--profile", "release", "--engine-report"]).current_dir(app.0)
+    command.env("OVEN_ENGINE_BINARY", binary).env("INCAN_BAKERY", store.0)
+    command.env_remove("INCAN_ENGINE_TRACE").env_remove("INCAN_NATIVE_TIMING").env_remove("OVEN_TRACE")
+    outcome = command.output().map_err((error) => str(error))?
+    output = from_utf8(outcome.stdout).map_err((error) => str(error))?
+    if not outcome.status.success() or "\n".join(output.split("\n")[1:]) != expected:
+        errors = from_utf8(outcome.stderr).map_err((error) => str(error))?
+        return Err(f"release program failed or printed unexpected output:\n{errors}")
+    return Ok((outcome.stderr, command_proof(outcome.stdout)?))
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

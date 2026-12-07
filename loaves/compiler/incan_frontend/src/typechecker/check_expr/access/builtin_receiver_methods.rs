@@ -139,6 +139,9 @@ impl TypeChecker {
                 vec![ResolvedType::Str, ResolvedType::Named("ValidationError".to_string())],
             ));
         }
+        if matches!(base_ty, ResolvedType::Str) && call.method == string_methods::as_str(StringMethodId::Slice) {
+            return Some(self.check_string_slice_method_call(call, arg_types));
+        }
         let selected = if matches!(base_ty, ResolvedType::Str) {
             runtime_string_method_identity_and_return(call.method)
         } else if is_frozen_str(base_ty) {
@@ -217,7 +220,7 @@ impl TypeChecker {
             && matches!(&call.base.node, Expr::MethodCall(_, name, _, _) if name == "get")
         {
             self.errors.push(
-                errors::missing_method(&base_ty.to_string(), call.method, call.span).with_hint(format!(
+                errors::missing_method(&self.diagnostic_type(base_ty), call.method, call.span).with_hint(format!(
                     "`get` returns the stored value itself, so `.{}()` has nothing to do; remove it",
                     call.method,
                 )),
@@ -247,8 +250,8 @@ impl TypeChecker {
                     && !self.unwrap_or_default_fits_payload(default, &inner)
                 {
                     self.errors.push(errors::type_mismatch(
-                        &inner.to_string(),
-                        &default.to_string(),
+                        &self.diagnostic_type(&inner),
+                        &self.diagnostic_type(default),
                         call.span,
                     ));
                 }
@@ -293,8 +296,8 @@ impl TypeChecker {
                     && !self.unwrap_or_default_fits_payload(default, &ok_ty)
                 {
                     self.errors.push(errors::type_mismatch(
-                        &ok_ty.to_string(),
-                        &default.to_string(),
+                        &self.diagnostic_type(&ok_ty),
+                        &self.diagnostic_type(default),
                         call.span,
                     ));
                 }
@@ -394,8 +397,8 @@ impl TypeChecker {
                     && !self.types_compatible(argument, &element)
                 {
                     self.errors.push(errors::type_mismatch(
-                        &element.to_string(),
-                        &argument.to_string(),
+                        &self.diagnostic_type(&element),
+                        &self.diagnostic_type(argument),
                         call.span,
                     ));
                 } else if let (Some(argument), Some(CallArg::Positional(value))) =
@@ -404,10 +407,19 @@ impl TypeChecker {
                     // The list stores its own element: a borrowed value is cloned into it (RFC 164).
                     self.record_value_destination_if_compatible(value.span, argument, &element);
                 }
-                let fresh = matches!(call.args.first(), Some(CallArg::Positional(value) | CallArg::Named(_, value)) if self.is_fresh_value(value));
+                // The list keeps the value, as an `Owned[T]` input does (RFC 164): a new value moves in, and so does a
+                // binding the body gives up, which the end of the body decides. Anything else is copied (#1821, #3894).
+                let value = match call.args.first() {
+                    Some(CallArg::Positional(value) | CallArg::Named(_, value)) => Some(value),
+                    _ => None,
+                };
+                let fresh = value.is_some_and(|value| self.is_fresh_value(value));
                 if !fresh && !self.is_copy_type(clone_ty) && !self.is_clone_type(clone_ty) {
-                    self.errors
-                        .push(errors::list_append_requires_clone(&clone_ty.to_string(), call.span));
+                    let element = self.diagnostic_type(clone_ty);
+                    if !value.is_some_and(|value| self.retain_appended_binding(call.span, value, &element)) {
+                        self.errors
+                            .push(errors::list_append_requires_clone(&element, call.span));
+                    }
                 }
                 ResolvedType::Unit
             }
@@ -417,21 +429,25 @@ impl TypeChecker {
                     && !self.types_compatible(argument, &other_list)
                 {
                     self.errors.push(errors::type_mismatch(
-                        &other_list.to_string(),
-                        &argument.to_string(),
+                        &self.diagnostic_type(&other_list),
+                        &self.diagnostic_type(argument),
                         call.span,
                     ));
                 }
                 if !self.is_copy_type(&element) && !self.is_clone_type(&element) {
-                    self.errors
-                        .push(errors::list_extend_requires_clone(&element.to_string(), call.span));
+                    self.errors.push(errors::list_extend_requires_clone(
+                        &self.diagnostic_type(&element),
+                        call.span,
+                    ));
                 }
                 ResolvedType::Unit
             }
             list_methods::ListMethodId::Clone => {
                 if !self.is_copy_type(&element) && !self.is_clone_type(&element) {
-                    self.errors
-                        .push(errors::list_clone_requires_clone(&element.to_string(), call.span));
+                    self.errors.push(errors::list_clone_requires_clone(
+                        &self.diagnostic_type(&element),
+                        call.span,
+                    ));
                 }
                 list_ty(element.clone())
             }
@@ -499,8 +515,10 @@ impl TypeChecker {
         }
         let inner = arguments.first().cloned().unwrap_or(ResolvedType::Unknown);
         if !self.is_copy_type(&inner) && !self.is_clone_type(&inner) && !matches!(inner, ResolvedType::RustPath(_)) {
-            self.errors
-                .push(errors::list_clone_requires_clone(&inner.to_string(), call.span));
+            self.errors.push(errors::list_clone_requires_clone(
+                &self.diagnostic_type(&inner),
+                call.span,
+            ));
         }
         option_ty(inner)
     }

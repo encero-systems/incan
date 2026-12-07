@@ -1,0 +1,131 @@
+# behavior: generic classes implement trailing Source methods and inherit trait defaults like plain classes (#2949)
+# expect-stdout:
+#   invalid Crumb input for planned: cannot read u8
+#   invalid Crumb input for planned: expected row, found column
+#   plain: numeric range
+#   plain: shape mismatch
+#   planned: numeric range
+#   planned: shape mismatch
+#   direct: shape mismatch
+
+from std.primitives.crumb import CrumbError
+from std.primitives.reflection import DecimalValue, FieldInfo, Reconstruct, SequenceKind, ShapeInfo, Source, VariantInfo
+from trait_defaults import report_inherited_defaults
+
+
+trait Plan:
+    def message(self) -> str
+
+
+model DecodePlan with Plan:
+    message_text: str
+
+    def message(self) -> str:
+        return self.message_text
+
+
+class PlannedSource[P with Plan] with Source[CrumbError]:
+    pub plan: P
+
+    def bool(mut self) -> Result[bool, CrumbError]:
+        return Err(CrumbError.invalid_input(self.plan.message()))
+
+    def str(mut self) -> Result[str, CrumbError]:
+        return Err(CrumbError.invalid_input(self.plan.message()))
+
+    def bytes(mut self) -> Result[bytes, CrumbError]:
+        return Err(CrumbError.invalid_input(self.plan.message()))
+
+    def integer(mut self) -> Result[i128, CrumbError]:
+        return Err(CrumbError.invalid_input(self.plan.message()))
+
+    def unsigned(mut self) -> Result[u128, CrumbError]:
+        return Err(CrumbError.invalid_input(self.plan.message()))
+
+    def float(mut self) -> Result[f64, CrumbError]:
+        return Err(CrumbError.invalid_input(self.plan.message()))
+
+    def decimal(mut self) -> Result[DecimalValue, CrumbError]:
+        return Err(CrumbError.invalid_input(self.plan.message()))
+
+    def none(mut self) -> Result[None, CrumbError]:
+        return Err(CrumbError.invalid_input(self.plan.message()))
+
+    def some[V with Reconstruct](mut self) -> Result[Option[V], CrumbError]:
+        return Err(CrumbError.invalid_input(self.plan.message()))
+
+    def begin_sequence(mut self, kind: SequenceKind) -> Result[None, CrumbError]:
+        return Err(CrumbError.invalid_input(self.plan.message()))
+
+    def element[V with Reconstruct](mut self) -> Result[Option[V], CrumbError]:
+        return Err(CrumbError.invalid_input(self.plan.message()))
+
+    def end_sequence(mut self) -> Result[None, CrumbError]:
+        return Err(CrumbError.invalid_input(self.plan.message()))
+
+    def begin_dict(mut self) -> Result[None, CrumbError]:
+        return Err(CrumbError.invalid_input(self.plan.message()))
+
+    def entry[K with Reconstruct, V with Reconstruct](mut self) -> Result[Option[tuple[K, V]], CrumbError]:
+        return Err(CrumbError.invalid_input(self.plan.message()))
+
+    def end_dict(mut self) -> Result[None, CrumbError]:
+        return Err(CrumbError.invalid_input(self.plan.message()))
+
+    def begin_model(mut self, shape: ShapeInfo) -> Result[None, CrumbError]:
+        return Err(CrumbError.invalid_input(self.plan.message()))
+
+    def field[V with Reconstruct](mut self, info: FieldInfo) -> Result[Option[V], CrumbError]:
+        return Err(CrumbError.invalid_input(self.plan.message()))
+
+    def end_model(mut self) -> Result[None, CrumbError]:
+        return Err(CrumbError.invalid_input(self.plan.message()))
+
+    def begin_variant(mut self, shape: ShapeInfo) -> Result[VariantInfo, CrumbError]:
+        return Err(CrumbError.invalid_input(self.plan.message()))
+
+    def end_variant(mut self) -> Result[None, CrumbError]:
+        return Err(CrumbError.invalid_input(self.plan.message()))
+
+    def member(mut self) -> Result[FrozenStr, CrumbError]:
+        return Err(CrumbError.invalid_input(self.plan.message()))
+
+    def reference(mut self, kind: FrozenStr) -> Result[FrozenBytes, CrumbError]:
+        return Err(CrumbError.invalid_input(self.plan.message()))
+
+    def missing(mut self, info: FieldInfo) -> CrumbError:
+        return CrumbError.invalid_input(self.plan.message())
+
+    def takes_default(self, info: FieldInfo) -> bool:
+        return false
+
+    def invalid(mut self, error: ValidationError) -> CrumbError:
+        return CrumbError.invalid_input(self.plan.message())
+
+    def collects(self) -> bool:
+        return false
+
+    def collected(self) -> Option[CrumbError]:
+        return None
+
+    def malformed(mut self, reason: str) -> CrumbError:
+        return CrumbError.invalid_input(self.plan.message())
+
+    def numeric_range(mut self, requested_type: FrozenStr) -> CrumbError:
+        """Describe the failed conversion at the plan's location."""
+        return CrumbError.invalid_input(f"{self.plan.message()}: cannot read {requested_type}")
+
+    def shape_mismatch(mut self, expected: FrozenStr, actual: FrozenStr) -> CrumbError:
+        """Describe both shapes at the plan's location."""
+        return CrumbError.invalid_input(f"{self.plan.message()}: expected {expected}, found {actual}")
+
+
+def describe[S with Source[CrumbError]](mut source: S) -> None:
+    println(source.numeric_range("u8").message())
+    println(source.shape_mismatch("row", "column").message())
+
+
+def main() -> None:
+    """Call both trailing Source methods and the local trait defaults."""
+    describe(PlannedSource(plan=DecodePlan(message_text="planned")))
+    report_inherited_defaults()

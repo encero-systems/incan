@@ -1,5 +1,6 @@
 """Atomic ranked-graph publication for compiler values, completed receipts and their forward and reverse edges."""
 
+from rust::std::rc import Rc
 from cfg_predicate import identifier
 from compiler_body_keys import EXECUTABLE_BODY_PROFILE
 from pub::internal_models.executable_scope import EXECUTABLE_SCOPE_FAMILY
@@ -311,8 +312,10 @@ pub def matching_plan_evaluation(
         Lookup.Found(value) => value
         _ => return Err("selected compiler evaluation is incomplete")
     mut verified: Dict[str, tuple[RecordRequest, str]] = {}
+    # Outside a transaction, no read is left to another writer.
+    written: set[str] = set()
     if cutoff.revalidates(evaluation.output) and not witnesses_validate(
-        selected, evaluation.receipt_root, receipt, verified,
+        selected, evaluation.receipt_root, receipt, verified, written,
     )?:
         return Ok(None)
     if mapped.len() != len(expected) or not mapped.0.as_bytes().starts_with(expected):
@@ -389,8 +392,10 @@ def select_evaluation(
         # this frame when both were published in one transaction, so the value is hashed once, there.
         note_graph_demand("evaluation-value", selected, value_key)
         value = required_value(selected, value_key)?
+    # Outside a transaction, no read is left to another writer.
+    written: set[str] = set()
     if cutoff.revalidates(value_key) and not witnesses_validate(
-        selected, evaluation.receipt_root, receipt, selected_witnesses,
+        selected, evaluation.receipt_root, receipt, selected_witnesses, written,
     )?:
         return Ok(None)
     # A checked row is already authenticated by this snapshot and the evaluation digest. Its complete
@@ -466,7 +471,7 @@ pub class PlanImportReach:
         if certificate in self.groups:
             return Ok(self.groups[certificate])
         mut included = true
-        if let Some(value) = store_result(get(selected, "incan.compiler.namespace-order\t" + certificate))?:
+        if let Some(value) = store_result(get(selected, namespace_order_key(certificate)))?:
             order = decode_namespace_order(value, self.origin)?
             if order.evidence != certificate:
                 return Err("plan namespace certificate differs from its content identity")
@@ -917,10 +922,11 @@ pub def retire_executable_predecessors(selected: Snapshot, mut transaction: Tran
     body_slots = OutputSlots(origin=origin, identity_profile="incan.stable-declaration/1")
     for prior in family_outputs(selected, "body-ir", checker, Some(body_slots))?:
         retire_output(transaction, checker, decode_record_key(prior)?)?
-    namespace_slots = OutputSlots(origin=origin, identity_profile="incan.editable-namespace-crumb/7")
-    for family in ["namespace", "namespace-header", "namespace-layout"]:
-        for prior in family_outputs(selected, family, checker, Some(namespace_slots))?:
-            retire_output(transaction, checker, decode_record_key(prior)?)?
+    for existing in ["incan.editable-namespace-crumb/7", "incan.editable-namespace-crumb/8"]:
+        namespace_slots = OutputSlots(origin=origin, identity_profile=existing)
+        for family in ["namespace", "namespace-header", "namespace-layout"]:
+            for prior in family_outputs(selected, family, checker, Some(namespace_slots))?:
+                retire_output(transaction, checker, decode_record_key(prior)?)?
     return Ok(None)
 
 
@@ -961,13 +967,14 @@ pub def supersede_outputs(selected: Snapshot, mut transaction: Transaction) -> R
     return Ok(None)
 
 
-pub def output_replacements(writes: Borrowed[list[Write]]) -> tuple[Dict[str, int], set[str], set[str]]:
+pub def output_replacements(writes: Borrowed[list[Rc[Write]]]) -> tuple[Dict[str, int], set[str], set[str]]:
     """Collect replacement write positions, output slots, and source scopes renewed by this transaction."""
     mut writing: Dict[str, int] = {}
     mut slots: set[str] = set()
     mut renewed_scopes: set[str] = set()
     mut position = -1
-    for write in writes:
+    for staged in writes:
+        let write: Borrowed[Write] = staged.as_ref()
         position += 1
         key = write.key
         if key.startswith("incan.engine.output/2\t") and len(key.split("\t")) == 7:
@@ -1096,12 +1103,27 @@ pub def evaluation_record_key(profile: str, output: str) -> str:
     return "incan.engine.evaluation\t" + identity
 
 
-def output_index_key(profile: str, output: str) -> Result[str, str]:
+pub def namespace_order_key(certificate: str) -> str:
+    """Name the namespace order page that a producer's preparation certifies."""
+    return "incan.compiler.namespace-order\t" + certificate
+
+
+pub def output_index_key(profile: str, output: str) -> Result[str, str]:
     """
     Where one profile's current output of a slot is indexed: under the slot, not the output's evaluated context, so the
     next evaluation of the slot writes its entry over the earlier one's. The entry's value is the output's record key.
     """
     return Ok("incan.engine.output/2\t" + profile + "\t" + record_slot(output)?)
+
+
+pub def evaluation_keys(receipt_key: str, receipt: ReadReceipt) -> Result[list[str], str]:
+    """Every key `prepare_evaluation` writes for the evaluation whose receipt is staged under `receipt_key`."""
+    profile = receipt.scope.profile
+    value_key = encode_record_key(receipt.preparation.output)?
+    mut written = [value_key, receipt_key, evaluation_record_key(profile, value_key)]
+    written.append(output_index_key(profile, value_key)?)
+    written.extend(incoming_keys(forward_reads(value_key, profile, normalized_edges(receipt.witnesses)?))?)
+    return Ok(written)
 
 
 pub def decode_record_key(encoded: str) -> Result[RecordKey, str]:
@@ -1163,13 +1185,19 @@ def current_reader(selected: Snapshot, profile: str, reader: str) -> Result[Opti
         None => return Ok(None)
 
 
-def witnesses_validate(
+pub def witnesses_validate(
     selected: Snapshot,
     receipt_root: str,
     receipt: ReadReceipt,
     mut verified: Dict[str, tuple[RecordRequest, str]],
+    outside: Borrowed[set[str]],
 ) -> Result[bool, str]:
-    """Authenticate each exact dependency request in the pinned view and compare its invalidation meaning."""
+    """
+    Authenticate each exact dependency request in the pinned view and compare its invalidation meaning. A read of a
+    record whose key `outside` holds is left to the transaction that writes that record; a validation outside any
+    transaction passes an empty set. The set is read where it is, never copied, since one transaction validates each
+    of its evaluations against the same set.
+    """
     scope = ReadScope(snapshot=selected.digest, profile=receipt.scope.profile)
     mut roots: list[str] = []
     for witness in receipt.witnesses:
@@ -1179,6 +1207,8 @@ def witnesses_validate(
         witness = receipt.witnesses[index]
         request = witness_request(witness)
         key = roots[index]
+        if key in outside:
+            continue
         if let ReadWitness.Found(expected, _) = witness:
             if key in verified:
                 known = verified[key]
@@ -1220,7 +1250,7 @@ def witnesses_validate(
     return Ok(true)
 
 
-def witness_request(witness: ReadWitness) -> RecordRequest:
+pub def witness_request(witness: ReadWitness) -> RecordRequest:
     """Return the exact request retained by one typed witness."""
     match witness:
         ReadWitness.Found(found, _) => return found.request

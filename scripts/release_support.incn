@@ -19,10 +19,11 @@ from std.json import JsonValue
 from std.regex import Regex
 from pub::incan_platform.probes import ProcessResource, process_table
 from pub::incan_platform.directory_retention import portable_tree_digest
+from pub::incan_platform.toolchain_location import selected_generation
 from check_support import compile_pattern, io_result, json_result, make_directory, read, write
 from proc_identities import linux_identity_rows
 
-pub const TOOLCHAIN_VERSION: str = "0.6.0-dev.13"
+pub const TOOLCHAIN_VERSION: str = "0.6.0-dev.14"
 pub const TOOLCHAIN_DIRECTORY: str = "toolchains/" + TOOLCHAIN_VERSION
 pub const FAMILIES: FrozenList[str] = [
     "behavior",
@@ -517,33 +518,6 @@ pub def counts_json(counts: Counts) -> JsonValue:
     )
 
 
-pub def release_receipt(
-    source_sha: str,
-    host: str,
-    outcome: str,
-    phase: str,
-    exit_code: int,
-    elapsed_seconds: int,
-    tree_bytes: JsonValue,
-    artifacts: Dict[str, JsonValue],
-    compiler_build: str,
-    contracts: JsonValue,
-    oven_tests: JsonValue,
-    baseline_parity: JsonValue,
-    reference: JsonValue = JsonValue.null(),
-) -> JsonValue:
-    """Build the stable `incan.release-rehearsal/1` receipt without reading process or filesystem state."""
-    return JsonValue.object(
-        {"schema": JsonValue.string("incan.release-rehearsal/1"), "source_sha": JsonValue.string(source_sha), "host": JsonValue.string(
-            host,
-        ), "outcome": JsonValue.string(outcome), "phase": JsonValue.string(phase), "exit_code": JsonValue.int(exit_code), "elapsed_seconds": JsonValue.int(
-            elapsed_seconds,
-        ), "tree_bytes": tree_bytes, "sha256": JsonValue.object(artifacts), "compiler_build": JsonValue.string(
-            compiler_build,
-        ), "contracts": contracts, "oven_tests": oven_tests, "baseline_parity": baseline_parity, "reference": reference},
-    )
-
-
 pub def digest(path: Path) -> Result[str, str]:
     """Return a file's lowercase SHA-256 digest; a file that cannot be read is named in the refusal."""
     return Ok(hexlify(file_digest(path, "sha256").map_err((error) => f"cannot digest {path.0}: {error.message()}")?))
@@ -555,14 +529,17 @@ pub def seed_toolchain_directory(seed_home: Path) -> Result[str, str]:
 
     A seed of the previous dev line builds the next one, so the two names differ exactly when the line's version moved.
     """
-    toolchains = seed_home.joinpath("toolchains")
-    entries = io_result(toolchains.iterdir())?
-    versions = sorted([entry.name() for entry in entries if entry.joinpath("toolchain.json").is_file()])
-    if len(versions) == 0:
-        return Err(f"no installed toolchain in the seed home {seed_home.0}")
-    if len(versions) > 1:
-        return Err(f"the seed home {seed_home.0} installs more than one toolchain: {", ".join(versions)}")
-    return Ok(f"toolchains/{versions[0]}")
+    return selected_generation(seed_home.0, "")
+
+
+pub def installed_toolchain(home: Path) -> Result[Path, str]:
+    """Locate what this line's installed or candidate home selects, including seed-written homes."""
+    return Ok(home.joinpath(selected_generation(home.0, TOOLCHAIN_VERSION)?))
+
+
+pub def verification_toolchain(home: Path) -> Result[Path, str]:
+    """Locate the completed verification installation, which may contain a bundle from an earlier line."""
+    return Ok(home.joinpath(seed_toolchain_directory(home)?))
 
 
 pub def builder_bakery(configured: str, builder_home: Path) -> str:
@@ -572,16 +549,18 @@ pub def builder_bakery(configured: str, builder_home: Path) -> str:
     return builder_home.joinpath("bakery").0
 
 
-pub def installed_builder_bakery(configured: str, builder_home: Path, installed_home: Path) -> Result[str, str]:
+pub def installed_builder_bakery(
+    configured: str, builder_home: Path, installed_home: Path, installed_generation: Path,
+) -> Result[str, str]:
     """
     The bakery installed verification may reuse the build's units from. A unit names the native generations of the
     home it linked, and a release's build home links its seed's support generations while its archive carries newly
     identified ones; a unit reused across that difference names natives the installation lacks. So the builder's
     bakery serves only while the installed toolchain carries every native generation the build home holds, and the
-    installation's own bakery otherwise.
+    installation's own bakery otherwise. The selected generation is the one read for the installed census.
     """
     built = native_generations(builder_home.joinpath(TOOLCHAIN_DIRECTORY))?
-    carried = native_generations(installed_home.joinpath(TOOLCHAIN_DIRECTORY))?
+    carried = native_generations(installed_generation)?
     for generation in built:
         if generation not in carried:
             return Ok(installed_home.joinpath("bakery").0)
@@ -1008,13 +987,13 @@ pub def stop_child_process_tree(
     child: Rc[RefCell[Child]],
     observed: ReleaseTermination,
     name: str,
-    spared: list[int] = [],
+    spared: Result[list[int], str] = Ok([]),
 ) -> Result[None, str]:
-    """Stop and reap one child plus every descendant captured while it ran or still visible, except `spared` pids."""
+    """Reap the child and stop confirmed descendants outside `spared`. An unknown exclusion leaves descendants alone."""
     root = int(child.borrow().id())
-    merged = merge_release_terminations(observed, observe_release_processes(root))
-    kept = [member for member in merged.members if member.pid not in spared]
-    termination = ReleaseTermination(root=root, members=kept, census_error=merged.census_error)
+    termination = match spared:
+        Ok(protected) => unprotected_termination(observed, root, protected)
+        Err(message) => ReleaseTermination(root=root, members=[], census_error=Some(message))
     signal_release_termination(termination)
     reap_error = match child.borrow_mut().wait():
         Ok(_) => None
@@ -1022,6 +1001,13 @@ pub def stop_child_process_tree(
 
     require_release_termination(termination, reap_error)?
     return Ok(None)
+
+
+def unprotected_termination(observed: ReleaseTermination, root: int, spared: list[int]) -> ReleaseTermination:
+    """Merge in the current process tree and exclude known protected processes and their descendants."""
+    merged = merge_release_terminations(observed, observe_release_processes(root))
+    kept = [member for member in merged.members if member.pid not in spared]
+    return ReleaseTermination(root=root, members=kept, census_error=merged.census_error)
 
 
 def signal_release_process(target: ReleaseSignal, signal: str) -> None:

@@ -2,13 +2,16 @@
 
 use super::{FactDigests, RecordFamily, sha256_hex};
 use crate::api_metadata::{
-    CHECKED_API_METADATA_SCHEMA_VERSION, CheckedApiMetadataPackage, collect_checked_api_metadata,
-    materialize_checked_api_public_namespaces,
+    CHECKED_API_METADATA_SCHEMA_VERSION, CheckedApiMetadataPackage, CheckedApiPackageIdentity,
+    collect_checked_api_metadata, materialize_checked_api_public_namespaces,
 };
 use crate::library_exports::collect_checked_public_exports;
 use crate::library_manifest::LibraryManifest;
 use crate::library_manifest::install_record::read_published_install_record;
 use crate::loaf_index::LoafIndex;
+use crate::registry_metadata::{
+    CHECKED_REGISTRY_METADATA_SCHEMA_VERSION, CheckedRegistryMetadataPackage, CheckedRegistryPackageIdentity,
+};
 use crate::{lexer, parser, typechecker};
 use std::{fs, sync::Arc};
 
@@ -18,19 +21,30 @@ fn manifest(source: &str, version: &str) -> Result<LibraryManifest, String> {
     let program = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut checker = typechecker::TypeChecker::new();
     checker
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
     let exports = collect_checked_public_exports(&program, &checker);
     let mut manifest = LibraryManifest::from_checked_exports("prices", version, &exports);
     manifest.contract_metadata.api = Some(CheckedApiMetadataPackage {
         schema_version: CHECKED_API_METADATA_SCHEMA_VERSION,
-        package: None,
+        package: Some(CheckedApiPackageIdentity {
+            name: manifest.name.clone(),
+            version: Some(version.to_owned()),
+        }),
         modules: vec![collect_checked_api_metadata(
             &program,
             &checker,
             vec!["prices".to_owned()],
         )],
         public_namespaces: Vec::new(),
+    });
+    manifest.contract_metadata.registry = Some(CheckedRegistryMetadataPackage {
+        schema_version: CHECKED_REGISTRY_METADATA_SCHEMA_VERSION,
+        package: Some(CheckedRegistryPackageIdentity {
+            name: manifest.name.clone(),
+            version: Some(version.to_owned()),
+        }),
+        modules: Vec::new(),
     });
     Ok(manifest)
 }
@@ -145,6 +159,7 @@ fn a_documentation_only_change_keeps_the_semantic_facts_digest() -> Result<(), S
     Ok(())
 }
 
+/// The checked API and registry package identities contain the version supplied by normal Loaf publication.
 #[test]
 fn republishing_under_another_version_keeps_the_semantic_facts_digest() -> Result<(), String> {
     let before = digests(PRICE, "0.1.0", FIRST_FILE)?;
@@ -244,6 +259,7 @@ fn digests_with_bodies(version: u32, content_digest: &str) -> Result<FactDigests
         Some(crate::library_manifest::ExecutableRepresentationExport {
             representation_version: version,
             content_digest: content_digest.to_owned(),
+            receiver_section: None,
         });
     Ok(manifest
         .compiler_records(FIRST_FILE)
@@ -330,7 +346,7 @@ fn namespaced(source: &str) -> Result<LibraryManifest, String> {
     checker.set_current_package_identity(Some("prices".into()));
     checker.set_current_module_path(Some(module.clone()));
     checker
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
     let exports = collect_checked_public_exports(&program, &checker);
     let mut api = CheckedApiMetadataPackage {

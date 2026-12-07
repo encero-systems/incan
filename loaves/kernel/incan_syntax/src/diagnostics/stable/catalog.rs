@@ -921,6 +921,51 @@ pub(super) const PRIVATE_CLASS_CONSTRUCTOR_FIELD: DiagnosticCatalogEntry = Diagn
     docs_url: Some("https://encero-systems.github.io/incan/language/explanation/models_and_classes/classes/"),
 };
 
+pub(super) const RUST_ITEM_WITHOUT_ADMITTED_FACTS: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
+    code: "INCAN-T0138",
+    title: "Rust item without admitted facts",
+    severity: "error",
+    phase: "typecheck",
+    summary: "Checked metadata found no admitted Rust facts for an item a `rust::` import names from a local crate.",
+    explanation: "Checked metadata starts no native work: it neither compiles a local Rust crate nor runs rustc to describe its items. It reads the facts a build of the project admitted for the crate. When no build admitted facts for the crate, or an input of the crate's library changed since it was built, an import of its item is refused, naming the crate and what changed. A build of the project admits the facts, after which checked metadata reads them without native work.",
+    examples: &["from rust::leafy import value"],
+    common_causes: &[
+        "The project was never built since the local Rust crate was added.",
+        "The crate's sources, compile command, environment or linked libraries changed since the last build.",
+    ],
+    fixes: &["Build the project once, then ask for its metadata again."],
+    docs_url: Some("https://encero-systems.github.io/incan/tooling/reference/checked_api_metadata/"),
+};
+
+pub(super) const EXPRESSION_WITHOUT_TYPE: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
+    code: "INCAN-T0139",
+    title: "Expression or binding without a type",
+    severity: "error",
+    phase: "typecheck",
+    summary: "The compiler could not determine the type of an expression or a binding.",
+    explanation: "A successful check gives every value expression and binding a type. If a body has no other error, the check refuses an unresolved value where the missing type originates. A binding can lack both a type annotation and a use that fixes its type.",
+    examples: &[],
+    common_causes: &["An unconstrained closure parameter or a form of expression the checker cannot type."],
+    fixes: &[
+        "Write a type annotation that determines the binding's type.",
+        "Report an unresolved expression and the program it appears in.",
+    ],
+    docs_url: None,
+};
+
+pub(super) const STATIC_VALUE_CANNOT_BE_COPIED: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
+    code: "INCAN-T0140",
+    title: "Static read of a value that cannot be copied",
+    severity: "error",
+    phase: "typecheck",
+    summary: "An ordinary value read from a static needs an independent copy of the value.",
+    explanation: "Returning, binding or passing a static's field as an ordinary value needs a copy of that field. Checking refuses the read when its type cannot be copied.",
+    examples: &[],
+    common_causes: &["Returning a Rust value without Clone from a field of a static."],
+    fixes: &["Inspect the value in the static, or return, bind or pass a copyable part of it."],
+    docs_url: Some("https://encero-systems.github.io/incan/language/reference/static_storage/"),
+};
+
 pub(super) const CATALOG: &[DiagnosticCatalogEntry] = &[
     OWNERSHIP_BOUNDARY_UNPROVABLE,
     RESULT_SOURCE_INVALID,
@@ -935,6 +980,9 @@ pub(super) const CATALOG: &[DiagnosticCatalogEntry] = &[
     IMPORTED_TYPE_MADE_PRIVATE,
     COMPILE_TIME_CODE_NOT_TRUSTED,
     PRIVATE_CLASS_CONSTRUCTOR_FIELD,
+    RUST_ITEM_WITHOUT_ADMITTED_FACTS,
+    EXPRESSION_WITHOUT_TYPE,
+    STATIC_VALUE_CANNOT_BE_COPIED,
     PARSER_SYNTAX,
     BIDIRECTIONAL_CONTROL_IN_SOURCE,
     MALFORMED_UNICODE_SCALAR_ESCAPE,

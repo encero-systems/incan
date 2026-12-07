@@ -9,7 +9,7 @@ from closure_legacy_selection import legacy_demand
 from intake import ManifestReader
 from loaf_local_graph import LocalFacet
 from lock_format import LockDependency, LockLoaf, OvenLock
-from registry_units import RegistryUnits
+from registry_units import RegistryUnits, ReusedRegistryUnit
 from rust_fact_selection import RecordedRustFact
 from rust_activation import TargetConfiguration
 from rust_source import crate_identifier
@@ -174,6 +174,7 @@ pub model RealizedUnit:
     pub library: ProductFile
     pub graph: ProductFile
     pub portable: ProductFile
+    pub reused: bool = false
 
 
 pub def lock_units(
@@ -235,7 +236,7 @@ def issued_boundary(lock: OvenLock, edge: LockDependency) -> bool:
     return false
 
 
-def binding_edges(
+pub def binding_edges(
     lock: OvenLock, entry: LockLoaf, binding: Binding, borrowed: Option[LockLoaf],
 ) -> Result[list[SelectedEdge], str]:
     """Find a binding's edges without conflating edges whose lock supplies different parent domains."""
@@ -265,7 +266,7 @@ def locked_installed_edges(entry: LockLoaf, installed: Option[LockLoaf]) -> list
     ]
 
 
-def dependency_binding(lock: OvenLock, edge: LockDependency, parent_target: str) -> Result[Binding, str]:
+pub def dependency_binding(lock: OvenLock, edge: LockDependency, parent_target: str) -> Result[Binding, str]:
     """Read the fully resolved child's domain, target and explicit old entry from the same validated lock."""
     mut matches: list[Binding] = []
     for entry in lock.loaves:
@@ -308,7 +309,10 @@ pub def verify_realized_graph(expected: list[LockedUnit], realized: list[Realize
             return Err(graph_error(unit.binding, "the realized source, domain, target or features differ"))
         if unit.installed_edges != actual.installed_edges or not equal_edges(unit.edges, actual.edges, observed):
             return Err(graph_error(unit.binding, "the realized dependency edges differ"))
-        for digest in [actual.unit, actual.library.digest, actual.graph.digest, actual.portable.digest]:
+        mut digests = [actual.unit, actual.library.digest]
+        if not actual.reused:
+            digests.extend([actual.graph.digest, actual.portable.digest])
+        for digest in digests:
             if not archive_digest(digest):
                 return Err(graph_error(unit.binding, "the realized Unit lacks an authenticated payload or companion digest"))
     if len(observed) != len(expected):
@@ -335,6 +339,7 @@ pub model PreparedUnit:
 
     pub activation: ActivatedUnit
     pub fact: Option[RecordedRustFact]
+    pub reused: Option[ReusedRegistryUnit] = None
 
 
 pub model NativeClosureContext:
@@ -347,6 +352,7 @@ pub model NativeClosureContext:
     pub installed: RegistryUnits
     pub borrowed: Option[BootstrapInstalled] = None
     pub borrowed_entry: Option[LockLoaf] = None
+    pub reuse: Dict[str, Dict[str, ReusedRegistryUnit]] = {}
 
 
 pub model ClosureProducer:
@@ -376,6 +382,7 @@ pub model CompletedLock:
 
     pub digest: str
     pub demands: list[DemandOutcome]
+    pub roots: list[str] = []
 
 
 pub model CompletedClosure:
@@ -420,7 +427,11 @@ pub def complete_closure(
             realized = compile(work, lock.requests)?
         verify_realized_graph(ready, realized)?
         demands = demand_outcomes(lock.expected, lock.refused, realized)
-        locks.append(CompletedLock(digest=lock.input.digest, demands=demands))
+        mut roots: list[str] = []
+        if lock.input.digest in native.reuse:
+            keys = publisher_roots(lock.input, native.configuration.triple)?
+            roots = sorted([unit.unit for unit in realized if unit.binding.key() in keys])
+        locks.append(CompletedLock(digest=lock.input.digest, demands=demands, roots=roots))
         retain_products(realized, all_units)?
     units = [all_units[key] for key in sorted([key for key in all_units.keys()])]
     return Ok(CompletedClosure(locks=locks, units=units))
@@ -432,12 +443,13 @@ def prepare_locks(
 ) -> Result[list[PreparedLock], str]:
     """Separate pure activation and typed build-fact refusals from any compiler or archiver work."""
     mut prepared: list[PreparedLock] = []
+    no_reuse: Dict[str, ReusedRegistryUnit] = {}
     for input in inputs.locks:
         expected = lock_units(input, staged, native)?
         activate = producer.activate
         activated = activate(input, expected, native.configuration)?
         verify_activation(expected, activated)?
-        facts = classify_facts(expected, activated, context, producer.fact)?
+        facts = classify_facts(expected, activated, context, producer.fact, native.reuse.get(input.digest, no_reuse))?
         prepared.append(PreparedLock(input=input, expected=expected, requests=facts.requests, refused=facts.refused))
     return Ok(prepared)
 
@@ -485,11 +497,16 @@ def selected_edges_match(expected: list[SelectedEdge], actual: list[SelectedEdge
 def classify_facts(
     expected: list[LockedUnit], activated: list[ActivatedUnit], context: FactContext,
     select: (FactContext, ActivatedUnit) -> Result[FactState, str],
+    reused: Dict[str, ReusedRegistryUnit],
 ) -> Result[ClassifiedFacts, str]:
     """Classify only the selected fact policy, then block its transitive dependents in this lock."""
     mut refused: Dict[str, str] = {}
     mut ready: list[PreparedUnit] = []
     for unit in activated:
+        key = unit.binding.key()
+        if key in reused:
+            ready.append(PreparedUnit(activation=unit, fact=None, reused=Some(reused[key])))
+            continue
         match select(context, unit)?:
             FactState.Ready(fact) => ready.append(PreparedUnit(activation=unit, fact=fact))
             FactState.Refused(reason) =>
@@ -538,6 +555,8 @@ def demand_outcomes(
 def retain_products(realized: list[RealizedUnit], mut units: Dict[str, RealizedUnit]) -> Result[None, str]:
     """Retain the first verified physical view for an identical Unit and its complete product set."""
     for unit in realized:
+        if unit.reused:
+            continue
         if unit.unit in units:
             difference = publication_difference(units[unit.unit], unit)
             if difference != "":

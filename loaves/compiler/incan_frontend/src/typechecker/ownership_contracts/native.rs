@@ -199,8 +199,31 @@ impl crate::typechecker::TypeChecker {
     /// Select every caller-owned input whose Rust loan identity occurs in this native call's result. Missing facts
     /// retain the established refusal, while an exact empty result set represents a static lifetime.
     pub(super) fn native_result_dependencies(&self, span: Span) -> Result<Option<NativeResultDependencies>, String> {
+        self.native_result_dependencies_for(span, false)
+    }
+
+    /// A returned reference payload requires a lifetime shared with an input. An equal type parameter or a
+    /// receiver that happens to carry a loan independently supplies no proof of that reference's lifetime.
+    pub(super) fn native_carrier_result_dependencies(
+        &self,
+        span: Span,
+    ) -> Result<Option<NativeResultDependencies>, String> {
+        self.native_result_dependencies_for(span, true)
+    }
+
+    /// Project the selected signature's loan identities. Ordinary retained native owners also use the existing
+    /// owner-type dependency policy. A declared reference payload uses only the signature's lifetime edges.
+    fn native_result_dependencies_for(
+        &self,
+        span: Span,
+        lifetime_only: bool,
+    ) -> Result<Option<NativeResultDependencies>, String> {
         let Some(call) = self.type_info.rust.checked_calls.get(&span) else {
-            return self.ordinary_result_dependencies(span);
+            return if lifetime_only {
+                Ok(None)
+            } else {
+                self.ordinary_result_dependencies(span)
+            };
         };
         if !self.type_holds_native_signature_loan(&call.return_type) {
             return Ok(None);
@@ -216,7 +239,9 @@ impl crate::typechecker::TypeChecker {
             .signature_loans
             .last()
             .ok_or_else(|| format!("native call `{}` has no retained result loan contract", call.path))?;
-        if result.is_empty() {
+        let is_evidence =
+            |identity: &String| !lifetime_only || identity == "elided" || identity.starts_with("lifetime:");
+        if !result.iter().any(is_evidence) {
             return Ok(Some(NativeResultDependencies {
                 call: call.path.clone(),
                 sources: Vec::new(),
@@ -226,7 +251,7 @@ impl crate::typechecker::TypeChecker {
         let first_argument = usize::from(call.has_receiver);
         let mut sources = Vec::new();
         for (index, loans) in call.signature_loans[..call.parameters.len()].iter().enumerate() {
-            if !loans.iter().any(|loan| result.contains(loan)) {
+            if !loans.iter().any(|loan| is_evidence(loan) && result.contains(loan)) {
                 continue;
             }
             let source = if call.has_receiver && index == 0 {
@@ -241,7 +266,8 @@ impl crate::typechecker::TypeChecker {
         // A method on a native owner with lifetime parameters may return the owner's carried loan rather than the
         // receiver reference's call-bounded loan. Rust's signature establishes that result lifetime, and the source
         // receiver is the Incan value that physically carries it.
-        if sources.is_empty()
+        if !lifetime_only
+            && sources.is_empty()
             && call.has_receiver
             && call
                 .parameters
@@ -306,5 +332,54 @@ fn holds_reference(ty: &ResolvedType) -> bool {
         ResolvedType::FrozenList(inner) | ResolvedType::FrozenSet(inner) => holds_reference(inner),
         ResolvedType::FrozenDict(key, value) => holds_reference(key) || holds_reference(value),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ResolvedType, RustCheckedCall, SourceSlot, Span};
+    use crate::symbols::CallableParam;
+    use crate::typechecker::TypeChecker;
+
+    /// Equal generic types in a Rust signature do not make a static reference borrow its input.
+    #[test]
+    fn carried_native_reference_requires_lifetime_identity() -> Result<(), String> {
+        let mut checker = TypeChecker::new();
+        let span = Span::new(0, 1);
+        let reference = ResolvedType::Ref(Box::new(ResolvedType::Int));
+        checker.type_info.rust.checked_calls.insert(
+            span,
+            RustCheckedCall {
+                storage: None,
+                source_type_parameters: Vec::new(),
+                signature_loans: vec![vec!["type:T".into()], vec!["type:T".into()]],
+                receiver_adjustments: Vec::new(),
+                path: "native::reference".into(),
+                type_arguments: vec![ResolvedType::Int],
+                parameters: vec![CallableParam::positional(reference.clone())],
+                return_type: ResolvedType::Generic("Option".into(), vec![reference]),
+                result_item_path: None,
+                has_receiver: false,
+            },
+        );
+        let relation = checker
+            .native_carrier_result_dependencies(span)?
+            .ok_or("missing native result")?;
+        assert!(relation.sources.is_empty());
+        let call = checker
+            .type_info
+            .rust
+            .checked_calls
+            .get_mut(&span)
+            .ok_or("missing native signature")?;
+        for slot in &mut call.signature_loans {
+            slot.push("lifetime:a".into());
+        }
+        let relation = checker
+            .native_carrier_result_dependencies(span)?
+            .ok_or("missing native result")?;
+        assert_eq!(relation.sources, [SourceSlot::Parameter(0)]);
+        assert_eq!(relation.carried, Some(0));
+        Ok(())
     }
 }

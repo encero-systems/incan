@@ -10,6 +10,7 @@ use incan_frontend::typechecker::ModuleDependencyInterface;
 use sha2::{Digest, Sha256};
 
 use crate::modules::SourceModuleImports;
+use crate::typecheck::receiver_inheritance::SourceReceivers;
 use crate::unit::UnitDescription;
 
 const MAX_MODULES: usize = 512;
@@ -19,6 +20,8 @@ const MAX_SOURCE_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) struct RetainedModule {
     pub(crate) interface: Arc<ModuleDependencyInterface>,
     pub(crate) warnings: Vec<CompileError>,
+    /// Receiver obligations retained alongside the same accepted source and import witnesses.
+    pub(crate) receivers: Option<Arc<SourceReceivers>>,
 }
 
 /// One resident editor view. It retains only successful checked interfaces, plus the source and import witnesses that
@@ -118,12 +121,14 @@ impl RetainedModuleChecks {
         index: usize,
         interface: &Arc<ModuleDependencyInterface>,
         warnings: Vec<CompileError>,
+        receivers: Option<Arc<SourceReceivers>>,
     ) {
         self.pending.push((
             index,
             RetainedModule {
                 interface: Arc::clone(interface),
                 warnings,
+                receivers,
             },
         ));
     }

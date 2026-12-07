@@ -312,6 +312,11 @@ impl BodyIrModule {
     /// owner. A getter additionally requires its exact implicit immutable receiver and no ordinary or method-scoped
     /// parameters.
     pub fn body_has_canonical_direct_call_id(&self, body: &Body) -> bool {
+        self.body_has_canonical_direct_call_id_in_project(body, std::slice::from_ref(self))
+    }
+
+    /// Validate a body's original callable identity with the declaration modules selected for its owner's layout.
+    pub fn body_has_canonical_direct_call_id_in_project(&self, body: &Body, modules: &[BodyIrModule]) -> bool {
         body.direct_call_id == CompilerNodeId::declaration_at(self.module_id.path(), body.span)
             && body.canonical.as_ref().is_some_and(|canonical| {
                 let namespace = match canonical.kind {
@@ -331,7 +336,7 @@ impl BodyIrModule {
                         canonical.kind,
                         SemanticSourceTargetKind::Function | SemanticSourceTargetKind::Partial
                     ) || self.nominal_declarations.iter().any(|owner| {
-                        self.is_well_formed_nominal_declaration(owner)
+                        self.is_well_formed_nominal_declaration_in_project(owner, modules)
                             && (canonical.kind != SemanticSourceTargetKind::Property
                                 || matches!(
                                     owner.canonical.kind,
@@ -436,11 +441,18 @@ impl BodyIrModule {
     /// existing facts only; consumers must still instantiate every admitted owner parameter before constructing
     /// native MIR.
     pub fn trait_arguments_are_owner_bound(&self, value: &crate::body_ir::TraitImplementation) -> bool {
-        if let Some(owner) = self
-            .nominal_declarations
-            .iter()
-            .find(|owner| owner.canonical == value.owner && self.is_well_formed_nominal_declaration(owner))
-        {
+        self.trait_arguments_are_project_owner_bound(value, std::slice::from_ref(self))
+    }
+
+    /// Validate a trait record's arguments in the exact adopter scope, including a parent retained in another module.
+    pub fn trait_arguments_are_project_owner_bound(
+        &self,
+        value: &crate::body_ir::TraitImplementation,
+        modules: &[BodyIrModule],
+    ) -> bool {
+        if let Some(owner) = self.nominal_declarations.iter().find(|owner| {
+            owner.canonical == value.owner && self.is_well_formed_nominal_declaration_in_project(owner, modules)
+        }) {
             return value
                 .type_arguments
                 .iter()

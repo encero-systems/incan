@@ -1,7 +1,7 @@
 """
 The toolchain Oven runs: its compiler, and the native closure every compiled unit links (DD-0008).
 
-Its description is `<home>/toolchains/<toolchain>/toolchain.json` (`incan.toolchain/1`):
+Its description is `toolchain.json` (`incan.toolchain/1`) in the generation the home's `bin/incan` selects:
 
 - `driver`: the compiler, `incan-rustc-driver`.
 - `sysroot`: the pinned Rust toolchain the compiler was built against. The compiler verifies the match by content
@@ -35,12 +35,14 @@ used as written (a bootstrap home that has not been packed).
 
 from pub::incan_platform.trace import Operation
 from pub::incan_platform.directory_retention import RetainedRuntimeReceipt
+from pub::incan_platform.toolchain_location import active_generation, legacy_generations
 from std.fs import Path
 from std.encoding.hex import hexlify
 from std.hash import sha256
 from std.json import JsonValue
+from pub::internal_models.unit_document import unit_schema, unit_schema_fields
 from files import read_json
-from home_paths import TOOLCHAIN, home, toolchain_directory as selected_toolchain_directory
+from home_paths import TOOLCHAIN, home, release_directory_at, toolchain_directory as selected_toolchain_directory
 from target_selection import cross_target
 from observation import observe
 from json_fields import array, field, strings, text_field, required_items, required_text
@@ -135,9 +137,54 @@ pub def toolchain_directory() -> Result[Path, str]:
     return selected_toolchain_directory()
 
 
+pub def installed_versions(carrier: Path) -> Result[list[str], str]:
+    """Report the selected generation's version, or the version directories of an earlier installation."""
+    if let Some(active) = active_generation(carrier.0)?:
+        manifest = read_json(carrier.joinpath(active).joinpath("toolchain.json"))?
+        return Ok([required_text(manifest, "name")?])
+    earlier = legacy_generations(carrier.0)?
+    if len(earlier) > 0:
+        return Ok([Path(item).name() for item in earlier])
+    # A home may share another home's toolchains by linking its directory.
+    manifest = release_directory_at(carrier)?.joinpath("toolchain.json")
+    if manifest.is_file():
+        return Ok([required_text(read_json(manifest)?, "name")?])
+    return Ok([])
+
+
+pub def installed_libraries() -> Result[list[Path], str]:
+    """
+    The native libraries the selected installation links into builds, which collection keeps whatever project
+    registered them; a home with nothing installed links none.
+    """
+    if not toolchain_directory()?.joinpath("toolchain.json").is_file():
+        return Ok([])
+    return Ok([Path(native.path) for native in load_toolchain()?.externs])
+
+
 pub def load_toolchain_at(directory: Path) -> Result[Toolchain, str]:
-    """Select the compiler from the same admitted installation page every ordinary command reads."""
-    return Ok(installation(directory)?.toolchain.select())
+    """
+    Select the compiler from the same admitted installation page every ordinary command reads, refusing one that reads
+    a unit schema newer than this Oven's.
+    """
+    selected = installation(directory)?.toolchain.select()
+    require_known_unit_schema(directory, selected.unit_descriptor_schema)?
+    return Ok(selected)
+
+
+pub def require_known_unit_schema(directory: Path, schema: str) -> Result[None, str]:
+    """
+    Refuse a compiler that reads a unit schema newer than this Oven's, naming both: this Oven cannot write it, and
+    giving that compiler the JSON description would hide that the two are of different generations. A compiler that
+    names this Oven's schema, an earlier one or none is accepted.
+    """
+    if schema == "" or schema in unit_schema_fields():
+        return Ok(None)
+    return Err(
+        f"{directory.0}: its compiler reads the unit schema whose newest field is `{schema}`, newer than this Oven's, "
+        + f"whose newest field is `{unit_schema()}`; an Oven and a compiler of different generations cannot build "
+        + "together, so build Oven with this toolchain",
+    )
 
 
 pub def installation(directory: Path) -> Result[Installation, str]:
@@ -424,6 +471,7 @@ def toolchain_of(document: JsonValue, directory: Path) -> Result[Toolchain, list
             namespace_references=optional_flag(document, "namespace_references")?,
             retain_checked_modules=optional_flag(document, "retain_checked_modules")?,
             editor_document=optional_flag(document, "editor_document")?,
+            unit_descriptor_schema=optional_text(document, "unit_descriptor_schema")?,
             console="",
             worker_generation="",
             native_closures=NativeClosureInput(),

@@ -5,7 +5,8 @@ from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
 from files import read, write
-from scratch import scratch_directory
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from std.testing import fixture as test_fixture
 from engine_client import service_generation, service_identity
 from engine_endpoint import connect_with
 from engine_messages import Message, Stop
@@ -522,6 +523,18 @@ const COMPUTED_CONSTANT: str = """model Point:
     x: int
 
 
+const ORIGIN: Point = Point(x=2)
+
+
+def main() -> None:
+    println(ORIGIN.x)
+"""
+
+
+const BAKED_MODEL_LIST: str = """model Point:
+    x: int
+
+
 const ORIGINS: FrozenList[Point] = [Point(x=1), Point(x=2)]
 
 
@@ -550,12 +563,16 @@ pub def test_a_module_whose_consts_are_rust_constants_has_no_initializer() -> Re
 
 
 pub def test_a_const_with_a_computed_initializer_keeps_its_module_initializer() -> Result[None, str]:
-    """A `const` whose value is built at run time, a list of models here, is still initialized on entry."""
+    """The plan initializes standalone model constant storage once and emits no initializer for a baked model list."""
     report = plan_report("computed_constant", COMPUTED_CONSTANT, "2")?
     found = initializers(report)
     # The module initializer is named by the module's identity, never by a static slot another module can shift.
     modules = [name for name in found if name.startswith("__incan_init_module_statics_")]
     assert len(modules) == 1, f"the plan holds only these initializers: {found}"
+
+    baked_report = plan_report("baked_model_list", BAKED_MODEL_LIST, "2")?
+    baked_initializers = initializers(baked_report)
+    assert len(baked_initializers) == 0, f"the baked model list's plan holds initializers: {baked_initializers}"
     return Ok(None)
 
 
@@ -711,3 +728,11 @@ def stop_engine(binary: str, store: Path) -> Result[None, str]:
     _ = channel.receive().map_err((refusal) => refusal.detail)?
     _ = channel.transport.close()
     return Ok(None)
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

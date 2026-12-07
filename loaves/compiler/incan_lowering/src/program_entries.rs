@@ -19,13 +19,14 @@ use crate::checked_values::{indexed_location, line_starts, location};
 use crate::classes::{body_module_identity, function_name, is_program_entry};
 use crate::decorator_caches::DecoratorFrame;
 use crate::frame_instances::{
-    ExternalIndex, FunctionNames, append_synthesized, external_index, function_names, merge_externals, merge_indexed,
-    named_functions,
+    ExternalIndex, FunctionNames, append_synthesized, external_index, frame_name_collision, function_names,
+    merge_externals, merge_indexed, named_functions,
 };
 use crate::function_frames::{LoweredFrame, lower_function};
 use crate::generators::append_generator_constructor;
 use crate::instance_products::{encode_requests, restore_requests};
 use crate::lowering::Inventories;
+use crate::method_refusals::FrameRefusal;
 use crate::nominal_records::{product_nominal_table, retain_named_scalar, sync_carriers};
 use crate::plan_indices::table_position;
 use crate::plan_modules::{AdmittedProduct, ModulePage, PlanAdmissions, admitted_page, report_admitted};
@@ -102,7 +103,7 @@ pub fn lower_ordinary_bodies(
     overflow_checks: bool,
     record_report: Option<&str>,
     admitted_records: &mut PlanAdmissions,
-) -> Result<(), String> {
+) -> Result<(), crate::LoweringError> {
     let _ = (source_context, source_files, package_versions, overflow_checks);
     let directory = scalar_products.as_deref();
     let mut keyed = KeyedProducts {
@@ -220,7 +221,7 @@ fn lower_ordinary_module_frames(
     admission: &mut ModuleAdmission<'_>,
     names: &mut FunctionNames,
     signatures: &mut ExternalIndex,
-) -> Result<usize, String> {
+) -> Result<usize, crate::LoweringError> {
     let mut ordinary = 0;
     for &position in positions {
         let body = &context.bodies[position];
@@ -231,7 +232,7 @@ fn lower_ordinary_module_frames(
         let restored_before = admission.restored.len();
         let (function, runtime, pending, synthesized) =
             lower_ordinary_frame(context, program, body, unions, frame, intrinsics, keyed, admission)
-                .map_err(|reason| format!("{reason} in {} at {}", body.name, frame.file))?;
+                .map_err(|refusal| refusal.in_frame(&body.name, frame.file))?;
         // Only a body that took the keyed route was lowered or looked up; a restored body is not traced.
         if trace && admission.restored.len() == restored_before {
             emit(
@@ -241,8 +242,8 @@ fn lower_ordinary_module_frames(
             );
         }
         merge_instance_requests(&mut inventories.instances, &pending);
-        if !named_functions(names, &inventories.functions, &function.name).is_empty() {
-            return Err(format!("unsupported Body IR overloaded function {}", body.name));
+        if let Some(&existing) = named_functions(names, &inventories.functions, &function.name).first() {
+            return Err(frame_name_collision(&inventories.functions[existing], &function).into());
         }
         let function_position = inventories.functions.len();
         inventories.functions.push(function);
@@ -421,7 +422,7 @@ fn lower_ordinary_frame(
     intrinsics: &mut Vec<EnumDeclaration>,
     keyed: &mut KeyedProducts<'_>,
     admission: &mut ModuleAdmission<'_>,
-) -> Result<OrdinaryFrame, String> {
+) -> Result<OrdinaryFrame, FrameRefusal> {
     if let Some(member) = admission
         .retained
         .as_mut()
@@ -535,7 +536,7 @@ fn lower_fresh_ordinary_frame(
     keyed: &mut KeyedProducts<'_>,
     owner: &RecordOwner,
     inputs: Option<&ProductInputs>,
-) -> Result<OrdinaryFrame, String> {
+) -> Result<OrdinaryFrame, FrameRefusal> {
     let attempt = enter_producer(
         "compiler",
         "plan-function",
@@ -995,8 +996,8 @@ fn test_return_type(ty: &PlanType, enums: &[EnumDeclaration]) -> bool {
 
 /// Export every body and type a Loaf compiles at its crate root, under the encoding of its canonical identity.
 ///
-/// A body emitted in several frames under one identity has no single item, so none is exported for it. A generic
-/// body emits no item. Generic nominal exports name their retained templates.
+/// A checked inherited receiver has its own compiled ABI identity. Other bodies emitted in several frames under
+/// one identity have no single item. Generic nominal exports name their retained templates.
 pub fn loaf_exports(
     context: &BodyIrModule,
     emitted: &[usize],
@@ -1006,12 +1007,26 @@ pub fn loaf_exports(
 ) -> Vec<PlanExport> {
     let mut exports: Vec<PlanExport> = Vec::new();
     let mut ambiguous: Vec<String> = Vec::new();
+    let derived_receivers: std::collections::BTreeMap<_, _> = context
+        .nominal_declarations
+        .iter()
+        .filter(|owner| owner.class_inheritance.is_some() && owner.type_parameters.is_empty())
+        .map(|owner| (owner.name.as_str(), owner))
+        .collect();
     for position in emitted {
         let body = &context.bodies[*position];
         if let Some(identity) = &body.canonical
             && is_package_identity(identity)
         {
-            let name = encode_incan_symbol_identity(identity);
+            let receiver = body.locals.first().and_then(|local| match (&local.origin, &local.ty) {
+                (incan_semantics_core::body_ir::LocalOrigin::Receiver { .. }, IncanType::Named(name)) => {
+                    derived_receivers.get(name.as_str())
+                }
+                _ => None,
+            });
+            let derived = receiver
+                .map(|owner| incan_semantics_core::body_ir::class_callable_identity(&owner.canonical, identity));
+            let name = encode_incan_symbol_identity(derived.as_ref().unwrap_or(identity));
             if exports.iter().any(|export| export.name == name) {
                 ambiguous.push(name);
             } else {

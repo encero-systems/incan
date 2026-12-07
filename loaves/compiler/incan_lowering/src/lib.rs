@@ -29,6 +29,7 @@ mod builtins;
 mod bytes_plan;
 mod c_bridges;
 mod call_arguments;
+mod callable_adapters;
 mod callable_calls;
 mod callable_methods;
 mod callable_values;
@@ -53,6 +54,7 @@ mod defaults;
 mod derived_defaults;
 mod derived_methods;
 mod display_methods;
+mod display_projections;
 mod element_borrows;
 mod element_places;
 mod enum_display;
@@ -68,6 +70,7 @@ mod formatting;
 mod frame;
 mod frame_instances;
 mod frozen_equality;
+mod frozen_key_probes;
 mod frozen_list_equality;
 mod frozen_plan;
 mod function_frames;
@@ -119,6 +122,7 @@ mod option_tests;
 mod optional_text_equality;
 mod options;
 mod owned_lists;
+mod owner_implementations;
 mod pair_generators;
 mod parallel_ranges;
 mod partial_callables;
@@ -162,7 +166,9 @@ mod slice_inputs;
 mod statements;
 mod static_guards;
 mod static_link_exports;
+mod static_matches;
 mod static_methods;
+mod static_observations;
 mod static_storage;
 mod stored_types;
 mod string_conversion;
@@ -172,6 +178,7 @@ mod strings;
 mod symbols;
 mod text_ownership;
 mod text_plan;
+mod text_positions;
 mod text_primitives;
 mod trace_channel;
 mod trait_links;
@@ -187,27 +194,45 @@ mod validation_errors;
 mod value_enum_methods;
 mod value_enums;
 
+pub use explicit_arguments::reference_contract;
 pub use incan_mir_plan_native::{Plan, PlanType, SourceSpan};
 pub use lowering::{UnitContinuation, UnitPlanning};
+pub use method_refusals::{LoafDiagnosticSite, LoafLoweringRefusal, LoafProducerSite};
 pub use nominal_records::RecordedLayouts;
 pub use plan_modules::{AuthenticatedWholeAdmission, PlanAdmissions, PlanModuleSelection};
 pub use runtime_requirements::{RefusalPlanning, RuntimeRequirement};
 pub use trace_channel::emit as emit_engine_trace;
 
-/// Why one of Lowering's entry points failed. Each variant carries Lowering's own text, which its callers report as it
-/// is.
+/// Why one of Lowering's entry points failed, with source provenance for refused Loaf uses.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LoweringError {
     /// The unit holds a construct or an input Lowering cannot lower. The text names it, and it is the refusal the
     /// golden corpus records for the call.
     #[error("{0}")]
     Refused(String),
+    /// A Loaf's body or executable requirement refused at a checked use.
+    #[error("{0}")]
+    Loaf(Box<LoafLoweringRefusal>),
     /// A records request's plan outputs cannot be published beside its report.
     #[error("{0}")]
     Publication(String),
     /// The activation's staged module selection or compact module admissions cannot be read or do not authenticate.
     #[error("{0}")]
     Admission(String),
+}
+
+impl From<String> for LoweringError {
+    /// Keep ordinary lowering messages unchanged across the typed planning boundary.
+    fn from(reason: String) -> Self {
+        Self::Refused(reason)
+    }
+}
+
+impl From<&str> for LoweringError {
+    /// Carry a literal refusal through the same planning boundary.
+    fn from(reason: &str) -> Self {
+        Self::Refused(reason.into())
+    }
 }
 
 impl From<LoweringError> for String {
@@ -237,6 +262,8 @@ pub struct SourceInputs {
     pub linked_static_exports: Arc<BTreeMap<CanonicalSymbolId, LinkedStaticAccessors>>,
     /// Checked layout witnesses selected for this request. Dependencies without records use ordinary lowering.
     pub recorded_layouts: std::sync::Arc<RecordedLayouts>,
+    /// Authenticated diagnostic facts from the dependency resolver.
+    pub dependency_diagnostics: Arc<incan_semantics_core::executable_representation::ExecutableDiagnosticFacts>,
 }
 
 /// Borrow the current checked runtime delta without copying the entry module or its source into a retry.
@@ -251,6 +278,8 @@ pub struct RecordedRuntimeInputs<'a> {
     pub package_versions: &'a BTreeMap<String, String>,
     /// The producer-owned static bindings selected for this unit before lowering.
     pub linked_static_exports: &'a BTreeMap<CanonicalSymbolId, LinkedStaticAccessors>,
+    /// Current diagnostic facts for every reached dependency, including this runtime selection.
+    pub dependency_diagnostics: &'a Arc<incan_semantics_core::executable_representation::ExecutableDiagnosticFacts>,
 }
 
 impl SourceInputs {
@@ -270,6 +299,7 @@ impl SourceInputs {
             record_report: self.record_report.clone(),
             linked_static_exports: &self.linked_static_exports,
             recorded_layouts: &self.recorded_layouts,
+            dependency_diagnostics: &self.dependency_diagnostics,
         }
     }
 }
@@ -283,7 +313,7 @@ pub fn unit_plan(
     published: &mut Vec<NativeUnionDeclaration>,
     admissions: &mut PlanAdmissions,
 ) -> Result<UnitPlanning, LoweringError> {
-    lowering::unit_plan(modules, &inputs.unit(entry, kind), published, admissions).map_err(LoweringError::Refused)
+    lowering::unit_plan(modules, &inputs.unit(entry, kind), published, admissions)
 }
 
 /// Resume retained work against the exact runtime declarations the driver resolved.
@@ -299,7 +329,7 @@ pub fn resume_unit_plan(
     // A resumed attempt never reads keyed products again: its frames were captured by the first attempt.
     unit.scalar_products = None;
     unit.record_report = None;
-    lowering::resume_unit_plan(continuation, modules, &unit, published).map_err(LoweringError::Refused)
+    lowering::resume_unit_plan(continuation, modules, &unit, published)
 }
 
 /// Complete a recorded runtime batch within the current request's lowering attempt. The driver authenticated
@@ -309,7 +339,7 @@ pub fn complete_recorded_runtime_plan(
     inputs: &RecordedRuntimeInputs<'_>,
     published: &mut Vec<NativeUnionDeclaration>,
 ) -> Result<UnitPlanning, LoweringError> {
-    lowering::complete_recorded_runtime_plan(continuation, inputs, published).map_err(LoweringError::Refused)
+    lowering::complete_recorded_runtime_plan(continuation, inputs, published)
 }
 
 /// Collect every body's first refusal, or all of one selected body's, for the refusal census.
@@ -330,6 +360,7 @@ pub fn program_refusals(
         kind,
         package_versions: &inputs.package_versions,
         overflow_checks: inputs.overflow_checks,
+        dependency_diagnostics: &inputs.dependency_diagnostics,
     };
     program_refusals::program_refusals(modules, &census)
 }

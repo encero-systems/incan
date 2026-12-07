@@ -1,0 +1,71 @@
+# behavior: Mut parameters accept constants, fresh aggregates, and constructor and call results (#3977).
+# expect-stdout:
+#   empty
+#   temporary storage passed
+
+model Counter:
+    value: int
+
+
+def report(mut slot: Option[int]) -> None:
+    match slot:
+        Some(value) => println(value)
+        None => println("empty")
+
+
+def change_number(mut slot: int) -> None:
+    slot += 1
+    assert slot == 3
+
+
+def change_text(mut slot: str) -> None:
+    slot += "b"
+    assert slot == "ab"
+
+
+def change_bytes(mut slot: bytes) -> None:
+    slot = b"changed"
+    assert slot == b"changed"
+
+
+def change_list(mut slot: list[int]) -> None:
+    slot.append(3)
+    assert slot == [1, 2, 3]
+
+
+def change_set(mut slot: set[int]) -> None:
+    slot.add(3)
+    assert 3 in slot
+
+
+def change_dict(mut slot: dict[int, int]) -> None:
+    slot[3] = 4
+    assert slot[3] == 4
+
+
+def change_tuple(mut slot: tuple[int, str]) -> None:
+    slot = (3, "b")
+    assert slot.0 == 3
+
+
+def change_model(mut slot: Counter) -> None:
+    slot.value = 3
+    assert slot.value == 3
+
+
+def make_text() -> str:
+    return "a"
+
+
+def main() -> None:
+    report(None)
+    change_number(2)
+    change_text("a")
+    change_bytes(b"fresh")
+    change_list([1, 2])
+    change_set({1, 2})
+    change_dict({1: 2})
+    change_tuple((1, "a"))
+    change_model(Counter(value=1))
+    change_text(make_text())
+    println("temporary storage passed")

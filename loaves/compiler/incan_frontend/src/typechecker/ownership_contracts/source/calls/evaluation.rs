@@ -112,6 +112,9 @@ impl Builder<'_> {
             })?
             .is_some();
         let clone_result = self.checked_clone_call(span);
+        // A held function type has no result-source clause. Its owned result can enter the graph directly when
+        // the checked type holds neither a source nor a native loan.
+        let independent_callable_result = self.checker.held_function_result_has_no_loan(span, result);
         let path_join_independent_result =
             self.checked_standard_path_join_result(receiver, arguments, span, call, result);
         let selected_result_map_err = call.callee
@@ -157,6 +160,7 @@ impl Builder<'_> {
             && !clone_result
             && !path_join_independent_result
             && !plain_result(result)
+            && !independent_callable_result
             && result_requirement.is_none()
             && !closed_carrier_result
             && !lends_nothing

@@ -3,13 +3,13 @@
 from std.fs import Path
 from std.json import JsonValue
 from closure_legacy_selection import installed_selection
+from files import json_text, parse_json, read
 from frozen_inputs import observation as admitted_observation, read as admitted_document
 from json_fields import required_items, required_text
 from loaf_local_graph import LocalFacet
-from observation import file_digest, observe
-from registry_units import RegistryUnit, RegistryUnits, sole_library
+from observation import file_digest, observe, same_frozen_observation
+from registry_units import RegistryDemand, RegistryUnit, RegistryUnits, sole_library
 from rust_registry import read_registry_units, registry_selection, resolve_registry
-from toolchain import located
 from toolchain_types import Toolchain
 from unit_publication import publication
 from error_text import json_result
@@ -43,10 +43,20 @@ pub model BootstrapInstalled:
     pub artifact: Path
     pub observation: str
     pub physical: str
-    pub closure: Path
-    pub closure_observation: str
-    pub selection: Path
-    pub selection_observation: str
+    pub closure: BootstrapDocument
+    pub selection: BootstrapDocument
+
+
+pub model BootstrapDocument:
+    """Keep the sealed document generation and the exact physical stamp authenticated for this bootstrap."""
+
+    pub path: Path
+    pub admitted: str
+    pub observed: str
+
+    pub def current(self) -> Result[bool, str]:
+        """Check that the same sealed selection and physical reading still cover this document."""
+        return Ok(admitted_observation(self.path) == Some(self.admitted) and observe(self.path)?.stamp == self.observed)
 
 
 @derive(Clone, Eq)
@@ -65,10 +75,10 @@ pub def admit_bootstrap_installed(
         return Err("the bootstrap installed dependency names another target, profile or unadmitted registry")
     closure = Path(toolchain.registry_units)
     selection = Path(toolchain.registry_lock)
-    closure_observation = current_document_stamp(closure)?
-    selection_observation = current_document_stamp(selection)?
-    if closure_observation != toolchain.registry_units_identity:
+    closure_document = current_document(closure)?
+    if closure_document.admitted != toolchain.registry_units_identity:
         return Err("the bootstrap closure differs from the current selected installation")
+    selection_document = current_document(selection)?
     document = match admitted_document(closure)?:
         Some(value) => value
         None => return Err("the bootstrap closure is absent from the selected installation page")
@@ -84,29 +94,38 @@ pub def admit_bootstrap_installed(
     ):
         return Err("the bootstrap installed dependency disagrees with the admitted registry entry")
     path = Path(sole_library(selected)?)
-    verify_transport(document, closure, path, pin)?
+    verify_transport(document, pin)?
     physical = io_result(path.resolve())?
     admitted = BootstrapInstalled(
         pin=pin, unit=selected, registry=registry, artifact=path, observation=observe(path)?.stamp, physical=physical.0,
-        closure=closure, closure_observation=closure_observation, selection=selection,
-        selection_observation=selection_observation,
+        closure=closure_document, selection=selection_document,
     )
     verify_bootstrap_payload(admitted)?
     return Ok(admitted)
 
 
-def current_document_stamp(path: Path) -> Result[str, str]:
-    """Bind the current physical installation document to the exact already admitted generation."""
+def current_document(path: Path) -> Result[BootstrapDocument, str]:
+    """Bind the physical document to its sealed value across filesystem observation forms."""
     stamp = match admitted_observation(path):
         Some(value) => value
         None => return Err(f"{path.0}: no selected installation observation")
-    if observe(path)?.stamp != stamp:
-        return Err(f"{path.0}: file changed after the selected installation admitted it")
-    return Ok(stamp)
+    current = observe(path)?.stamp
+    if stamp != current:
+        if not same_frozen_observation(stamp, current) or not verified_document(path, current)?:
+            return Err(f"{path.0}: file changed after the selected installation admitted it")
+    return Ok(BootstrapDocument(path=path, admitted=stamp, observed=current))
 
 
-def verify_transport(document: JsonValue, closure: Path, artifact: Path, pin: BootstrapInstalledPin) -> Result[None, str]:
-    """Keep the old installed entry distinct from the native Unit recorded in its transport row."""
+def verified_document(path: Path, current: str) -> Result[bool, str]:
+    """Authenticate every field against the selected sealed page before accepting the new observation."""
+    if let Some(admitted) = admitted_document(path)?:
+        actual = parse_json(read(path)?)?
+        return Ok(json_text(actual)? == json_text(admitted)? and observe(path)?.stamp == current)
+    return Ok(false)
+
+
+def verify_transport(document: JsonValue, pin: BootstrapInstalledPin) -> Result[None, str]:
+    """Require the pinned transport entry, native Unit, and payload evidence before checking the actual file."""
     rows = required_items(document, "units")?
     mut matching = 0
     for row in rows:
@@ -114,21 +133,20 @@ def verify_transport(document: JsonValue, closure: Path, artifact: Path, pin: Bo
             if required_text(row, "unit")? != pin.native_unit:
                 return Err("the admitted bootstrap entry names another recorded native Unit")
             matching += 1
+    if matching != 1:
+        return Err(f"admitted bootstrap entry {pin.entry} has {matching} native Unit records")
     externs = json_result(document.require("externs"))?
     external = json_result(externs.require(pin.entry))?
-    path = located(closure.parent(), required_text(external, "path")?)
-    if matching != 1 or path != artifact.0 or required_text(external, "payload_digest")? != pin.payload_sha256:
-        return Err("the admitted bootstrap entry names another extern or payload digest")
+    payload = required_text(external, "payload_digest")?
+    if payload != pin.payload_sha256:
+        return Err(f"admitted bootstrap entry {pin.entry} has payload {payload}, expected {pin.payload_sha256}")
     return Ok(None)
 
 
 pub def verify_bootstrap_payload(boundary: BootstrapInstalled) -> Result[None, str]:
     """Require the same admitted bytes on either side of ordinary Rust consumption."""
     path = boundary.artifact
-    if (
-        current_document_stamp(boundary.closure)? != boundary.closure_observation
-        or current_document_stamp(boundary.selection)? != boundary.selection_observation
-    ):
+    if not boundary.closure.current()? or not boundary.selection.current()?:
         return Err("the selected bootstrap registry documents changed")
     physical = io_result(path.resolve())?
     if physical.0 != boundary.physical or not path.is_file() or path.is_symlink() or observe(path)?.stamp != boundary.observation:
@@ -156,8 +174,7 @@ pub def resolve_bootstrap_installed(boundary: BootstrapInstalled, facets: list[L
     if authored.loaf != boundary.pin.loaf or authored.features != ["std"]:
         return Err("the bootstrap installed dependency has another authored Loaf or feature demand")
     selected = resolve_registry(boundary.registry, facets, boundary.pin.profile)?
-    if len(selected.units) != 1 or selected.units[0] != boundary.unit:
+    demand = RegistryDemand(selection=authored, domain=boundary.pin.domain)
+    if len(selected.units) != 1 or selected.bindings.get(demand.key(), "") != boundary.pin.entry:
         return Err("ordinary bootstrap registry resolution did not select the admitted dependency")
-    if selected.artifact_for(authored, boundary.pin.domain)? != boundary.artifact.0:
-        return Err("ordinary bootstrap registry resolution selected a different dependency artifact")
     return Ok(selected)

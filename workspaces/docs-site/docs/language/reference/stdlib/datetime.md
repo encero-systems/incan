@@ -28,6 +28,8 @@ The implementation is split into `std.datetime.runtime`, `std.datetime.civil`, a
 
 `Date` also supports `weekday()`, `iso_week()`, `day_of_year()`, `quarter()`, and ISO calendar construction with `fromisocalendar(...)`.
 
+The civil year range is 1 through 9999 inclusive. The field constructor `Date(year=..., month=..., day=...)` requires valid fields. `Date.from_fields(year: int, month: int, day: int) -> Result[Date, DateTimeError]` returns `Err(DateTimeError)` for out-of-range fields. ISO text and week-calendar constructors also return `Err(DateTimeError)` when the date falls outside that range. `Date.add_days(days: int) -> Date` and `Date.add_months(months: int) -> Date` raise `ValueError` if the shifted date falls outside that range. Interval arithmetic on `Date`, `DateTime`, and `DateTimeOffset` uses the same bounds.
+
 ## Format directives
 
 `strftime(...)` and `strptime(...)` format strings are ordinary text plus percent directives. In `%Y-%m-%dT%H:%M:%S.%f%z`, `%Y`, `%m`, `%d`, `%H`, `%M`, `%S`, `%f`, and `%z` are directives; `-`, `T`, `:`, and `.` are literal characters that must appear exactly when parsing.
@@ -56,6 +58,8 @@ Date, time, and offset support depends on the receiver: `Date` accepts date dire
 | `%V` | ISO week number | `01`-`53`; parsing requires ISO week-year context |
 | `%G` | ISO week-numbering year | Four digits |
 | `%g` | ISO week-numbering year without century | Two digits |
+
+Both `%u` and `%w` supply the weekday when parsing with `%U`, `%W`, or `%V`. A weekday directive by itself does not select ISO week parsing. ISO week directives `%G`, `%g`, and `%V` cannot be combined with `%U` or `%W`.
 
 ### Time directives
 
@@ -93,7 +97,7 @@ Date, time, and offset support depends on the receiver: `Date` accepts date dire
 | `%r` | `%I:%M:%S %p` |
 | `%c` | `%a %b %_d %H:%M:%S %Y` |
 
-Numeric formatting directives accept padding modifiers: `%-d` disables padding, `%_d` uses spaces, and `%0d` uses zeroes. Modifiers are not supported on compound aliases such as `%F`, `%T`, or `%c`; `%:z` uses `:` for the offset separator rather than numeric padding.
+Numeric formatting directives accept padding modifiers. `%-d` disables padding, `%_d` uses spaces, and `%0d` uses zeroes. Compound aliases such as `%F`, `%T`, and `%c` reject modifiers. `%z` is the only directive that accepts the colon modifier. Formatting with `%:z` includes the offset separator, and formatting or parsing with a colon on any other directive returns `Err(DateTimeError)`.
 
 ## Fixed offsets
 

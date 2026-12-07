@@ -1,0 +1,136 @@
+"""Call indexed values and declarations that share the same bracket spelling."""
+
+import held_function_provider as provider
+from std.async.task import spawn
+
+type slot_type = int
+
+
+def three() -> int:
+    return 3
+
+
+def add_one(value: int) -> int:
+    return value + 1
+
+
+def slot() -> int:
+    println("slot")
+    return 0
+
+
+def argument() -> int:
+    println("argument")
+    return 3
+
+
+def table() -> list[(int) -> int]:
+    println("table")
+    return [add_one]
+
+
+model Operations:
+    handlers: list[(int) -> int]
+
+    def pick[T](self, value: T) -> T:
+        return value
+
+    def apply(self, value: int) -> int:
+        return self.handlers[0](value) + self.pick[int](value)
+
+    async def pick_async[T](self, value: T) -> T:
+        return value
+
+
+def operations() -> Operations:
+    println("operations")
+    return Operations(handlers=[add_one])
+
+
+pub async def main() -> None:
+    """Run each bracket reading and assert the results of its enclosing expressions."""
+    fs: list[() -> int] = [three]
+    position = 0
+    println(fs[0]())
+    println(fs[position]())
+    println(fs[1 - 1]())
+    println(fs[:1][0]())
+    println((fs[0])())
+    println(table()[slot()](argument()))
+    by_name: dict[str, () -> int] = {"first": three}
+    println(by_name["first"]())
+    pair = (three, three)
+    println(pair[0]())
+    nested: list[list[() -> int]] = [fs]
+    println(nested[0][0]())
+    println(operations().handlers[slot()](argument()))
+    println(Operations(handlers=[add_one]).apply(3))
+    println(provider.HANDLERS[0]())
+    println(provider.select[slot_type](3))
+    let three: list[() -> int] = [provider.three]
+    println(three[0]())
+
+    check_expression_positions()
+    match propagate_call():
+        Ok(value) => assert value == 7
+        Err(_) => assert false
+    await check_async_positions()
+
+
+def check_expression_positions() -> None:
+    """Compose explicit calls with operators, statements, closures, and comprehensions."""
+    assigned: int = provider.select[int](7)
+    assert assigned == 7
+    assert not provider.select[bool](false)
+    assert -provider.select[int](7) == -7
+    assert provider.select[int](7) + provider.select[int](8) == 15
+    assert provider.select[str]("seven").upper() == "SEVEN"
+    assert select_seven() == 7
+    for value in provider.select[list[int]]([7]):
+        assert value == 7
+    match provider.select[Option[int]](Some(7)):
+        Some(value) => assert value == 7
+        None => assert false
+    if provider.select[bool](true):
+        select: (int) -> int = (value) => provider.select[int](value)
+        assert select(7) == 7
+        assert [provider.select[int](value) for value in [7]] == [7]
+    else:
+        assert false
+
+
+def select_seven() -> int:
+    """Use a call with explicit arguments as a return value."""
+    return provider.select[int](7)
+
+
+def accept[T](value: T) -> Result[T, str]:
+    """Wrap the selected argument for synchronous propagation."""
+    return Ok(value)
+
+
+def propagate_call() -> Result[int, str]:
+    """Apply propagation to the selected call's result."""
+    return Ok(accept[int](7)?)
+
+
+async def accept_async[T](value: T) -> Result[T, str]:
+    """Wrap the selected argument for propagation after suspension."""
+    return Ok(value)
+
+
+async def propagate_async_call() -> Result[int, str]:
+    """Propagate the selected call's result after suspension."""
+    return Ok(await accept_async[int](7)?)
+
+
+async def check_async_positions() -> None:
+    """Await explicit calls through local, module and method bindings and as a task argument."""
+    assert await provider.select_async[int](7) == 7
+    assert await Operations(handlers=[add_one]).pick_async[int](7) == 7
+    match await propagate_async_call():
+        Ok(value) => assert value == 7
+        Err(_) => assert false
+    match await spawn(provider.select_async[int](7)):
+        Ok(value) => assert value == 7
+        Err(_) => assert false

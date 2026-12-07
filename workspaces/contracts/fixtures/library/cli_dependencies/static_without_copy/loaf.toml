@@ -1,0 +1,9 @@
+[project]
+name = "exported_static"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+cells = { path = "deps/cells" }

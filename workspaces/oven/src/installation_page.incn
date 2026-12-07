@@ -14,9 +14,9 @@ from std.primitives.locking import LockGuard
 from std.hash import sha256
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.trace import Clock
-from home_paths import installation_catalog
+from home_paths import home, installation_catalog, release_directory_at
 from intake import ManifestReader, load_project
-from installation_codec import PROFILE, Installation, StandardManifest, decode, encode
+from installation_codec import PROFILE, Installation, StandardManifest, decode, encode, readable_profiles
 from jec import begin as begin_work, record as record_work
 from observation import observe
 from compiler_facts import fact_identity
@@ -27,13 +27,15 @@ from rust_target import compiler_version, deployment_target
 from sealed_set import Profile, Record, SetSpec, admit, export_set, mapped_value, selected_value
 from pub::incan_platform.store import Snapshot, begin, commit, delete, get, lease, put
 from store_path_conversion import claim, snapshot
-from toolchain_types import NativeCrate, Toolchain
+from toolchain_types import InstalledCompiler, NativeCrate, Toolchain
 from installation_capability import (
     DriverCapabilityIntake,
     DriverCapabilityProof,
+    DriverProfiles,
     driver_document,
     driver_profiles,
     probe_driver_capability,
+    readmit_seed_driver,
 )
 from installation_documents import capture as capture_documents
 from installation_runtime import installed_runtime, rebind_install_runtime, runtime_document
@@ -393,7 +395,7 @@ def capture(
     runtime = match staged_runtime:
         Some(verified) => Some(verified)
         None => rebind_install_runtime(directory, alias)?
-    proof = capture_driver_proof(intake, toolchain.driver, toolchain.sysroot, runtime != None)?
+    proof = capture_driver_proof(intake, installed, runtime != None)?
     if let Some(driver) = proof:
         document = driver_document(installed.driver, driver)
         profiles = driver_profiles(installed, [document])?
@@ -433,14 +435,42 @@ def capture(
 
 
 def capture_driver_proof(
-    intake: DriverCapabilityIntake, driver: str, sysroot: str, retained_runtime: bool,
+    intake: DriverCapabilityIntake, compiler: InstalledCompiler, retained_runtime: bool,
 ) -> Result[Option[DriverCapabilityProof], str]:
-    """Reuse the staged driver proof or probe the selected driver when its installation requires one."""
+    """Use the selected driver's generation as the authority for its capability reply."""
+    seed = get_or("SELFBUILD_SEED_DRIVER_HOME", "")
     match intake:
-        DriverCapabilityIntake.Legacy if not retained_runtime => return Ok(None)
-        DriverCapabilityIntake.Legacy | DriverCapabilityIntake.Selected =>
-            return probe_driver_capability(driver, sysroot)
         DriverCapabilityIntake.Staged(verified) => return Ok(verified)
+        DriverCapabilityIntake.Legacy if seed == "" and not retained_runtime => return Ok(None)
+        DriverCapabilityIntake.Legacy | DriverCapabilityIntake.Selected =>
+            if seed != "":
+                profiles = seed_driver_profiles(Path(seed), compiler)?
+                return probe_driver_capability(compiler.driver, compiler.sysroot, Some(profiles))
+            return probe_driver_capability(compiler.driver, compiler.sysroot)
+
+
+def seed_driver_profiles(seed: Path, compiler: InstalledCompiler) -> Result[DriverProfiles, str]:
+    """Read the exact seed driver's already sealed capabilities without selecting the seed's page in this process."""
+    carrier = seed.resolve().map_err((error) => f"cannot {error.message()}")?
+    if carrier.0 == home()?.0:
+        return Err("a release seed must have its own installation")
+    directory = release_directory_at(carrier)?
+    store = store_result(snapshot(carrier.joinpath("bakery")))?
+    held = store_result(lease(store))?
+    page = seed_installation_page(directory, store)?
+    return readmit_seed_driver(directory, page.toolchain, page.documents, compiler)
+
+
+def seed_installation_page(directory: Path, store: Snapshot) -> Result[Installation, str]:
+    """Open the seed's binding in its own readable page format."""
+    for profile in readable_profiles():
+        key = question(directory, profile)
+        selection = binding(key)
+        if let Some(value) = store_result(get(store, selection))?:
+            digest = read_binding(selection, value)?
+            spec = specification(key, digest, profile)
+            return decode(store_result(mapped_value(store, spec, spec.records[0], digest))?)
+    return Err(f"{directory.0}: release seed has no admitted installation in a readable page format")
 
 
 def default_sdk_identity(sysroot: str) -> Result[str, str]:
@@ -514,9 +544,9 @@ def one_stamp_per_path(paths: list[str], stamps: list[str]) -> Result[Dict[str, 
     return Ok(observations)
 
 
-def question(directory: Path) -> str:
+def question(directory: Path, profile: str = PROFILE) -> str:
     """Name the local installation selection; a location is never a compiled-unit identity."""
-    return hexlify(sha256.digest(f"{PROFILE}\n{directory.0}".encode("utf-8")))
+    return hexlify(sha256.digest(f"{profile}\n{directory.0}".encode("utf-8")))
 
 
 def binding(key: str) -> str:
@@ -524,13 +554,13 @@ def binding(key: str) -> str:
     return f"installation/page/{key}"
 
 
-def specification(key: str, digest: str) -> SetSpec:
+def specification(key: str, digest: str, profile: str = PROFILE) -> SetSpec:
     """The installation adapter's exact identity, schema and codec contract."""
     record = Record(key=key, revision=digest, payloads=[], references=[])
     return SetSpec(
-        profile=Profile(identity=PROFILE, schema=PROFILE, codec="little-endian/1"),
+        profile=Profile(identity=profile, schema=profile, codec="little-endian/1"),
         origin="oven.installation",
-        producer=PROFILE,
+        producer=profile,
         receipt=key,
         records=[record],
         namespaces=[],

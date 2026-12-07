@@ -8,6 +8,7 @@ use super::{
     numeric_ty_from_resolved, numeric_type_id_for_compat, numerics, pow_exponent_kind_from_ast, result_numeric_type,
     runtime_list_elem_type,
 };
+use incan_lang::{NumericOp, PowExponentKind};
 
 impl TypeChecker {
     /// Give an unsuffixed integer literal operand the exact-width integer type of the other operand.
@@ -89,9 +90,9 @@ impl TypeChecker {
             return left_ty.clone();
         }
         self.errors.push(errors::mixed_width_integer_arithmetic(
-            &left_ty.to_string(),
+            &self.diagnostic_type(&left_ty),
             &op.to_string(),
-            &right_ty.to_string(),
+            &self.diagnostic_type(&right_ty),
             span,
         ));
         ResolvedType::Unknown
@@ -132,11 +133,15 @@ impl TypeChecker {
         (right, right_ty): (&Spanned<Expr>, &ResolvedType),
         span: Span,
     ) -> ResolvedType {
-        let (Some(lhs), Some(rhs)) = (numeric_ty_from_resolved(left_ty), numeric_ty_from_resolved(right_ty)) else {
-            let found = format!("{left_ty} {op} {right_ty}");
+        if numeric_ty_from_resolved(left_ty).is_none() || numeric_ty_from_resolved(right_ty).is_none() {
+            let found = format!(
+                "{} {op} {}",
+                self.diagnostic_type(left_ty),
+                self.diagnostic_type(right_ty)
+            );
             self.errors.push(errors::type_mismatch("numeric", &found, span));
             return ResolvedType::Unknown;
-        };
+        }
         let Some(num_op) = numeric_op_from_ast(&op) else {
             self.errors
                 .push(errors::type_mismatch("numeric operator", &op.to_string(), span));
@@ -149,14 +154,33 @@ impl TypeChecker {
         } else {
             None
         };
-        // `f32` operands must not flow through the two-class numeric promotion table: it only distinguishes `int` and
-        // `float`, so `f32 + f32` would incorrectly become `float`. Other float pairings still use that table.
-        if left_ty == right_ty && matches!(left_ty, ResolvedType::Numeric(NumericTypeId::F32)) {
-            return left_ty;
+        Self::typed_numeric_arithmetic_result(&left_ty, num_op, &right_ty, pow_exp)
+            .unwrap_or_else(|| self.integer_arithmetic_result_type(&left_ty, op, &right_ty, span))
+    }
+
+    /// Resolve a numeric operation on already typed operands, with no literal coercion.
+    ///
+    /// The scalar table supplies the result family. Preserve the width of equal integer inputs and the narrow float
+    /// carrier, and refuse integer arithmetic across widths. Bound checking uses the same result as an expression.
+    pub(in crate::typechecker) fn typed_numeric_arithmetic_result(
+        left: &ResolvedType,
+        op: NumericOp,
+        right: &ResolvedType,
+        exponent: Option<PowExponentKind>,
+    ) -> Option<ResolvedType> {
+        let lhs = numeric_ty_from_resolved(left)?;
+        let rhs = numeric_ty_from_resolved(right)?;
+        if left == right && matches!(left, ResolvedType::Numeric(NumericTypeId::F32)) {
+            return Some(left.clone());
         }
-        match result_numeric_type(num_op, lhs, rhs, pow_exp) {
-            NumericTy::Int => self.integer_arithmetic_result_type(&left_ty, op, &right_ty, span),
-            NumericTy::Float => ResolvedType::Float,
+        match result_numeric_type(op, lhs, rhs, exponent) {
+            NumericTy::Int
+                if op == NumericOp::Pow || numeric_type_id_for_compat(left) == numeric_type_id_for_compat(right) =>
+            {
+                Some(left.clone())
+            }
+            NumericTy::Int => None,
+            NumericTy::Float => Some(ResolvedType::Float),
         }
     }
 
@@ -270,6 +294,15 @@ impl TypeChecker {
         let probe_is_shared_borrow = matches!(left_checked, ResolvedType::Ref(_));
         let left_ty = crate::typechecker::helpers::borrowed_value_type(left_checked);
         let right_ty = crate::typechecker::helpers::borrowed_value_type(self.check_expr(right));
+        // `and` and `or` evaluate their right side only sometimes.
+        let evaluated = if matches!(op, BinaryOp::And | BinaryOp::Or) {
+            [Some(&left_ty), None]
+        } else {
+            [Some(&left_ty), Some(&right_ty)]
+        };
+        if let Some(never) = Self::never_after_operands(evaluated.into_iter().flatten()) {
+            return never;
+        }
 
         match op {
             BinaryOp::Add
@@ -354,13 +387,18 @@ impl TypeChecker {
                     }
                     if self.is_user_operator_receiver(&left_ty) {
                         self.errors
-                            .push(errors::missing_method(&left_ty.to_string(), method, span));
+                            .push(errors::missing_method(&self.diagnostic_type(&left_ty), method, span));
                         return ResolvedType::Unknown;
                     }
                 }
                 self.errors.push(errors::type_mismatch(
                     "numeric",
-                    &format!("{} {} {}", left_ty, op, right_ty),
+                    &format!(
+                        "{} {} {}",
+                        self.diagnostic_type(&left_ty),
+                        op,
+                        self.diagnostic_type(&right_ty)
+                    ),
                     span,
                 ));
                 ResolvedType::Unknown
@@ -402,7 +440,12 @@ impl TypeChecker {
         }
         self.errors.push(errors::type_mismatch(
             "str",
-            &format!("{} {} {}", left_ty, op, right_ty),
+            &format!(
+                "{} {} {}",
+                self.diagnostic_type(left_ty),
+                op,
+                self.diagnostic_type(right_ty)
+            ),
             span,
         ));
         Some(ResolvedType::Unknown)
@@ -428,7 +471,7 @@ impl TypeChecker {
             && !self.is_clone_type(element)
         {
             self.errors
-                .push(errors::list_concat_requires_clone(&element.to_string(), span));
+                .push(errors::list_concat_requires_clone(&self.diagnostic_type(element), span));
             return Some(ResolvedType::Unknown);
         }
         Some(left_ty.clone())
@@ -529,11 +572,16 @@ impl TypeChecker {
         }
         if self.is_user_operator_receiver(&left_ty) {
             self.errors
-                .push(errors::missing_method(&left_ty.to_string(), method, span));
+                .push(errors::missing_method(&self.diagnostic_type(&left_ty), method, span));
         } else {
             self.errors.push(errors::type_mismatch(
                 &format!("operator receiver with {}", method),
-                &format!("{} {} {}", left_ty, op, right_ty),
+                &format!(
+                    "{} {} {}",
+                    self.diagnostic_type(&left_ty),
+                    op,
+                    self.diagnostic_type(&right_ty)
+                ),
                 span,
             ));
         }
@@ -575,9 +623,9 @@ impl TypeChecker {
                 && incan_lang::numeric_values::common_lossless_integer_type(left_id, right_id).is_none()
             {
                 self.errors.push(errors::incomparable_integer_types(
-                    &left_ty.to_string(),
+                    &self.diagnostic_type(&left_ty),
                     &op.to_string(),
-                    &right_ty.to_string(),
+                    &self.diagnostic_type(&right_ty),
                     span,
                 ));
             }
@@ -614,7 +662,8 @@ impl TypeChecker {
                 self.type_info
                     .record_resolved_operator_call(span, method, ResolvedOperatorKind::Binary);
                 if !self.types_compatible(&ret, &ResolvedType::Bool) {
-                    self.errors.push(errors::type_mismatch("bool", &ret.to_string(), span));
+                    self.errors
+                        .push(errors::type_mismatch("bool", &self.diagnostic_type(&ret), span));
                 }
                 ResolvedType::Bool
             } else if !self.is_generic_placeholder_type(&left_ty)
@@ -622,7 +671,7 @@ impl TypeChecker {
                     || self.type_has_any_operator_method(&left_ty, comparison_dunders(), span))
             {
                 self.errors
-                    .push(errors::missing_method(&left_ty.to_string(), method, span));
+                    .push(errors::missing_method(&self.diagnostic_type(&left_ty), method, span));
                 ResolvedType::Unknown
             } else if self.refuse_comparison_without_derive(&left_ty, op, span) {
                 ResolvedType::Unknown
@@ -630,8 +679,8 @@ impl TypeChecker {
                 ResolvedType::Bool
             } else {
                 self.errors.push(errors::type_mismatch(
-                    &format!("comparable to {}", left_ty),
-                    &right_ty.to_string(),
+                    &format!("comparable to {}", self.diagnostic_type(&left_ty)),
+                    &self.diagnostic_type(&right_ty),
                     span,
                 ));
                 ResolvedType::Bool
@@ -645,8 +694,8 @@ impl TypeChecker {
         } else {
             // Different non-numeric types
             self.errors.push(errors::type_mismatch(
-                &format!("comparable to {}", left_ty),
-                &right_ty.to_string(),
+                &format!("comparable to {}", self.diagnostic_type(&left_ty)),
+                &self.diagnostic_type(&right_ty),
                 span,
             ));
             ResolvedType::Bool
@@ -684,8 +733,8 @@ impl TypeChecker {
                 self.record_read_destination_if_compatible(left.span, &left_ty, member_ty);
             } else if !text_probe_for_text_member && !matches!(left_ty, ResolvedType::Unknown) {
                 self.errors.push(errors::type_mismatch(
-                    &member_ty.to_string(),
-                    &left_ty.to_string(),
+                    &self.diagnostic_type(member_ty),
+                    &self.diagnostic_type(&left_ty),
                     span,
                 ));
             }
@@ -713,8 +762,11 @@ impl TypeChecker {
                         }
                         return ResolvedType::Bool;
                     }
-                    self.errors
-                        .push(errors::type_mismatch(&elem_ty.to_string(), &left_ty.to_string(), span));
+                    self.errors.push(errors::type_mismatch(
+                        &self.diagnostic_type(elem_ty),
+                        &self.diagnostic_type(&left_ty),
+                        span,
+                    ));
                     return ResolvedType::Bool;
                 }
                 Some(CollectionTypeId::Dict) if args.len() >= 2 => {
@@ -723,8 +775,11 @@ impl TypeChecker {
                         self.record_read_destination_if_compatible(left.span, &left_ty, key_ty);
                         return ResolvedType::Bool;
                     }
-                    self.errors
-                        .push(errors::type_mismatch(&key_ty.to_string(), &left_ty.to_string(), span));
+                    self.errors.push(errors::type_mismatch(
+                        &self.diagnostic_type(key_ty),
+                        &self.diagnostic_type(&left_ty),
+                        span,
+                    ));
                     return ResolvedType::Bool;
                 }
                 _ => {}
@@ -739,7 +794,12 @@ impl TypeChecker {
         // Fallback: keep previous permissive behavior but note mismatch.
         self.errors.push(errors::type_mismatch(
             "supported membership (str, list, set, dict)",
-            &format!("{} {} {}", left_ty, op, right_ty),
+            &format!(
+                "{} {} {}",
+                self.diagnostic_type(&left_ty),
+                op,
+                self.diagnostic_type(&right_ty)
+            ),
             span,
         ));
         ResolvedType::Bool
@@ -779,7 +839,7 @@ mod optional_text_tests {
         let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
         let mut checker = crate::typechecker::TypeChecker::new();
         checker
-            .check_program(&program)
+            .check_test_program(&program)
             .map_err(|errors| format!("{errors:?}"))?;
         Ok(())
     }
@@ -799,7 +859,7 @@ mod optional_text_tests {
             let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
             let mut checker = crate::typechecker::TypeChecker::new();
             checker
-                .check_program(&program)
+                .check_test_program(&program)
                 .map_err(|errors| format!("{errors:?}"))?;
         }
         Ok(())
@@ -818,7 +878,7 @@ mod optional_text_tests {
             let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
             let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
             let mut checker = crate::typechecker::TypeChecker::new();
-            assert!(checker.check_program(&program).is_err());
+            assert!(checker.check_test_program(&program).is_err());
         }
         Ok(())
     }

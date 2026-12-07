@@ -612,3 +612,35 @@ fn assignment(
         value: value.into_ast(anchor)?,
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{ast, expression};
+
+    /// The syntax retained by the host does not enlarge the published vocabulary expression model.
+    #[test]
+    fn bare_bracket_calls_keep_the_existing_worker_refusal() -> Result<(), Box<dyn std::error::Error>> {
+        for (call, allowed) in [("a[b](c)", false), ("a[index()](c)", false), ("(a[b])(c)", true)] {
+            let source = format!("def f() -> None:\n    {call}\n");
+            let tokens = crate::lexer::lex(&source).map_err(|errors| format!("{errors:?}"))?;
+            let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+            let Some(ast::Declaration::Function(function)) = program.declarations.first().map(|decl| &decl.node) else {
+                return Err("missing parsed function".into());
+            };
+            let Some(ast::Statement::Expr(value)) = function.body.first().map(|stmt| &stmt.node) else {
+                return Err("missing parsed call".into());
+            };
+            if allowed {
+                let wire = expression(value)?;
+                assert!(wire["kind"]["Call"][0]["kind"]["Index"].is_array(), "{wire}");
+            } else {
+                let error = expression(value).err().ok_or("bracket call reached the worker")?;
+                assert_eq!(
+                    error,
+                    "host expression is not represented by the public vocabulary schema"
+                );
+            }
+        }
+        Ok(())
+    }
+}

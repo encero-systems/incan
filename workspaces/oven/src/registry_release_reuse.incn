@@ -1,0 +1,179 @@
+"""Join declaration-resolved source locks to exact producers carried by the release seed."""
+
+from std.json import JsonValue
+from closure_compile import Binding, SelectedEdge, binding_edges, dependency_binding
+from closure_sources import locked_source
+from lock_format import OvenLock
+from registry_units import RegistryUnit, RegistryUnits, ReusedRegistryUnit
+from json_fields import required_text
+
+
+model SourceDemand:
+    """A target or host source selected by the lock and its exact direct dependency bindings."""
+
+    binding: Binding
+    edges: list[SelectedEdge]
+
+
+pub model ReleaseRegistryReuse:
+    """The choices available for each resolved source demand, before any native work."""
+
+    pub roots: list[str]
+    pub selected: Dict[str, ReusedRegistryUnit]
+
+    pub def root_entries(self) -> list[str]:
+        """Return compiled root bindings only when the complete carrier can already be linked."""
+        if len([key for key in self.roots if key not in self.selected]) > 0:
+            return []
+        return [self.selected[key].unit.entry for key in self.roots]
+
+
+class SeedProducers:
+    """Own admitted products, the source graph and memoized matches for one carrier and profile."""
+
+    pub registry: RegistryUnits
+    pub upstream: JsonValue
+    pub profile: str
+    pub demands: Dict[str, SourceDemand]
+    pub by_entry: Dict[str, RegistryUnit]
+    pub by_coordinate: Dict[str, list[str]]
+    matches: Dict[str, list[ReusedRegistryUnit]] = {}
+    pub selected: Dict[str, ReusedRegistryUnit] = {}
+
+    def candidates(mut self, key: str) -> Result[list[ReusedRegistryUnit], str]:
+        """Match a source node only to artifacts whose actual edges reach matching child producers."""
+        if key in self.matches:
+            return Ok(self.matches[key])
+        demand = self.demands[key]
+        mut children: Dict[str, list[str]] = {}
+        for edge in demand.edges:
+            children[edge.alias] = [child.unit.entry for child in self.candidates(edge.binding.key())?]
+        binding = demand.binding
+        coordinate = binding.source.loaf + "@" + binding.source.version
+        mut matches: list[ReusedRegistryUnit] = []
+        for entry in self.by_coordinate.get(coordinate, []):
+            unit = self.by_entry[entry]
+            if not self.covers(unit, binding)?:
+                continue
+            if let Some(selected) = self.linked_children(unit, children)?:
+                matches.append(ReusedRegistryUnit(unit=unit, edges=selected, search=self.search(unit)?))
+        self.matches[key] = matches
+        return Ok(matches)
+
+    def covers(self, unit: RegistryUnit, binding: Binding) -> Result[bool, str]:
+        """Require target domain, requested features, admitted source provenance and native dependency evidence."""
+        if unit.domain != binding.domain or not unit.recorded or unit.refusal != "":
+            return Ok(false)
+        if len([feature for feature in binding.features if feature not in unit.features]) > 0:
+            return Ok(false)
+        if unit.registry != "":
+            return Ok(
+                unit.registry == binding.source.issuer and unit.source_digest == binding.source.checksum
+                and unit.source_revision == str(binding.source.revision),
+            )
+        match self.upstream.get(binding.source.loaf):
+            None => return Ok(false)
+            Some(versions) =>
+                match versions.get(binding.source.version):
+                    None => return Ok(false)
+                    Some(_) => return Ok(unit.source_digest == required_text(versions, binding.source.version)?)
+
+    def linked_children(
+        self, unit: RegistryUnit, wanted: Dict[str, list[str]],
+    ) -> Result[Option[Dict[str, str]], str]:
+        """Legacy rows may include redundant transitive entries. Each direct alias still binds exactly one child."""
+        mut bound: Dict[str, str] = {}
+        for alias in wanted.keys():
+            available = [entry for entry in unit.dependencies if entry in wanted[alias]]
+            if len(available) != 1:
+                return Ok(None)
+            bound[alias] = available[0]
+        reachable = self.reachable(list(bound.values()))?
+        if len([entry for entry in unit.dependencies if entry not in reachable]) > 0:
+            return Ok(None)
+        return Ok(Some(bound))
+
+    def reachable(self, roots: list[str]) -> Result[set[str], str]:
+        """Traverse only exact compiled entries. A missing admitted edge is a broken registry closure."""
+        mut seen: set[str] = set()
+        mut pending = roots
+        while len(pending) > 0:
+            entry = pending.pop()
+            if entry in seen:
+                continue
+            if entry not in self.by_entry:
+                return Err(f"installed registry producer names absent dependency {entry}")
+            seen.add(entry)
+            pending.extend(self.by_entry[entry].dependencies)
+        return Ok(seen)
+
+    def search(self, unit: RegistryUnit) -> Result[list[str], str]:
+        """Supply the ordinary Rust invocation with the admitted transitive library directories."""
+        entries = self.reachable(unit.dependencies)?
+        return Ok(sorted(list(set([self.by_entry[entry].directory for entry in entries]))))
+
+    pub def choose(mut self, key: str, exact: str = "") -> Result[None, str]:
+        """Keep exact child entries pinned by a reused parent, or independently select inputs for a new parent."""
+        if key in self.selected:
+            if exact != "" and self.selected[key].unit.entry != exact:
+                return Err(f"{self.demands[key].binding.source.loaf}: conflicting reusable registry producers")
+            return Ok(None)
+        mut available = self.candidates(key)?
+        if exact != "":
+            available = [candidate for candidate in available if candidate.unit.entry == exact]
+        if len(available) == 0:
+            for edge in self.demands[key].edges:
+                self.choose(edge.binding.key())?
+            return Ok(None)
+        ranked = {self.preference(candidate.unit): candidate for candidate in available}
+        candidate = ranked[sorted(list(ranked.keys()))[0]]
+        self.selected[key] = candidate
+        for edge in self.demands[key].edges:
+            self.choose(edge.binding.key(), candidate.edges[edge.alias])?
+        return Ok(None)
+
+    def preference(self, unit: RegistryUnit) -> str:
+        """Prefer the selected profile, the installation's producer, and then the stable entry identity."""
+        mut profile = "1"
+        if self.profile == unit.profile:
+            profile = "0"
+        mut installed = "1"
+        if (unit.domain, unit.entry) in self.registry.installation_bindings:
+            installed = "0"
+        return profile + installed + unit.entry
+
+
+pub def release_registry_reuse(
+    lock: OvenLock, registry: RegistryUnits, upstream: JsonValue, target: str, profile: str,
+) -> Result[ReleaseRegistryReuse, str]:
+    """Match the selected source graph before exposing a borrowed native result to the publisher."""
+    mut demands: Dict[str, SourceDemand] = {}
+    mut roots: list[str] = []
+    for entry in lock.loaves:
+        if entry.origin == "root":
+            for edge in entry.dependencies:
+                roots.append(dependency_binding(lock, edge, target)?.key())
+        if entry.origin == "registry":
+            for features in entry.features:
+                binding = Binding(
+                    source=locked_source(entry)?, entry=entry.entry, domain=features.domain, target=features.target,
+                    features=sorted(features.enabled),
+                )
+                demands[binding.key()] = SourceDemand(
+                    binding=binding, edges=binding_edges(lock, entry, binding, None)?,
+                )
+    mut by_entry: Dict[str, RegistryUnit] = {}
+    mut by_coordinate: Dict[str, list[str]] = {}
+    for unit in registry.units:
+        by_entry[unit.entry] = unit
+        coordinate = unit.loaf + "@" + unit.version
+        if coordinate not in by_coordinate:
+            by_coordinate[coordinate] = []
+        by_coordinate[coordinate].append(unit.entry)
+    mut seed = SeedProducers(
+        registry=registry, upstream=upstream, profile=profile, demands=demands, by_entry=by_entry,
+        by_coordinate=by_coordinate,
+    )
+    for root in roots:
+        seed.choose(root)?
+    return Ok(ReleaseRegistryReuse(roots=roots, selected=seed.selected))

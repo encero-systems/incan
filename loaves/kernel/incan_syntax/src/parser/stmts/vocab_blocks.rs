@@ -17,8 +17,8 @@ impl<'a> Parser<'a> {
             }
         };
 
-        let parent_keyword = self.vocab_block_stack.last().cloned();
-        let Some(spec) = self.find_active_vocab_block_spec(&keyword_name, parent_keyword.as_deref()) else {
+        let parent = self.vocab_block_stack.last();
+        let Some(spec) = self.find_active_vocab_block_spec(&keyword_name, parent).cloned() else {
             if decorators.is_empty() {
                 return Ok(None);
             }
@@ -28,18 +28,6 @@ impl<'a> Parser<'a> {
                 self.current_span(),
             ));
         };
-        let spec_keyword_name = spec.keyword_name.clone();
-        let spec_compound_tokens = spec.compound_tokens.clone();
-        let spec_dependency_key = spec.dependency_key.clone();
-        let spec_activation_namespace = spec.activation_namespace.clone();
-        let spec_surface_kind = spec.surface_kind;
-        let spec_placement = spec.placement.clone();
-        let spec_declaration_head_kind = spec.declaration_head_kind;
-        let spec_valid_decorators = spec.valid_decorators.clone();
-        let spec_clause_body_kind = spec.clause_body_kind;
-        let spec_is_declaration_owned_clause = spec.is_declaration_owned_clause;
-        let spec_expression_item_modifiers = spec.expression_item_modifiers.clone();
-
         // Avoid committing to vocab-block parsing unless a top-level header-delimiting `:` is visible ahead. This
         // preserves `assignment_or_expr_stmt` fallback for statements like `route = "/health"`, `route(args)`, and
         // `route: str = "/health"` when `route` is an imported vocab keyword. Clause keywords inside an owning vocab
@@ -47,13 +35,13 @@ impl<'a> Parser<'a> {
         // expression payload explicit.
         let has_header_colon = self.has_top_level_colon_before_statement_end(self.pos + 1);
         let parses_inline_clause = decorators.is_empty()
-            && parent_keyword.is_some()
+            && parent.is_some()
             && matches!(
-                spec_surface_kind,
+                spec.surface_kind,
                 incan_vocab::KeywordSurfaceKind::BlockContextKeyword | incan_vocab::KeywordSurfaceKind::SubBlock
             )
             && matches!(
-                spec_clause_body_kind,
+                spec.clause_body_kind,
                 Some(incan_vocab::ClauseBodyKind::Expression | incan_vocab::ClauseBodyKind::ExpressionList)
             );
         if decorators.is_empty() && !has_header_colon && !parses_inline_clause {
@@ -61,20 +49,16 @@ impl<'a> Parser<'a> {
         }
 
         self.advance();
-        self.consume_vocab_compound_tokens(&spec_compound_tokens)?;
+        self.consume_vocab_compound_tokens(&spec.compound_tokens)?;
 
         let mut header_args = Vec::new();
         let mut signature_head = None;
         let (body, body_item_trailing_commas) = if parses_inline_clause && !has_header_colon {
-            let body = self.parse_inline_vocab_clause_body(
-                &keyword_name,
-                spec_clause_body_kind,
-                spec_expression_item_modifiers,
-            )?;
+            let body = self.parse_inline_vocab_clause_body(&spec)?;
             let body_item_trailing_commas = vec![false; body.len()];
             (body, body_item_trailing_commas)
         } else {
-            if matches!(spec_declaration_head_kind, incan_vocab::DeclarationHeadKind::Signature) {
+            if matches!(spec.declaration_head_kind, incan_vocab::DeclarationHeadKind::Signature) {
                 signature_head = Some(self.parse_vocab_signature_head()?);
             } else if !self.check_punct(PunctuationId::Colon) {
                 header_args.push(self.expression()?);
@@ -86,24 +70,15 @@ impl<'a> Parser<'a> {
             self.expect(&TokenKind::Newline, "Expected newline after ':'")?;
             self.expect_suite_indent("Expected indented block after vocab keyword")?;
 
-            Self::validate_vocab_block_decorators(&spec_keyword_name, &spec_valid_decorators, &decorators)?;
-            let body =
-                self.parse_indented_vocab_body(&keyword_name, spec_clause_body_kind, spec_expression_item_modifiers)?;
+            Self::validate_vocab_block_decorators(&keyword_name, &spec.valid_decorators, &decorators)?;
+            let body = self.parse_indented_vocab_body(&spec)?;
             let body_item_trailing_commas = vec![false; body.len()];
             (body, body_item_trailing_commas)
         };
 
         Ok(Some(VocabBlockStmt {
             keyword: keyword_name,
-            keyword_binding: VocabKeywordBinding {
-                is_declaration_owned_clause: spec_is_declaration_owned_clause,
-                dependency_key: spec_dependency_key,
-                activation_namespace: spec_activation_namespace,
-                surface_kind: spec_surface_kind,
-                compound_tokens: spec_compound_tokens,
-                placement: spec_placement,
-                clause_body_kind: spec_clause_body_kind,
-            },
+            keyword_binding: spec.binding(),
             decorators,
             signature_head,
             header_args,
@@ -163,28 +138,18 @@ impl<'a> Parser<'a> {
 
     /// Parse a vocabulary body after its indent, selecting descriptor-owned embedded grammar when claimed.
     ///
-    /// Ordinary blocks restore all vocabulary context stacks even on failure. Both grammars leave the matching dedent
+    /// Ordinary blocks restore the vocabulary context even on failure. Both grammars leave the matching dedent
     /// for this boundary to consume, so callers receive a complete body with the same outer token position.
     fn parse_indented_vocab_body(
         &mut self,
-        keyword: &str,
-        clause_body_kind: Option<incan_vocab::ClauseBodyKind>,
-        expression_item_modifiers: Vec<incan_vocab::ExpressionItemModifierSurface>,
+        spec: &ActiveVocabKeyword,
     ) -> Result<Vec<Spanned<Statement>>, CompileError> {
-        if let Some(body) = self.try_embedded_fragment_body(keyword)? {
+        if let Some(body) = self.try_embedded_fragment_body(&spec.keyword_name)? {
             self.expect(&TokenKind::Dedent, "Expected dedent after vocab block body")?;
             return Ok(body);
         }
 
-        self.vocab_block_stack.push(keyword.to_string());
-        self.vocab_body_kind_stack.push(clause_body_kind);
-        self.vocab_expression_item_modifier_stack
-            .push(expression_item_modifiers);
-        let body = self.block();
-        self.vocab_block_stack.pop();
-        self.vocab_body_kind_stack.pop();
-        self.vocab_expression_item_modifier_stack.pop();
-        let body = body?;
+        let body = self.parse_scoped_vocab_indented_body(spec)?;
         self.expect(&TokenKind::Dedent, "Expected dedent after vocab block body")?;
         Ok(body)
     }
@@ -192,22 +157,15 @@ impl<'a> Parser<'a> {
     /// Parse an indentation-line clause with an inline expression payload, such as `FROM orders`.
     fn parse_inline_vocab_clause_body(
         &mut self,
-        keyword_name: &str,
-        clause_body_kind: Option<incan_vocab::ClauseBodyKind>,
-        expression_item_modifiers: Vec<incan_vocab::ExpressionItemModifierSurface>,
+        spec: &ActiveVocabKeyword,
     ) -> Result<Vec<Spanned<Statement>>, CompileError> {
-        self.vocab_block_stack.push(keyword_name.to_string());
-        self.vocab_body_kind_stack.push(clause_body_kind);
-        self.vocab_expression_item_modifier_stack
-            .push(expression_item_modifiers);
-        let body = match clause_body_kind {
+        self.vocab_block_stack.push(std::sync::Arc::clone(spec));
+        let body = match spec.clause_body_kind {
             Some(incan_vocab::ClauseBodyKind::ExpressionList) => self.inline_vocab_expression_list_body(),
             Some(incan_vocab::ClauseBodyKind::Expression) => self.inline_vocab_expression_body(),
             _ => Ok(Vec::new()),
         };
         self.vocab_block_stack.pop();
-        self.vocab_body_kind_stack.pop();
-        self.vocab_expression_item_modifier_stack.pop();
         body
     }
 
@@ -287,25 +245,29 @@ impl<'a> Parser<'a> {
         false
     }
 
-    /// Find the active vocab block metadata for the current keyword and parent block context.
-    fn find_active_vocab_block_spec(
-        &self,
+    /// Match the current spelling against the selected declaration's children and active standalone registrations.
+    ///
+    /// Rich clauses occur only in their owner's children. Standalone block registrations retain their explicit
+    /// placement.
+    fn find_active_vocab_block_spec<'scope>(
+        &'scope self,
         keyword_name: &str,
-        parent_keyword: Option<&str>,
-    ) -> Option<&ActiveImportedKeywordSpec> {
-        let specs = self.active_imported_keyword_specs.get(keyword_name)?;
-        specs.iter().find(|spec| {
+        parent: Option<&'scope ActiveVocabKeyword>,
+    ) -> Option<&'scope ActiveVocabKeyword> {
+        let children = parent.and_then(|parent| parent.children.get(keyword_name));
+        let standalone = self.active_imported_keyword_specs.get(keyword_name);
+        children.into_iter().chain(standalone).flatten().find(|spec| {
             matches!(
                 spec.surface_kind,
                 incan_vocab::KeywordSurfaceKind::BlockDeclaration
                     | incan_vocab::KeywordSurfaceKind::BlockContextKeyword
                     | incan_vocab::KeywordSurfaceKind::SubBlock
             ) && self.vocab_compound_tokens_match_at(&spec.compound_tokens, self.pos + 1)
-                && match (&spec.placement, parent_keyword) {
+                && match (&spec.placement, parent) {
                     (incan_vocab::KeywordPlacement::TopLevel, None) => true,
                     (incan_vocab::KeywordPlacement::TopLevel, Some(_)) => false,
                     (incan_vocab::KeywordPlacement::InBlock(allowed), Some(parent)) => {
-                        allowed.iter().any(|value| value == parent)
+                        spec.dependency_key == parent.dependency_key && allowed.contains(&parent.keyword_name)
                     }
                     (incan_vocab::KeywordPlacement::InBlock(_), None) => false,
                     _ => false,
@@ -314,12 +276,11 @@ impl<'a> Parser<'a> {
     }
 
     /// Return whether the current token starts a registered vocab block in the requested parent context.
-    fn current_starts_vocab_block_for_parent(&self, parent_keyword: Option<&str>) -> bool {
+    fn current_starts_vocab_block_for_parent(&self, parent: &ActiveVocabKeyword) -> bool {
         let Some(keyword_name) = self.current_vocab_keyword_name() else {
             return false;
         };
-        self.find_active_vocab_block_spec(&keyword_name, parent_keyword)
-            .is_some()
+        self.find_active_vocab_block_spec(&keyword_name, Some(parent)).is_some()
     }
 
     /// Return the current identifier or keyword spelling if it can name a vocab keyword.

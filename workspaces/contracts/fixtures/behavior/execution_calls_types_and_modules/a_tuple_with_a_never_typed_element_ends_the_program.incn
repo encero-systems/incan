@@ -1,0 +1,28 @@
+# behavior: a tuple literal evaluates its elements in order and ends the program at an element of type Never (#3862)
+# expect-stdout:
+#   first
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+
+def note(label: str, value: int) -> int:
+    """
+    Print `label` and return `value`.
+
+    Args:
+        label: The text to print.
+        value: The value to return.
+
+    Returns:
+        The value.
+    """
+    println(label)
+    return value
+
+
+def main() -> None:
+    """Build a tuple whose second element does not return."""
+    value = (note("first", 1), exit(3))
+    println(value)

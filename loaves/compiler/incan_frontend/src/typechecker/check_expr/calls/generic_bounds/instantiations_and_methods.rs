@@ -229,7 +229,8 @@ impl TypeChecker {
     ///
     /// # Returns
     ///
-    /// The method’s return type after substituting inferred bindings into `return_type` (post–`Self` substitution).
+    /// The selected owner's return template stays open until argument and bound inference have settled. In a call
+    /// followed by `?`, context may supply an open error channel that an argument's trait adoption later closes.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::typechecker::check_expr) fn check_generic_method_call(
         &mut self,
@@ -266,7 +267,6 @@ impl TypeChecker {
             &method_info.type_param_bound_details,
             &type_bindings,
         );
-        let return_type = substitute_resolved_type(&return_type, &type_bindings);
         let arg_types = self.check_call_arg_types_binding_closures_last(args, &contextual_params, &type_bindings);
         let arg_types = self
             .view_argument_types(method_info.identity.as_ref(), &contextual_params, args, &arg_types)
@@ -433,11 +433,6 @@ impl TypeChecker {
             arguments,
             return_type,
         } = completion;
-        if let Some(identity) = method_info.identity.clone()
-            && let ResolvedType::Named(owner) | ResolvedType::Generic(owner, _) = receiver_ty
-        {
-            self.record_nominal_member_identity(owner, call_site_span, identity);
-        }
         let resolved_params = Self::substitute_callable_params(&contextual_params, &type_bindings);
         self.type_info
             .record_call_site_callable_params_exact(call_site_span, &resolved_params);
@@ -446,8 +441,12 @@ impl TypeChecker {
         }
         self.check_capturing_call_arguments(method_info.identity.as_ref(), method, &method_info.params, args);
 
+        let project_source = method_info
+            .identity
+            .as_ref()
+            .is_some_and(|identity| self.callable_source_is_in_current_project(identity));
         self.emit_explicit_bound_errors(
-            method,
+            (method, project_source),
             &method_info.type_param_bounds,
             &method_info.type_param_bound_details,
             &instantiation,
@@ -475,7 +474,15 @@ impl TypeChecker {
                 expected_return_ty,
                 call_site_span,
             );
-            if explicit_type_args.is_empty() {
+            // A constructor argument can also refine a generic method call. The factory has already used those
+            // same arguments to settle the owner and result together, so its result is authoritative.
+            if explicit_type_args.is_empty()
+                && !self
+                    .type_info
+                    .calls
+                    .body_ir_factory_owner_types
+                    .contains_key(&call_site_span)
+            {
                 self.retain_constructor_call_instantiation(
                     call_site_span,
                     &method_info.type_params,

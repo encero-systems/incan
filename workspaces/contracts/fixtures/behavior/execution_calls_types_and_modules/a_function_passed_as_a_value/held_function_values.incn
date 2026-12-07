@@ -1,0 +1,31 @@
+"""Invoke checked function values from storage and expressions."""
+
+from held_function_provider import MAKE as IMPORTED_MAKE
+
+
+def three() -> int:
+    return 3
+
+
+def identity[T](value: T) -> T:
+    return value
+
+
+def index() -> int:
+    println(0)
+    return 0
+
+
+static MAKE: () -> int = three
+static MAKE_FROM_CLOSURE: (int) -> int = (value) => identity(value)
+
+
+pub def main() -> None:
+    """Invoke local and imported statics, a closure literal, and list elements."""
+    println(MAKE())
+    println(IMPORTED_MAKE())
+    println(MAKE_FROM_CLOSURE(3))
+    println((() => 3)())
+    fs: list[() -> int] = [three]
+    println((fs[0])())
+    println((fs[index()])())

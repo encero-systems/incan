@@ -138,8 +138,10 @@ impl TypeChecker {
             return Some(ResolvedType::Unknown);
         }
         if !self.is_clone_type(receiver) {
-            self.errors
-                .push(errors::value_clone_requires_clone(&receiver.to_string(), span));
+            self.errors.push(errors::value_clone_requires_clone(
+                &self.diagnostic_type(&receiver),
+                span,
+            ));
             return Some(ResolvedType::Unknown);
         }
         self.type_info.record_resolved_identity(
@@ -239,14 +241,8 @@ impl TypeChecker {
             return;
         };
         let identity = Self::synthetic_member_identity(&owner, member, SemanticSourceTargetKind::Method);
-        self.type_info.record_resolved_identity(span, identity.clone());
-        self.type_info.references.stable_declaration_contexts.insert(
-            span,
-            incan_semantics_core::CanonicalStableDeclarationContext {
-                owner: owner.clone(),
-                binding_ordinal: 0,
-            },
-        );
+        self.type_info
+            .record_resolved_member_identity(span, identity.clone(), owner.clone());
         self.type_info
             .record_compiler_generated_member_identity(identity, owner);
     }
@@ -276,7 +272,7 @@ impl TypeChecker {
                 }
                 if !call.args.is_empty() {
                     self.errors.push(errors::builtin_arity(
-                        &format!("{}.value()", call.enum_name),
+                        &format!("{}.value()", self.diagnostic_nominal_name(call.enum_name)),
                         0,
                         call.args.len(),
                         call.span,
@@ -292,7 +288,7 @@ impl TypeChecker {
                 }
                 if call.args.len() != 1 {
                     self.errors.push(errors::builtin_arity(
-                        &format!("{}.from_value()", call.enum_name),
+                        &format!("{}.from_value()", self.diagnostic_nominal_name(call.enum_name)),
                         1,
                         call.args.len(),
                         call.span,
@@ -309,8 +305,8 @@ impl TypeChecker {
                     };
                     if !self.types_compatible(arg_ty, &expected) {
                         self.errors.push(errors::type_mismatch(
-                            &expected.to_string(),
-                            &arg_ty.to_string(),
+                            &self.diagnostic_type(&expected),
+                            &self.diagnostic_type(&arg_ty),
                             expr.span,
                         ));
                     }
@@ -349,7 +345,10 @@ impl TypeChecker {
             }
         }
         let (library, path) = self.loaf_module(&module)?;
-        let (SymbolKind::Type(info), _) = self.lookup_pub_library_module_symbol_member(&library, &path, name)? else {
+        let resolved = self
+            .resolve_pub_library_module_symbol_member(&library, &path, name)
+            .ok()??;
+        let SymbolKind::Type(info) = resolved.kind else {
             return None;
         };
         let fields = match &info {
@@ -358,8 +357,8 @@ impl TypeChecker {
             _ => return None,
         };
         let selected = fields.get(field)?;
-        if let Some(identity) = selected.identity.clone() {
-            self.type_info.record_resolved_identity(span, identity);
+        if let (Some(identity), Some(owner)) = (selected.identity.clone(), resolved.canonical) {
+            self.type_info.record_resolved_member_identity(span, identity, owner);
         }
         Some(selected.ty.clone())
     }

@@ -1,7 +1,5 @@
 """A published graph's relationships are read by the keys a term selects; its origins and digest once."""
 
-from rust::std::thread import sleep
-from rust::std::time import Duration
 from std.fs import Path
 from std.json import JsonValue, parse
 from std.tempfile import TemporaryDirectory
@@ -18,7 +16,8 @@ from graph_cache import (
     write_relationships,
 )
 from graph_inspection import dependency_reference
-from observation import SETTLE_SECONDS, load_ledger, now_seconds, observe
+from observation import load_ledger
+from scratch import wait_past_tick
 from graph_context_items import compact_line, node_item
 from graph_queries import portable_source_anchor, selection_keys
 from error_text import json_result
@@ -123,16 +122,14 @@ pub def test_an_export_hashes_a_settled_dependency_graph_once() -> Result[None, 
     temporary = io_result(TemporaryDirectory.try_new())?
     graph = temporary.path().joinpath("provider.incngraph")
     write(graph, "graph bytes")?
-    observed = observe(graph)?
-    while now_seconds() < observed.newest + SETTLE_SECONDS:
-        sleep(Duration.from_millis(100))
+    wait_past_tick(graph)?
     unit = GraphUnit(path=graph, root=Path("@std/provider"), package="provider")
     location = temporary.path().joinpath("observations.crumb")
-    mut first = load_ledger(location, SETTLE_SECONDS, "")
+    mut first = load_ledger(location, "")
     reference = dependency_reference(unit, first)?
     assert first.hashed == 1
     save_observations(first)
-    mut second = load_ledger(location, SETTLE_SECONDS, "")
+    mut second = load_ledger(location, "")
     assert dependency_reference(unit, second)?.to_json().unwrap() == reference.to_json().unwrap()
     assert second.hashed == 0
     return Ok(None)

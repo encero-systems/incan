@@ -7,37 +7,50 @@ use super::{
     magic_methods, result_methods, substitute_resolved_type, surface_accepts_unknown_methods, surface_types,
     trait_bounds,
 };
+use crate::typechecker::check_expr::uncallable_values::callee_spelling;
 
 impl TypeChecker {
-    /// Resolve generic and nongeneric source receivers through the same declaration method tables.
+    /// Resolve the receiver's declared methods and carry the selected declaration into missing-method checking.
     ///
-    /// Named receivers without a visible type remain permissive when their registry surface is open; generic receivers
-    /// without a declaration continue to their bound/external fallback. Only a nongeneric enum receives the existing
-    /// generated message member here.
-    pub(super) fn resolve_nominal_receiver_method(
+    /// Local bindings and imported layout keys reach the same semantic declaration lookup. An unresolved, open runtime
+    /// surface remains permissive.
+    pub(super) fn check_nominal_receiver_method(
         &mut self,
         call: &MethodCallSite<'_>,
         base_ty: &ResolvedType,
         surface: MemberBindingSurface,
         arg_types: &[ResolvedType],
-    ) -> Option<ResolvedType> {
-        let (name, generic) = match base_ty {
-            ResolvedType::Generic(name, _) => (name, true),
-            ResolvedType::Named(name) => (name, false),
-            _ => return None,
+    ) -> ResolvedType {
+        let name = match base_ty {
+            ResolvedType::Generic(name, _) | ResolvedType::Named(name) => name,
+            _ => return self.check_method_fallback(call, base_ty, arg_types, None),
         };
         let Some(info) = self.lookup_semantic_type_info(name).cloned() else {
-            let open_surface = surface_types::from_str(name).is_some_and(surface_accepts_unknown_methods);
-            return if generic || !open_surface {
-                None
-            } else {
-                Some(ResolvedType::Unknown)
-            };
+            if matches!(base_ty, ResolvedType::Named(_))
+                && surface_types::from_str(name).is_some_and(surface_accepts_unknown_methods)
+            {
+                return ResolvedType::Unknown;
+            }
+            return self.check_method_fallback(call, base_ty, arg_types, None);
         };
-        if let TypeInfo::Newtype(newtype) = &info {
+        self.resolve_declared_receiver_method(call, base_ty, name, &info, surface, arg_types)
+            .unwrap_or_else(|| self.check_method_fallback(call, base_ty, arg_types, Some(&info)))
+    }
+
+    /// Select a member from the checked declaration, including newtype aliases and the generated enum message member.
+    fn resolve_declared_receiver_method(
+        &mut self,
+        call: &MethodCallSite<'_>,
+        base_ty: &ResolvedType,
+        name: &str,
+        info: &TypeInfo,
+        surface: MemberBindingSurface,
+        arg_types: &[ResolvedType],
+    ) -> Option<ResolvedType> {
+        if let TypeInfo::Newtype(newtype) = info {
             return self.resolve_nominal_newtype_method(call, base_ty, name, newtype, surface, arg_types);
         }
-        if !generic
+        if matches!(base_ty, ResolvedType::Named(_))
             && matches!(info, TypeInfo::Enum(_))
             && let Some(id @ enum_helpers::EnumHelperId::Message) = enum_helpers::from_str(call.method)
         {
@@ -49,7 +62,7 @@ impl TypeChecker {
             );
             return Some(ResolvedType::Str);
         }
-        let (methods, overloads, adoptions) = match &info {
+        let (methods, overloads, adoptions) = match info {
             TypeInfo::Model(model) => (
                 &model.methods,
                 &model.method_overloads,
@@ -111,7 +124,7 @@ impl TypeChecker {
             call.expected_return_ty,
         ) {
             if newtype.is_rusttype {
-                self.retain_declared_rusttype_receiver_call(base_ty, &newtype.underlying, method, call.span);
+                self.retain_declared_rusttype_call(call.span);
                 self.maybe_record_rusttype_return_coercion(newtype, method, &result, call.span);
             }
             return Some(result);
@@ -136,78 +149,44 @@ impl TypeChecker {
         None
     }
 
-    /// Apply an exact receiver adapter already admitted for this transparent rusttype method to an ordinary call.
+    /// Apply bound and missing-method rules using the declaration already consulted for this call.
     ///
-    /// Direct-route rusttypes require every body-less method to back an authored interop edge. Reusing that edge's
-    /// inspected call keeps normal method syntax on the native backing type instead of emitting the source stub.
-    pub(super) fn retain_declared_rusttype_receiver_call(
-        &mut self,
-        receiver: &ResolvedType,
-        underlying: &ResolvedType,
-        method: &str,
-        span: Span,
-    ) {
-        let selected = self
-            .type_info
-            .rust
-            .declared_conversions
-            .iter()
-            .find(|conversion| {
-                (conversion.source == *receiver || conversion.source == *underlying)
-                    && conversion.call.has_receiver
-                    && conversion.call.path.rsplit("::").next() == Some(method)
-            })
-            .map(|conversion| conversion.call.clone());
-        if let Some(call) = selected {
-            self.type_info.rust.checked_calls.insert(span, call);
-        }
-    }
-
-    /// Apply the remaining bound, backend-magic, external and missing-method rules in their established order.
-    pub(super) fn check_method_fallback(
+    /// A magic method name is a method name like any other: a call of one that the receiver's type does not have is
+    /// refused as a missing method (#3893).
+    fn check_method_fallback(
         &mut self,
         call: &MethodCallSite<'_>,
         base_ty: &ResolvedType,
         arg_types: &[ResolvedType],
+        declaration: Option<&TypeInfo>,
     ) -> ResolvedType {
         if let Some(result) = self.resolve_bound_placeholder_method(call, base_ty, arg_types) {
             return result;
         }
-        if let Some(id) = magic_methods::from_str(call.method)
-            && !matches!(
-                id,
-                magic_methods::MagicMethodId::ClassName
-                    | magic_methods::MagicMethodId::Fields
-                    | magic_methods::MagicMethodId::FieldValue
-                    | magic_methods::MagicMethodId::FieldItems
-            )
-        {
-            return ResolvedType::Unknown;
-        }
-        if let ResolvedType::Generic(name, _) = base_ty
-            && self.lookup_semantic_type_info(name).is_none()
-        {
+        if matches!(base_ty, ResolvedType::Generic(..)) && declaration.is_none() {
             return ResolvedType::Unknown;
         }
         if let Some(result) = self.check_unresolved_type_parameter_method(call, base_ty) {
             return result;
         }
-        self.check_missing_method(call, base_ty, arg_types)
+        self.check_missing_method(call, base_ty, arg_types, declaration)
     }
 
     /// Resolve a generic placeholder's declared bound before permissive fallback can erase its result type.
     ///
-    /// A borrowed placeholder retains protocol payloads such as `Iterator[T].__next__() -> Option[T]` downstream.
+    /// What a bound declares is available on every form of the receiver: the parameter itself and any shared or
+    /// mutable borrow of it, however many borrows deep, reach the bound through one rule that looks through the
+    /// borrows (#3892). The borrowed receiver is still the call's receiver, so access rules see the borrow.
     pub(super) fn resolve_bound_placeholder_method(
         &mut self,
         call: &MethodCallSite<'_>,
         base_ty: &ResolvedType,
         arg_types: &[ResolvedType],
     ) -> Option<ResolvedType> {
-        let receiver = match base_ty {
-            ResolvedType::Ref(inner) => inner.as_ref(),
-            _ => base_ty,
-        };
+        let mut receiver = base_ty;
+        while let ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) = receiver {
+            receiver = inner.as_ref();
+        }
         if !self.is_generic_placeholder_type(receiver) {
             return None;
         }
@@ -224,6 +203,7 @@ impl TypeChecker {
             call.span,
             base_ty,
             call.expected_return_ty,
+            false,
         )
     }
 
@@ -367,8 +347,11 @@ impl TypeChecker {
                     .inherit_same_trait_method_module(call.base.span, call.span);
                 return Some(result);
             }
-            self.errors
-                .push(errors::missing_method(&base_ty.to_string(), call.method, call.span));
+            self.errors.push(errors::missing_method(
+                &self.diagnostic_type(base_ty),
+                call.method,
+                call.span,
+            ));
             return Some(ResolvedType::Unknown);
         }
         self.resolve_unbound_trait_receiver_method(
@@ -492,22 +475,26 @@ impl TypeChecker {
             implementation_type_params: Vec::new(),
             inferred: false,
         };
-        let method_info = self.trait_method_info_resolved_for_adoption(&adoption, method, span)?;
+        let entry = self.trait_method_entry_resolved_for_adoption(&adoption, method, span)?;
         if !self.is_clone_type(receiver_ty) {
             self.errors.push(CompileError::type_error(
-                format!("Union type '{receiver_ty}' cannot use '{method}(...)' because not all variants are cloneable"),
+                format!(
+                    "Union type '{}' cannot use '{method}(...)' because not all variants are cloneable",
+                    self.diagnostic_type(receiver_ty)
+                ),
                 span,
             ));
             return Some(ResolvedType::Unknown);
         }
         Some(self.check_resolved_generic_method_call(
             method,
-            method_info,
+            entry.info,
             type_args,
             args,
             arg_types,
             span,
             receiver_ty,
+            Some(&entry.origin_trait),
             None,
         ))
     }
@@ -574,18 +561,19 @@ impl TypeChecker {
             ResolvedType::Generic(name, args) => (name.clone(), args.clone()),
             _ => return None,
         };
-        let stores_callable = match self.lookup_semantic_type_info(&type_name) {
-            Some(TypeInfo::Model(model)) => model
-                .fields
-                .get(call.method)
-                .is_some_and(|field| matches!(field.ty, ResolvedType::Function(..))),
-            Some(TypeInfo::Class(class)) => class
-                .fields
-                .get(call.method)
-                .is_some_and(|field| matches!(field.ty, ResolvedType::Function(..))),
-            _ => false,
-        };
-        if !stores_callable || !call.type_args.is_empty() {
+        let stored = match self.lookup_semantic_type_info(&type_name) {
+            Some(TypeInfo::Model(model)) => model.fields.get(call.method).map(|field| field.ty.clone()),
+            Some(TypeInfo::Class(class)) => class.fields.get(call.method).map(|field| field.ty.clone()),
+            _ => None,
+        }?;
+        if !matches!(stored, ResolvedType::Function(..)) {
+            // A field whose type cannot be called is refused as a call of that field (#3847).
+            let field = callee_spelling(&call.base.node).map(|base| format!("{base}.{}", call.method));
+            return self
+                .refuse_uncallable_value(field.as_deref(), &stored, call.span)
+                .then_some(ResolvedType::Unknown);
+        }
+        if !call.type_args.is_empty() {
             return None;
         }
         let ResolvedType::Function(params, result) =
@@ -594,17 +582,30 @@ impl TypeChecker {
             return None;
         };
         let mut type_bindings = std::collections::HashMap::new();
+        let value_params = self.function_value_parameters(&params);
+        let first_error = self.errors.len();
         self.validate_callable_arg_bindings(
             "<callable>",
-            &params,
+            &value_params,
             call.args,
             arg_types,
             &mut type_bindings,
             call.span,
         );
         let final_params = Self::substitute_callable_params(&params, &type_bindings);
+        if self.errors.len() == first_error
+            && final_params
+                .iter()
+                .any(|slot| self.function_input_mode(&slot.ty).is_some())
+        {
+            self.record_indirect_input_call(None, call.span, &final_params, call.span);
+        }
         self.type_info
             .record_call_site_callable_params_for_dispatch(call.span, &final_params);
         Some(substitute_resolved_type(&result, &type_bindings))
     }
 }
+
+#[cfg(test)]
+#[path = "receiver_method_fallbacks_tests.rs"]
+mod tests;

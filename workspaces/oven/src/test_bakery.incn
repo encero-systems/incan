@@ -3,9 +3,13 @@
 from rust::std::fs import OpenOptions, Permissions, metadata, remove_dir_all, rename, set_permissions
 from rust::std::os::unix::fs import PermissionsExt
 from rust::std::process import Command
-from rust::std::thread import sleep
+from rust::std::thread import sleep, spawn
+from rust::std::mem import drop
 from rust::std::time import Duration
+from std.encoding.hex import hexlify
+from std.environ import get_or
 from std.fs import Path
+from std.hash import sha256
 from std.json import JsonValue
 from std.fs.locking import FileLock
 from bakery import (
@@ -25,7 +29,8 @@ from bakery import (
     repair_derived,
 )
 from bakery_records import Fact, claim_file, decode_fact, layout_fact_text, record_key, staging_root
-from bakery_views import read_view
+from bakery_views import VIEW_RECORD, layout_identity, read_view
+from view_lock import read_view_lock, write_view_lock
 from store_selection_records import read_binding
 from bakery_roots import collect, lease_unit, leased_units, register_root
 from pub::incan_platform.process_lease import ProcessLease
@@ -33,7 +38,10 @@ from pub::incan_platform.store import Snapshot, begin, commit, delete, fork, get
 from store_path_conversion import payload_path, put_payload, readmit_payload, snapshot
 from files import json_text, make_directory, read, read_bytes, write as write_file
 from incan_units import compile_executable, obtain_executable
-from scratch import scratch_directory
+from home import dependency_artifact_dir
+from lowering_record_fixtures import stop_example_engine
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory, wait_past_tick
+from std.testing import fixture as test_fixture
 from trace_adapter import count_work, finish_counting
 from toolchain import Toolchain
 from unit import UnitDescription
@@ -196,9 +204,10 @@ pub def test_a_payload_an_earlier_process_verified_is_not_hashed_again() -> Resu
     scratch = scratch_directory()?
     store = scratch.path().joinpath("bakery")
     identity = digest_of("d4")
-    assert bake(store, identity, "verified once")?
-    # A file generation is trusted only once it is older than the settle window.
-    sleep(Duration.from_secs(3))
+    content = "verified once"
+    assert bake(store, identity, content)?
+    payload = payload_path(store, hexlify(sha256.digest(content.encode("utf-8"))))
+    wait_past_tick(payload, capture_age=true)?
     forget_verified()
     count_work(store.0)
     assert found(find(store, identity)?)
@@ -207,7 +216,6 @@ pub def test_a_payload_an_earlier_process_verified_is_not_hashed_again() -> Resu
     count_work(store.0)
     assert found(find(store, identity)?)
     assert finish_counting().hashes == 0, "a later process hashed a payload whose file generation was verified"
-    payload = stored_payload(store, identity, "payload")?
     damage(payload, "damaged once!")?
     forget_verified()
     count_work(store.0)
@@ -332,6 +340,13 @@ pub def test_view_replaces_a_different_payload_with_the_same_size_and_timestamp(
     assert read(destination)? == "one"
     view(store, second, "payload", destination)?
     assert read(destination)? == "two"
+    directory = scratch.path().joinpath("unit-view")
+    assert view_directory(store, second, directory)?
+    count_work(directory.0)
+    replaced = view_directory(store, second, directory)?
+    work = finish_counting()
+    assert not replaced
+    assert work.hashes == 0, "an unchanged directory view hashed a published member"
     return Ok(None)
 
 
@@ -392,7 +407,8 @@ pub def test_superseded_and_orphaned_registrations_expire() -> Result[None, str]
     """
     Collection expires a record only a superseded or orphaned registration used, with its payload and name entry. A
     record a live registration reaches, directly or through another record, stays, however long ago it was
-    registered, and so does a record no registration ever named.
+    registered, and so does a record no registration ever named, and one whose library the installation links,
+    whichever project registered it.
     """
     scratch = scratch_directory()?
     store = scratch.path().joinpath("bakery")
@@ -401,17 +417,20 @@ pub def test_superseded_and_orphaned_registrations_expire() -> Result[None, str]
     recent = digest_of("c3")
     unrooted = digest_of("e5")
     gone = digest_of("f6")
+    linked = digest_of("a9")
     assert bake(store, shared, "shared")?
     assert bake(store, old, "old", [shared], "app-old")?
     assert bake(store, recent, "recent", [shared], "app")?
     assert bake(store, unrooted, "unrooted")?
     assert bake(store, gone, "gone", [], "tool")?
+    assert bake(store, linked, "linked", [], "linked-tool")?
     project = scratch.path().joinpath("project")
     removed = scratch.path().joinpath("removed")
     make_directory(project)?
     make_directory(removed)?
     register_root(store, project.0, "program\tapp", [old])?
     register_root(store, removed.0, "program\ttool", [gone])?
+    register_root(store, removed.0, "program\tlinked", [linked])?
     old_payload = stored_payload(store, old, "payload")?
     # A live registration keeps what it names; `--keep-days` expires nothing by age.
     kept = collect(store, 0)?
@@ -419,8 +438,13 @@ pub def test_superseded_and_orphaned_registrations_expire() -> Result[None, str]
     # A newer result of the same registration supersedes the earlier one; removing a project orphans its own.
     register_root(store, project.0, "program\tapp", [recent])?
     remove_dir_all(removed.0).map_err((error) => str(error))?
-    collected = collect(store, -1)?
+    linked_fact = match find(store, linked)?:
+        Some(fact) => fact
+        None => return Err("the linked unit was not baked")
+    installed = [store.joinpath("libraries").joinpath(layout_identity(linked_fact, false)?).joinpath("payload")]
+    collected = collect(store, -1, installed)?
     assert collected.removed == 2 and collected.roots_dropped == 1, "expiry removed the wrong records or projects"
+    assert found(find(store, linked)?), "a record whose library the installation links expired with its project"
     assert not found(find(store, old)?), "a record only a superseded registration used was kept"
     assert not found(find(store, gone)?), "a record only an orphaned project used was kept"
     assert not old_payload.exists(), "an expired record's payload was kept"
@@ -521,6 +545,122 @@ pub def test_the_name_record_answers_the_latest_identity_of_a_name() -> Result[N
     verify_moved_library_bindings(scratch.path())?
     verify_equal_payload_identity_change(scratch.path())?
     return Ok(None)
+
+
+pub def test_a_graph_query_uses_source_when_its_bakery_has_no_view_unit() -> Result[None, str]:
+    """A foreign project view grants no compiled interface and remains reusable in its original Bakery."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    project = root.joinpath("app")
+    first = root.joinpath("bakery-a")
+    second = root.joinpath("bakery-b")
+    write_graph_project(project, root.name())?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    _ = graph_project_command(binary, project, first, ["build", "src/main.incn"])?
+    stop_example_engine(binary, first)?
+    directory = dependency_artifact_dir(project.0, "view_provider", "debug")
+    marker = directory.joinpath(VIEW_RECORD)
+    selected = read_bytes(marker)?
+    for query in ["defs", "refs"]:
+        arguments = ["inspect", "codegraph", "src/main.incn", "--query", query, "view_helper"]
+        expected = graph_project_command(binary, project, first, arguments)?
+        assert "view_helper" in expected
+        assert graph_project_command(binary, project, second, arguments)? == expected
+        assert read_bytes(marker)? == selected
+        assert graph_project_command(binary, project, first, arguments)? == expected
+    return Ok(None)
+
+
+def write_graph_project(project: Path, nonce: str) -> Result[None, str]:
+    """Write a consumer and a workspace-member provider whose source is new for every run."""
+    manifest = "[project]\nname = 'view_consumer'\nversion = '0.1.0'\n"
+    script = "[project.scripts]\nmain = 'src/main.incn'\n"
+    edges = "[dependencies]\nprovider = { path = 'deps/provider' }\n[workspace]\nmembers = ['deps/provider']\n"
+    write(project.joinpath("loaf.toml"), manifest + script + edges)?
+    provider = project.joinpath("deps/provider")
+    write(provider.joinpath("loaf.toml"), "[project]\nname = 'view_provider'\nversion = '0.1.0'\n")?
+    write(provider.joinpath("src/lib.incn"), f"# {nonce}\npub def view_helper() -> int:\n    return 17\n")?
+    source = "from pub::provider import view_helper\n\ndef main() -> None:\n    println(view_helper())\n"
+    return write(project.joinpath("src/main.incn"), source)
+
+
+def graph_project_command(binary: str, project: Path, store: Path, arguments: list[str]) -> Result[str, str]:
+    """Run the ordinary command with this Bakery and surface its diagnostics if refused."""
+    output = Command.new(binary).current_dir(project.0).env("INCAN_BAKERY", store.0).args(arguments).output()
+    finished = output.map_err((error) => str(error))?
+    if not finished.status.success():
+        diagnostic = finished.stderr.decode("utf-8", "replace").map_err((error) => str(error))?
+        return Err(f"{arguments[0]}: {diagnostic}")
+    return finished.stdout.decode("utf-8", "strict").map_err((error) => str(error))
+
+
+pub def test_view_writers_reuse_one_swap_and_wait_for_readers() -> Result[None, str]:
+    """Two makers settle one generation, and a different generation waits for the current reader."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("bakery")
+    target = root.joinpath("target/incan/loaves/example/release")
+    first = digest_of("a")
+    second = digest_of("b")
+    assert bake(store, first, "first")?
+    assert bake(store, second, "second")?
+    # Both makers cross the same gate before either can select the view.
+    exclusive = write_view_lock(target)?
+    first_started = root.joinpath("first-started")
+    second_started = root.joinpath("second-started")
+    one = spawn(() => competing_view(store, first, target, first_started))
+    two = spawn(() => competing_view(store, first, target, second_started))
+    both_started = await_view_attempt(first_started) and await_view_attempt(second_started)
+    drop(exclusive)
+    first_swapped = match one.join():
+        Ok(outcome) => outcome?
+        Err(_) => return Err("first view writer panicked")
+
+    second_swapped = match two.join():
+        Ok(outcome) => outcome?
+        Err(_) => return Err("second view writer panicked")
+
+    assert both_started, "both makers must reach the held view"
+    assert first_swapped != second_swapped, "exactly one maker must replace the directory"
+    verify_reader_blocks_view_writer(store, target, second, root)?
+    return Ok(None)
+
+
+def verify_reader_blocks_view_writer(store: Path, target: Path, identity: str, root: Path) -> Result[None, str]:
+    """Keep the original payload readable until the reader releases the same lock a writer needs."""
+    reader = read_view_lock(target)?
+    other_reader = io_result(target.try_lock_shared())?
+    exclusive = io_result(target.try_lock_exclusive())?
+    started = root.joinpath("replacement-started")
+    maker = spawn(() => competing_view(store, identity, target, started))
+    attempted = await_view_attempt(started)
+    before = read(target.joinpath("payload"))
+    drop(other_reader)
+    drop(reader)
+    swapped = match maker.join():
+        Ok(outcome) => outcome?
+        Err(_) => return Err("replacement writer panicked")
+
+    assert attempted and not locked(exclusive)
+    assert before? == "first"
+    assert swapped and read(target.joinpath("payload"))? == "second"
+    return Ok(None)
+
+
+def competing_view(store: Path, identity: str, target: Path, started: Path) -> Result[bool, str]:
+    """Signal a selected maker before it enters the same production view sequence as another command."""
+    fact = baked(store, identity)?
+    write(started, "ready")?
+    return view_directory(store, fact, target)
+
+
+def await_view_attempt(started: Path) -> bool:
+    """Wait at most ten seconds for a competing test writer to reach its acquisition."""
+    for attempt in range(1000):
+        if started.is_file():
+            return true
+        sleep(Duration.from_millis(10))
+    return false
 
 
 def verify_equal_payload_identity_change(root: Path) -> Result[None, str]:
@@ -752,3 +892,11 @@ def prove_superseded_payloads_are_collected(store: Path, root: Path) -> Result[N
         f"payload collection: 20 superseded generations, {payloads} payloads and {payload_bytes} payload bytes reclaimed, {bytes} total immutable bytes before release, live old payload retained",
     )
     return Ok(None)
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

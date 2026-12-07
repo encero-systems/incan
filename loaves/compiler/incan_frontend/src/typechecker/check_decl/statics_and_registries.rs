@@ -64,7 +64,7 @@ impl TypeChecker {
         }
     }
 
-    /// Validate a module static declaration and record its final type for later lowering.
+    /// Validate a module static and retain its declared function signature for storage lowering.
     pub(super) fn check_static(&mut self, static_decl: &StaticDecl, span: Span) {
         let expected_ty = self.resolve_type_checked(&static_decl.ty);
         let previous_registry_entry_context = self.checking_registry_entry_static_initializer;
@@ -76,10 +76,17 @@ impl TypeChecker {
             && !self.record_validated_newtype_coercion_if_possible(&value_ty, &expected_ty, static_decl.value.span)
         {
             self.errors.push(errors::type_mismatch(
-                &expected_ty.to_string(),
-                &value_ty.to_string(),
+                &self.diagnostic_type(&expected_ty),
+                &self.diagnostic_type(&value_ty),
                 static_decl.value.span,
             ));
+        } else if matches!(expected_ty, ResolvedType::Function(..)) && value_ty != expected_ty {
+            // A closure or named function can supply parameter names that the static's written function type
+            // does not expose. The initializer and later reads must agree on the static's storage signature.
+            self.type_info
+                .expressions
+                .value_destination_types
+                .insert(static_decl.value.span, expected_ty.clone());
         }
 
         if let Some(symbol_id) = self.symbols.lookup_local(&static_decl.name)
@@ -201,7 +208,8 @@ impl TypeChecker {
         if !self.registry_descriptor_type_is_valid(entry_descriptor_type) {
             self.errors.push(CompileError::type_error(
                 format!(
-                    "registry.entry descriptor type `{entry_descriptor_type}` must be a model with @derive(Descriptor)"
+                    "registry.entry descriptor type `{}` must be a model with @derive(Descriptor)",
+                    self.diagnostic_type(&entry_descriptor_type)
                 ),
                 descriptor.span,
             ));
@@ -319,16 +327,16 @@ impl TypeChecker {
         let descriptor_actual = self.check_expr_with_expected(descriptor, Some(descriptor_type));
         if !self.types_compatible(&key_actual, key_type) {
             self.errors.push(errors::type_mismatch(
-                &key_type.to_string(),
-                &key_actual.to_string(),
+                &self.diagnostic_type(&key_type),
+                &self.diagnostic_type(&key_actual),
                 key.span,
             ));
             return None;
         }
         if !self.types_compatible(&descriptor_actual, descriptor_type) {
             self.errors.push(errors::type_mismatch(
-                &descriptor_type.to_string(),
-                &descriptor_actual.to_string(),
+                &self.diagnostic_type(&descriptor_type),
+                &self.diagnostic_type(&descriptor_actual),
                 descriptor.span,
             ));
             return None;

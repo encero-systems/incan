@@ -373,9 +373,10 @@ impl<'a> Parser<'a> {
         eligibility: &incan_vocab::ScopedSurfaceEligibility,
     ) -> bool {
         match eligibility.position {
-            incan_vocab::ScopedSurfacePosition::DeclarationBody => {
-                self.vocab_block_stack.last() == Some(&eligibility.declaration)
-            }
+            incan_vocab::ScopedSurfacePosition::DeclarationBody => self
+                .vocab_block_stack
+                .last()
+                .is_some_and(|active| active.keyword_name == eligibility.declaration),
             incan_vocab::ScopedSurfacePosition::ClauseBody => {
                 self.current_vocab_clause_matches(eligibility.declaration.as_str(), eligibility.clause.as_deref())
             }
@@ -394,9 +395,10 @@ impl<'a> Parser<'a> {
         eligibility: &incan_vocab::ScopedSymbolEligibility,
     ) -> bool {
         match eligibility.position {
-            incan_vocab::ScopedSymbolPosition::DeclarationBody => {
-                self.vocab_block_stack.last() == Some(&eligibility.declaration)
-            }
+            incan_vocab::ScopedSymbolPosition::DeclarationBody => self
+                .vocab_block_stack
+                .last()
+                .is_some_and(|active| active.keyword_name == eligibility.declaration),
             incan_vocab::ScopedSymbolPosition::ClauseBody => {
                 self.current_vocab_clause_matches(eligibility.declaration.as_str(), eligibility.clause.as_deref())
             }
@@ -407,7 +409,7 @@ impl<'a> Parser<'a> {
                     && self
                         .vocab_block_stack
                         .iter()
-                        .any(|declaration| declaration == &eligibility.declaration)
+                        .any(|active| active.keyword_name == eligibility.declaration)
             }
             _ => false,
         }
@@ -420,7 +422,7 @@ impl<'a> Parser<'a> {
     ) -> bool {
         self.vocab_block_stack
             .iter()
-            .any(|declaration| declaration == &eligibility.declaration)
+            .any(|active| active.keyword_name == eligibility.declaration)
     }
 
     /// Return whether the current vocab stack is positioned inside a clause-like nested vocab block.
@@ -428,13 +430,17 @@ impl<'a> Parser<'a> {
         let Some(clause) = clause else {
             return false;
         };
-        let Some(clause_depth) = self.vocab_block_stack.iter().rposition(|active| active == clause) else {
+        let Some(clause_depth) = self
+            .vocab_block_stack
+            .iter()
+            .rposition(|active| active.keyword_name == clause)
+        else {
             return false;
         };
         self.vocab_block_stack
             .iter()
             .take(clause_depth)
-            .any(|active| active == declaration)
+            .any(|active| active.keyword_name == declaration)
     }
 
     /// Build the owner metadata attached to a scoped-surface AST payload.
@@ -450,7 +456,11 @@ impl<'a> Parser<'a> {
                 call: eligibility.call.clone(),
             })
             .unwrap_or_else(|| ScopedSurfaceOwner {
-                declaration: self.vocab_block_stack.last().cloned().unwrap_or_default(),
+                declaration: self
+                    .vocab_block_stack
+                    .last()
+                    .map(|active| active.keyword_name.clone())
+                    .unwrap_or_default(),
                 clause: None,
                 call: self
                     .scoped_call_argument_stack
@@ -472,7 +482,11 @@ impl<'a> Parser<'a> {
                 call: eligibility.call.clone(),
             })
             .unwrap_or_else(|| ScopedSurfaceOwner {
-                declaration: self.vocab_block_stack.last().cloned().unwrap_or_default(),
+                declaration: self
+                    .vocab_block_stack
+                    .last()
+                    .map(|active| active.keyword_name.clone())
+                    .unwrap_or_default(),
                 clause: None,
                 call: self
                     .scoped_call_argument_stack
@@ -495,7 +509,7 @@ impl<'a> Parser<'a> {
             .filter_map(|eligibility| {
                 self.vocab_block_stack
                     .iter()
-                    .rposition(|declaration| declaration == &eligibility.declaration)
+                    .rposition(|active| active.keyword_name == eligibility.declaration)
             })
             .max()
     }

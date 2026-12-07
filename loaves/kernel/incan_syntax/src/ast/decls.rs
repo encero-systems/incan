@@ -139,6 +139,9 @@ pub struct ClassDecl {
     pub name: Ident,
     pub type_params: Vec<TypeParam>,
     pub extends: Option<Ident>,
+    /// Full written inheritance clause, for diagnostics about the checked parent edge.
+    #[serde(skip)]
+    pub extends_span: Option<Span>,
     pub traits: Vec<Spanned<TraitBound>>,
     /// Docstring at the start of the class body (surface `"""..."""`), when present.
     pub docstring: Option<String>,
@@ -569,5 +572,8 @@ impl TypeParam {
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct TraitBound {
     pub name: Ident,
+    /// Source extent of the bound name alone, for diagnostics on an unresolved name.
+    #[serde(skip)]
+    pub name_span: Span,
     pub type_args: Vec<Spanned<Type>>,
 }

@@ -82,9 +82,7 @@ pub(super) fn native_static_items(plan: &Plan, sources: &Sources<'_>) -> Result<
         .collect();
     for cell in &plan.statics {
         let span = sources.span(&cell.span)?;
-        items.extend(crate::statics::items(cell, span));
-        items.extend(crate::statics::callback_items(cell, &static_exports, span));
-        items.extend(crate::statics::method_items(plan, cell, span)?);
+        items.extend(crate::statics::cell_items(plan, cell, &static_exports, span)?);
     }
     items.extend(crate::statics::linked_method_items(plan, sources.span(&plan.span)?)?);
     Ok(items)
@@ -209,7 +207,19 @@ pub(super) fn verify_library_layout(
             )));
         }
         let opaque = i64::try_from(slot).is_ok_and(|slot| model.unavailable_native_fields.contains(&slot));
-        if !opaque && field.ty(tcx, arguments).skip_normalization() != crate::types::native_type(tcx, &planned.ty)? {
+        if opaque {
+            continue;
+        }
+        let native = field.ty(tcx, arguments).skip_normalization();
+        let expected = crate::types::native_type(tcx, &planned.ty)?;
+        // An elided lifetime in a published callback has the provider's binder name. Compare the same binder
+        // relationships after anonymization, as for an external function's parameter signature.
+        let matches = if matches!(planned.ty, PlanType::FunctionPointer(_)) {
+            tcx.erase_and_anonymize_regions(native) == tcx.erase_and_anonymize_regions(expected)
+        } else {
+            native == expected
+        };
+        if !matches {
             mismatched.push(slot);
         }
     }

@@ -1,0 +1,60 @@
+"""Models whose field defaults a calling module omits."""
+
+from order_stamps import stamp
+
+
+pub model Leaf:
+    """The innermost model, with a literal default."""
+
+    pub value: int = 0
+
+
+pub model Branch:
+    """A model whose defaults construct a model and an empty list."""
+
+    pub leaf: Leaf = Leaf()
+    pub tags: list[str] = []
+
+
+pub model Tree:
+    """A model default two levels deep, declared before a field a caller supplies."""
+
+    pub branch: Branch = Branch()
+    pub size: int = 0
+
+
+pub model Stamped:
+    """A default that calls into a third module, declared after a field a caller supplies."""
+
+    pub label: str
+    pub mark: str = stamp("imported default")
+
+
+pub def tag(label: str) -> str:
+    """
+    Print `label` when called, so the caller sees that a field named `tag` calls this function.
+
+    Args:
+        label: The text to print and return.
+
+    Returns:
+        The same text.
+    """
+    println(f"tag {label}")
+    return label
+
+
+pub model Named:
+    """Fields named like the imported function and this module's function their defaults call."""
+
+    pub label: str
+    pub stamp: str = stamp("imported model")
+    pub tag: str = tag("imported model")
+
+
+pub class NamedClass:
+    """The same fields on a class declared in this module."""
+
+    pub label: str
+    pub stamp: str = stamp("imported class")
+    pub tag: str = tag("imported class")

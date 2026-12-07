@@ -31,7 +31,7 @@ pub(crate) use declaration_exports::checked_function_export;
 #[cfg(test)]
 use declaration_exports::checked_trait_bound;
 use declaration_exports::{
-    checked_class_export, checked_const_export, checked_enum_export, checked_function_type_params,
+    checked_class_export, checked_const_export, checked_enum_export, checked_function_export_from_info,
     checked_model_export, checked_newtype_export, checked_static_export, checked_trait_export,
     checked_type_alias_export, map_type_bound_infos,
 };
@@ -256,7 +256,7 @@ pub struct CheckedTypeBound {
     pub type_args: Vec<ResolvedType>,
     pub module_path: Option<Vec<String>>,
     pub implementation_type_params: Vec<ImplementationTypeParamInfo>,
-    /// Whether the checker inferred this `Eq` or `Hash` bound from the callable's body (#1758).
+    /// Whether the checker inferred this requirement from the callable's body.
     pub inferred: bool,
 }
 

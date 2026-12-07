@@ -1,17 +1,20 @@
 """Serve disposable engine control state from Oven under the physical store's lifetime lock."""
 
-from rust::std::fs import symlink_metadata
+from rust::std::fs import File, symlink_metadata
 from rust::std::mem import take
 from rust::std::os::unix::fs import FileTypeExt
+from rust::std::process import id as own_process
 from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
 from std.encoding.hex import hexlify
 from std.fs import Path
-from pub::incan_platform.ipc import Listener, listen, session_id, stale
+from pub::incan_platform.file_limits import raise_open_file_limit
+from pub::incan_platform.ipc import AcceptError, Listener, listen, open_entropy, read_session_id, stale, wait_for_reads
 from pub::incan_platform.probes import memory_pressure
 from pub::incan_platform.trace import flush as flush_trace
 from decimal_text import digits_only
 from engine_channel import Channel, Envelope
+from engine_faults import FaultBoundary, fault_at
 from engine_endpoint import (
     HANDSHAKE_SECONDS,
     endpoint,
@@ -21,30 +24,26 @@ from engine_endpoint import (
     transport,
     withdraw_endpoint,
 )
-from engine_messages import (
-    Accepted,
-    Cancelled,
-    Event,
-    Message,
-    Refused,
-    BindingOutcome,
-    EffectDisposition,
-)
+from engine_environment import environment_order
+from engine_messages import Cancel, EnvironmentPage, EnvironmentRequest
+from engine_messages import Accepted, Cancelled, Event, Message, Refused, BindingOutcome, EffectDisposition
 from engine_state import Identity, Interest, ServiceState, records_generation
 from engine_slot import Activation, Lease, LeaseRelease, Queued, Slot
 from engine_settlement import SettlementProgram
 from engine_programs import read_program
 from engine_messages import Resolve, Resolution
 from engine_messages import Submit
-from engine_replies import send, send_refusal
+from engine_replies import refusal_console, send, send_refusal
 pub from engine_replies import refusal_code
 from engine_resources import (
     Admission,
     BudgetSettings,
     CoordinatorResources,
     HostReading,
+    PRESSURE_REFRESH_MS,
     Purpose,
     ReservationEnd,
+    USAGE_SAMPLE_MS,
     WaitReason,
 )
 from engine_wire import Refusal, RefusalKind, zero_id
@@ -54,7 +53,10 @@ from observation import trace
 from unit import project_root_of
 from error_text import intake_result
 
-const MAX_CLIENTS: int = 16
+# The most settlement processes the engine keeps. A full pool records a SettlementSlots wait and leaves callers attached.
+const MAX_SETTLEMENTS: int = 16
+# The OS does not signal when a descriptor becomes available, and a queued caller keeps the listener readable.
+const ACCEPT_RETRY_MS: int = 25
 # How long a retiring settlement process has to exit on its own before it is ended, in milliseconds.
 const RETIRE_GRACE_MS: int = 2000
 # Where each operand of the internal engine role sits: its store directory, store id, profile, service and compiler
@@ -67,13 +69,36 @@ const COMPILER_GENERATION_ARGUMENT: int = 4
 const IDLE_SECONDS_ARGUMENT: int = 5
 
 
+pub model RefusalConsole:
+    """A delivered refusal console held until the caller acknowledges or disconnects."""
+
+    pub sequence: u64
+    pub prefix: str
+
+
 pub class Client:
-    """A client's bounded volatile interests; disconnect releases exactly these reader pins and requests."""
+    """A client's bounded interests, pins, and pending refusal consoles."""
 
     pub channel: Channel
     pub pending: list[Interest] = []
     pub pins: list[Lease] = []
+    # Oversized refusal consoles await consumption, bounded by the channel's outstanding data credits.
+    pub refusal_consoles: list[RefusalConsole] = []
     pub closed: bool = false
+
+    pub def consume_refusal_console(mut self, sequence: u64) -> None:
+        """Withdraw a refusal spool once its console frame is acknowledged."""
+        for console in self.refusal_consoles:
+            if console.sequence == sequence:
+                discard_file(Path(f"{console.prefix}.err"))
+                self.refusal_consoles = [pending for pending in self.refusal_consoles if pending.sequence != sequence]
+                return
+
+    pub def discard_refusal_consoles(mut self) -> None:
+        """Withdraw any refusal spools the caller left unread."""
+        for console in self.refusal_consoles:
+            discard_file(Path(f"{console.prefix}.err"))
+        self.refusal_consoles = []
 
 
 class Greeting:
@@ -111,7 +136,14 @@ def positive_seconds(text: str) -> bool:
 
 
 pub def serve_at(root: Path, identity: Identity, idle: int = 600) -> Result[None, Refusal]:
-    """Hold this generation's scheduling lock through startup, all client work and final socket withdrawal."""
+    """
+    Hold this generation's scheduling lock through startup, all client work and final socket withdrawal.
+
+    The engine first raises its soft open-file limit as far as the host allows. A refused raise is traced and the
+    engine serves with the limit it inherited.
+    """
+    if let Err(error) = raise_open_file_limit():
+        trace(f"engine could not raise its open-file limit: {error}")
     selected = endpoint(root, identity)?
     held = Path(selected.lock).try_lock_exclusive().map_err((error) => transport(error.message()))?
     if held is None:
@@ -148,7 +180,13 @@ def event_loop(mut listener: Listener, state: ServiceState, idle: int) -> Result
     return Coordinator.run(listener, state, records, idle)
 
 
-def greet_ready(greetings: list[Greeting], mut clients: list[Client], state: ServiceState, now: int) -> list[Greeting]:
+def greet_ready(
+    greetings: list[Greeting],
+    mut clients: list[Client],
+    state: ServiceState,
+    mut entropy: BorrowedMut[File],
+    now: int,
+) -> list[Greeting]:
     """
     Admit every ready Hello while silent peers wait independently until their bounded handshake expires. A peer whose
     Hello is refused, or whose connection fails, is dropped: `greet` sends it the refusal where the protocol has one,
@@ -162,7 +200,7 @@ def greet_ready(greetings: list[Greeting], mut clients: list[Client], state: Ser
             continue
         match greeting.channel.transport.readable():
             Ok(true) =>
-                match greet(greeting.channel, state):
+                match greet(greeting.channel, state, entropy):
                     Ok(client) => clients.append(client)
                     Err(_) => pass
             Ok(false) => waiting.append(greeting)
@@ -170,7 +208,7 @@ def greet_ready(greetings: list[Greeting], mut clients: list[Client], state: Ser
     return waiting
 
 
-pub def greet(initial: Channel, state: ServiceState) -> Result[Client, Refusal]:
+pub def greet(initial: Channel, state: ServiceState, mut entropy: BorrowedMut[File]) -> Result[Client, Refusal]:
     """Authenticate OS credentials and Hello before assigning a fresh nonzero session id."""
     mut channel = initial
     channel.transport.wait_at_most(HANDSHAKE_SECONDS)
@@ -186,7 +224,7 @@ pub def greet(initial: Channel, state: ServiceState) -> Result[Client, Refusal]:
                     send_refusal(channel, zero_id(), reason, "Hello")?
                     return Err(reason)
                 Ok(welcome) =>
-                    channel.session = session_id().map_err(transport)?
+                    channel.session = read_session_id(entropy).map_err(transport)?
                     send(channel, zero_id(), Message.Welcome(welcome))?
                     channel.acknowledge(first)?
                     return Ok(Client(channel=channel))
@@ -195,7 +233,7 @@ pub def greet(initial: Channel, state: ServiceState) -> Result[Client, Refusal]:
 
 class Coordinator:
     """
-    Authenticate and schedule bounded interests. Captures and execution locks stay in their settlement process.
+    Authenticate clients and schedule their requests. Captures and execution locks stay in their settlement process.
 
     Each activation runs under a reservation from the host-derived budget, returned once when the activation or the
     process that runs it ends.
@@ -212,6 +250,8 @@ class Coordinator:
     releases: list[LeaseRelease] = []
     # Milliseconds since the coordinator started, as of the current turn.
     now: int = 0
+    # While set, the listener is left out of the wait set until this time.
+    accept_after: Option[int] = None
 
     @staticmethod
     pub def run(mut listener: Listener, state: ServiceState, records: str, idle: int) -> Result[None, Refusal]:
@@ -223,11 +263,14 @@ class Coordinator:
             started=Instant.now(),
             program=SettlementProgram.current()?,
         )
-        served = coordinator.serve(listener, idle)
+        mut entropy = open_entropy().map_err(transport)?
+        # Open any requested trace before accepting connections that may exhaust descriptors.
+        trace(f"engine accepting connections: coordinator={own_process()}")
+        served = coordinator.serve(listener, entropy, idle)
         coordinator.shutdown()
         return served
 
-    def serve(mut self, mut listener: Listener, idle: int) -> Result[None, Refusal]:
+    def serve(mut self, mut listener: Listener, mut entropy: BorrowedMut[File], idle: int) -> Result[None, Refusal]:
         """
         1. Poll connections and admit control messages.
         2. Relay worker replies, then dispatch releases and, under the budget, independent units.
@@ -238,12 +281,10 @@ class Coordinator:
             # 1. An active compiler never holds the public control loop.
             self.tick()
             now = self.now
-            if let Some(connected) = listener.poll().map_err(transport)?:
-                if len(self.clients) + len(greetings) < MAX_CLIENTS and not self.state.stopping:
-                    greetings.append(Greeting(channel=Channel(transport=connected), accepted=now))
-            greetings = greet_ready(greetings, self.clients, self.state, now)
+            self.poll_listener(listener, greetings)?
+            greetings = greet_ready(greetings, self.clients, self.state, entropy, now)
             self.poll_clients()
-            # 2. A completed request releases its scheduling key, independently of its execution lease.
+            # 2. A completed request releases its scheduling key, independently of its scoped reader lease.
             self.poll_slots()
             self.dispatch_releases()
             self.meter()
@@ -252,13 +293,84 @@ class Coordinator:
             # 3. Drain also waits for pending interests and reader leases. Stop admits no new work.
             self.state.clients = len(self.clients) + len(greetings)
             self.state.workers = len([slot.identity for slot in self.slots if slot.active is not None])
-            if (self.state.stopping and self.state.workers == 0) or self.state.exits(now, idle * 1000):
+            if self.state.stopping and self.state.workers == 0:
                 return Ok(None)
-            sleep(Duration.from_millis(2))
+            if self.state.exits(now, idle * 1000):
+                if self.state.draining:
+                    state = self.state
+                    trace(
+                        f"engine drained: clients={state.clients} workers={state.workers} " +
+                        f"readers={len(state.pins)} requests={len(state.interests)}",
+                    )
+                return Ok(None)
+            self.wait_for_work(listener, greetings, idle * 1000)?
 
     def tick(mut self) -> None:
         """Advance the turn's clock."""
         self.now = int(self.started.elapsed().as_millis())
+
+    def poll_listener(mut self, mut listener: Listener, mut greetings: list[Greeting]) -> Result[None, Refusal]:
+        """Accept a caller when a descriptor is available, leaving a caller in the OS queue during exhaustion."""
+        if self.state.stopping:
+            return Ok(None)
+        if let Some(retry) = self.accept_after:
+            if self.now < retry:
+                return Ok(None)
+        match listener.poll_connection():
+            Ok(connection) =>
+                self.accept_after = None
+                if let Some(connected) = connection:
+                    greetings.append(Greeting(channel=Channel(transport=connected), accepted=self.now))
+            Err(error) =>
+                match error:
+                    AcceptError.DescriptorsExhausted =>
+                        if self.accept_after is None:
+                            trace("engine accept paused: no file descriptors available")
+                            _ = flush_trace()
+                        self.accept_after = Some(self.now + ACCEPT_RETRY_MS)
+                    AcceptError.Failed(detail) => return Err(transport(detail))
+        return Ok(None)
+
+    def wait_for_work(self, listener: Listener, greetings: list[Greeting], idle_ms: int) -> Result[None, Refusal]:
+        """
+        Sleep until a socket of this engine has something to read or its next timed duty is due (`next_wake`), so an
+        engine with nothing to do uses no CPU.
+        """
+        mut descriptors: list[int] = []
+        if self.accept_after is None and not self.state.stopping:
+            descriptors.append(listener.descriptor())
+        for greeting in greetings:
+            descriptors.append(greeting.channel.transport.descriptor())
+        for client in self.clients:
+            descriptors.append(client.channel.transport.descriptor())
+        for slot in self.slots:
+            descriptors.append(slot.channel.transport.descriptor())
+        _ = wait_for_reads(descriptors, self.next_wake(greetings, idle_ms)).map_err(transport)?
+        return Ok(None)
+
+    def next_wake(self, greetings: list[Greeting], idle_ms: int) -> int:
+        """
+        Milliseconds until this engine has something to do that no socket announces, or -1 for none: the next usage
+        sample while an activation runs, the next pressure reading while work waits for its budget, a greeting's
+        handshake bound, an accept retry, a retiring settlement's grace, or its own idle exit.
+        """
+        mut deadlines: list[int] = []
+        if let Some(retry) = self.accept_after:
+            deadlines.append(retry)
+        if not self.state.busy():
+            deadlines.append(self.state.last_active + idle_ms)
+        if len([slot for slot in self.slots if slot.active is not None]) > 0:
+            deadlines.append(self.now + USAGE_SAMPLE_MS)
+        if len(self.waiting) > 0 or len(self.releases) > 0:
+            deadlines.append(self.now + PRESSURE_REFRESH_MS)
+        for greeting in greetings:
+            deadlines.append(greeting.accepted + int(HANDSHAKE_SECONDS) * 1000)
+        for slot in self.slots:
+            if slot.retire_by > 0:
+                deadlines.append(slot.retire_by)
+        if len(deadlines) == 0:
+            return -1
+        return max([0, min(deadlines) - self.now])
 
     def shutdown(mut self) -> None:
         """
@@ -271,7 +383,11 @@ class Coordinator:
             mut slot = self.slots[index]
             end = self.retire_slot(slot)
             self.settle_charge(slot, end)
+            if let Some(active) = slot.active:
+                self.discard_unrelayed_refusal(active.request)
             self.slots[index] = slot
+        for index in range(len(self.clients)):
+            self.clients[index].discard_refusal_consoles()
 
     def retire_slot(mut self, mut slot: Slot) -> ReservationEnd:
         """Wait for a retiring slot's child to end on its own, ending it at its deadline, and return that end."""
@@ -320,17 +436,25 @@ class Coordinator:
         """Handle public lifecycle controls and verify that requests and pins belong to this client."""
         request = frame.header.request
         match frame.message:
-            Message.Ack(_) => return Ok(None)
+            Message.Ack(ack) =>
+                client.consume_refusal_console(ack.sequence)
+                return Ok(None)
             Message.Submit(submit) => return self.accept(client, request, submit)
+            Message.EnvironmentPage(page) => return self.forward_environment(client.channel.session, request, page)
             Message.Cancel(cancel) => return self.cancel(client, request, cancel.interest_token)
             Message.Pin(pin) =>
                 for held in client.pins:
                     if held.token == pin.lease_id and held.snapshot == pin.snapshot and held.handle == pin.allowed_roots:
                         return send(
-                            client.channel, request, Message.Event(Event(status="Pinned", trace_handle=held.token)),
+                            client.channel,
+                            request,
+                            Message.Event(Event(status="Pinned", trace_handle=held.token)),
                         )
                 return Err(
-                    Refusal(kind=RefusalKind.Identity, detail="execution lease does not belong to this caller and result"),
+                    Refusal(
+                        kind=RefusalKind.Identity,
+                        detail="execution lease does not belong to this caller and result",
+                    ),
                 )
             Message.Release(release) => return self.release(client, request, release.lease_id)
             Message.Resolve(resolve) =>
@@ -364,7 +488,12 @@ class Coordinator:
             Ok((canonical, origin)) =>
                 self.waiting.append(
                     Queued(
-                        session=session, request=request, token=token, origin=origin, submit=canonical, queued=self.now,
+                        session=session,
+                        request=request,
+                        token=token,
+                        origin=origin,
+                        submit=canonical,
+                        queued=self.now,
                     ),
                 )
                 return Ok(None)
@@ -380,6 +509,7 @@ class Coordinator:
         if token not in [item.token for item in client.pending]:
             return Err(Refusal(kind=RefusalKind.Identity, detail="interest belongs to another client or is complete"))
         self.detach(client, request, token)?
+        self.abandon_environment(client.channel.session, request)
         self.resources.detached(token)
         mut effects = EffectDisposition.Pending
         if token in [work.token for work in self.waiting]:
@@ -406,12 +536,14 @@ class Coordinator:
         """Drop queued work and send releases for this client without waiting for another unit to finish."""
         for pending in client.pending:
             _ = self.state.detach(pending.request, pending.token)
+            self.abandon_environment(client.channel.session, pending.request)
             self.resources.detached(pending.token)
         self.waiting = [work for work in self.waiting if work.session != client.channel.session]
         for held in client.pins:
             self.releases.append(LeaseRelease(lease=held))
         client.pending = []
         client.pins = []
+        client.discard_refusal_consoles()
         client.closed = true
         _ = client.channel.transport.close()
 
@@ -499,7 +631,7 @@ class Coordinator:
         for slot in self.slots:
             if slot.active is None and slot.releasing is None:
                 return true
-        return len(self.slots) < MAX_CLIENTS
+        return len(self.slots) < MAX_SETTLEMENTS
 
     def take_slot(mut self) -> Result[int, Refusal]:
         """Reuse an idle settlement process first; otherwise start one in the room `slot_available` found."""
@@ -507,6 +639,9 @@ class Coordinator:
             if self.slots[index].active is None and self.slots[index].releasing is None:
                 return Ok(index)
         slot = Slot.start(self.program, self.state.store, self.state.identity.compiler_generation, self.records)?
+        # A settlement's start and its loss reach the trace at once: they are what an engine that ends tells.
+        trace(f"engine settlement started: coordinator={own_process()} settlement={slot.process.pid()}")
+        _ = flush_trace()
         self.slots.append(slot)
         return Ok(len(self.slots) - 1)
 
@@ -575,37 +710,103 @@ class Coordinator:
                 match frame.message:
                     Message.Complete(value) =>
                         slot.active = None
+                        slot.environment_offset = None
                         self.settle_charge(slot, ReservationEnd.Completed)
                         if value.binding_outcome == BindingOutcome.Selected:
-                            lease = Some(Lease(
-                                token=active.work.token,
-                                snapshot=value.snapshot,
-                                handle=value.result_handles,
-                                slot=slot.identity,
-                                request=active.request,
-                            ))
+                            lease = Some(
+                                Lease(
+                                    token=active.work.token,
+                                    snapshot=value.snapshot,
+                                    handle=value.result_handles,
+                                    slot=slot.identity,
+                                    request=active.request,
+                                ),
+                            )
                     Message.Refused(_) =>
                         slot.active = None
+                        slot.environment_offset = None
                         self.settle_charge(slot, ReservationEnd.Refused)
-                    Message.Captured(_) | Message.Event(_) => pass
+                    Message.EnvironmentRequest(grant) => return self.grant_environment(slot, active, grant)
+                    Message.Captured(_) => fault_at(FaultBoundary.Relaying)
+                    Message.Event(_) => pass
                     _ => return Err(transport("unexpected settlement reply"))
                 self.relay_to_client(active, frame.message, lease, slot.active is None)
                 return Ok(None)
 
-    def relay_to_client(mut self, active: Activation, message: Message, lease: Option[Lease], terminal: bool) -> None:
-        """Discard a detached reply and release its lock, or finish the connected client's exact interest."""
+    def grant_environment(
+        mut self, mut slot: Slot, active: Activation, grant: EnvironmentRequest,
+    ) -> Result[None, Refusal]:
+        """Forward a private grant only to its still-attached caller."""
+        if slot.environment_offset is not None:
+            return Err(environment_order())
         if let Some(index) = self.client_index(active.work.session):
             mut client = self.clients[index]
             if active.work.token in [item.token for item in client.pending]:
+                reply = Message.EnvironmentRequest(grant)
+                if send(client.channel, active.work.request, reply).is_ok():
+                    slot.environment_offset = Some(grant.offset)
+                    self.clients[index] = client
+                    return Ok(None)
+                self.close_client(client)
+                self.clients[index] = client
+        return send(slot.channel, active.request, Message.Cancel(Cancel(interest_token=active.work.token)))
+
+    def forward_environment(mut self, session: bytes, request: bytes, page: EnvironmentPage) -> Result[None, Refusal]:
+        """Relay a granted page immediately; the coordinator never retains the invocation bytes."""
+        for index in range(len(self.slots)):
+            mut slot = self.slots[index]
+            if let Some(active) = slot.active:
+                if active.work.session == session and active.work.request == request:
+                    if slot.environment_offset != Some(page.offset):
+                        return Err(environment_order())
+                    send(slot.channel, active.request, Message.EnvironmentPage(page))?
+                    slot.environment_offset = None
+                    self.slots[index] = slot
+                    return Ok(None)
+        return Err(environment_order())
+
+    def abandon_environment(mut self, session: bytes, request: bytes) -> None:
+        """Wake a settlement that needs a page whose caller cancelled or disconnected."""
+        for index in range(len(self.slots)):
+            mut slot = self.slots[index]
+            if slot.environment_offset is None:
+                continue
+            if let Some(active) = slot.active:
+                if active.work.session == session and active.work.request == request:
+                    _ = send(slot.channel, active.request, Message.Cancel(Cancel(interest_token=active.work.token)))
+                    slot.environment_offset = None
+                    self.slots[index] = slot
+                    return
+
+    def relay_to_client(mut self, active: Activation, message: Message, lease: Option[Lease], terminal: bool) -> None:
+        """Discard a detached reply and release its lock, or finish the connected client's exact interest."""
+        mut console = ""
+        if let Message.Event(event) = message:
+            if event.status == "RefusalConsole":
+                console = event.trace_handle
+        if let Some(index) = self.client_index(active.work.session):
+            mut client = self.clients[index]
+            if active.work.token in [item.token for item in client.pending]:
+                if console != "":
+                    client.refusal_consoles.append(RefusalConsole(sequence=client.channel.sent, prefix=console))
                 delivered = self.reply(client, active.work, message, lease, terminal)
                 if delivered.is_err():
                     self.close_client(client)
                 self.clients[index] = client
                 return
+        if console != "":
+            discard_file(Path(f"{console}.err"))
         if let Some(held) = lease:
             self.releases.append(LeaseRelease(lease=held, admitted=false))
 
-    def reply(mut self, mut client: Client, work: Queued, message: Message, lease: Option[Lease], terminal: bool) -> Result[None, Refusal]:
+    def reply(
+        mut self,
+        mut client: Client,
+        work: Queued,
+        message: Message,
+        lease: Option[Lease],
+        terminal: bool,
+    ) -> Result[None, Refusal]:
         """Admit the public lease before delivering Complete, then detach the settled request."""
         if terminal:
             self.detach(client, work.request, work.token)?
@@ -635,8 +836,13 @@ class Coordinator:
         """
         slot.retire(self.now + RETIRE_GRACE_MS)
         end = self.retire_slot(slot)
+        trace(
+            f"engine lost settlement: coordinator={own_process()} settlement={slot.process.pid()} " + f"{end.describe()} after: {reason.detail}",
+        )
+        _ = flush_trace()
         self.settle_charge(slot, end)
         if let Some(active) = take(slot.active):
+            self.discard_unrelayed_refusal(active.request)
             self.relay_to_client(active, refusal_reply(reason), None, true)
         if let Some(pending) = take(slot.releasing):
             self.released(pending)
@@ -647,6 +853,15 @@ class Coordinator:
                     _ = self.state.release(held.token)
             client.pins = [pin for pin in client.pins if pin.slot != slot.identity]
             self.clients[index] = client
+
+    def discard_unrelayed_refusal(self, request: bytes) -> None:
+        """Recover a refusal spool whose settlement stopped before it could hand it off."""
+        console = refusal_console(self.state.store, request)
+        for client in self.clients:
+            for pending in client.refusal_consoles:
+                if pending.prefix == console:
+                    return
+        discard_file(Path(f"{console}.err"))
 
     def client_index(self, session: bytes) -> Option[int]:
         """Look up a live client by its authenticated session, never by an untrusted request id alone."""

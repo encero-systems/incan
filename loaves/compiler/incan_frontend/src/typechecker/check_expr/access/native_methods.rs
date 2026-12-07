@@ -91,7 +91,7 @@ impl TypeChecker {
         );
         if !shared || !sized_length {
             self.errors.push(errors::rust_item_shape_not_supported(
-                &path,
+                &self.diagnostic_rust_syntax(&path),
                 "length requires a shared `len(&self)` method returning int or usize",
                 span,
             ));
@@ -119,14 +119,19 @@ impl TypeChecker {
         match &metadata.kind {
             RustItemKind::Type(owner) => self.resolve_native_type_method(call, &metadata, owner, preserves_shape),
             RustItemKind::Module(_) => self.resolve_native_module_function(call),
-            RustItemKind::Trait(trait_info) if call.receiver_binding.is_none() => self
-                .resolve_rust_declared_trait_method(
-                    RustPathMethodCall {
-                        receiver_metadata: Some(&metadata),
-                        ..call
-                    },
-                    trait_info,
-                ),
+            RustItemKind::Trait(trait_info) if call.receiver_binding.is_none() => {
+                let call = RustPathMethodCall {
+                    receiver_metadata: Some(&metadata),
+                    ..call
+                };
+                if trait_info.items.iter().any(|item| {
+                    matches!(item, incan_lang::interop::RustTraitAssoc::Function { name, .. } if name == call.method)
+                }) {
+                    self.resolve_rust_declared_trait_method(call, trait_info)
+                } else {
+                    self.resolve_rust_object_method(call, preserves_shape)
+                }
+            }
             RustItemKind::Trait(trait_info) if call.receiver_binding.is_some() => {
                 Some(self.resolve_rust_trait_qualified_call(RustTraitQualifiedCall {
                     rust_path: call.rust_path,
@@ -141,7 +146,7 @@ impl TypeChecker {
             }
             RustItemKind::Unsupported { description } => {
                 self.errors.push(errors::rust_item_shape_not_supported(
-                    call.rust_path,
+                    &self.diagnostic_rust_syntax(call.rust_path),
                     description,
                     call.span,
                 ));
@@ -155,7 +160,7 @@ impl TypeChecker {
                     "constant"
                 };
                 self.errors.push(errors::rust_item_shape_not_supported(
-                    call.rust_path,
+                    &self.diagnostic_rust_syntax(call.rust_path),
                     description,
                     call.span,
                 ));
@@ -167,6 +172,40 @@ impl TypeChecker {
                 Some(ResolvedType::Unknown)
             }
         }
+    }
+
+    /// Select the inherent method's signature from the receiver's dynamic Self. An impl with extra auto traits
+    /// describes a distinct object, even when it defines a method of the same name.
+    fn resolve_rust_object_method(
+        &mut self,
+        call: RustPathMethodCall<'_>,
+        preserves_shape: bool,
+    ) -> Option<ResolvedType> {
+        let object = format!("dyn {}", call.rust_path);
+        let metadata = self.rust_item_metadata_for_method_call(&object, call.method)?;
+        let RustItemKind::Type(owner) = &metadata.kind else {
+            return None;
+        };
+        let source = self
+            .rust_native_value_type(call.receiver_expr)
+            .or_else(|| self.type_info.expr_type(call.receiver_span).cloned())?;
+        let source = match &source {
+            ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) => inner.as_ref(),
+            value => value,
+        };
+        let mut candidates = owner.methods.iter().filter(|candidate| {
+            candidate.name == call.method
+                && Self::rust_signature_has_receiver(&candidate.signature)
+                && candidate.impl_self_type.as_deref().is_some_and(|display| {
+                    let declared = self.native_rust_signature_type(display, call.rust_path);
+                    self.rust_trait_carriers_match(source, &declared)
+                })
+        });
+        let selected = candidates.next()?;
+        if candidates.next().is_some() {
+            return Some(self.refuse_missing_rust_method_signature(call.rust_path, call.method, call.span));
+        }
+        self.check_native_inherent_method(call, owner, selected, false, preserves_shape)
     }
 
     /// Try bounded traits and dereference adjustments in their existing priority before inherent admission.
@@ -265,7 +304,7 @@ impl TypeChecker {
                     Some(candidates) => errors::NativeCalleeGap::Ambiguous(candidates),
                     None => errors::NativeCalleeGap::NoCandidate,
                 };
-                let callee = format!("rust::{}.{}", call.rust_path, call.method);
+                let callee = format!("rust::{}.{}", self.diagnostic_rust_syntax(call.rust_path), call.method);
                 self.errors
                     .push(errors::rust_callee_not_selected(&callee, gap, call.span));
             }
@@ -273,7 +312,7 @@ impl TypeChecker {
         }
         if metadata.is_none() && self.receiver_names_rust_trait_import(call.receiver_binding, call.method) {
             self.errors.push(errors::rust_trait_receiver_mode_unavailable(
-                call.rust_path,
+                &self.diagnostic_rust_syntax(call.rust_path),
                 call.method,
                 call.span,
             ));
@@ -529,7 +568,7 @@ impl TypeChecker {
         if !call.type_args.is_empty() {
             if specializes_owner && owner.has_const_params {
                 self.errors.push(errors::rust_receiver_const_generics_not_supported(
-                    call.rust_path,
+                    &self.diagnostic_rust_syntax(call.rust_path),
                     call.span,
                 ));
                 return None;
@@ -570,7 +609,7 @@ impl TypeChecker {
         if let Some(receiver) = contextual_receiver.as_ref() {
             if owner.has_const_params {
                 self.errors.push(errors::rust_receiver_const_generics_not_supported(
-                    call.rust_path,
+                    &self.diagnostic_rust_syntax(call.rust_path),
                     call.span,
                 ));
                 return None;

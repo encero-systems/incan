@@ -1,0 +1,12 @@
+# behavior: a call whose callee is of type Never ends the program where the callee is evaluated, and nothing after it runs (#3862)
+# expect-stdout:
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+
+def main() -> None:
+    """Call the value of a call that does not return."""
+    value = exit(3)(1)
+    println(value)

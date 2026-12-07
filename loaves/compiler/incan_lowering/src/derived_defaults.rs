@@ -146,7 +146,8 @@ fn default_fields(
     owner: i64,
     span: &SourceSpan,
 ) -> Result<Vec<Operand>, String> {
-    let declaration = builder.nominals()[table_position(owner)].clone();
+    let program = builder.program.clone();
+    let declaration = &program.nominals[table_position(owner)];
     let mut operands = Vec::with_capacity(declaration.fields.len());
     for (slot, field_type) in declaration
         .field_types
@@ -163,7 +164,7 @@ fn default_fields(
             &builder.intrinsics,
             "",
         )?;
-        if let Some(body) = &declaration.field_default_body
+        if let Some(body) = crate::defaults::field_default_frame(&program.nominals, declaration, slot)?
             && let CallableParamDefault::Source(_) = body.params[slot].default
         {
             operands.push(evaluate_default(module, builder, body, slot, &ty, span, true)?);

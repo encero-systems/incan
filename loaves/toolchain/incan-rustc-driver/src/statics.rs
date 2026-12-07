@@ -40,9 +40,8 @@ pub(crate) fn method_name(slot: i64, method: &str) -> String {
     format!("__incan_static_method_{slot}_{method}")
 }
 
-/// Require the selected method's receiver to borrow exactly this cell's carrier, a model or a dictionary (shared, or
-/// exclusively for an insertion), and its result to outlive the storage guard. The same signature controls adapter
-/// declaration and plan validation.
+/// Require an exact guarded cell carrier and a result that outlives the guard. List element writes take the same
+/// exclusive guard as dictionary insertions and model writes.
 pub(crate) fn method_target<'plan>(plan: &'plan Plan, slot: i64, name: &str) -> Result<&'plan Function, PlanError> {
     let cell = cell(plan, slot)?;
     let method = plan
@@ -54,16 +53,10 @@ pub(crate) fn method_target<'plan>(plan: &'plan Plan, slot: i64, name: &str) -> 
         function: name.into(),
         reason: "unsupported static method without receiver".into(),
     })?;
-    let carrier = match &receiver.ty {
-        PlanType::ModelRef(owner, name) | PlanType::ModelMutRef(owner, name) => PlanType::Model(*owner, name.clone()),
-        PlanType::DictRef(key, value) | PlanType::DictMutRef(key, value) => PlanType::Dict(key.clone(), value.clone()),
-        _ => {
-            return Err(PlanError::Invalid {
-                function: method.name.clone(),
-                reason: "unsupported static method receiver".into(),
-            });
-        }
-    };
+    let (carrier, _) = incan_lowering::reference_contract(&receiver.ty).map_err(|reason| PlanError::Invalid {
+        function: method.name.clone(),
+        reason,
+    })?;
     if cell.ty != carrier || !result_outlives_guard(plan, method, None) {
         return Err(PlanError::Invalid {
             function: method.name.clone(),
@@ -82,6 +75,12 @@ fn result_outlives_guard(plan: &Plan, method: &Function, tcx: Option<TyCtxt<'_>>
         return true;
     }
     guard_owned_result(plan, &method.return_type, &mut BTreeSet::new(), tcx)
+        || (method
+            .parameters
+            .first()
+            .and_then(|receiver| incan_lowering::reference_contract(&receiver.ty).ok())
+            .is_some_and(|(carrier, mutable)| !mutable && carrier == method.return_type)
+            && native_result_is_owned(tcx, &method.return_type))
 }
 
 /// Require owned source layouts and defer opaque native ownership to the exact metadata type. Preflight has no
@@ -214,6 +213,7 @@ fn guard_owned_leaf(
         | ListLeaf::Numeric(_)
         | ListLeaf::USize
         | ListLeaf::Unit
+        | ListLeaf::Never
         | ListLeaf::Decimal
         | ListLeaf::FrozenStr
         | ListLeaf::FrozenBytes
@@ -291,11 +291,11 @@ pub(crate) fn linked_method_target<'plan>(
         .iter()
         .find(|function| function.name == method)
         .ok_or_else(|| PlanError::UnknownCallee(method.into()))?;
-    let matching_guard = match function.parameters.first().map(|parameter| &parameter.ty) {
-        Some(PlanType::ModelRef(..) | PlanType::DictRef(..)) => operation.starts_with("with_ref_"),
-        Some(PlanType::ModelMutRef(..) | PlanType::DictMutRef(..)) => operation.starts_with("with_mut_"),
-        _ => false,
-    };
+    let matching_guard = function
+        .parameters
+        .first()
+        .and_then(|parameter| incan_lowering::reference_contract(&parameter.ty).ok())
+        .is_some_and(|(_, mutable)| operation.starts_with(if mutable { "with_mut_" } else { "with_ref_" }));
     if !matching_guard || !result_outlives_guard(plan, function, None) {
         return Err(PlanError::Invalid {
             function: method.into(),
@@ -395,25 +395,40 @@ fn linked_method_forwarders(accessor: &str, method: &Function, span: Span) -> Re
     );
     Ok([adapter, wrapper])
 }
-/// Declare each selected guarded method once. Caller arguments are evaluated before this accessor acquires its guard;
-/// mutation, panic poisoning and guard release then follow the legacy StaticCell call shape.
-pub(crate) fn method_items(plan: &Plan, cell: &StaticCell, span: Span) -> Result<Vec<Box<ast::Item>>, PlanError> {
+/// Emit the cell and its selected operations. Only a snapshot call or export needs a whole-value clone.
+pub(crate) fn cell_items(
+    plan: &Plan,
+    cell: &StaticCell,
+    exports: &BTreeSet<&str>,
+    span: Span,
+) -> Result<Vec<Box<ast::Item>>, PlanError> {
+    let mut load = exports.contains(load_name(cell.slot).as_str());
     let names = plan
         .functions
         .iter()
         .flat_map(|function| &function.blocks)
         .filter_map(|block| match &block.terminator.kind {
             TerminatorKind::Call(callee, ..) => match &callee.kind {
+                CalleeKind::StaticLoad(slot) if *slot == cell.slot => {
+                    load = true;
+                    None
+                }
                 CalleeKind::StaticMethod(slot, name) if *slot == cell.slot => Some(name.as_str()),
                 _ => None,
             },
             _ => None,
         })
         .collect::<BTreeSet<_>>();
-    names
-        .into_iter()
-        .map(|name| guarded_method_item(cell.slot, method_target(plan, cell.slot, name)?, span))
-        .collect()
+    let mut items = storage_items(cell, load, span);
+    items.extend(callback_items(cell, exports, span));
+    for name in names {
+        items.push(guarded_method_item(
+            cell.slot,
+            method_target(plan, cell.slot, name)?,
+            span,
+        )?);
+    }
+    Ok(items)
 }
 
 /// Emit a normal Rust body that keeps the actual read/write guard alive throughout the selected planned method call.
@@ -424,7 +439,10 @@ fn guarded_method_item(slot: i64, method: &Function, span: Span) -> Result<Box<a
         .parameters
         .first()
         .ok_or_else(|| PlanError::UnknownCallee(method.name.clone()))?;
-    let mutable = matches!(receiver.ty, PlanType::ModelMutRef(..) | PlanType::DictMutRef(..));
+    let (_, mutable) = incan_lowering::reference_contract(&receiver.ty).map_err(|reason| PlanError::Invalid {
+        function: method.name.clone(),
+        reason,
+    })?;
     let names = method
         .parameters
         .iter()
@@ -601,8 +619,8 @@ fn completion_items(slot: i64, span: Span) -> Vec<Box<ast::Item>> {
     vec![storage, probe, complete]
 }
 
-/// Declare one computed static's storage and its accessors.
-pub fn items(cell: &StaticCell, span: Span) -> Vec<Box<ast::Item>> {
+/// Declare the storage and its initialization and replacement operations. Materialize a snapshot accessor on demand.
+fn storage_items(cell: &StaticCell, load: bool, span: Span) -> Vec<Box<ast::Item>> {
     let value_ty = || declarations::ty(&cell.ty, span);
     let lock_ty = || std_type(&["sync", "RwLock"], value_ty(), span);
     let storage = || path_expr(&[storage_name(cell.slot).as_str()], false, span);
@@ -656,21 +674,24 @@ pub fn items(cell: &StaticCell, span: Span) -> Vec<Box<ast::Item>> {
     );
 
     // ---- Read a snapshot, recovering a poisoned lock as legacy's StaticCell does ----
-    let guard = recover_lock(call(&["std", "sync", "RwLock", "read"], vec![lock()], span));
-    let current = expression(
-        ast::ExprKind::AddrOf(ast::BorrowKind::Ref, ast::Mutability::Not, deref(guard, span)),
-        span,
-    );
-    let load_item = function(
-        &load_name(cell.slot),
-        Vec::new(),
-        Some(value_ty()),
-        vec![tail(
-            call(&["std", "clone", RUST_CLONE_SYMBOL, "clone"], vec![current], span),
+    let mut items = vec![storage_item, cell_item];
+    if load {
+        let guard = recover_lock(call(&["std", "sync", "RwLock", "read"], vec![lock()], span));
+        let current = expression(
+            ast::ExprKind::AddrOf(ast::BorrowKind::Ref, ast::Mutability::Not, deref(guard, span)),
             span,
-        )],
-        span,
-    );
+        );
+        items.push(function(
+            &load_name(cell.slot),
+            Vec::new(),
+            Some(value_ty()),
+            vec![tail(
+                call(&["std", "clone", RUST_CLONE_SYMBOL, "clone"], vec![current], span),
+                span,
+            )],
+            span,
+        ));
+    }
 
     // ---- Replace the current value with the same lock recovery ----
     let guard = recover_lock(call(&["std", "sync", "RwLock", "write"], vec![lock()], span));
@@ -697,7 +718,7 @@ pub fn items(cell: &StaticCell, span: Span) -> Vec<Box<ast::Item>> {
     );
     let force_item = function(&force_name(cell.slot), Vec::new(), None, vec![semi(forced, span)], span);
 
-    let mut items = vec![storage_item, cell_item, load_item, store_item, force_item];
+    items.extend([store_item, force_item]);
     if cell.module_completion {
         items.extend(completion_items(cell.slot, span));
     }

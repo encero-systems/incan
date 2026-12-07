@@ -14,10 +14,12 @@ tree, and each source archive's digest. Every fetched byte is checked against th
 from std.fs import Path
 from std.json import JsonValue
 from archive_registry_generation import (
-    ARCHIVE_REGISTRY_GENERATION, ArchiveProducerSelection, PreparedArchiveRegistry, prepare_archive_registry,
+    ARCHIVE_REGISTRY_GENERATION, RegistryProducerSelection, prepare_registry_generation, select_registry_generation,
 )
 from native_build import NativeContext, common_environment, readmit_build_home, require_native_step, step
 from registry_checksums import REGISTRY_CHECKSUMS
+from registry_feature_manifest import source_defines_default
+from registry_supply import package_default
 from release_helpers import command_text, manifest_string, read_json
 from release_support import TOOLCHAIN_DIRECTORY, digest, write_json
 from check_support import io_result, json_result, make_directory, read, write
@@ -105,7 +107,7 @@ def decode_plan(policy: Path, section: JsonValue, document: JsonValue) -> Result
     ))
 
 
-def archive_unit(row: JsonValue, archives: JsonValue, registry: str) -> Result[ArchiveUnit, str]:
+pub def archive_unit(row: JsonValue, archives: JsonValue, registry: str) -> Result[ArchiveUnit, str]:
     """One unit with the issued source pin of the same registry."""
     loaf = manifest_string(row, "loaf")?
     version = manifest_string(row, "version")?
@@ -148,8 +150,8 @@ pub def admit_archive_writer(context: NativeContext, helper: Path, plan: Archive
     root = context.lane.joinpath(TRANSACTION)
     io_result(root.mkdir(true, false))?
     _ = io_result(plan.policy.copy(root.joinpath("registry-checksums.json"), true, false))?
-    stage_index(context, plan, root)?
-    stage_sources(context, plan, root)?
+    stage_registry_index(context, root, plan.registry, plan.index_commit, plan.index_tree, plan.index_members())?
+    stage_sources(context, plan.units, root)?
     project = root.joinpath("project")
     io_result(project.mkdir(false, false))?
     _ = io_result(context.repo.joinpath(PROJECT).copy(project.joinpath("loaf.toml"), true, false))?
@@ -160,8 +162,8 @@ pub def admit_archive_writer(context: NativeContext, helper: Path, plan: Archive
 
     # 3. Admission, then the candidate home sees the combined registry.
     toolchain = context.home.joinpath(TOOLCHAIN_DIRECTORY)
-    prepared = prepare_archive_registry(toolchain, root.joinpath("result/closure.json"), producer, plan.policy)?
-    select_archive_registry(toolchain, prepared)?
+    prepared = prepare_registry_generation(toolchain, ARCHIVE_REGISTRY_GENERATION, [producer], read_json(plan.policy)?)?
+    select_registry_generation(toolchain, ARCHIVE_REGISTRY_GENERATION, prepared)?
     readmit_build_home(context, helper, "archive-writer-readmit")?
     return write_json(
         context.evidence.joinpath("archive-writer-bootstrap.json"),
@@ -171,7 +173,7 @@ pub def admit_archive_writer(context: NativeContext, helper: Path, plan: Archive
             "index_tree": JsonValue.string(plan.index_tree),
             "policy_sha256": JsonValue.string(digest(plan.policy)?),
             "seed_launcher_sha256": JsonValue.string(digest(launcher)?),
-            "lock_sha256": JsonValue.string(producer.lock_sha256),
+            "lock_sha256": JsonValue.string(producer.lock_sha256[0]),
             "closure_sha256": JsonValue.string(prepared.closure_sha256),
             "selected_sha256": JsonValue.string(prepared.selected_sha256),
             "issued_entries": JsonValue.array(prepared.issued_entries),
@@ -179,68 +181,121 @@ pub def admit_archive_writer(context: NativeContext, helper: Path, plan: Archive
     )
 
 
-def stage_index(context: NativeContext, plan: ArchiveWriterPlan, root: Path) -> Result[None, str]:
+pub def stage_registry_index(
+    context: NativeContext, root: Path, issuer: str, index_commit: str, index_tree: str, members: list[str],
+    phase: str = "archive-writer",
+) -> Result[None, str]:
     """Project only the needed regular files of the pinned index commit, after checking its commit and tree."""
     checkout = root.joinpath("index-git")
     io_result(checkout.mkdir(false, false))?
-    git(context, checkout, "init", ["init", "--quiet"])?
-    git(context, checkout, "remote", ["remote", "add", "origin", INDEX_REPOSITORY])?
-    git(context, checkout, "fetch", ["fetch", "--quiet", "--no-tags", "--depth", "1", "--filter=blob:none", "origin", plan.index_commit])?
+    git(context, checkout, phase, "init", ["init", "--quiet"])?
+    git(context, checkout, phase, "remote", ["remote", "add", "origin", INDEX_REPOSITORY])?
+    git(context, checkout, phase, "fetch", [
+        "fetch", "--quiet", "--no-tags", "--depth", "1", "--filter=blob:none", "origin", index_commit,
+    ])?
     commit = command_text("git", ["-C", checkout.0, "rev-parse", "--verify", "FETCH_HEAD^{commit}"])?.strip()
     tree = command_text("git", ["-C", checkout.0, "rev-parse", "--verify", "FETCH_HEAD^{tree}"])?.strip()
-    if commit != plan.index_commit or tree != plan.index_tree:
+    if commit != index_commit or tree != index_tree:
         return Err("the fetched registry index differs from the pinned commit and tree")
-    members = plan.index_members()
     listing = command_text("git", ["-C", checkout.0, "ls-tree", "-r", commit, "--"] + members)?
     for row in listing.strip().split("\n"):
         if not row.startswith("100644 blob "):
             return Err(f"the pinned registry index has a non-regular entry: {row}")
     projection = root.joinpath("index.tar")
-    git(context, checkout, "archive", ["archive", "--format=tar", f"--output={projection.0}", commit, "--"] + members)?
+    git(context, checkout, phase, "archive", [
+        "archive", "--format=tar", f"--output={projection.0}", commit, "--",
+    ] + members)?
     index = root.joinpath("index")
     io_result(index.mkdir(false, false))?
     unpack = step(
-        context, "archive-writer-index-unpack", "tar", ["-xf", projection.0, "-C", index.0], {}, index,
-        context.evidence.joinpath("archive-writer-index-unpack.log"),
+        context, f"{phase}-index-unpack", "tar", ["-xf", projection.0, "-C", index.0], {}, index,
+        context.evidence.joinpath(f"{phase}-index-unpack.log"),
     )
     require_native_step(context, unpack)?
     registry = manifest_string(read_json(index.joinpath("keys/root.json"))?, "registry")?
-    if f"sha256:{registry}" != plan.registry:
+    if f"sha256:{registry}" != issuer:
         return Err("the pinned registry index names another registry root")
     return Ok(None)
 
 
-def git(context: NativeContext, checkout: Path, operation: str, arguments: list[str]) -> Result[None, str]:
+def git(context: NativeContext, checkout: Path, phase: str, operation: str, arguments: list[str]) -> Result[None, str]:
     """One registry index command under the release's timeout, timings and logs."""
-    name = f"archive-writer-index-{operation}"
+    name = f"{phase}-index-{operation}"
     child = step(
         context, name, "git", ["-C", checkout.0] + arguments, {}, checkout, context.evidence.joinpath(f"{name}.log"),
     )
     return require_native_step(context, child)
 
 
-def stage_sources(context: NativeContext, plan: ArchiveWriterPlan, root: Path) -> Result[None, str]:
+pub def pinned_feature_sources(pins: JsonValue, coordinates: list[Tuple[str, str]]) -> Result[list[ArchiveUnit], str]:
+    """Bind each requested version to its issued archive pin with the same policy as the writer bootstrap."""
+    bootstrap = json_result(pins.require("archive_writer_bootstrap"))?
+    registry = manifest_string(bootstrap, "registry")?
+    archives = json_result(pins.require("source_archives"))?
+    mut units: list[ArchiveUnit] = []
+    for loaf, version in coordinates:
+        row = JsonValue.object({"loaf": JsonValue.string(loaf), "version": JsonValue.string(version)})
+        units.append(archive_unit(row, archives, registry)?)
+    return Ok(units)
+
+
+pub def read_source_defaults(
+    context: NativeContext, units: list[ArchiveUnit], root: Path,
+) -> Result[Dict[str, JsonValue], str]:
+    """Read each package's feature table only after its archive has authenticated at the pinned digest."""
+    blobs = stage_sources(context, units, root)?
+    mut facts: Dict[str, JsonValue] = {}
+    for unit in units:
+        archive = blobs.joinpath(f"{unit.checksum[7:]}.tar")
+        defined = source_defines_default(archive, f"{unit.loaf} {unit.version}")?
+        facts[unit.checksum] = JsonValue.bool(defined)
+    return Ok(facts)
+
+
+pub def verify_source_defaults(
+    context: NativeContext, pins: JsonValue, evidence: JsonValue, coordinates: list[Tuple[str, str]],
+) -> Result[None, str]:
+    """Refuse release evidence that disagrees with a selected package's authenticated source archive."""
+    units = pinned_feature_sources(pins, coordinates)?
+    observed = read_source_defaults(context, units, registry_source_inputs(context))?
+    for unit in units:
+        recorded = package_default(pins, evidence, unit.loaf, unit.version)?
+        actual = json_result(observed[unit.checksum].expect_bool())?
+        if actual != recorded:
+            return Err(f"registry feature evidence for {unit.loaf} {unit.version} disagrees with {unit.checksum}")
+    return Ok(None)
+
+
+pub def registry_source_inputs(context: NativeContext) -> Path:
+    """Keep authenticated source archives in the release lane for reuse by the ordinary publisher."""
+    return context.lane.joinpath("registry-source-inputs")
+
+
+pub def stage_sources(
+    context: NativeContext, units: list[ArchiveUnit], root: Path, phase: str = "archive-writer",
+) -> Result[Path, str]:
     """Fetch each pinned source archive anonymously by digest, and refuse any byte that is not that digest."""
     blobs = root.joinpath("sources/blobs/sha256")
     make_directory(blobs)?
     configuration = root.joinpath("anonymous-registry.json")
     write_json(configuration, JsonValue.object({"auths": JsonValue.object({})}))?
-    for unit in plan.units:
+    for unit in units:
         if not unit.checksum.startswith("sha256:"):
             return Err(f"{unit.loaf} {unit.version}: the source archive pin is not a sha256 digest")
         hexadecimal = unit.checksum[7:]
         archive = blobs.joinpath(f"{hexadecimal}.tar")
-        reference = f"{SOURCE_REGISTRY}/{unit.loaf}@{unit.checksum}"
-        name = f"archive-writer-fetch-{unit.loaf.split("/")[-1]}"
-        fetch = step(
-            context, name, "oras",
-            ["blob", "fetch", "--registry-config", configuration.0, reference, "--output", archive.0], {}, root,
-            context.evidence.joinpath(f"{name}.log"),
-        )
-        require_native_step(context, fetch)?
+        if not archive.is_file():
+            reference = f"{SOURCE_REGISTRY}/{unit.loaf}@{unit.checksum}"
+            name = f"{phase}-fetch-{unit.loaf.split("/")[-1]}"
+            fetch = step(
+                context, name, "oras",
+                ["blob", "fetch", "--registry-config", configuration.0, reference, "--output", archive.0], {}, root,
+                context.evidence.joinpath(f"{name}.log"),
+            )
+            require_native_step(context, fetch)?
         if f"sha256:{digest(archive)?}" != unit.checksum:
             return Err(f"{unit.loaf} {unit.version}: the fetched source archive is not its pinned digest")
-    return Ok(None)
+    return Ok(blobs)
 
 
 pub def project_writerless_launcher(source: Path) -> Result[None, str]:
@@ -256,9 +311,16 @@ pub def project_writerless_launcher(source: Path) -> Result[None, str]:
     write(oven.joinpath("src/closure_launcher_binding.incn"), binding)
 
 
+pub def restore_publisher_launcher(source: Path, qualified: Path) -> Result[None, str]:
+    """Restore the normal launcher sources in the private projection after the writer is admitted."""
+    for path in ["workspaces/oven/loaf.toml", "workspaces/oven/src/closure_launcher_binding.incn"]:
+        write(source.joinpath(path), read(qualified.joinpath(path))?)?
+    return Ok(None)
+
+
 def compile_writer_closure(
     context: NativeContext, plan: ArchiveWriterPlan, root: Path, launcher: Path,
-) -> Result[ArchiveProducerSelection, str]:
+) -> Result[RegistryProducerSelection, str]:
     """Lock the carrier project from the pinned index, then compile that lock's issued Loaves."""
     scratch = root.joinpath("scratch")
     io_result(scratch.mkdir(false, false))?
@@ -287,33 +349,20 @@ def compile_writer_closure(
     if digest(lock)? != lock_sha256:
         return Err("the archive writer lock changed while its closure compiled")
     toolchain = json_result(read_json(root.joinpath("result/closure.json"))?.require("toolchain"))?
-    return Ok(ArchiveProducerSelection(
-        lock_sha256=lock_sha256, compiler=manifest_string(toolchain, "compiler")?,
+    return Ok(RegistryProducerSelection(
+        closure=root.joinpath("result/closure.json"),
+        lock_sha256=[lock_sha256], compiler=manifest_string(toolchain, "compiler")?,
         rustc=manifest_string(toolchain, "rustc")?, target=plan.target, profile=plan.profile,
     ))
 
 
-def oven_surface(root: Path, launcher: Path) -> Result[Path, str]:
+pub def oven_surface(root: Path, launcher: Path) -> Result[Path, str]:
     """Expose the conductor as `oven`: the name a launcher runs as selects its surface, and only `oven` locks."""
     directory = root.joinpath("bin")
     io_result(directory.mkdir(false, false))?
     oven = directory.joinpath("oven")
     io_result(oven.symlink_to(launcher))?
     return Ok(oven)
-
-
-def select_archive_registry(toolchain: Path, prepared: PreparedArchiveRegistry) -> Result[None, str]:
-    """Name the checked generation's closure and selection together in the candidate manifest."""
-    manifest = toolchain.joinpath("toolchain.json")
-    if digest(manifest)? != prepared.manifest_sha256:
-        return Err("the candidate toolchain manifest changed during archive writer admission")
-    mut fields = json_result(read_json(manifest)?.expect_object())?
-    fields["registry_units"] = JsonValue.string(f"{ARCHIVE_REGISTRY_GENERATION}/closure.json")
-    fields["registry_lock"] = JsonValue.string(f"{ARCHIVE_REGISTRY_GENERATION}/selected.json")
-    staged = toolchain.joinpath("toolchain.json.archive-writer")
-    write_json(staged, JsonValue.object(fields))?
-    _ = io_result(staged.move(manifest))?
-    return Ok(None)
 
 
 def selected_path(toolchain: Path, path: str) -> Path:

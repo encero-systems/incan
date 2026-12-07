@@ -1,5 +1,6 @@
 //! Tuple, type, JSON and collection indexing and slicing.
 
+use super::rust_deref::RustIndexing;
 use super::{
     CallArg, CollectionTypeId, ConstructorId, Expr, IdentKind, IntLiteral, Literal, ResolvedOperatorKind, ResolvedType,
     SLICE_HOOK, SliceExpr, Span, Spanned, Type, TypeChecker, TypeInfo, UnaryOp, collection_name, collection_type_id,
@@ -146,6 +147,9 @@ impl TypeChecker {
             base_ty = *inner;
         }
         let index_ty = self.check_expr(index);
+        if let Some(never) = Self::never_after_operands([&base_ty, &index_ty]) {
+            return never;
+        }
         // A native fixed-size array reads its checked element type at any integer index.
         if let ResolvedType::RustPath(path) = &base_ty
             && let Some((element, _length)) = self.rust_array_parts(path)
@@ -155,16 +159,36 @@ impl TypeChecker {
         }
         if self.is_std_json_value_type(&base_ty) && !Self::is_std_json_value_index_type(&index_ty) {
             self.errors.push(errors::json_value_index_type_mismatch(
-                &index_ty.to_string(),
+                &self.diagnostic_type(&index_ty),
                 index.span,
             ));
             return option_ty(ResolvedType::Named(stdlib::JSON_VALUE_TYPE_NAME.to_string()));
         }
-        // A native container that no source type names is indexed through its own `Index` impl (#2977).
-        if self.is_native_index_receiver(&base_ty)
-            && let Some(output) = self.retain_rust_index(base, &base_ty, &index_ty, span)
-        {
-            return output;
+        // A native container that no source type names is indexed through its own `Index` impl (#2977): typed by the
+        // impl's `Output`, refused where Rust declares none for this index (#3905), and refused, naming what the facts
+        // lack, where they give no `Output` (#3918).
+        if self.is_native_index_receiver(&base_ty) {
+            if let Some(output) = self.retain_rust_index(base, &base_ty, &index_ty, span) {
+                return output;
+            }
+            return match self.rust_indexing_without_output(base, &base_ty, Some(&index_ty)) {
+                RustIndexing::Undeclared => {
+                    self.errors.push(rust_value_not_indexable(
+                        &self.diagnostic_source_type(&base_ty),
+                        &self.diagnostic_source_type(&index_ty),
+                        span,
+                    ));
+                    ResolvedType::Unknown
+                }
+                RustIndexing::Unanswered => {
+                    self.errors.push(rust_index_without_output(
+                        &self.diagnostic_source_type(&base_ty),
+                        &self.diagnostic_source_type(&index_ty),
+                        span,
+                    ));
+                    ResolvedType::Unknown
+                }
+            };
         }
 
         match base_ty {
@@ -180,8 +204,8 @@ impl TypeChecker {
                         self.record_read_destination_if_compatible(index.span, &index_ty, key_ty);
                     } else {
                         self.errors.push(errors::index_type_mismatch(
-                            &key_ty.to_string(),
-                            &index_ty.to_string(),
+                            &self.diagnostic_type(key_ty),
+                            &self.diagnostic_type(&index_ty),
                             index.span,
                         ));
                     }
@@ -193,8 +217,11 @@ impl TypeChecker {
                     if let Some(ret) = self.resolve_index_dunder(&receiver_ty, index, &index_ty, span) {
                         ret
                     } else {
-                        self.errors
-                            .push(errors::missing_method(&receiver_ty.to_string(), "__getitem__", span));
+                        self.errors.push(errors::missing_method(
+                            &self.diagnostic_type(&receiver_ty),
+                            "__getitem__",
+                            span,
+                        ));
                         ResolvedType::Unknown
                     }
                 }
@@ -224,8 +251,8 @@ impl TypeChecker {
                     self.record_read_destination_if_compatible(index.span, &index_ty, &key_ty);
                 } else if !text_probe_for_text_key {
                     self.errors.push(errors::index_type_mismatch(
-                        &key_ty.to_string(),
-                        &index_ty.to_string(),
+                        &self.diagnostic_type(&key_ty),
+                        &self.diagnostic_type(&index_ty),
                         index.span,
                     ));
                 }
@@ -237,19 +264,29 @@ impl TypeChecker {
                     ret
                 } else {
                     self.errors
-                        .push(errors::missing_method(&ty.to_string(), "__getitem__", span));
+                        .push(errors::missing_method(&self.diagnostic_type(&ty), "__getitem__", span));
                     ResolvedType::Unknown
                 }
             }
-            _ => ResolvedType::Unknown,
+            // The indexed value's own check left it untyped; that check owns the diagnostic.
+            ResolvedType::Unknown => ResolvedType::Unknown,
+            // A scalar, `None`, a function value or any other value without element access (#3885).
+            ty => {
+                self.errors
+                    .push(errors::not_indexable(&self.diagnostic_source_type(&ty), span));
+                ResolvedType::Unknown
+            }
         }
     }
 
     /// Report an index whose checked type is not an integer where the receiver is indexed by position.
     fn require_int_index(&mut self, index_ty: &ResolvedType, index: &Spanned<Expr>) {
         if !is_intlike_for_index(index_ty) {
-            self.errors
-                .push(errors::index_type_mismatch("int", &index_ty.to_string(), index.span));
+            self.errors.push(errors::index_type_mismatch(
+                "int",
+                &self.diagnostic_type(index_ty),
+                index.span,
+            ));
         }
     }
 
@@ -302,67 +339,91 @@ impl TypeChecker {
         let start_ty = slice.start.as_ref().map(|s| self.check_expr(s));
         let end_ty = slice.end.as_ref().map(|e| self.check_expr(e));
         let step_ty = slice.step.as_ref().map(|st| self.check_expr(st));
-
-        // Helper: validate that an already-computed type is int-like (or Unknown during inference).
-        let check_intlike_ty = |ty: &ResolvedType, span: Span, errors: &mut Vec<_>| {
-            if !is_intlike_for_index(ty) {
-                errors.push(errors::index_type_mismatch("int", &ty.to_string(), span));
-            }
-        };
-        // Helper: if a slice component exists, validate its already-computed type using the component span.
-        let check_component = |ty_opt: Option<&ResolvedType>, expr_opt: Option<&Spanned<Expr>>, errors: &mut Vec<_>| {
-            if let (Some(ty), Some(expr)) = (ty_opt, expr_opt) {
-                check_intlike_ty(ty, expr.span, errors);
-            }
-        };
+        let bounds = [&start_ty, &end_ty, &step_ty].into_iter().flatten();
+        if let Some(never) = Self::never_after_operands(std::iter::once(&base_ty).chain(bounds)) {
+            return never;
+        }
 
         if self.retain_rust_byte_slice(base, &base_ty, span).is_some() {
-            check_component(start_ty.as_ref(), slice.start.as_deref(), &mut self.errors);
-            check_component(end_ty.as_ref(), slice.end.as_deref(), &mut self.errors);
-            check_component(step_ty.as_ref(), slice.step.as_deref(), &mut self.errors);
+            self.require_int_slice_component(start_ty.as_ref(), slice.start.as_deref());
+            self.require_int_slice_component(end_ty.as_ref(), slice.end.as_deref());
+            self.require_int_slice_component(step_ty.as_ref(), slice.step.as_deref());
             return ResolvedType::Bytes;
+        }
+        // A Rust value is sliced through its range `Index` impl, whose `Output` is a borrowed view and not a value of
+        // its own: refused where it declares none (#3905), and refused as a slice otherwise (#3918).
+        if self.is_native_index_receiver(&base_ty) {
+            return match self.rust_indexing_without_output(base, &base_ty, None) {
+                RustIndexing::Undeclared => self.refuse_unsliceable(base_ty, span),
+                RustIndexing::Unanswered => {
+                    self.errors
+                        .push(rust_value_not_sliceable(&self.diagnostic_source_type(&base_ty), span));
+                    ResolvedType::Unknown
+                }
+            };
         }
 
         match base_ty {
             ty if self.is_user_operator_receiver(&ty) => {
                 let errors_before = self.errors.len();
-                check_component(start_ty.as_ref(), slice.start.as_deref(), &mut self.errors);
-                check_component(end_ty.as_ref(), slice.end.as_deref(), &mut self.errors);
-                check_component(step_ty.as_ref(), slice.step.as_deref(), &mut self.errors);
+                self.require_int_slice_component(start_ty.as_ref(), slice.start.as_deref());
+                self.require_int_slice_component(end_ty.as_ref(), slice.end.as_deref());
+                self.require_int_slice_component(step_ty.as_ref(), slice.step.as_deref());
                 if self.errors.len() > errors_before {
                     return ResolvedType::Unknown;
                 }
                 self.resolve_slice_dunder(&ty, slice, span).unwrap_or_else(|| {
                     self.errors
-                        .push(errors::missing_method(&ty.to_string(), SLICE_HOOK, span));
+                        .push(errors::missing_method(&self.diagnostic_type(&ty), SLICE_HOOK, span));
                     ResolvedType::Unknown
                 })
             }
             ResolvedType::Generic(name, args) => match collection_type_id(name.as_str()) {
                 Some(CollectionTypeId::List) => {
                     // Validate slice bounds/step for lists as well (indices must be int-like).
-                    check_component(start_ty.as_ref(), slice.start.as_deref(), &mut self.errors);
-                    check_component(end_ty.as_ref(), slice.end.as_deref(), &mut self.errors);
-                    check_component(step_ty.as_ref(), slice.step.as_deref(), &mut self.errors);
+                    self.require_int_slice_component(start_ty.as_ref(), slice.start.as_deref());
+                    self.require_int_slice_component(end_ty.as_ref(), slice.end.as_deref());
+                    self.require_int_slice_component(step_ty.as_ref(), slice.step.as_deref());
                     ResolvedType::Generic(collection_name(CollectionTypeId::List).to_string(), args)
                 }
-                _ => ResolvedType::Unknown,
+                _ => self.refuse_unsliceable(ResolvedType::Generic(name, args), span),
             },
             ty if matches!(ty, ResolvedType::Str | ResolvedType::Bytes)
                 || is_frozen_str(&ty)
                 || is_frozen_bytes(&ty) =>
             {
                 // Reuse the already checked components so their diagnostics retain their original spans.
-                check_component(start_ty.as_ref(), slice.start.as_deref(), &mut self.errors);
-                check_component(end_ty.as_ref(), slice.end.as_deref(), &mut self.errors);
-                check_component(step_ty.as_ref(), slice.step.as_deref(), &mut self.errors);
+                self.require_int_slice_component(start_ty.as_ref(), slice.start.as_deref());
+                self.require_int_slice_component(end_ty.as_ref(), slice.end.as_deref());
+                self.require_int_slice_component(step_ty.as_ref(), slice.step.as_deref());
                 if matches!(ty, ResolvedType::Bytes) || is_frozen_bytes(&ty) {
                     ResolvedType::Bytes
                 } else {
                     ResolvedType::Str
                 }
             }
-            _ => ResolvedType::Unknown,
+            // The sliced value's own check left it untyped; that check owns the diagnostic.
+            ResolvedType::Unknown => ResolvedType::Unknown,
+            ty => self.refuse_unsliceable(ty, span),
+        }
+    }
+
+    /// Refuse slice syntax on a value whose type defines no slicing (#3885): a dict, a set, a tuple, an `Option`, a
+    /// scalar, `None` or a function value. The refusal is the one a model without `__getslice__` already receives,
+    /// so a passing check never leaves a slice untyped.
+    fn refuse_unsliceable(&mut self, ty: ResolvedType, span: Span) -> ResolvedType {
+        self.errors.push(errors::unsliceable_type(
+            &self.diagnostic_source_type(&ty),
+            SLICE_HOOK,
+            span,
+        ));
+        ResolvedType::Unknown
+    }
+
+    /// Validate a present slice component using its already checked type and original source span.
+    fn require_int_slice_component(&mut self, ty: Option<&ResolvedType>, expr: Option<&Spanned<Expr>>) {
+        if let (Some(ty), Some(expr)) = (ty, expr) {
+            self.require_int_index(ty, expr);
         }
     }
 
@@ -410,3 +471,36 @@ impl TypeChecker {
         Some(ret)
     }
 }
+
+/// Refuse indexing a Rust value whose type declares no `Index` implementation that takes the index's type (#3905).
+fn rust_value_not_indexable(type_name: &str, index_type: &str, span: Span) -> crate::diagnostics::CompileError {
+    crate::diagnostics::CompileError::type_error(format!("Type '{type_name}' is not indexable by '{index_type}'"), span)
+        .with_hint("A Rust type is indexed only where Rust declares an `Index` implementation for the index's type")
+}
+
+/// A Rust value whose facts select no `Index` output for the program's index: the check cannot type the element, so it
+/// refuses the expression and names the facts it lacks (#3918).
+fn rust_index_without_output(type_name: &str, index_type: &str, span: Span) -> crate::diagnostics::CompileError {
+    crate::diagnostics::CompileError::type_error(
+        format!("The Rust facts of '{type_name}' give no element type for an index of type '{index_type}'"),
+        span,
+    )
+    .with_hint(
+        "Index it by a type its `Index` implementation takes, such as an `int` position, or read it through its \
+         methods",
+    )
+}
+
+/// Rust slices a value by indexing it with a range, which gives a borrowed view rather than a value of its own, so
+/// Incan's slice syntax does not reach it (#3918).
+fn rust_value_not_sliceable(type_name: &str, span: Span) -> crate::diagnostics::CompileError {
+    crate::diagnostics::CompileError::type_error(format!("A Rust value of type '{type_name}' cannot be sliced"), span)
+        .with_hint(
+            "Rust slices it with a range index, which gives a borrowed view, not a value; read its elements through \
+             its methods, such as `.iter()`",
+        )
+}
+
+#[cfg(test)]
+#[path = "indexing_tests.rs"]
+mod tests;

@@ -1,0 +1,33 @@
+"""Comparison, arithmetic and hash requirements from another source module."""
+
+from std.traits.ops import Add as Addition
+
+
+pub model Number with Addition[Number, Number], Sub[Number, Number], Mul[Number, Number]:
+    """A number with the standard arithmetic traits."""
+
+    pub value: int
+
+    def __add__(self, other: Number) -> Number:
+        return Number(value=self.value + other.value)
+
+    def __sub__(self, other: Number) -> Number:
+        return Number(value=self.value - other.value)
+
+    def __mul__(self, other: Number) -> Number:
+        return Number(value=self.value * other.value)
+
+
+pub def precedes[T with PartialOrd](left: T, right: T) -> bool:
+    """Return whether the left value is at most the right value."""
+    return left <= right
+
+
+pub def combined[T with (Addition[T, T], Sub[T, T], Mul[T, T])](left: T, right: T) -> T:
+    """Compute a value using all three arithmetic traits."""
+    return (left + right) * right - right * left
+
+
+pub def count[T with (Eq, Hash)](value: T) -> int:
+    """Count the members of a set containing the value."""
+    return len({value})

@@ -3,7 +3,7 @@ Language-neutral v1 control-message models and their versioned, tagged binary bo
 never record payloads, and lengths are validated before each decode allocation.
 """
 
-from engine_wire import Decoder, MAX_PAYLOAD, Refusal, RefusalKind, joined, scalar, text, wide
+from engine_wire import Decoder, MAX_PAYLOAD, Refusal, RefusalKind, binary, joined, scalar, text, wide
 
 
 pub model Hello:
@@ -131,26 +131,16 @@ pub model Submit:
     pub unit_options: str = ""
 
     pub def encode(self) -> Result[bytes, Refusal]:
-        """Encode Submit's ordered v1 fields."""
-        return Ok(
-            joined(
-                [
-                    scalar(1, 2),
-                    text(self.command)?,
-                    text(self.view)?,
-                    text(self.input_selection)?,
-                    text(self.requested_roots)?,
-                    text(self.options)?,
-                    text(self.observation_policy)?,
-                    text(self.directory)?,
-                    text(self.unit_options)?,
-                ],
-            ),
-        )
+        """Encode the bounded command and descriptor fields of Submit v3."""
+        return Ok(joined([
+            scalar(3, 2), text(self.command)?, text(self.view)?, text(self.input_selection)?,
+            text(self.requested_roots)?, text(self.options)?, text(self.observation_policy)?,
+            text(self.directory)?, text(self.unit_options)?,
+        ]))
 
     @staticmethod
     pub def decode(mut reader: Decoder) -> Result[Self, Refusal]:
-        """Decode Submit's fields only after checking their declared lengths."""
+        """Decode Submit's bounded fields independently of the caller environment."""
         command = reader.text()?
         view = reader.text()?
         input_selection = reader.text()?
@@ -171,6 +161,45 @@ pub model Submit:
                 unit_options=unit_options,
             ),
         )
+
+
+pub model EnvironmentRequest:
+    """Grant one page at the next byte offset of the invocation environment."""
+
+    pub offset: int
+
+    pub def encode(self) -> bytes:
+        """Encode the grant as a bounded scalar."""
+        return joined([scalar(1, 2), scalar(self.offset, 4)])
+
+    @staticmethod
+    pub def decode(mut reader: Decoder) -> Result[Self, Refusal]:
+        """Read the exact offset granted by the settlement."""
+        return Ok(EnvironmentRequest(offset=int(reader.number(4)?)))
+
+
+pub model EnvironmentPage:
+    """One transient byte page. A Unix entry can span arbitrarily many pages."""
+
+    pub offset: int
+    pub last: bool
+    pub data: bytes
+
+    pub def encode(self) -> Result[bytes, Refusal]:
+        """Encode the page within the regular data-credit and frame limits."""
+        mut last = 0
+        if self.last:
+            last = 1
+        return Ok(joined([scalar(1, 2), scalar(self.offset, 4), scalar(last, 1), binary(self.data)?]))
+
+    @staticmethod
+    pub def decode(mut reader: Decoder) -> Result[Self, Refusal]:
+        """Validate the end flag and data length before allocating the page."""
+        offset = int(reader.number(4)?)
+        last = reader.number(1)?
+        if last > 1:
+            return Err(Refusal(kind=RefusalKind.Schema, detail="invalid environment page end flag"))
+        return Ok(EnvironmentPage(offset=offset, last=last == 1, data=reader.binary()?))
 
 
 pub model Accepted:
@@ -645,6 +674,8 @@ pub enum Message:
     Stop(Stop)
     Ack(Ack)
     Refused(Refused)
+    EnvironmentRequest(EnvironmentRequest)
+    EnvironmentPage(EnvironmentPage)
 
     pub def encode(self) -> Result[tuple[int, bytes], Refusal]:
         """Encode one v1 body and return its header tag; no records are sent on this channel."""
@@ -667,6 +698,8 @@ pub enum Message:
             Message.Stop(value) => return bounded(20, value.encode()?)
             Message.Ack(value) => return bounded(21, value.encode()?)
             Message.Refused(value) => return bounded(22, value.encode()?)
+            Message.EnvironmentRequest(value) => return bounded(23, value.encode())
+            Message.EnvironmentPage(value) => return bounded(24, value.encode()?)
 
     @staticmethod
     pub def decode(tag: int, raw: bytes) -> Result[Self, Refusal]:
@@ -674,7 +707,10 @@ pub enum Message:
         if len(raw) > MAX_PAYLOAD:
             return Err(Refusal(kind=RefusalKind.Oversized, detail="engine body exceeds 65536 bytes"))
         mut reader = Decoder(raw=raw)
-        if reader.number(2)? != 1:
+        expected: u64 = match tag:
+            3 => 3
+            _ => 1
+        if reader.number(2)? != expected:
             return Err(Refusal(kind=RefusalKind.Version, detail="unsupported body schema version"))
         message = Message.from_reader(tag, reader)?
         reader.finish()?
@@ -719,6 +755,10 @@ pub enum Message:
             return Ok(Message.Ack(Ack.decode(reader)?))
         if tag == 22:
             return Ok(Message.Refused(Refused.decode(reader)?))
+        if tag == 23:
+            return Ok(Message.EnvironmentRequest(EnvironmentRequest.decode(reader)?))
+        if tag == 24:
+            return Ok(Message.EnvironmentPage(EnvironmentPage.decode(reader)?))
         return Err(Refusal(kind=RefusalKind.Schema, detail="unknown required engine message tag"))
 
 

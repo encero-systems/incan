@@ -10,6 +10,7 @@ from std.tempfile import TemporaryDirectory
 from check_support import io_result, json_result, make_directory, read, repository_root, required_int, required_text
 from check_test_support import write
 from pub::incan_platform.probes import process_table
+from pub::incan_platform.resident_processes import remove_resident_scratch
 from release_support import ReleaseTrace
 from oven_tests import (
     CUSTODY_INTERVAL_MS,
@@ -29,7 +30,6 @@ from oven_tests import (
     planned_outcome,
     log_name,
     parse_options,
-    remove_test_scratch,
     remove_worker_projects,
     run_all,
     run_all_failures,
@@ -328,6 +328,8 @@ def test_invocations_follow_the_declared_order_and_package_ownership() -> Result
     assert oven_b.joinpath("src/test_alpha.incn").is_file()
     assert oven_a.joinpath("tests/fixture.txt").is_file()
     assert oven_a.parent().parent().joinpath("workbench/app/loaf.toml").is_file()
+    copy_workspace = read(oven_a.parent().parent().joinpath("loaf.toml"))?
+    assert copy_workspace == "[workspace]\nmembers = [\"workspaces/oven\", \"loaves/group_b/loaf_a\"]\n", copy_workspace
     assert oven_a.parent().parent().joinpath("loaves").is_symlink()
     for oven in [oven_a, oven_b]:
         contracts_projects = oven.parent().joinpath("contracts/fixtures/project")
@@ -370,7 +372,8 @@ def test_the_step_removes_its_tests_temporary_files_with_what_they_sealed() -> R
         io_result(path.chmod(true))?
     io_result(runtime.chmod(true))?
     io_result(outside.chmod(true))?
-    remove_test_scratch(directory)?
+    # This fixture has no resident and needs no installed stop client.
+    remove_resident_scratch(Path("/bin/false"), directory)?
     assert not directory.exists()
     # The link was removed, never followed: the directory it named keeps its content and stays sealed.
     assert read(outside.joinpath("kept"))? == "outside the step"
@@ -404,6 +407,7 @@ def test_loaf_tests_run_while_the_first_oven_source_builds_the_shared_project_li
     Start the shared Oven library beside one test from each ready Loaf before repeating a root.
 
     Keep the per-root file order and let the first regular Oven source lead when there is no compile-ahead.
+    A repeated root starts only once its first test has finished, so only that one builds the Loaf in place.
     """
     temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
@@ -421,9 +425,24 @@ def test_loaf_tests_run_while_the_first_oven_source_builds_the_shared_project_li
     reservations = [item.reservation for item in pooled]
     assert admitted(reservations, order, [], 4, 0) == [0, 3, 6, 8]
     assert admitted(reservations, order, [], 4, reservations[0]) == [0]
+    # Only the planned Loaf tests name the Loaf they build; Oven sources run in worker projects.
+    assert [item.loaf != "" for item in planned] == [len(item.workers) == 0 for item in planned]
     without_ahead = [item for item in planned if not item.alone]
     assert admission_order(without_ahead) == [0, 2, 5, 7, 8, 3, 4, 6, 9, 1]
     assert admission_order([]) == []
+    loaf = root.joinpath("one-loaf")
+    repeated_logs = root.joinpath("repeated-logs")
+    make_directory(loaf)?
+    make_directory(repeated_logs)?
+    mut repeated: list[Invocation] = []
+    for index in range(3):
+        # The first marks the Loaf built after a while; the others fail unless they start after it.
+        mut script = "test -e built"
+        if index == 0:
+            script = "sleep 0.3; touch built"
+        log = repeated_logs.joinpath(log_name(index, Path(f"/r/test_{index}.incn")))
+        repeated.append(Invocation(arguments=["-c", script], directory=loaf.0, reservation=GIB, log=log, loaf=loaf.0))
+    assert run_all_failures("/bin/sh", repeated, 3, 0)? == []
     remove_worker_projects(planned)?
     return Ok(None)
 
@@ -894,7 +913,11 @@ def live_pids(wanted: list[int]) -> Result[list[int], str]:
 
 
 def fixture(root: Path) -> Result[None, str]:
-    """A checkout with Oven units, Loaf tests, hidden and excluded entries, and the record contract sources."""
+    """
+    A checkout with Oven units, Loaf tests, hidden and excluded entries, the record contract sources, and the root
+    workspace manifest a copy of Oven reads its members from.
+    """
+    write(root, "loaf.toml", "[workspace]\nmembers = [\"workspaces/oven\", \"loaves/group_b/loaf_a\"]\n")?
     write(root, "workspaces/oven/loaf.toml", "[project]\nname = \"oven\"\nversion = \"0.1.0\"\n")?
     write(root, "workspaces/oven/src/test_beta.incn", "")?
     write(root, "workspaces/oven/src/test_alpha.incn", "")?

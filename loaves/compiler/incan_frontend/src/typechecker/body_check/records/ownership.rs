@@ -42,9 +42,11 @@ pub(super) fn project(
         type_fields(&access.underlying, &mut row)?;
     }
     if let Some(source) = &contract.result_source {
-        match source.slot {
-            SourceSlot::Parameter(slot) => row.extend(["parameter".into(), slot.to_string()]),
-            SourceSlot::Receiver => row.push("receiver".into()),
+        match (&source.slot, source.aggregate) {
+            (SourceSlot::Parameter(slot), false) => row.extend(["parameter".into(), slot.to_string()]),
+            (SourceSlot::Parameter(slot), true) => row.extend(["aggregate_parameter".into(), slot.to_string()]),
+            (SourceSlot::Receiver, false) => row.push("receiver".into()),
+            (SourceSlot::Receiver, true) => row.push("aggregate_receiver".into()),
         }
         row.push(source.fields.len().to_string());
         for field in &source.fields {
@@ -85,8 +87,8 @@ pub(super) fn read(positions: &Positions, fields: &[String]) -> Result<CheckedOw
     }
     let result_source = match next(&mut values)? {
         "none" => None,
-        tag @ ("parameter" | "receiver") => {
-            let slot = if tag == "receiver" {
+        tag @ ("parameter" | "receiver" | "aggregate_parameter" | "aggregate_receiver") => {
+            let slot = if matches!(tag, "receiver" | "aggregate_receiver") {
                 SourceSlot::Receiver
             } else {
                 SourceSlot::Parameter(number(next(&mut values)?)?)
@@ -98,7 +100,7 @@ pub(super) fn read(positions: &Positions, fields: &[String]) -> Result<CheckedOw
             Some(ResultDependency {
                 slot,
                 fields,
-                aggregate: false,
+                aggregate: matches!(tag, "aggregate_parameter" | "aggregate_receiver"),
             })
         }
         _ => return Err(NodeBindingError::MissingNode),

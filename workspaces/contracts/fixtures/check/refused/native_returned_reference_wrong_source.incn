@@ -1,0 +1,8 @@
+# behavior: the Rust signature must tie the reference payload to the source named in the declaration (#2947)
+# expect-diagnostic: INCAN-T0124
+
+from rust::std::any import Any
+
+
+def original[E](payload: Borrowed[Any], other: Borrowed[Any]) -> Option[Borrowed[E]] from payload:
+    return other.downcast_ref[E]()

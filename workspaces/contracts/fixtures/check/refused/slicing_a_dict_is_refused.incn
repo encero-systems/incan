@@ -1,0 +1,7 @@
+# behavior: slicing a `dict` is refused at the slice; a check that passes leaves no slice untyped (#3885)
+# expect-diagnostic: INCAN-T0001
+
+def main() -> None:
+    x = {"a": 1}
+    value = x[0:1]
+    println("after")

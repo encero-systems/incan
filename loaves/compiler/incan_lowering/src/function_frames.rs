@@ -5,8 +5,8 @@ use incan_mir_plan_native::{
     TerminatorKind, assign as plan_assign, place as plan_place,
 };
 use incan_semantics_core::body_ir::{
-    Body, BodyIrModule, CallableParam, CallableParamDefault, EntrypointEffect,
-    EnumDeclaration as SourceEnumDeclaration, LocalDecl, NominalDeclaration,
+    Body, BodyIrModule, CallableParam, EntrypointEffect, EnumDeclaration as SourceEnumDeclaration, LocalDecl,
+    NominalDeclaration,
 };
 use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess, IncanType};
 
@@ -22,7 +22,6 @@ use crate::closures::{
 };
 use crate::computed_statics::{enters_module_initialization, initialize_module_statics};
 use crate::decorator_caches::{DecoratorFrame, callable_name_profile, frame_name, validate_binding_policy};
-use crate::defaults::default_type;
 use crate::explicit_arguments::direct_view_access;
 use crate::frame::{Builder, drop_all_owned, external_call, literal, read_place, temporary};
 use crate::frame_instances::entry_result;
@@ -73,7 +72,7 @@ pub fn lower_function(
     intrinsics: &mut Vec<EnumDeclaration>,
     type_arguments: &[IncanType],
     role: DecoratorFrame,
-) -> Result<LoweredFrame, String> {
+) -> Result<LoweredFrame, crate::method_refusals::FrameRefusal> {
     // 1. Validate the source role and declared ABI before creating executable storage.
     let constructors: &ConstructorIndex = &program.constructors;
     let nominals = &module.nominal_declarations;
@@ -99,7 +98,7 @@ pub fn lower_function(
             if let Some(parameter) = body.params.first() {
                 frame += &format!(" on {}", body.locals[parameter.local.index()].ty);
             }
-            return Err(format!("{reason} in {frame} return ABI"));
+            return Err(format!("{reason} in {frame} return ABI").into());
         }
     };
     let declared_type = return_representation(body, declared_carrier)?;
@@ -138,7 +137,7 @@ pub fn lower_function(
             view.access != IncanInputAccess::Owned && (view.carried.is_some() || !view.component.is_empty());
     }
     initialize_body_frame(module, body, &mut builder, &parameters, &declared_type, &span)?;
-    lower_block(module, &mut builder, &body.block)?;
+    lower_frame_block(module, &mut builder, body)?;
     if !builder.closed[builder.current] {
         if return_type != PlanType::Unit {
             return Err("Body IR non-unit body has no retained Return".into());
@@ -181,6 +180,19 @@ pub fn lower_function(
         builder.synthesized.push(entry);
     }
     Ok((function, builder.externals, builder.instances, builder.synthesized))
+}
+
+/// Keep the innermost refusing statement's original offset through the native-frame boundary.
+fn lower_frame_block(
+    module: &BodyIrModule,
+    builder: &mut Builder,
+    body: &Body,
+) -> Result<(), crate::method_refusals::FrameRefusal> {
+    lower_block(module, builder, &body.block).map_err(|reason| {
+        let authored = builder.refusal_span.unwrap_or(body.span);
+        let site = builder_location(builder, &authored);
+        crate::method_refusals::FrameRefusal::at(reason, authored, site)
+    })
 }
 
 /// A program entry returns unit, an integer exit status or a supported entry result, and an entry with a result or an
@@ -281,10 +293,13 @@ fn body_builder(
         source: source.to_string(),
         file: file.to_string(),
         line_starts: line_starts(source),
+        refusal_span: None,
         module_identity,
         callable_identity: body.canonical.clone(),
         loops: Vec::new(),
         loop_owners: Vec::new(),
+        text_positions: Vec::new(),
+        in_unsafe_region: false,
         externals: Vec::new(),
         owned: Vec::new(),
         cleanup_chains: Vec::new(),
@@ -565,7 +580,7 @@ fn frame_locals(
 fn iterator_storage(ty: PlanType) -> Result<PlanType, String> {
     let mut ty = ty;
     if let PlanType::FrozenCollection(..) = ty {
-        ty = frozen_list_snapshot_type(&ty, false)?;
+        ty = frozen_list_snapshot_type(&ty)?;
     }
     if let Some((left, right)) = zip_shape(&ty) {
         ty = PlanType::ZipIteratorMutRef(left, right);
@@ -643,11 +658,6 @@ pub fn frame_parameters(
         let ty = frame_parameter_type(constructors, nominals, enums, body, parameter, intrinsics, file)?;
         if parameter.local.index() != parameters.len() {
             return Err("Body IR parameter order disagrees with scalar frame".into());
-        }
-        if !matches!(parameter.default, CallableParamDefault::Required) {
-            let local = &body.locals[parameter.local.index()];
-            let declared = body_frame_type(constructors, nominals, enums, body, local, intrinsics, file)?;
-            default_type(&parameter_representation(body, parameter.local.index(), declared)?)?;
         }
         let name = if parameter.name == "self" {
             "__incan_self".to_string()

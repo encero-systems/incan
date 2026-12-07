@@ -1,0 +1,38 @@
+# behavior: list.append moves a match payload bound from a call result and a local a call result initializes when the body does not use them again, so a trait default appends its own parameter type without Clone (#3894)
+# expect-stdout:
+#   [2, 1, 0]
+#   [Some(4)]
+
+
+trait Source[T]:
+    def __next__(mut self) -> Option[T]: ...
+
+    def drain(mut self) -> list[T]:
+        mut items: list[T] = []
+        while true:
+            match self.__next__():
+                Some(item) => items.append(item)
+                None => return items
+
+    def first(mut self) -> list[Option[T]]:
+        mut polls: list[Option[T]] = []
+        polled = self.__next__()
+        polls.append(polled)
+        return polls
+
+
+model Countdown with Source[int]:
+    left: int
+
+    def __next__(mut self) -> Option[int]:
+        if self.left == 0:
+            return None
+        self.left = self.left - 1
+        return Some(self.left)
+
+
+def main() -> None:
+    mut counter = Countdown(left=3)
+    println(counter.drain())
+    mut other = Countdown(left=5)
+    println(other.first())

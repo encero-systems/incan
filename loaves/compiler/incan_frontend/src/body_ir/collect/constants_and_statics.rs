@@ -1,8 +1,13 @@
 //! Published storage types, receiver methods, constants, type aliases, statics and static initializers.
 
+use incan_lang::lang::types::numerics::{NumericFamily, NumericTypeId, info_for};
+
+use crate::numeric_conversions::{nearest_f32, nearest_f64};
+
+use super::baked_constants::evaluated_float;
 use super::{
     BodyIrLoweringFacts, CanonicalSymbolId, CollectionTypeId, ContextModules, HashMap, IncanPrimitiveType, IncanType,
-    LocalReceiverMethod, ResolvedType, TypeCheckInfo, ast, bir, lower_constant_initializer_body,
+    LocalReceiverMethod, ResolvedType, TypeCheckInfo, ast, baked_constants, bir, lower_constant_initializer_body,
     lower_static_initializer_body, parameter_types, primitives, registry_descriptions, registry_effects,
     semantic_type_from_resolved,
 };
@@ -86,25 +91,67 @@ pub(in crate::body_ir) fn collect_constants(
                 .get(&declaration.span)?
                 .clone();
             let value = match type_info.const_value(&item.name) {
-                Some(crate::typechecker::ConstValue::Int(value)) => bir::Constant::Int(*value),
-                Some(crate::typechecker::ConstValue::Float(value)) => bir::Constant::Float(value.to_string()),
+                Some(crate::typechecker::ConstValue::Int(value)) => {
+                    evaluated_integer(*value, type_info.expr_type(item.value.span))?
+                }
+                Some(crate::typechecker::ConstValue::Float(value)) => {
+                    evaluated_float(*value, type_info.expr_type(item.value.span))
+                }
                 Some(crate::typechecker::ConstValue::Bool(value)) => bir::Constant::Bool(*value),
                 Some(crate::typechecker::ConstValue::FrozenStr(value)) => bir::Constant::Str(value.clone()),
+                Some(crate::typechecker::ConstValue::FrozenBytes(value)) => bir::Constant::Bytes(value.clone()),
                 None if type_info.expr_type(item.value.span) == Some(&ResolvedType::Int) => {
                     bir::Constant::Int(literal_integer_constant(&item.value.node)?)
                 }
                 _ => checked_newtype_constant(&item.value, type_info, nominals)
                     .or_else(|| rust_item_constant(&item.value, type_info))
                     .or_else(|| {
-                        frozen_literal_constant(
-                            &item.value.node,
-                            &semantic_type_from_resolved(type_info.expr_type(item.value.span)?),
-                        )
+                        let ty = semantic_type_from_resolved(type_info.expr_type(item.value.span)?);
+                        let value = type_info.consts.baked_values.get(&item.name)?;
+                        if !matches!(value.as_ref(), crate::typechecker::BakedConst::Sequence(_)) {
+                            return None;
+                        }
+                        baked_constants::retained(value, &ty, type_info, nominals)
                     })?,
             };
             Some(bir::ConstantDeclaration { canonical, value })
         })
         .collect()
+}
+
+/// Preserve the checked carrier of an evaluated integer. Const evaluation stores its magnitude independently of width.
+fn evaluated_integer(value: i64, ty: Option<&ResolvedType>) -> Option<bir::Constant> {
+    let magnitude = u128::from(value.unsigned_abs());
+    let Some(ResolvedType::Numeric(kind)) = ty else {
+        return Some(if ty == Some(&ResolvedType::Float) {
+            let rounded = nearest_f64(magnitude);
+            evaluated_float(if value < 0 { -rounded } else { rounded }, ty)
+        } else {
+            bir::Constant::Int(value)
+        });
+    };
+    match info_for(*kind).family {
+        NumericFamily::SignedInteger => Some(bir::Constant::TypedNumeric(bir::TypedNumericConstant::Signed {
+            kind: *kind,
+            value: i128::from(value),
+        })),
+        NumericFamily::UnsignedInteger => Some(bir::Constant::TypedNumeric(bir::TypedNumericConstant::Unsigned {
+            kind: *kind,
+            value: u128::try_from(value).ok()?,
+        })),
+        NumericFamily::BinaryFloat if *kind == NumericTypeId::F32 => {
+            let rounded = nearest_f32(magnitude);
+            let number = if value < 0 { -rounded } else { rounded };
+            Some(bir::Constant::TypedNumeric(bir::TypedNumericConstant::F32 {
+                bits: number.to_bits(),
+            }))
+        }
+        NumericFamily::BinaryFloat => {
+            let rounded = nearest_f64(magnitude);
+            Some(evaluated_float(if value < 0 { -rounded } else { rounded }, ty))
+        }
+        NumericFamily::Bool => None,
+    }
 }
 
 /// Retain a const whose whole initializer reads one Rust constant as that Rust item.
@@ -145,7 +192,7 @@ pub(super) fn checked_newtype_constant(
     if owners.next().is_some() {
         return None;
     }
-    let ingress = type_info.declarations.newtype_construction.get(&owner.name)?;
+    let ingress = type_info.declarations.newtype_construction.get(&owner.canonical)?;
     if ingress.checked_constructor.is_some() || !ingress.constraints.is_empty() {
         return None;
     }
@@ -279,6 +326,7 @@ pub(in crate::body_ir) fn collect_type_aliases(
 /// Retain every static of this module: a primitive or primitive-collection literal, whose initialization has no
 /// user-visible effects, keeps its literal initializer; any other checked initializer is lowered as a computed body
 /// evaluated where legacy initializes the static (see [`bir::StaticInitializer::Computed`]).
+/// A function-valued static retains its declared signature, which also types every read of the storage.
 pub(in crate::body_ir) fn collect_statics(
     program: &ast::Program,
     lowering_facts: &BodyIrLoweringFacts<'_, '_>,
@@ -293,7 +341,16 @@ pub(in crate::body_ir) fn collect_statics(
             };
             let ty = registry_descriptions::initialization_type(storage, type_info)
                 .or_else(|| registry_effects::entry_type(storage, declaration.span, type_info))
-                .or_else(|| type_info.expr_type(storage.value.span).map(semantic_type_from_resolved))?;
+                .or_else(|| {
+                    let checked = type_info.expr_type(storage.value.span)?;
+                    let declared = type_info.value_destination_type(storage.value.span).unwrap_or(checked);
+                    Some(parameter_types::checked_context_type(
+                        declared,
+                        type_info,
+                        &[],
+                        lowering_facts.runtime_type_conflicts,
+                    ))
+                })?;
             let canonical = type_info
                 .declarations
                 .declaration_identities
@@ -320,6 +377,7 @@ pub(in crate::body_ir) fn collect_computed_constants(
     program: &ast::Program,
     lowering_facts: &BodyIrLoweringFacts<'_, '_>,
     retained: &[bir::ConstantDeclaration],
+    nominals: &[bir::NominalDeclaration],
 ) -> Vec<bir::StaticDeclaration> {
     let type_info = lowering_facts.type_info;
     program
@@ -338,7 +396,16 @@ pub(in crate::body_ir) fn collect_computed_constants(
                 return None;
             }
             let ty = semantic_type_from_resolved(type_info.expr_type(item.value.span)?);
-            let body = lower_constant_initializer_body(item, declaration.span, &canonical, &ty, lowering_facts);
+            let baked = type_info.consts.baked_values.get(&item.name).and_then(|value| {
+                if matches!(value.as_ref(), crate::typechecker::BakedConst::Model(..))
+                    && type_info.consts.const_kinds.get(&item.name) == Some(&crate::typechecker::ConstKind::Frozen)
+                {
+                    baked_constants::retained(value, &ty, type_info, nominals)
+                } else {
+                    None
+                }
+            });
+            let body = lower_constant_initializer_body(item, declaration.span, &canonical, &ty, baked, lowering_facts);
             Some(bir::StaticDeclaration {
                 canonical,
                 ty,

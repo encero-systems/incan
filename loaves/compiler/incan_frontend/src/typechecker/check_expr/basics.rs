@@ -86,7 +86,12 @@ impl TypeChecker {
         // at definition or back-filled when the proof lands — see `SymbolTable::backfill_import_identity`), so no
         // name-keyed fallback exists here that a shadowing definition could make stale.
         if let Some(identity) = self.symbols.identity_of(sym_id).cloned() {
-            self.type_info.record_resolved_identity(span, identity);
+            if let Some(SymbolKind::Variant(info)) = self.symbols.get(sym_id).map(|symbol| &symbol.kind) {
+                let owner = info.enum_name.clone();
+                self.record_nominal_member_identity(&owner, span, identity);
+            } else {
+                self.type_info.record_resolved_identity(span, identity);
+            }
         }
         let Ok(source_target) = self.identifier_value_surface(name, sym_id, span) else {
             return ResolvedType::Unknown;
@@ -106,10 +111,6 @@ impl TypeChecker {
             self.errors.push(errors::unknown_symbol(name, span));
             return Err(());
         };
-        if self.checking_callable_default && matches!(&sym.kind, SymbolKind::Field(_) | SymbolKind::Property(_)) {
-            self.errors.push(errors::unknown_symbol(name, span));
-            return Err(());
-        }
         if let Some(span_carrier) = self.c_abi_span_bindings.get(name).copied() {
             if let Some(consumed_at) = self
                 .consumed_c_abi_span_bindings
@@ -194,6 +195,14 @@ impl TypeChecker {
             return ResolvedType::Unknown;
         };
         if let Some((kind, ty)) = self.module_identifier_facts(name) {
+            // A name that denotes a namespace has no type: its one fact is the namespace, read where a member is
+            // resolved through it. It cannot be bound, passed, returned or stored.
+            if !self.is_namespace_position_span(span) {
+                self.errors.push(errors::module_used_as_value(name, span));
+                self.type_info.expressions.ident_kinds.insert(span, kind);
+                return ResolvedType::Unknown;
+            }
+            self.type_info.expressions.namespace_name_spans.insert(span);
             return self.finish_identifier_read(span, kind, ty, source_target);
         }
         let (kind, ty) = match &sym.kind {

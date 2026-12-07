@@ -6,6 +6,9 @@ use super::{
     Spanned, SymbolKind, SymbolOrigin, TraitId, Type, TypeBoundInfo, TypeChecker, TypeInfo, core_traits, errors,
     is_frozen_bytes, is_frozen_str,
 };
+use crate::ast::BinaryOp;
+use crate::typechecker::check_decl::TraitMethodEntry;
+use crate::typechecker::check_expr::ops::binary_operator_dunder;
 
 impl TypeChecker {
     /// Resolve a method on a type's own methods or trait-adopted methods.
@@ -28,42 +31,13 @@ impl TypeChecker {
         expected_return_ty: Option<&ResolvedType>,
     ) -> Option<ResolvedType> {
         if let Some(overloads) = method_overloads.and_then(|overloads| overloads.get(method)) {
-            let trait_entries = trait_adoptions
-                .map(|trait_adoptions| {
-                    trait_adoptions
-                        .iter()
-                        .filter_map(|adoption| {
-                            self.trait_method_entry_resolved_for_adoption(adoption, method, call_site_span)
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            let candidates = overloads
-                .iter()
-                .filter(|info| receiver_surface.accepts_method(info))
-                .cloned()
-                .map(|info| {
-                    let dispatch = trait_entries
-                        .iter()
-                        .find(|entry| {
-                            info.trait_target
-                                .as_ref()
-                                .is_none_or(|target| target.name == entry.origin_trait)
-                                && self.method_sigs_compatible(&info, &entry.info)
-                                && self.method_sigs_compatible(&entry.info, &info)
-                        })
-                        .map(|entry| {
-                            self.resolved_trait_dispatch(
-                                &entry.origin_trait,
-                                entry.origin_type_args.clone(),
-                                entry.origin_module_path.as_deref(),
-                                entry.implementation_type_params.clone(),
-                                entry.info.receiver == Some(Receiver::Mutable),
-                            )
-                        });
-                    MethodCandidate { info, dispatch }
-                })
-                .collect::<Vec<_>>();
+            let candidates = self.overload_candidates(
+                overloads,
+                trait_adoptions.unwrap_or_default(),
+                method,
+                receiver_surface,
+                call_site_span,
+            );
             if !candidates.is_empty() {
                 return self.resolve_method_overload(
                     method,
@@ -89,6 +63,7 @@ impl TypeChecker {
                 arg_types,
                 call_site_span,
                 receiver_ty,
+                None,
                 expected_return_ty,
             ));
         }
@@ -120,7 +95,7 @@ impl TypeChecker {
         call_site_span: Span,
     ) -> Vec<MethodCandidate> {
         let mut candidates = Vec::new();
-        for adoption in trait_adoptions {
+        for (position, adoption) in trait_adoptions.iter().enumerate() {
             if let Some(entry) = self.trait_method_entry_resolved_for_adoption(adoption, method, call_site_span) {
                 if !receiver_surface.accepts_method(&entry.info) {
                     continue;
@@ -143,8 +118,66 @@ impl TypeChecker {
                 candidates.push(MethodCandidate {
                     info: entry.info,
                     dispatch: Some(dispatch),
+                    adoption: Some(position),
                 });
             }
+        }
+        candidates
+    }
+
+    /// The type's own methods named `method`, in declaration order, each with the trait method it implements. By RFC
+    /// 025's pairing, an overload implements the first trait method it fills that no earlier overload took, so two
+    /// overloads of one signature come from two instantiations; one that finds none untaken shares the first it fills.
+    fn overload_candidates(
+        &mut self,
+        overloads: &[MethodInfo],
+        trait_adoptions: &[TypeBoundInfo],
+        method: &str,
+        receiver_surface: MemberBindingSurface,
+        call_site_span: Span,
+    ) -> Vec<MethodCandidate> {
+        let mut entries = Vec::new();
+        for (position, adoption) in trait_adoptions.iter().enumerate() {
+            if let Some(entry) = self.trait_method_entry_resolved_for_adoption(adoption, method, call_site_span) {
+                entries.push((position, entry));
+            }
+        }
+        let mut taken = vec![false; entries.len()];
+        let mut candidates = Vec::new();
+        for info in overloads.iter().filter(|info| receiver_surface.accepts_method(info)) {
+            let fills = |index: &usize| {
+                let entry = &entries[*index].1;
+                info.trait_target
+                    .as_ref()
+                    .is_none_or(|target| target.name == entry.origin_trait)
+                    && self.method_sigs_compatible(info, &entry.info)
+                    && self.method_sigs_compatible(&entry.info, info)
+            };
+            let paired = (0..entries.len())
+                .find(|index| !taken[*index] && fills(index))
+                .or_else(|| (0..entries.len()).find(fills));
+            let Some(index) = paired else {
+                candidates.push(MethodCandidate {
+                    info: info.clone(),
+                    dispatch: None,
+                    adoption: None,
+                });
+                continue;
+            };
+            taken[index] = true;
+            let (position, entry) = &entries[index];
+            let dispatch = self.resolved_trait_dispatch(
+                &entry.origin_trait,
+                entry.origin_type_args.clone(),
+                entry.origin_module_path.as_deref(),
+                entry.implementation_type_params.clone(),
+                entry.info.receiver == Some(Receiver::Mutable),
+            );
+            candidates.push(MethodCandidate {
+                info: info.clone(),
+                dispatch: Some(dispatch),
+                adoption: Some(*position),
+            });
         }
         candidates
     }
@@ -233,12 +266,13 @@ impl TypeChecker {
                 arg_types,
                 call_site_span,
                 receiver_ty,
+                None,
                 expected_return_ty,
             ));
         }
 
-        self.errors
-            .push(errors::ambiguous_trait_method_call(method, call_site_span));
+        let error = self.ambiguous_method_call(method, &best, receiver_ty, call_site_span);
+        self.errors.push(error);
         Some(ResolvedType::Unknown)
     }
 
@@ -400,12 +434,7 @@ impl TypeChecker {
                     &resolved_call,
                 )?;
                 if nt.is_rusttype {
-                    self.retain_declared_rusttype_receiver_call(
-                        call.receiver_ty,
-                        &nt.underlying,
-                        resolved_method,
-                        call.span,
-                    );
+                    self.retain_declared_rusttype_call(call.span);
                     self.maybe_record_rusttype_return_coercion(&nt, resolved_method, &ret, call.span);
                 }
                 Some(ret)
@@ -483,6 +512,7 @@ impl TypeChecker {
             &[],
             call.span,
             call.receiver_ty,
+            None,
             call.expected_return_ty,
         ))
     }
@@ -526,6 +556,7 @@ impl TypeChecker {
             &[],
             call.span,
             call.receiver_ty,
+            None,
             call.expected_return_ty,
         ))
     }
@@ -677,8 +708,8 @@ impl TypeChecker {
 
     #[allow(clippy::too_many_arguments)]
     /// Resolve a method call on a generic placeholder using the active `T with Trait[...]` bound stack.
-    /// A shared reference exposes the referent's shared methods and substitutes that referent for Self; it never
-    /// authorizes a mutable receiver through the reference.
+    /// A borrow of the placeholder, shared or mutable and however many borrows deep, exposes the referent's methods and
+    /// substitutes that referent for Self; a shared borrow on the way never authorizes a mutable receiver (#3892).
     pub(in crate::typechecker) fn resolve_generic_placeholder_method(
         &mut self,
         placeholder_name: &str,
@@ -689,6 +720,7 @@ impl TypeChecker {
         call_site_span: Span,
         receiver_ty: &ResolvedType,
         expected_return_ty: Option<&ResolvedType>,
+        operator_syntax: bool,
     ) -> Option<ResolvedType> {
         let active_bounds = self
             .innermost_type_param_bounds(placeholder_name)
@@ -705,11 +737,50 @@ impl TypeChecker {
                 .push(errors::hash_method_through_hash_bound(placeholder_name, call_site_span));
             return Some(ResolvedType::Unknown);
         }
+        let mut receiver = receiver_ty;
+        let mut shared = false;
+        while let ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) = receiver {
+            shared |= matches!(receiver, ResolvedType::Ref(_));
+            receiver = inner.as_ref();
+        }
+        let project_partial_equality = operator_syntax
+            && [BinaryOp::Eq, BinaryOp::NotEq]
+                .into_iter()
+                .any(|op| binary_operator_dunder(op) == Some(method))
+            && !active_bounds.iter().any(|bound| {
+                self.bound_is_builtin_trait(bound, TraitId::Eq) || self.bound_is_builtin_trait(bound, TraitId::Ord)
+            });
+        let mut projected = false;
         let mut candidates = Vec::new();
-        for bound in &active_bounds {
-            if let Some(entry) = self.trait_method_entry_resolved_for_adoption(bound, method, call_site_span) {
-                if matches!(receiver_ty, ResolvedType::Ref(_)) && entry.info.receiver == Some(Receiver::Mutable) {
+        for (position, bound) in active_bounds.iter().enumerate() {
+            // PartialEq has no source method inventory. Equality syntax uses the shared comparison slot while
+            // explicit method calls still see only the members their written bounds declare.
+            let entry = if project_partial_equality && self.bound_is_builtin_trait(bound, TraitId::PartialEq) {
+                if projected {
                     continue;
+                }
+                projected = true;
+                let eq = core_traits::as_str(TraitId::Eq);
+                self.standard_trait_method(eq, method).map(|info| TraitMethodEntry {
+                    method_name: method.to_string(),
+                    origin_trait: eq.to_string(),
+                    origin_type_args: Vec::new(),
+                    origin_module_path: incan_lang::lang::stdlib::trait_method_module_segments(eq),
+                    implementation_type_params: Vec::new(),
+                    info,
+                })
+            } else {
+                self.trait_method_entry_resolved_for_adoption(bound, method, call_site_span)
+            };
+            if let Some(mut entry) = entry {
+                if shared && entry.info.receiver == Some(Receiver::Mutable) {
+                    continue;
+                }
+                if bound.type_args.iter().any(|ty| self.function_input_mode(ty).is_some())
+                    && self.callable_trait_for_bound(bound).is_some()
+                    && let std::borrow::Cow::Owned(values) = self.function_value_parameters(&entry.info.params)
+                {
+                    entry.info.params = values;
                 }
                 let dispatch = self.resolved_trait_dispatch(
                     &entry.origin_trait,
@@ -721,16 +792,13 @@ impl TypeChecker {
                 candidates.push(MethodCandidate {
                     info: entry.info,
                     dispatch: Some(dispatch),
+                    adoption: Some(position),
                 });
             }
         }
         if candidates.is_empty() {
             return None;
         }
-        let receiver = match receiver_ty {
-            ResolvedType::Ref(inner) => inner.as_ref(),
-            _ => receiver_ty,
-        };
         self.resolve_method_overload(
             method,
             &candidates,

@@ -1,6 +1,9 @@
 """
 Fetch Git sources with the system `git`, and keep each fetched commit's tree in the bakery under its repository and
 commit, with the digest it was extracted with, so a locked build reads only what it pinned and fetches nothing it has.
+
+A local admission owns a tree and its record, placed together under the identity of its original directory and
+canonical source archive. The record pins both the selected bytes and the base directory of relative path edges.
 """
 
 from rust::std::process import Command, Stdio
@@ -9,13 +12,13 @@ from std.fs import Path
 from std.hash import sha256
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
-from files import json_text, make_directory, read_json
+from files import json_text, make_directory, read_json, write
 from git_sources import GitRequest, GitRevisionKind, revision_key
 from home_paths import bakery
 from json_fields import required_text
 from observation import trace
 from publication import publish
-from source_archive_codec import TarEntry, read_archive, write_archive
+from source_archive_codec import TarEntry, archive_digest, read_archive
 from unix_source_mode import set_unix_source_mode
 from pub::incan_platform.error_text import io_result
 
@@ -23,6 +26,12 @@ from pub::incan_platform.error_text import io_result
 const MIRRORS: str = "mirrors"
 const TREES: str = "trees"
 const STAGES: str = "stages"
+# Local Loaves admitted by copy, one generation per original directory and archive digest.
+const LOCAL: str = "local"
+const LOCAL_SOURCE: str = "source"
+const LOCAL_RECORD: str = "record.json"
+# Which digest each admitted local Loaf's directory is admitted at, for consumers no lock pins.
+const CURRENT: str = "current"
 # Where a path below `trees` names its repository key and its commit; the rest is its place in the tree.
 const REPOSITORY_PART: int = 0
 const COMMIT_PART: int = 1
@@ -117,6 +126,32 @@ pub class GitStore:
         _ = self.fetched(pin)?
         return Ok(target)
 
+    pub def pinned_root(self, directory: str) -> Option[tuple[str, str]]:
+        """
+        The extracted tree or admitted copy that `directory` lies in, with the record that names its digest; `None` for
+        a directory in neither. The record, not the path, is what pins the root's contents.
+        """
+        trees = self.root.joinpath(TREES).0 + "/"
+        if directory.startswith(trees):
+            parts = directory[len(trees):].split("/")
+            if len(parts) >= 2:
+                record = self.root.joinpath(TREES).joinpath(parts[0]).joinpath(parts[1] + ".json")
+                return Some((trees + parts[0] + "/" + parts[1], record.0))
+        if let Some(copy) = self.local_source_root(directory):
+            return Some((copy.0, local_record(copy).0))
+        return None
+
+    pub def held(self, repository: str, commit: str, digest: str) -> Result[Option[Path], str]:
+        """
+        The extracted tree of `commit` of `repository` when the store already holds it, extracted with `digest` when one
+        is given; nothing is fetched, so a tree the store lacks answers nothing here.
+        """
+        target = self.tree_path(repository, commit)
+        if let Some(found) = self.recorded(repository, commit)?:
+            if (digest == "" or found.digest == digest) and target.is_dir():
+                return Ok(Some(target))
+        return Ok(None)
+
     pub def origin(self, path: str) -> Result[Option[GitOrigin], str]:
         """The repository, commit and place of a directory inside an extracted tree; `None` for any other directory."""
         prefix = self.root.joinpath(TREES).0 + "/"
@@ -149,7 +184,7 @@ pub class GitStore:
         reading = f"cannot read {pin.commit} of {pin.repository}"
         archive = git(["--git-dir", mirror.0, "archive", "--format=tar", pin.commit], reading)?
         entries = read_archive(archive).map_err((reason) => f"{pin.repository} at {pin.commit}: {reason}")?
-        digest = "sha256:" + hexlify(sha256.digest(write_archive(entries)?))
+        digest = archive_digest(entries)?
         # 3. The repository answered a commit whose tree is not the one the lock pinned.
         if pin.digest != "" and digest != pin.digest:
             return Err(digest_refusal(pin, digest))
@@ -168,26 +203,170 @@ pub class GitStore:
         trace(f"git extracted {pin.repository} at {pin.commit} ({digest})")
         return Ok(digest)
 
+    pub def admitted(self, directory: str, digest: str) -> Result[Option[Path], str]:
+        """Return the copy for this origin and digest when its immutable admission is present."""
+        copy = self.local_generation(directory, digest).joinpath(LOCAL_SOURCE)
+        if let Some(found) = self.record_at(local_record(copy))?:
+            if found.digest != digest or found.repository != directory:
+                return Err(f"local admission at {copy.parent().0} does not name {directory} at {digest}")
+            if copy.is_dir():
+                return Ok(Some(copy))
+        return Ok(None)
+
+    pub def copy_origin(self, path: str) -> Result[Option[str], str]:
+        """Where the local Loaf whose admitted copy is at `path` was admitted from; `None` for any other path."""
+        if let Some(copy) = self.local_source_root(path):
+            if copy.0 == path:
+                if let Some(found) = self.record_at(local_record(copy))?:
+                    return Ok(Some(found.repository))
+        return Ok(None)
+
+    pub def copy_member(self, path: str) -> Result[Option[tuple[str, str]], str]:
+        """
+        Where a path inside an admitted copy belongs: its place relative to the Loaf, with `.` and `..` resolved by
+        name, and the directory the Loaf was admitted from; `None` for a path in no admitted copy.
+        """
+        copy = match self.local_source_root(path):
+            Some(found) => found
+            None => return Ok(None)
+
+        if path == copy.0:
+            return Ok(None)
+        match self.record_at(local_record(copy))?:
+            None => return Ok(None)
+            Some(found) =>
+                mut kept: list[str] = []
+                for part in path[len(copy.0) + 1:].split("/"):
+                    if part == "..":
+                        if len(kept) > 0:
+                            kept = kept[0:len(kept) - 1]
+                    elif part != "" and part != ".":
+                        kept.append(part)
+                return Ok(Some(("/".join(kept), found.repository)))
+
+    @staticmethod
+    pub def authored_path(path: str) -> Result[str, str]:
+        """
+        The file a user opens and edits for `path`, as the graph, diagnostics and editors name it: a path inside an
+        admitted copy names the same place in the directory the copy was admitted from, and any other path is kept.
+        Content is still read from the copy only.
+        """
+        if f"/{LOCAL}/" not in path:
+            return Ok(path)
+        match GitStore.existing()?:
+            Some(store) => return store.authored(path)
+            None => return Ok(path)
+
+    @staticmethod
+    pub def authored_spelling(text: str) -> Result[str, str]:
+        """`text`, such as compiler diagnostics, with each admitted copy it names spelled as its original directory."""
+        if f"/{LOCAL}/" not in text:
+            return Ok(text)
+        match GitStore.existing()?:
+            Some(store) => return store.authored_text(text)
+            None => return Ok(text)
+
+    pub def authored(self, path: str) -> Result[str, str]:
+        """`path` as a user names it: inside an admitted copy, the same place in the directory it was admitted from."""
+        if let Some(origin) = self.copy_origin(path)?:
+            return Ok(origin)
+        match self.copy_member(path)?:
+            Some(found) =>
+                relative, origin = found
+                return Ok(Path(origin).joinpath(relative).0)
+            None => return Ok(path)
+
+    pub def authored_text(self, text: str) -> Result[str, str]:
+        """`text` with every admitted copy it names spelled as the directory that copy was admitted from."""
+        prefix = self.root.joinpath(LOCAL).0 + "/"
+        mut written = str(text)
+        parts = text.split(prefix)
+        mut seen: list[str] = []
+        for part in parts[1:]:
+            name = part.split("/")[0]
+            if name == "" or name in seen:
+                continue
+            seen.append(name)
+            copy = Path(prefix).joinpath(name).joinpath(LOCAL_SOURCE).0
+            if let Some(origin) = self.copy_origin(copy)?:
+                written = written.replace(copy + "/", origin + "/")
+        return Ok(written)
+
+    pub def admit(self, origin: Path, name: str, entries: list[TarEntry]) -> Result[str, str]:
+        """
+        Admit the local Loaf `name`'s selected files by copy and return their digest.
+
+        The files and their record become visible together. The original directory is part of the admission identity
+        because it supplies the base of relative dependency paths, even when two directories have the same archive
+        digest. A later admission moves only the origin's current pointer. Requests pinned to a generation keep it.
+        """
+        digest = archive_digest(entries)?
+        self.place_local(origin.0, digest, entries)?
+        current = JsonValue.object(
+            {
+                "directory": JsonValue.string(origin.0),
+                "name": JsonValue.string(name),
+                "digest": JsonValue.string(digest),
+            },
+        )
+        make_directory(self.root.joinpath(LOCAL).joinpath(CURRENT))?
+        publish(self.current_record(origin.0), json_text(current)?)?
+        trace(f"local Loaf admitted from {origin.0} ({digest})")
+        return Ok(digest)
+
+    pub def current(self, directory: str) -> Result[Option[str], str]:
+        """The digest this Bakery admits the local Loaf at `directory` at, for a consumer whose lock pins none."""
+        match self.remembered(directory)?:
+            Some(found) => return Ok(Some(found[1]))
+            None => return Ok(None)
+
+    pub def remembered(self, directory: str) -> Result[Option[tuple[str, str]], str]:
+        """The name and digest this Bakery admits the local Loaf at `directory` at, when it admitted one there."""
+        record = self.current_record(directory)
+        if not record.is_file():
+            return Ok(None)
+        value = read_json(record)?
+        if required_text(value, "directory")? != directory:
+            return Ok(None)
+        return Ok(Some((required_text(value, "name")?, required_text(value, "digest")?)))
+
     def place(self, target: Path, entries: list[TarEntry]) -> Result[None, str]:
         """Write a tree's files into a private stage, then move the whole stage to `target` in one rename."""
+        stage = self.tree_stage()?
+        tree = stage.path().joinpath("tree")
+        write_tree(tree, entries)?
+        return place_directory(tree, target)
+
+    def place_local(self, directory: str, digest: str, entries: list[TarEntry]) -> Result[None, str]:
+        """Publish the complete admission once. Rebuild a missing source tree without replacing its record."""
+        if self.admitted(directory, digest)? is not None:
+            return Ok(None)
+        generation = self.local_generation(directory, digest)
+        if local_record(generation.joinpath(LOCAL_SOURCE)).is_file():
+            return self.place(generation.joinpath(LOCAL_SOURCE), entries)
+        stage = self.tree_stage()?
+        staged = stage.path().joinpath("admission")
+        source = staged.joinpath(LOCAL_SOURCE)
+        record = JsonValue.object(
+            {
+                "repository": JsonValue.string(directory),
+                "commit": JsonValue.string(""),
+                "digest": JsonValue.string(digest),
+                "files": JsonValue.array([JsonValue.string(entry.path) for entry in entries]),
+            },
+        )
+        write_tree(source, entries)?
+        write(local_record(source), json_text(record)?)?
+        place_directory(staged, generation)?
+        if self.admitted(directory, digest)? is None:
+            return Err(f"local admission at {generation.0} is incomplete")
+        return Ok(None)
+
+    def tree_stage(self) -> Result[TemporaryDirectory, str]:
+        """Provide a private tree stage on the filesystem of the installed copy."""
         stages = self.root.joinpath(STAGES)
         make_directory(stages)?
-        stage = io_result(TemporaryDirectory.try_new_with(".tree", "", Some(stages)))?
-        tree = stage.path().joinpath("tree")
-        make_directory(tree)?
-        for entry in entries:
-            file = tree.joinpath(entry.path)
-            make_directory(file.parent())?
-            io_result(file.write_bytes(entry.data))?
-            set_unix_source_mode(file, entry.executable)?
-        make_directory(target.parent())?
-        match tree.rename(target):
-            Ok(_) => return Ok(None)
-            Err(error) =>
-                # Another process placed the same commit's tree first; both hold the same files.
-                if target.is_dir():
-                    return Ok(None)
-                return Err(f"cannot place {target.0}: {error.message()}")
+        return io_result(TemporaryDirectory.try_new_with(".tree", "", Some(stages)))
 
     def mirror(self, repository: str) -> Result[Path, str]:
         """The repository's bare mirror, made on first use with automatic garbage collection off."""
@@ -226,6 +405,54 @@ pub class GitStore:
     def record_path(self, repository: str, commit: str) -> Path:
         """Where the record of an extracted tree lives, beside the tree."""
         return self.root.joinpath(TREES).joinpath(repository_key(repository)).joinpath(f"{commit}.json")
+
+    def local_generation(self, directory: str, digest: str) -> Path:
+        """Locate the immutable generation named by the archive digest and its original directory."""
+        key = hexlify(sha256.digest(f"{digest}\n{directory}".encode()))
+        return self.root.joinpath(LOCAL).joinpath(key)
+
+    def local_source_root(self, path: str) -> Option[Path]:
+        """Recognize the copied source tree containing an admitted path by its place in the store."""
+        base = self.root.joinpath(LOCAL)
+        prefix = base.0 + "/"
+        if not path.startswith(prefix):
+            return None
+        parts = path[len(prefix):].split("/")
+        if len(parts) < 2 or parts[1] != LOCAL_SOURCE:
+            return None
+        return Some(base.joinpath(parts[0]).joinpath(LOCAL_SOURCE))
+
+    def current_record(self, directory: str) -> Path:
+        """Where the digest a local Loaf's directory is admitted at is recorded, keyed by that directory."""
+        key = hexlify(sha256.digest(directory.encode()))
+        return self.root.joinpath(LOCAL).joinpath(CURRENT).joinpath(key + ".json")
+
+
+def local_record(copy: Path) -> Path:
+    """Locate the immutable record beside the copy's source tree within its generation."""
+    return copy.parent().joinpath(LOCAL_RECORD)
+
+
+def write_tree(tree: Path, entries: list[TarEntry]) -> Result[None, str]:
+    """Materialize the archive's selected files and modes in a private stage."""
+    make_directory(tree)?
+    for entry in entries:
+        file = tree.joinpath(entry.path)
+        make_directory(file.parent())?
+        io_result(file.write_bytes(entry.data))?
+        set_unix_source_mode(file, entry.executable)?
+    return Ok(None)
+
+
+def place_directory(staged: Path, target: Path) -> Result[None, str]:
+    """Publish a complete immutable directory, also accepting a concurrent publisher of the same identity."""
+    make_directory(target.parent())?
+    match staged.rename(target):
+        Ok(_) => return Ok(None)
+        Err(error) =>
+            if target.is_dir():
+                return Ok(None)
+            return Err(f"cannot place {target.0}: {error.message()}")
 
 
 def repository_key(repository: str) -> str:

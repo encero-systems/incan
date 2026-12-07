@@ -17,7 +17,7 @@ use crate::resolved_type_subst::{
     substitute_method_info, substitute_property_info, substitute_resolved_type, type_param_subst_map,
 };
 use crate::symbols::{
-    BindingRegistration, CallableParam, FieldInfo, FunctionInfo, ImplementationTypeParamInfo, MethodInfo, NewtypeInfo,
+    BindingRegistration, CallableParam, FunctionInfo, ImplementationTypeParamInfo, MethodInfo, NewtypeInfo,
     PropertyInfo, ResolvedType, ScopeKind, Symbol, SymbolKind, SymbolTable, TraitInfo, TypeBoundInfo, TypeInfo,
     UNION_TYPE_NAME, ValueEnumBacking, ValueEnumValue, VariableInfo, register_binding,
 };
@@ -60,6 +60,7 @@ mod declaration_dispatch;
 mod decorator_application;
 mod descriptors_and_derives;
 mod enums;
+mod implemented_traits;
 mod interop_adapters;
 mod member_preparation;
 mod method_visibility;
@@ -153,6 +154,8 @@ fn method_info_callable_type(info: &MethodInfo, receiver: CallableParam) -> Reso
 #[derive(Debug, Clone)]
 struct InteropAdapterSig {
     name: String,
+    /// Checked source method when the edge names an authored adapter rather than a backing Rust method directly.
+    identity: Option<incan_semantics_core::CanonicalSymbolId>,
     receiver: Option<Receiver>,
     params: Vec<ResolvedType>,
     return_type: ResolvedType,

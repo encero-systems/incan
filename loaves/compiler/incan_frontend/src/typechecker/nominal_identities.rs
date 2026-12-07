@@ -3,11 +3,82 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use incan_semantics_core::CanonicalSymbolId;
+use incan_semantics_core::{CanonicalSymbolId, write_rust_type_with_nominal_names};
 
-use super::{CheckingNominalScope, TypeChecker};
+use super::{CheckingNominalScope, TypeChecker, split_canonical_public_library_type_name};
+use crate::symbols::{ResolvedType, diagnostic_nominal_name, render_rust_arg_with_nominal_names};
 
 impl TypeChecker {
+    /// Render a checked type with descriptor spellings and the declarations retained for its nominal types.
+    pub(super) fn diagnostic_type(&self, ty: &ResolvedType) -> String {
+        ty.for_diagnostic(
+            &self.type_info.declarations.named_type_identities,
+            Some(&|name| self.diagnostic_provider_type_name(name)),
+        )
+        .to_string()
+    }
+
+    /// Render a call argument mismatch with enough provider qualification to distinguish two declarations.
+    ///
+    /// Short declaration names normally identify the types, including private names inside composite types.
+    /// When both sides render alike, show their retained provider paths if the paths distinguish them.
+    pub(super) fn diagnostic_argument_types(
+        &self,
+        expected: &ResolvedType,
+        actual: &ResolvedType,
+        expected_display: Option<&str>,
+    ) -> (String, String) {
+        let names = (
+            expected_display.map_or_else(|| self.diagnostic_type(expected), str::to_owned),
+            self.diagnostic_type(actual),
+        );
+        if names.0 == names.1 && expected != actual {
+            let identities = &self.type_info.declarations.named_type_identities;
+            let qualified = (
+                expected.for_diagnostic(identities, None).to_string(),
+                actual.for_diagnostic(identities, None).to_string(),
+            );
+            if qualified.0 != qualified.1 {
+                return qualified;
+            }
+        }
+        names
+    }
+
+    /// Render a checked type as the program spells it, for a diagnostic that names it in code to write or in a trait
+    /// instantiation (`Tag[int]`), with carriers named by their declarations.
+    pub(super) fn diagnostic_source_type(&self, ty: &ResolvedType) -> String {
+        ty.for_source_diagnostic(
+            &self.type_info.declarations.named_type_identities,
+            Some(&|name| self.diagnostic_provider_type_name(name)),
+        )
+        .to_string()
+    }
+
+    /// Name the declaration behind a checked nominal key, without rendering type arguments or changing source aliases.
+    pub(super) fn diagnostic_nominal_name<'a>(&'a self, name: &'a str) -> &'a str {
+        self.diagnostic_provider_type_name(name)
+            .unwrap_or_else(|| diagnostic_nominal_name(name, &self.type_info.declarations.named_type_identities))
+    }
+
+    /// Name a private Loaf type key through its admitted declaration. Source aliases retain their own spelling.
+    fn diagnostic_provider_type_name(&self, key: &str) -> Option<&str> {
+        split_canonical_public_library_type_name(key)?;
+        let declaration = self.public_library_type_identities.get(key)?.canonical.as_ref()?;
+        Some(&declaration.declaration_name)
+    }
+
+    /// Keep a Rust signature's spelling while naming any checked nominal arguments by their declarations.
+    pub(super) fn diagnostic_rust_type(&self, ty: &ResolvedType) -> String {
+        render_rust_arg_with_nominal_names(ty, Some(&|name| self.diagnostic_nominal_name(name)))
+    }
+
+    /// Render a retained Rust type spelling whose checked arguments have already been projected into Rust syntax.
+    pub(super) fn diagnostic_rust_syntax(&self, path: &str) -> String {
+        std::fmt::from_fn(|f| write_rust_type_with_nominal_names(f, path, &|name| self.diagnostic_nominal_name(name)))
+            .to_string()
+    }
+
     /// Share the current nominal map only while its mutation-owned inputs match; release a stale snapshot before
     /// collecting its replacement so the checker retains no historical publication during allocation.
     pub(super) fn checked_nominal_type_identities(&self) -> Arc<BTreeMap<String, CanonicalSymbolId>> {
@@ -50,6 +121,37 @@ mod tests {
     use crate::typechecker::{PublicLibraryTypeIdentity, TypeAliasTarget};
     use incan_semantics_core::{HirSourceSpan, SemanticSourceTargetKind};
 
+    /// Keep a private provider key out of nested bound arguments while retaining builtin descriptor spelling.
+    #[test]
+    fn diagnostics_name_nested_provider_types() {
+        let mut checker = TypeChecker::new();
+        let key = "pub::paths::internal::Path";
+        let declaration = CanonicalSymbolId::module_declaration(
+            vec!["internal".into()],
+            "Path",
+            SemanticSourceTargetKind::Newtype,
+            HirSourceSpan::new(0, 4),
+        );
+        checker.public_library_type_identities.insert(
+            key.into(),
+            PublicLibraryTypeIdentity {
+                dependency_key: "paths".into(),
+                source_path: vec!["internal".into(), "Path".into()],
+                canonical: Some(declaration),
+                selected_provider: None,
+            },
+        );
+        let ty = ResolvedType::Generic(
+            "List".into(),
+            vec![ResolvedType::Tuple(vec![
+                ResolvedType::Named(key.into()),
+                ResolvedType::Int,
+            ])],
+        );
+        assert_eq!(checker.diagnostic_type(&ty), "List[(Path, Int)]");
+        assert_eq!(checker.diagnostic_source_type(&ty), "list[(Path, int)]");
+    }
+
     /// Parse the same source form accepted by an ordinary multi-module check.
     fn program(source: &str) -> Result<Program, String> {
         let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
@@ -87,14 +189,16 @@ mod tests {
         );
         checker.import_module(&right, "right");
         assert_fresh(&checker);
-        checker.check_program(&main).map_err(|errors| format!("{errors:?}"))?;
+        checker
+            .check_test_program(&main)
+            .map_err(|errors| format!("{errors:?}"))?;
         assert!(checker.checking_nominal_scope.borrow().is_none());
         let published = checker.type_info.declarations.named_type_identities.clone();
         assert_fresh(&checker);
         assert_eq!(checker.take_checked_nominal_type_identities(), published);
         assert!(checker.checking_nominal_scope.borrow().is_none());
         let refused = program("def wrong() -> int:\n    return \"wrong\"\n")?;
-        assert!(checker.check_program(&refused).is_err());
+        assert!(checker.check_test_program(&refused).is_err());
         assert!(checker.checking_nominal_scope.borrow().is_none());
         Ok(())
     }
@@ -182,7 +286,7 @@ mod tests {
             let program = program(source)?;
             let mut checker = TypeChecker::new();
             checker
-                .check_program(&program)
+                .check_test_program(&program)
                 .map_err(|errors| format!("{errors:?}"))?;
             let operations = Default::default();
             let context = crate::body_ir::BodyIrContext {

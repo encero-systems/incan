@@ -1,0 +1,92 @@
+"""Reconcile Rust library inputs with the symbol policy recorded by their producer."""
+
+from std.fs import Path
+from files import read
+from loaf_local_graph import LocalFacet
+from rust_build import RustBuild, extern_artifacts, native_compiler_fingerprint, native_library_compiler_fingerprint
+from rust_freshness import library_key, producer_arguments
+from rust_publisher_inputs import publisher_paths
+from toolchain import Toolchain
+from unit_freshness import Key, fingerprint
+
+pub enum RustLibrarySymbols(str):
+    """The namespace policy named in a Rust library's producer proof."""
+
+    # Graph-only refresh reads the namespace of an already compiled producer.
+    Seed = ""
+    Producer = "symbols incan.oven.rust-library/1"
+    Content = "symbols incan.oven.rust-library/2"
+
+
+pub def installed_symbols(directory: Path) -> Result[Option[RustLibrarySymbols], str]:
+    """Read the selected artifact's symbol policy. An older proof may predate the symbol field."""
+    for name in ["library.portable-inputs", "library.oven-inputs"]:
+        proof = directory.joinpath(name)
+        if proof.is_file():
+            return Ok(Some(recorded_symbols(read(proof)?.split("\n"))?))
+    return Ok(None)
+
+
+pub def recorded_symbols(parts: list[str]) -> Result[RustLibrarySymbols, str]:
+    """Select the exact recorded namespace during native reuse or graph-only refresh."""
+    for part in parts:
+        if part.startswith("symbols "):
+            for policy in [RustLibrarySymbols.Content, RustLibrarySymbols.Producer]:
+                if part == policy.value():
+                    return Ok(policy)
+            return Err(f"unsupported Rust library symbol policy: {part}")
+    return Ok(RustLibrarySymbols.Seed)
+
+
+pub def rust_library_producer_key(
+    facet: LocalFacet,
+    directory: Path,
+    arguments: list[str],
+    environment: Dict[str, str],
+    request: RustBuild,
+    toolchain: Toolchain,
+    recorded: Option[RustLibrarySymbols] = None,
+) -> Result[Key, str]:
+    """
+    Reconcile a Rust library against the actual compiler and exact inputs, independently of installed Incan Loaves.
+
+    A qualified library's namespace derives from authored and linked content and its effective invocation.
+    Iteration keeps the stable namespace from `codegen.rust_metadata` so rustc can reuse incremental work.
+    An installed seed's proof is reconciled with its recorded policy so an exact match keeps its original artifact.
+    """
+    mut compiler = request.native_compiler
+    if compiler == "":
+        compiler = native_compiler_fingerprint(request.rustc)?
+    compiler = native_library_compiler_fingerprint(library_kind(arguments)?, request.rustc, compiler)?
+    qualified = "metadata=incan-unit" in arguments
+    mut policy = RustLibrarySymbols.Producer
+    if qualified:
+        policy = RustLibrarySymbols.Content
+    if let Some(selected) = recorded:
+        policy = selected
+    mut key = library_key(
+        Path(facet.project),
+        directory,
+        directory.joinpath("library.d"),
+        producer_arguments(arguments) + [f"domain={facet.domain.value()}"],
+        environment,
+        publisher_paths(extern_artifacts(arguments), request.publisher),
+        toolchain,
+        compiler,
+        policy == RustLibrarySymbols.Content,
+    )?
+    if policy != RustLibrarySymbols.Seed and key.digest != "":
+        identity = policy.value()
+        key.digest = "sha256:" + fingerprint([identity, key.digest])?
+        if policy == RustLibrarySymbols.Producer and qualified:
+            key.codegen = key.digest
+        key.parts.append(identity)
+    return Ok(key)
+
+
+def library_kind(arguments: list[str]) -> Result[str, str]:
+    """Read the crate type from the library compiler invocation."""
+    for index in range(len(arguments) - 1):
+        if arguments[index] == "--crate-type":
+            return Ok(arguments[index + 1])
+    return Err("Rust library compiler arguments have no crate type")

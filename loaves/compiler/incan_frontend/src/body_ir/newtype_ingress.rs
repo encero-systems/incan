@@ -91,11 +91,36 @@ impl BodyBuilder<'_, '_> {
                         out,
                     );
                 };
-                value = self.checked_newtype_hook(&declaration.name, identity.clone(), value, ty, scope, span, out);
+                value = self.checked_newtype_hook(
+                    &declaration.name,
+                    &declaration.canonical,
+                    identity.clone(),
+                    value,
+                    ty,
+                    scope,
+                    span,
+                    out,
+                );
             } else {
                 if !step.constraints.is_empty() {
-                    value =
-                        self.constrained_newtype_input(&declaration.name, value, &step.constraints, scope, span, out);
+                    let Some(underlying) = declaration.field_types.first() else {
+                        return self.unsupported_typed_operand(
+                            "constrained-newtype carrier".into(),
+                            target,
+                            scope,
+                            span,
+                            out,
+                        );
+                    };
+                    value = self.constrained_newtype_input(
+                        &declaration.name,
+                        value,
+                        &step.constraints,
+                        underlying.clone(),
+                        scope,
+                        span,
+                        out,
+                    );
                 }
                 value = self.wrap_newtype_ingress(declaration, value, ty, scope, span, out);
             }

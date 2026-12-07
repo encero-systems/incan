@@ -101,17 +101,30 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
 
     /// The type a `Type.member(..)` call is made on, when its receiver is a type rather than a value.
     ///
-    /// A bare identifier follows [`named_static_receiver_type`]. An explicitly instantiated nominal (`Box[int]`) is
-    /// the checker's applied type for the whole receiver, so an associated call closes the owner's type parameters at
-    /// exactly those arguments; an application the checker did not type as that nominal is a value receiver.
-    /// Qualified generic heads must agree with the receiver's checked declaration identity, not its source spelling.
-    /// Expression-form `Self` retains the checker's open or concrete owning type without inventing a lexical binding.
-    /// A checked factory's retained owner closes a bare receiver even when its return value wraps Self in a Result.
+    /// A named type uses [`named_static_receiver_type`], including a module-qualified reference. An explicitly
+    /// instantiated nominal (`Box[int]`) is the checker's applied type for the whole receiver, so an associated
+    /// call closes the owner's type parameters at exactly those arguments; an application the checker did not type
+    /// as that nominal is a value receiver. Qualified generic heads must agree with the receiver's checked
+    /// declaration identity, not its source spelling. Expression-form `Self` retains the checker's open or concrete
+    /// owning type without inventing a lexical binding. A checked factory's retained owner closes a bare receiver
+    /// even when its return value wraps Self in a Result.
     pub(in crate::body_ir) fn static_receiver_type(
         &self,
         recv: &ast::Spanned<ast::Expr>,
         call_span: ast::Span,
     ) -> Option<IncanType> {
+        if let Some(owner) = self
+            .type_info
+            .calls
+            .body_ir_factory_owner_types
+            .get(&call_span)
+            .map(|ty| self.checked_type(ty))
+            && let IncanType::Generic { base, .. } = &owner
+            && let Some(identity) = self.type_info.resolved_identity(recv.span)
+            && parameter_types::retained_nominal_identity(base, self.type_info) == Some(identity)
+        {
+            return Some(owner);
+        }
         if let Some(ty) = self
             .type_info
             .body_ir_newtypes
@@ -129,17 +142,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 }
                 let identity = self.type_info.resolved_identity(recv.span)?;
                 let checked = named_static_receiver_type(name, identity)?;
-                if let Some(factory_owner) = self
-                    .type_info
-                    .calls
-                    .body_ir_factory_owner_types
-                    .get(&call_span)
-                    .map(|ty| self.checked_type(ty))
-                    && let IncanType::Generic { base, .. } = &factory_owner
-                    && parameter_types::retained_nominal_identity(base, self.type_info) == Some(identity)
-                {
-                    return Some(factory_owner);
-                }
                 if let Some(ty @ IncanType::Generic { base, .. }) = self.type_overrides.get(&recv.span)
                     && parameter_types::retained_nominal_identity(base, self.type_info) == Some(identity)
                 {
@@ -147,12 +149,29 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 }
                 Some(self.type_info.qualify_semantic_type(checked))
             }
+            ast::Expr::Field(..)
+                if matches!(
+                    self.type_info.ident_kind(recv.span),
+                    Some(IdentKind::TypeName | IdentKind::Trait)
+                ) =>
+            {
+                let identity = self.type_info.resolved_identity(recv.span)?;
+                named_static_receiver_type(&identity.declaration_name, identity)?;
+                let carrier = incan_semantics_core::body_ir::nominal_carrier_key(identity)?;
+                Some(IncanType::Named(carrier))
+            }
+            ast::Expr::Paren(inner) => self.static_receiver_type(inner, call_span),
             ast::Expr::Index(owner, _) => {
-                let ast::Expr::Ident(name) = &owner.node else {
+                if !matches!(owner.node, ast::Expr::Ident(_))
+                    && !matches!(
+                        self.type_info.ident_kind(owner.span),
+                        Some(IdentKind::TypeName | IdentKind::Trait)
+                    )
+                {
                     return None;
-                };
+                }
                 let identity = self.type_info.resolved_identity(owner.span)?;
-                named_static_receiver_type(name, identity)?;
+                named_static_receiver_type(&identity.declaration_name, identity)?;
                 match self.resolve_ty(recv.span) {
                     IncanType::Generic { base, args }
                         if parameter_types::retained_nominal_identity(&base, self.type_info) == Some(identity) =>

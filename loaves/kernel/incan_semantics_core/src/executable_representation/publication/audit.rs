@@ -115,6 +115,7 @@ impl<'a> PublicationAudit<'a> {
 
         // ---- Context: package and type auditing ----
         Self {
+            refusal_site: None,
             current_callable: None,
             replacement_bindings,
             original_callables,
@@ -137,15 +138,20 @@ impl<'a> PublicationAudit<'a> {
         }
     }
 
-    /// Rebase only producer-local origins; a foreign reexport retains its declaring package identity. Native items
-    /// require adapter validation against the selected Rust closure, never an Incan executable fragment.
-    pub(super) fn identity(&mut self, identity: &mut CanonicalSymbolId, required: bool) -> Result<(), CoverageReason> {
+    /// Spell a producer-local identity by the publishing package, as consumers see it, without admitting it.
+    pub(super) fn rebase(&self, identity: &mut CanonicalSymbolId) {
         if let SymbolOrigin::Module(module_path) = &identity.origin {
             identity.origin = SymbolOrigin::Package {
                 library: self.library.to_owned(),
                 module_path: module_path.clone(),
             };
         }
+    }
+
+    /// Rebase only producer-local origins; a foreign reexport retains its declaring package identity. Native items
+    /// require adapter validation against the selected Rust closure, never an Incan executable fragment.
+    pub(super) fn identity(&mut self, identity: &mut CanonicalSymbolId, required: bool) -> Result<(), CoverageReason> {
+        self.rebase(identity);
         if identity.scope_discriminant.is_some() {
             return Err(CoverageReason::UnresolvedReference);
         }
@@ -571,7 +577,10 @@ impl<'a> PublicationAudit<'a> {
     /// Traverse the complete statement vocabulary; unsupported nodes cannot become coverage merely by encoding.
     pub(super) fn statements(&mut self, statements: &mut [Statement]) -> Result<(), CoverageReason> {
         for statement in statements {
-            self.statement(statement)?;
+            if let Err(reason) = self.statement(statement) {
+                self.refusal_site.get_or_insert(statement.span);
+                return Err(reason);
+            }
         }
         Ok(())
     }
@@ -706,7 +715,7 @@ impl<'a> PublicationAudit<'a> {
     pub(super) fn callee(&mut self, callee: &mut Callee) -> Result<(), CoverageReason> {
         match callee {
             Callee::Function(CallableTarget::Named(target)) => {
-                for ty in &target.type_args {
+                for ty in target.type_args.iter().chain(target.trait_arguments.iter().flatten()) {
                     self.ty(ty)?;
                 }
                 if target.builtin.is_none() {

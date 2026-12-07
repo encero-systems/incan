@@ -15,7 +15,7 @@ pub use owner_records::CheckedRecordError;
 use owner_records::checked_callable_record_outputs;
 
 /// Exact canonical checker profile carried by graph body values and any cache capable of supplying their owners.
-pub const GRAPH_BODY_RECORD_PROFILE: &str = "incan.checker-free-functions/21";
+pub const GRAPH_BODY_RECORD_PROFILE: &str = "incan.checker-free-functions/23";
 
 /// One graph-admitted body pair keyed by the compiler-owned stable declaration identity encoded in both records.
 #[derive(Debug, Clone)]
@@ -65,6 +65,8 @@ pub struct GraphNamespaceHeader {
     pub source: String,
     /// Settled argument accesses imported by this namespace at publication.
     pub call_reads: Arc<[SettledCallRead]>,
+    /// Ordered checker warnings of the exact positioned source this namespace represents.
+    pub warnings: Arc<[crate::diagnostics::CompileError]>,
     /// Authenticated declaration surface. A downstream source check materializes its lookup tables on demand.
     pub interface: Arc<dyn GraphNamespaceInterface>,
     /// Exact external declarations the ordinary checker selected for executable dependency resolution.
@@ -78,6 +80,8 @@ pub struct GraphNamespaceHeader {
 pub struct GraphNamespaceAdmission {
     /// Settled argument accesses imported by this namespace at publication.
     pub call_reads: Arc<[SettledCallRead]>,
+    /// Ordered checker warnings admitted with the namespace, without opening the executable frame.
+    pub warnings: Arc<[crate::diagnostics::CompileError]>,
     /// Authenticated declaration surface, materialized from the namespace frame only when a checker installs it.
     pub interface: Arc<dyn GraphNamespaceInterface>,
 }
@@ -243,6 +247,9 @@ pub struct CheckedOwnerRecordFallback {
     pub reason: String,
     /// Every unsupported checked artifact grouped by its canonical family and native field.
     pub artifact_refusals: Vec<String>,
+    /// The declarations the owner's checked body names, when they were resolved before it fell back: its module's
+    /// namespace record carries that body, so the namespace reads them.
+    pub dependency_reads: Vec<CheckedOwnerDependencyRead>,
 }
 
 /// Complete publication decision for one checked top-level free function.

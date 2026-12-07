@@ -40,8 +40,8 @@ impl TypeChecker {
                             trait_name,
                             &class.name,
                             field_name,
-                            &field_ty.to_string(),
-                            &found.ty.to_string(),
+                            &self.diagnostic_type(&field_ty),
+                            &self.diagnostic_type(&found.ty),
                             adoption_span,
                         ));
                     }
@@ -102,7 +102,8 @@ impl TypeChecker {
                 SemanticSourceTargetKind::GenericBinder,
             );
         }
-        self.validate_type_param_bound_type_names(&tr.type_params);
+        self.check_declaration_type_param_bounds(&tr.type_params);
+        self.enter_owner_bound_scope(&tr.type_params);
         self.refuse_unsupported_callable_markers(
             &tr.type_params,
             CallableMarkerOwner::Nominal {
@@ -111,9 +112,8 @@ impl TypeChecker {
             },
         );
         for supertrait in &tr.traits {
-            for type_arg in &supertrait.node.type_args {
-                let _ = self.resolve_type_checked(type_arg);
-            }
+            let name = self.resolve_trait_bound_name(&supertrait.node.name, supertrait.node.name_span);
+            let _ = self.resolve_trait_application_arguments(&name, &supertrait.node, supertrait.span);
         }
         for decorator in &tr.decorators {
             if resolve_decorator_id(&decorator.node, &self.symbols) != Some(DecoratorId::Requires) {
@@ -180,6 +180,7 @@ impl TypeChecker {
         self.current_trait_properties = prev_trait_properties;
         self.current_trait_name = prev_trait_name;
         self.current_trait_missing_requires_emitted = prev_missing_emitted;
+        self.current_type_param_bound_details.pop();
         self.symbols.exit_scope();
     }
 

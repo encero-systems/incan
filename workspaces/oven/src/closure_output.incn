@@ -116,12 +116,18 @@ def write_result(
         {"rustc": JsonValue.string(toolchain.rustc), "target": JsonValue.string(toolchain.target),
          "compiler": JsonValue.string(toolchain.compiler)},
     )
-    document = JsonValue.object(
-        {"schema": JsonValue.string(CLOSURE_DOCUMENT), "profile": JsonValue.string(profile), "toolchain": binding,
-         "locks": JsonValue.array([JsonValue.string(lock.digest) for lock in result.locks]),
-         "units": JsonValue.array(units), "externs": JsonValue.object(externs), "refused": JsonValue.array(refused)},
-    )
-    return write_verified_json(directory.joinpath("closure.json"), document)
+    mut fields = {
+        "schema": JsonValue.string(CLOSURE_DOCUMENT), "profile": JsonValue.string(profile), "toolchain": binding,
+        "locks": JsonValue.array([JsonValue.string(lock.digest) for lock in result.locks]),
+        "units": JsonValue.array(units), "externs": JsonValue.object(externs), "refused": JsonValue.array(refused),
+    }
+    roots = {
+        lock.digest: JsonValue.array([JsonValue.string(entry) for entry in lock.roots])
+        for lock in result.locks if len(lock.roots) > 0
+    }
+    if len(roots) > 0:
+        fields["release_roots"] = JsonValue.object(roots)
+    return write_verified_json(directory.joinpath("closure.json"), JsonValue.object(fields))
 
 
 def write_unit(directory: Path, unit: RealizedUnit, profile: str, target: str) -> Result[PackedUnit, str]:

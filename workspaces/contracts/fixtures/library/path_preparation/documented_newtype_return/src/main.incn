@@ -1,0 +1,13 @@
+# behavior: A Loaf publishes a method with a documented newtype return, and a caller uses its slot, method, and operator without importing the type (#3841, #3864)
+# expect-stdout:
+#   input.txt
+
+from pub::path_reader import Reader
+
+
+def main() -> None:
+    """Use the members of the returned path through its declared type."""
+    reader = Reader(text="input.txt")
+    assert reader.path().name() == "input.txt"
+    assert (Reader(text="logs").path() / "input.txt").0 == "logs/input.txt"
+    println(reader.path().0)

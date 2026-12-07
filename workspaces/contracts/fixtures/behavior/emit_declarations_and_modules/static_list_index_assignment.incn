@@ -1,0 +1,34 @@
+# behavior: an indexed write changes the original static list without overwriting other writes (#3898)
+# expect-stdout:
+#   20
+#   index
+#   value
+#   21
+#   30
+
+"""Write through indexes into persistent list storage."""
+
+static counts: list[int] = [1, 2, 3]
+
+
+def index() -> int:
+    """Observe index evaluation and select the last position."""
+    println("index")
+    return -1
+
+
+def replacement() -> int:
+    """Change another position before the enclosing indexed write."""
+    println("value")
+    counts[1] += 1
+    return 30
+
+
+def main() -> None:
+    """Read each write back from the static."""
+    counts[1] = 20
+    println(counts[1])
+    let alias = counts
+    alias[index()] = replacement()
+    println(counts[1])
+    println(counts[2])

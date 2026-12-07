@@ -1,0 +1,15 @@
+# behavior: a range whose end bound is of type Never ends the program before the loop starts (#3862)
+# expect-stdout:
+#   before
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+
+def main() -> None:
+    """Iterate a range whose end does not return."""
+    println("before")
+    for item in 0..exit(3):
+        println(item)
+    println("after")

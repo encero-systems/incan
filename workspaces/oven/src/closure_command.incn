@@ -1,6 +1,7 @@
 """The ordinary compile-closure entry shared by the two staged release launcher bindings."""
 
 from std.fs import Path
+from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from closure_compile import ClosureInputs, ClosureOptions, ClosureProducer, NativeClosureContext, verify_closure_paths
 from closure_installed import BootstrapInstalled
@@ -9,7 +10,8 @@ from closure_sources import ClosureLock, SourceIndex, lock_inputs, locked_source
 from files import make_directory
 from home_paths import TOOLCHAIN
 from lock_format import LockLoaf, lock_path
-from registry_units import RegistryUnits
+from registry_units import RegistryUnits, ReusedRegistryUnit
+from registry_release_reuse import ReleaseRegistryReuse, release_registry_reuse
 from rust_activation import TargetConfiguration
 from toolchain_types import Toolchain
 from registry_source_lock import BootstrapUnitPin, verify_bootstrap_lock
@@ -31,6 +33,7 @@ pub model ClosureSourceAdmission:
     pub set_source_mode: (Path, bool) -> Result[None, str]
     pub bootstrap: Option[BootstrapLockAdmission] = None
     pub installed: RegistryUnits = RegistryUnits(units=[], search=[])
+    pub upstream: Option[JsonValue] = None
 
 
 pub def compile_closure_command(
@@ -52,9 +55,17 @@ pub def compile_closure_command(
     scratch = root.joinpath("sources")
     make_directory(scratch)?
     staged = stage_sources(inputs.sources, Path(options.sources), inputs.index, scratch, admission.set_source_mode)?
+    mut reuse: Dict[str, Dict[str, ReusedRegistryUnit]] = {}
+    if let Some(upstream) = admission.upstream:
+        for input in locks:
+            retained: ReleaseRegistryReuse = release_registry_reuse(
+                input.lock, admission.installed, upstream, configuration.triple, options.profile,
+            )?
+            reuse[input.digest] = retained.selected
     native = NativeClosureContext(
         toolchain=selected, configuration=configuration, profile=options.profile, work=root.joinpath("compile"),
         installed=admission.installed, borrowed=borrowed, borrowed_entry=locked_entry,
+        reuse=reuse,
     )
     println(publish_closure_result(inputs, staged, producer, toolchain, native, admission.bootstrap.is_some())?)
     return Ok(0)

@@ -1,0 +1,334 @@
+"""Assemble, admit, and repair a Bakery directory view under its filesystem lock."""
+
+from rust::std::fs import OpenOptions, Permissions, copy as copy_file, metadata, rename, set_permissions
+from rust::std::os::unix::fs import PermissionsExt
+from rust::std::process import id
+from std.encoding.hex import hexlify
+from std.fs import Path
+from std.hash import file_digest
+from std.tempfile import TemporaryDirectory
+from bakery import bakery, payload_current
+from bakery_records import Fact, FactFile
+from bakery_views import ViewSelection, observed_file_digest, read_view, remember_file_digest, write_view
+from files import make_directory, read_json
+from jec import begin as begin_work, record as record_work
+from json_fields import required_text
+from observation import FileMetadata, PROVEN_STAMP_PREFIX, ObservationClock, file_metadata, observe, query_status
+from pub::incan_platform.error_text import io_result
+from pub::incan_platform.store.files import StoreError
+from pub::incan_platform.trace import Operation
+from store_path_conversion import payload_intact, payload_path
+from unit_publication import record_path, record_verified_payload, source_origins
+from view_lock import read_view_lock, write_view_lock
+
+const OPEN_FILE: u32 = 420
+const OPEN_PROGRAM: u32 = 493
+const PRIVATE_DIRECTORY: u32 = 448
+const RECORD_SUFFIX: str = ".oven-unit"
+
+
+pub def view_directory(store: Path, fact: Fact, destination: Path, prefix: str = "") -> Result[bool, str]:
+    """Make a whole-unit or prefix view. Return whether this call replaced the destination."""
+    clock = begin_work()
+    held = write_view_lock(destination)?
+    viewed = view_unit_directory(store, fact, destination, prefix)
+    record_work(Operation.BakeryView, destination.0, clock)
+    return viewed
+
+
+def view_unit_directory(store: Path, fact: Fact, destination: Path, prefix: str = "") -> Result[bool, str]:
+    """
+    Make the directory `destination` a view of a whole unit, or of its files below `prefix`.
+
+    1. Keep a complete view of the selected unit.
+    2. Assemble and settle a replacement in private sibling scratch.
+    3. Swap in the complete directory, including its whole-unit selection when applicable.
+    """
+    # 1. An intact view keeps every member's file generation.
+    mut files = fact.files
+    if prefix != "":
+        files = [file for file in fact.files if file.path.startswith(prefix + "/")]
+    mut same_identity = prefix != ""
+    if prefix == "":
+        if let Some(selection) = read_view(destination)?:
+            same_identity = selection.identity == fact.identity
+    if (
+        same_identity
+        and not destination.is_symlink()
+        and destination.is_dir()
+        and all_same(store, files, destination, prefix)
+    ):
+        return Ok(false)
+    # 2. Only the publisher can write the copies before their receipts are bound.
+    scratch = io_result(TemporaryDirectory.try_new_with(".oven-view-", "", Some(destination.parent())))?
+    private = scratch.path()
+    set_permissions(private.0, Permissions.from_mode(PRIVATE_DIRECTORY)).map_err((error) => f"{private.0}: {error}")?
+    staged = private.joinpath("view")
+    io_result(staged.mkdir(false, false))?
+    for file in files:
+        target = staged.joinpath(relative_to(file.path, prefix))
+        make_directory(target.parent())?
+        clone(payload_path(store, file.digest), target, file.program)?
+    if prefix == "":
+        write_view(staged, ViewSelection(identity=fact.identity))?
+    admit_views(files, staged, prefix, Some(destination))?
+    retain_directory_files(files, staged, prefix)?
+    # 3. A directory move leaves its members' verified stamps intact.
+    swap_in(staged, destination)?
+    return Ok(true)
+
+
+model StagedView:
+    """The exact generation copied from a sealed payload into the publisher's private directory."""
+    pub path: Path
+    pub metadata: FileMetadata
+    pub digest: str
+
+    pub def publication_clock(self) -> ObservationClock:
+        """Sample the clock for this copy before the directory moves into place."""
+        return ObservationClock.for_publication(self.path, self.metadata)
+
+
+def retain_directory_files(files: list[FactFile], staged: Path, prefix: str) -> Result[None, str]:
+    """Settle the staged files together before the directory rename, which preserves its members' stamps."""
+    mut copies: list[StagedView] = []
+    mut latest = 0
+    mut newest = 0
+    for file in files:
+        if is_record(file):
+            continue
+        path = staged.joinpath(relative_to(file.path, prefix))
+        if let Some(info) = query_status(path, required=true)?:
+            tick = max([info.modified_ns, info.changed_ns])
+            if tick > newest:
+                latest = len(copies)
+                newest = tick
+            copies.append(StagedView(path=path, metadata=info, digest=file.digest))
+    if len(copies) > 0:
+        mut clock = copies[latest].publication_clock()
+        # The publisher owns this staging directory, so each unchanged copy retains the source payload's digest.
+        for copy in copies:
+            if clock.proves(copy.path, copy.metadata):
+                _ = remember_file_digest(copy.path, PROVEN_STAMP_PREFIX + copy.metadata.stamp(), copy.digest)
+    return Ok(None)
+
+
+def relative_to(path: str, prefix: str) -> str:
+    """`path` below `prefix`, or `path` itself when there is no prefix."""
+    if prefix == "":
+        return path
+    return path[len(prefix) + 1:]
+
+
+pub def replace_view_directory(staged: Path, destination: Path) -> Result[None, str]:
+    """Publish a complete local-only library whose compiler finished in a private sibling directory."""
+    held = write_view_lock(destination)?
+    return swap_in(staged, destination)
+
+
+def swap_in(staged: Path, destination: Path) -> Result[None, str]:
+    """Replace the directory while its exclusive hold excludes every other reader or maker."""
+    if not destination.is_dir() and not destination.is_symlink():
+        return rename(staged.0, destination.0).map_err((error) => f"{destination.0}: {error}")
+    retired = Path(f"{destination.0}.retired-{id()}")
+    rename(destination.0, retired.0).map_err((error) => f"{destination.0}: {error}")?
+    match rename(staged.0, destination.0):
+        Ok(_) =>
+            if retired.is_symlink():
+                _ = retired.unlink()
+            else:
+                _ = retired.remove_tree()
+            return Ok(None)
+        Err(error) =>
+            rename(retired.0, destination.0).map_err(
+                (rollback) => f"{destination.0}: {error}; restoring view: {rollback}",
+            )?
+            return Err(f"{destination.0}: {error}")
+
+
+def same_file(source: Path, view: Path, digest: str) -> bool:
+    """Require the destination to be a verified view of the selected digest."""
+    return matched_view_stamp(source, view, digest) is not None
+
+
+def matched_view_stamp(source: Path, view: Path, digest: str, just_published: bool = false) -> Option[str]:
+    """Name the verified view generation. Only its publisher can wait for a later tick before hashing it."""
+    original = match file_metadata(source):
+        Ok(Some(found)) => found
+        _ => return None
+
+    copied = match file_metadata(view):
+        Ok(Some(found)) => found
+        _ => return None
+
+    if (
+        not original.is_file()
+        or not copied.is_file()
+        or original.size != copied.size
+        or original.modified_ns != copied.modified_ns
+    ):
+        return None
+    if original.same_inode(copied):
+        return Some(copied.stamp())
+    stamp = copied.stamp()
+    proof = PROVEN_STAMP_PREFIX + stamp
+    if let Ok(Some(known)) = observed_file_digest(view, proof):
+        if known == digest:
+            return Some(stamp)
+        return None
+    mut clock = match just_published:
+        true => ObservationClock.for_publication(view, copied)
+        false => ObservationClock()
+    settled = clock.proves(view, copied)
+    hashing = begin_work()
+    content = match file_digest(view, "sha256"):
+        Ok(found) => hexlify(found)
+        # A view that cannot be hashed is not verified; the caller views the unit again, which reports a lasting cause.
+        Err(_) => return None
+
+    if file_metadata(view) != Ok(Some(copied)):
+        return None
+    record_work(Operation.FileHash, view.0, hashing, copied.size)
+    if content != digest:
+        return None
+    if settled:
+        _ = remember_file_digest(view, proof, digest)
+    return Some(stamp)
+
+
+def all_same(store: Path, files: list[FactFile], view: Path, prefix: str) -> bool:
+    """Whether a directory view still holds an unchanged clone of each of the unit's files."""
+    for file in files:
+        target = view.joinpath(relative_to(file.path, prefix))
+        if is_record(file):
+            if not target.is_file():
+                return false
+        elif not same_file(payload_path(store, file.digest), target, file.digest):
+            return false
+    return true
+
+
+pub def restore_recorded_view(artifact: Path) -> Result[bool, str]:
+    """Restore one present, changed payload view from the Bakery digest named by its producer record."""
+    record = record_path(artifact)
+    if not artifact.is_file() or not record.is_file():
+        return Ok(false)
+    document = read_json(record)?
+    digest = required_text(document, "payload")?
+    store = bakery()?
+    source = payload_path(store, digest)
+    if not payload_intact(store, digest):
+        return Err(StoreError(kind="integrity", object=source.0, detail="unit payload is damaged").message())
+    if same_file(source, artifact, digest):
+        return Ok(true)
+    _ = publish_file_view(source, artifact, digest, false)?
+    admit_view(artifact)?
+    return Ok(true)
+
+
+pub def repair_view(store: Path, fact: Fact, directory: Path) -> Result[None, str]:
+    """
+    Repair members of a verified unit view independently, preserving every intact member's file generation.
+
+    The caller holds the project's exclusive lock and has verified its marker against the selected Bakery;
+    each damaged member is atomically replaced from its verified canonical payload instead of replacing its siblings.
+    Producer records already bound to intact views stay bound to them. A linked directory is replaced without
+    modifying its referent.
+    """
+    if directory.is_symlink():
+        _ = view_unit_directory(store, fact, directory)?
+        return Ok(None)
+    for file in fact.files:
+        target = directory.joinpath(file.path)
+        if is_record(file) and target.is_file():
+            continue
+        view_file(store, file, target)?
+    return admit_views(fact.files, directory, "")
+
+
+pub def view_file(store: Path, file: FactFile, destination: Path) -> Result[str, str]:
+    """Return the verified generation of the existing or newly cloned destination payload."""
+    source = payload_path(store, file.digest)
+    if let Some(stamp) = matched_view_stamp(source, destination, file.digest):
+        return Ok(stamp)
+    # A first view can follow native publication directly, before any reader has looked up the sealed fact.
+    if not payload_current(store, file):
+        return Err(f"{source.0}: cannot view an unverified payload generation")
+    return publish_file_view(source, destination, file.digest, file.program)
+
+
+def publish_file_view(source: Path, destination: Path, digest: str, program: bool) -> Result[str, str]:
+    """Place the new file and verify its stamp after rename, when its status change time is final."""
+    make_directory(destination.parent())?
+    staged = Path(f"{destination.0}.view-{id()}")
+    clone(source, staged, program)?
+    rename(staged.0, destination.0).map_err((error) => f"{destination.0}: {error}")?
+    # Certify the bytes and metadata at the published path once, while making the changed view.
+    if let Some(stamp) = matched_view_stamp(source, destination, digest, just_published=true):
+        return Ok(stamp)
+    return Err(f"{destination.0}: payload view changed during publication")
+
+
+pub def clone(source: Path, destination: Path, program: bool) -> Result[None, str]:
+    """Clone one payload and give the copy its owner's write bit and the unit's execute bit."""
+    copy_file(source.0, destination.0).map_err((error) => f"{destination.0}: {error}")?
+    mut mode = OPEN_FILE
+    if program:
+        mode = OPEN_PROGRAM
+    set_permissions(destination.0, Permissions.from_mode(mode)).map_err((error) => f"{destination.0}: {error}")?
+    # A clone keeps the payload's modification time, so an unchanged view is recognized without reading it.
+    modified = metadata(source.0).map_err((error) => f"{source.0}: {error}")?.modified().map_err(
+        (error) => f"{source.0}: {error}",
+    )?
+    mut options = OpenOptions.new()
+    options.write(true)
+    opened = options.open(destination.0).map_err((error) => f"{destination.0}: {error}")?
+    opened.set_modified(modified).map_err((error) => f"{destination.0}: {error}")?
+    return Ok(None)
+
+
+pub def admit_views(
+    files: list[FactFile],
+    view: Path,
+    prefix: str,
+    final_view: Option[Path] = None,
+) -> Result[None, str]:
+    """
+    Bind each viewed artifact's producer record to the view itself.
+
+    A producer record names the file generation it describes. A view is a new generation of a verified payload, so its
+    record is republished for that generation; the unit and payload identities do not change.
+    """
+    for file in files:
+        if file.path.endswith(RECORD_SUFFIX):
+            continue
+        relative = relative_to(file.path, prefix)
+        published_at = match final_view:
+            Some(directory) => Some(directory.joinpath(relative))
+            None => None
+        admit_view(view.joinpath(relative), published_at)?
+    return Ok(None)
+
+
+pub def admit_view(artifact: Path, published_at: Option[Path] = None) -> Result[None, str]:
+    """Republish one view's producer record for the view's own file generation, when the unit carries one."""
+    record = record_path(artifact)
+    if not record.is_file() or not artifact.is_file():
+        return Ok(None)
+    document = read_json(record)?
+    observation = observe(artifact)?.stamp
+    if required_text(document, "observation")? == observation:
+        return Ok(None)
+    return record_verified_payload(
+        artifact,
+        required_text(document, "unit")?,
+        required_text(document, "payload")?,
+        observation,
+        source_origins(artifact)?,
+        published_at=published_at,
+    )
+
+
+pub def is_record(file: FactFile) -> bool:
+    """Whether a unit file is a producer record, which a view keeps once it is bound to the view."""
+    return file.path.endswith(RECORD_SUFFIX)

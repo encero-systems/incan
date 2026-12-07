@@ -16,28 +16,30 @@ use incan_mir_plan_native::{
     carrier_position, place as plan_place, source_span,
 };
 use incan_semantics_core::body_ir::{
-    Block, Body, BodyIrModule, CallableTarget, Callee, LoafCallable, MatchArm, NamedCallableTarget, Operand, Rvalue,
-    StatementKind, StaticInitializer,
+    ArgumentElement, Block, Body, BodyIrModule, CallableTarget, Callee, LoafCallable, MatchArm, NamedCallableTarget,
+    Operand, OwnershipFact, Place as SourcePlace, Rvalue, StatementKind, StaticInitializer,
 };
 use incan_semantics_core::body_ir::{Constant as SourceConstant, Pattern, ResultVariantKind};
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin, generic};
 
 use crate::body_index::BodyIndex;
 use crate::carrier_operands::boundary_plan_operand;
+use crate::checked_values::scalar_place;
 use crate::compiler_record_adapters::{authored_plan_checked_type, native_checked_type};
 use crate::enums::validate_payload_patterns;
 use crate::formatting::display_plan_value;
 use crate::frame::{
-    Builder, cleanup_exit, drop_all_owned, drop_owned, forget_owned, place_type, read_place, temporary, terminate_call,
-    track_rvalue_moves, variant_payload_place,
+    Builder, cleanup_exit, dereferenced_place, drop_all_owned, drop_owned, forget_owned, place_type, read_place,
+    temporary, terminate_call, track_rvalue_moves, variant_payload_place,
 };
-use crate::layout_types::native_source_type;
+use crate::layout_types::{mutable_receiver_type, native_source_type};
 use crate::lists::taking_iterator_locals;
 use crate::native_type_identity::{ConstructorIndex, native_owner};
 use crate::nominal_frames::{closed_arguments, closed_type, declaration_storage};
 use crate::numerics::numeric_carrier;
 use crate::plan_indices::{plan_index, table_position};
 use crate::program_entries::frame_label;
+use crate::static_matches::{binding_carrier, pattern_locals};
 use crate::text_plan::clone_text;
 use crate::trace_channel::{emit, tracing_products};
 use crate::tuples::{is_tuple_type, tuple_fields, tuple_has_owners};
@@ -425,9 +427,14 @@ impl<'a> CarrierPass<'a> {
                 }
             }
             StatementKind::Assign {
-                rvalue: Rvalue::Match { arms, .. },
+                rvalue: Rvalue::Match { scrutinee, arms },
                 ..
             } => {
+                if matches!(scrutinee, Operand::Place(read) if read.place.global().is_some())
+                    && arms.iter().all(|arm| arm.guard.is_none())
+                {
+                    self.retain_static_match_bindings(body, arms)?;
+                }
                 for arm in arms {
                     self.retain_poll_arm(body, arm, taking)?;
                 }
@@ -449,6 +456,18 @@ impl<'a> CarrierPass<'a> {
                 }
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    /// Demand only the concrete optional carriers used to transport bindings out of a guarded selection.
+    fn retain_static_match_bindings(&mut self, body: &Body, arms: &[MatchArm]) -> Result<(), String> {
+        let mut locals = Vec::new();
+        for arm in arms {
+            pattern_locals(&arm.pattern, &mut |local| locals.push(local));
+        }
+        for local in locals {
+            self.retain(&binding_carrier(&body.locals[local.index()].ty))?;
         }
         Ok(())
     }
@@ -1026,6 +1045,60 @@ pub fn assign_carrier(
     span: &SourceSpan,
 ) {
     replace_owned_destination(builder, target, RvalueKind::Enum(owner, slot, operands), span);
+}
+
+/// Lend the active Option payload through its original place, preserving the tag and the source owner.
+pub fn lower_option_as_mut(
+    builder: &mut Builder,
+    arguments: &[ArgumentElement],
+    destination: &Option<SourcePlace>,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    let [ArgumentElement::One(Operand::Place(read))] = arguments else {
+        return Err("invalid Body IR Option.as_mut receiver".into());
+    };
+    if read.fact != OwnershipFact::MutBorrow {
+        return Err("invalid Body IR Option.as_mut without exclusive receiver access".into());
+    }
+    let mut source = scalar_place(builder, &read.place, span)?;
+    if let PlanType::EnumMutRef(owner, name) = place_type(&builder.locals, &source) {
+        source = dereferenced_place(&source, PlanType::Enum(owner, name), span)?;
+    }
+    let Some(destination) = destination else {
+        return Ok(());
+    };
+    let output = scalar_place(builder, destination, span)?;
+    let (_, input) = carrier_layout(builder, &place_type(&builder.locals, &source))?;
+    let (owner, result) = carrier_layout(builder, &place_type(&builder.locals, &output))?;
+    if input.carrier != Carrier::Option || result.carrier != Carrier::Option {
+        return Err("invalid Body IR Option.as_mut carrier".into());
+    }
+    let [payload] = input.variants[1].fields.as_slice() else {
+        return Err("invalid Body IR Option.as_mut payload".into());
+    };
+    let reference = mutable_receiver_type(payload.clone())?;
+    if result.variants[1].fields.as_slice() != [reference.clone()] {
+        return Err("invalid Body IR Option.as_mut result payload".into());
+    }
+
+    let absent = builder.new_block(span);
+    let present = builder.new_block(span);
+    let join = builder.new_block(span);
+    let condition = variant_condition(builder, &source, 1, span);
+    builder.finish(TerminatorKind::SwitchBool(condition, absent, present), span);
+    let owners = builder.owned.clone();
+    builder.select(absent);
+    assign_carrier(builder, output.clone(), owner, 0, Vec::new(), span);
+    builder.finish(TerminatorKind::Goto(join), span);
+    builder.select(present);
+    builder.owned = owners;
+    let field = variant_payload_place(&source, 1, 0, payload.clone(), span)?;
+    let loan = temporary(builder, reference, span);
+    builder.emit(plan_assign(loan.clone(), RvalueKind::MutBorrow(field), span));
+    assign_carrier(builder, output, owner, 1, vec![read_place(loan, true, span)], span);
+    builder.finish(TerminatorKind::Goto(join), span);
+    builder.select(join);
+    Ok(())
 }
 
 /// Lower retained carrier predicates and eager defaults using the shared discriminant and payload machinery.

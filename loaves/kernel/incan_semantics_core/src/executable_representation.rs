@@ -14,13 +14,17 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+mod class_callable_frames;
+mod class_receivers;
 mod linked_layout_codec;
 mod module_codec;
 mod namespace_codec;
 mod publication;
+mod source_locations;
 mod surface_build;
 mod surface_reading;
 
+pub use class_receivers::ClassReceiverBodies;
 pub use linked_layout_codec::{LINKED_LAYOUT_DIGEST_BYTES, LINKED_LAYOUT_WITNESS_BYTES};
 pub use module_codec::{
     MAX_OWNER_COORDINATES, append_owner_coordinates, decode_module, decode_owner, encode_graph_owner, encode_module,
@@ -30,8 +34,12 @@ use module_codec::{append_trait_fields, restore_trait_fields};
 pub use namespace_codec::{
     decode_namespace_module, encode_namespace_module, executable_owner_scopes, executable_scope_directory,
 };
+pub use source_locations::{ExecutableDiagnosticFacts, PublicationSource, PublishedSource};
 use surface_build::malformed;
-pub use surface_build::{LinkedLayoutProducer, PreparedSurface, build_surface, prepare_surface};
+pub use surface_build::{
+    LinkedLayoutProducer, PreparedSurface, PublicationRefusal, SurfaceFragments, build_surface, prepare_surface,
+    prepare_surface_fragments,
+};
 
 use crate::CanonicalSymbolId;
 use crate::CompilerNodeId;
@@ -103,12 +111,18 @@ use crate::body_ir::{
 /// signature built under version 56 may pass by value what this one lends.
 /// Version 58 lends an immutable list parameter of a synchronous frame as a slice of the caller's list, so a published
 /// signature built under version 57 takes a reference to a vector where this one takes a slice.
-pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 58;
+/// Version 59 records on each method body the trait instantiations it implements. A body built under version 58
+/// records none, so two methods of one signature that implement two instantiations of one trait could not differ.
+/// Version 60 preserves the trait instantiation of an associated method call, independently of its method binders.
+/// Version 61 adds producer source coordinates to portable callable fragments. Version 60 has no source trailer.
+/// Version 62 distinguishes compiler-provided declarations from refused executable coverage in the surface index.
+/// Version 63 admits a separately authenticated section of caller-instantiable class receiver bodies.
+pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 63;
 
 /// Only the binding-aware combined layout is admitted. Missing input authority cannot be reconstructed from a
 /// native ABI, and a prior layout cannot silently omit initializer transfers, explicit local obligations, returned
 /// views, conditional profiles or the component carrying a view.
-const OLDEST_SUPPORTED_VERSION: u32 = 58;
+const OLDEST_SUPPORTED_VERSION: u32 = 60;
 
 /// Required-field witnesses transported separately from the legacy positional nominal layout.
 #[derive(Serialize, Deserialize)]
@@ -223,6 +237,19 @@ pub enum CoverageReason {
     NoExecutableDeclaration,
 }
 
+impl std::fmt::Display for CoverageReason {
+    /// Explain the producer's recorded reason without disclosing compiler internals or private names.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::UnsupportedConstruct => "the publisher could not compile a form in its body",
+            Self::PrivateDependency => "its body requires an unavailable private declaration",
+            Self::UnresolvedReference => "its body has a reference or type the publisher could not retain",
+            Self::RequiredDeclarationUnavailable => "its body requires another unpublished declaration",
+            Self::NoExecutableDeclaration => "the publisher could not retain an executable declaration",
+        })
+    }
+}
+
 /// One individually decodable execution declaration. Only public index entries are importable roots.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ExecutableDeclaration {
@@ -301,9 +328,31 @@ pub enum ExecutableDeclaration {
     /// A normal enum layout with its checker-proven concrete trait dispatch slots, so a consumer dispatches an
     /// adoption's methods, such as the comparison dunders of `with Ord`, to the enum's own implementations.
     EnumWithTraits(EnumDeclaration, Vec<crate::body_ir::TraitImplementation>),
+    /// Governed receiver frames reachable only by the checked inheritance edge to the public class.
+    ClassReceiverBodies(ClassReceiverBodies),
+}
+
+/// One selected executable declaration and its independently carried diagnostic coordinates.
+pub struct PublishedDeclaration {
+    /// Checked declaration authenticated against the index.
+    pub declaration: ExecutableDeclaration,
+    /// Producer source coordinates when included by the publisher.
+    pub source: Option<PublishedSource>,
 }
 
 impl ExecutableDeclaration {
+    /// The authored callable whose executable statements a consumer may compile.
+    fn portable_body(&self) -> Option<&Body> {
+        match self {
+            Self::Body(body)
+            | Self::NativeBody { body, .. }
+            | Self::DecoratedBody { body, .. }
+            | Self::GenericDecoratedBody { body, .. }
+            | Self::InvocationDecoratedBody { body, .. } => Some(body),
+            _ => None,
+        }
+    }
+
     /// The nominal layout this fragment carries, whichever of the three nominal forms publishes it.
     pub fn nominal(&self) -> Option<&NominalDeclaration> {
         match self {
@@ -391,6 +440,7 @@ impl ExecutableDeclaration {
             }
             Self::Constant(value) => Some(&value.canonical),
             Self::TypeAlias(value) => Some(&value.canonical),
+            Self::ClassReceiverBodies(bodies) => bodies.identity(),
             Self::Static(value) => {
                 if let crate::body_ir::StaticInitializer::Linked(accessors) = &value.initial
                     && (!matches!(
@@ -437,6 +487,18 @@ pub enum DeclarationCoverage {
         /// Canonical checked type declaration that owns this member.
         owner: CanonicalSymbolId,
     },
+    /// The compiler supplies execution from checked facts outside this representation. No payload is required.
+    CompilerProvided,
+}
+
+impl DeclarationCoverage {
+    /// Return the recorded reason that prevents a consumer from executing this declaration.
+    pub fn refusal_reason(&self) -> Option<CoverageReason> {
+        match self {
+            Self::Uncovered(reason) => Some(*reason),
+            Self::Covered { .. } | Self::TypeContext { .. } | Self::CompilerProvided => None,
+        }
+    }
 }
 
 /// Small version-specific index, decoded only after the stable envelope version is accepted.

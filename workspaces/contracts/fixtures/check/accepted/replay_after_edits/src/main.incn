@@ -4,7 +4,7 @@
 #   src/main.incn
 #   deps/values/src/lib.incn
 
-"""Check a program against a function its path dependency publishes."""
+"""Check a program against a function its workspace dependency publishes."""
 
 from pub::values import value
 

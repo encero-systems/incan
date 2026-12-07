@@ -274,6 +274,16 @@ pub(super) fn release_artifacts() {
     }
 }
 
+/// Drop every retained reading, the file-backed Rust ABI indexes included, as an idle worker does.
+pub(super) fn release_all() {
+    release_artifacts();
+    if let Some(store) = ABI.get()
+        && let Ok(mut store) = store.lock()
+    {
+        store.readings.clear();
+    }
+}
+
 /// Whether a reading of the Loaf `name` in `dir` is retained.
 #[cfg(test)]
 pub(super) fn retains_artifact(dir: &Path, name: &str) -> bool {

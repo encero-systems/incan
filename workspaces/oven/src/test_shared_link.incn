@@ -6,7 +6,7 @@ from rust::std::string import String as RustString
 from std.encoding.hex import hexlify
 from std.environ import get_or
 from std.fs import Path
-from std.hash import file_digest
+from std.hash import file_digest, sha256
 from bakery import find, find_executable_payload
 from compiler_facts import admit_fact
 from compiler_graph_records import ReceiptProjectionCache
@@ -22,7 +22,7 @@ from engine_programs import (
 from incan_units import Made, obtain_executable
 from pub::incan_platform.store import SnapshotAdmission, Transaction, commit_group, get, keys_with_prefix
 from scratch import scratch_directory
-from shared_link import shared_arguments
+from shared_link import linkage_key, linked_in, shared_arguments
 from store_path_conversion import snapshot, store_path
 from toolchain import Toolchain, load_toolchain
 from toolchain_types import NativeCrate
@@ -91,15 +91,20 @@ def carrier_toolchain(scratch: Path, carrier: Path, programs: list[Path] = []) -
     """
     driver = scratch.joinpath("toolchain").joinpath("driver")
     attempts = scratch.joinpath("attempts")
+    different = scratch.joinpath("different-witness")
     directory = carrier.parent()
-    listed = "{\"schema\":\"incan.native-shared/1\",\"libraries\":[{\"path\":\""
-    witness = listed + carrier.0 + "\",\"identity\":\"stub\"}]}"
+    legacy = "{\"schema\":\"incan.native-shared/1\",\"libraries\":[{\"path\":\""
+    mut witness = legacy + carrier.0 + "\",\"identity\":\"stub\"}]}"
     mut script = "#!/bin/sh\n[ \"${3:-}\" = --source-graph ] && exit 2\n[ \"$1\" = --resident ] && exit 1\n"
     script += f"printf x >> '{attempts.0}'\n"
     if len(programs) == 0:
         script += f"printf 'compiled program ' > \"$4\"\ncat '{attempts.0}' >> \"$4\"\n"
     else:
         assert len(programs) == 2
+        canonical = "{\"schema\":\"incan.native-shared/2\",\"libraries\":[{\"path\":\""
+        digest = hexlify(sha256.digest(b"carrier"))
+        witness = canonical + carrier.0 + "\",\"name\":\"@rpath/" + carrier.name()
+        witness += "\",\"sha256\":\"" + digest + "\"}]}"
         script += f"if [ \"$(cat '{attempts.0}')\" = x ]; then\n"
         script += f"  cp '{programs[0].0}' \"$4\" || exit 1\nelse\n  cp '{programs[1].0}' \"$4\" || exit 1\nfi\n"
         # The ordinary producer associates its successful, silent checker result with the linked descriptor.
@@ -108,7 +113,9 @@ def carrier_toolchain(scratch: Path, carrier: Path, programs: list[Path] = []) -
         script += "  previous=\"$argument\"\ndone\n"
     script += "chmod +x \"$4\"\n"
     script += f"mkdir -p '{directory.0}'\nprintf carrier > '{carrier.0}'\n"
-    script += "printf '%s' '" + witness + "' > \"$4.native-shared.json\"\nexit 0\n"
+    script += f"if [ -f '{different.0}' ]; then\n"
+    script += "  printf '%s\\n' '" + witness + "' > \"$4.native-shared.json\"\n"
+    script += "else\n  printf '%s' '" + witness + "' > \"$4.native-shared.json\"\nfi\nexit 0\n"
     make_directory(driver.parent())?
     write(driver, script)?
     mut chmod = Command.new("/bin/chmod")
@@ -313,6 +320,13 @@ pub def test_a_standalone_unit_linked_again_to_different_bytes_replaces_its_inde
             assert reason.startswith(f"ambiguous unit {retried.identity}:"), reason
             assert first.payload in reason and retried.payload in reason, reason
     assert read(root.joinpath("attempts"))? == "xxx", "a foreign retry started another link"
+    # Even a byte difference with the same JSON value is a different companion under the retained executable.
+    write(root.joinpath("different-witness"), "\n")?
+    io_result(carrier.unlink())?
+    match captured_link(store, unit, toolchain):
+        Ok(_) => return Err("a changed companion was accepted under the same retained executable")
+        Err(reason) => assert "names different unit payload members" in reason, reason
+    assert read(root.joinpath("attempts"))? == "xxxx"
     verify_project_view_retry(root, launcher, test_runner, launcher_payload, test_payload)?
     return Ok(None)
 
@@ -526,3 +540,58 @@ def indexed_payload(store: Path) -> Result[str, str]:
             unit = decode_program(selector, data)?
             assert Path(unit.binary).name() == unit.binary
             return Ok(unit.payload)
+
+
+pub def test_a_development_executable_is_its_own_unit_in_each_home_that_links_it() -> Result[None, str]:
+    """
+    A development link writes its home's runtime and carrier directories into the executable, so the home is an input
+    of the executable's identity: two homes that share a bakery get two units, never one unit with two outputs (#3929).
+
+    1. One unit linked in two homes has two identities, and each names the home among its changed-input dimensions.
+    2. The same home always gives the same identity, so every tree of one home shares the executable.
+    3. The production selector is the current home's, and a static link names no home.
+    """
+    key = Key(digest="sha256:" + fingerprint(["a program"])?, parts=["sources a"], codegen="codegen")
+    first = linked_in(key, Path("/homes/a"))?
+    second = linked_in(key, Path("/homes/b"))?
+    # 1. Two homes, two units, each naming its home's dimension.
+    assert first.digest != second.digest, first.digest
+    assert first.parts[:-1] == second.parts[:-1] and first.parts[-1] != second.parts[-1], f"{first.parts}"
+    assert first.parts[-1].startswith("installed-home "), first.parts[-1]
+    assert first.codegen == key.codegen
+    # 2. One home, one unit.
+    assert linked_in(key, Path("/homes/a"))?.digest == first.digest
+    # 3. The current home selects; static linkage keeps the ordinary identity.
+    current = home()?.absolute().map_err((error) => error.message())?
+    assert linkage_key(key, true)?.digest == linked_in(key, current)?.digest
+    assert linkage_key(key, false)?.digest == key.digest
+    return Ok(None)
+
+
+pub def test_a_build_that_pins_no_payload_builds_its_own_beside_several() -> Result[None, str]:
+    """
+    One unit identity that holds two executables refuses a lookup by identity alone. A build that pins no payload
+    selects neither: it links its own and pins it, and a build that pins it reuses it (#3870).
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("home").joinpath("bakery")
+    carrier = root.joinpath("native-shared").joinpath("libincan_debug_shared_0123456789abcdef.dylib")
+    toolchain = carrier_toolchain(root, carrier)?
+    unit = program_unit(root.joinpath("app"))?
+    output = root.joinpath("app").joinpath("target").joinpath("incan").joinpath("debug").joinpath("bin").joinpath("app")
+    key = Key(digest="sha256:" + fingerprint(["a development executable with two outputs"])?, parts=["compiler c"])
+    first = linked_unit(store, obtain_executable(unit, toolchain, output, key, true, Some(store))?)?
+    # A carrier the executable loads is gone, so the next build links it again, to other bytes: two variants.
+    io_result(carrier.unlink())?
+    second = linked_unit(store, obtain_executable(unit, toolchain, output, key, true, Some(store))?)?
+    assert second.identity == first.identity and second.payload != first.payload
+    assert lookup_ambiguity(store, first, second) == "ambiguous"
+    made = obtain_executable(unit, toolchain, output, key, true, Some(store))?
+    assert made.native_bakes == 1 and read(root.joinpath("attempts"))? == "xxx", "the build did not link its own"
+    own = linked_unit(store, made)?
+    assert own.identity == first.identity and own.payload != first.payload and own.payload != second.payload
+    reused = obtain_executable(unit, toolchain, output, key, true, Some(store), retry=Some(own))?
+    assert reused.native_bakes == 0 and read(root.joinpath("attempts"))? == "xxx", "the pinned build linked again"
+    assert linked_unit(store, reused)?.payload == own.payload
+    return Ok(None)

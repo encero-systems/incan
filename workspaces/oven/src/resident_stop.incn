@@ -2,7 +2,9 @@
 
 from bakery import bakery
 from engine_endpoint import stop_engines
+from home import owners_dir
 from resident_endpoints import withdraw_worker_sockets
+from pub::incan_platform.resident_processes import SNAPSHOT_WORKER_DIRECTORY
 
 
 pub model Stopped:
@@ -16,11 +18,14 @@ pub def stop_residents() -> Result[Stopped, str]:
     """
     Stop the resident processes of the selected home.
 
-    1. Stop every engine serving the home's bakery, of any generation, and wait until each has exited.
-    2. Withdraw the socket of every compiler worker of the home. A worker that nothing can reach retires after the
-       requests it already holds, and no later request reaches it.
+    1. Stop every engine serving the selected Bakery and wait until each has exited.
+    2. Withdraw the compiler sockets of the Bakery's snapshot workers and the selected home. A worker that nothing
+       can reach retires after the requests it already holds.
     """
     # 1. The engines exit before this returns.
-    engines = stop_engines(bakery()?).map_err((refusal) => refusal.detail)?
+    store = bakery()?
+    engines = stop_engines(store).map_err((refusal) => refusal.detail)?
     # 2. The compiler workers can no longer be reached.
-    return Ok(Stopped(engines=engines, workers=withdraw_worker_sockets()?))
+    snapshots = withdraw_worker_sockets(store.joinpath(SNAPSHOT_WORKER_DIRECTORY))?
+    workers = withdraw_worker_sockets(owners_dir()?)?
+    return Ok(Stopped(engines=engines, workers=snapshots + workers))

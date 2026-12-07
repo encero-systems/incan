@@ -1,0 +1,12 @@
+# behavior: A named function that keeps its plain parameter cannot receive a shared input when that value has no clone (#2947).
+# expect-diagnostic: INCAN-T0001
+
+from rust::std::sync import Mutex
+
+
+def keep(value: Mutex[int]) -> Mutex[int]:
+    return value
+
+
+def convert() -> (Borrowed[Mutex[int]]) -> Mutex[int]:
+    return keep

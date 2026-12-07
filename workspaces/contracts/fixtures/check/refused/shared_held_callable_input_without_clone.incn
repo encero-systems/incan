@@ -1,0 +1,10 @@
+# behavior: A held callable whose plain input needs its own value refuses a shared slot when no clone exists (#2947).
+# expect-diagnostic: INCAN-T0001
+
+from rust::std::sync import Mutex
+
+def invoke(callback: (Borrowed[Mutex[int]]) -> bool, value: Borrowed[Mutex[int]]) -> bool:
+    return callback(value)
+
+def forward(held: (Mutex[int]) -> bool, value: Borrowed[Mutex[int]]) -> bool:
+    return invoke(held, value)

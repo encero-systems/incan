@@ -5,11 +5,11 @@ use incan_mir_plan_native::{
     OperandKind, Parameter, Place, PlanType, Projection, RvalueKind, SourceSpan, StaticCell, TerminatorKind, Unwind,
     assign as plan_assign, block as plan_block, place as plan_place, source_span as plan_span,
 };
-use incan_semantics_core::IncanType;
 use incan_semantics_core::body_ir::{
     AggregateKind, ArgumentElement, Body, BodyIrModule, Constant as SourceConstant, GlobalPlace, GlobalWritePolicy,
     Operand as SourceOperand, OwnershipFact, Place as SourcePlace, PlaceElem, Rvalue, StaticInitializer,
 };
+use incan_semantics_core::{IncanType, SemanticSourceTargetKind};
 
 use crate::assignments::lower_local_assignment;
 use crate::carrier_operands::element_operand;
@@ -27,23 +27,26 @@ use crate::computed_statics::{
 };
 use crate::decls::{static_accessors, static_slot};
 use crate::decorator_caches::DecoratorFrame;
+use crate::element_borrows::borrow_element_mut;
+use crate::element_places::has_element_steps;
 use crate::frame::{Builder, external_call, forget_owned, literal, place_type, read_place, temporary, terminate_call};
 use crate::frame_instances::{FunctionNames, append_synthesized, function_names, merge_externals, named_functions};
+use crate::frozen_plan::frozen_observation_type;
 use crate::function_frames::lower_function;
 use crate::hashed_collections::dictionary_value_read;
-use crate::layout_types::{mutable_receiver_type, native_source_type};
-use crate::list_values::{list_assignment, list_base_place, projected_element_read, value_operand};
-use crate::lists::{is_list, is_owned_list, list_element, require_list_shape};
+use crate::layout_types::{mutable_receiver_type, native_source_type, shared_receiver_type};
+use crate::list_methods::set_list_element;
+use crate::list_values::{list_assignment, list_base_place, list_index_operand, projected_element_read, value_operand};
+use crate::lists::{is_owned_list, list_element};
 use crate::lowering::Inventories;
 use crate::matches::read_generic_decorator;
-use crate::models::{field_path, field_step_type, model_type};
+use crate::models::{field_path, model_type};
 use crate::numerics::numeric_carrier;
+use crate::options::none_operand;
 use crate::plan_indices::plan_index;
 use crate::program_context::ProgramContext;
 use crate::statements::is_nominal_type;
-use crate::static_guards::{
-    FieldCopy, field_copier, field_copy, guarded_dictionary_static, guarded_insert, uncloned_enum,
-};
+use crate::static_guards::{FieldCopy, field_copier, field_copy, guarded_dictionary_static, guarded_insert};
 use crate::string_input::{SyntheticFrame, synthetic_builder};
 use crate::type_parameters::merge_instance_requests;
 
@@ -278,7 +281,7 @@ fn lower_literal_static(
 
 /// Whether a loaded static value owns resources its frame must drop, rather than being a plain copy.
 pub fn snapshot_owns(ty: &PlanType) -> bool {
-    if numeric_carrier(ty) || matches!(ty, PlanType::Bool | PlanType::Unit | PlanType::FrozenStr) {
+    if numeric_carrier(ty) || matches!(ty, PlanType::Bool | PlanType::Unit) || frozen_observation_type(ty) {
         return false;
     }
     !callable_copy_type(ty)
@@ -406,11 +409,10 @@ fn read_computed_static(
         }
         _ => {}
     }
+    let indexed = projected && has_element_steps(builder, ty.clone(), &value.projection)?;
     if projected {
-        match guarded_field(builder, value, slot, &ty, span)? {
-            GuardedField::Read(field, owned) => return Ok(read_place(field, owned, span)),
-            GuardedField::Uncloned => return Err("unsupported Body IR static enum field without retained Clone".into()),
-            GuardedField::Unread => {}
+        if !indexed && let Some((field, owned)) = guarded_field(builder, value, slot, &ty, span)? {
+            return Ok(read_place(field, owned, span));
         }
         // A keyed read borrows the stored dictionary under its guard instead of copying it into a snapshot.
         if let Some(entry) = read_guarded_dictionary_entry(builder, value, slot, &ty, span)? {
@@ -424,7 +426,7 @@ fn read_computed_static(
     if is_collection(&ty) {
         return dictionary_value_read(builder, value, snapshot, span);
     }
-    if is_owned_collection(&ty) {
+    if indexed || is_owned_collection(&ty) {
         return projected_element_read(builder, value, snapshot, 0, span);
     }
     let selected = snapshot_projection(builder, value, snapshot, span)?;
@@ -435,16 +437,6 @@ fn read_computed_static(
     target_read(builder, selected, fact, span)
 }
 
-/// What a guarded field read found for one projection.
-enum GuardedField {
-    /// The field copied out under the guard into this frame-owned local, and whether that local owns resources.
-    Read(Place, bool),
-    /// An enum field whose declaration retains no Clone.
-    Uncloned,
-    /// A projection this route does not read: a payload, an index, or a carrier it cannot copy.
-    Unread,
-}
-
 /// Copy one selected field of a model static under its actual shared storage guard, never its unrelated fields: a
 /// plain value is copied and an owned one cloned, into a local of this frame made before any later write.
 fn guarded_field(
@@ -453,9 +445,9 @@ fn guarded_field(
     slot: usize,
     owner: &PlanType,
     span: &SourceSpan,
-) -> Result<GuardedField, String> {
+) -> Result<Option<(Place, bool)>, String> {
     let PlanType::Model(index, name) = owner else {
-        return Ok(GuardedField::Unread);
+        return Ok(None);
     };
     let receiver = PlanType::ModelRef(*index, name.clone());
     let fields = field_path(
@@ -465,17 +457,14 @@ fn guarded_field(
         value.projection.len(),
     )?;
     let Some(last) = fields.last() else {
-        return Ok(GuardedField::Unread);
+        return Ok(None);
     };
     if fields.iter().any(|field| field.variant >= 0) {
-        return Ok(GuardedField::Unread);
+        return Ok(None);
     }
     let result = last.ty.clone();
-    if uncloned_enum(builder, &result) {
-        return Ok(GuardedField::Uncloned);
-    }
     let Some(copy) = field_copy(builder, &result, span)? else {
-        return Ok(GuardedField::Unread);
+        return Err(format!("invalid checked static field copy for {result:?}"));
     };
     let owned = matches!(copy, FieldCopy::Clone { .. });
     let name = format!(
@@ -494,7 +483,7 @@ fn guarded_field(
     if owned {
         builder.owned.push(output.local);
     }
-    Ok(GuardedField::Read(output, owned))
+    Ok(Some((output, owned)))
 }
 
 /// One synthesized StaticMethod accessor: its name, borrowed receiver, result and the call it makes.
@@ -618,16 +607,24 @@ fn load_computed_static(builder: &mut Builder, slot: usize, ty: &PlanType, span:
     let snapshot = temporary(builder, ty.clone(), span);
     let declaration = &builder.program.statics[slot];
     if let Some(accessors) = linked_static(declaration) {
-        let path = linked_static_item(declaration, &accessors.load).ok_or("linked static has no declaring Loaf")?;
-        external_call(
-            builder,
-            &path,
-            Vec::new(),
-            ty.clone(),
-            Vec::new(),
-            snapshot.clone(),
-            span,
-        );
+        if matches!(
+            declaration.canonical.kind,
+            SemanticSourceTargetKind::Static | SemanticSourceTargetKind::Const
+        ) {
+            let callee = linked_snapshot_callee(builder, slot, ty, span)?;
+            terminate_call(builder, callee, Vec::new(), snapshot.clone(), span);
+        } else {
+            let path = linked_static_item(declaration, &accessors.load).ok_or("linked static has no declaring Loaf")?;
+            external_call(
+                builder,
+                &path,
+                Vec::new(),
+                ty.clone(),
+                Vec::new(),
+                snapshot.clone(),
+                span,
+            );
+        }
     } else {
         terminate_call(
             builder,
@@ -641,6 +638,43 @@ fn load_computed_static(builder: &mut Builder, slot: usize, ty: &PlanType, span:
         builder.owned.push(snapshot.local);
     }
     Ok(snapshot)
+}
+
+/// Request an owned snapshot at the linked read. The declaring Loaf only supplies the guard and never requires
+/// Clone to publish a cell. The reader selects Clone for an owning carrier and copies a plain carrier in place.
+fn linked_snapshot_callee(
+    builder: &mut Builder,
+    slot: usize,
+    ty: &PlanType,
+    span: &SourceSpan,
+) -> Result<CalleeKind, String> {
+    let receiver = shared_receiver_type(ty.clone())?;
+    let copy = if snapshot_owns(ty) {
+        let path = "core::clone::Clone::clone";
+        builder.externals.push(ExternalFunction {
+            path: path.into(),
+            type_arguments: vec![ty.clone()],
+            parameters: vec![receiver.clone()],
+            return_type: ty.clone(),
+            span: span.clone(),
+        });
+        FieldCopy::Clone {
+            reference: receiver.clone(),
+            callee: CalleeKind::Instantiated(path.into(), vec![ty.clone()]),
+        }
+    } else {
+        FieldCopy::Copy
+    };
+    let name = format!(
+        "{}__incan_static_snapshot_{slot}_{}",
+        builder.name,
+        builder.synthesized.len()
+    );
+    let callee = guarded_static_call(builder, slot, name.clone(), false)?;
+    builder
+        .synthesized
+        .push(field_copier(name, receiver, ty.clone(), Vec::new(), copy, span));
+    Ok(callee)
 }
 
 /// The plan place an element read selected, for a caller that needs storage rather than a value.
@@ -668,8 +702,10 @@ pub fn computed_static_root(
         return Ok(None);
     }
     let ty = static_carrier(builder, global)?;
+    let indexed = has_element_steps(builder, ty.clone(), &value.projection)?;
     if !value.projection.is_empty()
-        && let GuardedField::Read(field, _) = guarded_field(builder, value, slot, &ty, span)?
+        && !indexed
+        && let Some((field, _)) = guarded_field(builder, value, slot, &ty, span)?
     {
         return Ok(Some(field));
     }
@@ -683,7 +719,7 @@ pub fn computed_static_root(
     if value.projection.is_empty() {
         return Ok(Some(snapshot));
     }
-    if is_owned_collection(&ty) {
+    if indexed || is_owned_collection(&ty) {
         let selected = projected_element_read(builder, value, snapshot, 0, span)?;
         return Ok(Some(selected_place(selected)?));
     }
@@ -692,28 +728,10 @@ pub fn computed_static_root(
 
 /// The checked carrier a static place selects, without reading the static.
 pub fn computed_static_type(builder: &Builder, value: &SourcePlace, global: &GlobalPlace) -> Result<PlanType, String> {
-    let mut ty = static_carrier(builder, global)?;
-    for projection in &value.projection {
-        match projection {
-            PlaceElem::Index(_) if is_collection(&ty) => {
-                let types = collection_arguments(&ty);
-                if types.len() != 2 {
-                    return Err("unsupported Body IR computed static set indexing".into());
-                }
-                ty = types[1].clone();
-                continue;
-            }
-            PlaceElem::Index(_) if is_list(&ty) => {
-                let (leaf, depth) = require_list_shape(&ty, "unsupported Body IR computed static list indexing")?;
-                ty = list_element(&leaf, depth);
-                continue;
-            }
-            PlaceElem::Slice { .. } if is_list(&ty) => continue,
-            _ => {}
-        }
-        ty = field_step_type(builder.tables(), &ty, projection)?;
-    }
-    Ok(ty)
+    let root = static_carrier(builder, global)?;
+    value.projection.iter().try_fold(root, |ty, projection| {
+        crate::element_places::projected_type(builder, ty, projection)
+    })
 }
 
 /// Select a static place's checked field and payload path inside its loaded copy.
@@ -822,7 +840,9 @@ pub fn write_static(
     value: &Rvalue,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    if global.write_policy != GlobalWritePolicy::Rebindable {
+    if global.write_policy == GlobalWritePolicy::ReadOnly
+        || (destination.projection.is_empty() && global.write_policy != GlobalWritePolicy::Rebindable)
+    {
         return Err("unsupported Body IR static write policy".into());
     }
     let slot = static_slot(&builder.program.statics, global)?;
@@ -832,6 +852,17 @@ pub fn write_static(
         model_type(builder.constructors(), builder.nominals(), &global.ty, "")?
     };
     if !destination.projection.is_empty() {
+        if let PlanType::List(leaf, depth) = &ty
+            && has_native_static_cell(&builder.program.statics[slot])
+        {
+            let count = destination.projection.len();
+            let indexed_depth = plan_index(count);
+            if indexed_depth > *depth {
+                return Err("unsupported Body IR static list projection beyond its list depth".into());
+            }
+            let selected = list_element(leaf, depth - indexed_depth + 1);
+            return write_guarded_list(builder, destination, slot, ty, selected, value, span);
+        }
         if is_computed_static(&builder.program.statics[slot]) && matches!(ty, PlanType::Model(..)) {
             return write_guarded_static_field(module, builder, destination, global, value, ty, span);
         }
@@ -843,6 +874,140 @@ pub fn write_static(
     let target = temporary(builder, ty, span);
     lower_local_assignment(module, builder, target.clone(), value, span)?;
     persist_static_value(builder, global, target, span)
+}
+
+/// Evaluate the checked indexes and replacement before taking the static's exclusive guard.
+fn write_guarded_list(
+    builder: &mut Builder,
+    destination: &SourcePlace,
+    slot: usize,
+    ty: PlanType,
+    element: PlanType,
+    value: &Rvalue,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    let Rvalue::Use(value) = value else {
+        return Err("unsupported Body IR static list indexed rvalue".into());
+    };
+    let replacement = match value {
+        SourceOperand::Constant(SourceConstant::None) => none_operand(builder, &element, span)?,
+        _ => element_operand(builder, value, &element, span)?,
+    };
+    let index_count = destination.projection.len();
+    let mut operands = Vec::with_capacity(index_count + 1);
+    for index in 0..index_count {
+        operands.push(list_index_operand(builder, destination, index, span)?);
+    }
+    operands.push(replacement);
+    let name = format!(
+        "{}__incan_static_list_write_{slot}_{}",
+        builder.name,
+        builder.synthesized.len()
+    );
+    let inputs = GuardedListWrite {
+        name: &name,
+        reference: mutable_receiver_type(ty)?,
+        index_count,
+        element,
+    };
+    synthesize_guarded_list_writer(builder, inputs, span)?;
+    let declaration = &builder.program.statics[slot];
+    if is_computed_static(declaration) {
+        let owner = static_owner(declaration);
+        initialize_module_statics(builder, &owner, span);
+    }
+    let output = temporary(builder, PlanType::Unit, span);
+    let callee = guarded_static_call(builder, slot, name, true)?;
+    terminate_call(builder, callee, operands, output, span);
+    Ok(())
+}
+
+/// The already-resolved inputs to a list write accessor.
+struct GuardedListWrite<'a> {
+    name: &'a str,
+    reference: PlanType,
+    index_count: usize,
+    element: PlanType,
+}
+
+/// Inside the guard, use the same bounds checks, nested borrows and replacement as a local list write.
+fn synthesize_guarded_list_writer(
+    builder: &mut Builder,
+    write: GuardedListWrite<'_>,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    let GuardedListWrite {
+        name,
+        reference,
+        index_count,
+        element,
+    } = write;
+    let element_local = plan_index(index_count) + 2;
+    let owns_value = snapshot_owns(&element);
+    let mut parameters = vec![Parameter {
+        name: "__incan_list".into(),
+        ty: reference,
+        span: span.clone(),
+    }];
+    for index in 0..index_count {
+        parameters.push(Parameter {
+            name: format!("__incan_index_{index}"),
+            ty: PlanType::Int,
+            span: span.clone(),
+        });
+    }
+    parameters.push(Parameter {
+        name: "__incan_value".into(),
+        ty: element,
+        span: span.clone(),
+    });
+    let locals = std::iter::once(PlanType::Unit)
+        .chain(parameters.iter().map(|parameter| parameter.ty.clone()))
+        .map(|ty| Local { ty, span: span.clone() })
+        .collect();
+    let frame = SyntheticFrame {
+        locals,
+        parameter_count: plan_index(parameters.len()),
+        file: span.file.to_string(),
+        module_identity: builder.module_identity.clone(),
+        unions: Vec::new(),
+        intrinsics: Vec::new(),
+        name: name.into(),
+        owned: if owns_value { vec![element_local] } else { Vec::new() },
+    };
+    let mut writer = synthetic_builder(builder.program.clone(), frame);
+    writer.new_block(span);
+    let mut receiver = plan_place(1, span);
+    for index in 2..element_local - 1 {
+        receiver = borrow_element_mut(
+            &mut writer,
+            receiver,
+            read_place(plan_place(index, span), false, span),
+            span,
+        )?;
+    }
+    let index = read_place(plan_place(element_local - 1, span), false, span);
+    let value = read_place(plan_place(element_local, span), owns_value, span);
+    set_list_element(&mut writer, receiver, index, value, span)?;
+    writer.emit(plan_assign(
+        plan_place(0, span),
+        RvalueKind::Use(literal(Constant::Unit, span)),
+        span,
+    ));
+    writer.finish(TerminatorKind::Return, span);
+    builder.externals.extend(writer.externals);
+    synthesize(
+        builder,
+        Function::new(
+            name.into(),
+            parameters,
+            PlanType::Unit,
+            writer.locals,
+            writer.blocks,
+            span.clone(),
+        ),
+    );
+    Ok(())
 }
 
 /// Evaluate the replacement before locking storage, then replace only the checked field under its exclusive guard.

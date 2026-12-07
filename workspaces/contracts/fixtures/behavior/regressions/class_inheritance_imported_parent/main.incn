@@ -1,0 +1,18 @@
+# behavior: An imported ancestor's private helper and computed property retain their identities when a subclass reuses its public implementation (#4021)
+# expect-stdout:
+#   14
+#   17
+
+from base import Parent
+
+class Child extends Parent:
+    pub tag: int = 3
+
+class Grandchild extends Child:
+    pub property reported -> int:
+        return self.value + self.tag + 7
+
+
+def main() -> None:
+    println(Child(value=7).read())
+    println(Grandchild(value=7).read())

@@ -1,11 +1,12 @@
 //! One unit through the native pipeline: check its source, lower its plan, and compile or hand off rustc.
 
 use super::{
-    Arc, BTreeSet, CheckedProgram, Dependencies, LibraryManifest, LoafNativeClosure, NativeAnchors,
+    Arc, BTreeSet, CanonicalSymbolId, CheckedProgram, Dependencies, LibraryManifest, LoafNativeClosure, NativeAnchors,
     NativeUnionDeclaration, Path, PathBuf, PlanAdmissions, PreparedSurface, RefusalReceipt, RuntimePlanRecords,
     UnitCompiled, UnitDescription, UnitKind, callable_products, census_complete, check_compilation_source,
     checked_program, lower_compilation_plan, macro_externs, native_crate_name, parse_dependencies,
-    prepare_loaf_publication, prepare_native_executable_surface, publish_native_unions, reached_names,
+    prepare_loaf_publication, prepare_native_executable_surface, publication_sources, publish_native_unions,
+    reached_names, report_uncovered_declarations,
 };
 
 /// Compile one unit with the invocation's immutable-input retention policy; source checking and native execution
@@ -34,7 +35,8 @@ pub(super) fn compile_unit(
     if census_complete(&mut checked.program, checked.kind, checked.overflow_checks)? {
         return Ok(UnitCompiled::InProcess);
     }
-    let lowered = checked.lower()?;
+    let receipt = checked.receipt.clone();
+    let lowered = receipt.checked_warnings(|| checked.lower())?;
     checked.compile_native(lowered, arguments, hands_off)
 }
 
@@ -161,9 +163,9 @@ impl CheckedUnit<'_> {
         // Checking freed its analysis and the session; return those pages before lowering allocates its contexts.
         incan_platform::release_free_heap();
         self.timing.mark("checked_heap_released");
-        let mut surface = prepare_native_executable_surface(program)?;
-        let linked_static_exports = surface.as_mut().map_or_else(Arc::default, |surface| {
-            Arc::new(std::mem::take(&mut surface.linked_statics))
+        let mut fragments = prepare_native_executable_surface(program)?;
+        let linked_static_exports = fragments.as_mut().map_or_else(Arc::default, |surface| {
+            Arc::new(std::mem::take(&mut surface.fragments.linked_statics))
         });
         let mut published_unions = Vec::new();
         let mut runtime_records = RuntimePlanRecords::read(self.dependencies.plan_products());
@@ -174,6 +176,7 @@ impl CheckedUnit<'_> {
             self.overflow_checks,
             &self.source_path,
             &self.receipt,
+            &self.loaves,
             &mut published_unions,
             &linked_static_exports,
             self.native_products.take(),
@@ -185,6 +188,21 @@ impl CheckedUnit<'_> {
             &mut runtime_records,
             &mut plan_admissions,
         )?;
+        let surface = fragments
+            .zip(program.manifest.as_ref())
+            .map(|(surface, manifest)| {
+                let sources = publication_sources(program, &self.project_root);
+                let native_export = |identity: &CanonicalSymbolId| {
+                    let name = incan_semantics_core::encode_incan_symbol_identity(identity);
+                    plan.exports.iter().any(|export| export.name == name)
+                };
+                let surface = surface
+                    .encode(manifest, true, native_export, &sources)
+                    .map_err(|error| error.to_string())?;
+                report_uncovered_declarations(manifest, &surface, &sources);
+                Ok::<_, String>(surface)
+            })
+            .transpose()?;
         self.timing.mark("plan_lowered");
         let tests = crate::test_unit::report(&program.tests, &plan.tests)?;
         if let (Some(products), Some(report)) = (
@@ -338,7 +356,7 @@ fn library_publication(
     let prepared = prepare_loaf_publication(
         &directory,
         manifest,
-        surface.ok_or("library plan has no prepared executable surface")?.bytes,
+        surface.ok_or("library plan has no prepared executable surface")?,
         &closure,
         anchors,
         program.graph.as_deref(),

@@ -35,6 +35,15 @@ const FANOUT_APP_READER: str = "from pub::provider.second import second_value\n\
 const FANOUT_APP_CONTROL: str = "pub def unchanged_marker() -> int:\n    \"\"\"Read an independent owner in every run.\"\"\"\n    return 7\n"
 
 
+pub def write_borrowing_provider(provider: Path) -> Result[None, str]:
+    """Write the path Loaf whose Rust-backed `value` supplies a checked borrow shape."""
+    for directory in [provider.joinpath("src"), provider.joinpath("rust/src")]:
+        io_result(directory.mkdir(true, true))?
+    write(provider.joinpath("loaf.toml"), PROVIDER_MANIFEST)?
+    write(provider.joinpath("src/lib.incn"), PROVIDER_SOURCE)?
+    return write(provider.joinpath("rust/src/lib.rs"), BORROWED_RUST)
+
+
 pub def verify_rust_argument_borrow_return(binary: str, root: Path) -> Result[None, str]:
     """Keep one ordinary Records store for the historical executable and both shape transitions."""
     io_result(root.mkdir(true, true))?
@@ -52,10 +61,10 @@ def verify_borrow_transitions(binary: str, root: Path, store: Path) -> Result[No
     """Change only the Rust argument, and return to the same executable after its caller evidence changes."""
     app = root.joinpath("app")
     provider = root.joinpath("provider")
-    for directory in [app.joinpath("src"), provider.joinpath("src"), provider.joinpath("rust/src")]:
-        io_result(directory.mkdir(true, true))?
-    write(provider.joinpath("loaf.toml"), PROVIDER_MANIFEST)?
-    write(provider.joinpath("src/lib.incn"), PROVIDER_SOURCE)?
+    io_result(app.joinpath("src").mkdir(true, true))?
+    # The provider is a member of the app's workspace, so its edits reach the app with no re-admission.
+    write(root.joinpath("loaf.toml"), "[workspace]\nmembers = [\"app\", \"provider\"]\n")?
+    write_borrowing_provider(provider)?
     write(provider.joinpath("src/second.incn"), FANOUT_PROVIDER_SECOND)?
     write(app.joinpath("loaf.toml"), APP_MANIFEST)?
     write(app.joinpath("src/main.incn"), FANOUT_APP_MAIN)?
@@ -68,7 +77,6 @@ def verify_borrow_transitions(binary: str, root: Path, store: Path) -> Result[No
         trace_root = Path(evidence).joinpath("rust-borrow-return-" + root.parent().name())
     trace = attempt_trace(trace_root, "trace")?
 
-    write(native, BORROWED_RUST)?
     _seed_report, seed = run_fanout_probe(binary, app, store, trace, "seed", "9\n5\n7\n")?
     seed_handle, _seed_unit = selected_fanout_program(store, settlement_window(trace, seed)?)?
     control = control_namespace(store)?
@@ -571,6 +579,8 @@ pub def verify_rust_source_edit_rebuild(binary: str, root: Path) -> Result[None,
     io_result(provider.joinpath("src").mkdir(true, true))?
     io_result(provider.joinpath("rust/src").mkdir(true, true))?
     io_result(app.joinpath("src").mkdir(true, true))?
+    # The provider is a member of the app's workspace, so its edits reach the app with no re-admission.
+    write(root.joinpath("loaf.toml"), "[workspace]\nmembers = [\"app\", \"provider\"]\n")?
     write(
         provider.joinpath("loaf.toml"),
         "[project]\nname = \"rust_edit_provider\"\nversion = \"0.1.0\"\n\n[rust]\nname = \"rust_edit_native\"\ntype = \"lib\"\nedition = \"2024\"\n\n[rust.source]\nroot = \"rust\"\n",
@@ -672,6 +682,21 @@ pub def require_retained_dependency_reader(
         assert proof_count(report, "body_evaluations")? == len(checked_provider) + len(app_owners), diagnostic
         return Ok(None)
     return Err("dependency edit did not issue its application unit")
+
+
+pub def rechecked_application_owners(
+    trace: Path, pid: int, command: str, app: Path, allowed: Dict[str, str],
+) -> Result[list[str], str]:
+    """The program owners one request checked again in its issued program compile, or none when it issued none."""
+    request = client_request(trace, pid, app, command)?
+    window = settlement_window(trace, request)?
+    workers = compiler_activations(trace, request)?
+    source = app.joinpath("src/main.incn")
+    match dependency_compile(window, workers, app, source, "program")?:
+        Some(selected) =>
+            owners = app_statement_owners(selected.activation.invocations, source, allowed)?
+            return Ok(sorted(owners.keys()))
+        None => return Ok([])
 
 
 model DependencyCompile:

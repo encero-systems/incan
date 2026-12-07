@@ -38,7 +38,7 @@ const NAMED_CHANGES: int = 20
 
 pub def bundle_inputs() -> list[str]:
     """The committed files outside the source trees and program projects that the release reads into a toolchain."""
-    return [REGISTRY_CHECKSUMS, RELEASE_TRUST, C_TOOLCHAIN_PINS, ARCHIVE_WRITER_PROJECT]
+    return [REGISTRY_CHECKSUMS, RELEASE_TRUST, C_TOOLCHAIN_PINS, ARCHIVE_WRITER_PROJECT, "loaf.toml"]
 
 
 pub def toolchain_source(path: str, programs: list[ReleaseProgram]) -> bool:

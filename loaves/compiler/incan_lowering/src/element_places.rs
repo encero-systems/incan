@@ -9,6 +9,7 @@ use incan_semantics_core::body_ir::{Place as SourcePlace, PlaceElem};
 
 use crate::collections::{collection_arguments, is_collection};
 use crate::frame::Builder;
+use crate::frozen_plan::frozen_read_type;
 use crate::lists::{is_list, list_element, list_shape};
 use crate::model_lists::structural_prefix;
 use crate::models::field_step_type;
@@ -18,9 +19,9 @@ use crate::slice_inputs::{slice_element, slice_list_type};
 /// Whether a local place selects a collection element or text slice rather than storage a native place can name.
 ///
 /// Such a place is rooted at a list, dictionary or text value, or indexes a sequence after a structural field, payload
-/// or tuple element prefix. A global place keeps its static read path and is never an element place here.
+/// or tuple element prefix. A lone dereference reborrows the whole referent. A global place keeps its static path.
 pub fn is_element_place(builder: &Builder, source: &SourcePlace) -> Result<bool, String> {
-    if source.projection.is_empty() {
+    if matches!(source.projection.as_slice(), [] | [PlaceElem::Deref]) {
         return Ok(false);
     }
     let Some(local) = source.local_id() else {
@@ -76,8 +77,35 @@ pub fn element_prefix_type(builder: &Builder, source: &SourcePlace, count: usize
     Ok(ty)
 }
 
+/// Distinguish structural tuple indices from indexed or sliced storage that requires an accessor.
+pub(crate) fn has_element_steps(
+    builder: &Builder,
+    mut ty: PlanType,
+    projections: &[PlaceElem],
+) -> Result<bool, String> {
+    if !projections
+        .iter()
+        .any(|step| matches!(step, PlaceElem::Index(_) | PlaceElem::Slice { .. }))
+    {
+        return Ok(false);
+    }
+    for step in projections {
+        if matches!(step, PlaceElem::Slice { .. })
+            || (matches!(step, PlaceElem::Index(_))
+                && !matches!(
+                    ty,
+                    PlanType::Tuple(_) | PlanType::TupleRef(_) | PlanType::TupleMutRef(_)
+                ))
+        {
+            return Ok(true);
+        }
+        ty = projected_type(builder, ty, step)?;
+    }
+    Ok(false)
+}
+
 /// Select one step's carrier: an indexed Unicode scalar string, collection element, slice, field or tuple element.
-fn projected_type(builder: &Builder, ty: PlanType, projection: &PlaceElem) -> Result<PlanType, String> {
+pub(crate) fn projected_type(builder: &Builder, ty: PlanType, projection: &PlaceElem) -> Result<PlanType, String> {
     let source = match ty {
         PlanType::FrozenCollectionRef(name, elements) => PlanType::FrozenCollection(name, elements),
         other => other,
@@ -135,15 +163,6 @@ fn projected_type(builder: &Builder, ty: PlanType, projection: &PlaceElem) -> Re
         _ => {}
     }
     field_step_type(builder.tables(), &source, projection)
-}
-
-/// Observe ordinary static text and bytes as owned values; explicitly frozen wrappers keep their exact identity.
-fn frozen_read_type(storage: &PlanType) -> PlanType {
-    match storage {
-        PlanType::StaticText => PlanType::String,
-        PlanType::StaticBytes => PlanType::List(ListLeaf::U8, 1),
-        other => other.clone(),
-    }
 }
 
 /// A dictionary index selects its value type; a set has no indexable elements.

@@ -1,6 +1,6 @@
 """A build counts the checked bodies the compiler restored, never the records the engine merely selected for it."""
 
-from pub::incan_platform.store import SnapshotAdmission, begin
+from pub::incan_platform.store import begin
 from pub::incan_platform.store import snapshot as store_snapshot
 from pub::incan_platform.store.memory import root as memory_root
 from pub::internal_models import CompiledBodyOutputs, CompiledBodyValue, encode_compiled_body_rows
@@ -67,9 +67,9 @@ def verify_provider_companions(directory: Path) -> Result[None, str]:
         Err(reason) => work.record("missing provider", ProviderBodyCount(incomplete=reason))
     incomplete = work.total()
     assert incomplete.evaluations == 1 and incomplete.incomplete.startswith("missing provider:")
-    mut admission = SnapshotAdmission.for_store(memory_root())
+    home = store_result(store_snapshot(memory_root()))?
     outcome = ProgramOutcome(code=0, body_evaluations=incomplete.evaluations, incomplete_provider_proof=incomplete.incomplete)
-    assert prepare_report(admission, "incomplete-provider", CaptureCounters(), outcome).is_err()
+    assert prepare_report(home, "incomplete-provider", CaptureCounters(), outcome).is_err()
     return Ok(None)
 
 

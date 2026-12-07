@@ -10,10 +10,13 @@ prefix is a legacy spelling: relative to the Loaf's directory, or absolute as wr
 
 from std.fs import Path
 from std.json import JsonValue
+from pub::incan_platform.error_text import io_result
 from home_paths import bakery, toolchain_directory
 from toolchain import located
 from toolchain_types import NativeCrate
 
+# The file that makes a directory a toolchain directory.
+const TOOLCHAIN_MANIFEST: str = "toolchain.json"
 # The schema of a published Loaf native closure whose references are anchored.
 pub const NATIVE_CLOSURE_SCHEMA: str = "incan.native-closure/2"
 # The schema of a Rust facet's anchored `native.json`.
@@ -35,6 +38,10 @@ pub model NativeAnchors:
 
     pub toolchain: str
     pub bakery: str
+    # The toolchain directory's trees that are links into an installed toolchain, as a compiler home selects its
+    # installation's `native` tree: each tree's name and its physical spelling. A path under one is inside the
+    # selected toolchain and is anchored there, not written by the generation its link names today.
+    pub linked: list[Tuple[str, str]] = []
 
     pub def arguments(self) -> list[str]:
         """The compiler options that give a unit compilation the same anchors."""
@@ -43,7 +50,25 @@ pub model NativeAnchors:
 
 pub def native_anchors() -> Result[NativeAnchors, str]:
     """The selected toolchain's directory and this process's bakery, each in its physical spelling when it exists."""
-    return Ok(NativeAnchors(toolchain=physical(toolchain_directory()?)?, bakery=physical(bakery()?)?))
+    toolchain = physical(toolchain_directory()?)?
+    return Ok(NativeAnchors(toolchain=toolchain, bakery=physical(bakery()?)?, linked=linked_trees(Path(toolchain))?))
+
+
+pub def linked_trees(toolchain: Path) -> Result[list[Tuple[str, str]], str]:
+    """
+    The trees of `toolchain` that link to the same-named tree of another toolchain directory, in physical spelling.
+    A link elsewhere, such as the runtime sysroot in the home's cache, is not part of an installed toolchain.
+    """
+    if not toolchain.is_dir():
+        return Ok([])
+    mut linked: list[Tuple[str, str]] = []
+    for entry in io_result(toolchain.iterdir())?:
+        if not entry.is_symlink() or not entry.is_dir():
+            continue
+        target = entry.resolve().map_err((error) => f"cannot {error.message()}")?
+        if target.name() == entry.name() and target.parent().joinpath(TOOLCHAIN_MANIFEST).is_file():
+            linked.append((entry.name(), target.0))
+    return Ok(sorted(linked))
 
 
 def physical(path: Path) -> Result[str, str]:
@@ -86,6 +111,9 @@ pub def anchored_reference(path: str, anchors: NativeAnchors) -> str:
     for anchor, root in [(NativeAnchor.Toolchain, anchors.toolchain), (NativeAnchor.Bakery, anchors.bakery)]:
         if root != "" and path.startswith(root + "/"):
             return f"{anchor.value()}:{path[len(root) + 1:]}"
+    for tree, target in anchors.linked:
+        if path == target or path.startswith(target + "/"):
+            return f"{NativeAnchor.Toolchain.value()}:{tree}{path[len(target):]}"
     return f"{NativeAnchor.Absolute.value()}:{path}"
 
 

@@ -1,0 +1,21 @@
+# behavior: Suffixed constant literals keep their exact-width types in frozen values
+# expect-stdout:
+#   7
+#   -128
+#   1.5
+#   3
+
+const OCTETS: FrozenList[u8] = [7u8]
+const LOWER = [-128i8]
+const RATIOS: FrozenList[f32] = [1.5f32]
+const MASKED = 7u8 & 3u8
+
+def main() -> None:
+    """Read each stored width and a const expression using suffixed operands."""
+    octet: u8 = OCTETS[0]
+    lower: i8 = LOWER[0]
+    ratio: f32 = RATIOS[0]
+    println(octet)
+    println(lower)
+    println(ratio)
+    println(MASKED)

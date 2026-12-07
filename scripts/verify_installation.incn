@@ -24,8 +24,8 @@ from oven_tests import (
     PROJECT_RESERVATION_BYTES as OVEN_PROJECT_RESERVATION_BYTES,
     Invocation,
     host_memory,
+    release_builder_bakery,
     run_all_failures,
-    selected_builder_bakery,
     shared_memory,
 )
 from release_support import (
@@ -34,7 +34,7 @@ from release_support import (
     ReleaseSpan,
     ReleaseTrace,
     ReservedStep,
-    TOOLCHAIN_DIRECTORY,
+    installed_toolchain,
     Step,
     append_timing,
     baseline_summary,
@@ -48,6 +48,7 @@ from release_support import (
     run_step,
     write_json,
 )
+from shared_residents import shared_places
 from verification_options import parse_verification_options
 
 const GIB: int = 1073741824
@@ -163,30 +164,9 @@ def verification_release_trace() -> Result[Option[ReleaseTrace], str]:
 def run_concurrent_gates(installation: Installation) -> Result[tuple[BaselineReport, int], str]:
     """Run independent installed gates through this built verifier and recover their typed results."""
     plans = verification_phase_plans(installation.jobs)
-    mut invocations: list[Invocation] = []
     executable = current_exe().map_err((error) => error.to_string())?
     verifier = pin_phase_verifier(Path(executable.to_string_lossy().into_owned()), installation.run)?
-    retain_traces = verification_traces_requested()
-    for plan in plans:
-        name = verification_phase_name(plan.phase)
-        trace_environment = verification_trace_environment(installation.run, name, retain_traces)
-        if retain_traces:
-            make_directory(Path(trace_environment["INCAN_ENGINE_TRACE"]))?
-        invocations.append(
-            Invocation(
-                arguments=verification_phase_arguments(
-                    name,
-                    installation.run,
-                    installation.jobs,
-                    installation.timeout_seconds,
-                ),
-                directory=installation.root.0,
-                reservation=plan.reservation,
-                log=installation.run.joinpath(f"phase-{name}.log"),
-                environment=trace_environment,
-                timeout_seconds=installation.timeout_seconds * 20,
-            ),
-        )
+    invocations = verification_invocations(installation, plans)?
     memory = shared_memory(host_memory())
     # The gates are independent: all of them start at once, bounded by their memory reservations, and each honors the
     # requested jobs for its own children. A failing gate stops none of the others, so one run reports every failing
@@ -212,6 +192,37 @@ def run_concurrent_gates(installation: Installation) -> Result[tuple[BaselineRep
         read(installation.run.joinpath("rust-facet-count.txt"))?.strip(),
     )
     return Ok((report, suites))
+
+
+pub def verification_invocations(
+    installation: Installation, plans: list[VerificationPhasePlan],
+) -> Result[list[Invocation], str]:
+    """Prepare the gates with their own logs and traces, leaving shared residents to verifier teardown."""
+    residents = shared_places(installation.home.0, release_builder_bakery())
+    retain_traces = verification_traces_requested()
+    mut invocations: list[Invocation] = []
+    for plan in plans:
+        name = verification_phase_name(plan.phase)
+        trace_environment = verification_trace_environment(installation.run, name, retain_traces)
+        if retain_traces:
+            make_directory(Path(trace_environment["INCAN_ENGINE_TRACE"]))?
+        invocations.append(
+            Invocation(
+                arguments=verification_phase_arguments(
+                    name,
+                    installation.run,
+                    installation.jobs,
+                    installation.timeout_seconds,
+                ),
+                directory=installation.root.0,
+                reservation=plan.reservation,
+                log=installation.run.joinpath(f"phase-{name}.log"),
+                environment=trace_environment,
+                timeout_seconds=installation.timeout_seconds * 20,
+                shared=residents,
+            ),
+        )
+    return Ok(invocations)
 
 
 pub def installed_verification_failure(run: Path, names: list[str]) -> str:
@@ -440,7 +451,7 @@ def installed_contract_report(installation: Installation) -> Result[BaselineRepo
 pub def audit_relocation(home: Path, builder_paths: list[str]) -> Result[None, str]:
     """Refuse stale generations and nonlocal paths in portable installed content after local observations may exist."""
     installation = io_result(home.resolve())?
-    toolchain = installation.joinpath(TOOLCHAIN_DIRECTORY)
+    toolchain = installed_toolchain(installation)?
     if not toolchain.is_dir():
         return Err(f"missing installed toolchain: {toolchain.0}")
     if len(io_result(toolchain.rglob("*.previous.*"))?) > 0:
@@ -474,7 +485,7 @@ pub def audit_relocation(home: Path, builder_paths: list[str]) -> Result[None, s
 
 pub def require_pristine_relocation_inputs(home: Path) -> Result[None, str]:
     """Require the archive to contain no path-keyed observation cache before installed commands regenerate them."""
-    toolchain = io_result(home.resolve())?.joinpath(TOOLCHAIN_DIRECTORY)
+    toolchain = installed_toolchain(io_result(home.resolve())?)?
     if not toolchain.is_dir():
         return Err(f"missing installed toolchain: {toolchain.0}")
     for name in ["native", "loaves"]:
@@ -532,7 +543,7 @@ def prepare(output: Path, jobs: int, timeout_seconds: int) -> Result[Installatio
 
 pub def require_shipped_standard_sources(home: Path) -> Result[None, str]:
     """Refuse an installation that ships no standard sources, so no gate can read the checkout's instead."""
-    toolchain = home.joinpath(TOOLCHAIN_DIRECTORY)
+    toolchain = installed_toolchain(home)?
     if not toolchain.joinpath("stdlib/primitives/loaf.toml").is_file():
         return Err("the installed toolchain ships no standard sources: stdlib/primitives/loaf.toml is missing")
     return Ok(None)
@@ -666,7 +677,7 @@ def run_driver_integration(installation: Installation) -> Result[None, str]:
     oven = installation.home.joinpath("bin/oven")
     if not oven.is_file():
         return Err("the installed Oven project command is required for direct-driver integration")
-    toolchain = installation.home.joinpath(TOOLCHAIN_DIRECTORY)
+    toolchain = installed_toolchain(installation.home)?
     manifest = json_result(JsonValue.parse(read(toolchain.joinpath("toolchain.json"))?))?
     driver = installed_path(toolchain, json_text(manifest, "driver")?)
     sysroot = installed_path(toolchain, json_text(manifest, "sysroot")?)
@@ -918,11 +929,6 @@ pub def builder_environment(installation: Installation, bakery: str) -> Dict[str
     if bakery != "":
         environment["INCAN_BAKERY"] = bakery
     return environment
-
-
-def release_builder_bakery() -> str:
-    """The bakery the release names for its installed tests, or none outside a release."""
-    return selected_builder_bakery(get_or("INCAN_BUILDER_BAKERY", ""), get_or("INCAN_BUILDER_HOME", ""))
 
 
 def command_environment(installation: Installation) -> Dict[str, str]:

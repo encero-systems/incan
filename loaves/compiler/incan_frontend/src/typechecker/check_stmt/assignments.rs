@@ -110,6 +110,14 @@ impl TypeChecker {
         } else {
             self.check_new_binding_value(assign, annotated_ty.as_ref())
         };
+        let direct_alias = new_local
+            && explicit_mode.is_none()
+            && matches!(assign.value.node, Expr::Ident(_))
+            && self.type_info.ident_kind(assign.value.span) == Some(super::super::IdentKind::Static)
+            && annotated_ty.as_ref().is_none_or(|annotated| annotated == &value_ty);
+        if !direct_alias && !matches!(annotated_ty, Some(ResolvedType::Ref(_) | ResolvedType::RefMut(_))) {
+            self.require_copyable_static_value(&assign.value, &value_ty);
+        }
         // A local borrow lends its value for the borrow's life (RFC 164); it does not hold a `mut` parameter's value.
         if !matches!(annotated_ty, Some(ResolvedType::Ref(_) | ResolvedType::RefMut(_))) {
             self.refuse_mut_param_held_by(&assign.value);
@@ -231,8 +239,8 @@ impl TypeChecker {
             let value_ty = self.check_expr_with_expected(&assign.value, Some(&static_ty));
             if !self.types_compatible(&value_ty, &static_ty) {
                 self.errors.push(errors::type_mismatch(
-                    &static_ty.to_string(),
-                    &value_ty.to_string(),
+                    &self.diagnostic_type(&static_ty),
+                    &self.diagnostic_type(&value_ty),
                     assign.value.span,
                 ));
             }
@@ -409,7 +417,7 @@ impl TypeChecker {
             let trait_typed_local = self.is_trait_typed_local_annotation(&ann_ty);
             if trait_typed_local {
                 self.errors.push(errors::trait_typed_local_annotation_unsupported(
-                    &ann_ty.to_string(),
+                    &self.diagnostic_type(&ann_ty),
                     ty_ann.span,
                 ));
             } else {
@@ -422,7 +430,7 @@ impl TypeChecker {
                 && self.types_compatible(&value_ty, &ann_ty)
             {
                 self.errors.push(errors::borrowed_value_needs_explicit_clone(
-                    &value_ty.to_string(),
+                    &self.diagnostic_type(&value_ty),
                     &format!("The mut binding '{}'", assign.name),
                     assign.value.span,
                 ));
@@ -446,8 +454,8 @@ impl TypeChecker {
             {
                 self.errors.push(errors::assignment_type_mismatch(
                     &assign.name,
-                    &ann_ty.to_string(),
-                    &value_ty.to_string(),
+                    &self.diagnostic_type(&ann_ty),
+                    &self.diagnostic_type(&value_ty),
                     assign.value.span,
                 ));
             }
@@ -526,7 +534,7 @@ impl TypeChecker {
         {
             self.errors.push(errors::native_tuple_field_copy_not_retained(
                 &assign.name,
-                &value.to_string(),
+                &self.diagnostic_type(value),
                 assign.value.span,
             ));
         }
@@ -622,8 +630,8 @@ impl TypeChecker {
                 let static_ty = static_info.ty.clone();
                 if !self.types_compatible(&value_ty, &static_ty) {
                     self.errors.push(errors::type_mismatch(
-                        &static_ty.to_string(),
-                        &value_ty.to_string(),
+                        &self.diagnostic_type(&static_ty),
+                        &self.diagnostic_type(&value_ty),
                         value_span,
                     ));
                 }
@@ -669,12 +677,17 @@ impl TypeChecker {
         match declared {
             ResolvedType::Ref(inner) if self.types_compatible(value, inner) => {
                 errors::borrowed_value_needs_explicit_clone(
-                    &declared.to_string(),
+                    &self.diagnostic_type(declared),
                     &format!("The mut binding '{name}'"),
                     span,
                 )
             }
-            _ => errors::assignment_type_mismatch(name, &declared.to_string(), &value.to_string(), span),
+            _ => errors::assignment_type_mismatch(
+                name,
+                &self.diagnostic_type(declared),
+                &self.diagnostic_type(value),
+                span,
+            ),
         }
     }
 

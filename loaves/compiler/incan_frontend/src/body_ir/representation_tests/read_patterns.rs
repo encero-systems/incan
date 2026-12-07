@@ -265,7 +265,7 @@ pub(super) fn assert_declared_record_namespace() -> Result<(), Box<dyn std::erro
         checker.set_current_package_identity(Some("example/catalog".to_owned()));
         checker.set_record_package_identity(package.clone());
         checker
-            .check_program(&program)
+            .check_test_program(&program)
             .map_err(|errors| format!("{errors:?}"))?;
         let facts = checker.into_type_info();
         if let Some(original) = &original_identities {

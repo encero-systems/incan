@@ -3,6 +3,7 @@
 //! Each source module is collected once into a sealed interface. Downstream checkers install those immutable
 //! interfaces directly; the deterministic snapshot remains the comparison oracle for the retained legacy fallback.
 
+use super::nominal_type_param_bounds::NominalBoundTable;
 use super::{
     Arc, CanonicalSymbolId, Declaration, DeclarationCallableTypes, DependencyMemberReexport,
     DependencyRegistryDefinitions, ExportedSymbol, FieldInfo, FunctionOverloadInfo, HashMap, ImportPath, MethodInfo,
@@ -189,6 +190,8 @@ pub struct ModuleDependencyInterface {
     registry_consts: Arc<HashMap<CanonicalSymbolId, Result<incan_semantics_core::SemanticRegistryValue, String>>>,
     /// The digest of the provider's const declarations, keyed by each of its public consts.
     const_witnesses: Arc<HashMap<CanonicalSymbolId, [u8; 32]>>,
+    /// The key the provider's own check gave each of its methods, signature included.
+    member_keys: Arc<std::collections::BTreeMap<CanonicalSymbolId, String>>,
     /// Partial projections after facade re-export refresh.
     member_partial_projections: Arc<HashMap<String, PartialProjectionInfo>>,
     /// Direct provider declarations before facade projection.
@@ -197,6 +200,8 @@ pub struct ModuleDependencyInterface {
     direct_member_type_aliases: Arc<HashMap<String, TypeAliasTarget>>,
     /// Direct provider canonical identities before facade projection.
     direct_member_identities: Arc<HashMap<String, CanonicalSymbolId>>,
+    /// Bounds of exact nominal declarations, shared from a fresh check or projected from the existing checked API.
+    nominal_type_param_bounds: NominalBoundTable,
     /// Provider-owned declaration scopes used to interpret nominal signatures.
     declaration_nominal_scopes:
         Arc<HashMap<CanonicalSymbolId, Arc<std::collections::BTreeMap<String, CanonicalSymbolId>>>>,
@@ -521,6 +526,7 @@ impl TypeChecker {
             .insert(module_name.to_string(), Arc::clone(&exports));
         let module_path = self.prepare_provider_seal(module_name, module_ast, public_only, rebuild_provider_cache);
         let direct_member_identities = cached_entry(self.dependency_direct_member_identities.get(module_name));
+        let nominal_type_param_bounds = self.provider_nominal_type_param_bounds(direct_member_identities.values());
         let direct_member_symbols = cached_entry(self.dependency_direct_member_symbols.get(module_name));
         let (transitive_public_types, transitive_public_traits) =
             provider_transitive_semantics(&direct_member_symbols, &direct_member_identities);
@@ -563,10 +569,12 @@ impl TypeChecker {
             registry_definitions: self.dependency_registry_definitions.get(module_name).cloned(),
             registry_consts: Arc::new(selected_entries(&self.dependency_registry_consts, owned_identity)),
             const_witnesses: Arc::new(selected_entries(&self.dependency_const_witnesses, owned_identity)),
+            member_keys: Arc::new(self.provider_member_keys(collection.is_none(), owned_identity)),
             member_partial_projections: cached_entry(self.dependency_member_partial_projections.get(module_name)),
             direct_member_symbols,
             direct_member_type_aliases: cached_entry(self.dependency_direct_member_type_aliases.get(module_name)),
             direct_member_identities,
+            nominal_type_param_bounds,
             declaration_nominal_scopes: Arc::new(selected_entries(&self.declaration_nominal_scopes, owned_identity)),
             retained_nominal_carriers: Arc::new(selected_entries(&self.retained_nominal_carriers, owned_identity)),
             declaration_callables: Arc::new(selected_entries(&self.declaration_callables, owned_identity)),
@@ -593,6 +601,24 @@ impl TypeChecker {
             symbol_rows: Arc::from(symbol_rows),
             snapshot: std::sync::OnceLock::new(),
         })
+    }
+
+    /// The keys a provider publishes for its own methods. A provider checked here publishes the keys its check gave
+    /// them; one only collected inside its import cycle has none of its own, so it carries the ones installed for it.
+    fn provider_member_keys(
+        &self,
+        checked: bool,
+        owned: impl Fn(&CanonicalSymbolId) -> bool,
+    ) -> std::collections::BTreeMap<CanonicalSymbolId, String> {
+        let mut keys: std::collections::BTreeMap<_, _> = selected_entries(&self.dependency_member_keys, &owned);
+        if checked {
+            keys.extend(
+                self.own_method_keys()
+                    .filter(|(member, _)| owned(member))
+                    .map(|(member, key)| (member.clone(), key)),
+            );
+        }
+        keys
     }
 
     /// Rebuild the provider's dependency caches when asked and return the module path its interface is sealed under:
@@ -704,6 +730,7 @@ impl TypeChecker {
         self.dependency_registry_definitions.clear();
         self.dependency_registry_consts.clear();
         self.dependency_const_witnesses.clear();
+        self.dependency_member_keys.clear();
         self.dependency_member_partial_projections.clear();
         self.dependency_direct_member_symbols.clear();
         self.dependency_direct_member_type_aliases.clear();
@@ -751,6 +778,12 @@ impl TypeChecker {
                 .iter()
                 .map(|(key, value)| (key.clone(), *value)),
         );
+        self.dependency_member_keys.extend(
+            interface
+                .member_keys
+                .iter()
+                .map(|(member, key)| (member.clone(), key.clone())),
+        );
         self.dependency_member_partial_projections
             .insert(name.clone(), Arc::clone(&interface.member_partial_projections));
         self.dependency_direct_member_symbols
@@ -759,6 +792,12 @@ impl TypeChecker {
             .insert(name.clone(), Arc::clone(&interface.direct_member_type_aliases));
         self.dependency_direct_member_identities
             .insert(name.clone(), Arc::clone(&interface.direct_member_identities));
+        self.nominal_type_param_bounds.extend(
+            interface
+                .nominal_type_param_bounds
+                .iter()
+                .map(|(key, bounds)| (key.clone(), Arc::clone(bounds))),
+        );
         self.declaration_nominal_scopes.extend(
             interface
                 .declaration_nominal_scopes
@@ -821,6 +860,11 @@ impl TypeChecker {
                 .iter()
                 .map(|(key, value)| (key.clone(), value.clone())),
         );
+        self.install_transitive_provider_facts(interface);
+    }
+
+    /// Restore the published layouts and declaration identities that the selected provider reexports.
+    fn install_transitive_provider_facts(&mut self, interface: &ModuleDependencyInterface) {
         for (name, values) in interface.transitive_public_types.iter() {
             self.transitive_pub_types
                 .entry(name.clone())

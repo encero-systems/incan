@@ -15,6 +15,8 @@ use incan_lang::lang::types::ownership;
 use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess, SemanticSourceTargetKind, SymbolOrigin};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+mod result_headers;
+
 struct Signature<'a> {
     parameters: &'a [Spanned<Param>],
     parameter_types: &'a [ResolvedType],
@@ -138,10 +140,11 @@ impl TypeChecker {
         }
     }
 
-    /// Retain a successful call through a callable parameter. Its canonical binding identifies the value read by
-    /// the call; a local closure keeps the existing capture-aware route instead of replacing it with this frame.
+    /// Retain a successful call through a callable parameter or an explicitly typed held value. Ordinary local
+    /// closures keep the existing capture-aware route.
     pub(in crate::typechecker) fn record_indirect_input_call(
         &mut self,
+        expression: Option<&Spanned<crate::ast::Expr>>,
         callee_span: Span,
         parameters: &[CallableParam],
         span: Span,
@@ -149,10 +152,16 @@ impl TypeChecker {
         let Some(owner) = self.current_body_identity().cloned() else {
             return;
         };
-        let Some(callee) = self.type_info.resolved_identity(callee_span).cloned() else {
-            return;
+        let explicit = self.note_held_function_input_modes(parameters);
+        let callee = if explicit {
+            expression
+                .and_then(|value| self.held_function_source(value))
+                .or_else(|| self.type_info.resolved_identity(callee_span))
+        } else {
+            self.type_info.resolved_identity(callee_span)
         };
-        if callee.kind != SemanticSourceTargetKind::Parameter {
+        let Some(callee) = callee.cloned() else { return };
+        if callee.kind != SemanticSourceTargetKind::Parameter && !explicit {
             return;
         }
         self.type_info.protocols.explicit_input_calls.insert(
@@ -591,85 +600,11 @@ impl TypeChecker {
             }
         }
         if signature.source.is_some()
-            && let Some(contract) = self.type_info.declarations.ownership_contracts.get(&identity).cloned()
-            && let Err(error) = self.check_returned_view_header(&contract, &signature)
+            && let Some(contract) = self.type_info.declarations.ownership_contracts.get(&identity)
+            && let Err(error) = self.check_returned_view_header(contract, &signature)
         {
             self.errors.push(error);
         }
-    }
-
-    /// A returned view needs a source that grants its access and holds its value type. Owned and ordinary inputs
-    /// cannot back a view, and a shared source cannot supply exclusive access.
-    fn check_returned_view_header(
-        &self,
-        contract: &CheckedOwnershipContract,
-        signature: &Signature<'_>,
-    ) -> Result<(), CompileError> {
-        let Some(source) = signature.source else { return Ok(()) };
-        if let Some((_, dependency)) =
-            crate::ownership_metadata::owned_result_source(Some(contract)).map_err(|reason| {
-                CompileError::type_error(
-                    format!("Returned dependency cannot be proved: {reason}"),
-                    signature.result.span,
-                )
-                .with_stable_code("INCAN-T0123")
-            })?
-        {
-            let source_type =
-                Self::owned_result_source_type(contract, signature, &dependency.slot, source.node.binding.span)?;
-            self.resolve_ownership_source_fields(&source_type, source)?;
-            return Ok(());
-        }
-        let view = crate::ownership_metadata::returned_view(Some(contract))
-            .map_err(|reason| {
-                CompileError::type_error(
-                    format!("Returned access cannot be proved: {reason}"),
-                    signature.result.span,
-                )
-                .with_stable_code("INCAN-T0123")
-            })?
-            .ok_or_else(|| {
-                Self::ownership_source_error(
-                    "A result source requires a Borrowed[T] or Reference[T] result",
-                    source.span,
-                )
-            })?;
-        // A carried view is one payload of a `Result` result, the payload of an `Option` result or one element of a
-        // tuple result; no other type carries one.
-        if let Some(payload) = view.carried
-            && !(signature.result_type.is_result()
-                || (signature.result_type.is_option() && payload == 0)
-                || signature
-                    .result_type
-                    .tuple_elements()
-                    .is_some_and(|elements| payload < elements.len()))
-        {
-            return Err(Self::ownership_source_error(
-                "A view inside a result must be a payload of a Result, the payload of an Option or an element of a \
-                 tuple",
-                signature.result.span,
-            ));
-        }
-        let exclusive = view.access == IncanInputAccess::Exclusive;
-        let source_type = Self::view_source_type(
-            contract,
-            signature,
-            &view.source.slot,
-            exclusive,
-            source.node.binding.span,
-        )?;
-        let (_, held) = self.resolve_ownership_source_fields(&source_type, source)?;
-        let returned = match signature.receiver {
-            Some((_, receiver)) => self.substitute_self_in_resolved_type(view.mode.underlying.clone(), receiver),
-            None => view.mode.underlying.clone(),
-        };
-        if !self.types_compatible(&returned, &held) || !self.types_compatible(&held, &returned) {
-            return Err(Self::ownership_source_error(
-                &format!("Returned view type '{returned}' differs from its source's type '{held}'"),
-                signature.result.span,
-            ));
-        }
-        Ok(())
     }
 
     /// The type an owned result's declared source holds: the receiver's, or a `Borrowed[T]` or `BorrowedMut[T]`
@@ -878,18 +813,21 @@ impl TypeChecker {
                     source.node.binding.span,
                 ));
             };
-            let (fields, _) = self.resolve_ownership_source_fields(ty, source)?;
+            let (fields, held) = self.resolve_ownership_source_fields(ty, source)?;
             let result_mode = contract.modes.iter().find(|mode| mode.component.parameter.is_none());
             let aggregate = result_mode.is_some_and(|mode| {
+                if crate::ownership_metadata::builtin_carrier_payload(signature.result_type, &mode.component.children)
+                    .is_some()
+                {
+                    return self.carrier_needs_reference_storage(signature, &contract, &slot, &held, &mode.underlying);
+                }
                 let [component] = mode.component.children.as_slice() else {
                     return !mode.component.children.is_empty();
                 };
-                !(signature.result_type.is_result()
-                    || (signature.result_type.is_option() && *component == 0)
-                    || signature
-                        .result_type
-                        .tuple_elements()
-                        .is_some_and(|elements| *component < elements.len()))
+                !signature
+                    .result_type
+                    .tuple_elements()
+                    .is_some_and(|elements| *component < elements.len())
             });
             contract.result_source = Some(ResultDependency {
                 slot,
@@ -966,11 +904,27 @@ impl TypeChecker {
                 arguments.iter().collect()
             }
             ResolvedType::Tuple(elements) => elements.iter().collect(),
-            ResolvedType::Function(parameters, result) => parameters
-                .iter()
-                .map(|parameter| &parameter.ty)
-                .chain(std::iter::once(result.as_ref()))
-                .collect(),
+            ResolvedType::Function(parameters, result) => {
+                for (slot, parameter) in parameters.iter().enumerate() {
+                    let mut input = component.clone();
+                    input.children.push(slot);
+                    // This mode governs invocation of the value. A nested mode in its referent still needs
+                    // the holder's structural checks.
+                    let value = if !parameter.is_mut
+                        && let Some((_, value)) = self.function_input_mode(&parameter.ty)
+                    {
+                        input.children.push(0);
+                        value
+                    } else {
+                        &parameter.ty
+                    };
+                    self.collect_ownership_modes(value, input, aliases, contract);
+                }
+                let mut output = component;
+                output.children.push(parameters.len());
+                self.collect_ownership_modes(result, output, aliases, contract);
+                return;
+            }
             ResolvedType::Ref(inner)
             | ResolvedType::RefMut(inner)
             | ResolvedType::FrozenList(inner)

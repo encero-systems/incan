@@ -30,7 +30,7 @@ pub def loaf_index(document: Path, profile: str) -> Result[JsonValue, str]:
     if ready.trust_stop != "":
         return Err(ready.trust_stop)
     # 2. The compiler writes the index beside the unit description it read.
-    description = write_unit(ready, crate_name(ready), typed=toolchain.unit_descriptor_crumb)?
+    description = write_unit(ready, crate_name(ready), typed=toolchain.typed_unit_descriptions())?
     output = Path(f"{description.0}.editor-loaves.json")
     code = run_compiler(toolchain, ["--editor-loaves", description.0, output.0])?
     if code != 0:

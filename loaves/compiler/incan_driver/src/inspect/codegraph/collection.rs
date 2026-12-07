@@ -309,7 +309,7 @@ pub(super) fn typecheck_diagnostics_and_info(
             }
         },
     );
-    let interface = if analysis.is_ok() {
+    let interface = if let Ok(analysis) = &analysis {
         publication
             .map(|facts| {
                 let entry = modules
@@ -317,7 +317,13 @@ pub(super) fn typecheck_diagnostics_and_info(
                     .find(|module| module.file_path == session.unit().source)
                     .ok_or_else(|| CodegraphError::failure("library entry module is missing"))?;
                 facts
-                    .library_manifest(modules, entry, session.unit(), &session.contract_model_bundles)
+                    .library_manifest(
+                        modules,
+                        entry,
+                        session.unit(),
+                        analysis,
+                        &session.contract_model_bundles,
+                    )
                     .map_err(CodegraphError::from)
             })
             .transpose()?

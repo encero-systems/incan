@@ -274,6 +274,12 @@ fn current_object(object: &CompletedObject) -> bool {
 /// A selected stable object must still authenticate under its exact ordinary content name.
 pub(crate) fn content_object_digest<'a>(store: &Path, object: &'a Path) -> Option<&'a str> {
     let digest = object.file_stem()?.to_str()?;
+    let expected = content_object_path(store, digest)?;
+    (object == expected).then_some(digest)
+}
+
+/// Resolve a canonical regular object name in the current Bakery.
+pub(crate) fn content_object_path(store: &Path, digest: &str) -> Option<PathBuf> {
     if digest.len() != 64
         || !digest
             .bytes()
@@ -281,11 +287,12 @@ pub(crate) fn content_object_digest<'a>(store: &Path, object: &'a Path) -> Optio
     {
         return None;
     }
-    let expected = store
-        .join("link-inputs/sha256")
-        .join(&digest[..2])
-        .join(format!("{digest}.o"));
-    (object == expected).then_some(digest)
+    Some(
+        store
+            .join("link-inputs/sha256")
+            .join(&digest[..2])
+            .join(format!("{digest}.o")),
+    )
 }
 
 /// Verify the predecessor's content name against its current sealed object.
@@ -571,6 +578,21 @@ fn identity_record(store: &Path, metadata: &fs::Metadata) -> PathBuf {
         .join(format!("{}-{}", metadata.dev(), metadata.ino()))
 }
 
+/// Use the same digest memo for a finalized rustc slot after the output holder removes its hard links.
+pub(crate) fn remember_regular_digest(store: &Path, metadata: &fs::Metadata, digest: &str) {
+    if settled_change(newest_change(metadata), stamp_clock()) {
+        record_identity(
+            &identity_record(store, metadata),
+            &format!("{} {digest}\n", file_identity(metadata)),
+        );
+    }
+}
+
+/// Check a finalized slot's current generation without opening or hashing its object bytes.
+pub(crate) fn recalls_regular_digest(store: &Path, metadata: &fs::Metadata, digest: &str) -> bool {
+    recorded_digest(&identity_record(store, metadata), &file_identity(metadata)).as_deref() == Some(digest)
+}
+
 /// Read a receipt only when it names the exact generation now in use.
 fn recorded_digest(record: &Path, stamp: &str) -> Option<String> {
     let text = fs::read_to_string(record).ok()?;
@@ -618,6 +640,23 @@ fn stamp_clock() -> Option<(i64, i64)> {
     let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: `now` is a valid, writable `timespec` for the whole call.
     (unsafe { libc::clock_gettime(STAMP_CLOCK, &mut now) } == 0).then_some((now.tv_sec, now.tv_nsec))
+}
+
+/// Wait for the production clock to admit each test input's last change before testing a memo hit.
+#[cfg(test)]
+pub(super) fn settle_test_inputs(paths: &[&Path]) -> io::Result<()> {
+    for path in paths {
+        let newest = newest_change(&fs::metadata(path)?);
+        let mut waited = 0;
+        while !settled_change(newest, stamp_clock()) {
+            if waited == 2_000 {
+                return Err(io::Error::other("the file clock never left a change's tick"));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            waited += 1;
+        }
+    }
+    Ok(())
 }
 
 /// Replace one identity record atomically; a record that cannot be written only costs the next link a hash.
@@ -669,7 +708,7 @@ fn digest_bytes(_path: &Path, file: &mut File) -> io::Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{LAUNCHER, linker, newest_change, settled_change, stable_input, stamp_clock, verified_content_object};
+    use super::{LAUNCHER, linker, settle_test_inputs, settled_change, stable_input, verified_content_object};
     use std::cell::Cell;
     use std::ffi::OsStr;
     use std::fs;
@@ -826,7 +865,7 @@ mod tests {
         let publication = take_link_work();
         // A receipt is recorded only once the file clock has left the change's tick (at most one kernel tick on Linux),
         // so the first use after that may hash; the reuse after it answers from the receipts.
-        settle(&[&object, &published])?;
+        settle_test_inputs(&[&object, &published])?;
         assert!(verified_content_object(&store, &published));
         assert_eq!(stable_input(&store, &object, "o")?, published);
         let first_settled = take_link_work();
@@ -851,7 +890,7 @@ mod tests {
         assert_eq!(repaired, published);
         assert_ne!(fs::metadata(&repaired)?.ino(), stale.ino());
         assert_eq!(fs::read(&repaired)?, bytes);
-        settle(&[&repaired])?;
+        settle_test_inputs(&[&repaired])?;
         assert!(verified_content_object(&store, &repaired));
         let _ = take_link_work();
         assert!(verified_content_object(&store, &repaired));
@@ -882,23 +921,6 @@ mod tests {
         assert!(!settled_change((10, 0), Some((10, 999_999_999))));
         assert!(settled_change((10, 0), Some((11, 0))));
         assert!(!settled_change((10, 5), None));
-    }
-
-    /// Wait until the file clock has left the tick of each path's last change, so a receipt for it can be recorded:
-    /// at most one kernel tick on Linux, no wait where file times are fine.
-    fn settle(paths: &[&Path]) -> io::Result<()> {
-        for path in paths {
-            let newest = newest_change(&fs::metadata(path)?);
-            let mut waited = 0;
-            while !settled_change(newest, stamp_clock()) {
-                if waited == 2_000 {
-                    return Err(io::Error::other("the file clock never left a change's tick"));
-                }
-                std::thread::sleep(Duration::from_millis(1));
-                waited += 1;
-            }
-        }
-        Ok(())
     }
 
     /// Change bytes in place while preserving the input's length, modification time and read-only mode.

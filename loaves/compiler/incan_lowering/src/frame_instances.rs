@@ -54,7 +54,7 @@ pub fn lower_instances(
     nominal_instances: &mut Vec<NominalInstance>,
     cells: &mut Vec<StaticCell>,
     products: Option<&InstanceProducts>,
-) -> Result<RuntimeRetention, String> {
+) -> Result<RuntimeRetention, crate::LoweringError> {
     let mut queue = instance_queue();
     let mut runtime_unions = unions.to_vec();
     let mut redirects = runtime_redirects();
@@ -181,7 +181,7 @@ fn lower_instance_frame(
     inventories: &mut Inventories,
     names: &mut FunctionNames,
     (products, nominals): (Option<&InstanceProducts>, &mut UnitNominals),
-) -> Result<Vec<Instance>, String> {
+) -> Result<Vec<Instance>, crate::LoweringError> {
     let source = InstanceSource {
         source: frame.source,
         file: frame.file,
@@ -212,7 +212,6 @@ fn lower_instance_frame(
             return Ok(product.requests);
         }
     }
-    let diagnostic_context = format!("{} at {}", frame.body.name, frame.file);
     let (function, runtime, pending, synthesized) = lower_function(
         context,
         program,
@@ -224,7 +223,21 @@ fn lower_instance_frame(
         frame.storage_arguments,
         frame.role,
     )
-    .map_err(|reason| format!("{reason} in {diagnostic_context}"))?;
+    .map_err(|refusal| {
+        if frame.source.is_empty()
+            && let Some(identity) = &frame.body.canonical
+            && let Some(diagnostic) = crate::method_refusals::instance_refusal(
+                program,
+                identity,
+                &crate::classes::function_name(context, frame.body),
+                &inventories.functions,
+                &refusal,
+            )
+        {
+            return crate::LoweringError::Loaf(Box::new(diagnostic));
+        }
+        refusal.in_frame(&frame.body.name, frame.file)
+    })?;
     let mut retained_function = function;
     retained_function.signature_lifetimes = frame.lifetimes.clone();
     retained_function.generic_loans = instance_loans(program, context, frame.request, runtime_unions, intrinsics)?;
@@ -397,14 +410,26 @@ fn retain_instance(
     names: &mut FunctionNames,
     function: Function,
 ) -> Result<(), String> {
-    if !named_functions(names, functions, &function.name).is_empty() {
-        return Err(format!(
-            "unsupported Body IR type parameter instance symbol collision {}",
-            function.name
-        ));
+    if let Some(&existing) = named_functions(names, functions, &function.name).first() {
+        return Err(frame_name_collision(&functions[existing], &function));
     }
     functions.push(function.into());
     Ok(())
+}
+
+/// A frame's name says which declaration it is, so two frames under one name are a fault in the naming, reported with
+/// the place of each declaration.
+pub fn frame_name_collision(first: &Function, second: &Function) -> String {
+    format!(
+        "internal error: frame name {} is given to the declaration at {}:{}:{} and to the one at {}:{}:{}",
+        second.name,
+        first.span.file,
+        first.span.line,
+        first.span.column,
+        second.span.file,
+        second.span.line,
+        second.span.column
+    )
 }
 
 /// Whether the unit lowers the runtime itself, which governs its own instances.

@@ -2,11 +2,15 @@
 field check, and reaping a test's child process."""
 
 from core_process import Process, spawn_detached
+from rust::std::process import Command
+from rust::std::str import from_utf8
 from rust::std::thread import sleep
 from rust::std::time import Duration
+from std.environ import get_or
 from std.fs import Path
 from engine_client import service_generation, service_identity
 from std.json import JsonValue
+from pub::incan_platform.error_text import io_result
 from pub::incan_platform.ipc import Connection, dial
 from engine_channel import Channel
 from engine_endpoint import connect_with, endpoint, handshake
@@ -19,6 +23,33 @@ from std.encoding.hex import hexlify
 pub def detail(refusal: Refusal) -> str:
     """Expose typed test failures through the Oven harness's textual error boundary."""
     return refusal.detail
+
+
+pub def linked_home(home: Path) -> Result[Path, str]:
+    """
+    A home of the test's own: each entry links to the installed home's entry of the same name, except `owners`, which
+    is its own, so the engines, compiler workers and resubmission journal of its commands are its own.
+    """
+    installed = Path(get_or("INCAN_HOME", ""))
+    io_result(home.joinpath("owners").mkdir(true, true))?
+    for entry in io_result(installed.iterdir())?:
+        if entry.name() != "owners":
+            io_result(home.joinpath(entry.name()).symlink_to(entry))?
+    return Ok(home)
+
+
+pub def owner_stop(binary: str, home: Path, store: Path) -> Result[None, str]:
+    """
+    `oven owner stop` for `home` and `store`, through the `oven` beside `binary`: the engines serving `store` stop and
+    the home's compiler workers retire. Naming the store keeps the stop off every other store's engines.
+    """
+    oven = Path(binary).parent().joinpath("oven")
+    mut command = Command.new(oven.0)
+    command.args(["owner", "stop"]).env("INCAN_HOME", home.0).env("INCAN_BAKERY", store.0)
+    outcome = command.output().map_err((error) => str(error))?
+    if not outcome.status.success():
+        return Err(f"oven owner stop failed: {str(from_utf8(outcome.stderr).map_err((error) => str(error))?)}")
+    return Ok(None)
 
 
 pub def json_text_is(document: JsonValue, key: str, expected: str) -> bool:

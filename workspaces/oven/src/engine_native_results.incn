@@ -1,0 +1,62 @@
+"""Read a selected native result and deliver its retained diagnostics."""
+
+from std.fs import Path
+from pub::incan_platform.store import Snapshot, get
+from pub::incan_platform.error_text import store_result
+from bakery import fact_file, find_executable_payload, find_launch_executable_payload
+from bakery_records import Fact
+from compiler_refusals import replay_checked_warnings
+from compiler_worker import show_compiler_warnings
+from engine_program_records import NativeUnit, decode_program
+from incan_units import executable_project_root, view_executable
+from shared_link import carriers_present, library_witness
+
+
+pub def stored_program(selected: Snapshot, key: str) -> Result[Option[NativeUnit], str]:
+    """Open the exact descriptor visible at the supplied snapshot."""
+    match store_result(get(selected, key))?:
+        None => return Ok(None)
+        Some(data) => return Ok(Some(decode_program(key, data)?))
+
+
+pub def restore_program(
+    store: Path, unit: NativeUnit, console: str = "", replay_preparation: bool = true,
+) -> Result[bool, str]:
+    """
+    Validate the exact selected launch payload and its required companions, restoring only missing or changed views.
+    A request that already prepared its dependencies has already delivered that part of its diagnostics.
+    False tells the caller to resolve a missing carrier, a superseded executable, or a missing warning result.
+    """
+    match find_launch_executable_payload(store, unit.identity, Path(unit.binary).name(), unit.payload)?:
+        None => return Ok(false)
+        Some(fact) =>
+            if not carriers_present(store, fact, Path(unit.binary))?:
+                return Ok(false)
+            binary = Path(unit.binary)
+            view_executable(store, fact, binary, "program", loader_witness(store, fact, unit) is not None)?
+            preparation = match replay_preparation:
+                true => unit.preparation
+                false => b""
+            if unit.warnings != "":
+                return replay_checked_warnings(store, unit.warnings, executable_project_root(binary), console, preparation)
+            show_compiler_warnings(preparation, console)?
+            return Ok(true)
+
+
+pub def unit_record(store: Path, unit: NativeUnit) -> Result[Option[Fact], str]:
+    """Look up the immutable fact for this exact descriptor and its admitted loader generations."""
+    return find_executable_payload(store, unit.identity, Path(unit.binary).name(), unit.payload)
+
+
+def loader_witness(store: Path, fact: Fact, unit: NativeUnit) -> Option[Path]:
+    """Resolve the loader witness through this unit's immutable payload binding, never an ambient path."""
+    binary = Path(unit.binary)
+    return fact_file(store, fact, library_witness(Path(binary.name())).0)
+
+
+pub def executable_payload(fact: Fact, name: str) -> Result[str, str]:
+    """The payload identity of the descriptor's executable, excluding sidecars and debug files."""
+    for file in fact.files:
+        if file.path == name and file.program:
+            return Ok(file.digest)
+    return Err("unit record does not contain the selected executable")

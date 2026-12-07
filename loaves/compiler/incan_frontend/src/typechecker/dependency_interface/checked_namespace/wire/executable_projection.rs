@@ -71,6 +71,7 @@ model_with_omissions! { Body {
     decl_id: 0xf4d27facff97,
     direct_call_id: 0x7e8f06e505b0,
     canonical: 0x0deeb8fa1dbb,
+    implements: 0x60c1af14cb84,
     name: 0x82a3537ff0db,
     span: 0x37a0025aa1f2,
     return_type: 0x407ddf95ec74,
@@ -106,7 +107,7 @@ model_with_omissions! { BodyIrModule {
     trait_declarations: 0x8a47a875cd2e,
     trait_implementations: 0xfaa7a4a577c9,
     bodies: 0x29a71163aa38,
-} default [runtime_callable_bindings, runtime_binding_scopes, program_entrypoints, published_callables] }
+} default [runtime_callable_bindings, runtime_binding_scopes, program_entrypoints, published_callables, inherited_receiver_bodies] }
 
 model! { BoundArgument {
     slot: 0x6558838331b7,
@@ -546,6 +547,11 @@ sum! { HelperOp {
     RangeListFill = 0xf9670dffc3c6,
 } }
 
+model! { ImplementedTrait {
+    trait_identity: 0x24c0715f724c,
+    arguments: 0xb192017da47f,
+} }
+
 sum! { IntegerHelperFamily {
     Checked = 0x0efd92a33590,
     Wrapping = 0xbb1999072b6e,
@@ -706,6 +712,7 @@ model! { NamedCallableTarget {
     binding: 0x80f70afeef3c,
     canonical: 0x0deeb8fa1dbb,
     receiver_type: 0x58e4421134ca,
+    trait_arguments: 0xad8f795794aa,
 } }
 
 model! { NativeCallableParameter {

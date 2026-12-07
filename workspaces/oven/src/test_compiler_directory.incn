@@ -1,0 +1,35 @@
+"""A compiler process runs in the directory its path remapping names, never in the engine's own directory."""
+
+from rust::std::env import set_current_dir
+from rust::std::string import String as RustString
+from files import make_directory
+from request_directory import compiler_command, serve_from, served
+from scratch import scratch_directory
+
+
+pub def test_a_compiler_runs_in_the_client_s_directory_while_an_engine_serves_it() -> Result[None, str]:
+    """
+    rustc records its working directory in a library's metadata and crate hash. An engine runs in its home's
+    directory, so a compiler started there writes that home into the library: two homes then give one unit identity
+    two crate hashes, and a dependent compiled against one cannot load the other (#3855). The remapping names the
+    client's directory, so the compiler must run there.
+
+    The test changes this process's directory, so it is alone in its file.
+    """
+    scratch = scratch_directory()?
+    launched = scratch.path().joinpath("launched")
+    client = scratch.path().joinpath("client")
+    make_directory(launched)?
+    make_directory(client)?
+    set_current_dir(launched.0).map_err((error) => f"{launched.0}: {error}")?
+    serve_from(client.0)
+    selected = compiler_command("/bin/pwd")
+    served()
+    mut command = selected?
+    command.arg("-P")
+    output = command.output().map_err((error) => f"cannot run /bin/pwd: {error}")
+    set_current_dir(scratch.path().0).map_err((error) => f"{scratch.path().0}: {error}")?
+    observed = str(RustString.from_utf8_lossy(output?.stdout).into_owned()).strip()
+    expected = client.resolve().map_err((error) => f"cannot {error.message()}")?
+    assert observed == expected.0, f"the compiler ran in {observed}, not the client's directory {expected.0}"
+    return Ok(None)

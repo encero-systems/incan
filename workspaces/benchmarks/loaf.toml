@@ -1,0 +1,13 @@
+[project]
+name = "incan_benchmarks"
+version = "0.6.0-dev.14"
+description = "Incan benchmark and development-loop tools"
+
+[project.scripts]
+run_all = "run_all.incn"
+check_incan = "check_incan.incn"
+dev_loop = "dev_loop/run.incn"
+dev_loop_report = "dev_loop/report.incn"
+
+[dependencies]
+incan_platform = { path = "../../loaves/platform" }

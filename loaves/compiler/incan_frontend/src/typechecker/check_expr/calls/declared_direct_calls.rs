@@ -1,10 +1,10 @@
 //! Direct calls to declared types, functions, Rust items, legacy constructors, decorated generics and values.
 
 use super::{
-    CallArg, DeriveId, DirectCallSite, Expr, FieldInfo, FunctionInfo, IdentKind, ResolvedType, RustItemInfo,
-    RustItemKind, RustTypeInfo, Span, Spanned, SurfaceTypeId, SymbolKind, TypeArgumentOrigin, TypeChecker, TypeInfo,
-    compiler_owned_function_signature, derives, errors, metadata_free_function_signature,
-    rust_path_last_segment_looks_like_type, stdlib, substitute_resolved_type,
+    CallArg, CallableParam, DeriveId, DirectCallSite, Expr, FieldInfo, FunctionInfo, IdentKind, ResolvedCallSite,
+    ResolvedType, RustItemInfo, RustItemKind, RustTypeInfo, Span, Spanned, SurfaceTypeId, SymbolKind,
+    TypeArgumentOrigin, TypeChecker, TypeInfo, compiler_owned_function_signature, derives, errors,
+    metadata_free_function_signature, rust_path_last_segment_looks_like_type, stdlib, substitute_resolved_type,
 };
 use crate::typechecker::undetermined_type_params::{OpenConstruction, written_arguments, written_expression};
 
@@ -78,8 +78,16 @@ impl TypeChecker {
             call.expected_return_ty,
         );
         let explicit_constructor_context = self.explicit_constructor_type_context(name, type_info, type_args, span);
-        if let Some((_, type_bindings)) = &explicit_constructor_context {
-            self.refuse_unsatisfied_nominal_type_arguments(name, type_bindings, TypeArgumentOrigin::Explicit, span);
+        if !matches!(type_info, TypeInfo::Newtype(_))
+            && let Some((_, type_bindings)) = &explicit_constructor_context
+        {
+            self.refuse_unsatisfied_nominal_type_arguments(
+                name,
+                type_bindings,
+                TypeArgumentOrigin::Explicit,
+                type_args,
+                span,
+            );
         }
         let constructor_context = explicit_constructor_context
             .or_else(|| self.expected_constructor_type_context(name, type_info, expected_return_ty));
@@ -95,15 +103,14 @@ impl TypeChecker {
                 .push(errors::validate_derive_disallows_raw_construction(name, span));
             return ResolvedType::Unknown;
         }
-        if matches!(type_info, TypeInfo::Newtype(_)) {
+        if let TypeInfo::Newtype(newtype) = type_info {
             self.record_direct_callee_identity(name, callee.span);
             self.record_expr_type(callee.span, ResolvedType::Named(name.to_owned()));
             self.type_info
                 .expressions
                 .ident_kinds
                 .insert(callee.span, IdentKind::TypeName);
-            let constructor_ty = self.check_constructor(name, args, span);
-            return contextual_constructor_ty.unwrap_or(constructor_ty);
+            return self.check_newtype_constructor_call(name, name, newtype, call.selected(), constructor_context);
         }
         let ctor_fields = match type_info {
             TypeInfo::Model(info) => Some((info.fields.clone(), info.field_order.clone())),
@@ -182,15 +189,26 @@ impl TypeChecker {
         func_info: &FunctionInfo,
         call: &DirectCallSite<'_>,
     ) -> ResolvedType {
-        let (callee, type_args, args, span, expected_return_ty) = (
-            call.callee,
-            call.type_args,
-            call.args,
-            call.span,
-            call.expected_return_ty,
-        );
-        self.record_direct_callee_identity(name, callee.span);
-        let declaration = self.type_info.resolved_identity(callee.span).cloned();
+        self.record_direct_callee_identity(name, call.callee.span);
+        self.check_selected_function_call(name, func_info, call.selected())
+    }
+
+    /// Validate one selected function regardless of how its declaration was found.
+    pub(super) fn check_selected_function_call(
+        &mut self,
+        name: &str,
+        func_info: &FunctionInfo,
+        call: ResolvedCallSite<'_>,
+    ) -> ResolvedType {
+        let ResolvedCallSite {
+            callee_span,
+            type_args,
+            args,
+            span,
+            expected_return_ty,
+        } = call;
+        let callee_span = callee_span.unwrap_or(span);
+        let declaration = self.type_info.resolved_identity(callee_span).cloned();
         let first_error = self.errors.len();
         let result = self.validate_function_call_with_identity(
             name,
@@ -202,7 +220,7 @@ impl TypeChecker {
             declaration.clone(),
         );
         self.check_capturing_call_arguments(declaration.as_ref(), name, &func_info.params, args);
-        self.retain_body_ir_async_call_target(func_info.is_async, name, span, callee.span, first_error);
+        self.retain_body_ir_async_call_target(func_info.is_async, name, span, callee_span, first_error);
         if let Some(declaration) = declaration {
             self.attach_related_declaration_to_new_errors(first_error, &declaration);
         }
@@ -213,15 +231,15 @@ impl TypeChecker {
     pub(super) fn check_declared_rust_direct_call(
         &mut self,
         info: &RustItemInfo,
-        call: &DirectCallSite<'_>,
+        call: ResolvedCallSite<'_>,
     ) -> Option<ResolvedType> {
-        let (callee, type_args, args, span, expected_return_ty) = (
-            call.callee,
-            call.type_args,
-            call.args,
-            call.span,
-            call.expected_return_ty,
-        );
+        let ResolvedCallSite {
+            callee_span,
+            type_args,
+            args,
+            span,
+            expected_return_ty,
+        } = call;
         if let Some(sig) = compiler_owned_function_signature(info.path.as_str()) {
             return Some(self.validate_and_record_rust_import_function_call(
                 info.path.as_str(),
@@ -229,7 +247,7 @@ impl TypeChecker {
                 type_args,
                 args,
                 span,
-                callee.span,
+                callee_span,
                 expected_return_ty,
             ));
         }
@@ -247,7 +265,7 @@ impl TypeChecker {
                 type_args,
                 args,
                 span,
-                callee.span,
+                callee_span,
                 expected_return_ty,
             ));
         }
@@ -262,22 +280,28 @@ impl TypeChecker {
         &mut self,
         rust_path: &str,
         kind: &RustItemKind,
-        call: &DirectCallSite<'_>,
+        call: ResolvedCallSite<'_>,
     ) -> ResolvedType {
-        let (callee, args, span, expected_return_ty) = (call.callee, call.args, call.span, call.expected_return_ty);
+        let ResolvedCallSite {
+            callee_span,
+            type_args,
+            args,
+            span,
+            expected_return_ty,
+        } = call;
         match kind {
             RustItemKind::Function(sig) => self.validate_and_record_rust_import_function_call(
                 rust_path,
                 sig,
-                call.type_args,
+                type_args,
                 args,
                 span,
-                callee.span,
+                callee_span,
                 expected_return_ty,
             ),
             RustItemKind::Type(type_info) => {
                 if let Some(result) =
-                    self.check_rust_type_constructor_call(rust_path, type_info, args, span, Some(callee.span))
+                    self.check_rust_type_constructor_call(rust_path, type_info, args, span, callee_span)
                 {
                     return result;
                 }
@@ -438,45 +462,34 @@ impl TypeChecker {
         None
     }
 
-    /// Infer callable values and operator receivers only after declaration-specific call policies decline.
+    /// Infer callable values and operator receivers after declaration-specific policies decline. Checked operands
+    /// of type `Never` end evaluation before the held function can be invoked.
     pub(super) fn check_direct_value_call(&mut self, call: &DirectCallSite<'_>) -> ResolvedType {
-        let (callee, type_args, args, span, expected_return_ty) = (
-            call.callee,
-            call.type_args,
-            call.args,
-            call.span,
-            call.expected_return_ty,
-        );
+        let (callee, type_args, args, span) = (call.callee, call.type_args, call.args, call.span);
         if !type_args.is_empty() {
             self.errors
                 .push(errors::explicit_call_site_type_args_not_supported(span));
         }
+        if let Some(result) = self.check_immediately_called_closure(callee, call.selected()) {
+            return result;
+        }
         let callee_ty = self.check_expr(callee);
+        if let Some(never) = Self::never_after_operands([&callee_ty]) {
+            self.check_call_args(args);
+            return never;
+        }
 
         match callee_ty {
             ResolvedType::Function(params, ret) => {
-                let first_error = self.errors.len();
-                let mut type_bindings = std::collections::HashMap::new();
-                if let Some(expected) = expected_return_ty {
-                    self.infer_type_param_bindings(&ret, expected, &mut type_bindings);
+                let mut value = callee;
+                while let Expr::Paren(inner) = &value.node {
+                    value = inner;
                 }
-                let resolved_params = Self::substitute_callable_params(&params, &type_bindings);
-                let arg_types = self.check_call_arg_types_for_params(args, &resolved_params);
-                self.validate_callable_arg_bindings(
-                    "<callable>",
-                    &resolved_params,
-                    args,
-                    &arg_types,
-                    &mut type_bindings,
-                    span,
-                );
-                let final_params = Self::substitute_callable_params(&resolved_params, &type_bindings);
-                self.type_info.record_call_site_callable_params(span, &final_params);
-                self.check_capturing_value_call_arguments(callee, &params, args);
-                if self.errors.len() == first_error {
-                    self.record_indirect_input_call(callee.span, &final_params, span);
-                }
-                substitute_resolved_type(&ret, &type_bindings)
+                let name = match &value.node {
+                    Expr::Ident(name) => name.as_str(),
+                    _ => "the called value",
+                };
+                self.check_function_value_call(name, &params, &ret, Some(callee), call.selected())
             }
             ty if self.is_user_operator_receiver(&ty)
                 && !matches!(
@@ -485,8 +498,14 @@ impl TypeChecker {
                 ) =>
             {
                 let arg_types = self.check_call_arg_types(args);
-                self.resolve_call_dunder(&ty, args, &arg_types, span)
-                    .unwrap_or(ResolvedType::Unknown)
+                let first_error = self.errors.len();
+                let result = self
+                    .resolve_call_dunder(&ty, args, &arg_types, span)
+                    .unwrap_or(ResolvedType::Unknown);
+                if self.errors.len() == first_error {
+                    self.retain_callable_bound_input_call(callee, span);
+                }
+                result
             }
             ResolvedType::Named(name) => {
                 self.check_call_args(args);
@@ -496,10 +515,109 @@ impl TypeChecker {
                     _ => ResolvedType::Unknown,
                 }
             }
-            _ => {
+            callee_ty => {
                 self.check_call_args(args);
+                self.refuse_uncallable_callee(callee, &callee_ty, span);
                 ResolvedType::Unknown
             }
         }
+    }
+
+    /// Check arguments against the held function's signature. Retain the checked slots when evaluation can reach the
+    /// call. An argument of type `Never` ends evaluation before binding.
+    pub(super) fn check_function_value_call(
+        &mut self,
+        name: &str,
+        params: &[CallableParam],
+        result: &ResolvedType,
+        expression: Option<&Spanned<Expr>>,
+        call: ResolvedCallSite<'_>,
+    ) -> ResolvedType {
+        self.bind_function_value_call(name, params, result, expression, call, None)
+    }
+
+    /// Validate and publish the held call's slots only when evaluation reaches the call. A directly invoked
+    /// closure supplies the argument types that were already checked to infer its signature.
+    fn bind_function_value_call(
+        &mut self,
+        name: &str,
+        params: &[CallableParam],
+        result: &ResolvedType,
+        expression: Option<&Spanned<Expr>>,
+        call: ResolvedCallSite<'_>,
+        checked: Option<(Vec<ResolvedType>, usize)>,
+    ) -> ResolvedType {
+        let (checked_args, first_error) = match checked {
+            Some((args, first_error)) => (Some(args), first_error),
+            None => (None, self.errors.len()),
+        };
+        let mut type_bindings = std::collections::HashMap::new();
+        if let Some(expected) = call.expected_return_ty {
+            self.infer_type_param_bindings(result, expected, &mut type_bindings);
+        }
+        let resolved_params = Self::substitute_callable_params(params, &type_bindings);
+        let value_params = self.function_value_parameters(&resolved_params);
+        let arg_types = checked_args.unwrap_or_else(|| self.check_call_arg_types_for_params(call.args, &value_params));
+        if let Some(never) = Self::never_after_operands(&arg_types) {
+            return never;
+        }
+        self.validate_callable_arg_bindings(
+            "<callable>",
+            &value_params,
+            call.args,
+            &arg_types,
+            &mut type_bindings,
+            call.span,
+        );
+        let final_params = Self::substitute_callable_params(&resolved_params, &type_bindings);
+        if call.callee_span.is_some() {
+            self.type_info
+                .record_call_site_callable_params(call.span, &final_params);
+        } else {
+            // Method-call syntax has no callee expression to carry the function's signature.
+            self.type_info
+                .record_call_site_callable_params_exact(call.span, &final_params);
+        }
+        self.check_capturing_value_call_arguments(name, params, call.args);
+        if self.errors.len() == first_error
+            && let Some(callee_span) = call.callee_span
+        {
+            self.record_indirect_input_call(expression, callee_span, &final_params, call.span);
+        }
+        substitute_resolved_type(result, &type_bindings)
+    }
+
+    /// Infer the parameters of an immediately called closure from its positional arguments (#3902).
+    /// The checked arguments then enter the ordinary held-call binder without being checked again.
+    fn check_immediately_called_closure(
+        &mut self,
+        callee: &Spanned<Expr>,
+        call: ResolvedCallSite<'_>,
+    ) -> Option<ResolvedType> {
+        let mut closure = callee;
+        while let Expr::Paren(inner) = &closure.node {
+            closure = inner;
+        }
+        let Expr::Closure(params, _) = &closure.node else {
+            return None;
+        };
+        if params.len() != call.args.len() || !call.args.iter().all(|arg| matches!(arg, CallArg::Positional(_))) {
+            return None;
+        }
+        let first_error = self.errors.len();
+        let arg_types = self.check_call_arg_types(call.args);
+        let inputs = arg_types.iter().cloned().map(CallableParam::positional).collect();
+        let expected = ResolvedType::Function(inputs, Box::new(ResolvedType::Unknown));
+        let ResolvedType::Function(params, result) = self.check_expr_with_expected(callee, Some(&expected)) else {
+            return Some(ResolvedType::Unknown);
+        };
+        Some(self.bind_function_value_call(
+            "the called value",
+            &params,
+            &result,
+            Some(callee),
+            call,
+            Some((arg_types, first_error)),
+        ))
     }
 }

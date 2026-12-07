@@ -1,15 +1,12 @@
-"""The residents an Oven test step's invocations share, which the end of no single invocation may stop."""
+"""The residents an invocation leaves to the Oven test step or a shared home's owner."""
 
 from rust::std::process import Command, Stdio
 from rust::std::string import String as RustString
+from std.environ import get_or
 from std.fs import Path
+from pub::incan_platform.resident_processes import resident_within
 from release_support import ReleaseTermination, release_descendant_pids
 
-# An engine and its settlement name their store right after their role; a compiler worker names its socket, generation,
-# ready file and directory after its role.
-const STORE_ROLES: FrozenList[str] = ["--internal-engine", "--internal-engine-settlement"]
-const WORKER_ROLE: str = "--resident"
-const WORKER_DIRECTORY: int = 4
 # Where the pid, the parent and the command start in a `ps -o pid=,ppid=,command=` row.
 const HEADER_FIELDS: int = 2
 
@@ -22,57 +19,46 @@ pub model ProcessLine:
     pub command: str
 
 
-pub def shared_places(named: list[str]) -> list[str]:
-    """Each nonempty place as named and, where a link leads elsewhere, as resolved, as a resident may name it."""
+pub def shared_places(home: str, builder_bakery: str, scratch: str = "") -> list[str]:
+    """
+    Preserve the shared compiler home, the inherited and builder Bakeries, and any scratch the caller owns.
+    Include both the named and resolved paths a resident may report.
+    """
     mut places: list[str] = []
-    for place in named:
-        if place == "":
+    for place in [home, get_or("INCAN_BAKERY", ""), builder_bakery, scratch]:
+        if place == "" or place in places:
             continue
         places.append(place)
         match Path(place).resolve():
             Ok(resolved) =>
-                if resolved.0 != place:
+                if resolved.0 not in places:
                     places.append(resolved.0)
             Err(_) => pass
     return places
 
 
 pub def shared_resident(command: str, places: list[str]) -> bool:
-    """Whether one command line is an engine or settlement of a shared store, or a compiler worker of a shared home."""
-    words = command.split(" ")
-    for index in range(len(words)):
-        mut named = ""
-        if words[index] in STORE_ROLES and index + 1 < len(words):
-            named = words[index + 1]
-        elif words[index] == WORKER_ROLE and index + WORKER_DIRECTORY < len(words):
-            named = words[index + WORKER_DIRECTORY]
-        if named != "" and within(named, places):
-            return true
-    return false
-
-
-def within(path: str, places: list[str]) -> bool:
-    """Whether `path` is one of `places` or lies below one."""
+    """Whether the Bakery or compiler home named by the resident belongs to one of the preserved places."""
     for place in places:
-        if path == place or path.startswith(place + "/"):
+        if resident_within(command, place):
             return true
     return false
 
 
-pub def spared_members(custody: ReleaseTermination, places: list[str]) -> list[int]:
+pub def spared_members(custody: ReleaseTermination, places: list[str]) -> Result[list[int], str]:
     """
     The members of one invocation's observed tree that are shared residents of `places`, or run under one, as the
-    process table reports them now. None when the table cannot be read: the whole tree is stopped then, as before.
+    process table reports them now. Refuse descendant signaling when the table cannot be read.
     """
     if len(places) == 0 or len(custody.members) == 0:
-        return []
+        return Ok([])
     mut command = Command.new("/bin/ps")
     command.args(["-Aww", "-o", "pid=,ppid=,command="]).env("LC_ALL", "C").stdin(Stdio.null())
     match command.output():
-        Err(_) => return []
+        Err(error) => return Err(f"cannot identify protected residents: {error}")
         Ok(report) =>
             if not report.status.success():
-                return []
+                return Err("/bin/ps could not identify protected residents")
             mut relations: list[tuple[int, int]] = []
             mut residents: list[int] = []
             for line in RustString.from_utf8_lossy(report.stdout).into_owned().split("\n"):
@@ -80,10 +66,7 @@ pub def spared_members(custody: ReleaseTermination, places: list[str]) -> list[i
                     relations.append((row.pid, row.parent))
                     if shared_resident(row.command, places):
                         residents.append(row.pid)
-            if len(residents) == 0:
-                return []
-            spared = release_descendant_pids(relations, residents)
-            return [member.pid for member in custody.members if member.pid in spared]
+            return Ok(release_descendant_pids(relations, residents))
 
 
 pub def process_row(line: str) -> Option[ProcessLine]:

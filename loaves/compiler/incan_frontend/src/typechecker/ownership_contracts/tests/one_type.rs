@@ -54,14 +54,14 @@ fn consumer_checkers_with_package_path(
     let mut collected = TypeChecker::default();
     collected.set_current_package_identity(package.map(str::to_owned));
     collected.register_dependency_module_path_segments("views", path.clone());
-    if let Err(errors) = collected.check_with_imports(&consumer_program, &dependencies) {
+    if let Err(errors) = collected.check_test_program_with_imports(&consumer_program, &dependencies) {
         collected.errors = errors;
     }
     let mut builder = TypeChecker::default();
     builder.set_current_package_identity(package.map(str::to_owned));
     builder.set_current_module_path(Some(path.clone()));
     builder
-        .check_program(&provider_program)
+        .check_test_program(&provider_program)
         .map_err(|errors| format!("provider: {errors:?}"))?;
     let exports = Arc::from(crate::module::exported_symbols(&provider_program));
     let interface = builder.seal_current_module_dependency_interface("views", &provider_program, exports, true);
@@ -69,7 +69,7 @@ fn consumer_checkers_with_package_path(
     sealed.set_current_package_identity(package.map(str::to_owned));
     sealed.register_dependency_module_path_segments("views", path);
     sealed.select_dependency_interfaces(vec![interface]);
-    if let Err(errors) = sealed.check_with_imports(&consumer_program, &dependencies) {
+    if let Err(errors) = sealed.check_test_program_with_imports(&consumer_program, &dependencies) {
         sealed.errors = errors;
     }
     Ok(vec![("collected", collected), ("sealed", sealed)])
@@ -751,7 +751,7 @@ fn assert_user_map_err_is_refused() -> Result<(), Box<dyn std::error::Error>> {
     let user_source = "model Mapper:\n    value: int\n\n    def map_err(self, replacement: str) -> int:\n        return len(replacement)\n\ndef user_map(value: Borrowed[str], proof: Owned[int] = 0) -> int:\n    mapper = Mapper(value=1)\n    return mapper.map_err(value)\n";
     let user_program = parsed(user_source)?;
     let mut user = TypeChecker::default();
-    if let Err(errors) = user.check_program(&user_program) {
+    if let Err(errors) = user.check_test_program(&user_program) {
         user.errors = errors;
     }
     let user_state = user
@@ -787,7 +787,7 @@ fn assert_returned_view_map_err_is_refused() -> Result<(), Box<dyn std::error::E
     let view_source = "def result_view(value: Borrowed[Result[int, str]], marker: Owned[int] = 0) -> Borrowed[Result[int, str]] from value:\n    return value\n\ndef mapped_view(value: Borrowed[Result[int, str]], proof: Owned[int] = 0) -> Result[int, int]:\n    return result_view(value).map_err((_) => 1)\n";
     let view_program = parsed(view_source)?;
     let mut view = TypeChecker::default();
-    if let Err(errors) = view.check_program(&view_program) {
+    if let Err(errors) = view.check_test_program(&view_program) {
         view.errors = errors;
     }
     let view_state = view

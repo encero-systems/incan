@@ -1,15 +1,24 @@
 """The production local facet graph preserves features, host domains and inactive targets."""
 
 from std.fs import Path
+from std.json import JsonValue
 from std.testing import fail
+from files import json_text, make_directory, write
+from home_paths import qualify_generation
 from intake import ManifestReader, read_project
 from loaf_local_graph import LocalDemand, LocalFacet, catalog, local_facets, local_facet_session
+from native_closure_input import NativeClosureInput
+from observation import file_digest
 from rust_activation import ActivationPurpose, CfgSnapshot, DependencyDomain, TargetConfiguration
 from rust_build import ordered
 from registry_units import RegistryDemand, RegistrySelection, RegistryUnit, RegistryUnits
+from rust_registry import bind_standard_registry_facets
+from scratch import scratch_directory
 from toolchain_native import retain_support_facet
 from error_text import intake_result, json_result
 from pub::incan_platform.error_text import io_result
+from pub::incan_registry_contract.declared_supply import RegistryOffer
+from pub::incan_registry_contract.registry_offers import index_offers
 
 
 def root(defaults: bool) -> Result[LocalDemand, str]:
@@ -60,6 +69,30 @@ pub def test_local_graph_selects_features_and_host_transitives() -> Result[None,
             defaults = json_result(facet.registry[0].require("default-features"))?
             assert not json_result(defaults.expect_bool())?
     registry_closure_controls()?
+    declarations_control_registry_supply()?
+    return Ok(None)
+
+
+def declarations_control_registry_supply() -> Result[None, str]:
+    """Unrelated units and surplus features do not change the answer an authored registry offer gives."""
+    offered = RegistrySelection(loaf="crates-io/serde", requirement="1", features=["derive"])
+    demand = RegistryDemand(selection=offered, domain="target")
+    unavailable = RegistryDemand(
+        selection=RegistrySelection(loaf=offered.loaf, requirement="1", features=["derive", "alloc"]),
+        domain="target",
+    )
+    declaration = RegistryOffer(request=offered, version="1.0.0", defines_default=true)
+    supply = Some(index_offers([declaration])?)
+    ready = registry_fixture("serde", "serde-direct", [], ["derive", "default"])
+    mut augmented = ready
+    augmented.features = ["derive", "default", "alloc"]
+    extra = registry_fixture("serde_core", "serde-transitive", [], ["alloc"])
+    for units in [[ready], [augmented, extra]]:
+        catalog = RegistryUnits(units=units, search=[], offers=supply)
+        assert catalog.select([demand])?.bindings[demand.key()] == "serde-direct"
+        match catalog.select([unavailable]):
+            Ok(_) => return Err("surplus compiled features admitted an undeclared registry request")
+            Err(reason) => assert "declared registry supply" in reason and "alloc" in reason
     return Ok(None)
 
 
@@ -195,6 +228,68 @@ def registry_fixture(name: str, entry: str, dependencies: list[str], features: l
         features=features,
         profile="release",
     )
+
+
+pub def test_installed_registry_binding_follows_the_entry_and_payload() -> Result[None, str]:
+    """A relocated registry entry keeps its binding. Another entry at the old path or new bytes refuse (#4137)."""
+    scratch = scratch_directory()?
+    return qualify_generation(scratch.path(), scratch.path(), check_installed_registry_binding)
+
+
+def check_installed_registry_binding(home: Path, root: Path) -> Result[None, str]:
+    """Bind the same installed standard receipt against three different selected catalogs."""
+    entry = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    other = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    original = registry_product(home.joinpath("registry"), entry, "original payload")?
+    carried = registry_product(home.joinpath("supply"), entry, "original payload")?
+    changed = registry_product(home.joinpath("changed"), entry, "other payload")?
+    receipt = home.joinpath("loaves/test_provider/release/test_provider.native.json")
+    make_directory(receipt.parent())?
+    pair = JsonValue.array([JsonValue.string("serde"), JsonValue.string("absolute:" + original.artifact)])
+    write(receipt, json_text(JsonValue.object({"externs": JsonValue.array([pair])}))?)?
+    stdlib = root.joinpath("stdlib")
+    declaration = JsonValue.object(
+        {"loaf": JsonValue.string("crates-io/serde"), "req": JsonValue.string("1"), "features": JsonValue.array([])},
+    )
+    facet = LocalFacet(
+        project=stdlib.joinpath("provider").0, package="test_provider", domain=DependencyDomain.Target, features=[],
+        local=[], registry=[declaration], registry_aliases=["serde"],
+    )
+    readings = NativeClosureInput()
+    mut relocated = RegistryUnits(units=[carried], search=[])
+    relocation = bind_standard_registry_facets(relocated, stdlib, [facet], readings)
+    mut replacement = original
+    replacement.entry = other
+    mut substituted = RegistryUnits(units=[replacement], search=[])
+    substitution = bind_standard_registry_facets(substituted, stdlib, [facet], readings)
+    assert relocation.is_ok() and substitution.is_err(), "relocation must bind and a same-path substitute must refuse"
+    selection = RegistrySelection(loaf="crates-io/serde", requirement="1", features=[])
+    assert relocated.artifact_for(selection, "target")? == carried.artifact
+    mut different = RegistryUnits(units=[changed], search=[])
+    match bind_standard_registry_facets(different, stdlib, [facet], readings):
+        Ok(_) => return Err("accepted a different payload under the recorded entry")
+        Err(reason) =>
+            recorded_digest = file_digest(Path(original.artifact))?
+            selected_digest = file_digest(Path(changed.artifact))?
+            assert entry in reason and recorded_digest in reason and selected_digest in reason, reason
+    return Ok(None)
+
+
+def registry_product(catalog: Path, entry: str, payload: str) -> Result[RegistryUnit, str]:
+    """Publish a tiny registry artifact and the transport record that owns its entry and digest."""
+    relative = f"entries/sha256-{entry[7:]}/artifacts/libserde.rlib"
+    artifact = catalog.joinpath(relative)
+    make_directory(artifact.parent())?
+    write(artifact, payload)?
+    external = JsonValue.object(
+        {"path": JsonValue.string(relative), "payload_digest": JsonValue.string(file_digest(artifact)?)},
+    )
+    receipt = JsonValue.object({"externs": JsonValue.object({entry: external})})
+    write(catalog.joinpath("closure.json"), json_text(receipt)?)?
+    mut unit = registry_fixture("serde", entry, [], [])
+    unit.artifact = artifact.0
+    unit.directory = artifact.parent().0
+    return Ok(unit)
 
 
 pub def test_local_graph_normal_selection_excludes_test_environment() -> Result[None, str]:

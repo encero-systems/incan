@@ -24,6 +24,7 @@ from lowering_record_fixtures import (
     FINGERPRINT_VALUE_COLUMN,
     attempt_trace,
     command_proof,
+    debug_probe_archive,
     lowering_attempts,
     lowering_example_run,
     mark_plan_report_predecessor,
@@ -41,7 +42,8 @@ from borrowed_positioned_member_control import (
     observed_plan_reconciliations, ordinary_member_rows, verify_alpha_request_routes, verify_borrowed_gamma_members,
     verify_gamma_helper_publication, verify_gamma_removal_and_parity, write_gamma_fixture,
 )
-from scratch import scratch_directory
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory, wait_past_ticks
+from std.testing import fixture as test_fixture
 from rust_argument_borrow_return_fixture import (
     require_probe_output, verify_rust_argument_borrow_return, verify_rust_source_edit_rebuild,
 )
@@ -49,6 +51,7 @@ from rust_target import decoded
 from store_path_conversion import snapshot as store_snapshot
 from pub::incan_mir_plan import AdmittedFunction, AdmittedModule, encode_module_note
 from pub::incan_mir_plan import ADMITTED_MODULE_NOTE, PARTIAL_MODULE_NOTE, PLAN_MODULE_FAMILY, decode_plan_module
+from pub::incan_platform.resident_processes import remove_resident_scratch
 from pub::incan_platform.store import index_levels as store_index_levels, keys_with_prefix
 from error_text import json_result
 from pub::incan_platform.error_text import io_result, store_result
@@ -232,17 +235,15 @@ def require_single_reverse_edge_reads(report: JsonValue) -> Result[None, str]:
 
 
 def verify_unit_reads_only_its_graph(binary: str, root: Path) -> Result[None, str]:
-    """
-    A unit is keyed and captured by what its collection read and probed: a module created where an import looked is
-    found by name and rebuilds it, and a file nothing imports is never listed or read, so creating or editing one
-    leaves the unit as it was, with no unit evaluation and no bake.
-    """
+    """A graph finds a newly available import by name and ignores an unrelated file without evaluating or baking."""
     io_result(root.mkdir(true, true))?
     source = root.joinpath("main.incn")
     store = root.joinpath("store")
     write(source, "from helpers import shout\n\n\ndef main() -> None:\n    println(shout(\"graph\"))\n")?
     _ = refused_run(binary, source, store)?
-    write(root.joinpath("helpers.incn"), "pub def shout(text: str) -> str:\n    return text + \"!\"\n")?
+    helper = root.joinpath("helpers.incn")
+    write(helper, "pub def shout(text: str) -> str:\n    return text + \"!\"\n")?
+    wait_past_ticks([source, helper])?
     created = lowering_example_run(binary, source, store, "graph!")?
     created_diagnostic = json_text(created)?
     assert proof_count(created, "unit_evaluations")? == 1, created_diagnostic
@@ -933,8 +934,8 @@ def list_source() -> str:
 pub def test_concurrent_identical_requests_bake_once() -> Result[None, str]:
     """
     Requests for one unit settle in order and share its evaluation and bake.
-    Requests for different units settle on the same engine and store. Whether they settle at the same time is for the
-    engine's budget to decide: on a host with little memory it admits one activation at a time.
+    Requests for different units on the same engine never wait for each other's order. Whether they also settle at the
+    same time is for the engine's budget to decide: on a host with little memory it admits one activation at a time.
     """
     scratch = scratch_directory()?
     root = scratch.path()
@@ -947,7 +948,8 @@ pub def test_concurrent_identical_requests_bake_once() -> Result[None, str]:
     distinct = distinct_unit_runs(binary, root, store, trace)
     stop_example_engine(binary, store)?
     shared?
-    return distinct
+    # The engine has written every wait it traced once it has stopped.
+    return distinct_unit_waits(trace, distinct?)
 
 
 def shared_unit_runs(binary: str, source: Path, store: Path, trace: Path) -> Result[None, str]:
@@ -980,10 +982,14 @@ def shared_unit_runs(binary: str, source: Path, store: Path, trace: Path) -> Res
     return Ok(None)
 
 
-def distinct_unit_runs(binary: str, root: Path, store: Path, trace: Path) -> Result[None, str]:
-    """Prove different units settle on the engine and store that settled the shared one."""
+def distinct_unit_runs(binary: str, root: Path, store: Path, trace: Path) -> Result[int, str]:
+    """
+    Settle two different units on the engine and store that settled the shared one, and return when the shared unit's
+    last settlement ended: any wait the engine traces after it belongs to their requests.
+    """
     first_source = concurrent_fixture(root, "first", "20 + 1")?
     second_source = concurrent_fixture(root, "second", "23 - 2")?
+    shared_end = max([0] + [span.end for span in unit_spans(trace)?])
     first = started_run(binary, first_source, store, trace)?
     second = started_run(binary, second_source, store, trace)?
     first_output = first.wait_with_output().map_err((error) => str(error))?
@@ -992,6 +998,34 @@ def distinct_unit_runs(binary: str, root: Path, store: Path, trace: Path) -> Res
     _ = finished_run(second_output.status.success(), second_output.stdout, second_output.stderr)?
     spans = unit_spans(trace)?
     assert len(spans) == 6, f"expected two additional unit spans, found {len(spans) - 4}"
+    return Ok(shared_end)
+
+
+def distinct_unit_waits(trace: Path, after: int) -> Result[None, str]:
+    """
+    Prove neither request for a different unit waited for the other's order: each wait the engine traced after `after`
+    names a resource it lacked, never `ordering`. The shared unit's requests settle in order, so they waited for it
+    first; a trace without those waits shows none of the waits this reads, and the proof fails rather than pass on it.
+    """
+    mut shared: list[str] = []
+    mut ordered: list[str] = []
+    for entry in io_result(trace.iterdir())?:
+        if not entry.name().startswith("engine-oven-"):
+            continue
+        for line in io_result(entry.read_text("utf-8", "strict"))?.split("\n"):
+            if line == "":
+                continue
+            row = parse_json(line)?
+            if not json_text_is(row, "operation", "reason"):
+                continue
+            key = required_text(row, "key")?
+            if "engine waiting:" in key and "reason=ordering" in key:
+                if proof_count(row, "start_ns")? <= after:
+                    shared.append(key)
+                else:
+                    ordered.append(key)
+    assert len(shared) > 0, "the trace holds no wait of the shared unit's requests for each other's order"
+    assert len(ordered) == 0, f"requests for different units waited for each other's order: {ordered}"
     return Ok(None)
 
 
@@ -1082,6 +1116,8 @@ def verify_rust_closure_debug_reproducibility(binary: str, root: Path) -> Result
     io_result(provider.joinpath("src").mkdir(true, true))?
     io_result(provider.joinpath("rust/src").mkdir(true, true))?
     io_result(app.joinpath("src").mkdir(true, true))?
+    # The provider is a member of the app's workspace, so its edits reach the app with no re-admission.
+    write(root.joinpath("loaf.toml"), "[workspace]\nmembers = [\"app\", \"provider\"]\n")?
     write(
         provider.joinpath("loaf.toml"),
         "[project]\nname = \"debug_repro_provider\"\nversion = \"0.1.0\"\n\n[rust]\nname = \"debug_repro_native\"\ntype = \"lib\"\nedition = \"2024\"\n\n[rust.source]\nroot = \"rust\"\n",
@@ -1106,12 +1142,11 @@ def verify_rust_closure_debug_reproducibility(binary: str, root: Path) -> Result
     executable = app.joinpath("target/incan/debug/bin/debug_repro_app")
     warm = read_bytes(executable)?
     warm_archive = debug_probe_archive(app)?
-    stop_example_engine(binary, warm_store)?
     io_result(app.joinpath("target").remove_tree())?
     io_result(provider.joinpath("target").remove_tree())?
     # The cold build starts from an empty bakery at the same path. A development executable names its carriers'
     # bakery (debug map and run-time search paths), so a bakery at another path is a relocation, not a cold build.
-    io_result(warm_store.remove_tree())?
+    remove_resident_scratch(Path(binary), warm_store)?
     _ = debug_probe_build(binary, app, warm_store)?
     cold = read_bytes(executable)?
     cold_archive = debug_probe_archive(app)?
@@ -1119,21 +1154,6 @@ def verify_rust_closure_debug_reproducibility(binary: str, root: Path) -> Result
     assert warm_archive == cold_archive, "warm and cold incremental Rust archives differ"
     assert warm == cold, "warm and cold debug executables with a Rust library differ"
     return Ok(None)
-
-
-def debug_probe_archive(app: Path) -> Result[bytes, str]:
-    """Read the unique native Rust artifact reached by the debug reproducibility fixture."""
-    output = app.joinpath("target/incan/rust/debug")
-    mut archives: list[Path] = []
-    for facet in io_result(output.iterdir())?:
-        if not facet.is_dir() or not facet.name().starts_with("debug_repro_native-"):
-            continue
-        for file in io_result(facet.iterdir())?:
-            if file.name().starts_with("libdebug_repro_native-") and file.name().ends_with(".rlib"):
-                archives.append(file)
-    if len(archives) != 1:
-        return Err("debug reproducibility probe requires one native Rust archive")
-    return read_bytes(archives[0])
 
 
 def debug_probe_build(binary: str, app: Path, store: Path) -> Result[JsonValue, str]:
@@ -1263,3 +1283,11 @@ pub def test_code_restored_to_other_lines_than_the_graph_compiles_instead_of_a_b
     assert proof_count(still, "unit_evaluations")? == 0, still_diagnostic
     assert proof_count(still, "native_bakes")? == 0, still_diagnostic
     return stop_example_engine(binary, store)
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

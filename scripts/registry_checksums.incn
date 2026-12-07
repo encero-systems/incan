@@ -7,8 +7,12 @@ publisher revision. The candidate writes its own closure while sharing the seed'
 
 from std.fs import Path
 from std.json import JsonValue
+from pub::incan_registry_contract.declared_supply import DECLARED_SUPPLY, RegistryOffer
+from registry_declarations import declarations
+from registry_supply import declared_offers, offer_coverage, require_compiled_offers
 from release_support import write_json
 from check_support import io_result, json_result, make_directory, required_items
+from release_helpers import command_text, require_commit
 
 pub const REGISTRY_CHECKSUMS: str = "scripts/registry-checksums.json"
 
@@ -21,11 +25,37 @@ model SourceArchivePin:
     checksum: str
 
 
-pub def write_checksummed_registry(toolchain: Path, pins: Path) -> Result[None, str]:
-    """
-    Write the candidate's checked registry closure and name it from the candidate manifest.
+pub model PreparedRegistrySupply:
+    """The qualified source pins, authenticated evidence policy, and declared offers for its candidate."""
 
-    1. Validate the complete selected seed closure and release pins before touching the candidate registry.
+    pub pins: JsonValue
+    pub evidence: JsonValue
+    pub offers: list[RegistryOffer]
+
+    pub def coordinates(self) -> list[Tuple[str, str]]:
+        """Return each issued source coordinate referenced by the declared supply exactly once."""
+        return sorted(list(set([(offer.request.loaf, offer.version) for offer in self.offers])))
+
+
+pub def read_registry_supply(source: Path, policy: Path) -> Result[PreparedRegistrySupply, str]:
+    """Resolve the declarations against evidence bound to the orchestrating tree's exact pins."""
+    qualified = source.joinpath(REGISTRY_CHECKSUMS)
+    evidence_path = policy.joinpath(REGISTRY_CHECKSUMS)
+    pins = read_json(qualified)?
+    mut evidence = pins
+    if qualified.0 != evidence_path.0:
+        evidence = read_json(evidence_path)?
+    offers = declared_offers(declarations(source)?, pins, evidence)?
+    return Ok(PreparedRegistrySupply(pins=pins, evidence=evidence, offers=offers))
+
+
+pub def prepare_seed_registry(
+    toolchain: Path, pins: JsonValue, offers: list[RegistryOffer], target: str,
+) -> Result[JsonValue, str]:
+    """
+    Give the candidate a private copy of the seed's registry closure with the demands it can already satisfy.
+
+    1. Validate the complete selected seed closure against the seed's own pins before writing the candidate registry.
     2. Link the admitted compiled entries and producer records beside the new closure.
     3. Write that closure and make its manifest path relative. The seed's own closure is never written.
     """
@@ -34,11 +64,13 @@ pub def write_checksummed_registry(toolchain: Path, pins: Path) -> Result[None, 
     document = read_json(manifest)?
     seed_closure = optional_text(document, "registry_units")?
     if seed_closure == "":
-        return Ok(None)
+        return Err("candidate toolchain has no seed registry closure")
     if not seed_closure.startswith("/"):
         return Err(f"the candidate manifest names its seed registry closure by a relative path: {seed_closure}")
     source = Path(seed_closure)
-    closure = checksummed_closure(read_json(source)?, read_json(pins)?)?
+    closure = checksummed_closure(read_json(source)?, pins)?
+    supplied, _ = offer_coverage(offers, closure, target)?
+    admitted = offered_document(closure, supplied)?
     mut fields = json_result(document.expect_object())?
     fields["registry_units"] = JsonValue.string("registry/closure.json")
     siblings = io_result(source.parent().iterdir())?
@@ -51,8 +83,52 @@ pub def write_checksummed_registry(toolchain: Path, pins: Path) -> Result[None, 
             io_result(registry.joinpath(child.name()).symlink_to(child))?
 
     # 3. Publish the checked closure before naming it from the candidate manifest.
-    write_json(registry.joinpath("closure.json"), closure)?
-    return write_json(manifest, JsonValue.object(fields))
+    write_json(registry.joinpath("closure.json"), admitted)?
+    write_json(manifest, JsonValue.object(fields))?
+    return Ok(admitted)
+
+
+pub def seed_registry_pins(repository: Path, seed_source: str) -> Result[Option[JsonValue], str]:
+    """Read the policy at the seed receipt's source commit, or use the candidate policy when no source is named."""
+    if seed_source == "":
+        return Ok(None)
+    seed = require_commit(repository, seed_source, "--seed-source")?
+    text = command_text("git", ["-C", repository.0, "show", f"{seed}:{REGISTRY_CHECKSUMS}"])?
+    pins = JsonValue.parse(text).map_err((error) => f"{seed}:{REGISTRY_CHECKSUMS}: {error.message()}")?
+    return Ok(Some(pins))
+
+
+pub def moved_registry_source(unit: JsonValue, pins: JsonValue, checksums: JsonValue) -> Result[bool, str]:
+    """Compare an admitted unit with the candidate pin in the same source domain."""
+    loaf = optional_text(unit, "loaf")?
+    version = optional_text(unit, "version")?
+    upstream = pinned_checksum(checksums, loaf, version)?
+    if upstream == "":
+        return Err(f"{REGISTRY_CHECKSUMS} pins no checksum for {loaf} {version}")
+    issuer = optional_text(unit, "registry")?
+    recorded = optional_text(unit, "checksum")?
+    if issuer == "":
+        return Ok(recorded != upstream)
+    archive = pinned_source_archive(pins, loaf, version)?
+    return Ok(
+        issuer != archive.issuer or optional_text(unit, "revision")? != archive.revision
+        or recorded != archive.checksum,
+    )
+
+
+pub def checked_offer_document(
+    document: JsonValue, offers: list[RegistryOffer], target: str,
+) -> Result[JsonValue, str]:
+    """Include the complete offer only after the selected registry covers every declared request."""
+    require_compiled_offers(offers, document, target)?
+    return offered_document(document, offers)
+
+
+def offered_document(document: JsonValue, offers: list[RegistryOffer]) -> Result[JsonValue, str]:
+    """Record the checked offers in the existing installed closure format."""
+    mut fields = json_result(document.expect_object())?
+    fields[DECLARED_SUPPLY] = JsonValue.array([offer.to_json() for offer in offers])
+    return Ok(JsonValue.object(fields))
 
 
 pub def checksummed_closure(closure: JsonValue, pins: JsonValue) -> Result[JsonValue, str]:
@@ -106,9 +182,15 @@ def unit_source_checksum(item: JsonValue, pins: JsonValue, loaf: str, version: s
         return Err(f"the registry unit of {loaf} {version} needs a decimal-string revision")
     archive = pinned_source_archive(pins, loaf, version)?
     if issuer != archive.issuer:
-        return Err(f"{loaf} {version} records registry {issuer}; source archive pins {archive.issuer}")
+        return Err(
+            f"{loaf} {version} records registry {issuer} and checksum {recorded}; "
+            + f"source archive pins {archive.issuer} and {archive.checksum}",
+        )
     if revision != archive.revision:
-        return Err(f"{loaf} {version} records revision {revision}; source archive pins {archive.revision}")
+        return Err(
+            f"{loaf} {version} records revision {revision} and checksum {recorded}; "
+            + f"source archive pins {archive.revision} and {archive.checksum}",
+        )
     if recorded != archive.checksum:
         return Err(f"{loaf} {version} records source archive checksum {recorded}; pins {archive.checksum}")
     return Ok(recorded)

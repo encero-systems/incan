@@ -15,7 +15,7 @@ from files import read_json
 from graph_queries import nested, text
 from home_paths import home
 from json_fields import required_text
-from observation import SETTLE_SECONDS, Observation, file_digest, now_seconds, observe
+from observation import PROVEN_STAMP_PREFIX, Observation, ObservationClock, file_digest, observe
 from publication import publish_binary
 from retained_reading_records import ReadingKind
 from pub::incan_platform.trace import Operation
@@ -43,11 +43,11 @@ pub def retained_reading(source: Path, selected: list[str]) -> Result[Reading, s
     3. Retain that reading for the file's identity.
     """
     # 1. The identity covers replacement, in-place rewrites and restored modification times.
-    observed = admitted_observation(source)?
-    selection = ",".join(selected)
-    if let Some(value) = recall(source, selection, observed.stamp, ReadingKind.Vocabulary):
+    mut receipt = file_reading(source, ",".join(selected), ReadingKind.Vocabulary)?
+    if let Some(value) = receipt.recalled():
         return Ok(Reading(fields=nested(value, "fields"), digest=text(value, "digest")))
     # 2. The digest covers the exact bytes the JSON reading parsed.
+    receipt.before_read()
     mut clock = begin()
     content = source.read_text("utf-8", "strict").map_err((error) => f"{source.0}: {error.message()}")?
     record(Operation.FileRead, source.0, clock, text_size(content, clock))
@@ -62,7 +62,7 @@ pub def retained_reading(source: Path, selected: list[str]) -> Result[Reading, s
     mut value: Dict[str, JsonValue] = {}
     value["fields"] = reading.fields
     value["digest"] = JsonValue.string(reading.digest)
-    retain(source, selection, observed, JsonValue.object(value), ReadingKind.Vocabulary)
+    receipt.retain(JsonValue.object(value))
     return Ok(reading)
 
 
@@ -83,12 +83,13 @@ pub def installed_digest(source: Path) -> Result[str, str]:
     A toolchain file such as the pinned `rustc_driver` library belongs to the installation, not to a project, so a
     new project or checkout finds the digest instead of hashing the file again.
     """
-    observed = admitted_observation(source)?
-    if let Some(value) = recall(source, INSTALLED_DIGEST, observed.stamp):
+    mut receipt = file_reading(source, INSTALLED_DIGEST)?
+    if let Some(value) = receipt.recalled():
         if let Some(digest) = value.as_str():
             return Ok(digest)
+    receipt.before_read()
     digest = file_digest(source)?
-    retain(source, INSTALLED_DIGEST, observed, JsonValue.string(digest))
+    receipt.retain(JsonValue.string(digest))
     return Ok(digest)
 
 
@@ -109,33 +110,59 @@ pub def recall(source: Path, selection: str, stamp: str, kind: ReadingKind = Rea
                 Err(_) => return None
 
 
+pub model FileReading:
+    """One file observation and its cache selection, owned by the code that consumes the file."""
+
+    pub source: Path
+    pub selection: str
+    pub kind: ReadingKind
+    pub observed: Observation
+    proven: bool = false
+
+    pub def recalled(self) -> Option[JsonValue]:
+        """Recall the value for this file generation, if a reader could prove it when retaining it."""
+        return recall(self.source, self.selection, self.key(), self.kind)
+
+    pub def before_read(mut self) -> None:
+        """Establish retention proof before opening a file that has no retained reading."""
+        mut clock = ObservationClock()
+        self.proven = self.observed.retained(clock) != ""
+
+    pub def current(self) -> bool:
+        """Whether the read has a proof and the source still has the recorded stamp."""
+        if not self.proven:
+            return false
+        if self.observed.is_frozen():
+            return frozen_observation(self.source) == Some(self.observed.stamp)
+        match self.observed.current(self.source):
+            Err(_) => return false
+            Ok(current) => return current
+
+    pub def retain(self, value: JsonValue) -> None:
+        """Publish the value only while the file remains at the proven observation."""
+        if not self.current():
+            return
+        if let Some(record) = reading_record(self.source, self.selection):
+            _ = remember(record, self.source, self.selection, self.key(), value, self.kind)
+
+    def key(self) -> str:
+        """Require the freshness proof on mutable records while keeping the admitted generation identity."""
+        if self.observed.is_frozen():
+            return self.observed.stamp
+        return PROVEN_STAMP_PREFIX + self.observed.stamp
+
+
+pub def file_reading(source: Path, selection: str, kind: ReadingKind = ReadingKind.Digest) -> Result[FileReading, str]:
+    """Observe the source and build the receipt that owns its reuse and retention."""
+    observed = admitted_observation(source)?
+    return Ok(FileReading(source=source, selection=selection, kind=kind, observed=observed))
+
+
 def admitted_observation(source: Path) -> Result[Observation, str]:
     """Use the selected installation generation without re-observing a frozen source."""
     match frozen_observation(source):
-        Some(stamp) => return Ok(Observation(stamp=stamp, newest=0))
+        Some(identity) => return Ok(Observation.frozen(identity))
         None => return observe(source)
-
-
-pub def retain(source: Path, selection: str, observed: Observation, value: JsonValue, kind: ReadingKind = ReadingKind.Digest) -> None:
-    """
-    Retain `value` for the identity `source` had when the work began, if that identity had settled and is still the
-    file's. A cache that cannot be written only costs the next command the same work.
-    """
-    if frozen_observation(source) == Some(observed.stamp):
-        match reading_record(source, selection):
-            None => pass
-            Some(record) => _ = remember(record, source, selection, observed.stamp, value, kind)
-        return
-    if now_seconds() < observed.newest + SETTLE_SECONDS:
-        return
-    match observe(source):
-        Err(_) => return
-        Ok(current) =>
-            if current.stamp != observed.stamp:
-                return
-    match reading_record(source, selection):
-        None => return
-        Some(record) => _ = remember(record, source, selection, observed.stamp, value, kind)
 
 
 def selected_fields(document: JsonValue, selected: list[str]) -> JsonValue:

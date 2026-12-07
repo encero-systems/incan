@@ -192,11 +192,12 @@ fn checked_range(total: usize, offset: i64, length: i64) -> Option<Range<usize>>
 #[cfg(test)]
 mod tests {
     use super::{Arc, MappedFile};
+    use incan_stdlib_tempfile::NamedTempFile;
     use std::io::Write;
 
     /// Build one mapping over an immutable temporary file retained by the test.
-    fn mapped(bytes: &[u8]) -> Result<(tempfile::NamedTempFile, MappedFile), Box<dyn std::error::Error>> {
-        let mut file = tempfile::NamedTempFile::new()?;
+    fn mapped(bytes: &[u8]) -> Result<(NamedTempFile, MappedFile), Box<dyn std::error::Error>> {
+        let mut file = NamedTempFile::new()?;
         file.write_all(bytes)?;
         file.flush()?;
         let path = file.path().to_str().ok_or("test path is not UTF-8")?;

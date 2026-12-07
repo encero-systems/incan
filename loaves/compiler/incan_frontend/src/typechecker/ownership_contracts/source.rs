@@ -16,6 +16,7 @@ use crate::ast::{
 };
 use crate::ownership_metadata::SourceSlot;
 use crate::symbols::{ResolvedType, SymbolKind};
+use crate::typechecker::type_info::CheckedCallTarget;
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_lang::lang::types::ownership::OwnershipMode;
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind};
@@ -30,6 +31,7 @@ mod dictionaries;
 mod matches;
 mod operations;
 mod retained_results;
+mod returned_payloads;
 mod value_uses;
 mod values;
 
@@ -170,6 +172,8 @@ struct Builder<'a> {
     view_component: Vec<usize>,
     /// Whether the declared result is a tuple, so `view_carried` names one of its elements.
     view_in_tuple: bool,
+    /// Checked physical carrier type when the declared result returns a native projection of its source.
+    returned_payload_type: Option<ResolvedType>,
     /// Returns that do not borrow the declared view source. These are program errors, reported by the caller.
     view_errors: Vec<crate::diagnostics::CompileError>,
 }
@@ -284,6 +288,7 @@ fn build_graph(
         builder.view_carried = view.carried;
         builder.view_component = view.component.to_vec();
         builder.view_in_tuple = super::super::written_tuple_elements(&callable.return_type().node).is_some();
+        builder.returned_payload_type = builder.declared_payload_type(span, kind, contract, &view);
     }
     if let Some(source) = owned_source {
         let root = builder.declared_source_root(
@@ -393,6 +398,7 @@ impl<'a> Builder<'a> {
             view_carried: None,
             view_component: Vec::new(),
             view_in_tuple: false,
+            returned_payload_type: None,
             view_errors: Vec::new(),
         }
     }
@@ -480,21 +486,10 @@ impl Builder<'_> {
         if let Some(plan) = self.fresh_newtype_slot(expression) {
             return self.apply_value_use(expression, plan, incoming);
         }
-        if self.is_resolved_immutable_value(expression) {
+        if self.checker.type_info.immutable_ownership_value(expression) {
             return Ok(incoming);
         }
-        if self
-            .checker
-            .type_info
-            .calls
-            .resolved_operator_calls
-            .contains_key(&expression.span)
-        {
-            return Err(Unavailable {
-                span: expression.span,
-                reason: "operator needs selected callable access facts".into(),
-            });
-        }
+        self.require_operator_call_access(expression)?;
         if let Some(outgoing) = self.projected_view_access(expression, &incoming, consume)? {
             return Ok(outgoing);
         }
@@ -533,7 +528,14 @@ impl Builder<'_> {
                     reason: "a carried view needs `?`, a match, unpacking or a returned carried view position".into(),
                 })
             }
-            Expr::Call(callee, _, arguments) => self.call(callee, arguments, expression.span, incoming),
+            Expr::Call(callee, _, arguments) => match self.checker.type_info.checked_call_target(callee) {
+                CheckedCallTarget::Direct(callee) | CheckedCallTarget::Indexed(callee) => {
+                    self.call(callee, arguments, expression.span, incoming)
+                }
+                CheckedCallTarget::Method(receiver, method) => {
+                    self.method_call_expression(expression, receiver, method, arguments, incoming)
+                }
+            },
             Expr::MethodCall(receiver, method, _, arguments) => {
                 self.method_call_expression(expression, receiver, method, arguments, incoming)
             }
@@ -542,7 +544,12 @@ impl Builder<'_> {
             // `return` does, carrying only the carrier's own error value. Only a body without a returned view, or one
             // whose view is carried in the success payload, has that exit; an error that carries the view must be the
             // declared source's.
-            Expr::Try(inner) if self.view.is_none() || self.view_carried == Some(0) => {
+            Expr::Try(inner)
+                if self.view.is_none() || self.view_carried == Some(0) || self.returned_payload_type.is_some() =>
+            {
+                if let Some((outgoing, _)) = self.try_payload_reference(expression, &incoming)? {
+                    return Ok(outgoing);
+                }
                 self.carrier_expression(inner, incoming, true)
             }
             Expr::Try(_) if self.view_carried == Some(1) => Err(error_view_try(expression.span)),
@@ -586,25 +593,26 @@ impl Builder<'_> {
         }
     }
 
-    /// Whether the checker resolved this name or field to a module constant or an enum variant. Both are immutable
-    /// values, not storage places in this body's access graph, so evaluating them records no access.
-    fn is_resolved_immutable_value(&self, expression: &Spanned<Expr>) -> bool {
-        let resolved_as = |accepts: fn(&SemanticSourceTargetKind) -> bool| {
-            self.checker
+    /// Require checked callable access before projecting the source effects of an overloaded operator.
+    fn require_operator_call_access(&self, expression: &Spanned<Expr>) -> Result<(), Unavailable> {
+        if self
+            .checker
+            .type_info
+            .calls
+            .resolved_operator_calls
+            .contains_key(&expression.span)
+            && self
+                .checker
                 .type_info
-                .resolved_identity(expression.span)
-                .is_some_and(|identity| accepts(&identity.kind))
-        };
-        match expression.node {
-            Expr::Ident(_) => resolved_as(|kind| *kind == SemanticSourceTargetKind::Const),
-            Expr::Field(_, _) => resolved_as(|kind| {
-                matches!(
-                    kind,
-                    SemanticSourceTargetKind::Const | SemanticSourceTargetKind::Variant
-                )
-            }),
-            _ => false,
+                .held_function_call_target(expression.span)
+                .is_none()
+        {
+            return Err(Unavailable {
+                span: expression.span,
+                reason: "operator needs selected callable access facts".into(),
+            });
         }
+        Ok(())
     }
 
     /// Access a field or index that the checker projected through a view: a consumed non-Copy value moves out of the
@@ -705,6 +713,15 @@ impl Builder<'_> {
         arguments: &[CallArg],
         incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
+        if self
+            .checker
+            .type_info
+            .held_function_call_target(expression.span)
+            .is_some()
+        {
+            let incoming = self.expression(receiver, incoming, false)?;
+            return self.apply_call(None, arguments, expression.span, incoming);
+        }
         if self
             .checker
             .type_info

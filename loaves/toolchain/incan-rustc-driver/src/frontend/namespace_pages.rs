@@ -695,6 +695,9 @@ fn admit_namespace(
     let header = Arc::new(GraphNamespaceHeader {
         source: record.module,
         call_reads,
+        warnings: super::namespace_admission::checked_warnings(
+            record.warnings.as_ref().map_or(&[][..], |bytes| bytes.0.as_bytes()),
+        )?,
         interface: checked,
         package_roots: package_roots.into(),
         lowering_inputs: lowering_inputs.into(),
@@ -726,6 +729,13 @@ pub(super) fn frame_reference(
         length: reference.length,
         frame_digest: reference.frame_digest.clone(),
         value_digest: reference.value_digest.clone(),
+    }
+}
+
+/// Drop the namespace bodies this worker keeps, as an idle worker does; the next request reads them again.
+pub(crate) fn release_resident() {
+    if let Ok(mut guard) = RESIDENT.lock() {
+        *guard = None;
     }
 }
 

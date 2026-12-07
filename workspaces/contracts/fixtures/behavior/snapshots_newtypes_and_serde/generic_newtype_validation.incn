@@ -1,0 +1,10 @@
+# behavior: Construction calls a generic newtype's validation hook and accepts its successful result (#3875)
+# expect-stdout:
+
+type Box[T] = newtype T:
+    def from_underlying(value: T) -> Result[Self, ValidationError]:
+        return Ok(Box[T](value))
+
+
+def main() -> None:
+    _box = Box[int](1)

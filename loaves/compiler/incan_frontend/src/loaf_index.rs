@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use incan_lang::interop::RustItemMetadata;
 use incan_lang::lang::standard_packages::{STANDARD_PACKAGE_NAMESPACE_POLICIES, StandardPackageNamespacePolicy};
-use incan_vocab::{KeywordActivation, KeywordRegistration, KeywordSpec};
+use incan_vocab::{KeywordActivation, KeywordRegistration};
 
 use crate::rust_abi_cache::{RustAbiCache, RustAbiCacheError, RustTypeAliasLookup, ShippedRustAbiCache};
 
@@ -40,6 +40,13 @@ pub fn retained_inventory() -> [(&'static str, usize, u64); 4] {
 /// Release the decoded Loaf artifacts, their executable surfaces, and installed record groups held by this process.
 pub fn release_retained_loaves() {
     settle_retained_loaves(false);
+}
+
+/// Release every Loaf reading this process keeps, Rust ABI indexes included, and its installed record groups: an idle
+/// worker holds nothing between requests.
+pub fn release_every_loaf_reading() {
+    retained::release_all();
+    compiler_record_set::release_admitted_groups();
 }
 
 /// Release request-owned installed record groups. A continuing worker can keep bounded, generation-guarded path
@@ -415,6 +422,8 @@ pub struct LoafIndex {
     /// Paths the compiler asked rustc to describe that it described nothing at: no public item of the crate the unit
     /// selects has the path.
     absent_rust_paths: BTreeSet<String>,
+    /// Local Rust crates whose facts checked metadata may not read, by crate name.
+    unadmitted_rust: BTreeMap<String, crate::unadmitted_rust::UnadmittedRustCrate>,
     /// Items already resolved through the lookup order, decoded once and shared: the checker asks for the same
     /// items many times, and a trait's metadata carries every implementation it has.
     resolved_rust_items: Arc<Mutex<HashMap<String, Arc<RustItemMetadata>>>>,
@@ -465,6 +474,7 @@ impl LoafIndex {
             #[cfg(test)]
             rust_facts: BTreeMap::new(),
             absent_rust_paths: BTreeSet::new(),
+            unadmitted_rust: BTreeMap::new(),
             resolved_rust_items: Arc::default(),
             rust_abi_failure: Arc::default(),
         })
@@ -887,6 +897,18 @@ impl LoafIndex {
         self.absent_rust_paths.contains(canonical_path)
     }
 
+    /// Mark a local Rust crate whose facts checked metadata may not read; a reason already recorded stays.
+    pub fn mark_unadmitted_rust(&mut self, unadmitted: crate::unadmitted_rust::UnadmittedRustCrate) {
+        self.unadmitted_rust
+            .entry(unadmitted.crate_name.clone())
+            .or_insert(unadmitted);
+    }
+
+    /// Why checked metadata may not read `crate_name`'s facts, when it may not.
+    pub fn unadmitted_rust(&self, crate_name: &str) -> Option<&crate::unadmitted_rust::UnadmittedRustCrate> {
+        self.unadmitted_rust.get(crate_name)
+    }
+
     /// Drop resolved items after a source is added, so the lookup order decides again; this index gets its own
     /// store instead of clearing one that a clone shares.
     fn forget_resolved_rust_items(&mut self) {
@@ -1086,14 +1108,16 @@ impl LoafIndex {
     /// Resolve one projection through the common Rust-fact lookup order, without adding a parallel memo or provider
     /// traversal. A private indexed snapshot belongs to its producer's closure, where visible paths and
     /// implementations can differ from the unit's. For a crate the unit declares, only explicit dependency reexports
-    /// precede the unit's own caches and extraction.
+    /// precede the unit's own caches and extraction. A checked metadata extraction can attest current imports from
+    /// a build that also contained unavailable crates. Its contents cannot answer for those roots.
     fn resolve_rust_fact<T>(
         &self,
         canonical_path: &str,
         project_item: impl Fn(&RustItemMetadata) -> T,
         read_cache: impl Fn(&RustAbiCache, &str) -> Result<Option<T>, RustAbiCacheError>,
     ) -> Option<T> {
-        let root = canonical_path.split("::").next().unwrap_or(canonical_path);
+        let owner = canonical_path.strip_prefix("dyn ").unwrap_or(canonical_path);
+        let root = owner.split("::").next().unwrap_or(owner);
         let declared = self.declared_rust_crates.contains(root);
         let shipping = || {
             self.entries
@@ -1150,11 +1174,13 @@ impl LoafIndex {
                 return Some(item);
             }
         }
-        for cache in &self.rust_fact_caches {
-            if let Some(item) = self.cache_fact(read_cache(cache, canonical_path), || {
-                PathBuf::from("the bounded Rust facts cache")
-            }) {
-                return Some(item);
+        if !self.unadmitted_rust.contains_key(root) {
+            for cache in &self.rust_fact_caches {
+                if let Some(item) = self.cache_fact(read_cache(cache, canonical_path), || {
+                    PathBuf::from("the bounded Rust facts cache")
+                }) {
+                    return Some(item);
+                }
             }
         }
         #[cfg(test)]
@@ -1233,20 +1259,22 @@ fn owns(namespace: &LoafNamespace, module: &[String]) -> bool {
     }
 }
 
-/// One Loaf's keyword registration as its consumer's parser reads it: named keywords only, sorted and deduplicated,
-/// with an import-activated registration defaulting to the Loaf's own key as its namespace.
+/// Normalize a Loaf's parser registration, keeping distinct placements and compound spellings.
+///
+/// Import activation defaults to the Loaf's own key. Preserve the order of registrations with the same leading name.
 fn normalize_keyword_registration(key: &str, registration: &KeywordRegistration) -> Option<KeywordRegistration> {
-    let mut keywords: Vec<KeywordSpec> = registration
+    let mut seen = std::collections::HashSet::new();
+    let mut keywords = registration
         .keywords
         .iter()
         .filter(|keyword| !keyword.name.trim().is_empty())
+        .filter(|keyword| seen.insert(*keyword))
         .cloned()
-        .collect();
+        .collect::<Vec<_>>();
     if keywords.is_empty() {
         return None;
     }
     keywords.sort_by(|left, right| left.name.cmp(&right.name));
-    keywords.dedup_by(|left, right| left.name == right.name && left.surface_kind == right.surface_kind);
     let activation = match &registration.activation {
         KeywordActivation::Always => KeywordActivation::Always,
         KeywordActivation::OnImport { namespace } => KeywordActivation::OnImport {

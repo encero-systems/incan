@@ -62,9 +62,9 @@ impl TypeChecker {
                     per_target
                 } else if Self::type_has_open_part(&value_ty) && self.errors.len() == errors_before {
                     self.errors.push(errors::chained_assignment_value_has_no_one_type(
-                        &first.to_string(),
-                        &other.to_string(),
-                        &value_ty.to_string(),
+                        &self.diagnostic_type(&first),
+                        &self.diagnostic_type(&other),
+                        &self.diagnostic_type(&value_ty),
                         chain.value.span,
                     ));
                     return;

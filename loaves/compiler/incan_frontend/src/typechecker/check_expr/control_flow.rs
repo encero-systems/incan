@@ -8,8 +8,8 @@ use crate::diagnostics::errors;
 use crate::symbols::{ResolvedType, ScopeKind, Symbol, SymbolKind, TypeInfo, VariableInfo, union_ty};
 
 use super::TypeChecker;
-use crate::typechecker::LoopContextKind;
 use crate::typechecker::helpers::result_ty;
+use crate::typechecker::{CheckedCallTarget, LoopContextKind};
 use incan_lang::interop::RustItemKind;
 use incan_lang::lang::surface::types::{self as surface_types, SurfaceTypeId};
 use incan_lang::lang::traits::{self as builtin_traits, TraitId};
@@ -34,6 +34,9 @@ impl TypeChecker {
         let prev_await_operand_span = self.await_operand_span.replace(inner.span);
         let inner_ty = self.check_expr(inner);
         self.await_operand_span = prev_await_operand_span;
+        if let Some(never) = Self::never_after_operands([&inner_ty]) {
+            return never;
+        }
 
         if let Some(output_ty) = self.await_output_type(inner, &inner_ty) {
             self.note_inferred_field_suspension(span);
@@ -42,8 +45,11 @@ impl TypeChecker {
             return output_ty;
         }
 
-        self.errors
-            .push(errors::type_mismatch("Awaitable[_]", &inner_ty.to_string(), span));
+        self.errors.push(errors::type_mismatch(
+            "Awaitable[_]",
+            &self.diagnostic_type(&inner_ty),
+            span,
+        ));
         ResolvedType::Unknown
     }
 
@@ -94,21 +100,22 @@ impl TypeChecker {
         self.await_output_type_from_type(ty)
     }
 
-    /// Return whether this expression is a direct async call, the shape `await` and a task argument both admit.
+    /// Recognize the same checked async call under grouping and propagation that a task argument or await admits.
     pub(in crate::typechecker::check_expr) fn expr_is_async_call_realization(&mut self, expr: &Spanned<Expr>) -> bool {
         if self.type_info.rust.async_call_realizations.contains(&expr.span) {
             return true;
         }
-        match &expr.node {
-            Expr::Call(callee, _, _) => self.call_expr_is_async(callee),
-            // `time.sleep(...)` through a module binding is a call of the module's function, which the parser spells
-            // as a method call on the binding (#1561).
-            Expr::MethodCall(base, method, _, _) if self.imported_module_for_expr(base).is_some() => {
+        if let Expr::Paren(inner) | Expr::Try(inner) = &expr.node {
+            return self.expr_is_async_call_realization(inner);
+        }
+        match self.type_info.checked_expr_call_target(&expr.node) {
+            Some(CheckedCallTarget::Direct(callee)) => self.call_expr_is_async(callee),
+            // A member of an imported module follows the module's function declaration (#1561).
+            Some(CheckedCallTarget::Method(base, method)) if self.imported_module_for_expr(base).is_some() => {
                 self.module_function_member_is_async(base, method)
             }
-            Expr::MethodCall(base, method, _, _) => self.method_call_expr_is_async(base, method),
-            Expr::Paren(inner) | Expr::Try(inner) => self.expr_is_async_call_realization(inner),
-            _ => false,
+            Some(CheckedCallTarget::Method(base, method)) => self.method_call_expr_is_async(base, method),
+            Some(CheckedCallTarget::Indexed(_)) | None => false,
         }
     }
 
@@ -306,7 +313,7 @@ impl TypeChecker {
             let Some(binding_ty) = self.await_output_type(&arm.awaitable, &awaitable_ty) else {
                 self.errors.push(errors::type_mismatch(
                     "Awaitable[_]",
-                    &awaitable_ty.to_string(),
+                    &self.diagnostic_type(&awaitable_ty),
                     arm.awaitable.span,
                 ));
                 arm_binding_types.push(None);
@@ -433,6 +440,9 @@ impl TypeChecker {
     ) -> ResolvedType {
         let expected_result_ty = expected_ok_ty.map(|ok_ty| result_ty(ok_ty.clone(), ResolvedType::Unknown));
         let inner_ty = self.check_expr_with_expected(inner, expected_result_ty.as_ref());
+        if let Some(never) = Self::never_after_operands([&inner_ty]) {
+            return never;
+        }
 
         self.validate_try_result_type(&inner_ty, span)
     }
@@ -444,15 +454,16 @@ impl TypeChecker {
         span: Span,
     ) -> ResolvedType {
         if !inner_ty.is_result() {
-            self.errors.push(errors::try_on_non_result(&inner_ty.to_string(), span));
+            self.errors
+                .push(errors::try_on_non_result(&self.diagnostic_type(inner_ty), span));
             return ResolvedType::Unknown;
         }
 
         match (inner_ty.result_err_type(), self.current_return_error_type.clone()) {
             (Some(inner_err), Some(expected_err)) if !self.types_compatible(inner_err, &expected_err) => {
                 self.errors.push(errors::incompatible_error_type(
-                    &expected_err.to_string(),
-                    &inner_err.to_string(),
+                    &self.diagnostic_type(&expected_err),
+                    &self.diagnostic_type(inner_err),
                     span,
                 ));
             }
@@ -478,7 +489,7 @@ impl TypeChecker {
             self.symbols.exit_scope();
         }
 
-        ResolvedType::Unit
+        Self::never_after_operands([&cond_ty]).unwrap_or(ResolvedType::Unit)
     }
 
     /// Type-check a value-producing `loop:` expression.
@@ -512,14 +523,20 @@ impl TypeChecker {
     ) -> ResolvedType {
         let start_ty = self.check_expr(start);
         let end_ty = self.check_expr(end);
+        if let Some(never) = Self::never_after_operands([&start_ty, &end_ty]) {
+            return never;
+        }
 
         if start_ty != ResolvedType::Int {
-            self.errors
-                .push(errors::type_mismatch("int", &start_ty.to_string(), start.span));
+            self.errors.push(errors::type_mismatch(
+                "int",
+                &self.diagnostic_type(&start_ty),
+                start.span,
+            ));
         }
         if end_ty != ResolvedType::Int {
             self.errors
-                .push(errors::type_mismatch("int", &end_ty.to_string(), end.span));
+                .push(errors::type_mismatch("int", &self.diagnostic_type(&end_ty), end.span));
         }
 
         ResolvedType::Generic(surface_types::RANGE_TYPE_NAME.to_string(), vec![ResolvedType::Int])

@@ -197,6 +197,8 @@ enum Leaf {
     /// An exact-width scalar, compared through the plan's canonical numeric mapping.
     Numeric(Numeric),
     Unit,
+    /// The exact owned element type of a collection that can only be empty.
+    Never,
     Decimal,
     FrozenStr,
     FrozenBytes,
@@ -232,6 +234,7 @@ impl Leaf {
             ListLeaf::USize => Leaf::USize,
             ListLeaf::Numeric(kind) => Leaf::Numeric(numeric(kind)),
             ListLeaf::Unit => Leaf::Unit,
+            ListLeaf::Never => Leaf::Never,
             ListLeaf::Decimal => Leaf::Decimal,
             ListLeaf::FrozenStr => Leaf::FrozenStr,
             ListLeaf::FrozenBytes => Leaf::FrozenBytes,

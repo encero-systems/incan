@@ -7,28 +7,40 @@ from std.json import JsonValue
 from std.toml import TomlValue
 from features import FeatureRequest
 from files import json_text, parse_json, read
-from graph_cache import GraphUnit, cache_file, is_unchecked, tree_inputs
-from graph_incan import inspect_incan, inspect_incan_with_unit, interface_directory, publish_prepared_graph
+from git_store import GitStore
+from graph_cache import GraphUnit, cache_file, graph_view_stamp, is_unchecked, tree_inputs
+from graph_incan import (
+    inspect_incan,
+    inspect_incan_with_unit,
+    interface_directory,
+    prepared_unit,
+    publish_prepared_graph,
+)
 from graph_queries import nested, text
-from bakery import bakery, find, reached, restore_recorded_view, viewed_fact
+from bakery import bakery, bind_selected_library, find, library_fact, reached
+from bakery_records import Fact
+from view_directory import repair_view, restore_recorded_view
+from bakery_views import ViewSelection, read_view
+from view_lock import write_project_view_lock
 from home import dependency_artifact_dir
 from intake import ManifestReader, library_source, read_project
-from loaf_local_graph import LocalDemand, LocalFacet, local_facets
+from loaf_local_graph import LocalDemand, LocalFacet, local_facets, root_purpose
 from publication import publish
 from observation import trace
 from rust_activation import DependencyDomain
 from rust_units import build_dependencies, compile_rust_library, stored_library
+from rust_metadata_admission import RustAdmissions, RustMetadataInputs, admitted_rust_libraries
 from rust_unit_receipts import read_receipt, receipt_document
 from source_security import validate_native_sources
 from rust_build import BuiltUnit, RustBuild, facet_bindings, ordered, rust_output
-from rust_registry import project_registry, read_registry_units, registry_selection, selected_registry
+from rust_registry import project_registry, read_registry_units, registry_selection, selected_source_registry
 from rust_manifest import rust_facet
 from registry_units import RegistryUnits
 from rust_target import target_configuration
 from toml_fields import optional_strings, read_manifest
 from toolchain import NativeCrate, Toolchain, rust_compiler
-from unit import UnitLoaf
-from unit_rust import compile_incan_library
+from unit import UnitDescription, UnitLoaf
+from unit_rust import compile_incan_library, prepare_linked_inputs, selected_dependencies
 from unit_freshness import artifact_identity, compiler_fingerprint, fingerprint, native_identities
 from compile_time_trust import combine as combine_trust, decide, decide_registry
 from error_text import intake_result
@@ -161,6 +173,53 @@ def native_inputs(
     return Ok(inputs + native_identities(toolchain.externs)?)
 
 
+pub model MetadataUnit:
+    """A metadata request's unit and the local Rust libraries it admitted, whose facts it reads."""
+
+    pub unit: UnitDescription
+    pub reads_rust_facts: bool = false
+
+
+pub def prepare_metadata_inputs(unit: UnitDescription, toolchain: Toolchain) -> Result[UnitDescription, str]:
+    """Bind the selected local source interfaces and admitted native facts for one metadata request."""
+    return Ok(prepare_metadata_unit(unit, toolchain)?.unit)
+
+
+pub def prepare_metadata_unit(unit: UnitDescription, toolchain: Toolchain) -> Result[MetadataUnit, str]:
+    """
+    Bind the selected local source interfaces and admitted native facts for one metadata request. A local Rust library
+    is bound only as the ordinary build would reuse it; every other local Rust crate is named as unadmitted.
+    """
+    if not Path(unit.project_root).joinpath("loaf.toml").is_file():
+        return Ok(MetadataUnit(unit=prepare_linked_inputs(unit, toolchain, metadata_only=true)?))
+    rustc, active, registry = selected_dependencies(unit, toolchain)?
+    facets = ordered(active)?
+    request = RustBuild(
+        project=unit.project_root,
+        profile=unit.profile,
+        rustc=rustc,
+        registry=registry,
+        features=unit.active_features,
+        default_features=false,
+        toolchain_search=toolchain.search,
+        toolchain=Some(toolchain),
+        manifests=unit.manifests,
+    )
+    admissions = admitted_rust_libraries(request, facets)?
+    built = admissions.built
+    _, interfaces = checked_units(facets, built, request, toolchain, true, true, registry, Some(admissions))?
+    purpose = root_purpose(facets, unit.project_root)
+    for facet in facets:
+        if facet.is_root(unit.project_root, purpose):
+            loaves = [loaf for loaf in unit.loaves if loaf.is_dependency() and loaf.name in interfaces]
+            natives = unit_natives(facet, built, request, loaves, metadata_only=true)?
+            inputs = admissions.for_unit(facet, root=true)?
+            selected = inputs.bind(unit)
+            ready = prepared_unit(selected, toolchain, natives, interfaces, loaves, Some(registry), metadata_only=true)?
+            return Ok(MetadataUnit(unit=ready, reads_rust_facts=inputs.reads_facts))
+    return Err(f"no selected metadata source facet for {unit.package}")
+
+
 pub def prepare_graph(
     root: Path,
     profile: str,
@@ -216,11 +275,12 @@ def prepare_project_graph(
     facets = ordered(local_facets(demand, target_configuration(rustc)?, substitutes, reader)?)?
     trace(f"graph unit discovery {root.0}: {started.elapsed().as_millis()} ms")
     prepared = Instant.now()
+    registry = project_registry(available, root.0, reader)?
     mut request = RustBuild(
         project=root.0,
         profile=profile,
         rustc=rustc,
-        registry=selected_registry(project_registry(available, root.0, reader)?, facets, profile)?,
+        registry=selected_source_registry(registry, root, facets, profile, toolchain.native_closures)?,
         features=features.features,
         default_features=features.default_features,
         all_features=features.all_features,
@@ -383,23 +443,32 @@ pub def unit_natives(
     built: Dict[str, BuiltUnit],
     request: RustBuild,
     checking_loaves: list[UnitLoaf] = [],
+    metadata_only: bool = false,
 ) -> Result[Dict[str, NativeCrate], str]:
     """
-    Bind exact native libraries under their crate names and this unit's declared local aliases.
+    Bind exact native libraries under their crate names and this unit's declared local aliases. A metadata check builds
+    no local Rust library, so it binds only those built; a Rust alias the source never imports changes nothing.
 
-    1. Every built library, under its crate name.
+    1. Every built library for ordinary graph work. Checked metadata binds its own facet and uses the other
+       libraries only through the same aliases and search directories as the build that admitted its Rust facts.
     2. Every local edge, under the alias this unit names it by.
     3. Every registry edge, under its alias.
     """
     mut natives: Dict[str, NativeCrate] = {}
-    # 1. Every library built is available to the unit by its own crate name.
-    for key in sorted([key for key in built.keys()]):
-        library = built[key]
-        natives[library.crate_name] = NativeCrate(name=library.crate_name, path=library.artifact)
+    # 1. Metadata must match the ordinary build's exact set of native bindings.
+    if metadata_only:
+        if let Some(own) = built.get(facet.key()):
+            natives[own.crate_name] = NativeCrate(name=own.crate_name, path=own.artifact)
+    else:
+        for key in sorted([key for key in built.keys()]):
+            library = built[key]
+            natives[library.crate_name] = NativeCrate(name=library.crate_name, path=library.artifact)
     # 2. A local edge's library is also known by the alias this unit writes it as.
     mut native_facet = facet
     checked_aliases = [loaf.key for loaf in checking_loaves]
-    native_facet.local = [edge for edge in facet.local if edge.key() in built or edge.alias not in checked_aliases]
+    native_facet.local = [
+        edge for edge in facet.local if edge.key() in built or (not metadata_only and edge.alias not in checked_aliases)
+    ]
     for native in facet_bindings(native_facet, built, request.registry)?:
         natives[native.name] = native
     return Ok(natives)
@@ -419,6 +488,15 @@ pub def unit_loaves(
     return Ok(loaves)
 
 
+model CompiledDirectory:
+    """The verified native directory and graph generation observed during the same hold."""
+
+    directory: Path
+    interface: Path
+    graph: Option[Path] = None
+    view_stamp: Option[str] = None
+
+
 def compiled_directory(
     project: str,
     package: str,
@@ -427,7 +505,7 @@ def compiled_directory(
     key: str,
     features: list[str],
     version: str,
-) -> Result[Option[Path], str]:
+) -> Result[Option[CompiledDirectory], str]:
     """
     Admit an Incan dependency's native publication independently of its optional inspection graph.
 
@@ -442,21 +520,56 @@ def compiled_directory(
         dependency_artifact_dir(request.project, package, request.profile),
         dependency_artifact_dir(project, package, request.profile),
     ]
-    mut selected: Option[Path] = None
+    mut selected: Option[CompiledDirectory] = None
     for candidate in candidates:
-        mut directory = candidate
-        if let Some(fact) = viewed_fact(candidate)?:
-            directory = fact
-        graph = directory.joinpath(f"{artifact_stem(package)}.incngraph")
-        if graph.is_file():
-            _ = restore_recorded_view(graph)?
-        if (directory.joinpath(f"{artifact_stem(package)}.incnlib").is_file() and graph.is_file()):
-            verify_compiled_loaf(directory, package, version, features)?
-            return Ok(Some(directory))
-        if directory.joinpath(f"{artifact_stem(package)}.incnlib").is_file():
-            verify_compiled_loaf(directory, package, version, features)?
-            selected = Some(directory)
+        if let Some(found) = compiled_candidate(candidate, package, version, features)?:
+            if found.graph is not None:
+                return Ok(Some(found))
+            selected = Some(found)
     return Ok(selected)
+
+
+def compiled_candidate(
+    candidate: Path,
+    package: str,
+    version: str,
+    features: list[str],
+) -> Result[Option[CompiledDirectory], str]:
+    """Repair and select a candidate during one hold, retaining the generation for later graph reads."""
+    held = write_project_view_lock(candidate)?
+    manifest = f"{artifact_stem(package)}.incnlib"
+    mut directory = candidate
+    mut project_binding: Option[tuple[Path, ViewSelection, Fact]] = None
+    if let Some(marker) = read_view(candidate)?:
+        store = bakery()?
+        fact = match library_fact(store, marker)?:
+            Some(found) => found
+            None => return Ok(None)
+        if marker.recorded_layout() is None:
+            repair_view(store, fact, candidate)?
+            project_binding = Some((store, marker, fact))
+        else:
+            directory = bind_selected_library(store, marker, fact)?
+    if not directory.joinpath(manifest).is_file():
+        return Ok(None)
+    verify_compiled_loaf(directory, package, version, features)?
+    interface = match project_binding:
+        Some((store, marker, fact)) => bind_selected_library(store, marker, fact)?
+        None => directory
+    graph = directory.joinpath(f"{artifact_stem(package)}.incngraph")
+    if not graph.is_file():
+        return Ok(Some(CompiledDirectory(directory=directory, interface=interface)))
+    _ = restore_recorded_view(graph)?
+    return Ok(
+        Some(
+            CompiledDirectory(
+                directory=directory,
+                interface=interface,
+                graph=Some(graph),
+                view_stamp=graph_view_stamp(graph)?,
+            ),
+        ),
+    )
 
 
 def verify_compiled_loaf(directory: Path, package: str, version: str, features: list[str]) -> Result[None, str]:
@@ -506,6 +619,7 @@ def checked_units(
     inspect_root: bool,
     published_only: bool,
     registry: RegistryUnits,
+    rust_admissions: Option[RustAdmissions] = None,
 ) -> Result[Tuple[list[GraphUnit], Dict[str, Path]], str]:
     """
     Read dependency publications, checking legacy and own Incan units after their dependencies for usable interfaces.
@@ -517,13 +631,17 @@ def checked_units(
     """
     mut paths: list[GraphUnit] = []
     mut interfaces: Dict[str, Path] = {}
+    metadata_only = rust_admissions is not None
+    purpose = root_purpose(facets, request.project)
     for facet in facets:
         declared = rust_facet(facet.project, false, request.manifests)?
         package = declared.package
-        own = inspect_root and facet.project == request.project and facet.domain == DependencyDomain.Target
+        mut own = inspect_root and facet.project == request.project and facet.domain == DependencyDomain.Target
+        if metadata_only:
+            own = inspect_root and facet.is_root(request.project, purpose)
         mut native_directory: Option[Path] = None
         # 1. A dependency with a compiled Loaf contributes the graph it published, and its interface joins the others.
-        if not own:
+        if not own and not metadata_only:
             published = compiled_directory(
                 facet.project,
                 package,
@@ -534,13 +652,20 @@ def checked_units(
                 declared.version,
             )?
             match published:
-                Some(directory) =>
-                    interfaces[package] = directory
-                    native_directory = Some(directory)
-                    graph = directory.joinpath(f"{artifact_stem(package)}.incngraph")
-                    if graph.is_file():
-                        root = Path(facet.project)
-                        paths.append(GraphUnit(path=graph, root=root, package=package, version=declared.version))
+                Some(selected) =>
+                    interfaces[package] = selected.interface
+                    native_directory = Some(selected.directory)
+                    if let Some(graph) = selected.graph:
+                        root = Path(GitStore.authored_path(facet.project)?)
+                        paths.append(
+                            GraphUnit(
+                                path=graph,
+                                root=root,
+                                package=package,
+                                version=declared.version,
+                                view_stamp=selected.view_stamp,
+                            ),
+                        )
                         continue
                 None => pass
         # 2. Any other facet with an Incan library is checked from source, against the interfaces checked before it.
@@ -552,12 +677,15 @@ def checked_units(
                 return Err(f"{package}: no published graph or source; publish the library with --codegraph")
             continue
         loaves = unit_loaves(facet, interfaces, request.manifests)?
-        natives = unit_natives(facet, built, request, loaves)?
+        natives = unit_natives(facet, built, request, loaves, metadata_only=metadata_only)?
         trace(f"graph checking {package}")
         started = Instant.now()
         mut selected: list[LocalFacet] = []
         if facet.domain == DependencyDomain.Target:
             selected = facets
+        mut metadata: Option[RustMetadataInputs] = None
+        if let Some(admissions) = rust_admissions:
+            metadata = Some(admissions.for_unit(facet, root=false)?)
         path, ready = inspect_incan_with_unit(
             source,
             request.profile,
@@ -570,23 +698,27 @@ def checked_units(
             registry=Some(registry),
             reader=request.manifests,
             facets=selected,
+            metadata=metadata,
         )?
         trace(f"graph checked {package}: {started.elapsed().as_millis()} ms")
         mut selected_path = path
+        mut view_stamp: Option[str] = None
         match native_directory:
             Some(directory) =>
-                if publish_prepared_graph(ready, toolchain, directory, path)?:
+                if let Some(stamp) = publish_prepared_graph(ready, toolchain, directory, path)?:
                     selected_path = directory.joinpath(f"{artifact_stem(package)}.incngraph")
+                    view_stamp = Some(stamp)
             None =>
                 if not is_unchecked(path):
                     interfaces[package] = interface_directory(path)
         paths.append(
             GraphUnit(
                 path=selected_path,
-                root=Path(facet.project),
+                root=Path(GitStore.authored_path(facet.project)?),
                 package=package,
                 version=declared.version,
                 source_root=facet.project,
+                view_stamp=view_stamp,
             ),
         )
     return Ok((paths, interfaces))

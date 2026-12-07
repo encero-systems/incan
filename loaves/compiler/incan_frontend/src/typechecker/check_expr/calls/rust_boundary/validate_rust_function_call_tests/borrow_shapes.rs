@@ -272,7 +272,7 @@ fn mutable_bindings_of_one_body_do_not_reach_another_issue1561() -> Result<(), B
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("parse failed: {errors:?}"))?;
     let mut checker = TypeChecker::new();
     checker
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("the module must check: {errors:?}"))?;
     assert!(
         checker.mutable_bindings.is_empty(),

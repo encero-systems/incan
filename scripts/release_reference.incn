@@ -1,0 +1,92 @@
+"""Own the release's overlapping reference census and the final handoff from the seed home."""
+
+from std.fs import Path
+from check_support import io_result, write
+from reference_cache import reference_cache_root
+from release_receipts import phase
+from release_residents import ReleaseResidents
+from release_run import ReleaseRun, release_step
+from release_support import (
+    BackgroundStep,
+    append_timing,
+    append_timing_file,
+    cancel_background_step,
+    finish_background_step,
+    reference_worker_arguments,
+    start_background_step,
+)
+
+
+pub def finish_seed[T](run: ReleaseRun, worker: BackgroundStep, outcome: Result[T, str]) -> Result[tuple[T, Path], str]:
+    """
+    1. Join the seed census once the last seed-home build has completed, or cancel it after a refusal.
+    2. Retire the seed home's residents before any subsequent build can begin.
+    """
+    mut residents = ReleaseResidents.build(run.seed_oven, run.seed_home)
+    residents.scratch = Some(run.paths.output.joinpath("reference-contracts-scratch"))
+    # 1. The reference census is the only seed-home client that could still submit work.
+    result = match outcome:
+        Ok(value) => joined_reference(run, worker, value)
+        Err(message) => Err(cancelled_reference(worker, message))
+    # 2. A successful handoff requires both the census and retirement.
+    return residents.finish(result)
+
+
+def joined_reference[T](run: ReleaseRun, worker: BackgroundStep, value: T) -> Result[tuple[T, Path], str]:
+    """Announce the census, joining its worker even if the phase receipt cannot be written."""
+    announced = phase(run, "reference-verification")
+    outcome = finish_reference_census(run, worker)
+    announced?
+    return Ok((value, outcome?))
+
+
+def cancelled_reference(worker: BackgroundStep, message: str) -> str:
+    """Preserve both the phase refusal and any failure to cancel its overlapping reference census."""
+    match cancel_background_step(worker):
+        Ok(_) => return message
+        Err(cancel_message) => return f"{message}; release cancellation failed: {cancel_message}"
+
+
+pub def start_reference_census(run: ReleaseRun, environment: Dict[str, str]) -> Result[BackgroundStep, str]:
+    """Start the seed census worker with bounded case concurrency and phase-private timing output."""
+    write(run.paths.output.joinpath("reference-timings.tsv"), "")?
+    worker = release_step(
+        run,
+        "reference-worker",
+        run.seed_oven.0,
+        reference_worker_arguments(
+            run.paths.source,
+            run.paths.output,
+            run.seed_home,
+            run.seed_lsp,
+            run.options.jobs,
+            run.options.timeout_seconds,
+            reference_cache(run),
+        ),
+        run.paths.source,
+        environment,
+        20,
+    )
+    return start_background_step(worker)
+
+
+pub def reference_cache(run: ReleaseRun) -> Path:
+    """The directory of reusable censuses: the one `--reference-cache` names, else the seed home's own cache."""
+    if run.options.reference_cache != "":
+        return Path(run.options.reference_cache)
+    return reference_cache_root(run.seed_home)
+
+
+def finish_reference_census(run: ReleaseRun, worker: BackgroundStep) -> Result[Path, str]:
+    """Join the seed census, merge its complete timings and preserve its original refusal text."""
+    outcome = finish_background_step(worker, run.options.timeout_seconds * 20)
+    append_timing_file(run.paths.output.joinpath("timings.tsv"), run.paths.output.joinpath("reference-timings.tsv"))?
+    status, elapsed = outcome?
+    append_timing(run.paths.output.joinpath("timings.tsv"), "reference-overlap", elapsed)?
+    if status != 0:
+        log = run.paths.output.joinpath("reference-worker.log")
+        message = io_result(log.read_text("utf-8", "replace"))?.strip()
+        if message != "":
+            return Err(message)
+        return Err(f"reference worker failed with status {status}; log: {log.0}")
+    return Ok(run.paths.output.joinpath("reference-contracts.log"))

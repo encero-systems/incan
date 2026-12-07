@@ -1,0 +1,26 @@
+# behavior: a local newtype and a same-named newtype reached through a module path each construct with their own facts in one program (#3852)
+# expect-stdout:
+#   a
+#   3
+# expect-exit: 101
+# expect-stderr-contains:
+#   local label is negative
+
+import labels
+
+
+type Label = newtype int:
+    """A local label checked by its own constructor hook."""
+
+    def from_underlying(value: int) -> Result[Label, ValidationError]:
+        """Reject negative labels."""
+        if value < 0:
+            return Err(ValidationError("local label is negative"))
+        return Ok(Label(value))
+
+
+def main() -> None:
+    println(labels.Label("a").text())
+    println(Label(3).0)
+    println(Label(-1).0)
+    println("unreachable")

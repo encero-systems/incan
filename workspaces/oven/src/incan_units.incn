@@ -20,13 +20,15 @@ from std.fs import Path
 from std.primitives.locking import LockGuard
 from rust::std::rc import Rc
 from pub::internal_models.executable_body_wire import EXECUTABLE_GRAPH_INPUT
-from pub::incan_platform.process_lease import ProcessLease
+from pub::incan_platform.process_lease import ProcessLease, held
 from pub::incan_platform.store import Transaction
 from bakery import (
     bakery,
     claim,
     find,
+    bind_library_fact,
     find_executable_payload,
+    find_sole,
     view_directory,
     reached,
     seal,
@@ -66,9 +68,9 @@ from unit_compiler import (
     run_compiler,
     write_unit,
 )
-from files import discard_file, read_bytes
+from files import discard_file
 from unit_freshness import Key, unit_key
-from unit_rust import compile_library_unit, prepare_native
+from unit_rust import obtain_library_unit, prepare_native
 from shared_link import carriers_present, development_link, library_witness, linkage_key
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
@@ -110,7 +112,8 @@ pub def check_prepared(
     """
     # 1. An unchanged description is kept as it is.
     key = unit_key(ready, toolchain)?
-    path = write_unit(ready, crate_name(ready), None, described_by(key), true, typed=toolchain.unit_descriptor_crumb)?
+    typed = toolchain.typed_unit_descriptions()
+    path = write_unit(ready, crate_name(ready), None, described_by(key), true, typed=typed)?
     # An editor view's JSON check also reports the editor document of its root module, a product of its own identity.
     mut document: list[str] = []
     mut products: list[str] = []
@@ -154,7 +157,7 @@ pub def report_dependencies(unit: UnitDescription, toolchain: Toolchain) -> Resu
     3. Ask the compiler for the closure. The report is never retained, so it always describes the current inputs.
     """
     ready = prepare_native(unit, toolchain)?
-    path = write_unit(ready, crate_name(ready), typed=toolchain.unit_descriptor_crumb)?
+    path = write_unit(ready, crate_name(ready), typed=toolchain.typed_unit_descriptions())?
     mut arguments = ["--dependencies", path.0, toolchain.sysroot]
     if toolchain.codegraph_on_request:
         arguments.append("--no-codegraph")
@@ -176,7 +179,7 @@ pub model Made:
     pub checked_output: Option[Path] = None
     # The compact Plan selection of this successful compiler dispatch, if it used one.
     pub plan_module_selection_digest: Option[str] = None
-    # The executable's fact. A deferred bake also carries its unpublished record transaction and the producer claim,
+    # The selected unit's fact. A deferred executable bake also carries its unpublished record transaction and the producer claim,
     # held until the caller commits.
     pub fact: Option[Fact] = None
     pub transaction: Option[Transaction] = None
@@ -223,7 +226,8 @@ pub def make_unit(
     ready = prepare_native(described, toolchain, provider_body_work=provider_body_work)?
     # 3. Both libraries and executables reuse their complete, unchanged artifact sets.
     if ready.kind == "library":
-        return Ok(Made(code=compile_library_unit(ready, toolchain, output)?, launch=output))
+        built = obtain_library_unit(ready, toolchain, output)?
+        return Ok(Made(code=built.code, launch=output, fact=built.library_fact))
     return obtain_executable(ready, toolchain, output, unit_key(ready, toolchain)?, development)
 
 
@@ -240,16 +244,17 @@ pub def prepare_project_library(
     if let Some(key) = unit.project_library:
         library_path = library_output(unit, key, native_crate_name(key))
         program = unit.kind == "program"
-        library_code = compile_project_library(
-            shared_library(unit, key)?, toolchain, library_path, program, provider_body_work,
-        )?
-        if library_code == 0:
-            described.loaves.append(library_loaf(unit, key, library_path))
+        built = compile_project_library(shared_library(unit, key)?, toolchain, library_path, program, provider_body_work)?
+        if built.code == 0:
+            mut loaf = library_loaf(unit, key, library_path)
+            if let Some(fact) = built.fact:
+                loaf.dir = bind_library_fact(bakery()?, fact)?.0
+            described.loaves.append(loaf)
         elif program:
             described.project_library = None
             described.excluded_sources = []
         else:
-            return Ok((described, library_code))
+            return Ok((described, built.code))
     return Ok((described, 0))
 
 
@@ -259,11 +264,10 @@ def compile_project_library(
     output: Path,
     program: bool,
     provider_body_work: Option[ProviderBodyWork],
-) -> Result[i32, str]:
+) -> Result[Made, str]:
     """Compile the shared provider. A program reports diagnostics from its own build if the provider is refused."""
     if not program:
-        built = make_unit(library, toolchain, output, provider_body_work=provider_body_work)?
-        return Ok(built.code)
+        return make_unit(library, toolchain, output, provider_body_work=provider_body_work)
     scratch = scratch_directory()?
     mut capturing = toolchain
     library_console = scratch.path().joinpath("library").0
@@ -271,7 +275,7 @@ def compile_project_library(
     built = make_unit(library, capturing, output, provider_body_work=provider_body_work)?
     if built.code == 0:
         relay_console(library_console, toolchain.console)?
-    return Ok(built.code)
+    return Ok(built)
 
 
 pub def compile_executable(
@@ -338,13 +342,14 @@ pub def obtain_executable(
     label = f"unit {crate_name(unit)} {unit.kind}"
     mut warnings = ""
     mut retained = [identity]
-    if unit.kind == "program" and key.compiler != "" and ordinary_compilation():
+    if key.compiler != "" and ordinary_compilation():
         warnings = warning_identity(key)?
         retained.append(warnings)
     register_root(store, unit.project_root, root_registration(unit), retained)?
     # 1. An admitted retry keeps its payload only for this exact executable identity.
     payload = retry_payload(retry, identity, output.name())?
-    if let Some(fact) = reusable_executable(store, identity, output, payload, recompile)?:
+    pinned = retry is not None
+    if let Some(fact) = reusable_executable(store, identity, output, payload, recompile, pinned)?:
         made = reuse_executable(store, fact, output, unit, toolchain, key, warnings, shared, defer_publication,
             graph_body_records, records_directory, checker_page_count, recheck_provider_callers)?
         trace(f"{label}: reused")
@@ -352,7 +357,7 @@ pub def obtain_executable(
     # 2. A concurrent build waits here, and then finds the fact it needs. The claim is held until this returns.
     held = claim(store, identity)?
     # 3. A bake another command finished while this one waited is used, not repeated.
-    if let Some(fact) = reusable_executable(store, identity, output, payload, recompile)?:
+    if let Some(fact) = reusable_executable(store, identity, output, payload, recompile, pinned)?:
         made = reuse_executable(store, fact, output, unit, toolchain, key, warnings, shared, defer_publication,
             graph_body_records, records_directory, checker_page_count, recheck_provider_callers)?
         trace(f"{label}: reused (built meanwhile by another command)")
@@ -407,11 +412,7 @@ def bake_executable(
     if key.compiler != "" and not executable_inputs_match(unit, toolchain, key, warnings != "")?:
         _ = staged.remove_tree()
         return Err("unit inputs changed while the native producer ran; no unit record was published")
-    mut prepared_warnings: Option[PreparedWarnings] = None
-    if warning_file.is_file():
-        warning_bytes = read_bytes(warning_file)?
-        io_result(warning_file.unlink())?
-        prepared_warnings = retain_checked_warnings(store, warnings, unit, warning_bytes, defer_publication)?
+    prepared_warnings = retain_checked_warnings(store, warnings, unit, warning_file, defer_publication)?
     # 5. A request may group the record with capture and selection while retaining the producer claim.
 
     reaches = reached(store, [loaf.dir for loaf in unit.loaves])?
@@ -511,14 +512,25 @@ def retry_payload(retry: Option[NativeUnit], identity: str, name: str) -> Result
     return Ok(None)
 
 
-def current_executable(store: Path, identity: str, output: Path, payload: Option[str]) -> Result[Option[Fact], str]:
+def current_executable(
+    store: Path, identity: str, output: Path, payload: Option[str], pinned: bool,
+) -> Result[Option[Fact], str]:
     """
     The sealed fact of `identity`, while its executable can still start. Its linkage key already binds the loader
     generations admitted at link time; a shared carrier the executable loads that is gone since means linking again.
+
+    Without a `payload` the identity alone selects. A request that pins nothing builds its own output when the
+    identity holds several (`find_sole`); one that pins a payload of another identity is refused while they are
+    present, as RFC 124 refuses a lookup by unit identity alone.
     """
-    selected = match payload:
-        Some(digest) => find_executable_payload(store, identity, output.name(), digest)?
-        None => find(store, identity)?
+    mut selected: Option[Fact] = None
+    match payload:
+        Some(digest) => selected = find_executable_payload(store, identity, output.name(), digest)?
+        None =>
+            if pinned:
+                selected = find(store, identity)?
+            else:
+                selected = find_sole(store, identity)?
     match selected:
         None => return Ok(None)
         Some(fact) =>
@@ -529,12 +541,12 @@ def current_executable(store: Path, identity: str, output: Path, payload: Option
 
 
 def reusable_executable(
-    store: Path, identity: str, output: Path, payload: Option[str], recompile: bool,
+    store: Path, identity: str, output: Path, payload: Option[str], recompile: bool, pinned: bool,
 ) -> Result[Option[Fact], str]:
     """The current executable of `identity`, unless the capture changed what the retained plans were made from."""
     if recompile:
         return Ok(None)
-    return current_executable(store, identity, output, payload)
+    return current_executable(store, identity, output, payload, pinned)
 
 
 def compile_staged(
@@ -597,44 +609,66 @@ pub def run_program(
     wait: bool = false,
     identity: str = "",
 ) -> Result[i32, str]:
-    """
-    Execute the compiled program with the caller's arguments, standard streams and working directory.
+    """Run a directly compiled program with its unit pinned before launch."""
+    mut launch = ProgramLaunch.prepare(binary, identity)?
+    return launch.run(arguments, argv0, wait)
 
-    By default this process is replaced by the program. A scoped engine execution sets `wait` to keep its execution
-    interest alive until the child exits. A failed requested trace also waits, so command completion can report it
-    after the program's output, retaining the shell's `128 + signal` status. A scoped execution otherwise keeps its
-    existing signal-termination status one.
 
-    The program's unit, named by `identity` when it was baked, is leased first: the program holds the lease until it
-    and every program it started have exited, so collection keeps the unit while it runs.
-    """
-    preparing = begin_work()
-    mut lease: Option[ProcessLease] = None
-    if identity != "":
-        lease = Some(lease_unit(bakery()?, identity)?)
-    program = f"{binary.0}"
-    mut command = Command.new(binary.0)
-    match argv0:
-        Some(value) => _ = command.arg0(value)
-        None => pass
-    for argument in arguments:
-        command.arg(argument)
-    trace_launch(program)
-    record_work(Operation.ProgramPrepare, program, preparing)
-    trace_failed = flush_trace()
-    if wait or trace_failed:
-        status = command.status().map_err((error) => f"cannot run {program}: {error}")?
-        # The child inherited the lease; this process's hold ends only now.
-        lease = None
-        match status.code():
-            Some(code) => return Ok(code)
-            None =>
-                if trace_failed:
-                    if let Some(signal) = status.signal():
-                        return Ok(128i32 + signal)
-                return Ok(1)
-    failure = command.exec()
-    return Err(f"cannot run {program}: {failure}")
+pub class ProgramLaunch:
+    """A native program whose baked unit is already protected independently of the build request."""
+
+    program: str
+    lease: Option[ProcessLease]
+
+    @staticmethod
+    pub def prepare(binary: Path, identity: str) -> Result[ProgramLaunch, str]:
+        """Publish the execution pin for the baked unit and its dependencies while the selection is still held."""
+        preparing = begin_work()
+        mut lease: Option[ProcessLease] = None
+        if identity != "":
+            lease = Some(lease_unit(bakery()?, identity)?)
+        program = binary.0
+        record_work(Operation.ProgramPrepare, program, preparing)
+        return Ok(ProgramLaunch(program=program, lease=lease))
+
+    pub def run(mut self, arguments: list[str], argv0: Option[str], wait: bool) -> Result[i32, str]:
+        """
+        1. Prepare the native command and flush its launch trace. A trace failure also requires us to wait.
+        2. Run the program and report its exit. A direct run may replace this process.
+        """
+        # 1. Pass the caller's arguments and inherit its streams and working directory.
+        mut command = Command.new(self.program)
+        if let Some(value) = argv0:
+            _ = command.arg0(value)
+        for argument in arguments:
+            command.arg(argument)
+        trace_launch(self.program)
+        trace_failed = flush_trace()
+        # 2. A waiting launcher ends its hold only after the child has exited.
+        if wait or trace_failed:
+            finished = command.status()
+            self.release_pin()
+            status = finished.map_err((error) => f"cannot run {self.program}: {error}")?
+            match status.code():
+                Some(code) => return Ok(code)
+                None =>
+                    if trace_failed:
+                        if let Some(signal) = status.signal():
+                            return Ok(128i32 + signal)
+                    return Ok(1)
+        failure = command.exec()
+        self.release_pin()
+        return Err(f"cannot run {self.program}: {failure}")
+
+    def release_pin(mut self) -> None:
+        """Drop this launcher's hold and remove the pin if no descendant still holds it."""
+        path = match self.lease:
+            Some(pin) => pin.path
+            None => return
+        self.lease = None
+        # A concurrent reclaim may already have removed it. A later one can retry an I/O failure.
+        if let Err(reason) = held(path):
+            trace(f"execution pin cleanup: {reason}")
 
 
 pub def program_binary(unit: UnitDescription) -> Path:

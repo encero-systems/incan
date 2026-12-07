@@ -54,7 +54,15 @@ pub fn export_ranges(
     {
         return Err("executable bytes or version differ from the selected manifest descriptor".into());
     }
-    let reader = SurfaceReader::open(bytes)?;
+    let (declaration_end, digest) = descriptor.declarations(u64::try_from(bytes.len())?)?;
+    let (primary, receivers) = bytes.split_at(usize::try_from(declaration_end)?);
+    if let Some(section) = &descriptor.receiver_section
+        && (hex::encode(Sha256::digest(primary)) != digest
+            || hex::encode(Sha256::digest(receivers)) != section.receiver_digest)
+    {
+        return Err("executable section digests differ from the selected manifest descriptor".into());
+    }
+    let reader = SurfaceReader::open(primary)?;
     let index = reader.index();
     if index.library != manifest.name
         || index.package_version != manifest.version
@@ -68,9 +76,9 @@ pub fn export_ranges(
         version: manifest.version.clone(),
         manifest_digest: manifest_digest.to_owned(),
         descriptor: descriptor.clone(),
-        header_digest: format!("{:x}", Sha256::digest(&bytes[..bytes.len() - payload.len()])),
+        header_digest: format!("{:x}", Sha256::digest(&primary[..primary.len() - payload.len()])),
         file_bytes: u64::try_from(bytes.len())?,
-        payload_offset: u64::try_from(bytes.len() - payload.len())?,
+        payload_offset: u64::try_from(primary.len() - payload.len())?,
     };
     let mut records = vec![(
         record_key(HEAD, &manifest.name),

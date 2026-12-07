@@ -4,8 +4,9 @@ from rust::std::env import current_exe
 from rust::std::os::unix::process import CommandExt
 from rust::std::process import Child, Command, Stdio
 from std.fs import Path
-from home_paths import home
+from home_paths import home, release_directory
 from pub::incan_platform.children import ChildTerminal, OwnedChild
+from pub::incan_platform.toolchain_location import OVEN_MEMBER, executable_generation
 
 
 pub class Process:
@@ -53,8 +54,14 @@ pub class Process:
 
 
 pub def executable() -> Result[str, str]:
-    """Return the running executable for an internal role, without selecting another executable through PATH."""
-    return current_exe().map((path) => str(path.to_string_lossy().into_owned())).map_err((error) => str(error))
+    """Keep internal children on the selected executable when the OS reports the home's public entry point."""
+    running = str(current_exe().map_err((error) => str(error))?.to_string_lossy().into_owned())
+    if let Ok(carrier) = home():
+        if running in [carrier.joinpath(OVEN_MEMBER).0, carrier.joinpath("bin/oven").0]:
+            physical = release_directory()?.joinpath(OVEN_MEMBER).0
+            if executable_generation(carrier.0, physical).is_some():
+                return Ok(physical)
+    return Ok(running)
 
 
 pub def spawn_detached(executable: str, arguments: list[str], environment: dict[str, str] = {}) -> Result[Process, str]:

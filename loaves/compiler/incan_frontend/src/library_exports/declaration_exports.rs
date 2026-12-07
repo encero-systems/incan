@@ -5,103 +5,114 @@ use super::{
     CheckedFunctionExport, CheckedModelExport, CheckedNewtypeExport, CheckedStaticExport, CheckedTraitExport,
     CheckedTypeAliasExport, CheckedTypeBound, CheckedTypeParam, ClassDecl, ClassInfo, DefaultPathContext, EnumDecl,
     FunctionDecl, FunctionInfo, ModelDecl, ModelInfo, NewtypeDecl, NewtypeInfo, ResolvedType, SemanticSourceTargetKind,
-    Span, Spanned, SymbolKind, TraitBound, TraitDecl, TraitInfo, TypeAliasDecl, TypeBoundInfo, TypeChecker, TypeInfo,
-    TypeParam, VariableInfo, canonicalize_library_declaration_module_path, checked_param_default, map_fields,
-    map_method_overloads_with_defaults, map_methods_with_defaults, map_public_properties, resolve_type, sorted_vec,
+    Span, SymbolKind, TraitBound, TraitDecl, TraitInfo, TypeAliasDecl, TypeBoundInfo, TypeChecker, TypeInfo, TypeParam,
+    VariableInfo, canonicalize_library_declaration_module_path, checked_param_default, map_fields,
+    map_method_overloads_with_defaults, map_methods_with_defaults, map_public_properties, sorted_vec,
     substitute_resolved_type, type_param_subst_map,
 };
 
 /// Build checked export metadata for a function or callable-valued decorated function binding.
 ///
-/// A type parameter exports its declared bounds as spelled in source, then the `Eq` and `Hash` bounds the checker
-/// inferred for it because the body hashes it (#1758).
+/// Each type parameter exports the checked arguments of its declared bounds, followed by any `Eq` and `Hash` bounds
+/// the checker inferred because the body hashes it (#1758).
 pub(crate) fn checked_function_export(
     function: &FunctionDecl,
     checker: &TypeChecker,
     span: Span,
 ) -> Option<CheckedFunctionExport> {
     let symbol = checker.lookup_symbol(function.name.as_str())?;
-    let (params, return_type, is_async, emitted_name) = match &symbol.kind {
-        SymbolKind::Function(FunctionInfo {
-            params,
-            return_type,
-            is_async,
-            emitted_name,
-            ..
-        }) => (params.clone(), return_type.clone(), *is_async, emitted_name.clone()),
+    let mut export = match &symbol.kind {
+        SymbolKind::Function(info) => checked_function_export_from_info(&function.name, info),
         SymbolKind::FunctionOverloads(overloads) => {
-            let overload = overloads.iter().find(|overload| overload.span == span)?;
-            (
-                overload.info.params.clone(),
-                overload.info.return_type.clone(),
-                overload.info.is_async,
-                overload.info.emitted_name.clone(),
-            )
+            let info = &overloads.iter().find(|overload| overload.span == span)?.info;
+            checked_function_export_from_info(&function.name, info)
         }
         SymbolKind::Variable(VariableInfo {
             ty: ResolvedType::Function(params, return_type),
             ..
         }) => {
-            // Callable values do not yet carry asyncness, so preserve the source declaration marker until decorator
-            // typing records async callable metadata explicitly.
-            (params.clone(), return_type.as_ref().clone(), function.is_async(), None)
+            let decorated = checker
+                .type_info()
+                .declarations
+                .decorated_function_bindings_by_span
+                .get(&span)?;
+            CheckedFunctionExport {
+                ownership: None,
+                name: function.name.clone(),
+                emitted_name: None,
+                type_params: checked_callable_type_params(&decorated.type_params, &decorated.type_param_bound_details),
+                params: params.clone(),
+                param_defaults: Vec::new(),
+                return_type: return_type.as_ref().clone(),
+                is_async: decorated.is_async,
+            }
         }
         _ => return None,
     };
 
+    for type_param in &mut export.type_params {
+        type_param.bounds.extend(map_type_bound_infos(
+            checker.inferred_type_param_bounds(&function.name, &type_param.name),
+        ));
+    }
+
     let default_context = DefaultPathContext::for_callable_parameters(checker);
-    Some(CheckedFunctionExport {
-        ownership: None,
-        name: function.name.clone(),
-        emitted_name,
-        type_params: checked_type_params(&function.type_params, checker)
-            .into_iter()
-            .map(|mut type_param| {
-                type_param.bounds.extend(map_type_bound_infos(
-                    checker.inferred_type_param_bounds(&function.name, &type_param.name),
-                ));
-                type_param
-            })
-            .collect(),
-        param_defaults: function
-            .params
-            .iter()
-            .map(|param| {
-                param
-                    .node
-                    .default
-                    .as_ref()
-                    .map(|default| checked_param_default(default, default_context))
-            })
-            .collect(),
-        params,
-        return_type,
-        is_async,
-    })
+    export.param_defaults = function
+        .params
+        .iter()
+        .map(|param| {
+            param
+                .node
+                .default
+                .as_ref()
+                .map(|default| checked_param_default(default, default_context))
+        })
+        .collect();
+    Some(export)
 }
 
-/// Convert checked function metadata type parameters into export metadata type parameters.
-pub(super) fn checked_function_type_params(info: &FunctionInfo) -> Vec<CheckedTypeParam> {
-    info.type_params
+/// Export one checked callable signature under its public name. An alias uses the checked default flags, while
+/// the declaring export attaches its own materializable defaults.
+pub(super) fn checked_function_export_from_info(name: &str, info: &FunctionInfo) -> CheckedFunctionExport {
+    CheckedFunctionExport {
+        ownership: None,
+        name: name.to_string(),
+        emitted_name: info.emitted_name.clone(),
+        type_params: checked_callable_type_params(&info.type_params, &info.type_param_bound_details),
+        params: info.params.clone(),
+        param_defaults: Vec::new(),
+        return_type: info.return_type.clone(),
+        is_async: info.is_async,
+    }
+}
+
+/// Publish declared callable binders in source order using the type arguments already resolved for each bound.
+fn checked_callable_type_params(
+    names: &[String],
+    bounds: &std::collections::HashMap<String, Vec<TypeBoundInfo>>,
+) -> Vec<CheckedTypeParam> {
+    names
         .iter()
         .map(|name| CheckedTypeParam {
             name: name.clone(),
-            bounds: info
-                .type_param_bound_details
+            bounds: bounds
                 .get(name)
                 .map_or_else(Vec::new, |bounds| map_type_bound_infos(bounds)),
         })
         .collect()
 }
 
-/// Extract a checked type alias export, resolving its target type against the checker's symbols.
-pub(super) fn checked_type_alias_export(alias: &TypeAliasDecl, checker: &TypeChecker) -> CheckedTypeAliasExport {
-    let target = resolve_type(&alias.target.node, &checker.symbols);
-    CheckedTypeAliasExport {
+/// Extract the target checked at the alias declaration, including its qualified and nested nominal leaves.
+pub(super) fn checked_type_alias_export(
+    alias: &TypeAliasDecl,
+    checker: &TypeChecker,
+) -> Option<CheckedTypeAliasExport> {
+    let checked = checker.declaration_view().alias(&alias.name)?;
+    Some(CheckedTypeAliasExport {
         name: alias.name.clone(),
-        type_params: checked_type_params(&alias.type_params, checker),
-        target,
-    }
+        type_params: checked_type_params(&alias.type_params, checker)?,
+        target: checked.target.clone(),
+    })
 }
 
 /// Extract a checked public model export from collected model symbol metadata.
@@ -135,7 +146,7 @@ pub(super) fn checked_model_export(model: &ModelDecl, checker: &TypeChecker) -> 
         .collect();
     Some(CheckedModelExport {
         name: model.name.clone(),
-        type_params: checked_type_params(&model.type_params, checker),
+        type_params: checked_type_params(&model.type_params, checker)?,
         traits: sorted_vec(traits.to_vec()),
         trait_adoptions: checked_trait_adoption_closure(trait_adoptions, owner_type_params, checker),
         derives: sorted_vec(derives.to_vec()),
@@ -174,7 +185,7 @@ pub(super) fn checked_class_export(class: &ClassDecl, checker: &TypeChecker) -> 
         .collect::<Vec<_>>();
     Some(CheckedClassExport {
         name: class.name.clone(),
-        type_params: checked_type_params(&class.type_params, checker),
+        type_params: checked_type_params(&class.type_params, checker)?,
         extends: extends.clone(),
         traits: sorted_vec(traits.to_vec()),
         trait_adoptions: checked_trait_adoption_closure(trait_adoptions, owner_type_params, checker),
@@ -196,7 +207,13 @@ pub(super) fn checked_class_export(class: &ClassDecl, checker: &TypeChecker) -> 
 /// Extract the checked public trait contract, preserving resolved supertrait identities for package consumers.
 pub(super) fn checked_trait_export(trait_decl: &TraitDecl, checker: &TypeChecker) -> Option<CheckedTraitExport> {
     let symbol = checker.lookup_symbol(trait_decl.name.as_str())?;
-    let SymbolKind::Trait(TraitInfo { requires, methods, .. }) = &symbol.kind else {
+    let SymbolKind::Trait(TraitInfo {
+        requires,
+        methods,
+        supertraits,
+        ..
+    }) = &symbol.kind
+    else {
         return None;
     };
 
@@ -206,8 +223,15 @@ pub(super) fn checked_trait_export(trait_decl: &TraitDecl, checker: &TypeChecker
     Some(CheckedTraitExport {
         name: trait_decl.name.clone(),
         source_name: trait_decl.name.clone(),
-        type_params: checked_type_params(&trait_decl.type_params, checker),
-        supertraits: sorted_type_bounds(checked_spanned_trait_bounds(&trait_decl.traits, checker)),
+        type_params: checked_type_params(&trait_decl.type_params, checker)?,
+        supertraits: sorted_type_bounds(
+            trait_decl
+                .traits
+                .iter()
+                .zip(supertraits)
+                .map(|(bound, (_, type_args))| checked_trait_bound(&bound.node, type_args.clone(), checker))
+                .collect(),
+        ),
         requires: sorted_requires,
         methods: map_methods_with_defaults(methods, &trait_decl.methods, checker),
     })
@@ -225,20 +249,7 @@ pub(super) fn checked_enum_export(enum_decl: &EnumDecl, checker: &TypeChecker) -
 
     let mut variants = Vec::new();
     for variant in &enum_decl.variants {
-        // Not the bare variant name's symbol: that binds whichever enum declared the name first, and it keeps a payload
-        // type declared after the enum as a placeholder.
-        let fields = enum_info
-            .variant_fields
-            .get(&variant.node.name)
-            .cloned()
-            .unwrap_or_else(|| {
-                variant
-                    .node
-                    .fields
-                    .iter()
-                    .map(|field| resolve_type(&field.node, &checker.symbols))
-                    .collect()
-            });
+        let fields = enum_info.variant_fields.get(&variant.node.name)?.clone();
 
         variants.push(CheckedEnumVariant {
             name: variant.node.name.clone(),
@@ -257,7 +268,7 @@ pub(super) fn checked_enum_export(enum_decl: &EnumDecl, checker: &TypeChecker) -
 
     Some(CheckedEnumExport {
         name: enum_decl.name.clone(),
-        type_params: checked_type_params(&enum_decl.type_params, checker),
+        type_params: checked_type_params(&enum_decl.type_params, checker)?,
         traits: sorted_vec(enum_info.traits.clone()),
         trait_adoptions: checked_trait_adoption_closure(&enum_info.trait_adoptions, &enum_info.type_params, checker),
         value_type: enum_info.value_enum.as_ref().map(|value_enum| value_enum.value_type),
@@ -298,7 +309,7 @@ pub(super) fn checked_newtype_export(
 
     Some(CheckedNewtypeExport {
         name: newtype_decl.name.clone(),
-        type_params: checked_type_params(&newtype_decl.type_params, checker),
+        type_params: checked_type_params(&newtype_decl.type_params, checker)?,
         traits: sorted_vec(traits.clone()),
         trait_adoptions: checked_trait_adoption_closure(trait_adoptions, &info.type_params, checker),
         derives: sorted_vec(derives.clone()),
@@ -335,45 +346,32 @@ pub(super) fn checked_static_export(static_name: &str, checker: &TypeChecker) ->
     })
 }
 
-/// Convert source type parameters into export type parameters with their trait bounds resolved.
-pub(super) fn checked_type_params(type_params: &[TypeParam], checker: &TypeChecker) -> Vec<CheckedTypeParam> {
+/// Export the bounds resolved in the type declaration's scope.
+fn checked_type_params(type_params: &[TypeParam], checker: &TypeChecker) -> Option<Vec<CheckedTypeParam>> {
     type_params
         .iter()
-        .map(|type_param| CheckedTypeParam {
-            name: type_param.name.clone(),
-            bounds: checked_trait_bounds(&type_param.bounds, checker),
+        .map(|type_param| {
+            let checked = checker.checked_declaration_type_param_bounds(type_param)?;
+            Some(CheckedTypeParam {
+                name: type_param.name.clone(),
+                bounds: map_type_bound_infos(checked),
+            })
         })
         .collect()
 }
 
-/// Resolve source trait bounds into checked export metadata.
-pub(super) fn checked_trait_bounds(bounds: &[TraitBound], checker: &TypeChecker) -> Vec<CheckedTypeBound> {
-    bounds.iter().map(|bound| checked_trait_bound(bound, checker)).collect()
-}
-
-/// Resolve source trait bounds that still carry their parse spans.
-pub(super) fn checked_spanned_trait_bounds(
-    bounds: &[Spanned<TraitBound>],
+/// Give a bound's checked arguments the trait's stable import name and source provenance.
+pub(super) fn checked_trait_bound(
+    bound: &TraitBound,
+    type_args: Vec<ResolvedType>,
     checker: &TypeChecker,
-) -> Vec<CheckedTypeBound> {
-    bounds
-        .iter()
-        .map(|bound| checked_trait_bound(&bound.node, checker))
-        .collect()
-}
-
-/// Resolve one source trait bound into checked export metadata.
-pub(super) fn checked_trait_bound(bound: &TraitBound, checker: &TypeChecker) -> CheckedTypeBound {
+) -> CheckedTypeBound {
     CheckedTypeBound {
         name: checker
             .imported_generic_rust_bound_path(&bound.name)
             .unwrap_or_else(|| bound.name.clone()),
         source_name: checker.trait_bound_source_name(&bound.name),
-        type_args: bound
-            .type_args
-            .iter()
-            .map(|type_arg| resolve_type(&type_arg.node, &checker.symbols))
-            .collect(),
+        type_args,
         module_path: checker.trait_bound_module_path(&bound.name),
         implementation_type_params: Vec::new(),
         inferred: false,

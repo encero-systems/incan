@@ -1,0 +1,15 @@
+# behavior: Returning a static value that cannot be copied is refused at the read (#4006)
+# expect-diagnostic: INCAN-T0140
+
+from rust::std::fs import File
+
+static STREAM: Option[Generator[int]] = None
+static OPENED: Option[File] = None
+
+def stream() -> Option[Generator[int]]:
+    """Read the optional generator as an ordinary value."""
+    return STREAM
+
+def opened() -> Option[File]:
+    """Read the optional native file as an ordinary value."""
+    return OPENED

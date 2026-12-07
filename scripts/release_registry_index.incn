@@ -1,0 +1,146 @@
+"""Prepare pinned registry index inputs for the ordinary release publisher."""
+
+from std.fs import Path
+from std.json import JsonValue
+from pub::incan_registry_contract import RegistryRequest
+from check_support import json_result, read, required_items, write
+from native_build import NativeContext
+from release_archive_writer import ArchiveUnit, archive_unit, stage_registry_index
+from release_helpers import manifest_string, read_json
+from release_support import write_json
+
+
+pub model RegistryIndex:
+    """The release's verified index projection and its pinned source archive coordinates."""
+
+    pub root: Path
+    pub issuer: str
+    pub archives: JsonValue
+    pub alternatives: Dict[str, list[RegistryRequest]]
+
+    pub def locked_archives(self, resolution: Path) -> Result[list[ArchiveUnit], str]:
+        """Bind the ordinary lock's selected sources to committed archive pins before any fetch."""
+        mut units: list[ArchiveUnit] = []
+        for row in required_items(read_json(resolution)?, "units")?:
+            unit = archive_unit(row, self.archives, self.issuer)?
+            if manifest_string(row, "archive_digest")? != unit.checksum:
+                return Err(f"{unit.loaf} {unit.version}: the issued lock source differs from its release pin")
+            units.append(unit)
+        return Ok(units)
+
+
+pub def prepare_index(context: NativeContext, root: Path, pins: JsonValue) -> Result[RegistryIndex, str]:
+    """Stage the verified source metadata and admit its root as a publisher operator in the private home."""
+    snapshot = json_result(pins.require("archive_writer_bootstrap"))?
+    archives = json_result(pins.require("source_archives"))?
+    issuer = manifest_string(snapshot, "registry")?
+    packages = json_result(archives.expect_object())?
+    mut members = ["keys/root.json"]
+    checksums = json_result(pins.require("checksums"))?
+    pinned_packages = json_result(checksums.expect_object())?
+    for loaf in sorted(pinned_packages.keys()):
+        members.append(f"index/{loaf}")
+    for loaf in sorted(packages.keys()):
+        for version in sorted(json_result(packages[loaf].expect_object())?.keys()):
+            members.append(f"{loaf}/{version}")
+    stage_registry_index(
+        context, root, issuer, manifest_string(snapshot, "index_commit")?, manifest_string(snapshot, "index_tree")?,
+        members, "registry-supply",
+    )?
+    projection = root.joinpath("index")
+    alternatives = declared_alternatives(projection, pinned_packages)?
+    index = RegistryIndex(
+        root=projection, issuer=issuer, archives=archives, alternatives=alternatives,
+    )
+    write_json(root.joinpath("target-sources.json"), source_plan(index, packages, checksums)?)?
+    return Ok(index)
+
+
+def declared_alternatives(
+    index: Path, pins: Dict[str, JsonValue],
+) -> Result[Dict[str, list[RegistryRequest]], str]:
+    """Use only the pinned declarations and non-yanked versions to identify requirements with a choice."""
+    mut selected: Dict[str, JsonValue] = {}
+    mut versions: Dict[str, list[str]] = {}
+    for loaf in pins.keys():
+        for line in read(index.joinpath(f"index/{loaf}"))?.split("\n"):
+            if line == "":
+                continue
+            row = json_result(JsonValue.parse(line))?
+            version = manifest_string(row, "vers")?
+            if pins[loaf].get(version) is None:
+                continue
+            selected[f"{loaf}@{version}"] = row
+            if not json_result(row.require("yanked").and_then((value) => value.expect_bool()))?:
+                if loaf not in versions:
+                    versions[loaf] = []
+                versions[loaf].append(version)
+    mut choices: Dict[str, list[RegistryRequest]] = {}
+    for key in selected.keys():
+        for edge in required_items(selected[key], "deps")?:
+            loaf = manifest_string(edge, "loaf")?
+            candidates = versions.get(loaf, [])
+            if len(candidates) < 2:
+                continue
+            request = RegistryRequest(loaf=loaf, requirement=manifest_string(edge, "req")?, features=[])
+            if len([version for version in candidates if request.accepts_version(version)?]) > 1:
+                if key not in choices:
+                    choices[key] = []
+                choices[key].append(request)
+    return Ok(choices)
+
+
+pub def enroll_index(home: Path, index: RegistryIndex) -> Result[None, str]:
+    """Name the committed issuer in the ordinary publisher's private operator configuration."""
+    root = read_json(index.root.joinpath("keys/root.json"))?
+    key = manifest_string(root, "root")?
+    config = home.joinpath("config.toml")
+    expected = (
+        "[registries.release]\n"
+        + "kind = \"loaf\"\n"
+        + "trust = \"require-signature\"\n"
+        + f"id = \"{index.issuer}\"\n"
+        + f"root-keys = [{quoted(key)?}]\n"
+        + "endpoints = [\"https://loaves.pub\"]\n"
+    )
+    if config.exists() or config.is_symlink():
+        if config.is_symlink() or not config.is_file() or read(config)? != expected:
+            return Err(f"{config.0}: registry preparation requires its exact private operator configuration")
+        return Ok(None)
+    return write(config, expected)
+
+
+def source_plan(index: RegistryIndex, packages: Dict[str, JsonValue], checksums: JsonValue) -> Result[JsonValue, str]:
+    """Expose the pinned versions at the verified index revision and leave selection to ordinary activation."""
+    mut candidates: list[JsonValue] = []
+    for loaf in sorted(packages.keys()):
+        versions = json_result(packages[loaf].expect_object())?
+        rows = read(index.root.joinpath(f"index/{loaf}"))?
+        for line in rows.split("\n"):
+            if line == "":
+                continue
+            row = json_result(JsonValue.parse(line))?
+            version = manifest_string(row, "vers")?
+            if version not in versions or json_result(row.require("yanked").and_then((value) => value.expect_bool()))?:
+                continue
+            adopted = json_result(row.require("adopted"))?
+            revision = json_result(adopted.require("revision").and_then((value) => value.expect_int()))?
+            if str(revision) != manifest_string(versions[version], "revision")?:
+                continue
+            candidates.append(JsonValue.object({
+                "loaf": JsonValue.string(loaf),
+                "version": JsonValue.string(version),
+                "revision": JsonValue.string(str(revision)),
+                "checksum": JsonValue.string(manifest_string(row, "cksum")?),
+            }))
+    return Ok(JsonValue.object({
+        "schema": JsonValue.string("incan.target-sources/1"),
+        "index": JsonValue.string(index.root.0),
+        "candidates": JsonValue.array(candidates),
+        "upstream": checksums,
+    }))
+
+
+pub def quoted(value: str) -> Result[str, str]:
+    """Encode the ASCII registry metadata as a quoted TOML string."""
+    return json_result(JsonValue.string(value).to_json())

@@ -35,6 +35,7 @@ mod static_collections;
 mod statics;
 mod strings;
 mod text_codecs;
+mod text_indices;
 mod tuple_iterators;
 mod validation_errors;
 
@@ -59,9 +60,12 @@ pub use decimals::{
 };
 pub use diverging_errors::raise_value_error;
 pub use frozen_collections::{
-    freeze_list, frozen_dict_contains, frozen_dict_get, frozen_dict_keys, frozen_dict_length, frozen_dict_length_ref,
-    frozen_dict_text_contains, frozen_dict_text_get, frozen_dict_text_keys, frozen_list_byte_items, frozen_list_items,
-    frozen_list_length, frozen_list_length_ref, frozen_list_text_items, frozen_set_items, frozen_set_length,
+    borrow_frozen_dict, borrow_frozen_dict_by, borrow_frozen_list, freeze_list, frozen_dict_byte_keys,
+    frozen_dict_contains, frozen_dict_contains_by, frozen_dict_get, frozen_dict_keys, frozen_dict_length,
+    frozen_dict_length_ref, frozen_dict_text_contains, frozen_dict_text_get, frozen_dict_text_keys,
+    frozen_key_bytes_equal, frozen_key_text_equal, frozen_list_byte_items, frozen_list_contains,
+    frozen_list_contains_by, frozen_list_items, frozen_list_length, frozen_list_length_ref, frozen_list_text_items,
+    frozen_set_byte_items, frozen_set_contains, frozen_set_contains_by, frozen_set_items, frozen_set_length,
     frozen_set_length_ref, frozen_set_text_items, own_static_bytes,
 };
 pub use frozen_text::{copy_frozen_bytes, format_frozen, length_frozen_bytes};
@@ -87,7 +91,7 @@ pub use integer_helpers::{
 pub use lists::{
     append_list, borrow_list_mut, clone_list, concat_list, contains_list, count_list, empty_list, equal_list,
     extend_list, get_list, index_list, length_list, pop_list, reborrow_list_mut, remove_list, repeat_list, set_list,
-    slice_list, sorted_float, sorted_list, swap_list, unequal_list,
+    slice_list, slice_list_view, sorted_float, sorted_list, swap_list, unequal_list,
 };
 pub use model_values::{
     debug_model, debug_value, deserialize_model, display_type_parameter, display_value, equal_model,
@@ -126,9 +130,10 @@ pub use statics::{
     write_static_float_in_unit, write_static_int_in_unit, write_static_text_in_unit,
 };
 pub use strings::{
-    concat_text, contains_text, ends_text, equal_text, greater_equal_text, greater_text, join_text, length_text,
-    less_equal_text, less_text, lower_text, not_contains_text, replace_text, slice_text, slice_text_bounds,
-    split_default_text, split_text, split_whitespace_text, starts_text, strip_text, unequal_text, upper_text,
+    concat_text, contains_text, ends_text, equal_text, greater_equal_text, greater_text, index_text_cached, join_text,
+    length_text, length_text_cached, less_equal_text, less_text, lower_text, not_contains_text, replace_text,
+    slice_text, slice_text_bounds, slice_text_cached, split_default_text, split_text, split_whitespace_text,
+    starts_text, strip_text, unequal_text, upper_text,
 };
 pub use text_codecs::{
     decode_replacement_policy, invalid_decoder_options, invalid_utf8_error, text_codec_encoding_valid,

@@ -1,0 +1,15 @@
+# behavior: through a shared borrow of a mutable borrow of a type parameter, the `self` methods that its bounds declare are typed by the bounds (#3892)
+# expect-accepted:
+
+trait Source[T]:
+    def peek(self) -> Option[T]: ...
+
+
+trait Gauge:
+    def level(self) -> int: ...
+
+
+def total[I with (Source[int], Gauge)](counter: Borrowed[BorrowedMut[I]]) -> int:
+    match counter.peek():
+        Some(item) => return item + counter.level()
+        None => return counter.level()

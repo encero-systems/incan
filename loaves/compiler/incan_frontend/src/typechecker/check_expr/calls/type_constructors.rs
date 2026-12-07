@@ -1,8 +1,8 @@
 //! Public module type constructors, Rust struct constructors, Rust import calls and graph constructors.
 
 use super::{
-    CallArg, DeriveId, Expr, HashSet, IdentKind, PublicModuleConstructorContext, ResolvedType, RustFieldInfo,
-    RustFunctionSig, RustTypeInfo, Span, Spanned, TraitId, Type, TypeChecker, TypeInfo, derives, errors,
+    CallArg, DeriveId, Expr, HashSet, IdentKind, PublicModuleConstructorContext, ResolvedCallSite, ResolvedType,
+    RustFieldInfo, RustFunctionSig, RustTypeInfo, Span, Spanned, TraitId, Type, TypeChecker, TypeInfo, derives, errors,
     substitute_resolved_type, traits,
 };
 
@@ -12,11 +12,16 @@ impl TypeChecker {
     pub(in crate::typechecker::check_expr) fn check_public_module_type_constructor_call(
         &mut self,
         context: PublicModuleConstructorContext<'_>,
-        type_args: &[Spanned<Type>],
-        args: &[CallArg],
-        span: Span,
-        callee_span: Span,
+        call: ResolvedCallSite<'_>,
     ) -> ResolvedType {
+        let ResolvedCallSite {
+            callee_span,
+            type_args,
+            args,
+            span,
+            expected_return_ty,
+        } = call;
+        let callee_span = callee_span.unwrap_or(span);
         self.type_info.calls.body_ir_module_constructor_bindings.remove(&span);
         let PublicModuleConstructorContext {
             display_name,
@@ -24,15 +29,26 @@ impl TypeChecker {
             type_info,
         } = context;
         if let Some(ret) = self.check_type_constructor_hook_call(type_name, type_info, type_args, args, span) {
-            self.record_expr_type(callee_span, ret.clone());
-            self.type_info
-                .expressions
-                .ident_kinds
-                .insert(callee_span, IdentKind::TypeName);
+            self.refuse_module_constructor_type_arguments(&ret, type_args, span);
+            self.record_module_constructor_callee(span, callee_span, &ret);
             return ret;
         }
 
         let explicit_context = self.explicit_constructor_type_context(type_name, type_info, type_args, span);
+        if let TypeInfo::Newtype(newtype) = type_info {
+            if callee_span != span
+                && let Some(owner) = self.type_info.resolved_identity(callee_span).cloned()
+            {
+                self.type_info.record_resolved_identity(span, owner);
+            }
+            let context = explicit_context
+                .or_else(|| self.expected_constructor_type_context(type_name, type_info, expected_return_ty));
+            let result = self.check_newtype_constructor_call(display_name, type_name, newtype, call, context);
+            let result = self.retain_module_constructor_owner(span, result);
+            self.refuse_module_constructor_type_arguments(&result, type_args, span);
+            self.record_module_constructor_callee(span, callee_span, &result);
+            return result;
+        }
         let explicit_ty = explicit_context.as_ref().map(|(ty, _)| ty.clone());
         if let TypeInfo::Model(model) = type_info
             && model
@@ -48,22 +64,6 @@ impl TypeChecker {
 
         let errors_before_constructor = self.errors.len();
         let constructor_ty = match type_info {
-            TypeInfo::Newtype(newtype) => {
-                let [CallArg::Positional(value)] = args else {
-                    self.check_call_args(args);
-                    self.errors.push(errors::newtype_constructor_shape(display_name, span));
-                    return explicit_ty.unwrap_or_else(|| self.constructor_result_type(type_name));
-                };
-                let value_ty = self.check_expr_with_expected(value, Some(&newtype.underlying));
-                if !self.types_compatible(&value_ty, &newtype.underlying) {
-                    self.errors.push(errors::type_mismatch(
-                        &newtype.underlying.to_string(),
-                        &value_ty.to_string(),
-                        value.span,
-                    ));
-                }
-                self.constructor_result_type(type_name)
-            }
             TypeInfo::Model(model) => {
                 let mut fields = model.fields.clone();
                 if let Some((_, type_bindings)) = &explicit_context {
@@ -103,12 +103,29 @@ impl TypeChecker {
         }
         let result = explicit_ty.unwrap_or(constructor_ty);
         let result = self.retain_module_constructor_owner(span, result);
-        self.record_expr_type(callee_span, result.clone());
-        self.type_info
-            .expressions
-            .ident_kinds
-            .insert(callee_span, IdentKind::TypeName);
+        self.refuse_module_constructor_type_arguments(&result, type_args, span);
+        self.record_module_constructor_callee(span, callee_span, &result);
         result
+    }
+
+    /// Record the callee of a module constructor call as the type it names.
+    ///
+    /// A constructor written as a method call (`labels.Label("a")`) has no callee expression of its own: its span is
+    /// the construction itself, whose declaration the call's resolved identity records (#3852). It is never marked
+    /// as a type name, so a member read or call on the constructed value sees an instance receiver.
+    pub(in crate::typechecker::check_expr) fn record_module_constructor_callee(
+        &mut self,
+        span: Span,
+        callee_span: Span,
+        ty: &ResolvedType,
+    ) {
+        self.record_expr_type(callee_span, ty.clone());
+        if callee_span != span {
+            self.type_info
+                .expressions
+                .ident_kinds
+                .insert(callee_span, IdentKind::TypeName);
+        }
     }
 
     /// Preserve the selected module constructor's exact nominal owner in its checked result and Body IR projection.
@@ -415,7 +432,7 @@ impl TypeChecker {
         explicit_type_args: &[Spanned<Type>],
         args: &[CallArg],
         span: Span,
-        callee_span: Span,
+        callee_span: Option<Span>,
         expected_return_ty: Option<&ResolvedType>,
     ) -> ResolvedType {
         let error_count_before = self.errors.len();
@@ -434,14 +451,16 @@ impl TypeChecker {
                     .body_ir_diverging_import_calls
                     .insert(span, path.split("::").map(str::to_owned).collect());
             }
-            self.record_expr_type(
-                callee_span,
-                self.resolved_function_type_from_rust_sig_for_owner_path(signature, false, path),
-            );
-            self.type_info
-                .expressions
-                .ident_kinds
-                .insert(callee_span, IdentKind::RustImport);
+            if let Some(callee_span) = callee_span {
+                self.record_expr_type(
+                    callee_span,
+                    self.resolved_function_type_from_rust_sig_for_owner_path(signature, false, path),
+                );
+                self.type_info
+                    .expressions
+                    .ident_kinds
+                    .insert(callee_span, IdentKind::RustImport);
+            }
         }
         result
     }

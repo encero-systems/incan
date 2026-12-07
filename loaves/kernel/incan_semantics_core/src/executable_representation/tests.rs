@@ -166,6 +166,7 @@ fn body(name: &str, ordinal: usize) -> Body {
             identity.declaration_span.end,
         ),
         canonical: Some(identity.clone()),
+        implements: Vec::new(),
         name: name.into(),
         span: identity.declaration_span,
         return_type: IncanType::Primitive(IncanPrimitiveType::Unit),
@@ -213,6 +214,7 @@ pub(super) fn module(bodies: Vec<Body>) -> BodyIrModule {
         fieldless_enum_declarations: Vec::new(),
         value_enum_declarations: Vec::new(),
         bodies,
+        inherited_receiver_bodies: Vec::new(),
     }
 }
 
@@ -232,6 +234,7 @@ fn call(target: CanonicalSymbolId) -> Statement {
             destination: None,
             callee: Callee::Function(CallableTarget::Named(NamedCallableTarget {
                 receiver_type: None,
+                trait_arguments: None,
                 name: "arbitrary_alias".into(),
                 direct_call_id: None,
                 builtin: None,

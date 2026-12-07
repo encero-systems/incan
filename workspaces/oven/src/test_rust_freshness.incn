@@ -2,7 +2,7 @@
 
 from rust::std::process import Command, Output, Stdio
 from bakery import fact_member, find, lookup
-from codegen import native_arguments, rust_arguments
+from codegen import native_arguments, rust_arguments, unit_metadata
 from std.environ import get_or
 from std.fs import Path
 from files import read, read_bytes, read_json, remove
@@ -11,7 +11,8 @@ from native_driver_facts import retain_binary_pair
 from intake import ManifestReader
 from invocation_identity import invocation_facts
 from observation import file_digest, load_ledger
-from scratch import scratch_directory
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory, wait_past_ticks
+from std.testing import fixture as test_fixture
 from rust_bakery import rust_unit_name
 from rust_freshness import dependency_inputs, reconciled_rust_key
 from rust_units import (
@@ -20,15 +21,17 @@ from rust_units import (
     publish_native_inputs,
     require_coherent_installed_producer,
     rust_library_graph_key,
-    rust_library_producer_key,
 )
+from rust_library_identity import RustLibrarySymbols, rust_library_producer_key
 from rust_build import (
     BuiltUnit,
     RustBuild,
     artifact_context,
     facet_slot,
+    invoke_rustc,
     linker_compiler_identity,
     linking,
+    materialized_arguments,
     native_artifacts,
     rust_library_compiler_identity,
     rust_output,
@@ -39,7 +42,7 @@ from registry_units import RegistryUnits
 from loaf_local_graph import LocalEdge, LocalFacet
 from rust_activation import DependencyDomain
 from rust_target import decoded
-from toolchain import NativeCrate, Toolchain, load_toolchain
+from toolchain import NativeCrate, Toolchain, load_toolchain, rust_compiler
 from unit_publication import admit_payload, record_path, record_payload, verified_payload
 from unit_freshness import Key, artifact_identity, record, fingerprint
 from freshness_fixtures import Pass, fixture, make_executable, write
@@ -99,9 +102,16 @@ pub def test_rust_unit_key_follows_its_crate_manifest_how_it_is_built_and_what_i
     )
     assert first_toolchain == second_toolchain
     scratch = scratch_directory()?
+    verify_equal_linked_content(scratch.path().joinpath("equal-content"))?
     setup = rust_crate(scratch.path())?
     sources = setup.facet.joinpath("rust").joinpath("src")
     # Unchanged, the key is the same and costs no hashing or listing.
+    wait_past_ticks([
+        sources,
+        sources.joinpath("lib.rs"),
+        sources.joinpath("json.rs"),
+        sources.joinpath("table.json"),
+    ])?
     first = rust_pass(setup, "compiler", "std")?
     second = rust_pass(setup, "compiler", "std")?
     assert first.key == second.key
@@ -133,6 +143,49 @@ pub def test_rust_unit_key_follows_its_crate_manifest_how_it_is_built_and_what_i
     verify_binary_reuse_with_a_sysroot_sibling(scratch.path())?
     verify_local_bakery_graph_refresh(scratch.path().joinpath("local-bakery"))?
     verify_installed_rust_producer(scratch.path().joinpath("installed"))?
+    return Ok(None)
+
+
+def verify_equal_linked_content(scratch: Path) -> Result[None, str]:
+    """Rebuild a Rust consumer against two producer proofs for the same archive bytes (#4129)."""
+    setup = rust_crate(scratch)?
+    source = setup.facet.joinpath("rust/src/lib.rs")
+    module = setup.facet.joinpath("rust/src/json.rs")
+    write(source, "pub extern crate upstream;\npub mod json;\n")?
+    toolchain = load_toolchain()?
+    rustc = rust_compiler(toolchain)
+    invoke_rustc(rustc, [
+        module.0, "--crate-name", "upstream", "--crate-type", "rlib", "-o", setup.dependency.0,
+    ], {}, false, "upstream")?
+    record_payload(setup.dependency, "first Incan compiler")?
+    output = scratch.joinpath("libdata.rlib")
+    dependencies = scratch.joinpath("library.d")
+    names = [path.0.replace(" ", "\\ ") for path in [source, module]]
+    write(dependencies, "library: " + " ".join(names) + "\n")?
+    arguments = [
+        source.0, "--crate-name", "data", "--crate-type", "rlib", "--edition", "2024",
+        "-C", "metadata=incan-unit", "--extern", f"upstream={setup.dependency.0}", "-o", output.0,
+    ]
+    facet = LocalFacet(
+        project=setup.facet.0, domain=DependencyDomain.Target, features=[], local=[], registry=[], registry_aliases=[],
+    )
+    mut request = RustBuild(project=setup.facet.0, rustc=rustc, registry=RegistryUnits(units=[], search=[]))
+    first = rust_library_producer_key(facet, scratch, arguments, {}, request, toolchain)?
+    assert first.refusal == "", first.refusal
+    invoke_rustc(rustc, materialized_arguments(arguments, first), {}, false, "data")?
+    first_bytes = read_bytes(output)?
+    record_payload(setup.dependency, "second Incan compiler")?
+    second = rust_library_producer_key(facet, scratch, arguments, {}, request, toolchain)?
+    assert second.refusal == "", second.refusal
+    invoke_rustc(rustc, materialized_arguments(arguments, second), {}, false, "data")?
+    assert first.digest != second.digest, "freshness must distinguish the two producer proofs"
+    assert first_bytes == read_bytes(output)?, "byte-identical inputs must give the consumer the same bytes"
+    assert first.codegen == second.codegen
+    replay = rust_library_producer_key(facet, scratch, arguments, {}, request, toolchain)?
+    assert replay.digest == second.digest and replay.codegen == second.codegen
+    request.native_compiler = "another Rust compiler"
+    another_compiler = rust_library_producer_key(facet, scratch, arguments, {}, request, toolchain)?
+    assert another_compiler.digest != second.digest and another_compiler.codegen == second.codegen
     return Ok(None)
 
 
@@ -564,6 +617,7 @@ def verify_installed_rust_producer(scratch: Path) -> Result[None, str]:
         package="data",
         version="0.1.0",
     )
+    write(Path(declared.library), f"pub mod json;\n// {scratch.parent().name()}\n")?
     installed = scratch.joinpath("generation")
     artifact = installed.joinpath(f"libdata-{artifact_context(facet, declared, "release")?}.rlib")
     graph = installed.joinpath("data.incngraph")
@@ -590,7 +644,9 @@ def verify_installed_rust_producer(scratch: Path) -> Result[None, str]:
     built = {"native-core@target": BuiltUnit(crate_name="core", artifact=setup.dependency.0, directory=scratch.0)}
     arguments = library_compile_arguments(facet, declared, installed, request, built, [], false)?
     environment = package_environment(facet.project, declared, declared.crate_name)
-    key = rust_library_producer_key(facet, installed, arguments, environment, request, toolchain)?
+    key = rust_library_producer_key(
+        facet, installed, arguments, environment, request, toolchain, Some(RustLibrarySymbols.Seed),
+    )?
     stamp = installed.joinpath("library.oven-inputs")
     record(stamp, key, [artifact, graph, dependencies])?
     record(installed.joinpath("library.graph-inputs"), rust_library_graph_key(key, toolchain.driver)?, [graph])?
@@ -616,6 +672,7 @@ def verify_installed_rust_producer(scratch: Path) -> Result[None, str]:
     retained = compile_rust_library(facet, declared, output, request, built, [])?
     assert retained.reused and retained.artifact == artifact.0
     assert not output.is_dir()
+    verify_changed_dependency_symbols(facet, declared, request, built, toolchain, installed)?
     closure = installed.joinpath("native.json")
     write(closure, "immutable installed closure")?
     publish_native_inputs(facet, request, built, [], retained)?
@@ -651,6 +708,37 @@ def verify_installed_rust_producer(scratch: Path) -> Result[None, str]:
     require_installed_refusal(facet, declared, output, request, built, "replaced")?
     write(artifact, "one installed library")?
     record(stamp, key, [artifact, graph, dependencies])?
+    return Ok(None)
+
+
+def verify_changed_dependency_symbols(
+    facet: LocalFacet,
+    declared: RustFacet,
+    request: RustBuild,
+    built: Dict[str, BuiltUnit],
+    toolchain: Toolchain,
+    directory: Path,
+) -> Result[None, str]:
+    """Unchanged source and alias can link two distinct Rust producers, so their namespaces must differ."""
+    environment = package_environment(facet.project, declared, declared.crate_name)
+    original = library_compile_arguments(facet, declared, directory, request, built, [], false)?
+    first = rust_library_producer_key(facet, directory, original, environment, request, toolchain)?
+    replacement = directory.joinpath("libcore-replacement.rlib")
+    write(replacement, f"another core producer for {directory.0}")?
+    record_payload(replacement, fingerprint([read(replacement)?])?)?
+    mut changed = built
+    changed["native-core@target"] = BuiltUnit(crate_name="core", artifact=replacement.0, directory=directory.0)
+    linked = library_compile_arguments(facet, declared, directory, request, changed, [], false)?
+    second = rust_library_producer_key(facet, directory, linked, environment, request, toolchain)?
+    assert [part.split(" ")[0] for part in second.parts if part not in first.parts] == ["artifacts"]
+    assert first.digest != second.digest and first.codegen != second.codegen
+    assert unit_metadata(first.codegen) in materialized_arguments(original, first)
+    assert unit_metadata(second.codegen) in materialized_arguments(linked, second)
+    producer = verified_payload(replacement)?.identity
+    write(replacement, "different output from the same producer")?
+    record_payload(replacement, producer)?
+    variant = rust_library_producer_key(facet, directory, linked, environment, request, toolchain)?
+    assert variant.digest != second.digest and variant.codegen != second.codegen
     return Ok(None)
 
 
@@ -840,7 +928,7 @@ def rust_pass(setup: RustCrate, compiler: str, feature: str) -> Result[Pass, str
     """Key the crate as a new process would, built with `feature`: load the ledger, reconcile, save it."""
     described = ["crate data lib", "--cfg", f"feature=\"{feature}\""]
     sources = setup.facet.joinpath("rust").joinpath("src")
-    mut crates = load_ledger(setup.ledger, 0, "")
+    mut crates = load_ledger(setup.ledger, "")
     paths = crates.sources(sources, true)?
     key = reconciled_rust_key(setup.facet, setup.facet, paths, [], described, {}, [setup.dependency.0], compiler, crates)?
     crates.save()?
@@ -860,6 +948,8 @@ pub def test_other_sources_than_the_installed_generation_are_refused_up_front() 
     probe = scratch.path().joinpath("probe")
     write(probe.joinpath("loaf.toml"), probe_manifest())?
     write(probe.joinpath("src/main.incn"), "def main() -> None:\n    println(\"probe\")\n")?
+    # The probe and the runtime copy are members of one workspace, so the probe reads the runtime from its sources.
+    write(scratch.path().joinpath("loaf.toml"), "[workspace]\nmembers = [\"probe\", \"kernel/incan_lang\"]\n")?
     output = probe_build(probe)?
     text = decoded(output.stdout) + decoded(output.stderr)
     assert output.status.code() == Some(1i32), text
@@ -940,3 +1030,11 @@ def standard_build(project: Path, stdlib: Path) -> Result[Output, str]:
     command.arg("build").arg(project.0).arg("--profile").arg("release").current_dir(project.0)
     command.env("INCAN_STDLIB", stdlib.0).env("OVEN_TRACE", "-").env_remove("INCAN_ENGINE_TRACE").stdin(Stdio.null())
     return command.output().map_err((error) => f"cannot run {binary}: {error}")
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

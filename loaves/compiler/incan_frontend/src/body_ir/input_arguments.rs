@@ -9,6 +9,18 @@ use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess};
 mod tests;
 
 impl BodyBuilder<'_, '_> {
+    /// Lower a held call's arguments using its checked storage identity and invocation flow.
+    pub(super) fn bind_held_input_args(
+        &mut self,
+        arguments: &[ast::CallArg],
+        span: ast::Span,
+        scope: bir::ScopeId,
+        out: &mut Vec<bir::Statement>,
+    ) -> Option<Result<(Vec<bir::ArgumentElement>, bir::ArgumentBinding), String>> {
+        let target = self.type_info.held_function_call_target(span)?.clone();
+        self.bind_explicit_input_args(Some(&target), arguments, span, scope, out)
+    }
+
     /// Keep ordinary argument lowering unchanged. An explicit obligation with missing owner, target or flow proof
     /// refuses rather than acquiring inferred passing semantics through a default or indirect evaluation frame.
     pub(super) fn bind_explicit_input_args(
@@ -107,6 +119,9 @@ impl BodyBuilder<'_, '_> {
                 (Some(CheckedInputSource::CarriedLocal), _) => {
                     return Err("explicit method receiver cannot use a retained carrier local proof".into());
                 }
+                (Some(CheckedInputSource::NativeReference(_)), _) => {
+                    return Err("explicit method receiver needs its own native reference proof".into());
+                }
             };
             let (operands, binding) = self.lower_explicit_input_args(invocation, arguments, scope, out)?;
             Ok((receiver, operands, binding))
@@ -145,7 +160,14 @@ impl BodyBuilder<'_, '_> {
                 .parameters
                 .get(*slot)
                 .ok_or("explicit input has no selected value parameter")?;
-            let ty = super::parameter_types::physical_type_argument(self.checked_type(&parameter.ty));
+            let value_type = if invocation.indirect {
+                self.type_info
+                    .checked_function_input(&parameter.ty)
+                    .map_or(&parameter.ty, |(_, value)| value)
+            } else {
+                &parameter.ty
+            };
+            let ty = super::parameter_types::physical_type_argument(self.checked_type(value_type));
             // RFC 164: an `Owned[T]` parameter never receives an implicit clone of a borrowed value.
             if argument.access == IncanInputAccess::Owned
                 && matches!(self.resolve_ty(expression.span), IncanType::Ref(_))
@@ -170,6 +192,9 @@ impl BodyBuilder<'_, '_> {
                 }
                 Some(CheckedInputSource::CarriedLocal) => {
                     return Err("explicit input argument cannot use a retained carrier local proof".into());
+                }
+                Some(CheckedInputSource::NativeReference(producer)) => {
+                    self.lower_native_reference_input(expression, producer, &ty, argument.access, scope, out)?
                 }
                 Some(CheckedInputSource::Temporary) | None => {
                     let value = self.lower_boundary_value(expression, Some(&ty), scope, out);
@@ -214,6 +239,45 @@ impl BodyBuilder<'_, '_> {
             }
         };
         Ok((operands, binding))
+    }
+
+    /// Evaluate a native reference once and lend its referent. The checked invocation already tracks the native
+    /// loan's original source, so only the materialized reference and its exact referent type belong in this slot.
+    fn lower_native_reference_input(
+        &mut self,
+        expression: &ast::Spanned<ast::Expr>,
+        producer: ast::Span,
+        ty: &IncanType,
+        access: IncanInputAccess,
+        scope: bir::ScopeId,
+        out: &mut Vec<bir::Statement>,
+    ) -> Result<bir::Operand, String> {
+        let mut call = expression;
+        while let ast::Expr::Paren(inner) = &call.node {
+            call = inner;
+        }
+        if call.span != producer {
+            return Err("explicit input expression differs from its checked native reference producer".into());
+        }
+        let place = self.lower_expr_to_place(expression, scope, out);
+        let reference = place
+            .local_id()
+            .filter(|_| place.projection.is_empty())
+            .and_then(|local| self.locals.get(local.index()))
+            .map(|local| &local.ty);
+        let inner = match (access, reference) {
+            (IncanInputAccess::Shared | IncanInputAccess::InferredShared, Some(IncanType::Ref(inner)))
+            | (
+                IncanInputAccess::Shared | IncanInputAccess::InferredShared | IncanInputAccess::Exclusive,
+                Some(IncanType::RefMut(inner)),
+            ) => inner,
+            _ => return Err("explicit input requires a compatible native reference".into()),
+        };
+        if inner.as_ref() != ty {
+            return Err("explicit input native reference differs from the declared referent type".into());
+        }
+        let place = self.through_borrow_local(place, access);
+        self.explicit_place_operand(place, ty, access, expression)
     }
 
     /// The physical local and every stored field must name the checked source place; similar names or layouts do

@@ -15,7 +15,7 @@ fn owned_local_source_conflicts_remain_typed() -> Result<(), Box<dyn std::error:
         let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
         let mut checker = crate::typechecker::TypeChecker::new();
         let errors = checker
-            .check_program(&program)
+            .check_test_program(&program)
             .err()
             .ok_or("owned source conflict was accepted")?;
         assert!(
@@ -41,7 +41,7 @@ fn noncopy_alias_operation_retains_loan_through_later_arguments() -> Result<(), 
         let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
         let mut checker = crate::typechecker::TypeChecker::new();
         let errors = checker
-            .check_program(&program)
+            .check_test_program(&program)
             .err()
             .ok_or("later mutation released alias too early")?;
         assert!(
@@ -127,7 +127,7 @@ fn borrowed_parameter_operation_refuses_later_mutation() -> Result<(), Box<dyn s
         let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
         let mut checker = crate::typechecker::TypeChecker::new();
         let errors = checker
-            .check_program(&program)
+            .check_test_program(&program)
             .err()
             .ok_or("borrowed operand was silently snapshotted")?;
         assert!(
@@ -146,7 +146,7 @@ fn exclusive_alias_operation_requires_a_shared_child() -> Result<(), Box<dyn std
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut checker = crate::typechecker::TypeChecker::new();
     let errors = checker
-        .check_program(&program)
+        .check_test_program(&program)
         .err()
         .ok_or("exclusive parent bypassed operation read")?;
     assert!(

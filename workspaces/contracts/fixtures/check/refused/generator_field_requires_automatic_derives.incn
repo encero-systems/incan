@@ -1,0 +1,14 @@
+# behavior: A class field of Generator lacks the automatic Clone and Debug derives (#3175)
+# expect-diagnostic: INCAN-T0113
+
+class Stream:
+    pub items: Generator[int]
+
+def numbers() -> Generator[int]:
+    yield 1
+    yield 2
+
+def main() -> None:
+    stream = Stream(items=numbers())
+    other = stream.clone()
+    println("cloned")

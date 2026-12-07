@@ -5,13 +5,13 @@
 
 use std::collections::BTreeSet;
 
-use incan_lang::lang::types::builtin_type_name;
+use incan_lang::lang::{traits, types::builtin_type_name};
 
 use super::{ApiDeclaration, HashMap, PublicLibraryTypeIdentity, ResolvedType, SymbolKind, TypeChecker};
 use crate::api_metadata::ApiModel;
 use crate::library_manifest::declaration_records::{DeclarationFacet, qualified_name, restored_nominal_declaration};
 use crate::library_manifest::type_scope::DeclaredType;
-use crate::library_manifest::{CanonicalIdentityExport, TypeRef};
+use crate::library_manifest::{CanonicalIdentityExport, TypeBoundExport, TypeRef};
 
 /// What a declaration spells beyond built-in types and its own type parameters.
 #[derive(Default)]
@@ -24,12 +24,15 @@ pub(super) struct RecordSpellings {
 
 impl RecordSpellings {
     /// The spellings of the function, constant or static `declaration`. `None` for another kind of declaration, a
-    /// bounded type parameter, or a type the record route does not settle.
+    /// bound without a complete standard trait identity, or a type the record route does not settle.
     pub(super) fn of_member(declaration: &ApiDeclaration) -> Option<Self> {
         let mut spellings = Self::default();
         let settled = match declaration {
             ApiDeclaration::Function(function) => {
-                function.type_params.iter().all(|param| param.bounds.is_empty())
+                function
+                    .type_params
+                    .iter()
+                    .all(|param| param.bounds.iter().all(standard_bound_in_signature))
                     && function.params.iter().all(|param| spellings.take(&param.ty))
                     && spellings.take(&function.return_type)
             }
@@ -95,6 +98,25 @@ impl RecordSpellings {
             _ => false,
         }
     }
+}
+
+/// A signature can settle an unapplied standard bound directly from the registered trait identity it publishes.
+/// A bare or package-owned spelling still needs the provider's context to establish what declaration it denotes.
+fn standard_bound_in_signature(bound: &TypeBoundExport) -> bool {
+    let Some(module) = bound.module_path.as_deref() else {
+        return false;
+    };
+    if module.is_empty() || !bound.type_args.is_empty() || !bound.implementation_type_params.is_empty() {
+        return false;
+    }
+    let separator = if module[0] == super::super::PUBLIC_LIBRARY_NAMESPACE {
+        "::"
+    } else {
+        "."
+    };
+    let name = bound.source_name.as_deref().unwrap_or(&bound.name);
+    let qualified = format!("{}{separator}{name}", module.join(separator));
+    traits::from_bound_str(&qualified).is_some()
 }
 
 impl TypeChecker {

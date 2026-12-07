@@ -1,0 +1,9 @@
+# behavior: a closure called where it is written takes its parameters' types from the call's arguments and returns what its body returns (#3902)
+# expect-stdout:
+#   true
+#   9
+
+pub def main() -> None:
+    item = 7
+    println(((value) => value == 7)(item))
+    println(((left, right) => left + right)(4, 5))

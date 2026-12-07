@@ -8,11 +8,12 @@ use crate::records::codec::{
     decode_record_plan, encode_record_plan, encode_record_plan_products, record_plan_products,
 };
 use crate::records::function::encode_product;
-use crate::types::{ListLeaf, PlanType, source_span};
+use crate::records::plan_function::LoweringDemands;
+use crate::types::{ListLeaf, PlanType, TupleElement, source_span};
 use crate::wire::read_wire;
 use incan_lang::lang::derives::{self, DeriveId};
 
-/// Concrete collection fields and typed enum witnesses survive the exact complete-plan loss check.
+/// Concrete collection fields, uninhabited aggregate slots and typed enum witnesses survive the complete-plan check.
 #[test]
 fn complete_plan_round_trip() -> Result<(), String> {
     let span = source_span("sdk_layout.incn", 4, 2);
@@ -57,6 +58,16 @@ fn complete_plan_round_trip() -> Result<(), String> {
     ));
     plan.enums.push(optional);
     assert!(decode_record_plan(&encode_record_plan(&plan)?)? == plan);
+
+    // Exercise each revised description independently and both together in the same model row.
+    let empty_list = PlanType::List(ListLeaf::Never, 1);
+    let tuple = PlanType::Tuple(vec![TupleElement::Int, TupleElement::Never]);
+    let nested = PlanType::Tuple(vec![TupleElement::List(ListLeaf::Never, 1), TupleElement::Never]);
+    for ty in [empty_list, tuple, nested] {
+        plan.models[0].fields[0].ty = ty;
+        assert!(decode_record_plan(&encode_record_plan(&plan)?)? == plan);
+    }
+
     plan.tests.push("unsupported entry".to_owned());
     assert!(
         encode_record_plan(&plan).is_err(),
@@ -78,6 +89,15 @@ fn whole_plan_keeps_keyed_product_bytes() -> Result<(), String> {
         return_type: PlanType::Unit,
         span: span.clone(),
     };
+    // A runtime signature projected out of a product must retain the aggregate's scope for its Never alternative.
+    let mut scoped = runtime.clone();
+    scoped.parameters = vec![PlanType::List(ListLeaf::Never, 1)];
+    scoped.return_type = PlanType::Never;
+    let scoped_product = encode_product(&second, &[scoped], &[], &[])?;
+    let mut demands = LoweringDemands::new();
+    let demand = demands.encode(&[], &scoped_product)?;
+    assert_eq!(demands.encode(&[], &scoped_product)?, demand);
+
     let second_runtime = vec![runtime];
     let keyed = vec![
         encode_product(&first, &[], &[], &[])?,

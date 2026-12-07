@@ -55,13 +55,13 @@ fn partial_target(partial: &ast::PartialDecl, facts: &BodyIrLoweringFacts<'_, '_
 }
 
 /// Keep raw newtype Partial forwarding outside checked hooks and constraint validation until deferred ingress retains
-/// those operations. Callers must already hold the checked, physically retained source constructor; this fact lookup
-/// grants no admission by spelling.
-pub(super) fn plain_newtype_partial(name: &str, facts: &TypeCheckInfo) -> bool {
+/// those operations. Callers must already hold the checked, physically retained source constructor; the facts are
+/// read by its declaration's identity.
+pub(super) fn plain_newtype_partial(identity: &CanonicalSymbolId, facts: &TypeCheckInfo) -> bool {
     facts
         .declarations
         .newtype_construction
-        .get(name)
+        .get(identity)
         .is_some_and(|construction| construction.checked_constructor.is_none() && construction.constraints.is_empty())
 }
 
@@ -89,7 +89,7 @@ fn constructor_target(
         .find(|declaration| &declaration.canonical == canonical)
         .ok_or_else(|| "source Partial over an unretained or nonlocal constructor".to_string())?;
     if declaration.canonical.kind == SemanticSourceTargetKind::Newtype
-        && !plain_newtype_partial(&declaration.name, facts.type_info)
+        && !plain_newtype_partial(&declaration.canonical, facts.type_info)
     {
         return Err("source Partial over a newtype requiring validation".to_string());
     }
@@ -258,6 +258,7 @@ fn forward_partial(
         PartialTarget::Function(target) => builder.push_call_temp(
             bir::Callee::Function(bir::CallableTarget::Named(bir::NamedCallableTarget {
                 receiver_type: None,
+                trait_arguments: None,
                 name: target.name,
                 direct_call_id: Some(target.direct_call_id),
                 canonical: Some(target.canonical),
@@ -380,6 +381,7 @@ pub(super) fn lower_source_partial(
         decl_id: direct_call_id.clone(),
         direct_call_id,
         canonical: binding.and_then(|binding| binding.identity.clone()),
+        implements: Vec::new(),
         name: partial.name.clone(),
         type_parameters: Vec::new(),
         span,

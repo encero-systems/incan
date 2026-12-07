@@ -1,0 +1,4 @@
+from rust::std::fs import File
+
+pub static OPENED: Option[File] = None
+pub static ITEMS: list[int] = [3]

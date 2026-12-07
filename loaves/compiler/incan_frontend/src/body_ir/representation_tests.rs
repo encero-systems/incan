@@ -11,18 +11,28 @@ use super::{
 use crate::typechecker::{CheckedBodyInputError, TypeCheckInfo, TypeChecker};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod appended_bindings;
 mod baselines;
 mod borrowed_plans;
 mod borrowed_values;
+mod callable_values;
 mod carriers;
+mod class_inheritance;
+
 mod comparison;
+mod construction_order;
 mod equality;
+mod index_order;
 mod metadata;
+mod module_path_newtypes;
 mod native_defaults;
 mod native_payloads;
+mod never_defaults;
+mod never_operands;
 mod read_patterns;
 mod seed;
 mod shared_loans;
+mod trait_adoptions;
 
 use baselines::{assert_free_function_input_baseline, assert_settled_function_seeds, capture_module_baseline};
 use carriers::{

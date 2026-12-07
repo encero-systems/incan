@@ -32,6 +32,8 @@ pub(super) fn append_expressions(target: &mut ExpressionArtifacts, local: Expres
         body_ir_nominal_pattern_owners,
         body_ir_parameter_requirements,
         expr_types,
+        namespace_name_spans,
+        unchecked_vocabulary_spans,
         expression_type_identities,
         assignment_binding_types,
         computed_property_accesses,
@@ -60,6 +62,8 @@ pub(super) fn append_expressions(target: &mut ExpressionArtifacts, local: Expres
         .body_ir_parameter_requirements
         .extend(body_ir_parameter_requirements);
     target.expr_types.extend(expr_types);
+    target.namespace_name_spans.extend(namespace_name_spans);
+    target.unchecked_vocabulary_spans.extend(unchecked_vocabulary_spans);
     target.expression_type_identities.extend(expression_type_identities);
     target.assignment_binding_types.extend(assignment_binding_types);
     target.computed_property_accesses.extend(computed_property_accesses);
@@ -108,6 +112,7 @@ pub(super) fn append_calls(target: &mut CallArtifacts, local: CallArtifacts) {
         body_ir_factory_result_conflicts,
         body_ir_factory_owner_types,
         body_ir_constructor_types,
+        body_ir_generic_newtype_constructors,
         body_ir_call_result_types,
         body_ir_native_codec_members,
         inferred_constructor_types,
@@ -157,6 +162,9 @@ pub(super) fn append_calls(target: &mut CallArtifacts, local: CallArtifacts) {
         .extend(body_ir_factory_result_conflicts);
     target.body_ir_factory_owner_types.extend(body_ir_factory_owner_types);
     target.body_ir_constructor_types.extend(body_ir_constructor_types);
+    target
+        .body_ir_generic_newtype_constructors
+        .extend(body_ir_generic_newtype_constructors);
     target.body_ir_call_result_types.extend(body_ir_call_result_types);
     target.body_ir_native_codec_members.extend(body_ir_native_codec_members);
     target.inferred_constructor_types.extend(inferred_constructor_types);

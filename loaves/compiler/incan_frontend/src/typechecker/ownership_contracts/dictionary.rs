@@ -2,17 +2,15 @@
 
 use std::collections::BTreeSet;
 
-use incan_lang::interop::RustItemKind;
 use incan_lang::lang::builtins::BuiltinMethodId;
 use incan_lang::lang::derives::DeriveId;
 use incan_lang::lang::surface::dict_methods::DictMethodId;
 use incan_lang::lang::surface::types as surface_types;
-use incan_lang::lang::traits::{self, TraitId};
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 
 use super::TypeChecker;
 use super::flow::{Access, Analysis, Conflict, ConflictKind, DictionaryLookup, Event, Graph, LoanId};
-use crate::ast::{AssignmentStmt, Expr, Span, Spanned};
+use crate::ast::{AssignmentStmt, CallArg, Expr, Span, Spanned};
 use crate::diagnostics::errors;
 use crate::symbols::ResolvedType;
 use crate::typechecker::IdentKind;
@@ -94,10 +92,53 @@ impl TypeChecker {
         }
     }
 
+    /// Validate a source read that leaves module storage as an independent value. Its parent use has already
+    /// selected value transfer, so a pure observation or a directly bound static alias never reaches this check.
+    pub(in crate::typechecker) fn require_copyable_static_value(&mut self, expr: &Spanned<Expr>, ty: &ResolvedType) {
+        if self.expr_reads_static_storage(expr)
+            && (self.value_type_cannot_be_copied(ty) || self.native_field_clone_candidate(ty) == Some(false))
+        {
+            let display = self.diagnostic_type(ty);
+            self.errors
+                .push(errors::static_value_cannot_be_copied(&display, expr.span));
+        }
+    }
+
+    /// Validate ordinary arguments of a selected source signature. Builtin observation and borrowed input modes
+    /// consume the original place; their arguments do not cross this owned-value boundary.
+    pub(in crate::typechecker) fn require_copyable_static_arguments(&mut self, args: &[CallArg], span: Span) {
+        if self.type_info.resolved_builtin_call(span).is_some()
+            || self.type_info.resolved_builtin_method_call(span).is_some()
+        {
+            return;
+        }
+        let Some(params) = self.type_info.body_ir_call_site_callable_params(span) else {
+            return;
+        };
+        let reads: Vec<_> = Self::arguments_with_parameters(params, args)
+            .into_iter()
+            .filter_map(|(expr, param)| {
+                let param = param?;
+                (!param.is_mut
+                    && !matches!(param.ty, ResolvedType::Ref(_) | ResolvedType::RefMut(_))
+                    && self.expr_reads_static_storage(expr))
+                .then_some(expr)
+            })
+            .collect();
+        for expr in reads {
+            if let Some(ty) = self.type_info.expr_type(expr.span).cloned() {
+                self.require_copyable_static_value(expr, &ty);
+            }
+        }
+    }
+
     /// Whether a stored dictionary value lacks the copy operation required by an owned lookup result.
     pub(in crate::typechecker) fn value_type_cannot_be_copied(&self, ty: &ResolvedType) -> bool {
         match ty {
-            ResolvedType::RustPath(path) => self.rust_type_proven_not_clone(path),
+            ResolvedType::RustPath(_) => {
+                self.native_field_clone_candidate(ty) == Some(false)
+                    && !matches!(self.derive_support(ty, DeriveId::Clone), DeriveSupport::Supported)
+            }
             ResolvedType::TypeVar(_) => false,
             ResolvedType::Generic(name, args)
                 if matches!(
@@ -125,30 +166,6 @@ impl TypeChecker {
             ResolvedType::CallSiteInfer => false,
             other => !self.is_clone_type(other),
         }
-    }
-
-    /// Whether complete inspected metadata proves that a native value has no `Clone` implementation.
-    fn rust_type_proven_not_clone(&self, path: &str) -> bool {
-        let base = path.split('<').next().unwrap_or(path).trim();
-        let Some(metadata) = self.rust_item_metadata_for_path(base) else {
-            return false;
-        };
-        let RustItemKind::Type(info) = &metadata.kind else {
-            return false;
-        };
-        if !info.metadata_completeness.has_trait_impls() {
-            return false;
-        }
-        let is_clone =
-            |path: &str| traits::rust_paths(TraitId::Clone).contains(&path) || path == traits::as_str(TraitId::Clone);
-        !(info
-            .implemented_traits
-            .iter()
-            .any(|implemented| is_clone(&implemented.path))
-            || info
-                .expanded_derive_traits
-                .iter()
-                .any(|implemented| is_clone(&implemented.path)))
     }
 }
 

@@ -31,17 +31,17 @@ impl TypeChecker {
     ) {
         if let Some(qualifier) = qualifier {
             let segments = qualifier.split("::").map(str::to_owned).collect::<Vec<_>>();
-            let identity = self
+            let selected = self
                 .resolve_qualified_name(&segments)
                 .ok()
                 .and_then(|resolved| match resolved.kind {
                     ResolvedNamespaceMemberKind::Symbol(SymbolKind::Type(TypeInfo::Enum(info))) => {
-                        info.variant_identities.get(variant).cloned()
+                        Some((resolved.canonical?, info.variant_identities.get(variant)?.clone()))
                     }
                     _ => None,
                 });
-            if let Some(identity) = identity {
-                self.type_info.record_resolved_identity(span, identity);
+            if let Some((owner, identity)) = selected {
+                self.type_info.record_resolved_member_identity(span, identity, owner);
             }
             return;
         }
@@ -54,7 +54,7 @@ impl TypeChecker {
             _ => None,
         };
         if let Some(identity) = identity {
-            self.type_info.record_resolved_identity(span, identity);
+            self.record_nominal_member_identity(enum_name, span, identity);
         }
     }
 
@@ -229,18 +229,23 @@ impl TypeChecker {
         for arg in patterns {
             match arg {
                 PatternArg::Positional(pattern) => {
-                    self.errors
-                        .push(errors::positional_pattern_not_supported(type_name, pattern.span));
+                    self.errors.push(errors::positional_pattern_not_supported(
+                        self.diagnostic_nominal_name(type_name),
+                        pattern.span,
+                    ));
                 }
                 PatternArg::Named(field_name, pattern) => {
                     let Some((canonical_name, info)) = self.resolve_field_info(fields, &field_name.node, true, true)
                     else {
-                        self.errors
-                            .push(errors::missing_field(type_name, &field_name.node, field_name.span));
+                        self.errors.push(errors::missing_field(
+                            self.diagnostic_nominal_name(type_name),
+                            &field_name.node,
+                            field_name.span,
+                        ));
                         continue;
                     };
                     if let Some(identity) = info.identity.clone() {
-                        self.type_info.record_resolved_identity(field_name.span, identity);
+                        self.record_nominal_member_identity(type_name, field_name.span, identity);
                     }
                     if self.private_field_is_inaccessible(type_name, info) {
                         self.errors
@@ -249,7 +254,7 @@ impl TypeChecker {
                     }
                     if !provided.insert(canonical_name.clone()) {
                         self.errors.push(errors::duplicate_pattern_field(
-                            type_name,
+                            self.diagnostic_nominal_name(type_name),
                             canonical_name.as_str(),
                             pattern.span,
                         ));
@@ -329,7 +334,7 @@ impl TypeChecker {
                 if !permissive && !matches!(expected_ty, ResolvedType::Unknown) {
                     self.errors.push(errors::unknown_match_constructor_pattern(
                         name.node.as_str(),
-                        &expected_ty.to_string(),
+                        &self.diagnostic_type(&expected_ty),
                         pattern_span,
                     ));
                 }
@@ -520,8 +525,8 @@ impl TypeChecker {
                 if expected.ty != found.ty {
                     self.errors.push(errors::pattern_alternation_binding_type_mismatch(
                         name,
-                        &expected.ty.to_string(),
-                        &found.ty.to_string(),
+                        &self.diagnostic_type(&expected.ty),
+                        &self.diagnostic_type(&found.ty),
                         found.span,
                     ));
                     agreement_ok = false;

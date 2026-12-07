@@ -13,9 +13,9 @@ The comparison reads the same evidence the guard does: the producer's recorded s
 
 from std.fs import Path
 from files import read
-from home import TOOLCHAIN, home
+from home_paths import release_directory
 from loaf_local_graph import LocalFacet
-from observation import load_ledger, SETTLE_SECONDS
+from observation import load_ledger
 from rust_build import RustBuild, native_artifacts, selected_toolchain
 from rust_freshness import dependency_inputs, recorded_sources, source_paths
 from rust_manifest import rust_facet
@@ -28,7 +28,7 @@ const SOURCES_PART: str = "sources "
 
 pub def mismatch(differing: list[str]) -> str:
     """The refusal: the rule, the crates it names, and both ways forward."""
-    standard = home().map((path) => path.joinpath("toolchains").joinpath(TOOLCHAIN).joinpath("stdlib").0)
+    standard = release_directory().map((path) => path.joinpath("stdlib").0)
     shipped = standard.unwrap_or("the installed toolchain's stdlib directory")
     names = ", ".join(differing)
     lines = [
@@ -91,7 +91,7 @@ pub def built_from(project: Path, directory: Path) -> Result[bool, str]:
         Err(_) => return Ok(false)
         Ok(selected) =>
             # The guard reads the same ledger next, so digests taken here are not taken twice.
-            mut ledger = load_ledger(directory.joinpath("observations.crumb"), SETTLE_SECONDS)
+            mut ledger = load_ledger(directory.joinpath("observations.crumb"))
             # 3. A file the inventory lists and the project lacks is a different source.
             match recorded_sources(selected, project, ledger):
                 Err(_) => return Ok(false)

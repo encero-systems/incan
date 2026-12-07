@@ -189,7 +189,7 @@ pub fn capture_warning_output<T>(operation: impl FnOnce() -> T) -> (T, Vec<Strin
 
 /// Deliver already formatted warning text to the current request or ordinary command stderr.
 /// This also carries manifest diagnostics, which must not disappear into an owner's private log.
-pub(crate) fn emit_warning_output(rendered: String) {
+pub fn emit_warning_output(rendered: String) {
     WARNING_OUTPUT.with(|output| {
         if let Some(warnings) = output.borrow_mut().as_mut() {
             warnings.push(rendered);

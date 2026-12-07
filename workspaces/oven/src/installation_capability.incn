@@ -8,7 +8,7 @@ from pub::internal_models.checked_body_counts import provider_body_count_profile
 from compiler_facts import FactAdmission, verified_fact
 from frozen_inputs import Document
 from json_fields import required_text
-from observation import observe
+from observation import observe, same_frozen_observation
 from rust_target import decoded, host_triple
 from toolchain_types import InstalledCompiler
 
@@ -23,7 +23,7 @@ pub model DriverCapabilityProof:
     """A supported response bound to the responding driver and its exact filesystem observation."""
 
     pub fact: FactAdmission
-    pub library_local: bool
+    pub checker_profile: str = ""
     pub provider_body_count: bool = false
 
 pub model DriverProfiles:
@@ -32,6 +32,7 @@ pub model DriverProfiles:
     pub plan_selection: bool = false
     pub library_local: bool = false
     pub provider_body_count: bool = false
+    pub checker_profile: str = ""
 
 pub enum DriverCapabilityIntake:
     """Which existing admission can speak for the installed driver."""
@@ -39,6 +40,29 @@ pub enum DriverCapabilityIntake:
     Legacy
     Selected
     Staged(Option[DriverCapabilityProof])
+
+pub def readmit_seed_driver(
+    directory: Path, admitted: InstalledCompiler, documents: list[Document], selected: InstalledCompiler,
+) -> Result[DriverProfiles, str]:
+    """Authenticate the selected driver against the seed's sealed installation before using its capabilities."""
+    expected = match len(admitted.compiler_facts) > 0:
+        true => admitted.compiler_facts[0]
+        false => "(missing)"
+    found = match len(selected.compiler_facts) > 0:
+        true => selected.compiler_facts[0]
+        false => "(missing)"
+    if (
+        admitted.driver != selected.driver
+        or len(expected) != 64
+        or expected != found
+        or not same_frozen_observation(admitted.driver_observation, selected.driver_observation)
+    ):
+        return Err(
+            f"{selected.driver}: selected driver differs from the admitted seed in {directory.0}. "
+            + f"Expected {admitted.driver} (SHA-256 {expected}), found {selected.driver} (SHA-256 {found}). "
+            + f"Expected observation {admitted.driver_observation}, found {selected.driver_observation}.",
+        )
+    return driver_profiles(admitted, documents)
 
 pub def driver_profiles(toolchain: InstalledCompiler, documents: list[Document]) -> Result[DriverProfiles, str]:
     """Read the one driver-addressed declaration, refusing misplaced or malformed claims."""
@@ -67,15 +91,16 @@ def verify_document(toolchain: InstalledCompiler, document: Document) -> Result[
     fields = document.value.keys()
     provider_count = schema == WITH_PROVIDER_COUNT
     library_local = schema == WITH_LIBRARY_LOCAL or provider_count
+    mut checker_profile = ""
     if profile != PLAN_SELECTION_PROFILE or (schema != PLAN_ONLY and not library_local):
         return Err(f"{detail}: unsupported declaration")
     if library_local:
         rows = required_text(document.value, "library_local_profile").map_err((error) => f"{detail}: {error}")?
-        checker = required_text(document.value, "checker_profile").map_err((error) => f"{detail}: {error}")?
+        checker_profile = required_text(document.value, "checker_profile").map_err((error) => f"{detail}: {error}")?
         expected_fields = match provider_count:
             true => 6
             false => 5
-        if len(fields) != expected_fields or rows != LIBRARY_LOCAL_PROFILE or checker != CHECKER_PROFILE:
+        if len(fields) != expected_fields or rows != LIBRARY_LOCAL_PROFILE or not checker_profile_name(checker_profile):
             return Err(f"{detail}: unsupported declaration")
         if provider_count:
             count = required_text(document.value, "provider_body_count_profile").map_err((error) => f"{detail}: {error}")?
@@ -92,7 +117,23 @@ def verify_document(toolchain: InstalledCompiler, document: Document) -> Result[
         return Err(f"{detail}: driver SHA-256 differs from the admitted fact")
     if document.stamp == "" or toolchain.driver_observation != document.stamp:
         return Err(f"{detail}: driver observation differs from admission")
-    return Ok(DriverProfiles(plan_selection=true, library_local=library_local, provider_body_count=provider_count))
+    return Ok(DriverProfiles(
+        plan_selection=true,
+        library_local=library_local,
+        provider_body_count=provider_count,
+        checker_profile=checker_profile,
+    ))
+
+def checker_profile_name(profile: str) -> bool:
+    """A sealed page records the checker's version at admission, including a seed's earlier version."""
+    current: str = CHECKER_PROFILE
+    parts = profile.split("/")
+    if len(parts) != 2 or parts[0] != current.split("/")[0] or parts[1] == "":
+        return false
+    for character in parts[1]:
+        if character not in "0123456789":
+            return false
+    return true
 
 pub def driver_document(driver: str, proof: DriverCapabilityProof) -> Document:
     """Store only the profiles the responding driver proved, beside its admitted observation."""
@@ -101,52 +142,92 @@ pub def driver_document(driver: str, proof: DriverCapabilityProof) -> Document:
         "driver_sha256": JsonValue.string(proof.fact.digest),
         "plan_selection_profile": JsonValue.string(PLAN_SELECTION_PROFILE),
     }
-    if proof.library_local:
+    if proof.checker_profile != "":
         fields["schema"] = JsonValue.string(WITH_LIBRARY_LOCAL)
         fields["library_local_profile"] = JsonValue.string(LIBRARY_LOCAL_PROFILE)
-        fields["checker_profile"] = JsonValue.string(CHECKER_PROFILE)
+        fields["checker_profile"] = JsonValue.string(proof.checker_profile)
     if proof.provider_body_count:
         fields["schema"] = JsonValue.string(WITH_PROVIDER_COUNT)
         fields["provider_body_count_profile"] = JsonValue.string(provider_body_count_profile())
     return Document(path=driver, stamp=proof.fact.stamp(), value=JsonValue.object(fields))
 
-pub def probe_driver_capability(driver: str, sysroot: str) -> Result[Option[DriverCapabilityProof], str]:
-    """Prove the selected driver's identity and accept only an exact supported profile reply."""
+pub def probe_driver_capability(
+    driver: str, sysroot: str, seed: Option[DriverProfiles] = None,
+) -> Result[Option[DriverCapabilityProof], str]:
+    """Prove the driver against the current contract or its exact previously admitted seed contract."""
     path = Path(driver)
     before = verified_fact(path)?
     rustc = Path(sysroot).joinpath("bin/rustc")
     rustc_stamp = observe(rustc)?.stamp
     host = host_triple(rustc.0)?
-    proof = authenticated_profiles(driver, sysroot, host, before)?
+    checker = match seed:
+        Some(profiles) if profiles.library_local => profiles.checker_profile
+        _ => CHECKER_PROFILE
+    proof = authenticated_profiles(driver, sysroot, host, before, checker)?
+    if let Some(expected) = seed:
+        returned = match proof:
+            Some(found) => DriverProfiles(
+                plan_selection=true, library_local=found.checker_profile != "",
+                provider_body_count=found.provider_body_count, checker_profile=found.checker_profile,
+            )
+            None => DriverProfiles()
+        if profile_schema(returned) != profile_schema(expected):
+            return Err(
+                f"{driver}: driver capability changed for Rust sysroot {sysroot}. "
+                + f"Expected seed protocol `{profile_schema(expected)}` with checker `{expected.checker_profile}`, "
+                + f"returned `{profile_schema(returned)}` with checker `{returned.checker_profile}`",
+            )
     after = verified_fact(path)?
     if before.digest != after.digest or before.observation != after.observation or rustc_stamp != observe(rustc)?.stamp:
         return Err(f"{driver}: driver or Rust compiler changed during identity verification")
     return Ok(proof)
 
+def profile_schema(profiles: DriverProfiles) -> str:
+    """Name an admitted protocol in a capability refusal."""
+    if profiles.provider_body_count:
+        return WITH_PROVIDER_COUNT
+    if profiles.library_local:
+        return WITH_LIBRARY_LOCAL
+    if profiles.plan_selection:
+        return PLAN_ONLY
+    return "plain identity"
+
 def authenticated_profiles(
-    driver: str, sysroot: str, host: str, fact: FactAdmission,
+    driver: str, sysroot: str, host: str, fact: FactAdmission, checker: str,
 ) -> Result[Option[DriverCapabilityProof], str]:
     """Accept the current capability or follow an exact unsupported reply to a prior contract."""
-    library_fields = f"{host}\n{PLAN_SELECTION_PROFILE}\n{LIBRARY_LOCAL_PROFILE}\n{CHECKER_PROFILE}\n"
+    library_fields = f"{host}\n{PLAN_SELECTION_PROFILE}\n{LIBRARY_LOCAL_PROFILE}\n{checker}\n"
     counted = identity_output(driver, ["--identity", sysroot, "--capabilities", WITH_PROVIDER_COUNT])?
     expected_counted = f"{WITH_PROVIDER_COUNT}\n{library_fields}{provider_body_count_profile()}\n".encode("utf-8")
     if exact_reply(counted, expected_counted):
-        return Ok(Some(DriverCapabilityProof(fact=fact, library_local=true, provider_body_count=true)))
+        return Ok(Some(DriverCapabilityProof(fact=fact, checker_profile=checker, provider_body_count=true)))
     if not legacy_usage(counted):
-        return Err(f"{driver}: invalid driver capability returned for Rust sysroot {sysroot}: {decoded(counted.stderr)}")
+        return Err(invalid_library_reply(driver, sysroot, counted, checker))
     reply = identity_output(driver, ["--identity", sysroot, "--capabilities", WITH_LIBRARY_LOCAL])?
     expected = f"{WITH_LIBRARY_LOCAL}\n{library_fields}".encode("utf-8")
     if exact_reply(reply, expected):
-        return Ok(Some(DriverCapabilityProof(fact=fact, library_local=true)))
+        return Ok(Some(DriverCapabilityProof(fact=fact, checker_profile=checker)))
     if legacy_usage(reply):
         return prove_prior_profiles(driver, sysroot, host, fact)
-    return Err(f"{driver}: invalid driver capability returned for Rust sysroot {sysroot}: {decoded(reply.stderr)}")
+    return Err(invalid_library_reply(driver, sysroot, reply, checker))
+
+def invalid_library_reply(driver: str, sysroot: str, reply: Output, checker: str) -> str:
+    """Report what was required and what the identity process actually returned."""
+    lines = decoded(reply.stdout).split("\n")
+    returned = match len(lines) > 4 and lines[4] != "":
+        true => lines[4]
+        false => "(missing)"
+    return (
+        f"{driver}: invalid driver capability returned for Rust sysroot {sysroot}. "
+        + f"Expected checker profile `{checker}`, returned `{returned}`. "
+        + f"Reply {lines}, stderr: {decoded(reply.stderr).strip()}"
+    )
 
 def prove_prior_profiles(driver: str, sysroot: str, host: str, fact: FactAdmission) -> Result[Option[DriverCapabilityProof], str]:
     """Recognize old drivers solely through their exact historical replies after an unsupported request."""
     reply = identity_output(driver, ["--identity", sysroot, "--capabilities", PLAN_ONLY])?
     if exact_reply(reply, f"{PLAN_ONLY}\n{host}\n{PLAN_SELECTION_PROFILE}\n".encode("utf-8")):
-        return Ok(Some(DriverCapabilityProof(fact=fact, library_local=false)))
+        return Ok(Some(DriverCapabilityProof(fact=fact)))
     if not legacy_usage(reply):
         return Err(f"{driver}: invalid driver capability returned for Rust sysroot {sysroot}: {decoded(reply.stderr)}")
     plain = identity_output(driver, ["--identity", sysroot])?

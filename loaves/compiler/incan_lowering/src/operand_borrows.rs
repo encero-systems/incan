@@ -66,6 +66,11 @@ pub fn borrow_str_operand(builder: &mut Builder, value: &SourceOperand, span: &S
         _ => {}
     }
     let reference = borrow_text_operand(builder, value, span)?;
+    Ok(string_reference_slice(builder, reference, span))
+}
+
+/// Narrow a checked shared String to its native string slice without copying its text.
+pub fn string_reference_slice(builder: &mut Builder, reference: Operand, span: &SourceSpan) -> Operand {
     let output = temporary(builder, PlanType::StrRef, span);
     external_call(
         builder,
@@ -76,7 +81,7 @@ pub fn borrow_str_operand(builder: &mut Builder, value: &SourceOperand, span: &S
         output.clone(),
         span,
     );
-    Ok(read_place(output, false, span))
+    read_place(output, false, span)
 }
 
 /// Borrow owned text or reuse a checked shared String reference without transferring its owner or adding a reference
@@ -95,12 +100,10 @@ pub fn borrow_text_operand(builder: &mut Builder, value: &SourceOperand, span: &
     };
     if let Some(global) = read.place.global() {
         let owner = read_static(builder, &read.place, global, read.fact, span)?;
-        let OperandKind::Move(place) = owner.kind else {
+        let (OperandKind::Move(place) | OperandKind::Copy(place)) = owner.kind else {
             return Err("unsupported Body IR non-string static text operand".into());
         };
-        let reference = temporary(builder, PlanType::StringRef, span);
-        builder.emit(plan_assign(reference.clone(), RvalueKind::Borrow(place), span));
-        return Ok(read_place(reference, false, span));
+        return borrow_text_storage(builder, place, span);
     }
     if is_element_place(builder, &read.place)? {
         return borrow_element_text(builder, value, read.fact, span);
@@ -111,6 +114,11 @@ pub fn borrow_text_operand(builder: &mut Builder, value: &SourceOperand, span: &
         OwnershipFact::Unknown => return Err("unsupported Body IR unknown String ownership".into()),
         _ => {}
     }
+    borrow_text_storage(builder, place, span)
+}
+
+/// Lend a local or a static snapshot as text using the same conversion for its checked carrier.
+fn borrow_text_storage(builder: &mut Builder, place: Place, span: &SourceSpan) -> Result<Operand, String> {
     match place_type(&builder.locals, &place) {
         PlanType::StringRef => Ok(read_place(place, false, span)),
         PlanType::StrRef => {
@@ -176,7 +184,7 @@ fn borrow_string(builder: &mut Builder, owner: incan_mir_plan_native::Place, spa
     read_place(reference, false, span)
 }
 
-/// Bind the retained string-helper identity to shared operands and transfer its owned text or list result.
+/// Bind the retained string-helper identity and reuse a loop's scalar count when it already indexes this receiver.
 pub fn lower_text_helper(
     builder: &mut Builder,
     name: &str,
@@ -198,7 +206,16 @@ pub fn lower_text_helper(
             None => return Err("unsupported Body IR spread string helper argument".into()),
         }
     }
-    let text = emit_text_helper(builder, name, result.clone(), parameters, operands, span);
+    let mut helper = name;
+    if name == "length_text"
+        && let Some(receiver) = arguments.first().and_then(ArgumentElement::as_one)
+        && let Some(positions) = crate::text_positions::borrow_source(builder, receiver, span)
+    {
+        parameters.push(crate::text_positions::reference_type());
+        operands.push(positions);
+        helper = "length_text_cached";
+    }
+    let text = emit_text_helper(builder, helper, result.clone(), parameters, operands, span);
     // Literal arguments belong to this call, including when its source branch is skipped elsewhere.
     drop_borrowed_text_temporaries(builder, &incoming, text.local, span);
     match destination {
@@ -518,7 +535,10 @@ pub fn lower_display_str(
 
 /// Select the display rendering for one borrowed receiver.
 fn display_receiver(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan) -> Result<Place, String> {
-    if let SourceOperand::Place(read) = value {
+    if let SourceOperand::Place(read) = value
+        && read.place.global().is_none()
+        && !is_element_place(builder, &read.place)?
+    {
         let place = scalar_place(builder, &read.place, span)?;
         let ty = place_type(&builder.locals, &place);
         if numeric_carrier(&ty) || ty == PlanType::Bool {

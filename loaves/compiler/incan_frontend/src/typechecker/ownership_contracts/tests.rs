@@ -62,7 +62,7 @@ fn checked(source: &str) -> Result<TypeChecker, Box<dyn std::error::Error>> {
     let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut checker = TypeChecker::new();
-    if let Err(errors) = checker.check_program(&program) {
+    if let Err(errors) = checker.check_test_program(&program) {
         checker.errors = errors;
     }
     Ok(checker)

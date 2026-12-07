@@ -1,8 +1,9 @@
 //! Trait, newtype, class-layout and model-field facts recorded for lowering.
 
 use super::{
-    ClassInfo, CompileError, Declaration, HashMap, HashSet, NewtypeInfo, Program, ResolvedType, Span, SymbolKind,
-    SymbolOrigin, TypeChecker, TypeInfo, Visibility, trait_capabilities, type_info,
+    CanonicalSymbolId, ClassInfo, CompileError, Declaration, HashMap, HashSet, ImportPath, NewtypeInfo, Program,
+    ResolvedType, SemanticSourceTargetKind, Span, SymbolKind, SymbolOrigin, TypeChecker, TypeInfo, Visibility,
+    trait_capabilities, type_info,
 };
 
 impl TypeChecker {
@@ -108,8 +109,14 @@ impl TypeChecker {
         self.type_info.derivations.trait_rust_derive_paths = self.dependency_trait_rust_derive_paths.clone();
         let mut method_rebindings = Vec::new();
         let mut newtype_construction = Vec::new();
+        let mut reached_newtypes = Vec::new();
+        let dependency_interface = self
+            .symbols
+            .dependency_interface_symbols()
+            .map(|(id, _, _)| id)
+            .collect::<HashSet<_>>();
         let mut adopted_traits = Vec::new();
-        for sym in self.symbols.all_symbols() {
+        for (id, sym) in self.symbols.all_symbols().iter().enumerate() {
             match &sym.kind {
                 SymbolKind::Trait(info) => {
                     self.type_info
@@ -138,7 +145,15 @@ impl TypeChecker {
                     aliases.extend(info.method_aliases.clone());
                     method_rebindings.push((sym.name.clone(), aliases));
                     if !info.is_rusttype {
-                        newtype_construction.push((sym.name.clone(), info.clone()));
+                        // A newtype without a proven identity has no key; its constructions stay refused.
+                        if let Some(identity) = self.symbols.identity_of(id) {
+                            let staged = (sym.name.clone(), identity.clone(), info.clone());
+                            if dependency_interface.contains(&id) {
+                                reached_newtypes.push(staged);
+                            } else {
+                                newtype_construction.push(staged);
+                            }
+                        }
                     } else {
                         let alias = ResolvedType::Generic(
                             sym.name.clone(),
@@ -185,25 +200,75 @@ impl TypeChecker {
                     .insert(type_name, aliases);
             }
         }
+        // The module's own bindings come first, then the newtypes its module bindings reach, each under the name its
+        // declaring module gives it: a newtype both imported by name and reached through its module path keeps the
+        // facts its lexical name selects.
+        newtype_construction.extend(self.module_path_newtypes());
+        newtype_construction.extend(reached_newtypes);
         self.record_newtype_construction_metadata(newtype_construction);
     }
 
-    /// Consume the staged newtype snapshots after trait methods and rebindings establish their construction contracts.
-    pub(super) fn record_newtype_construction_metadata(&mut self, newtypes: Vec<(String, NewtypeInfo)>) {
-        let string_conversion = trait_capabilities::string_try_from();
-        for (name, info) in newtypes {
-            let concrete_type = if info.type_params.is_empty() {
-                ResolvedType::Named(name.clone())
-            } else {
-                ResolvedType::Generic(
-                    name.clone(),
-                    info.type_params.iter().cloned().map(ResolvedType::TypeVar).collect(),
-                )
+    /// The newtypes this module reaches through a module binding (`import labels`, then `labels.Label("a")`), which
+    /// have no symbol of their own here (#3852).
+    ///
+    /// Each module binding resolves to its source module as a qualified construction does, and each newtype that
+    /// module declares is staged under the identity the same resolution proves for `labels.Label`. Declaration facts
+    /// are recorded before any body's checked facts are joined, so the set comes from the module bindings and not from
+    /// the constructions themselves; a member without a proven identity is not staged.
+    fn module_path_newtypes(&self) -> Vec<(String, CanonicalSymbolId, NewtypeInfo)> {
+        let mut reached = Vec::new();
+        for (_, symbol) in self.symbols.active_module_symbols() {
+            let SymbolKind::Module(module) = &symbol.kind else {
+                continue;
             };
+            if module.is_python || module.path.first().is_some_and(|segment| segment == "rust") {
+                continue;
+            }
+            let written = ImportPath::simple(module.path.clone());
+            let import = ImportPath::simple(
+                self.resolved_source_module_path(&written)
+                    .unwrap_or_else(|| module.path.clone()),
+            );
+            let Some(members) = self.dependency_module_entry_for_path(&import, &self.dependency_member_symbols) else {
+                continue;
+            };
+            for (name, kind) in members.iter() {
+                let SymbolKind::Type(TypeInfo::Newtype(info)) = kind else {
+                    continue;
+                };
+                if info.is_rusttype {
+                    continue;
+                }
+                if let Some(identity) = self.dependency_member_identity(&import, name)
+                    && identity.kind == SemanticSourceTargetKind::Newtype
+                {
+                    reached.push((name.clone(), identity, info.clone()));
+                }
+            }
+        }
+        reached
+    }
+
+    /// Consume the staged newtype snapshots after trait methods and rebindings establish their construction contracts.
+    ///
+    /// Each newtype is staged under the name its symbol carries and the canonical identity of its declaration; the
+    /// facts are keyed by that identity, once per declaration, so every spelling of a construction reads the same
+    /// facts (#3852).
+    pub(super) fn record_newtype_construction_metadata(
+        &mut self,
+        newtypes: Vec<(String, CanonicalSymbolId, NewtypeInfo)>,
+    ) {
+        let string_conversion = trait_capabilities::string_try_from();
+        let scope = self.checked_nominal_type_identities();
+        for (name, identity, info) in newtypes {
+            if self.type_info.declarations.newtype_construction.contains_key(&identity) {
+                continue;
+            }
+            let concrete_type = Self::newtype_declaration_type(&scope, &name, &identity, &info);
             let supports_string_conversion = self
                 .temporary_trait_capability_supports_type(string_conversion, &concrete_type)
                 .unwrap_or(false);
-            let checked_constructor = self.validated_newtype_ctor_name(&name, &info);
+            let checked_constructor = self.validated_newtype_ctor(&identity, &info);
             let checked_constructor_binding = checked_constructor
                 .as_deref()
                 .and_then(|constructor| info.methods.get(constructor))
@@ -222,7 +287,7 @@ impl TypeChecker {
                     .insert(name.clone());
             }
             self.type_info.declarations.newtype_construction.insert(
-                name,
+                identity,
                 crate::typechecker::type_info::NewtypeConstructionInfo {
                     automatic_derives,
                     type_params: info.type_params,
@@ -235,6 +300,30 @@ impl TypeChecker {
                     supports_string_conversion,
                 },
             );
+        }
+    }
+
+    /// The declaration's type as this module's checker spells it: the name it is staged under where that name binds
+    /// the declaration here, and the declaration's carrier where it does not (a newtype reached only through its
+    /// module path). A checked hook's binding returns this type, so lowering meets the construction's own type.
+    fn newtype_declaration_type(
+        scope: &std::collections::BTreeMap<String, CanonicalSymbolId>,
+        name: &str,
+        identity: &CanonicalSymbolId,
+        info: &NewtypeInfo,
+    ) -> ResolvedType {
+        let spelling = if scope.get(name) == Some(identity) {
+            name.to_owned()
+        } else {
+            incan_semantics_core::body_ir::nominal_carrier_key(identity).unwrap_or_else(|| name.to_owned())
+        };
+        if info.type_params.is_empty() {
+            ResolvedType::Named(spelling)
+        } else {
+            ResolvedType::Generic(
+                spelling,
+                info.type_params.iter().cloned().map(ResolvedType::TypeVar).collect(),
+            )
         }
     }
 

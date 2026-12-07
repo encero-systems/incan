@@ -289,7 +289,7 @@ impl TypeChecker {
         };
         adoptions
             .iter()
-            .any(|adoption| self.type_bound_implies_bound_info(adoption, &required, &substitutions))
+            .any(|adoption| self.type_bound_implies_bound_info(adoption, &required, &substitutions, &HashMap::new()))
     }
 
     /// Return compiler-provided `TryFrom[str]` conformance for a concrete Incan newtype.
@@ -367,9 +367,9 @@ impl TypeChecker {
                 matches!(
                     kind,
                     CollectionTypeId::List
-                        | CollectionTypeId::FrozenList
                         | CollectionTypeId::Tuple
                         | CollectionTypeId::Option
+                        | CollectionTypeId::Result
                 ) && all_args_satisfy()
             }
             Some(TraitId::Hash) => {

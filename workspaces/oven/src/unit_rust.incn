@@ -2,6 +2,12 @@
 
 from rust::incan_loaf_names import artifact_stem, native_crate_name
 from std.fs import Path
+from rust::std::rc import Rc
+from rust::std::mem import drop
+from view_lock import project_view_paths, read_view_locks
+from view_directory import replace_view_directory
+from files import make_directory
+from pub::incan_platform.error_text import io_result
 from std.json import JsonValue
 from std.toml import TomlValue
 from std.tempfile import TemporaryDirectory
@@ -10,7 +16,6 @@ from bakery import (
     bakery,
     claim,
     find,
-    forget_view,
     view_directory,
     lookup,
     reached,
@@ -20,6 +25,7 @@ from bakery import (
     unit_identity,
     unit_name,
 )
+from bakery_records import Fact
 from bakery_roots import register_root
 from features import FeatureRequest
 from json_fields import array, strings
@@ -27,7 +33,7 @@ from loaf_local_graph import LocalDemand, LocalFacet, local_facets, root_purpose
 from rust_activation import DependencyDomain
 from rust_units import build_dependencies, closure_search
 from rust_build import BuiltUnit, RustBuild, facet_bindings, incan_artifacts
-from rust_registry import read_registry_units, registry_selection, selected_registry
+from rust_registry import bind_installed_standard_registry, read_registry_units, registry_selection, selected_registry
 from rust_manifest import rust_facet
 from registry_units import RegistryUnits
 from rust_target import target_configuration
@@ -36,7 +42,6 @@ from target_link import dual_macro_builds, shipped_host_units, with_shipped_exte
 from sysroot_access import declared_libraries, runtime_sysroot
 from toolchain import NativeCrate, Toolchain, load_toolchain, rust_compiler
 from standalone_rust import bind_published, standalone_crates
-from registry_metadata import bound_entries
 from unit import UnitDescription, UnitLoaf, describe
 from observation import trace
 from intake import ManifestReader
@@ -55,8 +60,9 @@ from scratch import scratch_directory
 from unit_freshness import Key, artifact_files, unit_key
 from unit_publication import record_payload
 from compiler_facts import admit_fact
+from compiler_refusals import ordinary_compilation, replay_checked_warnings, retain_checked_warnings, warning_identity
 from frozen_inputs import observation as frozen_observation
-from vocabulary import prepare_vocabulary, published_workers, stage_vocabulary
+from vocabulary import prepare_vocabulary, published_workers, selected_vocabulary_entry, stage_vocabulary
 from compile_time_trust import MissingTrust, combine as combine_trust, decide, decide_registry
 
 
@@ -161,9 +167,18 @@ pub def compile_library_unit(
     compiler: str = "",
 ) -> Result[i32, str]:
     """Prepare private callable products for ordinary libraries, then publish through the complete native key."""
-    ready = with_callable_products(library, toolchain)
-    completed = compile_retained_library(ready, toolchain, output, compiler, None)?
+    completed = obtain_library_unit(library, toolchain, output, compiler)?
     return Ok(completed.code)
+
+
+pub def obtain_library_unit(
+    library: UnitDescription,
+    toolchain: Toolchain,
+    output: Path,
+    compiler: str = "",
+) -> Result[PreparedUnitCompletion, str]:
+    """Build the library view and return the exact output selected for its immediate consumer."""
+    return compile_retained_library(with_callable_products(library, toolchain), toolchain, output, compiler, None)
 
 
 def compile_retained_library(
@@ -192,22 +207,35 @@ def compile_retained_library(
         return compile_unbaked(library, toolchain, output, key, provider_counts)
     store = bakery()?
     identity = unit_identity(key)
-    register_root(store, library.project_root, f"library\t{library.package}", [identity])?
+    mut retained = [identity]
+    mut warnings = ""
+    if ordinary_compilation():
+        warnings = warning_identity(key)?
+        retained.append(warnings)
+    register_root(store, library.project_root, f"library\t{library.package}", retained)?
+    completed = select_library(store, identity, library, toolchain, output, key, provider_counts, warnings)?
+    # Drop this request's input holds and producer claim before waiting on the output view.
+    drop(library)
+    if let Some(fact) = completed.library_fact:
+        view_directory(store, fact, directory)?
+    return Ok(completed)
+
+def select_library(
+    store: Path,
+    identity: str,
+    library: UnitDescription, toolchain: Toolchain, output: Path, key: Key, provider_counts: Option[bool],
+    warnings: str,
+) -> Result[PreparedUnitCompletion, str]:
+    """Find or seal a complete fact. The producer claim ends before the caller publishes a view."""
     label = f"unit {library.package} library"
     if let Some(fact) = find(store, identity)?:
-        if library.publication_profile() is not None:
-            _ = provider_call_shapes_member(store, fact)?
-        view_directory(store, fact, directory)?
         trace(f"{label}: reused")
-        return Ok(PreparedUnitCompletion(code=0))
-    # 2. A concurrent bake of the same identity is waited for, not repeated.
+        return retained_library(library, toolchain, store, fact, warnings)
     held = claim(store, identity)?
     if let Some(fact) = find(store, identity)?:
-        if library.publication_profile() is not None:
-            _ = provider_call_shapes_member(store, fact)?
-        view_directory(store, fact, directory)?
         trace(f"{label}: reused (built meanwhile by another command)")
-        return Ok(PreparedUnitCompletion(code=0))
+        return retained_library(library, toolchain, store, fact, warnings)
+    directory = output.parent()
     # 3. A failed compilation publishes nothing.
     staged = staging(store, identity, prior_size(store, unit_name(library)))?
     stage_vocabulary(library, staged)?
@@ -215,16 +243,23 @@ def compile_retained_library(
     capture = match library.publication_profile():
         None => None
         Some(_) => Some(scratch_directory()?)
+
     let private: Borrowed[Option[TemporaryDirectory]] = capture
     rows = match private:
         Some(directory) => Some(directory.path().joinpath("library-local" + LIBRARY_OWNER_OUTPUT_SUFFIX))
         None => None
-    compiled = compile_prepared_unit_completion(
+    warning_file = staged.joinpath(".checked-warnings")
+    warning_companion = match warnings:
+        "" => None
+        _ => Some(warning_file)
+
+    mut compiled = compile_prepared_unit_completion(
         library,
         toolchain,
         staged.joinpath(output.name()),
         Some(key),
         library_reason(store, library),
+        checked_warnings=warning_companion,
         library_checked_output=rows,
         provider_counts=provider_counts,
     )?
@@ -247,29 +282,57 @@ def compile_retained_library(
             _ = staged.remove_tree()
             return Err(reason)
         record_payload(staged.joinpath(PROVIDER_CALL_SHAPES), key.digest, key.provenance)?
+    _ = retain_checked_warnings(store, warnings, library, warning_file, false)?
     reaches = reached(store, [loaf.dir for loaf in library.loaves])?
     fact = seal(store, identity, staged, "library", unit_name(library), reaches, f"incan library {library.profile}")?
-    view_directory(store, fact, directory)?
+    compiled.library_fact = Some(fact)
     return Ok(compiled)
 
-def compile_unbaked(
-    library: UnitDescription, toolchain: Toolchain, output: Path, key: Key, provider_counts: Option[bool],
+
+def retained_library(
+    library: UnitDescription, toolchain: Toolchain, store: Path, fact: Fact, warnings: str,
 ) -> Result[PreparedUnitCompletion, str]:
-    """Compile a library whose inputs cannot be named portably in place; nothing is baked or reused."""
+    """Deliver a selected library's checked warnings and require its provider accounting members."""
+    if library.publication_profile() is not None:
+        _ = provider_call_shapes_member(store, fact)?
+    if warnings != "":
+        _ = replay_checked_warnings(store, warnings, library.project_root, toolchain.console)?
+    mut completed = PreparedUnitCompletion(code=0)
+    completed.library_fact = Some(fact)
+    return Ok(completed)
+
+
+def compile_unbaked(
+    library: UnitDescription,
+    toolchain: Toolchain,
+    output: Path,
+    key: Key,
+    provider_counts: Option[bool],
+) -> Result[PreparedUnitCompletion, str]:
+    """Compile a local-only library privately, then publish the complete artifact set."""
     directory = output.parent()
-    forget_view(directory)?
-    stage_vocabulary(library, directory)?
+    make_directory(directory.parent())?
+    scratch = io_result(TemporaryDirectory.try_new_with(".library-", "", Some(directory.parent())))?
+    staged = scratch.path()
+    stage_vocabulary(library, staged)?
     compiled = compile_prepared_unit_completion(
-        library, toolchain, output, Some(key), key.refusal, provider_counts=provider_counts,
+        library,
+        toolchain,
+        staged.joinpath(output.name()),
+        Some(key),
+        key.refusal,
+        provider_counts=provider_counts,
     )?
     if compiled.code != 0:
         return Ok(compiled)
-    borrowed = [worker.0 for worker in published_workers(library, directory)?]
-    for artifact in artifact_files(directory, library.package)?:
+    borrowed = [worker.0 for worker in published_workers(library, staged)?]
+    for artifact in artifact_files(staged, library.package)?:
         if not artifact.is_file():
             return Err(f"compiler did not publish {artifact.0}")
         if artifact.0 not in borrowed:
             record_payload(artifact, "", key.provenance, key.refusal)?
+    drop(library)
+    replace_view_directory(staged, directory)?
     return Ok(compiled)
 
 
@@ -325,24 +388,46 @@ pub def prepare_linked(
     registry: Option[RegistryUnits] = None,
 ) -> Result[UnitDescription, str]:
     """
-    Bind exact native inputs and register a producer vocabulary after shared dependency preparation is complete.
-    A supplied registry is reused only for the generation's search index, without changing the unit's selected roots.
+    Bind exact native inputs and then register this producer's vocabulary for compilation.
 
-    The description names the toolchain generation's search index and lists only the directories beyond it: its Loaves'
-    and those their native closures add. A closure published before the index existed also lists the toolchain's own
-    directories, which are left out here.
+    A supplied registry is reused for the generation's search index. It does not change the unit's selected roots.
+    """
+    unit = prepare_linked_inputs(described, toolchain, checking_interfaces, registry)?
+    ready = prepare_vocabulary(unit, toolchain)?
+    return Ok(with_callable_products(ready, toolchain))
+
+
+pub def prepare_linked_inputs(
+    described: UnitDescription,
+    toolchain: Toolchain,
+    checking_interfaces: list[str] = [],
+    registry: Option[RegistryUnits] = None,
+    metadata_only: bool = false,
+) -> Result[UnitDescription, str]:
+    """
+    Bind selected interfaces and admitted native facts to one compiler description.
+
+    The description names the toolchain search index and lists the directories beyond it. These come from the
+    selected Loaves and their native closures. An older closure can also list directories the index already covers.
+    For checked metadata, all source interfaces bind the same validated registration path before export lookup.
 
     1. Name the search index and bind the toolchain's ABI caches, crates, declared libraries and available Loaves.
     2. Link each Loaf, collecting the directories beyond the toolchain's that its closure searches.
-    3. Keep each such directory once and register a producer vocabulary.
+    3. Keep each such directory once and admit ABI facts for installations that require it.
     """
     # 1. Every unit of the toolchain generation names the same index.
     mut unit = described
+    if metadata_only:
+        unit.vocab_entry = selected_vocabulary_entry(unit)?
     unit.search_index = Some(search_index(toolchain, registry)?)
     unit.rust_abi = toolchain.rust_abi
     unit = with_toolchain_crates(unit, toolchain)
     unit = with_declared_libraries(unit, toolchain)?
     unit.loaves = [loaf for loaf in unit.loaves if standard_available(loaf)]
+    views = [loaf.dir for loaf in unit.loaves] + project_view_paths(
+        [native.path for native in unit.externs] + unit.search,
+    )
+    unit.view_reads = Some(Rc.new(read_view_locks(views)?))
     # 2. Only what lies beyond the toolchain's own directories is collected, so the list stays the size of the unit's.
     indexed = members(toolchain.search)
     toolchain_crates = [native.name for native in toolchain.externs]
@@ -368,8 +453,7 @@ pub def prepare_linked(
     if len(toolchain.compiler_facts) != len(toolchain.rust_abi) + 1:
         for cache in unit.rust_abi:
             admit_fact(Path(cache))?
-    ready = prepare_vocabulary(unit, toolchain)?
-    return Ok(with_callable_products(ready, toolchain))
+    return Ok(unit)
 
 
 def with_callable_products(unit: UnitDescription, toolchain: Toolchain) -> UnitDescription:
@@ -484,24 +568,13 @@ def resolve_dependencies(
     if not needs_local_preparation(unit, declared.kind):
         return Ok(unit)
     # 2. The edges are activated for the features the unit already has, against the toolchain's compiled registry.
-    rustc = rust_compiler(toolchain)
-    configuration = target_configuration(rustc)?
-    demand = LocalDemand(
-        project=unit.project_root,
-        domain=DependencyDomain.Target,
-        features=unit.active_features,
-        defaults=false,
-    )
-    mut facets = unit.facets
-    if len(facets) == 0:
-        facets = local_facets(demand, configuration, {}, unit.manifests)?
-    registry = registry_for_unit(unit, facets, toolchain)?
+    rustc, facets, registry = selected_dependencies(unit, toolchain)?
     local_trust = decide(facets, unit.project_root, unit.unattended, unit.manifests)?
     decision = combine_trust(local_trust, decide_registry(registry, unit.project_root, unit.unattended)?)
     unit.covered_by = decision.covered_by
     unit.trust_stop = decision.stop()
     if len(decision.missing) > 0:
-        return Ok(with_prepared_loaves(unit, decision.missing))
+        return with_prepared_loaves(unit, decision.missing)
     # 3. The local units the edges reach are compiled, each once, before the unit that links them.
     request = RustBuild(
         project=unit.project_root,
@@ -537,8 +610,29 @@ def resolve_dependencies(
     return Ok(result)
 
 
-def with_prepared_loaves(unit: UnitDescription, missing: list[MissingTrust]) -> UnitDescription:
+pub def selected_dependencies(
+    unit: UnitDescription,
+    toolchain: Toolchain,
+) -> Result[tuple[str, list[LocalFacet], RegistryUnits], str]:
+    """Read the unit's selected facets and registry inputs before acquiring compiler products."""
+    rustc = rust_compiler(toolchain)
+    configuration = target_configuration(rustc)?
+    demand = LocalDemand(
+        project=unit.project_root,
+        domain=DependencyDomain.Target,
+        features=unit.active_features,
+        defaults=false,
+    )
+    mut facets = unit.facets
+    if len(facets) == 0:
+        facets = local_facets(demand, configuration, {}, unit.manifests)?
+    registry = registry_for_unit(unit, facets, toolchain)?
+    return Ok((rustc, facets, registry))
+
+
+def with_prepared_loaves(unit: UnitDescription, missing: list[MissingTrust]) -> Result[UnitDescription, str]:
     """Mark dependencies unavailable after the trust cut while retaining their source binding descriptions."""
+    held = read_view_locks([loaf.dir for loaf in unit.loaves])?
     mut ready = unit
     mut not_prepared = [item.loaf for item in missing]
     for loaf in ready.loaves:
@@ -548,7 +642,7 @@ def with_prepared_loaves(unit: UnitDescription, missing: list[MissingTrust]) -> 
         if (not available(loaf_library(loaf)) or not available(interface)) and loaf.name not in not_prepared:
             not_prepared.append(loaf.name)
     ready.not_prepared_loaves = sorted(not_prepared)
-    return ready
+    return Ok(ready)
 
 
 def registry_for_unit(
@@ -584,7 +678,10 @@ def linked_registry(
     """
     for facet in facets:
         if len(facet.registry) > 0 or rust_facet(facet.project, false, reader)?.kind != "":
-            return read_registry_units(Path(toolchain.registry_units), project, reader)
+            mut registry = read_registry_units(Path(toolchain.registry_units), project, reader)?
+            # An engine request prepares its own unit without the invoking process's in-memory project lock.
+            bind_installed_standard_registry(registry, Path(project), facets, toolchain.native_closures)?
+            return Ok(registry)
     return Ok(RegistryUnits(units=[], search=[]))
 
 

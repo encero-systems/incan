@@ -7,6 +7,8 @@ use super::{
     is_rust_callable_capability_bound, is_rust_capability_bound, is_rust_future_capability_bound, resolve_type, stdlib,
     substitute_resolved_type,
 };
+use crate::typechecker::hash_key_inference::inferred_operator;
+use crate::{numeric_adapters::numeric_op_from_ast, typechecker::numeric_type_id_for_compat};
 
 impl TypeChecker {
     /// Render a type-parameter bound with call-site substitutions applied.
@@ -15,16 +17,17 @@ impl TypeChecker {
         bound: &TypeBoundInfo,
         bindings: &HashMap<String, ResolvedType>,
     ) -> String {
+        let name = self.diagnostic_nominal_name(&bound.name);
         if bound.type_args.is_empty() {
-            return bound.name.clone();
+            return name.to_owned();
         }
         let args = bound
             .type_args
             .iter()
-            .map(|arg| substitute_resolved_type(arg, bindings).to_string())
+            .map(|arg| self.diagnostic_type(&substitute_resolved_type(arg, bindings)))
             .collect::<Vec<_>>()
             .join(", ");
-        format!("{}[{}]", bound.name, args)
+        format!("{name}[{args}]")
     }
 
     /// Classify what a `with` bound names, for the bound relation and the remedy a violation offers (#1373, #1033).
@@ -75,10 +78,32 @@ impl TypeChecker {
         }
     }
 
-    /// Return whether a type satisfies one explicit bound, including generic trait arguments.
+    /// Check a boundary that requires declaration authority for body-supplied capabilities.
+    pub(in crate::typechecker) fn type_argument_satisfies_declared_bound_info(
+        &self,
+        ty: &ResolvedType,
+        bound: &TypeBoundInfo,
+        bindings: &HashMap<String, ResolvedType>,
+    ) -> bool {
+        if let Some(placeholder) = self.active_type_param_name(ty)
+            && (self.callable_body_bound_trait(bound).is_some()
+                || !bound.type_args.is_empty()
+                    && bound
+                        .module_path
+                        .as_deref()
+                        .and_then(|p| p.first())
+                        .is_some_and(|root| root == stdlib::STDLIB_ROOT))
+        {
+            return self.active_type_param_declares_bound_info(placeholder, bound, bindings);
+        }
+        self.type_satisfies_explicit_bound_info(ty, bound, bindings)
+    }
+
+    /// Return whether a type satisfies one checked bound, including generic trait arguments.
     ///
-    /// An `Eq` or `Hash` bound the checker inferred from a callable's body (#1758) holds unless the derive relation
-    /// knows the type lacks the derive.
+    /// An open caller parameter must carry an inferred requirement in its checking frame. A concrete argument to
+    /// a `Clone` or `Debug` operation uses the same conformance relation whether the requirement was written or
+    /// inferred. The inferred hash-key requirement keeps the derive check's treatment of unknown metadata (#1758).
     pub fn type_satisfies_explicit_bound_info(
         &self,
         ty: &ResolvedType,
@@ -91,19 +116,26 @@ impl TypeChecker {
         if let Some(satisfies) = self.ownership_view_satisfies_explicit_bound_info(ty, bound, bindings) {
             return satisfies;
         }
-        // An inferred `Eq` or `Hash` bound (#1758) holds unless the type is known to lack the derive.
+        if let Some(operator) = inferred_operator(bound) {
+            // The body signature forwards the symbolic operation. Conformance depends on the eventual carrier.
+            return self.active_type_param_name(ty).is_some() || self.supports_inferred_operator(ty, operator);
+        }
+        if let Some(placeholder_name) = self.active_type_param_name(ty)
+            && bound.inferred
+        {
+            return self.active_type_param_satisfies_bound_info(placeholder_name, bound, bindings);
+        }
         if bound.inferred
             && let Some(derive) = derives::from_str(&bound.name)
+            && matches!(derive, DeriveId::Eq | DeriveId::Hash)
         {
             return !matches!(self.derive_support(ty, derive), DeriveSupport::Missing(_));
         }
         if let Some(defer) = self.foreign_trait_bound_requires_native_check(&bound.name) {
             return defer;
         }
-        if let Some(placeholder_name) = self.active_type_param_name(ty)
-            && self.active_type_param_satisfies_bound_info(placeholder_name, bound, bindings)
-        {
-            return true;
+        if let Some(placeholder_name) = self.active_type_param_name(ty) {
+            return self.active_type_param_satisfies_bound_info(placeholder_name, bound, bindings);
         }
         if self.trait_self_satisfies_own_bound(ty, bound, bindings) {
             return true;
@@ -137,11 +169,27 @@ impl TypeChecker {
         if is_rust_capability_bound(&bound.name) {
             return true;
         }
+        if let ResolvedType::Generic(name, arguments) = ty
+            && self.lookup_semantic_trait_info(name).is_some()
+        {
+            let supplied = TypeBoundInfo {
+                name: name.clone(),
+                source_name: self.trait_bound_source_name(name),
+                type_args: arguments.clone(),
+                module_path: self.trait_bound_module_path(name),
+                implementation_type_params: Vec::new(),
+                inferred: false,
+            };
+            return self.type_bound_implies_bound_info(&supplied, bound, &HashMap::new(), bindings);
+        }
         let expected_args = bound
             .type_args
             .iter()
             .map(|arg| substitute_resolved_type(arg, bindings))
             .collect::<Vec<_>>();
+        if self.numeric_type_satisfies_operator_bound(ty, bound, &expected_args) {
+            return true;
+        }
         // RFC 088 gives builtin collections and generators the `Iterable[T]` protocol without a source-level
         // adoption entry. Reuse the assignment relation that owns those protocol conversions so a generic bound sees
         // the same iterable set as a parameter or return annotation.
@@ -149,13 +197,35 @@ impl TypeChecker {
             let expected = ResolvedType::Generic(builtin_traits::as_str(TraitId::Iterable).to_string(), expected_args);
             return self.types_compatible(ty, &expected);
         }
-        if builtin_traits::from_str(&bound.name).is_some() {
-            return self.type_satisfies_nominal_trait_bound_with_args(ty, &bound.name, &expected_args);
+        self.type_satisfies_nominal_trait_bound_with_args(ty, bound, &expected_args)
+    }
+
+    /// Apply the scalar arithmetic rules to a homogeneous standard operator bound.
+    ///
+    /// The bound carries the operator's operand and result types. This is the same concrete instantiation as the
+    /// operation on two occurrences of an open parameter, so it has no literal-specific coercion.
+    fn numeric_type_satisfies_operator_bound(
+        &self,
+        ty: &ResolvedType,
+        bound: &TypeBoundInfo,
+        expected_args: &[ResolvedType],
+    ) -> bool {
+        let [rhs, output] = expected_args else {
+            return false;
+        };
+        let Some(numeric_id) = numeric_type_id_for_compat(ty) else {
+            return false;
+        };
+        if numeric_type_id_for_compat(rhs) != Some(numeric_id) {
+            return false;
         }
-        if self.lookup_semantic_trait_info(&bound.name).is_none() {
-            return self.type_satisfies_explicit_bound(ty, &bound.name);
-        }
-        self.type_satisfies_nominal_trait_bound_with_args(ty, &bound.name, &expected_args)
+        let Some(op) = self
+            .callable_arithmetic_bound_operator(bound)
+            .and_then(|op| numeric_op_from_ast(&op))
+        else {
+            return false;
+        };
+        Self::numeric_operator_returns(ty, op, rhs, output)
     }
 
     /// Return whether an open `Self` inside a trait default satisfies that trait with the same type arguments.
@@ -273,7 +343,7 @@ impl TypeChecker {
             .any(|method| method.receiver == Some(Receiver::Mutable))
     }
 
-    /// Keep a published plain trait bound in its declaring module rather than resolving its bare name in the
+    /// Keep a published trait bound in its declaring module rather than resolving its bare name in the
     /// consumer. Registry-owned builtin and Rust capability bounds retain their existing semantic relations.
     /// An admitted visible alias keeps its spelling when it names the same declaration; its public projection may
     /// be usable even when the declaration's canonical source module is private.
@@ -319,10 +389,13 @@ impl TypeChecker {
             .iter()
             .map(|arg| substitute_resolved_type(arg, bindings))
             .collect::<Vec<_>>();
-        let params_match = params
-            .iter()
-            .zip(&expected[..arity])
-            .all(|(actual, expected)| self.types_compatible(&actual.ty, expected));
+        let params_match = params.iter().zip(&expected[..arity]).all(|(actual, expected)| {
+            if self.function_input_mode(&actual.ty).is_some() || self.function_input_mode(expected).is_some() {
+                self.callable_param_types_compatible(&actual.ty, expected)
+            } else {
+                self.types_compatible(&actual.ty, expected)
+            }
+        });
         Some(params_match && self.types_compatible(return_type, &expected[arity]))
     }
 
@@ -417,10 +490,19 @@ impl TypeChecker {
         bound: &TypeBoundInfo,
     ) -> Option<callables::CallableTraitId> {
         let (module_path, trait_name) = self.type_bound_identity(bound)?;
-        if callables::module_path_matches(&module_path) {
-            return callables::from_str(&trait_name);
+        self.callable_trait_for_identity(&module_path, &trait_name)
+    }
+
+    /// Authenticate a callable trait from the module and declaration selected by method or bound resolution.
+    pub(in crate::typechecker) fn callable_trait_for_identity(
+        &self,
+        module_path: &[String],
+        trait_name: &str,
+    ) -> Option<callables::CallableTraitId> {
+        if callables::module_path_matches(module_path) {
+            return callables::from_str(trait_name);
         }
-        let selected = self.package_trait_declaration(&module_path, &trait_name)?;
+        let selected = self.package_trait_declaration(module_path, trait_name)?;
         let callable = callables::from_str(&selected.declaration_name)?;
         let standard_path = callables::MODULE_PATH
             .iter()
@@ -562,7 +644,17 @@ impl TypeChecker {
                     path.push(trait_name.to_string());
                     path
                 }
-                None => return derives::from_str(bound).filter(|_| names_builtin_trait(bound)),
+                None => {
+                    if let Some(id @ (TraitId::PartialEq | TraitId::PartialOrd)) = builtin_traits::from_str(bound) {
+                        let builtin = self
+                            .symbols
+                            .lookup(bound)
+                            .and_then(|symbol| self.symbols.identity_of(symbol))
+                            .is_some_and(|identity| identity.origin == incan_semantics_core::SymbolOrigin::Builtin);
+                        return builtin.then(|| derives::from_str(builtin_traits::as_str(id))).flatten();
+                    }
+                    return derives::from_str(bound).filter(|_| names_builtin_trait(bound));
+                }
             },
         };
         let (trait_name, module_path) = path.split_last()?;

@@ -7,7 +7,7 @@ from closure_realization import CompiledRustFacet, realize_compiled_units
 from compile_time_trust import decide
 from files import make_directory
 from registry_metadata import published_crate_identity
-from registry_units import RegistryUnits
+from registry_units import RegistryUnits, ReusedRegistryUnit, sole_library
 from rust_activation import DependencyDomain, TargetConfiguration
 from rust_bakery import rust_store
 from rust_build import BuiltUnit, RustBuild, artifact_context, ordered, prepared_build, rust_output
@@ -65,7 +65,16 @@ pub def compile_native_units(
     mut results: Dict[str, CompiledRustFacet] = {}
     for facet in facets:
         selected = by_facet[facet.key()]
-        result = compile_facet(selected, output, request, built, context.configuration, prepare_archives)?
+        reused: Option[ReusedRegistryUnit] = selected.unit.reused
+        result = match reused:
+            Some(reused) => CompiledRustFacet(
+                library=BuiltUnit(
+                    crate_name=selected.declared.crate_name, artifact=sole_library(reused.unit)?,
+                    directory=reused.unit.directory, search=reused.search, reused=true,
+                ),
+                kind=selected.declared.kind, qualified_name=reused.unit.name, externs=[],
+            )
+            None => compile_facet(selected, output, request, built, context.configuration, prepare_archives)?
         built[facet.key()] = result.library
         results[facet.key()] = result
     if let Some(boundary) = context.borrowed:

@@ -23,14 +23,15 @@ use internal_models_bindings::{
 use sha2::{Digest, Sha256};
 
 pub const CHECKER_SCHEMA: &str = "incan.checker-fields/11";
-pub const CHECKER_PROFILE: &str = "incan.checker-free-functions/21";
+pub const CHECKER_PROFILE: &str = "incan.checker-free-functions/23";
 pub(crate) const MAX_FIELDS: usize = 4096;
 const CHECKER_SELECTOR: &[u8] = b"checkr\x00";
 const GRAPH_BODY_SELECTOR: &[u8] = b"grbody\x00";
 const GRAPH_CHECKING_SELECTOR: &[u8] = b"grchec\x00";
 const PRIOR_GRAPH_NAMESPACE_SELECTOR: &[u8] = b"grnam2\x00";
 const CALLS_GRAPH_NAMESPACE_SELECTOR: &[u8] = b"grnam3\x00";
-const GRAPH_NAMESPACE_SELECTOR: &[u8] = b"grnam4\x00";
+const PROOF_GRAPH_NAMESPACE_SELECTOR: &[u8] = b"grnam4\x00";
+const GRAPH_NAMESPACE_SELECTOR: &[u8] = b"grnam5\x00";
 const MAX_PROOF_BYTES: usize = 65_536;
 
 const FAMILIES: [&str; 31] = [
@@ -261,7 +262,7 @@ fn graph_checking_description() -> Description {
     )
 }
 
-/// Read older graph rows without granting current executable-call admission. The reference default version is 4.
+/// Describe a checked namespace and the fields known to the selected wire version.
 fn graph_namespace_description(version: i64) -> Description {
     let mut fields = vec![ModelField::new(b"bodyir", "body_ir", "binary")];
     if version >= 3 {
@@ -288,9 +289,18 @@ fn graph_namespace_description(version: i64) -> Description {
             "incan.checker-graph-namespace/3",
             &fields,
         ),
-        _ => {
+        4 => {
             fields.push(ModelField::new(b"zproof", "identity_proof", "binary"));
-            model_description(GRAPH_NAMESPACE_SELECTOR, "incan.checker-graph-namespace/4", &fields)
+            model_description(
+                PROOF_GRAPH_NAMESPACE_SELECTOR,
+                "incan.checker-graph-namespace/4",
+                &fields,
+            )
+        }
+        _ => {
+            fields.push(ModelField::new(b"warn__", "warnings", "binary"));
+            fields.push(ModelField::new(b"zproof", "identity_proof", "binary"));
+            model_description(GRAPH_NAMESPACE_SELECTOR, "incan.checker-graph-namespace/5", &fields)
         }
     }
 }
@@ -601,6 +611,14 @@ pub fn validate_package_roots(roots: &[String]) -> Result<(), CodecFault> {
 
 /// Encode one checked namespace as one Crumb row while its compiler-owned payloads stay opaque.
 pub fn encode_graph_namespace_value(value: &GraphNamespaceValue) -> Result<Vec<u8>, CodecFault> {
+    encode_graph_namespace_with_warnings(value, &[])
+}
+
+/// Frame the checked namespace together with its ordered diagnostics, opaque to the graph codec.
+pub fn encode_graph_namespace_with_warnings(
+    value: &GraphNamespaceValue,
+    warnings: &[u8],
+) -> Result<Vec<u8>, CodecFault> {
     if !value.call_reads_known
         || value.module.is_empty()
         || value.interface.is_empty()
@@ -638,8 +656,14 @@ pub fn encode_graph_namespace_value(value: &GraphNamespaceValue) -> Result<Vec<u
         return Err(Limit);
     }
     if !value.identity_proof.is_empty() {
-        (version, key) = (4, GRAPH_NAMESPACE_SELECTOR);
+        (version, key) = (4, PROOF_GRAPH_NAMESPACE_SELECTOR);
+        if !warnings.is_empty() {
+            (version, key) = (5, GRAPH_NAMESPACE_SELECTOR);
+            fields.push(required_value(b"warn__", Value::Binary(warnings.to_vec())));
+        }
         fields.push(required_value(b"zproof", Value::Binary(value.identity_proof.clone())));
+    } else if !warnings.is_empty() {
+        return Err(Malformed);
     }
     let record = RowRecord {
         key: key.to_vec(),
@@ -679,6 +703,7 @@ pub fn decode_owned_namespace_view(encoded: &[u8]) -> Result<GraphNamespaceView,
 pub fn decode_graph_namespace_view(view: &MappedView) -> Result<GraphNamespaceView, CodecFault> {
     let mut budget = operation_budget(MAX_CHECKER_ROW_BYTES * 4).map_err(|_| Malformed)?;
     let descriptions = vec![
+        graph_namespace_description(5),
         graph_namespace_description(4),
         graph_namespace_description(3),
         graph_namespace_description(2),
@@ -688,17 +713,27 @@ pub fn decode_graph_namespace_view(view: &MappedView) -> Result<GraphNamespaceVi
         return Err(Malformed);
     }
     let key = row_key(&rows, 0);
-    let has_proof = key == GRAPH_NAMESPACE_SELECTOR;
+    let has_warnings = key == GRAPH_NAMESPACE_SELECTOR;
+    let has_proof = has_warnings || key == PROOF_GRAPH_NAMESPACE_SELECTOR;
     let current = has_proof || key == CALLS_GRAPH_NAMESPACE_SELECTOR;
     if !current && key != PRIOR_GRAPH_NAMESPACE_SELECTOR {
         return Err(Malformed);
     }
-    let width = 5 + i64::from(current) + i64::from(has_proof);
+    let width = 5 + i64::from(current) + i64::from(has_proof) + i64::from(has_warnings);
     if row_field_count(&rows, 0) != width {
         return Err(Malformed);
     }
     let binary = |budget: &mut _, identity: &[u8]| binary_field_at(&rows, 0, &identity.to_vec(), budget);
     let field = |budget: &mut _, identity: &[u8]| read_field_at(&rows, 0, &identity.to_vec(), budget);
+    let warnings = if has_warnings {
+        let warnings = binary(&mut budget, b"warn__").map_err(|_| Malformed)?;
+        if view_len(&warnings) == 0 {
+            return Err(Malformed);
+        }
+        Some(warnings)
+    } else {
+        None
+    };
     let mut proof = Vec::new();
     if has_proof {
         let proof_view = binary(&mut budget, b"zproof").map_err(|_| Malformed)?;
@@ -740,6 +775,7 @@ pub fn decode_graph_namespace_view(view: &MappedView) -> Result<GraphNamespaceVi
         package_roots: roots,
         call_reads,
         call_reads_known: current,
+        warnings,
     })
 }
 
