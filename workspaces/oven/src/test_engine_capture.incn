@@ -1,6 +1,8 @@
 """Request capture contracts: frozen inputs are never touched, and an editable one is read only when it changed."""
 
-from rust::std::fs import hard_link, remove_file
+from rust::std::env::consts import OS
+from rust::std::fs import File, FileTimes, hard_link, remove_file
+from rust::std::time import Duration, SystemTime
 from std.fs import Path
 from std.json import JsonValue
 from files import json_text, make_directory, parse_json, read, read_bytes, remove, write
@@ -186,15 +188,30 @@ pub def test_an_unchanged_rerun_makes_zero_reads_and_zero_hashes() -> Result[Non
     # Projection's excluded target directory is captured before publication, so the first rerun writes nothing.
     submit.view = "project-after-projection"
     prepared = prepare_submit(store, submit)?
-    make_directory(app.joinpath("src/target/incan"))?
-    wait_past_tick(app.joinpath("src"))?
+    assert prepared.reach is None
+    source_tree = app.joinpath("src")
+    make_directory(source_tree.joinpath("target/incan"))?
+    # Give the APFS fixture a tick the publication clock has yet to reach. Linux uses its own filesystem tick.
+    if OS == "macos":
+        hold_projection_tick(source_tree)?
     projected = after_projection(prepared)?
+    assert projected.reach is None
     match projected.transaction:
         Some(transaction) => _ = store_result(commit(transaction))?
         None => return Err("first capture did not prepare its records")
     first_rerun = prepare_submit(store, submit)?
+    assert first_rerun.counters.in_reach.listings == 0, "an unchanged capture relisted the projected source directory"
+    assert first_rerun.counters.in_reach.reads == 0 and first_rerun.counters.in_reach.hashes == 0
     assert first_rerun.encodings == 0 and first_rerun.commits == 0
     assert first_rerun.identity_encodings == 0
+    return Ok(None)
+
+
+def hold_projection_tick(directory: Path) -> Result[None, str]:
+    """Place the changed listing just inside the bounded publication wait without sleeping in the test."""
+    file = File.open(directory.0).map_err((error) => str(error))?
+    tick = SystemTime.now().checked_add(Duration.from_millis(12)).ok_or("cannot place the projection tick")?
+    file.set_times(FileTimes.new().set_modified(tick)).map_err((error) => str(error))?
     return Ok(None)
 
 
