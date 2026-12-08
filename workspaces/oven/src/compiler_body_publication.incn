@@ -708,17 +708,24 @@ def stage_compiled_body_sources(
     stage_source_record(prepared, source, generation)?
     source.bind_compiler(generation.key)
     if unit.graph_rust_slots != "":
+        selecting_rust = begin_work()
         source.rust_records = true
         selection = SelectedRustRecords(cache=unit.graph_rust_cache, slots=unit.graph_rust_slots)
         rust_values = selected_rust_values(origin, selection)?
         for slot in rust_values.keys():
             source.add(slot, rust_values[slot])
+        record_work(Operation.EngineGraphStaging, "compiled-rust-slot-values", selecting_rust)
+    projecting = begin_work()
     mut lookup_modules: set[str] = set()
     for groups in methods.groups.values():
         for group in groups:
             lookup_modules.add(project_dependency_module(unit, group.module)?)
     projections = projection_cache(unit, origin, outputs, lookup_modules, captured_sources)?
+    record_work(Operation.EngineGraphStaging, "compiled-source-projection-cache", projecting)
+    staging_projections = begin_work()
     rechecked = stage_compiled_projection_sources(prepared, source, projections, outputs, origin, unit)?
+    record_work(Operation.EngineGraphStaging, "compiled-projection-records", staging_projections)
+    staging_declarations = begin_work()
     editable_packages = [dependency[0] for dependency in dependency_source_roots(unit)]
     stage_compiled_dependency_sources(
         prepared, source, projections, outputs.values, outputs.fallbacks, editable_packages, origin, unit,
@@ -735,6 +742,7 @@ def stage_compiled_body_sources(
         if let Some(identity) = fallback.identity:
             eligibility = eligibility_key(origin, identity, fallback.name)
             stage_put(prepared, encode_record_key(eligibility)?, encode_eligibility(eligibility, Some(fallback.reason))?)
+    record_work(Operation.EngineGraphStaging, "compiled-dependency-declarations", staging_declarations)
     return Ok(
         StagedCompiledBodySources(
             transaction=prepared,
