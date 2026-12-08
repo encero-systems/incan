@@ -123,10 +123,7 @@ impl SelectedPlanning {
             module = self.reference.key.identity.as_str(), bytes = self.reference.length,
         )
         .entered();
-        let view = self
-            .access
-            .read(&self.reference)
-            .map_err(|error| format!("{error:?}"))?;
+        let view = self.access.read_planning(&self.reference)?;
         tracing::trace!(
             target: "incan::invocation", module = self.reference.key.identity.as_str(),
             value_bytes = view.0.len(), "namespace planning value",

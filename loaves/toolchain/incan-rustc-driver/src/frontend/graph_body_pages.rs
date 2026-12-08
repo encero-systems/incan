@@ -239,7 +239,7 @@ impl incan_frontend::checker_records::GraphBodyRecordSource for GraphBodyRecordP
         &self,
         header: std::sync::Arc<incan_frontend::checker_records::GraphNamespaceHeader>,
         value: String,
-        body_ir: Vec<u8>,
+        body_ir: internal_models_native::MappedView,
         executable_scopes: Vec<incan_frontend::checker_records::ExecutableScopeWitness>,
         preparation: Option<internal_models_native::namespace_layout_records::NamespacePlanningProjection>,
     ) {

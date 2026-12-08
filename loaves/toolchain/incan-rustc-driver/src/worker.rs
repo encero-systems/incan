@@ -166,11 +166,8 @@ fn release_idle() {
 /// What this worker keeps between requests, store by store: the values kept and the bytes they were read from.
 fn resident_stores() -> Vec<(&'static str, usize, u64)> {
     let (pages, page_bytes) = crate::frontend::decoded_pages::inventory();
-    let (namespaces, namespace_bytes) = crate::frontend::namespace_pages::resident_inventory();
-    let mut stores = vec![
-        ("checked pages", pages, page_bytes),
-        ("namespace bodies", namespaces, namespace_bytes),
-    ];
+    let mut stores = vec![("checked pages", pages, page_bytes)];
+    stores.extend(crate::frontend::namespace_pages::resident_inventory());
     stores.extend(incan_frontend::loaf_index::retained_inventory());
     stores.extend(incan_lowering::resident_products::resident_inventory());
     stores
