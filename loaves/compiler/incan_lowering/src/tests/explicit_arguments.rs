@@ -1,13 +1,20 @@
 //! Explicit call inputs retain actual storage and never select the ordinary repair-copy route.
 
 use incan_mir_plan_native::{
-    FieldProjection, ListLeaf, Local, Place, PlanType, Projection, RvalueKind, SourceSpan, place, source_span,
+    CalleeKind, FieldProjection, ListLeaf, Local, Place, PlanType, Projection, RvalueKind, SourceSpan, StatementKind,
+    TerminatorKind, place, source_span,
 };
 use incan_semantics_core::IncanInputAccess;
-use incan_semantics_core::body_ir::OwnershipFact;
+use incan_semantics_core::body_ir::{
+    BodyIrModule, Constant, LocalId, Operand, OwnershipFact, Place as SourcePlace, PlaceElem, Rvalue,
+};
+use std::sync::Arc;
 
+use crate::assignments::lower_assignment;
 use crate::explicit_arguments::{argument_access, explicit_input_operation};
 use crate::frame::read_place;
+use crate::program_context::synthetic_program_context;
+use crate::string_input::{SyntheticFrame, synthetic_builder};
 
 fn span() -> SourceSpan {
     source_span("explicit_arguments.incn", 1, 1)
@@ -15,6 +22,61 @@ fn span() -> SourceSpan {
 
 fn local(ty: PlanType) -> Local {
     Local { ty, span: span() }
+}
+
+/// An indexed dictionary loan uses one mutable lookup and a subsequent assignment writes through its saved reference.
+#[test]
+fn dictionary_alias_write_targets_the_saved_reference() -> Result<(), String> {
+    let span = span();
+    let module = BodyIrModule::declarations_only("dictionary_alias".into());
+    let mut builder = synthetic_builder(
+        synthetic_program_context(&module, Arc::default()),
+        SyntheticFrame {
+            locals: vec![
+                local(PlanType::Unit),
+                local(PlanType::Dict(ListLeaf::Str, ListLeaf::Int)),
+                local(PlanType::ScalarMutRef(vec![PlanType::Int])),
+            ],
+            parameter_count: 0,
+            file: "explicit_arguments.incn".into(),
+            module_identity: "dictionary_alias".into(),
+            unions: Vec::new(),
+            intrinsics: Vec::new(),
+            name: "write_value".into(),
+            owned: Vec::new(),
+        },
+    );
+    let _ = builder.new_block(&span);
+    let mut entry = SourcePlace::from_local(LocalId(0));
+    entry
+        .projection
+        .push(PlaceElem::Index(Box::new(Operand::Constant(Constant::Str(
+            "chosen".into(),
+        )))));
+    let mut alias = SourcePlace::from_local(LocalId(1));
+    let loan = Rvalue::Use(Operand::place(entry, OwnershipFact::MutBorrow, false));
+    lower_assignment(&module, &mut builder, &alias, &loan, &span)?;
+    alias.projection.push(PlaceElem::Deref);
+    let replacement = Rvalue::Use(Operand::Constant(Constant::Int(7)));
+    lower_assignment(&module, &mut builder, &alias, &replacement, &span)?;
+
+    let lookups = builder.blocks.iter().filter(|block| {
+        matches!(&block.terminator.kind, TerminatorKind::Call(callee, ..)
+            if matches!(&callee.kind, CalleeKind::Instantiated(path, ..)
+                if path == "incan_native_runtime::borrow_mut_dict"))
+    });
+    assert_eq!(lookups.count(), 1);
+    assert!(
+        builder
+            .blocks
+            .iter()
+            .flat_map(|block| &block.statements)
+            .any(|statement| {
+                matches!(&statement.kind, StatementKind::Assign(target, _)
+            if target.local == 2 && target.projection == Projection::Deref(PlanType::Int))
+            })
+    );
+    Ok(())
 }
 
 /// Scalar, collection and text loans name the caller's storage, including a writable existing loan.
