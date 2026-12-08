@@ -306,8 +306,8 @@ pub def oven_jobs(jobs: int) -> int:
     return 2 * verification_workers(jobs)
 
 
-pub def oven_test_arguments(oven: Path, checkout: Path, run: Path, jobs: int) -> list[str]:
-    """The installed Oven step's command: the whole stable inventory at `oven_jobs`, naming every failing test."""
+pub def oven_test_arguments(oven: Path, checkout: Path, run: Path, jobs: int, timeout_seconds: int) -> list[str]:
+    """Run the stable inventory at `oven_jobs` with the release's timeout applied independently to each invocation."""
     return [
         "run",
         checkout.joinpath("scripts/oven_tests.incn").0,
@@ -316,6 +316,8 @@ pub def oven_test_arguments(oven: Path, checkout: Path, run: Path, jobs: int) ->
         run.0,
         "--jobs",
         str(oven_jobs(jobs)),
+        "--timeout",
+        str(timeout_seconds),
         # A release names every failing test in one run, so no later failure hides behind the first.
         "--keep-going",
     ]
@@ -609,7 +611,9 @@ def run_oven_tests(installation: Installation, span: Option[ReleaseSpan]) -> Res
         installation,
         "oven-tests",
         installation.oven.0,
-        oven_test_arguments(installation.oven, installation.root, installation.run, installation.jobs),
+        oven_test_arguments(
+            installation.oven, installation.root, installation.run, installation.jobs, installation.timeout_seconds,
+        ),
         installation.root,
         installation.run.joinpath("oven-tests-command.log"),
     )

@@ -1,7 +1,8 @@
 """
 Run installed CI's Oven test step through an installed Oven, with isolated projects tested concurrently.
 
-Run `incan run scripts/oven_tests.incn -- OVEN EVIDENCE [--jobs N] [--memory GIB] [--keep-going]` from a checkout.
+From a checkout, run `incan run scripts/oven_tests.incn -- OVEN EVIDENCE`.
+Optional arguments are `--jobs N`, `--memory GIB`, `--timeout SECONDS`, and `--keep-going`.
 OVEN is the installed command; EVIDENCE is the run's evidence directory. Without `--keep-going` the first failure stops
 the step; with it every planned invocation runs, so one run names every failure. The step runs, one source per
 invocation so a source can be excluded on its own:
@@ -11,6 +12,8 @@ invocation so a source can be excluded on its own:
 
 Each invocation writes its own log under `EVIDENCE/oven-tests/`. `oven-tests.log` joins them in the order above, so
 it does not depend on scheduling. The passing ids must equal `workspaces/contracts/oven-tests.txt`.
+Each invocation has its own `--timeout` in seconds from when it starts. Installed verification supplies its command
+timeout and continues across timed-out invocations, retaining their names and logs.
 
 At most N invocations run at once: `--jobs N`, else the core count. Each invocation also reserves memory, and one starts
 only while the reservations fit the memory they share: `--memory GIB`, else physical memory less a headroom. Oven
@@ -36,8 +39,8 @@ alone reuses the compiled unit and only its tests wait.
 
 from rust::std::cell import RefCell
 from rust::std::env import args, temp_dir
-from rust::std::fs import File
-from rust::std::io import copy as copy_stream
+from rust::std::fs import File, OpenOptions
+from rust::std::io import Write, copy as copy_stream
 from rust::std::os::unix::process import CommandExt
 from rust::std::process import Child, Command, Stdio, exit
 from rust::std::rc import Rc
@@ -48,6 +51,7 @@ from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
+from pub::incan_platform.children import spawn_unmasked
 from pub::incan_platform.resident_processes import remove_resident_scratch
 from shared_residents import shared_places, spared_members
 from check_support import compile_pattern, io_result, make_directory, read, repository_root, write, write_stderr
@@ -82,7 +86,9 @@ const OPENING_INVOCATIONS: int = 4
 const MEMINFO_LABEL_WORD: int = 0
 const MEMINFO_VALUE_WORD: int = 1
 const MEMINFO_UNIT_WORD: int = 2
-const USAGE: str = "usage: oven_tests.incn OVEN EVIDENCE [--jobs N] [--memory GIB] [--keep-going]"
+const USAGE: str = "usage: oven_tests.incn OVEN EVIDENCE [--jobs N] [--memory GIB] [--timeout SECONDS] [--keep-going]"
+const DEFAULT_TIMEOUT_SECONDS: int = 3600
+const TIMEOUT_LOG_PREFIX: str = "Oven invocation timed out: "
 # The step reports failures under the installed-verification program's name.
 const REPORTER: str = "verify-installation"
 
@@ -95,6 +101,7 @@ pub model Options:
     pub jobs: int
     # Bytes the reservations may take together; zero when physical memory is unknown, which bounds nothing.
     pub memory: int
+    pub timeout_seconds: int
     # Whether a failure leaves the remaining invocations running, so one run reports every failure.
     pub keep_going: bool = false
 
@@ -111,8 +118,9 @@ pub model Invocation:
     pub log: Path
     # Explicit additions to this invocation's inherited environment.
     pub environment: Dict[str, str] = {}
-    # Zero leaves the containing step's deadline in charge.
-    pub timeout_seconds: int = 0
+    # Each invocation's deadline starts at spawn, independent of other invocations or the inventory.
+    pub timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS
+    pub name: str = ""
     # Runs by itself after the others, because it requires an installation that has stopped changing.
     pub alone: bool = false
     # Worker projects this invocation may run in: it starts in the first one no other invocation is running in, and its
@@ -155,6 +163,8 @@ model Running:
     position: int
     reservation: int
     timeout_seconds: int
+    name: str
+    log: Path
     started: Instant
     child: Rc[RefCell[Child]]
     # Every descendant observed while the root was alive, retained for fail-fast cleanup after the root exits.
@@ -239,12 +249,13 @@ def main() -> None:
 
 pub def parse_options(arguments: list[str], configured: str, cores: int, physical: int) -> Result[Options, str]:
     """
-    OVEN and EVIDENCE, then optional `--jobs N`, `--memory GIB` and `--keep-going`. Without the first two, `configured`
-    or `cores` selects the count, and `physical` bytes less the headroom the shared memory.
+    OVEN and EVIDENCE, then optional jobs, memory, timeout and whether to continue after failures. The host chooses
+    the default jobs and memory. Each invocation gets one hour by default.
     """
     mut operands: list[str] = []
     mut jobs = default_jobs(configured, cores)
     mut memory = shared_memory(physical)
+    mut timeout = DEFAULT_TIMEOUT_SECONDS
     mut keep_going = false
     mut pending = ""
     for argument in arguments:
@@ -253,10 +264,12 @@ pub def parse_options(arguments: list[str], configured: str, cores: int, physica
                 return Err(f"`{pending}` needs a positive number")
             if pending == "--jobs":
                 jobs = int(argument)
-            else:
+            elif pending == "--memory":
                 memory = int(argument) * GIB
+            else:
+                timeout = int(argument)
             pending = ""
-        elif argument == "--jobs" or argument == "--memory":
+        elif argument in ["--jobs", "--memory", "--timeout"]:
             pending = argument
         elif argument == "--keep-going":
             keep_going = true
@@ -269,7 +282,9 @@ pub def parse_options(arguments: list[str], configured: str, cores: int, physica
     if len(operands) != 2:
         return Err("OVEN and EVIDENCE are required")
     evidence = io_result(Path(operands[1]).absolute())?
-    return Ok(Options(oven=operands[0], evidence=evidence, jobs=jobs, memory=memory, keep_going=keep_going))
+    return Ok(Options(
+        oven=operands[0], evidence=evidence, jobs=jobs, memory=memory, timeout_seconds=timeout, keep_going=keep_going,
+    ))
 
 
 pub def default_jobs(configured: str, cores: int) -> int:
@@ -306,7 +321,7 @@ def run(options: Options) -> Result[str, str]:
     bakery = release_builder_bakery()
     temporary = step_scratch()?
     scratch = temporary.path()
-    planned = invocations(root, options.evidence, logs, options.jobs, bakery, scratch.0)?
+    planned = invocations(root, options.evidence, logs, options.jobs, bakery, scratch.0, options.timeout_seconds)?
     # Once invocations can start residents, only the checked retirement path may delete the tree.
     _ = io_result(temporary.persist())?
     finished = planned_outcome(options.oven, planned, options.jobs, options.memory, options.keep_going)
@@ -347,6 +362,7 @@ pub def invocations(
     jobs: int,
     builder_bakery: str = "",
     scratch: str = "",
+    timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
 ) -> Result[list[Invocation], str]:
     """
     Plan fixed-order invocations; each Oven source may run in any of one private worker project per job.
@@ -377,6 +393,7 @@ pub def invocations(
         unit = ["test", f"src/{source.name()}"]
         alone = source.name() in NEEDS_SETTLED_INSTALLATION
         mut planned_source = invocation(unit, "", PROJECT_RESERVATION_BYTES, logs, len(planned), source, alone, workers)
+        planned_source.timeout_seconds = timeout_seconds
         planned_source.environment = shared
         planned_source.observe_timing = alone or source.name() == "test_bakery.incn"
         planned_source.shared = residents
@@ -387,6 +404,7 @@ pub def invocations(
         loaf = source.parent().parent()
         arguments = ["test", source.0, "--profile", "release"]
         mut planned_loaf = invocation(arguments, loaf.0, reservation_of(source, compiler), logs, len(planned), source)
+        planned_loaf.timeout_seconds = timeout_seconds
         planned_loaf.environment = shared
         planned_loaf.shared = residents
         planned_loaf.loaf = loaf.0
@@ -511,6 +529,7 @@ pub def compile_ahead(planned: list[Invocation]) -> list[Invocation]:
                 log=log,
                 environment=item.environment,
                 timeout_seconds=item.timeout_seconds,
+                name=f"{item.name} (compile-only)",
                 workers=item.workers,
                 observe_timing=item.observe_timing,
                 shared=item.shared,
@@ -590,6 +609,7 @@ def invocation(
         directory=directory,
         reservation=reservation,
         log=log,
+        name=source.name(),
         alone=alone,
         workers=workers,
     )
@@ -770,6 +790,8 @@ def poll_active_once(active: list[Running], ignored_prefix: int, trace: Option[R
             Ok(None) =>
                 if item.timeout_seconds > 0 and item.started.elapsed().as_secs() >= item.timeout_seconds:
                     errors += settle_invocation(item, trace, true, "timeout", None)
+                    if let Err(message) = record_timeout(item):
+                        errors.append(message)
                     failed.append(item.position)
                     stopped = len(errors) > 0 or item.position >= ignored_prefix
                     completed = true
@@ -785,6 +807,8 @@ def poll_active_once(active: list[Running], ignored_prefix: int, trace: Option[R
                             position=item.position,
                             reservation=item.reservation,
                             timeout_seconds=item.timeout_seconds,
+                            name=item.name,
+                            log=item.log,
                             started=item.started,
                             child=item.child,
                             members=custody.members,
@@ -847,6 +871,8 @@ def start_waiting(
                         position=index,
                         reservation=reservations[index],
                         timeout_seconds=planned[index].timeout_seconds,
+                        name=planned[index].name,
+                        log=planned[index].log,
                         started=started_at,
                         child=Rc.new(RefCell.new(child)),
                         members=[],
@@ -916,6 +942,19 @@ def settle_invocation(
     if let Some(message) = stop_owned_child(item.child.clone(), custody, item.position, spared):
         errors.append(message)
     return errors
+
+
+def record_timeout(item: Borrowed[Running]) -> Result[None, str]:
+    """Keep the deadline, source and log path in the invocation log and its caller's diagnostic."""
+    mut name = item.name.clone()
+    if name == "":
+        name = item.log.stem()
+    message = f"{TIMEOUT_LOG_PREFIX}{name} after {item.timeout_seconds}s; log: {item.log.0}"
+    write_stderr(message + "\n")
+    mut options = OpenOptions.new()
+    options.append(true)
+    mut log = options.open(item.log.0).map_err((error) => f"cannot open timeout log {item.log.0}: {error}")?
+    return log.write_all(("\n" + message + "\n").encode()).map_err((error) => f"cannot write timeout log: {error}")
 
 
 def stop_owned_children(active: list[Running], trace: Option[ReleaseTrace]) -> list[str]:
@@ -988,7 +1027,7 @@ def start(oven: str, planned: Invocation, worker: str, observe_timing: bool) -> 
     command.stdin(Stdio.null()).process_group(0)
     command.stdout(log)
     command.stderr(errors)
-    return command.spawn().map_err((error) => f"cannot start `{oven}`: {error}")
+    return spawn_unmasked(command).map_err((error) => f"cannot start `{oven}`: {error}")
 
 
 pub def join_logs(planned: list[Invocation], log: Path) -> Result[str, str]:
@@ -1010,7 +1049,7 @@ pub def summarize(log: str, expected: str) -> Result[Summary, str]:
     for line in log.split("\n"):
         if passing.is_match(line):
             passed_ids.append(line.split(" ")[0])
-        if failing.is_match(line):
+        if failing.is_match(line) or line.startswith(TIMEOUT_LOG_PREFIX):
             failed += 1
     ordered = sorted(passed_ids)
     expected_ids = sorted(file_lines(expected))
