@@ -106,7 +106,7 @@ impl<'a> CheckedInputBody<'a> {
                 .graph
                 .closures
                 .values()
-                .any(|closure| &closure.local == destination)
+                .any(|closure| closure.local.as_ref() == Some(destination))
         {
             return Ok(None);
         }

@@ -955,5 +955,5 @@ pub(super) fn closure_argument(graph: &flow::Graph, argument: &flow::InvocationA
         && graph
             .closures
             .values()
-            .any(|closure| matches!(&place.root, flow::Root::Binding(local) if *local == closure.local))
+            .any(|closure| matches!(&place.root, flow::Root::Binding(local) if closure.local.as_ref() == Some(local)))
 }

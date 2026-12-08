@@ -309,15 +309,20 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             .find(|identity| identity.declaration_name == name)?;
         let alias = self.input_alias(identity)?;
         let referent = self.checked_type(proof.local_value_type(identity)?);
+        // A declared `Borrowed[T]` or `BorrowedMut[T]` local is its reference slot (RFC 164), so the closure reads it
+        // as that reference, as the enclosing body does.
+        let declared_reference = self.alias_is_reference_slot(alias);
         let (ty, fact) = if proof.closure_capture_access(hir_span(span), identity) == Some(IncanInputAccess::Exclusive)
         {
             (IncanType::RefMut(Box::new(referent)), bir::OwnershipFact::MutBorrow)
+        } else if declared_reference {
+            (IncanType::Ref(Box::new(referent)), bir::OwnershipFact::Borrow)
         } else if referent.abi_v0_facts().ownership.is_trivially_copy() {
             (referent, bir::OwnershipFact::Copy)
         } else {
             (referent, bir::OwnershipFact::Borrow)
         };
-        Some((identity.clone(), alias.place.clone(), ty, fact))
+        Some((identity.clone(), self.alias_referent_place(alias), ty, fact))
     }
 
     /// Retain the checked closure parameter surface after its invocation-frame locals have been declared.

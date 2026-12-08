@@ -584,6 +584,13 @@ pub fn lifted_frame(
         .filter(|(local, _)| *local > offset)
         .map(|(local, scope)| (local - offset + count, *scope))
         .collect();
+    // A slot the body holds as a reference, a declared borrow's capture say, reads as that reference here too.
+    let reference_values = builder
+        .reference_values
+        .iter()
+        .filter(|local| **local > offset)
+        .map(|local| local - offset + count)
+        .collect();
     let mut lifted = Builder {
         program: builder.program.clone(),
         locals,
@@ -642,7 +649,7 @@ pub fn lifted_frame(
         initializing_decorator: builder.initializing_decorator.clone(),
         cached_decorator: builder.cached_decorator,
         callable_name_dynamic_profile: builder.callable_name_dynamic_profile,
-        reference_values: Vec::new(),
+        reference_values,
         returned_view: IncanInputAccess::Inferred,
         carries_view: false,
         invocation_storage: Vec::new(),
