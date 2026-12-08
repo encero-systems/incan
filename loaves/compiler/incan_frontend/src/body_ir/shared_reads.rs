@@ -17,7 +17,7 @@ mod cursor_reads;
 mod derived_reads;
 mod ended_loans;
 mod loop_reads;
-mod match_reads;
+pub(super) mod match_reads;
 mod place_reads;
 mod published_reads;
 mod string_parameter_reads;
@@ -1181,7 +1181,7 @@ fn walk_neighbors(statements: &[bir::Statement], visit: &mut impl FnMut(&bir::St
 }
 
 /// Rewrite the same lexical statement surface without allowing a nested callable to share frame-local identities.
-fn walk_mut(statements: &mut [bir::Statement], visit: &mut impl FnMut(&mut bir::Statement)) {
+pub(super) fn walk_mut(statements: &mut [bir::Statement], visit: &mut impl FnMut(&mut bir::Statement)) {
     walk_statements_mut(statements, false, visit);
 }
 

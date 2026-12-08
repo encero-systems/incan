@@ -32,6 +32,8 @@ struct Liveness<'a> {
     patterns: &'a HashSet<bir::LocalId>,
     /// Explicit derived Clone calls that may become moves when their owners are dead.
     unobservable_clones: &'a HashSet<super::HirSourceSpan>,
+    /// List payloads an owned cursor can take its final selection from without observing their contents again.
+    cursor_payloads: &'a HashSet<bir::LocalId>,
     /// Evaluated indexed aliases retain their physical roots while their reference locals are in use.
     indexed_alias_sources: &'a HashMap<bir::LocalId, bir::Place>,
     /// Checked call inputs that may supply an independent value if a later phase settles an owning slot.
@@ -50,7 +52,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// An owner is a non-Copy value this frame holds by value in a source binding, an owned parameter or a temporary:
     /// never a receiver, caller-owned parameter storage, a capture or an unresolved reference. Its scope-exit drop
     /// stays, and rustc elaborates it to the paths that still own the value (DD-0018).
-    pub(in crate::body_ir) fn transfer_at_last_reads(&self, statements: &mut [bir::Statement]) {
+    pub(in crate::body_ir) fn transfer_at_last_reads(&mut self, statements: &mut [bir::Statement]) {
+        let cursor_payloads = self.settle_derived_cursors(statements);
         let owners = self
             .locals
             .iter()
@@ -72,6 +75,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             fields: &self.field_transfer_candidates,
             patterns: &self.pattern_transfer_candidates,
             unobservable_clones: &self.unobservable_clone_calls,
+            cursor_payloads: &cursor_payloads,
             indexed_alias_sources: &self.indexed_alias_sources,
             facts: self.type_info,
             loops: Vec::new(),
@@ -209,6 +213,7 @@ impl Liveness<'_> {
             fields: self.fields,
             patterns: self.patterns,
             unobservable_clones: self.unobservable_clones,
+            cursor_payloads: self.cursor_payloads,
             indexed_alias_sources: self.indexed_alias_sources,
             facts: self.facts,
             loops: Vec::new(),
@@ -406,7 +411,9 @@ impl Liveness<'_> {
             && !live.contains(&local)
             && !lent.contains(&local)
             && self.apply
-            && (self.transfers_owner(local, &read.place) || self.transfers_field(local, &read.place))
+            && (self.transfers_owner(local, &read.place)
+                || self.transfers_field(local, &read.place)
+                || self.transfers_cursor_child(local, &read.place))
         {
             read.fact = bir::OwnershipFact::Move;
             read.last_use = true;
@@ -456,6 +463,13 @@ impl Liveness<'_> {
     /// Whether this whole read names an owner that can transfer.
     fn transfers_owner(&self, local: bir::LocalId, place: &bir::Place) -> bool {
         place.projection.is_empty() && self.owners.contains(&local)
+    }
+
+    /// An unobservable cursor payload can lose its final selected child when no following access observes the list.
+    fn transfers_cursor_child(&self, local: bir::LocalId, place: &bir::Place) -> bool {
+        self.cursor_payloads.contains(&local)
+            && self.owners.contains(&local)
+            && matches!(place.projection.as_slice(), [bir::PlaceElem::Index(_)])
     }
 
     /// Whether this copy candidate reads one field that can leave its owner.

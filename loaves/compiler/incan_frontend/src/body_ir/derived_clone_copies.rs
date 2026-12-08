@@ -6,8 +6,8 @@ use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin};
 use std::collections::HashSet;
 
 impl BodyBuilder<'_, '_> {
-    /// Retain the checked call site when a whole enum owner may be moved at its last use. Foreign fields and
-    /// authored method bodies supply no proof, even when they happen to have a method named `clone`.
+    /// Retain the checked call site when an enum clone can become a last-use move or a cursor loan. Foreign
+    /// layouts and authored clone implementations supply no proof, even when the method is named `clone`.
     pub(super) fn retain_unobservable_clone(
         &mut self,
         target: &bir::MethodTarget,
@@ -21,9 +21,18 @@ impl BodyBuilder<'_, '_> {
         let Some(local) = read.place.local_id().and_then(|id| self.locals.get(id.index())) else {
             return;
         };
-        if !read.place.projection.is_empty()
+        let whole_owner = read.place.projection.is_empty() && &local.ty == result;
+        let stable_view = !matches!(local.origin, bir::LocalOrigin::Temporary)
+            && if read.place.projection.is_empty() {
+                matches!(&local.ty, IncanType::Ref(inner) if inner.as_ref() == result)
+            } else {
+                read.place
+                    .projection
+                    .iter()
+                    .all(|step| matches!(step, bir::PlaceElem::Field { .. }))
+            };
+        if !(whole_owner || stable_view)
             || read.fact != bir::OwnershipFact::Borrow
-            || &local.ty != result
             || !matches!(result, IncanType::Named(_))
             || !target.canonical.as_ref().is_some_and(derived_clone_slot)
         {
