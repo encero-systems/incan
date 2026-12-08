@@ -225,10 +225,7 @@ impl TypeChecker {
                 continue;
             }
             let ty = ResolvedType::Generic(candidate.list_name, vec![element]);
-            self.type_info
-                .expressions
-                .body_ir_expr_types
-                .insert(candidate.initializer, ty.clone());
+            self.retain_body_ir_list_carrier(candidate.initializer, ty.clone());
             self.type_info
                 .expressions
                 .body_ir_binding_types
