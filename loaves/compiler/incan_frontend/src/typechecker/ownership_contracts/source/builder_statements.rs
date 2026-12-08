@@ -316,15 +316,17 @@ impl Builder<'_> {
         Ok((self.evaluate_place(source, incoming)?, place))
     }
 
-    /// Classify how a fresh unannotated local's initializer is used: a match assignment, or a local initialized from
-    /// a checked source place. Any other initializer has no value-use plan.
+    /// Classify a fresh local's checked source place or executable match extraction. Prospective matches use the
+    /// ordinary pattern and stored-value projection, which tracks copies and transfers from checked payload types.
     fn classify_local_initializer(
         &mut self,
         assignment: &AssignmentStmt,
         root: &CanonicalSymbolId,
         source: Option<&Path>,
     ) -> Result<Option<super::value_uses::ValueUsePlan>, Unavailable> {
-        if let Expr::Match(_, arms) = &assignment.value.node {
+        if !self.prospective
+            && let Expr::Match(_, arms) = &assignment.value.node
+        {
             self.classify_value_use(
                 &assignment.value,
                 super::value_uses::ValueUseContext::MatchAssignment(arms),
@@ -376,11 +378,13 @@ impl Builder<'_> {
                 .type_info
                 .expr_type(assignment.value.span)
                 .is_some_and(|ty| ty.iterator_item_type().is_some());
-        if lazy_result && let Some(result) = self.retained_result(&assignment.value, incoming.clone(), false)? {
+        if (lazy_result || matches!(assignment.value.node, Expr::Try(_)))
+            && let Some(result) = self.retained_result(&assignment.value, incoming.clone(), false)?
+        {
             if result.loans.is_empty() {
                 return Ok((result.incoming, false));
             }
-            self.retain_dependent_local(assignment, root, result.loans, "lazy result")?;
+            self.retain_dependent_local(assignment, root, result.loans, "retained result")?;
             return Ok((result.incoming, true));
         }
         if let Some(result) = self.retained_carrier(&assignment.value, incoming.clone(), false)? {
@@ -496,7 +500,8 @@ impl Builder<'_> {
     }
 
     /// Record the loans a fresh local's value depends on. A local has one dependency destination; `subject` names
-    /// the initializer in the refusal of a second.
+    /// the initializer in the refusal of a second. A selected aggregate view can adopt its hidden source
+    /// temporary when its named result is lowered. Other result kinds have no such storage.
     fn retain_dependent_local(
         &mut self,
         assignment: &AssignmentStmt,
@@ -507,6 +512,11 @@ impl Builder<'_> {
         if loans
             .iter()
             .any(|id| matches!(self.graph.loans[id.0].source.root, Root::Temporary { .. }))
+            && self
+                .checker
+                .type_info
+                .selected_aggregate_view(assignment.value.span)
+                .is_none()
         {
             return Err(Unavailable {
                 span: assignment.value.span,
@@ -574,8 +584,8 @@ impl Builder<'_> {
     }
 
     /// Evaluate a stored field destination before its replacement value. Only canonical stored fields participate;
-    /// computed setters remain unavailable. A primitive compound update already contains its checked read/operator
-    /// expression; only static stored projections can reuse it without repeating an effectful destination.
+    /// computed setters remain unavailable. A builtin scalar or text compound update already contains its checked
+    /// read/operator expression. A static stored projection can reuse it without repeating an effectful destination.
     pub(super) fn field_assignment(
         &mut self,
         assignment: &FieldAssignmentStmt,
@@ -593,21 +603,28 @@ impl Builder<'_> {
             .clone();
         let mut path = self.place(&assignment.object)?;
         path.place.projection.push(Projection::Field(identity));
-        if assignment.compound_op.is_some()
-            && (path
-                .place
-                .projection
-                .iter()
-                .any(|projection| matches!(projection, Projection::Element(_)))
-                || !matches!(
-                    self.checker.type_info.expr_type(assignment.target_span),
-                    Some(ResolvedType::Int | ResolvedType::Float | ResolvedType::Numeric(_) | ResolvedType::Bool)
-                ))
-        {
-            return Err(Unavailable {
-                span: assignment.target_span,
-                reason: "compound field destination needs checked scalar single-evaluation facts".into(),
-            });
+        if let Some(operation) = assignment.compound_op {
+            let info = &self.checker.type_info;
+            let target = info.expr_type(assignment.target_span);
+            let scalar = matches!(
+                target,
+                Some(ResolvedType::Int | ResolvedType::Float | ResolvedType::Numeric(_) | ResolvedType::Bool)
+            );
+            let text = operation == crate::ast::CompoundOp::Add
+                && target == Some(&ResolvedType::Str)
+                && info.resolved_operator_call(assignment.value.span).is_none();
+            if (!scalar && !text)
+                || path
+                    .place
+                    .projection
+                    .iter()
+                    .any(|projection| matches!(projection, Projection::Element(_)))
+            {
+                return Err(Unavailable {
+                    span: assignment.target_span,
+                    reason: "compound field destination needs checked scalar single-evaluation facts".into(),
+                });
+            }
         }
         let incoming = self.evaluate_place(&assignment.object, incoming)?;
         let incoming = self.expression(&assignment.value, incoming, true)?;
@@ -958,23 +975,7 @@ impl Builder<'_> {
             Statement::CompoundAssignment(assignment) => self.compound_assignment(assignment, statement.span, incoming),
             Statement::If(branch) => self.if_statement(branch, incoming),
             Statement::While(loop_) => self.while_statement(statement.span, loop_, incoming),
-            Statement::Loop(loop_) => {
-                let header = self.event(incoming, Event::Nothing, statement.span)[0];
-                self.loops.push(LoopEdges {
-                    header,
-                    breaks: Vec::new(),
-                });
-                let body = self.block(&loop_.body, vec![header])?;
-                self.connect(&body, header);
-                Ok(self
-                    .loops
-                    .pop()
-                    .ok_or(Unavailable {
-                        span: statement.span,
-                        reason: "missing loop owner".into(),
-                    })?
-                    .breaks)
-            }
+            Statement::Loop(loop_) => self.loop_block(&loop_.body, statement.span, incoming),
             Statement::For(loop_) => self.for_loop(loop_, statement.span, incoming),
             Statement::Break(None) => {
                 self.loops
@@ -1094,9 +1095,16 @@ impl Builder<'_> {
                 });
             }
             (Some(value), None, None) => {
-                if let Some(result) = self.retained_result(value, incoming.clone(), true)? {
+                if matches!(value.node, Expr::Closure(..)) {
+                    if !self.prospective {
+                        self.project_after_executable_stop(Unavailable {
+                            span: value.span,
+                            reason: "a closure needs a local binding before it is called".into(),
+                        })?;
+                    }
+                    let result = self.inline_closure_input(value, incoming)?;
                     self.escape_retained_result(result, value.span)?;
-                } else if let Some(result) = self.retained_carrier(value, incoming.clone(), true)? {
+                } else if let Some(result) = self.retained_result(value, incoming.clone(), true)? {
                     self.escape_retained_result(result, value.span)?;
                 } else if let Some(result) = self.stored_result(value, incoming.clone())? {
                     self.escape_retained_result(result, value.span)?;
@@ -1113,6 +1121,31 @@ impl Builder<'_> {
             }
         }
         Ok(Vec::new())
+    }
+
+    /// Project an unconditional loop's common edges. A break evaluates its value before recording an exit, and
+    /// reaching the end of the body or a continue returns to the header.
+    pub(super) fn loop_block(
+        &mut self,
+        body: &[Spanned<Statement>],
+        span: Span,
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        let header = self.event(incoming, Event::Nothing, span)[0];
+        self.loops.push(LoopEdges {
+            header,
+            breaks: Vec::new(),
+        });
+        let frontier = self.block(body, vec![header])?;
+        self.connect(&frontier, header);
+        Ok(self
+            .loops
+            .pop()
+            .ok_or(Unavailable {
+                span,
+                reason: "missing loop owner".into(),
+            })?
+            .breaks)
     }
 
     /// Project a while loop: its condition, or its dictionary lookup binding, guards the body, the body loops back to

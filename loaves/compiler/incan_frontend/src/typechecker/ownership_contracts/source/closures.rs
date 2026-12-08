@@ -54,6 +54,23 @@ impl Builder<'_> {
         })
     }
 
+    /// Evaluate a closure literal entering independent storage. A capture that retains a loan still needs a
+    /// destination that represents that dependency.
+    pub(super) fn independent_closure_value(
+        &mut self,
+        closure: &Spanned<Expr>,
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        let value = self.inline_closure_input(closure, incoming)?;
+        if !value.loans.is_empty() {
+            return Err(Unavailable {
+                span: closure.span,
+                reason: "a stored closure needs checked capture dependencies at its destination".into(),
+            });
+        }
+        Ok(value.incoming)
+    }
+
     /// Evaluate checked captures in order. An ordinary inline value may copy a capture into its own environment.
     /// Copies of the outer value still preserve dependencies held inside that value.
     fn evaluate_closure_captures(

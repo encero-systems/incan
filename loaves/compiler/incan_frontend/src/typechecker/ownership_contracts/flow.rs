@@ -34,13 +34,13 @@ pub(in crate::typechecker) enum ReadOnlyIndex {
     FrozenElement,
 }
 
-/// A declared storage owner or a bounded argument temporary. Temporary identities retain the real expression,
-/// invocation and callable ancestry; they are not invented declarations and cannot escape into local bindings.
+/// A declared storage owner or a call temporary. Its expression, invocation and callable identify the temporary
+/// even when a named aggregate view adopts its storage for the local scope.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(in crate::typechecker) enum Root {
     /// Canonical parameter, receiver or local declaration with checked binding permissions.
     Binding(CanonicalSymbolId),
-    /// Fresh argument storage bounded by one invocation; it never supplies a declaration identity.
+    /// Fresh call input storage. Only a selected aggregate view can extend its lifetime beyond the statement.
     Temporary {
         owner: CanonicalSymbolId,
         expression: HirSourceSpan,

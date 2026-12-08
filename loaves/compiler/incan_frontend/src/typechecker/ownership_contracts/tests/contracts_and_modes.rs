@@ -348,32 +348,45 @@ fn place_migration_warns_when_source_observes_write() -> Result<(), Box<dyn std:
 /// Keep the overlapping operation and a reachable dependent use for each live place-loan conflict.
 #[test]
 fn place_migration_reports_live_conflict_sites() -> Result<(), Box<dyn std::error::Error>> {
-    let checker = checked(
+    let checker = checked(concat!(
         "model Page:\n    count: int\ndef replace() -> int:\n    mut page = Page(count=1)\n    let value = page.count\n    page = Page(count=2)\n    return value\ndef change() -> int:\n    mut values = [1]\n    value = values[0]\n    values[0] = 2\n    return value\ndef read() -> int:\n    mut page = Page(count=1)\n    mut value = page.count\n    before = page.count + 1\n    return before + value\n",
-    )?;
+        "model Title:\n    text: str\ndef append() -> str:\n    mut title = Title(text=\"ink\")\n    saved = title.text\n    title.text += \"well\"\n    return saved\n",
+    ))?;
     assert!(checker.errors.is_empty(), "{:?}", checker.errors);
     let warnings: Vec<_> = checker
         .warnings
         .iter()
         .filter(|w| w.stable_code() == Some("INCAN-T0125"))
         .collect();
-    assert_eq!(warnings.len(), 3, "{warnings:?}");
-    for (warning, reason) in warnings
-        .iter()
-        .zip(["is replaced or moved", "is changed", "is separately accessed"])
-    {
+    let reasons = [
+        "is replaced or moved",
+        "is changed",
+        "is separately accessed",
+        "is changed",
+    ];
+    assert_eq!(warnings.len(), reasons.len(), "{warnings:?}");
+    for (warning, reason) in warnings.iter().zip(reasons) {
         assert!(warning.message.contains(reason), "{warning:?}");
         assert_eq!(warning.related_spans().len(), 2, "{warning:?}");
     }
     Ok(())
 }
 
-/// Shared aliases can coexist and a dead exclusive loan leaves its owner available again.
+/// Shared aliases and projections through a borrowed newtype can coexist. A dead exclusive loan leaves its owner
+/// available again.
 #[test]
 fn place_migration_quiet_for_safe_declarations() -> Result<(), Box<dyn std::error::Error>> {
-    let checker = checked(
+    let checker = checked(concat!(
         "model Page:\n    count: int\ndef main() -> None:\n    mut page = Page(count=1)\n    bare = page.count\n    let saved = page.count\n    println(bare + saved)\n    mut written: int = page.count\n    written = 2\n    println(written)\n    page.count = 3\n    println(page.count)\n",
-    )?;
+        "type Label = newtype str\ndef text(input: Borrowed[Option[Label]]) -> str:\n    let held = input\n    return match held:\n        Some(label) => label.0\n        None => \"\"\n",
+        "@derive(Clone)\nenum Payload:\n    Binary(bytes)\n    Empty\ndef decode(size: int) -> int:\n    let limit = size\n    row = Payload.Binary(b\"test\")\n    value = match row:\n        Payload.Binary(data) => data\n        _ => return limit\n    return len(value) + limit\n",
+        "def precedes[T with (Clone, Ord)](left: T, right: T, size: int) -> bool:\n    let limit = size\n    return left < right and limit > 0\n",
+        "enum Category(str):\n    Compiler = \"compiler\"\ndef display(mut proof: BorrowedMut[int], size: int) -> str:\n    let limit = size\n    proof = limit\n    return f\"{Category.Compiler.value()} {limit}\"\n",
+        "def lookup(mut proof: BorrowedMut[int], size: int) -> str:\n    mut entries: dict[str, str] = {}\n    entries[\"first\"] = \"value\"\n    let limit = size\n    proof = limit\n    if limit > 0:\n        return entries.get(\"key\", \"default\")\n    return \"\"\n",
+        "def print_amount(amount: decimal[3, 1]) -> None:\n    let widened: decimal[4, 2] = amount\n    println(widened)\n",
+        "def select(size: int) -> int:\n    let limit = size\n    retained = loop:\n        if limit > 0:\n            break limit\n        break 0\n    return retained\n",
+        "def adder(size: int) -> (int) -> int:\n    let limit = size\n    return (value) => value + limit\n",
+    ))?;
     assert!(checker.errors.is_empty(), "{:?}", checker.errors);
     assert!(
         !checker.warnings.iter().any(|w| w.stable_code() == Some("INCAN-T0125")),

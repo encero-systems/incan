@@ -147,8 +147,8 @@ struct Builder<'a> {
     carriers: BTreeMap<CanonicalSymbolId, matches::BoundCarrier>,
     /// Locals a `match` or `?` already took a carried view out of; any later use of them is refused.
     taken_carriers: BTreeSet<CanonicalSymbolId>,
-    /// Locals bound to a closure, with every place and loan the closure holds. A closure local can only be called or
-    /// lent to a parameter whose body only calls it.
+    /// Locals bound to a closure, with every place and loan the closure holds. Retained capture loans permit a call
+    /// or a loan to a parameter whose body only calls it.
     closures: BTreeMap<CanonicalSymbolId, Vec<Path>>,
     /// Calls an `await` suspends on directly. A call to an async callable anywhere else would leave a future holding
     /// its loans, which is not modeled.
@@ -619,7 +619,7 @@ impl<'a> Builder<'a> {
             Expr::Slice(base, slice) => self.builtin_slice(base, slice, expression.span, incoming),
             Expr::ListComp(comprehension) => self.list_comprehension(comprehension, expression.span, incoming),
             Expr::DictComp(comprehension) => self.dict_comprehension(comprehension, expression.span, incoming),
-            Expr::Match(scrutinee, arms) if let Some(result) = self.checked_match_storage(expression.span) => {
+            Expr::Match(scrutinee, arms) if let Some(result) = self.checked_independent_result(expression.span) => {
                 if !self.prospective {
                     self.project_after_executable_stop(Unavailable {
                         span: expression.span,
@@ -627,6 +627,19 @@ impl<'a> Builder<'a> {
                     })?;
                 }
                 self.match_statement(scrutinee, arms, matches::MatchUse::Store(result), incoming)
+            }
+            Expr::Loop(loop_)
+                if self
+                    .checked_independent_result(expression.span)
+                    .is_some_and(|ty| self.copy_value(ty)) =>
+            {
+                if !self.prospective {
+                    self.project_after_executable_stop(Unavailable {
+                        span: expression.span,
+                        reason: "expression needs checked call or dependency access facts".into(),
+                    })?;
+                }
+                self.loop_block(&loop_.body, expression.span, incoming)
             }
             Expr::Dict(entries) if self.prospective && entries.is_empty() => Ok(incoming),
             Expr::Set(entries) if self.prospective && entries.is_empty() => Ok(incoming),
@@ -662,6 +675,7 @@ impl<'a> Builder<'a> {
                 })?;
                 self.stored_value(expression, ty, incoming)
             }
+            Expr::Closure(..) if self.prospective => self.independent_closure_value(expression, incoming),
             Expr::Closure(..) => Err(Unavailable {
                 span: expression.span,
                 reason: "a closure needs a local binding before it is called".into(),
@@ -673,16 +687,17 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// An independent match result stores each selected arm under the checked destination type.
-    fn checked_match_storage(&self, span: Span) -> Option<&'a ResolvedType> {
+    /// Require a checked result type without a lifetime dependency before projecting a control-flow expression.
+    fn checked_independent_result(&self, span: Span) -> Option<&'a ResolvedType> {
         self.checker
             .type_info
             .expr_type(span)
             .filter(|ty| !self.checker.type_holds_borrow(ty) && !self.checker.type_holds_native_loan(ty))
     }
 
-    /// Require checked callable access before projecting the source effects of an overloaded operator.
-    fn require_operator_call_access(&self, expression: &Spanned<Expr>) -> Result<(), Unavailable> {
+    /// Require checked callable access before projecting an overloaded operator. New comparison shapes extend the
+    /// place-binding diagnostics using the selected call, independently of admission to the executable proof.
+    fn require_operator_call_access(&mut self, expression: &Spanned<Expr>) -> Result<(), Unavailable> {
         if self
             .checker
             .type_info
@@ -706,10 +721,23 @@ impl<'a> Builder<'a> {
                 .selected_length_input_call(expression.span)
                 .is_none()
         {
-            return Err(Unavailable {
+            let stop = Unavailable {
                 span: expression.span,
                 reason: "operator needs selected callable access facts".into(),
-            });
+            };
+            if matches!(expression.node, Expr::Binary(..))
+                && self
+                    .checker
+                    .type_info
+                    .selected_comparison_input_call(expression.span)
+                    .is_some()
+            {
+                if self.prospective {
+                    return Ok(());
+                }
+                return self.project_after_executable_stop(stop);
+            }
+            return Err(stop);
         }
         Ok(())
     }
@@ -892,13 +920,25 @@ impl<'a> Builder<'a> {
                 }
                 return self.builtin_carrier_operation(receiver, arguments, expression.span, incoming);
             }
-            if self.prospective
-                && operation
-                    == incan_lang::lang::builtins::BuiltinMethodId::Dict(
-                        incan_lang::lang::surface::dict_methods::DictMethodId::Get,
-                    )
+            if operation
+                == incan_lang::lang::builtins::BuiltinMethodId::Dict(
+                    incan_lang::lang::surface::dict_methods::DictMethodId::Get,
+                )
                 && let [CallArg::Positional(key), CallArg::Positional(default)] = arguments
+                && (self.prospective
+                    || !self
+                        .checker
+                        .type_info
+                        .protocols
+                        .explicit_input_calls
+                        .contains_key(&expression.span))
             {
+                if !self.prospective {
+                    self.project_after_executable_stop(Unavailable {
+                        span: expression.span,
+                        reason: "call has no selected explicit input access facts".into(),
+                    })?;
+                }
                 return self.builtin_defaulted_lookup(receiver, key, default, expression.span, incoming);
             }
         }
@@ -913,6 +953,26 @@ impl<'a> Builder<'a> {
         span: Span,
         incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
+        if arguments.is_empty()
+            && self.checker.type_info.resolved_builtin_method_call(span)
+                == Some(incan_lang::lang::builtins::BuiltinMethodId::Option(
+                    incan_lang::lang::surface::option_methods::OptionMethodId::Clone,
+                ))
+            && !self
+                .checker
+                .type_info
+                .protocols
+                .explicit_input_calls
+                .contains_key(&span)
+        {
+            if !self.prospective {
+                self.project_after_executable_stop(Unavailable {
+                    span,
+                    reason: "a builtin Option clone needs its checked executable invocation".into(),
+                })?;
+            }
+            return self.builtin_method_read(receiver, arguments, span, incoming);
+        }
         match super::builtins::builtin_place_method_writes(&self.checker.type_info, span) {
             Some(writes) => self.builtin_place_method(receiver, writes, arguments, span, incoming),
             None if self.uses_ordinary_iteration_access(span) => {
@@ -952,7 +1012,7 @@ impl<'a> Builder<'a> {
         if self
             .checker
             .type_info
-            .selected_equality_input_call(expression.span)
+            .selected_comparison_input_call(expression.span)
             .is_some()
         {
             return self.apply_selected_call(Some(left), &[], Some(right), expression.span, incoming);
