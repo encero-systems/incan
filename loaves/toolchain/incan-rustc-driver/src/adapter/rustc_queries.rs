@@ -14,14 +14,6 @@ thread_local! {
     static REQUEST_PLAN: RefCell<Option<Arc<PlanReader>>> = const { RefCell::new(None) };
 }
 
-/// Preserve a typed plan refusal when an admitted external signature cannot name its native representation.
-pub(super) fn native_type_or_refuse<'tcx>(tcx: TyCtxt<'tcx>, ty: &PlanType) -> Ty<'tcx> {
-    match types::native_type(tcx, ty) {
-        Ok(ty) => ty,
-        Err(error) => refuse(tcx, error),
-    }
-}
-
 /// Make compilation and typed failure handling usable again after a contained panic.
 pub(crate) fn recover() {
     COMPILATION.clear_poison();
