@@ -24,7 +24,10 @@ mod string_parameter_reads;
 
 use derived_reads::{derived_temporaries_are_read_only, retain_shared_temporaries, temporary_is_read_only};
 use match_reads::{match_bindings_are_read_only, pattern_is_read_only, pattern_selects_shared_carrier};
-use place_reads::{argument_uses, borrowed, dict_entry_uses, place_uses, projection_uses, scalar_projection, uses};
+use place_reads::{
+    argument_uses, borrowed, independent_access, independent_value, place_uses, projection_uses, scalar_projection,
+    uses,
+};
 use string_parameter_reads::retain_shared_call_temporaries;
 
 type Candidate = (usize, usize, usize);
@@ -805,7 +808,7 @@ fn shared_statement(statement: &bir::Statement, context: &ReadContext<'_>) -> bo
                 }
                 let source = operand_type(value, context.locals, context.field_types);
                 let destination = whole_type(place, context.locals);
-                return scalar_projection(value, context)
+                return independent_value(value, context)
                     || source.as_ref().is_some_and(|source| {
                         destination == Some(&IncanType::Ref(Box::new(source.clone())))
                             || borrowed_temporary(value, place, source, context.locals)
@@ -831,9 +834,10 @@ fn shared_statement(statement: &bir::Statement, context: &ReadContext<'_>) -> bo
                     return false;
                 }
                 if collection_argument_requires_owned(callee, index) {
-                    return false;
+                    return independent_value(value, context);
                 }
                 scalar_projection(value, context)
+                    || independent_value(value, context)
                     || (read_only_callee(callee) && !through_payload(value))
                     || call_parameter(callee, index, context.signatures, context.candidates)
                         .and_then(|parameter| parameter.shared_owner(context.candidates))
@@ -844,9 +848,9 @@ fn shared_statement(statement: &bir::Statement, context: &ReadContext<'_>) -> bo
         }
         S::If { .. } => true,
         S::Loop { .. } | S::UnsafeRegion { .. } | S::Drop { .. } | S::Continue => true,
-        S::Return { value } | S::Break { value } => value.as_ref().is_none_or(|value| {
-            !projection_uses(value, context) && (!uses(value, context) || scalar_projection(value, context))
-        }),
+        S::Return { value } | S::Break { value } => value
+            .as_ref()
+            .is_none_or(|value| !projection_uses(value, context) && independent_value(value, context)),
         S::Expr { value } => {
             !projection_uses(value, context)
                 && (!uses(value, context)
@@ -887,9 +891,8 @@ fn collection_argument_requires_owned(callee: &bir::Callee, index: usize) -> boo
             || target.builtin_frozen_set().is_some())
 }
 
-/// Admit rvalues that either do not mention this parameter or have read-only semantics. Aggregate construction,
-/// closure capture and generator capture remain ownership boundaries when they contain the parameter. Result and
-/// Option payloads may copy scalar projections, just like a direct scalar return.
+/// Admit observations and independent copies of selected parts. Aggregate and capture operations that take the
+/// whole parameter still need its owned storage.
 fn shared_rvalue(value: &bir::Rvalue, context: &ReadContext<'_>) -> bool {
     match value {
         bir::Rvalue::Use(value) | bir::Rvalue::UnaryOp(_, value) => {
@@ -933,25 +936,17 @@ fn shared_rvalue(value: &bir::Rvalue, context: &ReadContext<'_>) -> bool {
                 // walk still checks that parameter's uses inside every arm and guard.
                 && (!uses(scrutinee, context) || match_bindings_are_read_only(arms, context))
         }
-        bir::Rvalue::Aggregate(bir::AggregateKind::OptionSome, elements) => {
-            elements.iter().all(|element| match element {
-                bir::ArgumentElement::One(payload) => !uses(payload, context) || scalar_projection(payload, context),
-                _ => !argument_uses(element, context),
-            })
+        bir::Rvalue::Aggregate(..)
+        | bir::Rvalue::Dict(_)
+        | bir::Rvalue::ResultVariant(_)
+        | bir::Rvalue::Closure { .. }
+        | bir::Rvalue::Generator { .. } => {
+            let mut independent = true;
+            value.visit_operands(&mut |operand, usage| {
+                independent &= independent_access(operand, usage, context);
+            });
+            independent
         }
-        bir::Rvalue::Aggregate(_, elements) => !elements.iter().any(|element| argument_uses(element, context)),
-        bir::Rvalue::Dict(entries) => !entries.iter().any(|entry| dict_entry_uses(entry, context)),
-        bir::Rvalue::ResultVariant(variant) => {
-            !uses(&variant.payload, context) || scalar_projection(&variant.payload, context)
-        }
-        bir::Rvalue::Closure { captured_operands, .. } => {
-            !captured_operands.iter().any(|operand| uses(operand, context))
-        }
-        bir::Rvalue::Generator {
-            source,
-            captured_operands,
-            ..
-        } => !uses(source, context) && !captured_operands.iter().any(|operand| uses(operand, context)),
         bir::Rvalue::ValueEnumVariant(_) | bir::Rvalue::FieldlessEnumVariant(_) => true,
     }
 }
