@@ -114,7 +114,7 @@ pub def check_prepared(
     # 1. An unchanged description is kept as it is.
     key = unit_key(ready, toolchain)?
     typed = toolchain.typed_unit_descriptions()
-    path = write_unit(ready, crate_name(ready), None, described_by(key), true, typed=typed)?
+    path = write_unit(ready, crate_name(ready), None, described_by(key), Some(toolchain), typed=typed)?
     # An editor view's JSON check also reports the editor document of its root module, a product of its own identity.
     mut document: list[str] = []
     mut products: list[str] = []
@@ -158,7 +158,7 @@ pub def report_dependencies(unit: UnitDescription, toolchain: Toolchain) -> Resu
     3. Ask the compiler for the closure. The report is never retained, so it always describes the current inputs.
     """
     ready = prepare_native(unit, toolchain)?
-    path = write_unit(ready, crate_name(ready), typed=toolchain.typed_unit_descriptions())?
+    path = write_unit(ready, crate_name(ready), rust_reader=Some(toolchain), typed=toolchain.typed_unit_descriptions())?
     mut arguments = ["--dependencies", path.0, toolchain.sysroot]
     if toolchain.codegraph_on_request:
         arguments.append("--no-codegraph")

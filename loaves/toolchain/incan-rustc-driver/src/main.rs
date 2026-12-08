@@ -536,7 +536,7 @@ pub(crate) fn check(arguments: &[String], resident: bool) -> Result<i32, Box<dyn
             return Err("checked graph output is a separate program product from diagnostic and editor reports".into());
         }
         unit.captured_sources = captured_sources.map(Path::to_path_buf);
-        frontend::publish_checked_program(unit, dependencies, Path::new(sysroot), resident)?;
+        frontend::publish_checked_program(unit, dependencies, resident)?;
         certify_check(certificate);
         println!("✓ Type check passed!");
         return Ok(0);
@@ -544,7 +544,7 @@ pub(crate) fn check(arguments: &[String], resident: bool) -> Result<i32, Box<dyn
     if captured_sources.is_some() {
         return Err("captured sources require checked graph output".into());
     }
-    let rust = dependencies.rust_facts(&unit, Path::new(sysroot));
+    let rust = dependencies.rust_facts();
     let decoded_before = frontend::decoded_pages::decodes();
     let checked = if retain_editor_modules {
         thread_local! {
