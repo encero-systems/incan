@@ -76,7 +76,8 @@ fn lendable_carrier(ty: &IncanType) -> bool {
 /// narrowed-payload reads materialize values rather than stable places, so their temporary must stay owned even when
 /// its only subsequent use is a shared call. A nominal temporary is retained only from a copy of its source: one that
 /// took the source by a move owns it and must still drop it. A move out of an inferred-shared parameter transfers
-/// nothing, so it does not end the loan.
+/// nothing, so it does not end the loan. Later argument evaluation may transfer the backing storage through an
+/// aggregate construction or an owning call, before the call that consumes the temporary.
 fn has_retainable_initializer(
     statements: &[bir::Statement],
     context: &ReadContext<'_>,
@@ -135,20 +136,8 @@ fn has_retainable_initializer(
             consumed = true;
             return;
         }
-        if let bir::StatementKind::Assign {
-            rvalue: bir::Rvalue::Use(bir::Operand::Place(read)),
-            ..
-        } = &statement.kind
-            && read.fact == bir::OwnershipFact::Move
-            && source
-                .as_ref()
-                .is_some_and(|source| context.field_types.places.overlaps(source, &read.place, locals))
-            && !read
-                .place
-                .local_id()
-                .is_some_and(|moved| shared_parameters.contains(&moved))
-        {
-            retainable = false;
+        if let Some(source) = &source {
+            retainable &= !transfers_backing(&statement.kind, source, context, shared_parameters);
         }
     });
     let stable_source = source
@@ -157,6 +146,37 @@ fn has_retainable_initializer(
         .and_then(|source| locals.get(source.index()))
         .is_some_and(|source| !matches!(source.origin, bir::LocalOrigin::Temporary));
     retainable && consumed && initializers == 1 && stable_source
+}
+
+/// Detect a transfer during evaluation of a later argument. A call transfers only through a selected owning slot;
+/// an already shared parameter retains its referent even when the provisional operand says Move.
+fn transfers_backing(
+    kind: &bir::StatementKind,
+    source: &bir::Place,
+    context: &ReadContext<'_>,
+    shared_parameters: &[bir::LocalId],
+) -> bool {
+    let transfers = |read: &bir::PlaceOperand| {
+        read.fact == bir::OwnershipFact::Move
+            && context.field_types.places.overlaps(source, &read.place, context.locals)
+            && !read
+                .place
+                .local_id()
+                .is_some_and(|moved| shared_parameters.contains(&moved))
+    };
+    if let bir::StatementKind::Call { callee, args, .. } = kind {
+        return args.iter().enumerate().any(|(index, argument)| {
+            matches!(argument.as_one(), Some(bir::Operand::Place(read)) if transfers(read))
+                && super::call_copies::takes_argument(callee, index, context.signatures, context.candidates)
+        });
+    }
+    let mut transferred = false;
+    kind.visit_storage_accesses(|access| {
+        if let bir::StorageAccess::Operand(bir::Operand::Place(read), bir::OperandAccess::Move) = access {
+            transferred |= transfers(read);
+        }
+    });
+    transferred
 }
 
 /// Count selected shared-input calls by whole compiler temporary in one body walk, so bodies with many unrelated

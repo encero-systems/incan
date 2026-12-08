@@ -1,0 +1,17 @@
+# behavior: A field read supplies an earlier argument before Some transfers its owner (#4158)
+# expect-stdout:
+#   5 5
+
+model Toolchain:
+    driver: str
+
+
+def invoke(driver: str, toolchain: Option[Toolchain]) -> None:
+    match toolchain:
+        Some(owner) => println(len(driver), len(owner.driver))
+        None => println(len(driver), 0)
+
+
+def main() -> None:
+    toolchain = Toolchain(driver="rustc")
+    invoke(toolchain.driver, Some(toolchain))
