@@ -135,6 +135,7 @@ impl TypeChecker {
                 result_ty
             }
         };
+        self.constrain_open_branch_values(values, &result_ty, expected.is_some());
         for (ty, span) in values {
             if *ty != result_ty {
                 self.record_value_destination_if_compatible(*span, ty, &result_ty);

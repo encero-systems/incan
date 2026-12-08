@@ -45,7 +45,7 @@ impl TypeChecker {
                 self.retain_body_ir_reexport_call(expr, errors_before, &ty);
                 self.record_mut_arguments(MutArgumentCallee::Function(callee), expr.span, args);
                 self.require_copyable_static_arguments(args, expr.span);
-                self.retain_body_ir_empty_list_use(expr, errors_before);
+                self.retain_body_ir_empty_collection_use(expr, errors_before);
                 ty
             }
             Expr::Index(base, index) => self.check_index(base, index, expr.span),
@@ -56,7 +56,7 @@ impl TypeChecker {
                 let ty = self.check_method_call(base, method, type_args, args, expr.span);
                 self.record_mut_arguments(MutArgumentCallee::Method { receiver: base, method }, expr.span, args);
                 self.require_copyable_static_arguments(args, expr.span);
-                self.retain_body_ir_empty_list_use(expr, errors_before);
+                self.retain_body_ir_empty_collection_use(expr, errors_before);
                 ty
             }
             Expr::Partial(partial) => self.check_partial_expr(partial, expr.span),
@@ -372,7 +372,7 @@ impl TypeChecker {
         let errors_before = self.errors.len();
         let ty = self.check_method_call_with_expected(base, method, type_args, args, expr.span, Some(expected_ty));
         self.record_mut_arguments(MutArgumentCallee::Method { receiver: base, method }, expr.span, args);
-        self.retain_body_ir_empty_list_use(expr, errors_before);
+        self.retain_body_ir_empty_collection_use(expr, errors_before);
         ty
     }
 
@@ -390,7 +390,7 @@ impl TypeChecker {
         let ty = self.check_call_with_expected(callee, type_args, args, expr.span, Some(expected));
         self.retain_body_ir_reexport_call(expr, errors_before, &ty);
         self.record_mut_arguments(MutArgumentCallee::Function(callee), expr.span, args);
-        self.retain_body_ir_empty_list_use(expr, errors_before);
+        self.retain_body_ir_empty_collection_use(expr, errors_before);
         ty
     }
 
