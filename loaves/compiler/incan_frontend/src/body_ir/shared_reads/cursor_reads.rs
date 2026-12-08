@@ -28,8 +28,9 @@ fn native_owner(ty: &IncanType, identities: &std::collections::BTreeMap<String, 
         || checked_path && bir::rust_item_identity(name).is_some()
 }
 
-/// Borrow a shared native field binding or traversal cursor when every use stays read-only. A field binding starts
-/// from an explicit projected loan; a cursor's later assignments must already return shared views of its owner.
+/// Borrow a shared native field binding or traversal cursor when every use stays read-only. The initializer has
+/// to name storage that survives the declaration. An owned expression, including a clone, initializes the
+/// binding itself and cannot supply backing storage for a longer-lived reference.
 pub(super) fn retain_cursors(
     body: &mut bir::Body,
     signatures: &Signatures,
@@ -55,7 +56,14 @@ pub(super) fn retain_cursors(
         let Some((_, bir::Rvalue::Use(bir::Operand::Place(initial)))) = writes.first() else {
             continue;
         };
-        let source = initial.place.clone();
+        let source = &initial.place;
+        if source
+            .local_id()
+            .and_then(|root| body.locals.get(root.index()))
+            .is_some_and(|root| root.origin == bir::LocalOrigin::Temporary)
+        {
+            continue;
+        }
         let reference = IncanType::Ref(Box::new(owner.clone()));
         let field_view = writes.len() == 1
             && initial.fact == bir::OwnershipFact::Borrow
@@ -64,10 +72,7 @@ pub(super) fn retain_cursors(
                 .projection
                 .iter()
                 .all(|step| matches!(step, bir::PlaceElem::Field { .. }))
-            && source
-                .local_id()
-                .and_then(|root| body.locals.get(root.index()))
-                .is_some_and(|root| !matches!(root.origin, bir::LocalOrigin::Temporary));
+            && source.local_id().is_some();
         if (!field_view && writes.len() < 2) || writes.iter().any(|(place, _)| !place.projection.is_empty())
             || writes.iter().skip(1).any(|(_, value)| !matches!(value,
                 bir::Rvalue::Use(bir::Operand::Place(read)) if whole_type(&read.place, &body.locals) == Some(&reference)))
@@ -81,7 +86,7 @@ pub(super) fn retain_cursors(
             cursor: true,
             derived: false,
         };
-        if !readonly(&body.block.stmts, &context) || source_changes(&body.block.stmts, &source, local) {
+        if !readonly(&body.block.stmts, &context) || source_changes(&body.block.stmts, source, local) {
             continue;
         }
         body.locals[index].ty = reference;
