@@ -7,7 +7,6 @@ use crate::plan::{CalleeKind, Carrier, Plan, PlanType, TerminatorKind};
 use crate::spans::Sources;
 use crate::{bodies, callees, declarations, types, union_debug, validation, value_enum_serde};
 use incan_driver::unit::{ToolchainAccess, UnitKind};
-use incan_lang::lang::derives::{self, DeriveId};
 use rustc_ast as ast;
 use rustc_data_structures::steal::Steal;
 use rustc_hir::def_id::LocalDefId;
@@ -17,7 +16,6 @@ use rustc_middle::ty::{Ty, TyCtxt};
 use rustc_session::config::Input;
 use rustc_span::FileName;
 use std::collections::BTreeMap;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -25,6 +23,7 @@ mod active_plan;
 mod callbacks;
 mod completed_codegen;
 mod development_allocator;
+mod external_verification;
 mod library_verification;
 mod native_object_products;
 mod rustc_queries;
@@ -39,12 +38,13 @@ use library_verification::{
 pub(crate) use native_object_products::PREDECESSOR_LOCATOR;
 pub(crate) use rustc_queries::{active_plan, recover};
 use rustc_queries::{
-    ensure_no_active_plan, install_active_plan, mir_built, native_alias_type, native_function_signature,
-    native_type_or_refuse, refuse, replace_active_plan,
+    ensure_no_active_plan, install_active_plan, mir_built, native_alias_type, native_function_signature, refuse,
+    replace_active_plan,
 };
 
 /// Serialize native compiles and the typed failure and extern-binding state they share.
-static COMPILATION: Mutex<()> = Mutex::new(());
+static COMPILATION: Mutex<external_verification::VerifiedExternals> =
+    Mutex::new(external_verification::VerifiedExternals::empty());
 /// Typed errors raised while loading metadata or source locations survive rustc's fatal-error boundary.
 static FAILURE: Mutex<Option<PlanError>> = Mutex::new(None);
 /// Qualified development reuse requires tracked plan records and content-addressed Darwin link inputs.
@@ -52,6 +52,13 @@ const NATIVE_INCREMENTAL_QUALIFIED: bool = true;
 
 /// Stable name of rustc's empty synthetic input; authored source spans are loaded separately from the native plan.
 const SYNTHETIC_SOURCE_NAME: &str = "source";
+
+/// Discard native signature proofs when the worker settles its retained state at the idle boundary.
+pub(crate) fn release_external_verification() {
+    if let Ok(mut compilation) = COMPILATION.lock() {
+        *compilation = external_verification::VerifiedExternals::empty();
+    }
+}
 
 /// Typed refusals and native compiler failures remain distinct at the executable boundary.
 #[derive(Debug, thiserror::Error)]
@@ -90,6 +97,7 @@ struct Callbacks {
     partition: bool,
     /// Record-backed native definitions and their complete per-definition tracked inputs.
     reader: Arc<PlanReader>,
+    external_verification: external_verification::VerifiedExternals,
 }
 
 /// Compile a plan supplied directly by an Incan caller function into a native binary.
@@ -137,7 +145,7 @@ pub fn compile(
     timing.mark("validated_plan");
 
     // ---- Optional shared native dependencies ----
-    let _compilation = COMPILATION.lock().map_err(|_| DriverError::State)?;
+    let mut compilation = COMPILATION.lock().map_err(|_| DriverError::State)?;
     if shared_store.is_some() && kind == UnitKind::Library {
         return Err(DriverError::Invocation(
             "shared native linking requires a development executable".into(),
@@ -207,8 +215,11 @@ pub fn compile(
         completed_objects: completed.as_mut().and_then(|capture| capture.backend_input()),
         partition: kind == UnitKind::Program,
         reader,
+        external_verification: std::mem::take(&mut *compilation),
     };
-    run_plan_compiler(&args, &mut callbacks)?;
+    let compiled = run_plan_compiler(&args, &mut callbacks);
+    *compilation = std::mem::take(&mut callbacks.external_verification);
+    compiled?;
 
     // ---- Completed loader witnesses ----
     if let Some(held) = &private {
@@ -216,19 +227,32 @@ pub fn compile(
         held.publish(output, stores_objects)?;
     }
     if let Some(store) = shared_store {
-        let observations = installed.store.as_deref().unwrap_or(store);
-        crate::native_shared::write_witness(
-            output,
-            &callbacks.loaded,
-            &shared,
-            observations,
-            identity.target.ends_with("-apple-darwin"),
-        )?;
+        publish_loader_witness(output, &callbacks, &shared, store, installed, identity)?;
     }
     if let Some(capture) = completed {
         capture.store_result(output);
     }
     callbacks.timing.mark("loader_witness");
+    Ok(())
+}
+
+/// Publish the already observed dynamic library generations under the installed native store when it is present.
+fn publish_loader_witness(
+    output: &Path,
+    callbacks: &Callbacks,
+    shared: &[(String, PathBuf)],
+    store: &Path,
+    installed: &crate::native_shared::InstalledNative,
+    identity: &DriverIdentity,
+) -> Result<(), DriverError> {
+    let observations = installed.store.as_deref().unwrap_or(store);
+    crate::native_shared::write_witness(
+        output,
+        &callbacks.loaded,
+        shared,
+        observations,
+        identity.target.ends_with("-apple-darwin"),
+    )?;
     Ok(())
 }
 

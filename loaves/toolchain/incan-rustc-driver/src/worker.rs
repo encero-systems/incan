@@ -135,6 +135,7 @@ fn run(
 /// The idle turn: drop everything kept for the next request, store by store, and return the freed heap, keeping the
 /// process; the trace records what is left, which is nothing.
 fn release_idle() {
+    crate::adapter::release_external_verification();
     crate::frontend::decoded_pages::release();
     crate::frontend::namespace_pages::release_resident();
     incan_frontend::loaf_index::release_every_loaf_reading();
