@@ -6,13 +6,13 @@ from rust::std::rc import Rc
 from compiler_product_requests import prepared_product_request
 from graph_read_demands import note_graph_demand, note_graph_witness_demand
 from pub::incan_platform.error_text import store_result
-from pub::incan_platform.store import Lookup, Snapshot, owned, read_frame_cached
+from pub::incan_platform.store import Lookup, SegmentValue, Snapshot, owned, read_frame
 from pub::incan_platform.store.files import index_failure
 from pub::incan_platform.store.index import Location, find, view_digest
 from pub::incan_mir_plan import PLAN_MODULE_FAMILY
 from pub::internal_models.records import RecordKey, RecordRequest
 from std.encoding.hex import hexlify
-from std.primitives.views import MappedFile, MappedView
+from std.primitives.views import MappedView
 
 pub const LOWERING_PROFILE: str = "incan.lowering-records/13"
 
@@ -27,7 +27,7 @@ pub model PlanAuthority:
 model PlanFrame:
     """Keep the original authenticated mapping and hash its opaque payload only when requested."""
 
-    value: MappedView
+    value: SegmentValue
     digest: Option[str] = None
 
 
@@ -73,7 +73,9 @@ pub model PlanReads:
     ) -> Result[Option[MappedView], str]:
         """Borrow a view of one authenticated frame without copying its payload."""
         mut held = self.state.as_ref().borrow_mut()
-        return held.deref_mut().frame(selected, key, role, location)
+        match held.deref_mut().frame(selected, key, role, location)?:
+            Some(value) => return Ok(Some(value.view))
+            None => return Ok(None)
 
 
 class PlanReadState:
@@ -83,7 +85,6 @@ class PlanReadState:
     frames: Dict[str, PlanFrame] = {}
     absent: set[str] = set()
     authorities: Dict[str, PlanAuthority] = {}
-    mappings: Dict[str, MappedFile] = {}
 
     pub def keep_authority(mut self, selected: Snapshot, key: str, authority: PlanAuthority) -> Result[None, str]:
         """Carry the selected evaluation's evidence when its product is dispatched."""
@@ -110,7 +111,7 @@ class PlanReadState:
         mut frame = self.frames[key].clone()
         if let Some(digest) = frame.digest:
             return Ok(digest == expected)
-        digest = hexlify(view_digest(frame.value))
+        digest = hexlify(view_digest(frame.value.view))
         frame.digest = Some(digest)
         self.frames[key] = frame
         return Ok(digest == expected)
@@ -125,7 +126,7 @@ class PlanReadState:
 
     pub def frame(
         mut self, selected: Snapshot, key: str, role: str, location: Option[Location] = None,
-    ) -> Result[Option[MappedView], str]:
+    ) -> Result[Option[SegmentValue], str]:
         """Select one exact frame, recording the demand with its first physical read."""
         self.bind(selected)?
         if key in self.absent:
@@ -146,7 +147,7 @@ class PlanReadState:
             None =>
                 self.absent.add(key)
                 return Ok(false)
-        match store_result(read_frame_cached(selected.root, key, selected_location, self.mappings))?:
+        match store_result(read_frame(selected.root, key, selected_location))?:
             Lookup.Found(value) =>
                 self.frames[key] = PlanFrame(value=value)
                 return Ok(true)
