@@ -47,6 +47,13 @@ pub model SelectedRustRecords:
     pub slots: str
 
 
+pub def rust_record_digest(cache: str) -> str:
+    """Return the content identity of a selected record payload for diagnostic replay."""
+    if cache == "":
+        return ""
+    return Path(cache).name()
+
+
 pub def bind_program_rust_records(
     store: Path, unit: UnitDescription, toolchain: Toolchain, graph: Option[SourceGraph],
 ) -> Result[UnitDescription, str]:
@@ -67,27 +74,21 @@ pub def bind_program_rust_records(
 
 
 pub def bind_request_rust_records(unit: UnitDescription, toolchain: Toolchain) -> Result[UnitDescription, str]:
-    """Supply the same record producer to an ordinary compiler request that has no ranked selection."""
+    """Select Rust facts from the request's imports, including imports of installed native libraries."""
     if unit.graph_rust_cache != "" or not supports_rust_records(toolchain):
         return Ok(unit)
-    if (
-        len(unit.rust_crates) == 0 and len(unit.rust_fact_facades) == 0
-        and unit.rust_fact_imported_abi == "" and not unit.rust_public_records
-    ):
-        return Ok(unit)
     store = bakery()?
-    mut graph: Option[SourceGraph] = None
     if unit.kind == "program":
         graph = collect_program_reach(unit, toolchain)?
-    if let Some(reach) = graph:
-        if reach.imports is not None:
+        if let Some(reach) = graph:
+            if reach.imports is None:
+                # The checker reports the failed collection with its original diagnostics.
+                return Ok(unit)
             return bind_program_rust_records(store, select_graph_rust_facts(unit, graph)?, toolchain, graph)
     paths = rust_record_demand(unit, toolchain)?
     if len(paths) == 0 and not unit.rust_public_records:
         return Ok(unit)
-    mut ready = select_graph_rust_facts(unit, graph)?
-    if ready.rust_facts_context == "":
-        ready.rust_facts_context = rust_record_context(ready, toolchain)?
+    mut ready = select_graph_rust_facts(unit, None)?
     if let Some(records) = prepare_rust_records(store, ready, toolchain, paths, exact=true)?:
         ready.graph_rust_cache = records.cache
         ready.graph_rust_slots = records.slots
@@ -107,8 +108,11 @@ pub def prepare_rust_records(
     mut scope = [unit.project_root, unit.source, unit.kind, unit.profile]
     if exact:
         scope = ["exact Rust import paths"]
+    context = match unit.rust_facts_context:
+        "" => rust_record_context(unit, toolchain)?
+        known => known
     identity = fingerprint(
-        ["incan.oven.selected-rust-records/1", compiler_fingerprint(toolchain)?, unit.rust_facts_context]
+        ["incan.oven.selected-rust-records/1", compiler_fingerprint(toolchain)?, context]
         + scope + demand + native_options,
     )?
     mark = f"selected-rust-records\t{unit.kind}\t{unit.source}"

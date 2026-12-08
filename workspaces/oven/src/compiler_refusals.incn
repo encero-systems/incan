@@ -59,6 +59,7 @@ pub def compile_or_replay(
     key: Key,
     reason: str,
     checked_warnings: Option[Path] = None,
+    selected_rust: str = "",
 ) -> Result[i32, str]:
     """
     Preserve compiler outcomes and retain only certified, normally exited refusals of unchanged inputs.
@@ -71,7 +72,7 @@ pub def compile_or_replay(
     3. Publish a certified refusal only if the complete input identity is still unchanged.
     """
     # 1. Replay a complete matching refusal unless a caller requested compiler side effects.
-    refused = refusal_identity(key)?
+    refused = refusal_identity(key, selected_rust)?
     cacheable = key.refusal == "" and ordinary_compilation() and complete_artifacts(unit)?
     if cacheable:
         if let Some(refusal) = load_outcome(store, refused, unit.project_root)?:
@@ -476,9 +477,11 @@ pub def outcome_record(store: Path, identity: str) -> Result[Option[Path], str]:
         None => return Ok(None)
 
 
-pub def refusal_identity(key: Key) -> Result[str, str]:
-    """The identity a compilation's certified refusal is retained under: its raw identity, since a refusal shows source."""
-    return fingerprint([REFUSAL_DOMAIN, key.replayed()])
+pub def refusal_identity(key: Key, selected_rust: str = "") -> Result[str, str]:
+    """Identify a refusal by its positioned source and the Rust declaration payload the compiler read."""
+    if selected_rust == "":
+        return fingerprint([REFUSAL_DOMAIN, key.replayed()])
+    return fingerprint([REFUSAL_DOMAIN, key.replayed(), selected_rust])
 
 
 def save_outcome(path: Path, identity: str, outcome: Completion) -> Result[None, str]:
