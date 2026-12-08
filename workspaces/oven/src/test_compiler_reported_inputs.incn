@@ -287,15 +287,16 @@ def setup_rust(
     app = root.joinpath("app")
     make_directory(app.joinpath("src"))?
     mut members = ["app", "bridge", "idle"]
-    mut bridge = expression
     mut bridge_edges = ""
     mut provider = root.joinpath("bridge")
     if linked:
         members.append("leaf")
         provider = root.joinpath("leaf")
         rust_library(root, "leaf", f"{name}_leaf", expression)?
-        bridge = f"{name}_leaf::value()"
         bridge_edges = f'\n[dependencies]\n{name}_leaf = {{ loaf = "crates-io/{name}_leaf", path = "../leaf" }}\n'
+    bridge = match linked:
+        true => f"{name}_leaf::value()"
+        false => expression
     rust_library(root, "bridge", f"{name}_bridge", bridge, bridge_edges)?
     rust_library(root, "idle", f"{name}_idle", '"untouched"')?
     manifest = root.joinpath("loaf.toml")

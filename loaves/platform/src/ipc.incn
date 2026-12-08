@@ -272,8 +272,8 @@ pub class Listener:
 
     pub socket: Arc[Mutex[UnixListener]]
 
-    pub def accept(mut self) -> Result[Connection, str]:
-        """Take the next client."""
+    pub def accept(self) -> Result[Connection, str]:
+        """Take the next client through the listener's shared socket lock."""
         match self.socket.lock().map_err((_) => "the listener lock is poisoned")?.accept():
             Ok(mut accepted) =>
                 stream, peer = accepted

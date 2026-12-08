@@ -109,7 +109,7 @@ def check_positioned_namespace_products() -> Result[None, str]:
 
 def staged_namespace_values(row: CompiledNamespaceValue, stable: str) -> Result[list[bytes], str]:
     """Select just the semantic interface and member products from an independently committed graph."""
-    mut namespace = row
+    mut namespace = row.clone()
     namespace.member_witnesses.append(["sibling native event", "method:fixture::Counter::reset", "separate sibling meaning"])
     fresh = store_result(store_snapshot(memory_root()))?
     mut transaction = begin(fresh)

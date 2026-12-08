@@ -593,8 +593,7 @@ pub def test_a_caller_reconnects_when_the_engine_exits_as_it_connects() -> Resul
 
 def close_as_an_exiting_engine(listener: Listener, socket: str) -> Result[None, str]:
     """Accept one caller, then withdraw the socket and close the connection, as an engine exiting idle does."""
-    mut accepting = listener
-    mut caller = accepting.accept()?
+    mut caller = listener.accept()?
     discard_file(Path(socket))
     _ = caller.close()
     return Ok(None)
@@ -941,8 +940,8 @@ def serve_under_descriptor_pressure(store: Path, identity: Identity, trace: Path
     assert pauses == 1, f"one continuous descriptor shortage produced {pauses} trace events"
     assert not callers[79].transport.readable()?, "the last caller did not wait for a descriptor"
     drain_reply(existing)?
-    for waiting in callers:
-        mut channel = waiting
+    for index in range(len(callers)):
+        mut channel = callers[index]
         welcome = channel.receive().map_err(detail)?
         match welcome.message:
             Message.Welcome(_) => pass
@@ -981,8 +980,7 @@ def drain_reply(mut channel: Channel) -> Result[None, str]:
 
 def greet_after_a_build(listener: Listener, identity: Identity, store: Path) -> Result[None, str]:
     """Accept one caller, stay busy past the handshake bound as a running build does, then greet it."""
-    mut accepting = listener
-    caller = accepting.accept()?
+    caller = listener.accept()?
     sleep(Duration.from_secs(HANDSHAKE_SECONDS))
     sleep(Duration.from_millis(500))
     state = ServiceState(identity=identity, store=store, last_active=0)
@@ -1141,9 +1139,8 @@ def leave_requests(listener: Listener, identity: Identity, store: Path, refusals
     its request, refuse it when the entry is a reason, and close. It never holds the lifetime lock, as an engine that
     has exited does not.
     """
-    mut accepting = listener
     for refusal in refusals:
-        caller = accepting.accept()?
+        caller = listener.accept()?
         state = ServiceState(identity=identity, store=store, last_active=0)
         mut sessions = open_entropy()?
         mut client = greet(Channel(transport=caller), state, sessions).map_err(detail)?
@@ -1160,8 +1157,7 @@ def leave_requests(listener: Listener, identity: Identity, store: Path, refusals
 
 def refuse_and_close(listener: Listener, identity: Identity, store: Path) -> Result[None, str]:
     """Greet one caller, refuse its request before reading it, and close, as an engine that ends before the write."""
-    mut accepting = listener
-    caller = accepting.accept()?
+    caller = listener.accept()?
     state = ServiceState(identity=identity, store=store, last_active=0)
     mut sessions = open_entropy()?
     mut client = greet(Channel(transport=caller), state, sessions).map_err(detail)?

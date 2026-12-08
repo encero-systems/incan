@@ -134,7 +134,7 @@ pub def test_rust_facet_reports_passing_and_failing_tests() -> Result[None, str]
     use_macro = "macro_fixture::passthrough! { const VALUE: u32 = 4; }\n"
     macro_integration = "#[test]\nfn imported() { assert_eq!((VALUE, helper::value()), (4, 7)); }\n"
     write(macro.joinpath("tests/imported.rs"), use_macro + macro_integration)?
-    mut macro_request = request
+    mut macro_request = request.clone()
     macro_request.project = macro.0
     macro_request.default_features = false
     macro_programs = build_rust_tests(macro_request)?
@@ -143,7 +143,7 @@ pub def test_rust_facet_reports_passing_and_failing_tests() -> Result[None, str]
     for program in macro_programs:
         assert run_rust_harness(Path(program), macro)? == 0
     # 5. Optimized qualification and opt-in iteration obey the same edit/revert contract.
-    mut optimized = request
+    mut optimized = request.clone()
     optimized.profile = "release"
     for program in build_rust_tests(optimized)?:
         assert run_rust_harness(Path(program), project)? == 0
@@ -262,7 +262,7 @@ def verify_mixed_provider(request: RustBuild, root: Path) -> Result[None, str]:
         mixed.joinpath("rust/src/lib.rs"),
         "/// The value exposed through the Incan facade.\npub fn native_value() -> i64 { 7 }\n",
     )?
-    mut selected = request
+    mut selected = request.clone()
     selected.project = root.0
     # Another root is another preparation, which reads its own workspace, as a command for this root would.
     selected.manifests = ManifestReader()
@@ -291,7 +291,7 @@ def verify_relocated_harnesses(request: RustBuild, project: Path, relocated: Pat
         for source in io_result(project.joinpath(directory).iterdir())?:
             destination = relocated.joinpath(directory).joinpath(source.name())
             write(destination, read(source)?)?
-    mut selected = request
+    mut selected = request.clone()
     selected.project = relocated.0
     first = build_rust_tests(selected)?
     second = build_rust_tests(selected)?

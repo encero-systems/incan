@@ -198,7 +198,7 @@ def check_plan_selection_option(
 ) -> Result[None, str]:
     """Observe the ordinary invocation and its completion without installing a driver fixture."""
     io_result(root.mkdir(true, true))?
-    mut receiving = toolchain
+    mut receiving = toolchain.clone()
     receiving.driver = "/bin/echo"
     if expected_exit != 0:
         receiving.driver = "/usr/bin/false"

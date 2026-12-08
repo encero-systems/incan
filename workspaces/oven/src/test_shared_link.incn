@@ -141,9 +141,9 @@ def carrier_toolchain(scratch: Path, carrier: Path, programs: list[Path] = []) -
 
 def program_unit(root: Path, standalone: bool = false) -> Result[UnitDescription, str]:
     """A debug program unit with one source and no dependencies, with or without a manifest."""
-    mut sources = root
-    if not standalone:
-        sources = root.joinpath("src")
+    sources = match standalone:
+        true => root
+        false => root.joinpath("src")
     make_directory(sources)?
     if not standalone:
         write(root.joinpath("loaf.toml"), "[project]\nname = \"app\"\nversion = \"0.1.0\"\n")?
