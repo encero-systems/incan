@@ -323,12 +323,10 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             if read.fact == bir::OwnershipFact::Clone
                 && read.place.projection.is_empty()
                 && read.place.local_id().is_some_and(|local|
-                    self.locals[local.index()].origin == bir::LocalOrigin::UserBinding));
-        if owned_source
-            && tuple_type_elements(ty).is_some()
-            && self.payload_needs_owned_transfer(ty)
-            && self.input_alias_source(source).is_none()
-        {
+                    self.native_enum_payload_bindings.contains(&local)
+                        || (self.locals[local.index()].origin == bir::LocalOrigin::UserBinding
+                            && self.input_alias_source(source).is_none())));
+        if owned_source && tuple_type_elements(ty).is_some() && self.payload_needs_owned_transfer(ty) {
             return self.push_assign_temp(bir::Rvalue::Use(value), ty.clone(), scope, span, out);
         }
         value
