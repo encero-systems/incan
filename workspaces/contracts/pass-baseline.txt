@@ -490,6 +490,7 @@ interop/calls/native_guarded_option_handles
 interop/calls/native_receivers_and_traits
 interop/calls/reused_non_clone_native_owner_refused
 interop/calls/source_result_with_native_payload
+interop/calls/take_option_file_lock
 interop/cli/rust_derived_clone_path_on_newtype_and_model
 interop/codegen/rust_core_string_slice_add_assign
 interop/codegen/toml_edit_traversal
