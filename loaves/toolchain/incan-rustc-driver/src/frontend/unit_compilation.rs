@@ -305,6 +305,9 @@ impl CheckedUnit<'_> {
         drop(self.program);
         drop(dependencies.graph_body_records);
         drop(dependencies.namespace_pages);
+        // Native compilation consumes the Plan and the selected libraries. Keep the generation-guarded path views
+        // for the next edit, but retire this request's decoded installed groups before the footprint decision.
+        incan_frontend::loaf_index::settle_retained_loaves(true);
         // The checked program, its Body IR and the lowering's temporaries are gone; return their pages before rustc
         // runs here or the footprint that decides a handoff is read, so neither counts the frontend's freed
         // heap.

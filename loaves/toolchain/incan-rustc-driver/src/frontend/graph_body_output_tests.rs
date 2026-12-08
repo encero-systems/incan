@@ -174,7 +174,7 @@ fn bodies_without_their_own_body_ir_row_are_fallback_owners() -> Result<(), Box<
         "pub get = partial route(method=\"GET\")\n\n",
         "def main() -> None:\n    println(get(path=\"/\"))\n",
     );
-    let (output, scratch) = attached_output(source, "fallbacks")?;
+    let (mut output, scratch) = attached_output(source, "fallbacks")?;
     let fallbacks: Vec<(&str, &str)> = output
         .fallbacks
         .iter()
@@ -214,8 +214,21 @@ fn bodies_without_their_own_body_ir_row_are_fallback_owners() -> Result<(), Box<
         assert_eq!(witness.bindings, restored);
     }
     assert!(output.values.iter().any(|value| value.name == "route"));
+    let body_bytes = output.namespaces[0].body_ir.clone();
+    output.namespaces[0].call_contracts = Some(Vec::new());
+    let output_path = scratch
+        .canonicalize()?
+        .join(format!("bodies{}", ranked_executable_suffix()));
+    output.publish(&incan_frontend::checker_records::GraphBodyRecords::default())?;
+    let selected = internal_models_native::compiled_body_rows::published_namespace_view(&super::compiled_row_path(
+        &output_path,
+        0,
+    ))?;
+    let retained = internal_models_native::checker_records::published_namespace_body(&selected)
+        .map_err(|error| format!("{error:?}"))?;
     library_census_preserves_unavailable_owners(&scratch.canonicalize()?)?;
     std::fs::remove_dir_all(&scratch)?;
+    assert_eq!(retained.0.as_bytes(), body_bytes.as_slice());
     Ok(())
 }
 
