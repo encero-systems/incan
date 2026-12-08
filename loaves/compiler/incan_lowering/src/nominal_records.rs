@@ -13,6 +13,7 @@ use incan_semantics_core::stable_identity::StableDeclarationId;
 use incan_semantics_core::{
     CanonicalSymbolId, CompilerNodeId, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin,
 };
+use internal_models_native::library_declaration_rows::LibraryDeclarationKey;
 use internal_models_native::namespace_layout_records::PlanFrameWitness;
 use internal_models_native::namespace_nominal_records::NominalFrameFacts;
 use std::collections::{BTreeMap, HashMap};
@@ -80,6 +81,13 @@ pub struct RecordedLayouts {
     enums: HashMap<CanonicalSymbolId, (String, String)>,
     frames: HashMap<String, Arc<RecordedPlanFrames>>,
     pub(crate) executables: HashMap<String, Arc<dyn crate::NamespaceExecutableSource>>,
+    rust: Option<Arc<dyn RustDeclarationSource>>,
+}
+
+/// Authenticated Rust declarations selected by the current compilation's native bindings.
+pub trait RustDeclarationSource: std::fmt::Debug + Send + Sync {
+    /// Resolve a checked lookup spelling to the defining library and declaration key. A re-export selects its target.
+    fn definition(&self, path: &str) -> Option<(String, LibraryDeclarationKey)>;
 }
 
 /// Read the positioned Plan inputs from one independently authenticated namespace companion.
@@ -162,6 +170,11 @@ impl RecordedPlanFrames {
 }
 
 impl RecordedLayouts {
+    /// Bind native layouts to the same admitted declaration source the checker used.
+    pub fn select_rust_declarations(&mut self, source: Arc<dyn RustDeclarationSource>) {
+        self.rust = Some(source);
+    }
+
     /// Identify editable source namespaces that have an exact produced or selected placement roster.
     pub(crate) fn has_source_roster(&self, module: &str) -> bool {
         self.frames.contains_key(module)
@@ -457,7 +470,7 @@ fn describe_new_rows(program: &mut ProgramContext) {
                 },
                 Ok,
             );
-        let row = source_nominal(NominalKind::Model, &declaration.canonical, witness);
+        let row = declaration_nominal(&recorded, NominalKind::Model, &declaration.canonical, witness);
         described.models.push((row, model_symbol(&declaration.name)));
     }
     for declaration in &enums[described.enums.len()..] {
@@ -479,7 +492,7 @@ fn describe_new_rows(program: &mut ProgramContext) {
                 },
                 Ok,
             );
-        let row = source_nominal(NominalKind::Enum, &declaration.canonical, witness);
+        let row = declaration_nominal(&recorded, NominalKind::Enum, &declaration.canonical, witness);
         described.enums.push((row, model_symbol(&carrier)));
     }
     let start = described.statics.len();
@@ -558,8 +571,9 @@ pub fn retain_named_scalar(
     Ok(references)
 }
 
-/// Combine the existing stable declaration identity with its closed specialization and complete checked version.
-fn source_nominal(
+/// Combine an admitted declaration identity with its closed specialization and complete checked version.
+fn declaration_nominal(
+    recorded: &RecordedLayouts,
     kind: NominalKind,
     canonical: &CanonicalSymbolId,
     witness: Result<(String, String), String>,
@@ -569,15 +583,21 @@ fn source_nominal(
         identity: String::new(),
         digest: String::new(),
     };
-    let Some(stable) = StableDeclarationId::from_canonical(canonical, None, None) else {
-        return unnamed;
-    };
     let Ok((specialization, version)) = witness else {
         return unnamed;
     };
+    let identity = match &canonical.origin {
+        SymbolOrigin::RustCrate(path) => recorded
+            .rust
+            .as_ref()
+            .and_then(|source| source.definition(&path.join("::")))
+            .and_then(|(library, key)| semantic_digest(&("rust", library, key.kind.name(), key.identity)).ok()),
+        _ => StableDeclarationId::from_canonical(canonical, None, None).map(|stable| stable.render_compact()),
+    };
+    let Some(identity) = identity else { return unnamed };
     ProductNominal {
         kind,
-        identity: format!("{}#{specialization}", stable.render_compact()),
+        identity: format!("{identity}#{specialization}"),
         digest: version,
     }
 }

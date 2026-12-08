@@ -226,6 +226,50 @@ fn an_alias_lookup_does_not_restore_the_whole_item() -> Result<(), String> {
     Ok(())
 }
 
+/// A re-export names the same declaration as its defining library without restoring the full metadata item.
+#[test]
+fn native_layout_identity_follows_the_definition_row() -> Result<(), RustAbiCacheError> {
+    let path = "demo::Shape";
+    let alias = "facade::PublicShape";
+    let key = LibraryDeclarationKey {
+        kind: LibraryDeclarationKind::Class,
+        identity: path.to_owned(),
+    };
+    let definition = NativeDeclaration {
+        definition: key.clone(),
+        defining_library: "demo".into(),
+        exporting_library: None,
+        alias: None,
+        references: Vec::new(),
+        fields: Vec::new(),
+        body_digest: None,
+    };
+    let exported = NativeDeclaration {
+        exporting_library: Some("facade".into()),
+        alias: Some(LibraryDeclarationKey {
+            kind: LibraryDeclarationKind::Alias,
+            identity: alias.to_owned(),
+        }),
+        ..definition.clone()
+    };
+    let facts = NativeFacts {
+        items: BTreeMap::from([
+            (path.to_owned(), type_item(path, None, 10_000)),
+            (alias.to_owned(), type_item(alias, None, 0)),
+            ("demo::Projection".into(), type_item("demo::Projection", None, 0)),
+        ]),
+        declarations: BTreeMap::from([(path.to_owned(), definition), (alias.to_owned(), exported)]),
+    };
+    let cache = RustAbiCache::decode_owned(encode_native_facts(&facts)?)?;
+    let selected = Some(Some(("demo".to_owned(), key)));
+    assert_eq!(cache.declaration_identity(path)?, selected);
+    assert_eq!(cache.declaration_identity(alias)?, selected);
+    assert_eq!(cache.declaration_identity("demo::Projection")?, Some(None));
+    assert_eq!(cache.declaration_identity("demo::Missing")?, None);
+    assert_eq!(cache.full_item_restorations(), 0);
+    Ok(())
+}
+
 #[test]
 fn abi_items_cases() {
     run_mut_rows(ABI_ITEMS_CASES, items);

@@ -35,6 +35,14 @@ use serde::{Deserialize, Serialize};
 
 use indexed::SchemaHashes;
 
+/// A checked path projection's underlying definition, and the original binding when that path was an alias.
+struct SelectedDefinition {
+    key: LibraryDeclarationKey,
+    row: InternedDeclarationCell,
+    alias: Option<(LibraryDeclarationKey, u32)>,
+    exported: bool,
+}
+
 /// The current layout stores Crumb declaration records. Earlier layouts contribute only re-extraction indexes.
 pub const RUST_ABI_CACHE_VERSION: u32 = 15;
 
@@ -557,6 +565,30 @@ impl RustAbiCache {
             })
     }
 
+    /// Project the defining library and key of the selected lookup without restoring its checker metadata.
+    /// A legacy lookup still claims its path, but supplies no declaration authority.
+    pub(crate) fn declaration_identity(
+        &self,
+        path: &str,
+    ) -> Result<Option<Option<(String, LibraryDeclarationKey)>>, RustAbiCacheError> {
+        let Some(&location) = self.index.get(path).filter(|_| !declaration::is_record_address(path)) else {
+            return Ok(None);
+        };
+        let (block, range) = self.record_bytes(location)?;
+        let (_, item) = split_record(block.get(range).ok_or_else(malformed_cache)?)?;
+        match item.split_first() {
+            Some((&0, _)) => Ok(Some(None)),
+            Some((&1, projection)) => {
+                let selected: declaration::PathRecord =
+                    strings::decode(projection, &self.strings).map_err(RustAbiCacheError::Record)?;
+                let definition = self.selected_definition(selected.key)?;
+                let library = indexed::symbol_text(&self.strings, definition.row.library)?.to_owned();
+                Ok(Some(Some((library, definition.key))))
+            }
+            _ => Err(malformed_cache()),
+        }
+    }
+
     /// Read whether one path is a type alias without restoring the item's complete owned metadata record.
     ///
     /// The record prefix contains only the alias target and its type parameters. It shares the record's string table,
@@ -616,23 +648,18 @@ impl RustAbiCache {
         path: &str,
         selected: declaration::PathRecord,
     ) -> Result<NativeLookup, RustAbiCacheError> {
-        let row = self.declaration_row(&selected.key)?;
-        let exported = row.exported;
-        let (key, definition, alias, exporting_library) = if selected.key.kind == LibraryDeclarationKind::Alias {
-            let [target] = <[LibraryDeclarationKey; 1]>::try_from(self.declaration_references(&row)?)
-                .map_err(|_| malformed_cache())?;
-            if target.kind == LibraryDeclarationKind::Alias {
-                return Err(malformed_cache());
-            }
-            let definition = self.declaration_row(&target)?;
-            (
-                target,
-                definition,
-                Some(selected.key),
-                Some(indexed::symbol_text(&self.strings, row.library)?.to_owned()),
-            )
-        } else {
-            (selected.key, row, None, None)
+        let SelectedDefinition {
+            key,
+            row: definition,
+            alias,
+            exported,
+        } = self.selected_definition(selected.key)?;
+        let (alias, exporting_library) = match alias {
+            Some((key, library)) => (
+                Some(key),
+                Some(indexed::symbol_text(&self.strings, library)?.to_owned()),
+            ),
+            None => (None, None),
         };
         let (kind, fields) = if incan_lang::interop::metadata::rust_thread_safety_owner(path).is_some() {
             declaration::restore_storage(
@@ -667,6 +694,32 @@ impl RustAbiCache {
                 body_digest: definition.body_digest,
                 fields,
             }),
+        })
+    }
+
+    /// Resolve the distinct alias and definition rows through the same authority for all path projections.
+    fn selected_definition(&self, key: LibraryDeclarationKey) -> Result<SelectedDefinition, RustAbiCacheError> {
+        let row = self.declaration_row(&key)?;
+        let exported = row.exported;
+        if key.kind != LibraryDeclarationKind::Alias {
+            return Ok(SelectedDefinition {
+                key,
+                row,
+                alias: None,
+                exported,
+            });
+        }
+        let [target] = <[LibraryDeclarationKey; 1]>::try_from(self.declaration_references(&row)?)
+            .map_err(|_| malformed_cache())?;
+        if target.kind == LibraryDeclarationKind::Alias {
+            return Err(malformed_cache());
+        }
+        let definition = self.declaration_row(&target)?;
+        Ok(SelectedDefinition {
+            key: target,
+            row: definition,
+            alias: Some((key, row.library)),
+            exported,
         })
     }
 

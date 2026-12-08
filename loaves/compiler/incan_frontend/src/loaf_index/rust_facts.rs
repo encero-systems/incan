@@ -1,7 +1,7 @@
 //! Rust facts admitted by this unit's bounded extractions.
 
 use super::{LoafIndex, LoafIndexError, LoafNamespace};
-use crate::rust_abi_cache::{NativeDeclaration, NativeLookup, RustAbiCache};
+use crate::rust_abi_cache::{LibraryDeclarationKey, NativeDeclaration, NativeLookup, RustAbiCache};
 use incan_lang::interop::RustItemMetadata;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -22,6 +22,11 @@ impl LoafIndex {
     /// Return the defining origin of the same selected lookup, including on an already resolved path.
     pub fn rust_abi_origin(&self, path: &str) -> Option<Arc<NativeDeclaration>> {
         self.rust_abi_fact(path, |fact| fact.declaration.clone())?
+    }
+
+    /// Name the same selected Rust definition without rehydrating whole checker items after checking releases them.
+    pub fn rust_declaration_identity(&self, path: &str) -> Option<(String, LibraryDeclarationKey)> {
+        self.resolve_rust_fact(path, |_| None, RustAbiCache::declaration_identity)?
     }
 
     /// Report a checker's read while the winning metadata and declaration share the resolution memo entry.

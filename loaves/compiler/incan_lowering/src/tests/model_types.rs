@@ -4,10 +4,12 @@ use incan_lang::lang::derives::{self, DeriveId};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use incan_mir_plan_native::{Carrier, EnumDeclaration, ListLeaf, PlanType};
+use incan_mir_plan_native::{
+    Carrier, EnumDeclaration, ListLeaf, NominalKind, NominalReference, PlanType, describe_nominals,
+};
 use incan_semantics_core::body_ir::{
     BodyIrModule, NewtypeDeserialize, NewtypeStringConversion, NominalDeclaration, native_enum_declaration,
-    native_opaque_nominal, nominal_carrier_key, rust_item_identity,
+    native_nominal_module, native_opaque_nominal, nominal_carrier_key, rust_item_identity,
 };
 use incan_semantics_core::{
     CanonicalSymbolId, CompilerNodeId, HirSourceSpan, IncanType, SemanticSourceTargetKind, SymbolNamespace,
@@ -15,11 +17,14 @@ use incan_semantics_core::{
 };
 
 use incan_semantics_core::semantic_digest::{enum_layout_witness, model_layout_witness};
+use internal_models_native::library_declaration_rows::{LibraryDeclarationKey, LibraryDeclarationKind};
 
 use crate::models::model_type;
 use crate::native_type_identity::{argument_identities, constructor_index};
 use crate::nominal_instances::{NominalInstance, close_layout};
-use crate::nominal_records::{RecordedLayouts, computed_layout_witnesses, unit_product_nominals};
+use crate::nominal_records::{
+    RecordedLayouts, RustDeclarationSource, computed_layout_witnesses, unit_product_nominals,
+};
 use crate::options::retain_carrier;
 use crate::program_context::synthetic_program_context;
 use crate::symbols::model_symbol;
@@ -146,6 +151,17 @@ fn native_enum_layout_authenticates_its_variant_payload() -> Result<(), String> 
     let a = enum_layout_witness(&before).map_err(|error| error.to_string())?;
     let b = enum_layout_witness(&after).map_err(|error| error.to_string())?;
     assert!(a.0 == b.0 && a.1 != b.1);
+
+    let owner = identity("Payload");
+    let key = carrier_key(&owner)?;
+    let mut projected = native_enum_declaration("std::option::Option", Vec::new(), payload(&key))
+        .ok_or("missing native enum payload")?;
+    let scope = native_nominal_module(&projected.canonical).ok_or("missing native declaration scope")?;
+    let module = BodyIrModule::declarations_only(scope);
+    projected.named_type_identities = Arc::new(BTreeMap::from([(key.clone(), owner)]));
+    assert!(module.is_well_formed_native_enum_declaration(&projected));
+    projected.variants[0].fields = vec![IncanType::Named("Y".into())];
+    assert!(!module.is_well_formed_native_enum_declaration(&projected));
     Ok(())
 }
 
@@ -203,6 +219,66 @@ fn an_edit_that_changes_no_model_computes_no_layout_witness() -> Result<(), Stri
         edited.described == digested.described,
         "a digested row differs from its recorded witness"
     );
+    Ok(())
+}
+
+/// The request admits one Rust native definition, reached through a public re-export.
+#[derive(Debug)]
+struct NativeModelRecords;
+
+impl RustDeclarationSource for NativeModelRecords {
+    /// Only the checked public spelling selects this definition.
+    fn definition(&self, path: &str) -> Option<(String, LibraryDeclarationKey)> {
+        (path == "facade::PublicShape").then(|| {
+            (
+                "shapes".into(),
+                LibraryDeclarationKey {
+                    kind: LibraryDeclarationKind::Class,
+                    identity: "shapes::layout::Shape".into(),
+                },
+            )
+        })
+    }
+}
+
+/// An opaque native model can name its slot only once its Rust definition has been admitted.
+#[test]
+fn native_layout_identity_comes_from_its_record() -> Result<(), String> {
+    let mut module = BodyIrModule::declarations_only("app".into());
+    let source = rust_item_identity("facade::PublicShape").ok_or("missing Rust path")?;
+    let mut layout = native_opaque_nominal(&source, 0).ok_or("missing native layout")?;
+    let scope = native_nominal_module(&source).ok_or("missing native declaration scope")?;
+    let declaration_module = BodyIrModule::declarations_only(scope);
+    let owner = identity("Payload");
+    let carrier = carrier_key(&owner)?;
+    let mut field = source;
+    field.declaration_name = "value".into();
+    field.kind = SemanticSourceTargetKind::Field;
+    field.namespace = SymbolNamespace::Member;
+    layout.fields = vec![field.declaration_name.clone()];
+    layout.field_identities = vec![field];
+    layout.field_types = vec![IncanType::Named(carrier.clone())];
+    layout.field_public = vec![true];
+    let bindings = Arc::new(BTreeMap::from([(carrier.clone(), owner)]));
+    layout.named_type_identities = Arc::new(BTreeMap::from([(carrier, identity("Other"))]));
+    assert!(!declaration_module.is_well_formed_nominal_declaration(&layout));
+    layout.named_type_identities = bindings;
+    assert!(declaration_module.is_well_formed_nominal_declaration(&layout));
+    let reference = NominalReference::unnamed(NominalKind::Model, 0);
+    module.nominal_declarations.push(layout);
+    let constructors = Arc::new(constructor_index(&module.nominal_declarations));
+    let mut unresolved = synthetic_program_context(&module, Arc::clone(&constructors));
+    let unit = unit_product_nominals(&mut unresolved, &[]);
+    assert!(describe_nominals(std::slice::from_ref(&reference), &unit).is_err());
+
+    let mut ready = synthetic_program_context(&module, constructors);
+    Arc::make_mut(&mut ready.recorded).select_rust_declarations(Arc::new(NativeModelRecords));
+    let admitted = unit_product_nominals(&mut ready, &[]);
+    let nominal = describe_nominals(&[reference], &admitted)?;
+    let identity =
+        incan_semantics_core::semantic_digest::semantic_digest(&("rust", "shapes", "class", "shapes::layout::Shape"))
+            .map_err(|error| error.to_string())?;
+    assert!(nominal[0].identity.starts_with(&format!("{identity}#")));
     Ok(())
 }
 
