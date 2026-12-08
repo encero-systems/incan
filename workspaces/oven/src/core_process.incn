@@ -1,12 +1,16 @@
 """Thin OS process facilities with an opaque retained child handle for disposable service startup."""
 
 from rust::std::env import VarError, current_exe, var as launch_variable
+from rust::std::fs import File
+from rust::std::io import Read
 from rust::std::os::unix::process import CommandExt
-from rust::std::process import Child, Command, Stdio
+from rust::std::process import Child, Command, ExitStatus, Stdio
 from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from files import open_stream
 from home_paths import home, release_directory
-from request_environment import issuing_executable
-from pub::incan_platform.children import ChildTerminal, OwnedChild
+from request_environment import issuing_executable, temporary_root
+from pub::incan_platform.children import ChildTerminal, OwnedChild, spawn_unmasked
 from pub::incan_platform.toolchain_location import OVEN_MEMBER, executable_generation
 
 
@@ -86,7 +90,7 @@ pub def spawn_detached(executable: str, arguments: list[str], environment: dict[
         command.env("INCAN_HOME", home()?.0)
     command.current_dir(resident_directory()?.0)
     command.stdin(Stdio.null()).stdout(Stdio.null()).stderr(Stdio.null()).process_group(0)
-    child = command.spawn().map_err((error) => f"cannot start service: {error}")?
+    child = spawn_unmasked(command).map_err((error) => f"cannot start service: {error}")?
     return Ok(Process.from_child(child))
 
 
@@ -95,6 +99,41 @@ pub def set_environment(mut command: BorrowedMut[Command], environment: dict[str
     command.env_clear()
     for name in sorted([key for key in environment.keys()]):
         command.env(name, environment[name])
+
+
+pub def wait_for_command(mut command: BorrowedMut[Command], program: str) -> Result[ExitStatus, str]:
+    """Wait for the exact child through its process handle, independently of inherited streams."""
+    mut child = spawn_unmasked(command).map_err((error) => f"cannot start {program}: {error}")?
+    return child.wait().map_err((error) => f"cannot wait for {program}: {error}")
+
+
+pub def capture_command(
+    mut command: BorrowedMut[Command], program: str,
+) -> Result[tuple[ExitStatus, bytes, bytes], str]:
+    """
+    Capture a child's stdout and stderr until that child exits. Regular files let the caller finish even when a
+    descendant still owns either stream. Each read is limited to the length observed after the child's exit.
+    """
+    parent = Path(temporary_root()?)
+    scratch = TemporaryDirectory.try_new_with("incan-console-", "", Some(parent)).map_err(
+        (error) => error.message(),
+    )?
+    stdout = scratch.path().joinpath("stdout")
+    stderr = scratch.path().joinpath("stderr")
+    command.stdout(Stdio.from(open_stream(stdout.0)?))
+    command.stderr(Stdio.from(open_stream(stderr.0)?))
+    status = wait_for_command(command, program)?
+    return Ok((status, finished_stream(stdout)?, finished_stream(stderr)?))
+
+
+def finished_stream(path: Path) -> Result[bytes, str]:
+    """Read the fixed extent that exists when the foreground child has ended."""
+    mut file = File.open(path.0).map_err((error) => f"cannot open {path.0}: {error}")?
+    limit = file.metadata().map_err((error) => f"cannot measure {path.0}: {error}")?.len()
+    mut reader = Read.by_ref(file).take(limit)
+    mut captured: bytes = b""
+    _ = reader.read_to_end(captured).map_err((error) => f"cannot read {path.0}: {error}")?
+    return Ok(captured)
 
 
 pub def service_inputs(compiler: bool = false) -> Result[dict[str, str], str]:

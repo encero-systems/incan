@@ -676,6 +676,9 @@ class Coordinator:
         """Process bounded replies without reading ahead of the original caller's available credits."""
         for _turn in range(8):
             if not slot.channel.transport.readable().map_err(transport)?:
+                # A descendant that inherited the command socket cannot keep an exited settlement's slot active.
+                if let Some(terminal) = slot.process.settle().map_err(transport)?:
+                    return Err(transport(f"engine settlement {slot.process.pid()} {terminal.describe()}"))
                 break
             if not self.state.stopping:
                 if let Some(active) = slot.active:
