@@ -3,10 +3,10 @@
 
 from rust::std::sync import Arc, Mutex
 
-def inspect_then_take(observed: Arc[int], owner: Option[tuple[Arc[int], Mutex[int]]]) -> None:
-    println(Arc.strong_count(observed))
+def inspect_then_take(observed: Mutex[int], owner: Option[tuple[Arc[int], Mutex[int]]]) -> None:
+    println(observed.is_poisoned())
     println(owner.is_some())
 
 def main() -> None:
     owner: tuple[Arc[int], Mutex[int]] = (Arc.new(4), Mutex.new(7))
-    inspect_then_take(owner.0, Some(owner))
+    inspect_then_take(owner.1, Some(owner))
