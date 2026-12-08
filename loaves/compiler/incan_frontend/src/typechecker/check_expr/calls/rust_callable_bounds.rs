@@ -249,9 +249,22 @@ impl TypeChecker {
                 _ => continue,
             };
             for capture in &captures {
-                if matches!(capture.ty, ResolvedType::Ref(_) | ResolvedType::RefMut(_))
-                    || self.native_thread_safety(&capture.ty, marker) != Some(true)
-                {
+                let borrowed = matches!(capture.ty, ResolvedType::Ref(_) | ResolvedType::RefMut(_));
+                let proven = if borrowed {
+                    Some(false)
+                } else {
+                    self.native_thread_safety(&capture.ty, marker)
+                };
+                if proven.is_none() {
+                    self.errors
+                        .push(crate::diagnostics::errors::rust_thread_safety_evidence_missing(
+                            &self.diagnostic_type(&capture.ty),
+                            marker,
+                            expression.span,
+                        ));
+                    return;
+                }
+                if proven == Some(false) {
                     self.errors
                         .push(crate::diagnostics::errors::rust_callback_capture_missing_auto_trait(
                             &capture.name,

@@ -13,7 +13,7 @@ use incan_driver::sources::captured_source_options;
 use incan_driver::unit::{UnitDescription, UnitKind};
 use incan_frontend::loaf_index::LoafIndex;
 use incan_frontend::rust_abi_cache::{NativeFacts, encode_native_facts};
-use incan_lang::interop::{RustFunctionSig, RustItemKind, RustTraitAssoc};
+use incan_lang::interop::{RustFunctionSig, RustItemKind, RustTraitAssoc, RustVisibility, rust_thread_safety_key};
 use internal_models_native::library_declaration_rows::{LibraryDeclarationRow, encode_library_declaration};
 use serde::Serialize;
 
@@ -50,10 +50,17 @@ pub(crate) fn prepare(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
         })
         .map_err(|error| error.message)?;
     let paths = rust_paths(&unit, &session)?;
+    let published = session.loaves().published_rust_record_paths()?;
     let mut uncovered = session.uncovered_rust_paths(&paths).map_err(|error| error.message)?;
     uncovered.extend(uncovered_signature_paths(
         session.loaves(),
         &paths,
+        &dependencies.externs,
+    ));
+    uncovered.extend(uncovered_storage_paths(
+        session.loaves(),
+        &paths,
+        &published,
         &dependencies.externs,
     ));
     let routes = type_route_demand(
@@ -77,7 +84,7 @@ pub(crate) fn prepare(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
     };
     let mut inventory = paths;
     inventory.extend(uncovered.iter().cloned());
-    inventory.extend(session.loaves().published_rust_record_paths()?);
+    inventory.extend(published);
     inventory.extend(native.items.keys().filter(|path| !path.starts_with('\0')).cloned());
     let directory = Path::new(output);
     let payload = directory.join("facts.rustabi");
@@ -164,29 +171,80 @@ fn uncovered_signature_paths(
         let Some(metadata) = index.rust_abi_item(path) else {
             continue;
         };
-        match &metadata.kind {
-            RustItemKind::Function(function) => signature_paths(function, &roots, &mut paths),
-            RustItemKind::Type(info) => {
-                for method in &info.methods {
-                    signature_paths(&method.signature, &roots, &mut paths);
-                }
-                if let Some(target) = &info.alias_target {
-                    type_paths(target, &roots, &mut paths);
-                }
-            }
-            RustItemKind::Trait(info) => {
-                for item in &info.items {
-                    if let RustTraitAssoc::Function { signature, .. } = item {
-                        signature_paths(signature, &roots, &mut paths);
-                    }
-                }
-            }
-            RustItemKind::Constant { type_display } => type_paths(type_display, &roots, &mut paths),
-            _ => {}
-        }
+        item_signature_paths(&metadata.kind, &roots, &mut paths);
     }
     paths.retain(|path| index.rust_abi_item(path).is_none());
     paths
+}
+
+/// Demand missing storage independently of an admitted item signature. Use linked public spellings so a type
+/// behind a re-export remains reachable without granting access to its defining module.
+pub(crate) fn uncovered_storage_paths(
+    index: &LoafIndex,
+    authored: &BTreeSet<String>,
+    published: &BTreeSet<String>,
+    externs: &[(String, PathBuf)],
+) -> BTreeSet<String> {
+    let roots = externs.iter().map(|(name, _)| name.as_str()).collect::<BTreeSet<_>>();
+    if roots.is_empty() {
+        return BTreeSet::new();
+    }
+    let mut surface = authored
+        .union(published)
+        .filter(|path| path.split_once("::").is_some_and(|(root, _)| roots.contains(root)))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let mut visited = BTreeSet::new();
+    let mut storage = BTreeSet::new();
+    while let Some(path) = surface.pop_first() {
+        if !visited.insert(path.clone()) {
+            continue;
+        }
+        let Some(item) = index
+            .rust_abi_item(&path)
+            .filter(|item| item.visibility == RustVisibility::Public)
+        else {
+            continue;
+        };
+        if let RustItemKind::Type(info) = &item.kind {
+            if let Some(alias) = &info.alias_target {
+                type_paths(alias, &roots, &mut surface);
+            } else {
+                let owner = item.definition_path.as_deref().unwrap_or(&path);
+                if !index.has_rust_thread_safety(owner) {
+                    storage.insert(rust_thread_safety_key(&path));
+                }
+            }
+        }
+        if authored.contains(&path) || published.contains(&path) {
+            item_signature_paths(&item.kind, &roots, &mut surface);
+        }
+    }
+    storage
+}
+
+/// Follow public signature edges already admitted by the same reader that selects the storage owner.
+fn item_signature_paths(kind: &RustItemKind, roots: &BTreeSet<&str>, paths: &mut BTreeSet<String>) {
+    match kind {
+        RustItemKind::Function(function) => signature_paths(function, roots, paths),
+        RustItemKind::Type(info) => {
+            for method in &info.methods {
+                signature_paths(&method.signature, roots, paths);
+            }
+            if let Some(target) = &info.alias_target {
+                type_paths(target, roots, paths);
+            }
+        }
+        RustItemKind::Trait(info) => {
+            for item in &info.items {
+                if let RustTraitAssoc::Function { signature, .. } = item {
+                    signature_paths(signature, roots, paths);
+                }
+            }
+        }
+        RustItemKind::Constant { type_display } => type_paths(type_display, roots, paths),
+        _ => {}
+    }
 }
 
 /// Name the linked native types in a callable's checked argument and result displays.

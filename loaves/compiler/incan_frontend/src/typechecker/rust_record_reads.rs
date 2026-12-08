@@ -39,6 +39,13 @@ impl<T: Clone> RustReadMemo<T> {
         self.answer.clone()
     }
 
+    /// Whether this proof reached a native owner's storage selector that the selected facts do not supply.
+    pub(super) fn lacks_thread_safety_record(&self) -> bool {
+        self.reads.0.iter().any(|(path, selection)| {
+            *selection == Selection::Absent && incan_lang::interop::metadata::rust_thread_safety_owner(path).is_some()
+        })
+    }
+
     /// Retain the answer beside its evidence. The active owner receives the same evidence on the miss.
     pub(super) fn capture(checker: &TypeChecker, evaluate: impl FnOnce() -> T) -> (T, Self) {
         let mut enclosing = checker.native_queries.rust_record_reads.take();
