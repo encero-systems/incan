@@ -1,0 +1,19 @@
+"""The filenames of durable Rust declaration sets in their native publication layout."""
+
+from std.fs import Path
+from toolchain_types import NativeCrate
+
+
+pub def declaration_set(graph: Path) -> Path:
+    """The declaration set emitted alongside a graph by the same driver invocation."""
+    return Path(graph.0 + ".rustabi")
+
+
+pub def linked_record_path(native: NativeCrate) -> Path:
+    """Locate the record set by the archive's published crate name, regardless of the consumer's alias."""
+    artifact = Path(native.path)
+    name = artifact.name().split(".")[0].split("-")[0]
+    native_name = match name.startswith("lib"):
+        true => name[3:]
+        false => native.name
+    return declaration_set(artifact.parent().joinpath(native_name + ".incngraph"))

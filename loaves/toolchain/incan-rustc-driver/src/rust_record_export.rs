@@ -12,7 +12,7 @@ use incan_driver::session::{CompilationSession, RustFactsSetup};
 use incan_driver::sources::captured_source_options;
 use incan_driver::unit::{UnitDescription, UnitKind};
 use incan_frontend::loaf_index::LoafIndex;
-use incan_frontend::rust_abi_cache::{NativeFacts, encode_native_facts, rust_signature_row};
+use incan_frontend::rust_abi_cache::{NativeFacts, encode_native_facts};
 use incan_lang::interop::{RustFunctionSig, RustItemKind, RustTraitAssoc};
 use internal_models_native::library_declaration_rows::{LibraryDeclarationRow, encode_library_declaration};
 use serde::Serialize;
@@ -255,12 +255,12 @@ fn write_slots(
         if matches!(path.split("::").next(), Some("std" | "core" | "alloc")) {
             continue;
         }
-        let item = index.rust_abi_item(path);
-        let declaration = index.rust_abi_origin(path);
-        let selected = declaration.as_deref();
+        let lookup = index.rust_abi_record(path);
+        let item = lookup.as_ref().map(|lookup| &lookup.item);
+        let selected = lookup.as_ref().and_then(|lookup| lookup.declaration.as_ref());
         let slot = SelectedSlot {
             path,
-            item: item.as_deref(),
+            item,
             kind: selected.map(|record| record.definition.kind.name()),
             identity: selected.map(|record| record.definition.identity.as_str()),
             alias: selected
@@ -268,14 +268,15 @@ fn write_slots(
                 .map(|key| key.identity.as_str()),
             defining_library: selected.map(|record| record.defining_library.as_str()),
             exporting_library: selected.and_then(|record| record.exporting_library.as_deref()),
-            declaration_record: match (item.as_deref(), selected) {
-                (Some(item), Some(record))
+            declaration_record: match (lookup.as_ref(), selected) {
+                (Some(lookup), Some(record))
                     if incan_lang::interop::metadata::rust_thread_safety_owner(path).is_none() =>
                 {
-                    Some(hex::encode(encode_library_declaration(
-                        &record.definition,
-                        rust_signature_row(record, item)?,
-                    )?))
+                    lookup
+                        .signature_row()?
+                        .map(|row| encode_library_declaration(&record.definition, row))
+                        .transpose()?
+                        .map(hex::encode)
                 }
                 _ => None,
             },
