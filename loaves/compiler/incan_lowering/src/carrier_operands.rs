@@ -31,7 +31,9 @@ use crate::list_values::{cloned_list, sequence_read_storage};
 use crate::lists::exclusive_reference;
 use crate::lists::is_exclusive_borrow;
 use crate::lists::is_list;
-use crate::matches::{bind_enum_payload, bind_structural_pattern, enum_payload_read};
+use crate::matches::{
+    bind_enum_payload, bind_structural_pattern, enum_payload_read, move_pattern_place, pattern_tuple_moves,
+};
 use crate::numerics::numeric_carrier;
 use crate::operators::enum_comparison_tag;
 use crate::option_tests::{is_option_carrier, option_isinstance};
@@ -625,6 +627,12 @@ fn bind_nested_payload(
     let mut projection = FieldProjection::new(plan_index(slot), types[slot].clone());
     projection.variant = variant;
     let payload = appended_field(source, projection, span)?;
+    if pattern_tuple_moves(pattern) && source.projection == Projection::Whole {
+        // The checked move transfers the whole tuple out of this carrier's single payload slot.
+        forget_owned(builder, source.local);
+        let tuple = move_pattern_place(builder, &payload, span);
+        return bind_structural_pattern(builder, &tuple, pattern, span);
+    }
     match place_type(&builder.locals, &payload) {
         PlanType::Enum(nested_owner, _) => {
             let nested = carrier_pattern_slot(builder, nested_owner, pattern)?;
