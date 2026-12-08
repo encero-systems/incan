@@ -395,13 +395,16 @@ def record_json(
     """Translate records and enum payloads with declaration-ordered object keys."""
     mut named: dict[str, JsonValue] = {}
     description = description_for_type(storage_type, descriptions)
-    mut declared_fields = description.fields
     mut variant_name = ""
+    mut chosen: Option[int] = None
     if kind == FixtureValueKind.Enum:
-        for variant in description.variants:
+        for position, variant in enumerate(description.variants):
             if variant.identity == variant_identity:
                 variant_name = variant.name
-                declared_fields = variant.fields
+                chosen = Some(position)
+    declared_fields = match chosen:
+        Some(position) => description.variants[position].fields
+        None => description.fields
     for declared in declared_fields:
         for value in values:
             if value.identity == declared.identity:

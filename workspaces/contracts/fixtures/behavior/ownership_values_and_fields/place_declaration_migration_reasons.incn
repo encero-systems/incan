@@ -1,4 +1,4 @@
-# behavior: Place declarations warn for changed results or access without changing current outputs (RFC 129, #3531).
+# behavior: Explicit clones preserve writable snapshots while read-only declarations warn about owner changes (RFC 129, #3531).
 # expect-stdout:
 #   2
 #   2
@@ -6,24 +6,21 @@
 #   6
 #   17
 # expect-stderr-once:
-#   a writable alias requires a writable source
-#   a later read of the source would see the write through this alias
 #   the owner is changed while this loan is live
 #   the owner is replaced or moved while this loan is live
-#   the source is separately accessed while an overlapping loan is live
 
 model Page:
     count: int
 
 def read_only() -> int:
     source = 1
-    mut value: int = source
+    mut value: int = source.clone()
     value += 1
     return value
 
 def write_observed() -> int:
     mut page = Page(count=2)
-    mut value = page.count
+    mut value = page.count.clone()
     value = 3
     return page.count
 
@@ -41,7 +38,7 @@ def replaced_owner() -> int:
 
 def separate_access() -> int:
     mut page = Page(count=8)
-    mut value = page.count
+    mut value = page.count.clone()
     before = page.count + 1
     return before + value
 

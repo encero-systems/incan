@@ -363,6 +363,7 @@ impl CheckContext<'_> {
                 let info = Arc::new(checker.into_type_info());
                 input_checks.extend(info.call_overlap_checks());
                 products.callable_inputs.record(idx, input_checks);
+                products.callable_inputs.record_place_aliases(idx, &info);
                 if products.defer_warnings {
                     products.callable_inputs.record_migration(idx, &info);
                 }
@@ -543,6 +544,7 @@ impl CheckProducts {
         self.type_infos.push(Arc::clone(&entry.type_info));
         self.callable_inputs
             .record(index, entry.type_info.call_overlap_checks().collect());
+        self.callable_inputs.record_place_aliases(index, &entry.type_info);
         self.callable_inputs.record_migration(index, &entry.type_info);
         self.namespace_bodies.push(None);
     }

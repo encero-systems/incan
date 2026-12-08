@@ -8,7 +8,7 @@ from rust::std::str import FromStr
 
 
 def traverse(item: Item, keys: list[str]) -> Item:
-    mut current = item
+    mut current = item.clone()
     for key in keys:
         match current.get(key):
             Some(child) => current = child

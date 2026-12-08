@@ -14,6 +14,17 @@ use super::{
 mod match_lowering;
 mod pattern_lowering;
 
+/// How a pattern may access the parts of its checked scrutinee.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PatternAccess {
+    /// Keep the ordinary Copy, clone, or owned-payload rules.
+    Ordinary,
+    /// Project through a local alias without taking ownership of its payload.
+    SharedAlias,
+    /// Reborrow the subject so changes through its pattern bindings reach the original place.
+    InPlace,
+}
+
 /// Read the requested pattern and tuple binding facts from a settled source body. Multiple lowered occurrences of
 /// one authored binding agree or leave it unresolved. The graph never infers ownership from local storage.
 pub(crate) fn settled_pattern_accesses(

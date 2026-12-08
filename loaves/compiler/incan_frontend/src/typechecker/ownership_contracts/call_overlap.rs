@@ -249,14 +249,24 @@ impl TypeChecker {
                 if projected.slot == owner.slot || !projected.place.overlaps(&owner.place) {
                     continue;
                 }
-                let alias = projected.alias.as_ref().or(owner.alias.as_ref());
+                let projected_access = self.prospective_call_access(call, projected);
+                // Rust's two-phase borrow: a declared `BorrowedMut[T]` alias passed whole before a later read of what
+                // it borrows is reserved until the call, so that read keeps the snapshot rule of any exclusive input.
+                let reserved = exclusive
+                    && owner.slot < projected.slot
+                    && owner.alias.is_some()
+                    && matches!(owner_type, ResolvedType::RefMut(_))
+                    && !matches!(
+                        projected_access,
+                        Some(IncanInputAccess::Exclusive | IncanInputAccess::Owned)
+                    );
+                let alias = projected.alias.as_ref().or(owner.alias.as_ref()).filter(|_| !reserved);
                 if aliases_only && alias.is_none() {
                     continue;
                 }
                 let Some(ty) = self.type_info.expr_type(projected.span) else {
                     continue;
                 };
-                let projected_access = self.prospective_call_access(call, projected);
                 if projected_access.is_none() {
                     continue;
                 }

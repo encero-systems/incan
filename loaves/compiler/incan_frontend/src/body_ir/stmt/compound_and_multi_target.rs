@@ -191,7 +191,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         if let Some(alias) = identity.and_then(|identity| self.input_alias(identity)) {
             return alias
                 .writable
-                .then(|| Some(alias.place.clone()))
+                .then(|| Some(self.alias_referent_place(alias)))
                 .ok_or_else(|| "explicit local alias does not permit writes".into());
         }
         let local = match identity {

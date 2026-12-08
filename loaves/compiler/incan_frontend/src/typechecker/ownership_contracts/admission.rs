@@ -185,6 +185,9 @@ impl TypeCheckInfo {
         callable: CallableSource<'_>,
         conditionals: bool,
     ) -> Result<Option<CheckedInputBody<'a>>, &'static str> {
+        if self.ordinary_place_body(owner) {
+            return Ok(None);
+        }
         let Some(proof) = self.checked_input_body(owner)? else {
             return Ok(None);
         };

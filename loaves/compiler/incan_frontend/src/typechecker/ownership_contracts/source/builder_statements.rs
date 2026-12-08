@@ -236,7 +236,7 @@ impl Builder<'_> {
                 reason: "returned-reference local dependency".into(),
             });
         }
-        if self.checker.type_info.assignment_binding_type(span) != Some(&mode.value_type) {
+        if !mode.declares(self.checker.type_info.assignment_binding_type(span)) {
             return Err(Unavailable {
                 span: mode.annotation,
                 reason: "local mode and checked value type disagree".into(),

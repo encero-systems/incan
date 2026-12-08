@@ -608,6 +608,12 @@ impl TypeCheckInfo {
             .get(&owner.declaration_span)
             .into_iter()
             .chain(self.declarations.method_bindings_by_span.get(&owner.declaration_span))
+            .chain(
+                self.declarations
+                    .body_ir_property_bindings
+                    .get(&owner.declaration_span)
+                    .map(|property| &property.callable),
+            )
             .any(|binding| binding.identity.as_ref() == Some(owner));
         if !declaration {
             return Err("explicit input proof has no matching callable declaration");
@@ -620,11 +626,16 @@ impl TypeCheckInfo {
         if &graph.owner != owner {
             return Err("explicit input graph belongs to another callable");
         }
-        let recomputed = flow::analyze(graph).map_err(|_| "explicit input body has an invalid source graph")?;
+        if graph.ordinary_place_aliases != self.ordinary_place_body(owner) {
+            return Err("input body profile differs from its checked declaration");
+        }
+        let recomputed = flow::analyze(graph).map_err(|_| "input body has an invalid source graph")?;
         if &recomputed != analysis || !analysis.conflicts.is_empty() {
             return Err("explicit input body has conflicting or stale source flow evidence");
         }
-        self.validate_input_invocations(owner, graph)?;
+        if !self.ordinary_place_body(owner) {
+            self.validate_input_invocations(owner, graph)?;
+        }
 
         // Current-source classifications are exact owner/type facts. Records restore this map empty and cannot
         // manufacture the authority; a fresh source check supplies it again when one of the new routes is needed.
@@ -810,7 +821,7 @@ impl TypeCheckInfo {
         {
             if local.kind != SemanticSourceTargetKind::Local
                 || self.resolved_write_identity(local.declaration_span, &local.declaration_name) != Some(local)
-                || self.resolved_write_type(local.declaration_span, &local.declaration_name) != Some(&mode.value_type)
+                || !mode.declares(self.resolved_write_type(local.declaration_span, &local.declaration_name))
             {
                 return Err("local ownership annotation has no matching checked value declaration");
             }

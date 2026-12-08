@@ -397,6 +397,10 @@ pub(in crate::typechecker) struct Graph {
     pub dictionary_lookups: BTreeMap<HirSourceSpan, DictionaryLookup>,
     /// Explicit local declarations retain their selected loan independently of display spelling.
     pub local_loans: BTreeMap<CanonicalSymbolId, LoanId>,
+    /// Place aliases in an ordinary callable validate source events without requiring an explicit call ABI.
+    pub(crate) ordinary_place_aliases: bool,
+    /// Noncopyable source accesses whose actual transfer depends on a settled callable or pattern.
+    pub(in crate::typechecker) pending_alias_accesses: Vec<super::place_bindings::PendingAccess>,
     /// Source-only RFC 129 declarations on this CFG. Executable flow and stored input records use the current
     /// accesses; migration diagnostics validate the prospective loans while the checked body is active.
     pub(in crate::typechecker) place_bindings: Vec<super::place_bindings::Binding>,
@@ -483,6 +487,8 @@ impl Graph {
             taking_moves: BTreeMap::new(),
             dictionary_lookups: BTreeMap::new(),
             local_loans: BTreeMap::new(),
+            ordinary_place_aliases: false,
+            pending_alias_accesses: Vec::new(),
             place_bindings: Vec::new(),
             place_binding_read_only_indices: BTreeMap::new(),
             prospective_store_reads: BTreeSet::new(),
@@ -634,11 +640,55 @@ pub(in crate::typechecker) struct Analysis {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::typechecker) struct InvalidGraph(pub &'static str);
 
+impl Graph {
+    /// A cloneable argument at a store leaves its source observable as a read in an ordinary callable.
+    pub(super) fn retain_observable_store_accesses(&mut self) {
+        for &index in &self.prospective_store_reads {
+            if let Event::Access { access, .. } = &mut self.nodes[index].event {
+                *access = Access::Read;
+            }
+        }
+    }
+
+    /// Isolate the place declaration's obligations from unrelated ordinary accesses checked by native planning.
+    /// Both sides of an overlap can involve an alias, including operations through a derived loan.
+    pub(super) fn concerns_local_alias(&self, conflict: &Conflict, aliases: &BTreeSet<LoanId>) -> bool {
+        let derived = |loan: LoanId| {
+            std::iter::successors(Some(loan), |id| self.loans[id.0].parent).any(|id| aliases.contains(&id))
+        };
+        let through_alias = |node: usize| match self.nodes[node].event {
+            Event::Borrow(loan) => derived(loan),
+            Event::Access { through, .. } => through.is_some_and(derived),
+            Event::Nothing => false,
+        };
+        through_alias(conflict.node)
+            || match conflict.kind {
+                ConflictKind::ActiveLoan(loan) | ConflictKind::UnavailableLoan(loan) => derived(loan),
+                ConflictKind::Moved(origin) => through_alias(origin),
+                ConflictKind::Permission => false,
+            }
+    }
+}
+
 /// Analyze resolved edges with backward loan liveness and forward may-move facts. These monotone finite sets
 /// converge over loop back-edges without a timeout or a textual last-use approximation.
 pub(in crate::typechecker) fn analyze(graph: &Graph) -> Result<Analysis, InvalidGraph> {
+    if graph.ordinary_place_aliases {
+        validate_local_destinations(graph)?;
+        return analyze_alias_accesses(graph, &BTreeSet::new());
+    }
     let validated = validate(graph)?;
     analyze_validated(graph, &validated, graph.loans.len(), &BTreeSet::new())
+}
+
+/// Apply optional settled transfers to the same ordinary source graph used to prove each alias.
+pub(super) fn analyze_alias_accesses(graph: &Graph, moves: &BTreeSet<usize>) -> Result<Analysis, InvalidGraph> {
+    let mut analysis = analyze_settled_place_bindings(graph, 0, moves)?;
+    let aliases = graph.local_loans.values().copied().collect();
+    analysis
+        .conflicts
+        .retain(|conflict| graph.concerns_local_alias(conflict, &aliases));
+    Ok(analysis)
 }
 
 /// Analyze the same CFG with prospective place accesses. Executable invocation and storage metadata describe the
@@ -717,6 +767,12 @@ fn validate(graph: &Graph) -> Result<Validated, InvalidGraph> {
     validate_value_uses(graph)?;
     operations::validate_operations(graph)?;
     validate_closures(graph)?;
+    validate_local_destinations(graph)?;
+    validate_events(graph)
+}
+
+/// Validate alias and stored dependency destinations independently of the callable ABI.
+fn validate_local_destinations(graph: &Graph) -> Result<(), InvalidGraph> {
     let mut destinations = BTreeSet::new();
     for (local, loan) in &graph.local_loans {
         if local.kind != incan_semantics_core::SemanticSourceTargetKind::Local {
@@ -753,7 +809,7 @@ fn validate(graph: &Graph) -> Result<Validated, InvalidGraph> {
     if graph.dependent_values.len() > graph.dependent_locals.len() {
         return Err(InvalidGraph("dependent aggregate has no local destination"));
     }
-    validate_events(graph)
+    Ok(())
 }
 
 /// Validate the event and provenance invariants shared by both access views of the graph.

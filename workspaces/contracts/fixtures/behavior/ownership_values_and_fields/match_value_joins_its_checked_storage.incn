@@ -1,7 +1,38 @@
-# behavior: A match result joins selected arm storage and allows a different arm to return from the function (#3531).
+# behavior: A match joins its continuing arms and keeps a borrowed subject initialized for its later explicit drop (#3531).
 # expect-stdout:
 #   row:2
 #   missing
+#   true
+#   false
+
+from rust::std::mem import drop
+from std.tempfile import TemporaryDirectory
+
+
+def make_attempt(create: bool) -> Result[Option[TemporaryDirectory], str]:
+    """Optionally own a temporary directory for the duration of a report."""
+    if create:
+        match TemporaryDirectory.try_new():
+            Ok(directory) => return Ok(Some(directory))
+            Err(error) => return Err(error.message())
+    return Ok(None)
+
+
+def check_attempt(create: bool, early: bool) -> Result[None, str]:
+    """Inspect through the loan and then explicitly release the directory owner."""
+    attempt = make_attempt(create)?
+    let lease: Borrowed[Option[TemporaryDirectory]] = attempt
+    path = match lease:
+        Some(directory) => Some(directory.path())
+        None => None
+    if early:
+        return Ok(None)
+    if let Some(directory) = path:
+        println(directory.exists())
+    drop(attempt)
+    if let Some(directory) = path:
+        println(directory.exists())
+    return Ok(None)
 
 
 def describe(name: str, choice: Option[int]) -> str:
@@ -14,6 +45,10 @@ def describe(name: str, choice: Option[int]) -> str:
         None => return name
 
 
-def main() -> None:
+def main() -> Result[None, str]:
     println(describe("row", Some(2)))
     println(describe("row", None))
+    check_attempt(true, false)?
+    check_attempt(false, false)?
+    check_attempt(true, true)?
+    return Ok(None)
