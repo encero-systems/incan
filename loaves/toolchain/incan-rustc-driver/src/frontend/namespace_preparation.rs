@@ -1,0 +1,164 @@
+//! Project the checked declarations and exact dependency demands needed before executable lowering.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use incan_driver::session::DeferredNamespace;
+use incan_frontend::body_ir::{CallRebindings, apply_body_call_rebindings, visit_receiver_argument_calls};
+use incan_frontend::checker_records::NamespacePlanningSource;
+use incan_frontend::typechecker::executable_frames::{ExecutableScopeRecords, encode_graph_namespace_declarations};
+use incan_lowering::{NamespaceBodyDemand, NamespaceExecutableSource};
+use incan_semantics_core::body_ir::{
+    Body, BodyIrModule, CallableTarget, Callee, Rvalue, Statement, StatementKind, constructed_rust_items,
+};
+use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan};
+use internal_models_native::namespace_layout_records::{
+    NamespaceCallSite, NamespacePreparationRecord, NamespaceReceiverCall,
+};
+
+/// Preparation records by exact captured source path, independent of the order of the dependency closure.
+pub(super) type SelectedNamespaces = BTreeMap<PathBuf, Arc<dyn NamespacePlanningSource>>;
+
+/// Connect one Plan roster to its executable and the request's checked call locator substitutions.
+#[derive(Debug)]
+pub(super) struct SelectedExecutable {
+    pub(super) namespace: DeferredNamespace,
+    pub(super) rebindings: Arc<CallRebindings>,
+}
+
+impl NamespaceExecutableSource for SelectedExecutable {
+    /// Rejoin only statements and panic positions to the exact selected frame, preserving its prepared binding types.
+    fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Body, String> {
+        let module = self
+            .namespace
+            .demand(demand.reason(), frame.direct_call_id.path())
+            .map_err(|error| error.render_human())?;
+        let mut owners = module
+            .bodies
+            .iter()
+            .filter(|body| body.direct_call_id == frame.direct_call_id && body.canonical == frame.canonical);
+        let Some(source) = owners.next() else {
+            return Err(format!(
+                "namespace executable omits its selected frame {}",
+                frame.direct_call_id
+            ));
+        };
+        if owners.next().is_some() {
+            return Err(format!(
+                "namespace executable repeats its selected frame {}",
+                frame.direct_call_id
+            ));
+        }
+        let mut body = frame.clone();
+        body.block.clone_from(&source.block);
+        body.panic_facts.clone_from(&source.panic_facts);
+        apply_body_call_rebindings(&mut body, &self.rebindings, true);
+        Ok(body)
+    }
+}
+/// Publish preparation facts from the same settled source bodies and scope slots as the executable frame.
+pub(super) fn project(
+    source: &str,
+    module: &mut BodyIrModule,
+    scopes: &ExecutableScopeRecords,
+) -> Result<NamespacePreparationRecord, String> {
+    let mut constructed_rust = BTreeSet::new();
+    constructed_rust_items(module, &mut constructed_rust);
+    let declarations = encode_graph_namespace_declarations(source, module, &scopes.digests, &scopes.slots)
+        .map_err(|error| format!("checked namespace declarations for {source}: {error}"))?;
+    Ok(NamespacePreparationRecord {
+        declarations,
+        calls: call_sites(module),
+        constructed_rust,
+        receiver_calls: receiver_calls(module),
+    })
+}
+
+/// Capture the checked argument slots inheritance validates against current callee declarations.
+fn receiver_calls(module: &BodyIrModule) -> Vec<NamespaceReceiverCall> {
+    let mut calls = Vec::new();
+    for body in &module.bodies {
+        if let Some(method) = &body.canonical {
+            visit_receiver_argument_calls(body, |target, slot, span| {
+                calls.push(NamespaceReceiverCall {
+                    method: method.clone(),
+                    target: target.clone(),
+                    slot,
+                    span,
+                });
+            });
+        }
+    }
+    calls
+}
+
+/// Keep the first calling position and whether a named function call selected each exact dependency.
+pub(super) fn call_sites(module: &BodyIrModule) -> Vec<NamespaceCallSite> {
+    let mut sites = BTreeMap::new();
+    for body in &module.bodies {
+        find_checked_call(&body.block.stmts, &mut |callee, span| {
+            let (target, named) = match callee {
+                Callee::Function(CallableTarget::Named(call)) => (call.canonical.as_ref(), true),
+                Callee::Method(call) => (call.canonical.as_ref(), false),
+                _ => return None,
+            };
+            if let Some(target) = target {
+                sites
+                    .entry(target)
+                    .and_modify(|(previous, _)| *previous |= named)
+                    .or_insert((named, span));
+            }
+            None::<()>
+        });
+    }
+    sites
+        .into_iter()
+        .map(|(target, (named, span))| NamespaceCallSite {
+            target: target.clone(),
+            named,
+            span,
+        })
+        .collect()
+}
+
+/// Resolve the previously captured first calling position for an exact dependency target.
+pub(super) fn call_site(sites: &[NamespaceCallSite], target: &CanonicalSymbolId) -> Option<HirSourceSpan> {
+    sites
+        .binary_search_by(|site| site.target.cmp(target))
+        .ok()
+        .map(|position| sites[position].span)
+}
+
+/// Visit checked call edges in source order. A match ends the walk without materializing the other edges.
+pub(super) fn find_checked_call<'a, T>(
+    statements: &'a [Statement],
+    visit: &mut impl FnMut(&'a Callee, HirSourceSpan) -> Option<T>,
+) -> Option<T> {
+    statements.iter().find_map(|statement| match &statement.kind {
+        StatementKind::Call { callee, .. } => visit(callee, statement.span),
+        StatementKind::If {
+            then_block, else_block, ..
+        } => find_checked_call(&then_block.stmts, visit)
+            .or_else(|| find_checked_call(&else_block.as_ref()?.stmts, visit)),
+        StatementKind::Loop { body } | StatementKind::UnsafeRegion { body, .. } => {
+            find_checked_call(&body.stmts, visit)
+        }
+        StatementKind::Race { arms, .. } => arms.iter().find_map(|arm| find_checked_call(&arm.body.stmts, visit)),
+        StatementKind::Assign {
+            rvalue: Rvalue::Match { arms, .. },
+            ..
+        } => arms.iter().find_map(|arm| {
+            find_checked_call(&arm.guard_stmts, visit).or_else(|| find_checked_call(&arm.body_stmts, visit))
+        }),
+        StatementKind::Assign {
+            rvalue: Rvalue::Closure { body, .. },
+            ..
+        } => find_checked_call(&body.stmts, visit),
+        StatementKind::Assign {
+            rvalue: Rvalue::Generator { body, .. },
+            ..
+        } => find_checked_call(&body.stmts, visit),
+        _ => None,
+    })
+}

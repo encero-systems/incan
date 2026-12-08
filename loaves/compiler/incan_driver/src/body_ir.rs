@@ -1,10 +1,11 @@
 //! Shared checked source-to-Body-IR construction for compilation, inspection and editor analysis.
 
-use crate::session::{CompilationAnalysis, CompilationSession, RetainedNamespace};
+use crate::session::{CompilationAnalysis, CompilationSession, DeferredNamespace, RetainedNamespace};
 use crate::unit::UnitKind;
 use crate::{diagnostics::CliDiagnosticFailure, error::CliError};
 use incan_frontend::body_ir::{
     CallRebindings, ContextModules, DependencyCallTargets, ProviderCatalogError, ProviderOperationCatalog,
+    apply_body_call_rebindings,
 };
 use incan_frontend::loaf_index::LoafIndex;
 use incan_frontend::parsed_module::ParsedModule;
@@ -22,6 +23,15 @@ pub(crate) use callable_inputs::CallableInputChecks;
 
 /// Invocation-local call locator changes by the source file whose retained namespace consumed the locators.
 pub type NamespaceRebindings = BTreeMap<PathBuf, CallRebindings>;
+
+/// Native preparation's selected executable handles and locator updates, separate from its declaration tables.
+#[derive(Default)]
+pub struct CompilationNamespacePlan {
+    /// Invocation-local imported call displacements by source file.
+    pub rebindings: NamespaceRebindings,
+    /// Independently authenticated executable handles by authored module identity.
+    pub executables: BTreeMap<String, DeferredNamespace>,
+}
 
 /// Maximum source components lowered at once inside one compiler invocation.
 ///
@@ -106,20 +116,23 @@ pub fn lower_authored_modules(
     lower_with_namespaces(modules, analysis, session, bodies, namespaces).map(|_| ())
 }
 
-/// Lower the active compilation, transferring its admitted namespace bodies into the output.
-/// Other consumers may still inspect the checked facts and lowering witnesses in `analysis`.
+/// Assemble the active compilation. The native plan route uses admitted declaration projections and holds the
+/// executable addresses separately. Inspection still receives complete executable modules.
 pub fn lower_compilation_modules(
     modules: &[ParsedModule],
     analysis: &mut CompilationAnalysis,
     session: &CompilationSession,
     bodies: &mut Vec<BodyIrModule>,
-) -> Result<NamespaceRebindings, BodyIrError> {
-    let namespaces = analysis
-        .read_admitted_namespace_bodies(modules)
-        .map_err(|failure| BodyIrError::NamespaceBody(Box::new(failure)))?;
-    // A test unit may deliberately name one source twice. Each module keeps a handle, while the ordinary
-    // one-source/one-module case transfers the sole owner into its worker.
-    analysis.release_namespace_bodies();
+    defer_executables: bool,
+) -> Result<CompilationNamespacePlan, BodyIrError> {
+    let namespaces = if defer_executables {
+        analysis.take_namespace_planning_modules(modules)
+    } else {
+        let namespaces = analysis.read_admitted_namespace_bodies(modules);
+        analysis.release_namespace_bodies();
+        namespaces
+    }
+    .map_err(|failure| BodyIrError::NamespaceBody(Box::new(failure)))?;
     lower_with_namespaces(modules, analysis, session, bodies, namespaces)
 }
 
@@ -131,7 +144,7 @@ fn lower_with_namespaces(
     session: &CompilationSession,
     bodies: &mut Vec<BodyIrModule>,
     mut namespace_bodies: Vec<Option<RetainedNamespace>>,
-) -> Result<NamespaceRebindings, BodyIrError> {
+) -> Result<CompilationNamespacePlan, BodyIrError> {
     let authored_start = bodies.len();
     let dependency_calls = DependencyCallTargets::new(bodies);
     let restored = namespace_bodies.iter().map(Option::is_some).collect::<Vec<_>>();
@@ -151,7 +164,7 @@ fn lower_with_namespaces(
     let components = authored_components(imports, cycle_peers);
     let waves = component_waves(&components, modules.len())?;
     let mut authored = (0..modules.len()).map(|_| None).collect::<Vec<Option<BodyIrModule>>>();
-    let mut rebound = NamespaceRebindings::new();
+    let mut plan = CompilationNamespacePlan::default();
     for wave in waves {
         let lowered = lower_component_wave(
             &wave,
@@ -171,10 +184,19 @@ fn lower_with_namespaces(
             index,
             mut module,
             rebound_calls,
+            executable,
         } in lowered
         {
             if !rebound_calls.is_empty() {
-                rebound.insert(modules[index].file_path.clone(), rebound_calls);
+                plan.rebindings.insert(modules[index].file_path.clone(), rebound_calls);
+            }
+            if let Some(executable) = executable
+                && plan
+                    .executables
+                    .insert(module.module_id.path().to_owned(), executable)
+                    .is_some()
+            {
+                return Err(BodyIrError::DuplicateModule);
             }
             // The namespace codec has already restored shared nominal scopes. Only newly built bodies require
             // interning.
@@ -209,7 +231,7 @@ fn lower_with_namespaces(
         .callable_inputs
         .validate(modules, bodies)
         .map_err(|failure| BodyIrError::CallableInputs(Box::new(failure)))?;
-    Ok(rebound)
+    Ok(plan)
 }
 
 /// Group source modules into import-cycle components and retain their external dependency closures.
@@ -360,6 +382,7 @@ struct LoweredSource {
     index: usize,
     module: BodyIrModule,
     rebound_calls: CallRebindings,
+    executable: Option<DeferredNamespace>,
 }
 
 /// Lower one dependency-ready wave with bounded scoped threads and return results in component order.
@@ -460,20 +483,16 @@ fn lower_component(
     let imported = imported_modules(component, authored)?;
     let mut completed: Vec<BodyIrModule> = Vec::with_capacity(component.members.len());
     let mut changed_calls = Vec::with_capacity(component.members.len());
+    let mut executables = Vec::with_capacity(component.members.len());
     for (&index, restored) in component.members.iter().zip(retained) {
         let module = &modules[index];
         if let Some(restored) = restored {
-            let mut restored_body = Arc::unwrap_or_clone(restored.body);
             let borrowed = imported.iter().copied().chain(&completed).collect::<Vec<_>>();
-            let changed = tracing::trace_span!(
-                target: "incan::invocation",
-                "incan_driver::refresh_body_ir_dependency_calls",
-                file = %module.file_path.display(),
-                restored = true,
-            )
-            .in_scope(|| dependency_calls.refresh(&mut restored_body, &borrowed, restored.call_targets.as_deref()));
+            let (restored_body, changed, executable) =
+                prepare_retained_source(module, restored, dependency_calls, &borrowed);
             changed_calls.push(changed);
             completed.push(restored_body);
+            executables.push(executable);
             continue;
         }
         let peers = cycle_peers[index]
@@ -541,6 +560,7 @@ fn lower_component(
         };
         completed.push(lowered);
         changed_calls.push(CallRebindings::new());
+        executables.push(None);
     }
     Ok(component
         .members
@@ -548,12 +568,41 @@ fn lower_component(
         .copied()
         .zip(completed)
         .zip(changed_calls)
-        .map(|((index, module), rebound_calls)| LoweredSource {
+        .zip(executables)
+        .map(|(((index, module), rebound_calls), executable)| LoweredSource {
             index,
             module,
             rebound_calls,
+            executable,
         })
         .collect())
+}
+
+/// Resolve the imported declarations before applying locator changes to available code and declaration defaults.
+fn prepare_retained_source(
+    source: &ParsedModule,
+    retained: RetainedNamespace,
+    dependencies: &DependencyCallTargets<'_>,
+    authored: &[&BodyIrModule],
+) -> (BodyIrModule, CallRebindings, Option<DeferredNamespace>) {
+    let mut module = Arc::unwrap_or_clone(retained.body);
+    let _trace = tracing::trace_span!(
+        target: "incan::invocation", "incan_driver::refresh_body_ir_dependency_calls",
+        file = %source.file_path.display(), restored = true,
+    )
+    .entered();
+    let changes = if retained.executable.is_some() {
+        let changes = dependencies.select(authored, retained.call_targets.as_deref().unwrap_or_default());
+        if !changes.is_empty() {
+            for body in &mut module.bodies {
+                apply_body_call_rebindings(body, &changes, false);
+            }
+        }
+        changes
+    } else {
+        dependencies.refresh(&mut module, authored, retained.call_targets.as_deref())
+    };
+    (module, changes, retained.executable)
 }
 
 /// The completed source modules `component` imports, in import order, read where `authored` keeps them.
