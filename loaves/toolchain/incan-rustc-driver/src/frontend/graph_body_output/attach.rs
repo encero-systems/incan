@@ -36,6 +36,9 @@ impl GraphBodyOutput {
         if modules.len() != body_ir.len() {
             return Err("graph Body IR output is not aligned with authored modules".into());
         }
+        if self.project_source_modules.is_some() && !self.has_project_source_reads() {
+            self.project_source_modules = None;
+        }
         let lowering: LoweringWitnesses<'_> = lowering_inputs
             .iter()
             .map(|(owner, witness)| (owner, witness))
@@ -53,6 +56,12 @@ impl GraphBodyOutput {
                 continue;
             };
             let module_path = module_path.to_string_lossy().into_owned();
+            if let Some(sources) = &mut self.project_source_modules {
+                let identity = super::dependency_module(&module.path_segments, true);
+                if sources.insert(identity.clone(), module_path.clone()).is_some() {
+                    return Err(format!("multiple project sources for checked module {identity}"));
+                }
+            }
             let owners = owners.get(&module_path);
             let mut namespace = namespaces.remove(&module_path);
             if namespace.is_none() && owners.is_none() {
@@ -89,6 +98,18 @@ impl GraphBodyOutput {
             ));
         }
         Ok(())
+    }
+
+    /// Publish project bindings for declaration reads and for method lookups, including reconciled ranked readers.
+    fn has_project_source_reads(&self) -> bool {
+        self.method_reads.as_ref().is_some_and(|rows| !rows.is_empty())
+            || self
+                .values
+                .iter()
+                .map(|value| &value.dependency_reads)
+                .chain(self.fallbacks.iter().map(|fallback| &fallback.dependency_reads))
+                .flatten()
+                .any(|read| read.package.is_none())
     }
 }
 

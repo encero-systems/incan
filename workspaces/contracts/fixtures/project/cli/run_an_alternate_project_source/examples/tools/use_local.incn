@@ -1,0 +1,5 @@
+from helper import message
+
+def main() -> None:
+    """Use the helper beside the alternate entry."""
+    println(message())

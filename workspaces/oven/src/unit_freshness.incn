@@ -655,19 +655,20 @@ def source_contents(
         Some(collected) =>
             # The collection's own paths are physical; bind them under the physical root.
             physical = root.resolve().unwrap_or(root)
+            physical_project = declared.resolve().unwrap_or(declared)
             entry = Path(unit.source).resolve().unwrap_or(Path(unit.source)).0
             modules = [path for path in collected.read if path != entry and path != unit.source]
-            contents.extend(source_inputs(modules, physical, project, code)?)
-            contents.extend(["absent"] + absent_inputs(collected.absent, physical))
+            contents.extend(source_inputs(modules, physical, project, code, Some(physical_project))?)
+            contents.extend(["absent"] + absent_inputs(collected.absent, physical, physical_project))
         None =>
             # A project's shared library reads no test module, so editing a test never rebuilds it.
             modules = [path for path in unit_files(unit, project)? if path != unit.source and path not in unit.excluded_sources]
             contents.extend(source_inputs(modules, root, project, code)?)
     for entry in unit.program_entries:
-        contents.extend(["program-entry"] + source_inputs([declared.joinpath(entry).0], root, project)?)
+        contents.extend(["program-entry"] + source_inputs([declared.joinpath(entry).0], root, project, project_root=Some(declared))?)
     # A batch unit's further test modules are entries of their own, in run order.
     for entry in unit.test_batch:
-        contents.extend(["test-batch"] + source_inputs([declared.joinpath(entry).0], root, project)?)
+        contents.extend(["test-batch"] + source_inputs([declared.joinpath(entry).0], root, project, project_root=Some(declared))?)
     if let Some(entry) = unit.vocab_entry:
         contents.extend(["vocabulary-entry"] + source_inputs([declared.joinpath(entry).0], root, project)?)
     for schema in unit.contract_models:
