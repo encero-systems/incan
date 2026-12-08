@@ -34,23 +34,70 @@ pub struct GenericCallFacts {
     pub rebindable: bool,
 }
 
-/// The source-layout and selected-member inputs of an authored nominal frame.
+/// Statement-derived inputs of a declared frame. The same namespace's declaration roster supplies its storage.
 #[derive(Debug, PartialEq)]
 pub struct NominalFrameFacts {
     /// Exact declaration node in the selected namespace revision, ordered independently of source traversal.
     pub owner: String,
     /// Positioned canonical declaration corroborating the owner in the selected namespace.
     pub canonical: CanonicalSymbolId,
-    /// Checked storage types in local slot order.
-    pub locals: Vec<IncanType>,
-    /// The checked frame result before the declaring receiver closes any written `Self`.
-    pub result: IncanType,
-    /// Whether the first local is the declaring receiver.
-    pub has_receiver: bool,
-    /// Selected method and receiver pairs in first-use order.
-    pub members: Vec<SelectedMember>,
+    /// Number of checked locals in the same revision's declaration roster.
+    pub local_count: usize,
     /// Generic calls that can contribute nominal layouts, in checked statement order.
     pub generic_calls: Vec<GenericCallFacts>,
+    /// Ordered storage and execution-shape reads used before selecting this callable's Plan.
+    pub demands: FrameDemandFacts,
+}
+
+/// Statement-derived facts independently usable with any checked specialization of an authored frame.
+#[derive(Debug, Default, PartialEq)]
+pub struct FrameDemandFacts {
+    /// Whether this callable owns a yield and needs a generator constructor.
+    pub generator: bool,
+    /// Checked plain-local assignments eligible to carry a receiver alias, in execution tree order.
+    pub receiver_aliases: Vec<(usize, usize)>,
+    /// Carrier reads in native layout discovery order.
+    pub carriers: Vec<FrameCarrierRead>,
+    /// Method targets with the checked local or type token that proves their receiver.
+    pub members: Vec<FrameMemberRead>,
+}
+
+/// One checked method invocation's receiver selection.
+#[derive(Debug, PartialEq)]
+pub struct FrameMemberRead {
+    /// Canonical declaration selected by checking the call.
+    pub target: CanonicalSymbolId,
+    /// The local slot or static type token that provides the receiver.
+    pub receiver: FrameMemberReceiver,
+}
+
+/// A checked receiver input, resolved against the current frame's storage.
+#[derive(Debug, PartialEq)]
+pub enum FrameMemberReceiver {
+    /// The body local whose type may close under specialization.
+    Local(usize),
+    /// The exact type of a static receiver token in the checked statement.
+    Token(IncanType),
+}
+
+/// One statement's contribution to the ordered carrier inventory.
+#[derive(Debug, PartialEq)]
+pub enum FrameCarrierRead {
+    /// Exact function signature applied to these checked arguments.
+    Call {
+        /// Checked source or Loaf declaration.
+        target: CanonicalSymbolId,
+        /// Ordered applied type arguments.
+        arguments: Vec<IncanType>,
+        /// Whether this call reads an edit-local imported locator.
+        rebindable: bool,
+    },
+    /// The checked type of a frozen aggregate argument.
+    Argument(IncanType),
+    /// The current specialization's local whose type a consuming loop polls.
+    Iteration(Option<usize>),
+    /// A local whose checked type crosses a static-match binding.
+    MatchBinding(usize),
 }
 
 /// The same checked type description used by the source and executable namespaces.
@@ -58,14 +105,16 @@ static DESCRIPTIONS: LazyLock<Vec<Description>> = LazyLock::new(|| {
     let mut descriptions = executable_type_descriptions(false);
     descriptions.push(model_description(
         ROOT,
-        "incan.compiler.namespace-nominal-frames/1",
+        "incan.compiler.namespace-nominal-frames/2",
         &[ModelField::new(
             b"frames",
             "frames",
             concat!(
-                "list<tuple<string,string,list<enum@b0e0f36c4c22>,enum@b0e0f36c4c22,boolean,",
-                "list<tuple<string,enum@b0e0f36c4c22>>,",
-                "list<tuple<option<string>,option<enum@b0e0f36c4c22>,list<enum@b0e0f36c4c22>,boolean>>>>",
+                "list<tuple<string,string,u64,",
+                "list<tuple<option<string>,option<enum@b0e0f36c4c22>,list<enum@b0e0f36c4c22>,boolean>>,",
+                "tuple<boolean,list<tuple<u64,u64>>,",
+                "list<tuple<i64,option<string>,list<enum@b0e0f36c4c22>,option<u64>,boolean>>,",
+                "list<tuple<string,option<u64>,option<enum@b0e0f36c4c22>>>>>>",
             ),
         )],
     ));

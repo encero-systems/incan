@@ -2,7 +2,8 @@
 
 use incan_semantics_core::{CanonicalSymbolId, IncanType, decode_incan_symbol_identity, encode_incan_symbol_identity};
 use internal_models_native::namespace_nominal_records::{
-    GenericCallFacts, NominalFrameFacts, SelectedMember, decode_nominal_frame_atoms, encode_nominal_frame_atoms,
+    FrameCarrierRead, FrameDemandFacts, FrameMemberRead, FrameMemberReceiver, GenericCallFacts, NominalFrameFacts,
+    decode_nominal_frame_atoms, encode_nominal_frame_atoms,
 };
 
 use super::super::{Cell, Project, read_fields, to_atom, to_cell};
@@ -13,20 +14,12 @@ const FRAMES: u64 = field(b"frames");
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
     let rows = frames.iter().map(|frame| {
-        let members = frame.members.iter().map(|member| {
-            Cell::Tuple(vec![
-                Cell::Text(encode_incan_symbol_identity(&member.identity)),
-                member.receiver.project(),
-            ])
-        });
         Cell::Tuple(vec![
             frame.owner.project(),
             Cell::Text(encode_incan_symbol_identity(&frame.canonical)),
-            IncanType::project_list(&frame.locals),
-            frame.result.project(),
-            frame.has_receiver.project(),
-            Cell::List(members.collect()),
+            frame.local_count.project(),
             Cell::List(frame.generic_calls.iter().map(project_generic_call).collect()),
+            project_demands(&frame.demands),
         ])
     });
     encode_nominal_frame_atoms(&to_atom(Cell::Record(vec![(FRAMES, Cell::List(rows.collect()))])))
@@ -58,38 +51,168 @@ pub fn decode_nominal_frames(bytes: &[u8]) -> Result<Vec<NominalFrameFacts>, Str
     Ok(frames)
 }
 
-/// Restore storage, the declaring receiver and each checked member without reading a source body.
+/// Restore the checked member, carrier and generic demands for this exact frame.
 fn restore_frame(row: Cell) -> Result<NominalFrameFacts, String> {
     let Cell::Tuple(fields) = row else {
         return Err("expected a namespace nominal frame tuple".into());
     };
-    let [owner, canonical, locals, result, has_receiver, members, calls] =
+    let [owner, canonical, local_count, calls, demands] =
         fields.try_into().map_err(|_| "invalid namespace nominal frame tuple")?;
     let owner = String::restore(owner)?;
-    let locals = IncanType::restore_list(locals)?;
-    let has_receiver = bool::restore(has_receiver)?;
-    if owner.is_empty() || (has_receiver && locals.is_empty()) {
-        return Err("invalid namespace nominal frame owner or receiver".into());
+    let local_count = usize::restore(local_count)?;
+    if owner.is_empty() {
+        return Err("invalid namespace nominal frame owner".into());
     }
-    let members = Vec::<(String, IncanType)>::restore(members)?
-        .into_iter()
-        .map(|(token, receiver)| {
-            let identity = restore_identity(&token)?;
-            Ok::<_, String>(SelectedMember { identity, receiver })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
     let Cell::List(calls) = calls else {
         return Err("invalid namespace nominal generic calls".into());
     };
+    let demands = restore_demands(demands)?;
+    validate_demand_slots(&demands, local_count)?;
     Ok(NominalFrameFacts {
         owner,
         canonical: restore_identity(&String::restore(canonical)?)?,
-        locals,
-        result: IncanType::restore(result)?,
-        has_receiver,
-        members,
+        local_count,
         generic_calls: calls.into_iter().map(restore_generic_call).collect::<Result<_, _>>()?,
+        demands,
     })
+}
+
+/// Nominal specialization can change types at published slots but preserves the authored slot count.
+fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<(), String> {
+    let invalid = |slot| slot >= locals;
+    if demands
+        .receiver_aliases
+        .iter()
+        .any(|&(local, source)| invalid(local) || invalid(source))
+        || demands.carriers.iter().any(|read| match read {
+            FrameCarrierRead::Iteration(Some(slot)) | FrameCarrierRead::MatchBinding(slot) => invalid(*slot),
+            _ => false,
+        })
+        || demands.members.iter().any(|read| match &read.receiver {
+            FrameMemberReceiver::Local(slot) => invalid(*slot),
+            FrameMemberReceiver::Token(_) => false,
+        })
+    {
+        return Err("namespace demand names a local outside its authored frame".into());
+    }
+    Ok(())
+}
+
+/// Keep frame demands in source traversal order while preserving typed carrier inputs.
+fn project_demands(demands: &FrameDemandFacts) -> Cell {
+    Cell::Tuple(vec![
+        demands.generator.project(),
+        <(usize, usize)>::project_list(&demands.receiver_aliases),
+        Cell::List(demands.carriers.iter().map(project_carrier_read).collect()),
+        Cell::List(demands.members.iter().map(project_member_read).collect()),
+    ])
+}
+
+/// Encode one carrier action and only the arguments its checked shape permits.
+fn project_carrier_read(read: &FrameCarrierRead) -> Cell {
+    let (tag, target, types, local, rebindable) = match read {
+        FrameCarrierRead::Call {
+            target,
+            arguments,
+            rebindable,
+        } => (
+            0i64,
+            Some(encode_incan_symbol_identity(target)),
+            arguments.as_slice(),
+            None,
+            *rebindable,
+        ),
+        FrameCarrierRead::Argument(ty) => (1, None, std::slice::from_ref(ty), None, false),
+        FrameCarrierRead::Iteration(item) => (2, None, &[][..], *item, false),
+        FrameCarrierRead::MatchBinding(local) => (3, None, &[][..], Some(*local), false),
+    };
+    Cell::Tuple(vec![
+        tag.project(),
+        target.project(),
+        IncanType::project_list(types),
+        local.project(),
+        rebindable.project(),
+    ])
+}
+
+/// Restore the checked generator flag, alias pairs and ordered carrier actions.
+fn restore_demands(value: Cell) -> Result<FrameDemandFacts, String> {
+    let Cell::Tuple(fields) = value else {
+        return Err("invalid namespace frame demands".into());
+    };
+    let [generator, aliases, Cell::List(carriers), Cell::List(members)]: [_; 4] =
+        fields.try_into().map_err(|_| "invalid namespace frame demand fields")?
+    else {
+        return Err("invalid namespace frame demand fields".into());
+    };
+    Ok(FrameDemandFacts {
+        generator: bool::restore(generator)?,
+        receiver_aliases: Vec::<(usize, usize)>::restore(aliases)?,
+        carriers: carriers
+            .into_iter()
+            .map(restore_carrier_read)
+            .collect::<Result<_, _>>()?,
+        members: members.into_iter().map(restore_member_read).collect::<Result<_, _>>()?,
+    })
+}
+
+/// Project the checked target and exactly one supplier of its receiver type.
+fn project_member_read(read: &FrameMemberRead) -> Cell {
+    let (local, token) = match &read.receiver {
+        FrameMemberReceiver::Local(local) => (Some(*local), Cell::None),
+        FrameMemberReceiver::Token(ty) => (None, Cell::Some(Box::new(ty.project()))),
+    };
+    Cell::Tuple(vec![
+        encode_incan_symbol_identity(&read.target).project(),
+        local.project(),
+        token,
+    ])
+}
+
+/// Restore a selected method receiver while refusing a missing or ambiguous supplier.
+fn restore_member_read(value: Cell) -> Result<FrameMemberRead, String> {
+    let Cell::Tuple(fields) = value else {
+        return Err("invalid namespace member demand".into());
+    };
+    let [target, local, token] = fields
+        .try_into()
+        .map_err(|_| "invalid namespace member demand fields")?;
+    let receiver = match (Option::<usize>::restore(local)?, Option::<IncanType>::restore(token)?) {
+        (Some(local), None) => FrameMemberReceiver::Local(local),
+        (None, Some(token)) => FrameMemberReceiver::Token(token),
+        _ => return Err("namespace member demand has no unique receiver".into()),
+    };
+    Ok(FrameMemberRead {
+        target: restore_identity(&String::restore(target)?)?,
+        receiver,
+    })
+}
+
+/// Validate the exact fields of a typed carrier demand before planning applies it.
+fn restore_carrier_read(value: Cell) -> Result<FrameCarrierRead, String> {
+    let Cell::Tuple(fields) = value else {
+        return Err("invalid namespace carrier demand".into());
+    };
+    let [tag, target, types, local, rebindable] = fields
+        .try_into()
+        .map_err(|_| "invalid namespace carrier demand fields")?;
+    let target = Option::<String>::restore(target)?;
+    let mut types = IncanType::restore_list(types)?;
+    let local = Option::<usize>::restore(local)?;
+    let rebindable = bool::restore(rebindable)?;
+    match (i64::restore(tag)?, target, local, rebindable) {
+        (0, Some(target), None, rebindable) => Ok(FrameCarrierRead::Call {
+            target: restore_identity(&target)?,
+            arguments: types,
+            rebindable,
+        }),
+        (1, None, None, false) if types.len() == 1 => Ok(FrameCarrierRead::Argument(
+            types.pop().ok_or("missing namespace argument carrier")?,
+        )),
+        (2, None, local, false) if types.is_empty() => Ok(FrameCarrierRead::Iteration(local)),
+        (3, None, Some(local), false) if types.is_empty() => Ok(FrameCarrierRead::MatchBinding(local)),
+        _ => Err("invalid namespace carrier demand shape".into()),
+    }
 }
 
 /// Read a checked generic demand without reconstructing the statement or its executable arguments.
@@ -119,7 +242,7 @@ fn restore_identity(token: &str) -> Result<CanonicalSymbolId, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GenericCallFacts, NominalFrameFacts, SelectedMember, decode_nominal_frames, encode_nominal_frames};
+    use super::{GenericCallFacts, NominalFrameFacts, decode_nominal_frames, encode_nominal_frames};
     use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanType, SemanticSourceTargetKind, generic};
 
     /// Preserve checked frame storage and a named member selection without any executable frame.
@@ -135,19 +258,25 @@ mod tests {
         let frame = NominalFrameFacts {
             owner: "frame::read@1..21".to_owned(),
             canonical: canonical.clone(),
-            locals: vec![receiver.clone(), IncanType::Ref(Box::new(receiver.clone()))],
-            result: IncanType::SelfType,
-            has_receiver: true,
-            members: vec![SelectedMember {
-                identity: canonical.generated_member("borrow", SemanticSourceTargetKind::Method),
-                receiver,
-            }],
+            local_count: 2,
             generic_calls: vec![GenericCallFacts {
-                target: Some(canonical),
+                target: Some(canonical.clone()),
                 receiver: None,
                 arguments: vec![IncanType::TypeVar("T".to_owned())],
                 rebindable: true,
             }],
+            demands: super::FrameDemandFacts {
+                generator: true,
+                receiver_aliases: vec![(1, 0)],
+                carriers: vec![
+                    super::FrameCarrierRead::MatchBinding(1),
+                    super::FrameCarrierRead::Argument(IncanType::SelfType),
+                ],
+                members: vec![super::FrameMemberRead {
+                    target: canonical.generated_member("borrow", SemanticSourceTargetKind::Method),
+                    receiver: super::FrameMemberReceiver::Token(receiver),
+                }],
+            },
         };
         let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
         assert_eq!(decode_nominal_frames(&encoded)?, vec![frame]);

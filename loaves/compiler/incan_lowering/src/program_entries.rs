@@ -1,17 +1,19 @@
 //! Lower a program's ordinary bodies, entrypoints, async entries, tests, and Loaf exports.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use incan_mir_plan_native::{
     AdmittedFunction, AdmittedPlacement, Carrier, EnumDeclaration, EventPosition, ExternalFunction, Function,
     FunctionSlot, GenericEnumDeclaration, GenericModelDeclaration, ModelDeclaration, NominalReference, PlanExport,
-    PlanType, UnitNominals, decode_lowering_event, resolve_nominals, unresolved_nominal,
+    PlanType, SourceSpan, UnitNominals, decode_lowering_event, resolve_nominals, source_span, unresolved_nominal,
 };
 use incan_semantics_core::body_ir::{Body, BodyIrModule};
 use incan_semantics_core::{
     CanonicalSymbolId, CompilerNodeId, IncanType, SymbolOrigin, canonical_module_identity, encode_incan_symbol_identity,
 };
+use internal_models_native::namespace_layout_records::PlanFrameWitness;
 
 use crate::async_::{async_entry, async_test_name, boxed_future_constructor, evaluator_name};
 use crate::body_positions::indexed_body_positions;
@@ -27,10 +29,13 @@ use crate::generators::append_generator_constructor;
 use crate::instance_products::{encode_requests, restore_requests};
 use crate::lowering::Inventories;
 use crate::method_refusals::FrameRefusal;
-use crate::nominal_records::{product_nominal_table, retain_named_scalar, sync_carriers};
+use crate::namespace_executable::NamespaceBodyDemand;
+use crate::nominal_records::{plan_frame_witness, product_nominal_table, retain_named_scalar, sync_carriers};
 use crate::plan_indices::table_position;
 use crate::plan_modules::{AdmittedProduct, ModulePage, PlanAdmissions, admitted_page, report_admitted};
-use crate::plan_product_inputs::{ProductInputs, linked_crates, ordinary_product_inputs, producer_generation};
+use crate::plan_product_inputs::{
+    ProductInputs, linked_crates, ordinary_product_inputs, producer_generation, recorded_meaning,
+};
 use crate::producer_trace::{enter_producer, finish_producer};
 use crate::program_context::ProgramContext;
 use crate::resident_products::{FinalizedMember, FinalizedSlots, RestoreInputs};
@@ -128,17 +133,7 @@ pub fn lower_ordinary_bodies(
         // The module's admitted plan record and the functions restored from it; without a page every body takes the
         // keyed route.
         let page = admitted_page(keyed.directory, owner, keyed.generation.as_deref());
-        let positioned = kind == "program"
-            && page.positioned_content().is_some_and(|content| {
-                admitted_records
-                    .selection()
-                    .and_then(|selection| selection.module(owner))
-                    .is_some_and(|selected| {
-                        selected.positioned
-                            && selected.digest == hex::encode(content)
-                            && usize::try_from(selected.count).ok() == Some(page.events.len())
-                    })
-            });
+        let positioned = kind == "program" && selected_positioned_page(admitted_records, owner, &page);
         let placement_lines = if !page.events.is_empty() && page.inspect_placement {
             line_starts(&sources[index])
         } else {
@@ -147,6 +142,11 @@ pub fn lower_ordinary_bodies(
         let frame = FrameSource {
             source: &sources[index],
             file: &files[index],
+            witnesses: if page.events.is_empty() {
+                &[]
+            } else {
+                program.recorded.plan_frames(owner)?
+            },
         };
         let retained = if positioned {
             sync_carriers(&mut keyed.nominals, intrinsics);
@@ -199,6 +199,20 @@ pub fn lower_ordinary_bodies(
         }
     }
     Ok(())
+}
+
+/// Match a positioned Plan page to the exact content and event census selected for its owner.
+fn selected_positioned_page(admitted: &PlanAdmissions, owner: &str, page: &ModulePage) -> bool {
+    page.positioned_content().is_some_and(|content| {
+        admitted
+            .selection()
+            .and_then(|selection| selection.module(owner))
+            .is_some_and(|selected| {
+                selected.positioned
+                    && selected.digest == hex::encode(content)
+                    && usize::try_from(selected.count).ok() == Some(page.events.len())
+            })
+    })
 }
 
 /// Lower and settle each ordinary frame in the module in checked order.
@@ -283,6 +297,7 @@ fn lower_ordinary_module_frames(
             frame.source,
             frame.file,
             intrinsics,
+            program.recorded.is_generator(body)?,
         )?;
         merge_indexed(&mut inventories.externals, signatures, runtime)?;
     }
@@ -305,6 +320,42 @@ pub struct KeyedProducts<'a> {
 pub struct FrameSource<'a> {
     pub source: &'a str,
     pub file: &'a str,
+    /// Positioned frame facts from this exact selected namespace.
+    witnesses: &'a [PlanFrameWitness],
+}
+
+/// One located frame and the checked facts the selected function can use to restore its positions.
+struct FramePlacement<'a> {
+    span: SourceSpan,
+    nodes: Option<Cow<'a, [(i64, i64)]>>,
+    meaning: Option<Cow<'a, str>>,
+}
+
+impl FrameSource<'_> {
+    /// Prefer the independently selected positions. A source without a stored projection supplies its live frame.
+    fn placement(&self, body: &Body, lines: &[i64], deferred: bool) -> Result<FramePlacement<'_>, String> {
+        if let Some(recorded) = plan_frame_witness(self.witnesses, &body.direct_call_id) {
+            return Ok(FramePlacement {
+                span: source_span(self.file, recorded.line, recorded.column),
+                nodes: (!lines.is_empty()).then_some(Cow::Borrowed(recorded.positions.as_slice())),
+                meaning: Some(recorded_meaning(recorded, body)?),
+            });
+        }
+        if deferred {
+            return Err("its checked Plan coordinates are missing".into());
+        }
+        let span = if lines.is_empty() {
+            location(&body.span, self.source, self.file)
+        } else {
+            indexed_location(lines, &body.span, self.file)
+        };
+        let nodes = (!lines.is_empty()).then(|| Cow::Owned(indexed_body_positions(body, lines, self.file, &span)));
+        Ok(FramePlacement {
+            span,
+            nodes,
+            meaning: None,
+        })
+    }
 }
 
 /// One module's admitted plan record as its ordinary frames read it: the page, the line index an inspected placement
@@ -355,17 +406,19 @@ fn positioned_slots(
         }
         let reads = keyed.admitted.get(&body.direct_call_id)?;
         let identity = body.canonical.as_ref().map(encode_incan_symbol_identity)?;
-        let span = location(&body.span, frame.source, frame.file);
+        let placement = frame.placement(body, &[], program.recorded.is_deferred(body)).ok()?;
+        let name = evaluator_name(context, body);
         let inputs = RestoreInputs {
-            frame: evaluator_name(context, body),
-            file: span.file.to_string(),
-            line: span.line,
+            frame: &name,
+            file: placement.span.file.as_str(),
+            line: placement.span.line,
             overflow: program.overflow_checks,
-            reads: reads.clone(),
-            generation: keyed.generation.clone().unwrap_or_default(),
+            reads,
+            generation: keyed.generation.as_deref().unwrap_or(""),
+            meaning: placement.meaning.as_deref(),
             positions: None,
         };
-        let key = (inputs.digest(), identity, span.column);
+        let key = (inputs.digest(), identity, placement.span.column);
         let (kept_key, member) = slots.get_key_value(&key)?;
         carries_helpers |= member.lending.is_none();
         let placed = &member.product.function;
@@ -539,6 +592,7 @@ fn lower_fresh_ordinary_frame(
     owner: &RecordOwner,
     inputs: Option<&ProductInputs<'_>>,
 ) -> Result<OrdinaryFrame, FrameRefusal> {
+    let executable = program.recorded.executable(body, NamespaceBodyDemand::OrdinaryFrame)?;
     let attempt = enter_producer(
         "compiler",
         "plan-function",
@@ -548,7 +602,7 @@ fn lower_fresh_ordinary_frame(
     let lowered = lower_function(
         context,
         program,
-        body,
+        &executable,
         unions,
         frame.source,
         frame.file,
@@ -736,34 +790,34 @@ fn restore_admitted(
     let Some(reads) = keyed.admitted.get(&body.direct_call_id) else {
         return Admission::Missed("the checker supplied no witness for it");
     };
-    let lines = admission.placement_lines;
-    let span = if lines.is_empty() {
-        location(&body.span, frame.source, frame.file)
-    } else {
-        indexed_location(lines, &body.span, frame.file)
+    let Ok(placement) = frame.placement(body, admission.placement_lines, program.recorded.is_deferred(body)) else {
+        return Admission::Missed("its checked Plan placement cannot be established");
     };
-    let current = (!lines.is_empty()).then(|| indexed_body_positions(body, lines, frame.file, &span));
+    let span = &placement.span;
+    let current = placement.nodes.as_deref();
     sync_carriers(&mut keyed.nominals, intrinsics);
     let generation = keyed.generation.as_deref().unwrap_or("");
     let inputs = RestoreInputs {
-        frame: name.clone(),
-        file: span.file.to_string(),
+        frame: &name,
+        file: span.file.as_str(),
         line: span.line,
         overflow: program.overflow_checks,
-        reads: reads.clone(),
-        generation: generation.to_owned(),
-        positions: current.clone(),
+        reads,
+        generation,
+        meaning: placement.meaning.as_deref(),
+        positions: current,
     };
     let restored = admission.page.restored(&inputs, || {
         let event = admission.page.event_bytes(&name).ok_or("its page event is gone")?;
         admitted_payload(
             event,
-            &span,
+            span,
             &name,
             program.overflow_checks,
             reads,
             generation,
-            current.clone(),
+            placement.meaning.as_deref(),
+            current,
         )
     });
     let payload = match restored {
@@ -790,7 +844,7 @@ fn restore_admitted(
         current_identity != previous.identity || references != previous.references || !payload.coordinates_match;
     // A moved function's note names its nodes: the body's current ones, or those its page event recorded.
     let placement = if moved {
-        let nodes = match &current {
+        let nodes = match current {
             Some(positions) => event_nodes(positions),
             None => match recorded_nodes(admission.page, &name) {
                 Some(nodes) => nodes,

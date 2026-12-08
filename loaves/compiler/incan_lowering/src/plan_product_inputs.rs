@@ -8,7 +8,9 @@ use incan_semantics_core::body_ir::{Body, BodyIrModule, CallableParamDefault};
 use incan_semantics_core::semantic_digest::semantic_digest;
 use incan_semantics_core::stable_identity::StableDeclarationId;
 use incan_semantics_core::stable_identity::source_signature::SourceSignatureContext;
-use incan_semantics_core::{CompilerNodeId, IncanCallableParam, SemanticSourceTargetKind, SymbolNamespace};
+use incan_semantics_core::{
+    CompilerNodeId, IncanCallableParam, SemanticSourceTargetKind, SymbolNamespace, encode_incan_symbol_identity,
+};
 use internal_models_native::namespace_layout_records::PlanFrameWitness;
 use sha2::{Digest, Sha256};
 
@@ -56,10 +58,10 @@ pub fn namespace_plan_frames(
     let mut frames = Vec::new();
     let mut lines = None;
     for body in &module.bodies {
-        if !recorded_source_frame(body) || !admitted.contains(&body.direct_call_id) {
+        if !admitted.contains(&body.direct_call_id) {
             continue;
         }
-        let Some(declaration) = signed_template(body) else {
+        let Some(canonical) = &body.canonical else {
             continue;
         };
         let Ok(meaning) = semantic_digest(body) else {
@@ -69,7 +71,10 @@ pub fn namespace_plan_frames(
         let span = indexed_location(starts, &body.span, "");
         frames.push(PlanFrameWitness {
             owner: body.direct_call_id.path().to_owned(),
-            declaration: declaration.render_compact(),
+            declaration: signed_template(body).map_or_else(
+                || encode_incan_symbol_identity(canonical),
+                |identity| identity.render_compact(),
+            ),
             meaning,
             line: span.line,
             column: span.column,
@@ -81,7 +86,7 @@ pub fn namespace_plan_frames(
 }
 
 /// Whether joining or specializing the unit preserves the source frame represented by a namespace record.
-fn recorded_source_frame(body: &Body) -> bool {
+pub(crate) fn recorded_source_frame(body: &Body) -> bool {
     graph_owner(body)
         && body
             .canonical
@@ -157,8 +162,9 @@ pub fn ordinary_product_inputs<'a>(
             return Ok(None);
         };
         if let Some(frame) = recorded_frame(recorded, body)? {
+            let meaning = recorded_meaning(frame, body)?;
             return Ok(Some(ProductInputs::recorded(
-                &frame.meaning,
+                &meaning,
                 &name,
                 source_span(file, frame.line, frame.column),
                 Cow::Borrowed(&frame.positions),
@@ -166,6 +172,9 @@ pub fn ordinary_product_inputs<'a>(
                 witness,
                 profile,
             )));
+        }
+        if recorded.is_deferred(body) {
+            return Ok(None);
         }
         let Ok(meaning) = semantic_digest(body) else {
             return Ok(None);
@@ -182,6 +191,9 @@ pub fn ordinary_product_inputs<'a>(
             profile,
         )));
     }
+    if recorded.is_deferred(body) {
+        return Ok(None);
+    }
     // The cold scalar witness includes all checked fields and physical positions; only its digest enters the graph.
     let Ok(encoded) = postcard::to_allocvec(body) else {
         return Ok(None);
@@ -196,11 +208,42 @@ pub fn ordinary_product_inputs<'a>(
 }
 
 /// Select the admitted checked position and meaning, which must describe this exact source frame.
-fn recorded_frame<'a>(records: &'a RecordedLayouts, body: &Body) -> Result<Option<&'a PlanFrameWitness>, String> {
-    if !recorded_source_frame(body) {
+pub(crate) fn recorded_frame<'a>(
+    records: &'a RecordedLayouts,
+    body: &Body,
+) -> Result<Option<&'a PlanFrameWitness>, String> {
+    if body.canonical.is_none() {
         return Ok(None);
     }
     records.plan_frame(&body_module_identity(body)?, &body.direct_call_id)
+}
+
+/// Qualify a source body's recorded executable meaning with the checked types of its closed planning frame.
+///
+/// Trait adoption, inheritance and nominal closure preserve the statement sequence while substituting types.
+/// These bindings therefore enter the key independently of the original executable payload.
+pub(crate) fn recorded_meaning<'a>(frame: &'a PlanFrameWitness, body: &Body) -> Result<Cow<'a, str>, String> {
+    if recorded_source_frame(body) {
+        return Ok(Cow::Borrowed(&frame.meaning));
+    }
+    let locals = body.locals.iter().map(|local| &local.ty).collect::<Vec<_>>();
+    let parameters = body.params.iter().map(|parameter| &parameter.ty).collect::<Vec<_>>();
+    let adoption = body
+        .trait_default_instantiation
+        .as_ref()
+        .map(|adoption| (&adoption.receiver_type, &adoption.arguments));
+    semantic_digest(&(
+        &frame.meaning,
+        &body.type_parameters,
+        &body.nominal_instantiation,
+        adoption,
+        locals,
+        parameters,
+        &body.return_type,
+        &body.checked_input_profile,
+    ))
+    .map(Cow::Owned)
+    .map_err(|error| error.to_string())
 }
 
 /// Project the checked overload through the same source signature used by the checker and instance requests.
