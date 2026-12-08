@@ -10,6 +10,7 @@ use crate::typechecker::ownership_contracts::place_bindings::{PendingAccess, Pen
 use crate::typechecker::ownership_contracts::{CallInputOverlap, CallInputOverlaps, OverlapRepair};
 use crate::typechecker::ownership_contracts::{InputCall, InputCallKind, InputFlow, LocalMode, Unavailable, flow};
 use incan_lang::lang::types::ownership;
+use incan_semantics_core::CanonicalSymbolId;
 use std::collections::HashMap;
 
 #[cfg(test)]
@@ -106,53 +107,80 @@ pub(super) fn project(positions: &Positions, local: &BodyLocal, fields: &mut Fie
         fields.push(project_call_input_overlaps(positions, *span, overlaps)?);
     }
     for (owner, flow) in &local.protocols.explicit_input_flow {
-        let ordinary = matches!(flow, InputFlow::Checked { graph, .. } | InputFlow::Invalid { graph, .. }
-            if graph.ordinary_place_aliases);
-        let mut row = vec![
-            "input-flow".into(),
-            positions.nodes.anchor(span_of(owner))?.path,
-            "graph".into(),
-            if ordinary { "9" } else { "5" }.into(),
-        ];
-        match flow {
-            InputFlow::Checked { graph, analysis } => {
-                if &graph.owner != owner || flow::analyze(graph).as_ref() != Ok(analysis) {
-                    return Err(NodeBindingError::InvalidField(
-                        "ownership graph analysis mismatch".into(),
-                    ));
-                }
-                row.push("checked".into());
-                input_flow::project(positions, graph, ordinary, &mut row)?;
-                if ordinary {
-                    project_place_accesses(positions, &graph.pending_alias_accesses, &mut row)?;
-                }
-            }
-            InputFlow::Unavailable(reason) => row.extend([
-                "unavailable".into(),
-                positions.identity(owner)?,
-                positions.nodes.anchor(reason.span)?.path,
-                reason.reason.clone(),
-            ]),
-            InputFlow::Invalid { graph, fault } => {
-                if &graph.owner != owner || flow::analyze(graph).as_ref().err() != Some(fault) {
-                    return Err(NodeBindingError::InvalidField(
-                        "ownership graph refusal mismatch".into(),
-                    ));
-                }
-                row.push("invalid".into());
-                input_flow::project(positions, graph, ordinary, &mut row)?;
-                if ordinary {
-                    project_place_accesses(positions, &graph.pending_alias_accesses, &mut row)?;
-                }
-                row.push(fault.0.into());
-            }
-        }
-        fields.push(row);
+        fields.push(project_input_flow(positions, owner, flow)?);
     }
     for pending in local.protocols.pending_place_checks.values() {
         fields.push(project_pending_place_checks(positions, pending)?);
     }
     Ok(())
+}
+
+/// Encode one callable's checked flow with its existing base layout and any inline capture destinations.
+fn project_input_flow(
+    positions: &Positions,
+    owner: &CanonicalSymbolId,
+    flow: &InputFlow,
+) -> Result<Vec<String>, NodeBindingError> {
+    let ordinary = matches!(flow, InputFlow::Checked { graph, .. } | InputFlow::Invalid { graph, .. }
+        if graph.ordinary_place_aliases);
+    let inline_captures = match flow {
+        InputFlow::Checked { graph, .. } | InputFlow::Invalid { graph, .. } => has_inline_captures(graph),
+        InputFlow::Unavailable(_) => false,
+    };
+    let mut row = vec![
+        "input-flow".into(),
+        positions.nodes.anchor(span_of(owner))?.path,
+        "graph".into(),
+    ];
+    project_flow_schema(&mut row, if ordinary { "9" } else { "5" }, inline_captures);
+    match flow {
+        InputFlow::Checked { graph, analysis } => {
+            if &graph.owner != owner || flow::analyze(graph).as_ref() != Ok(analysis) {
+                return Err(NodeBindingError::InvalidField(
+                    "ownership graph analysis mismatch".into(),
+                ));
+            }
+            row.push("checked".into());
+            input_flow::project(positions, graph, ordinary, inline_captures, &mut row)?;
+            if ordinary {
+                project_place_accesses(positions, &graph.pending_alias_accesses, &mut row)?;
+            }
+        }
+        InputFlow::Unavailable(reason) => row.extend([
+            "unavailable".into(),
+            positions.identity(owner)?,
+            positions.nodes.anchor(reason.span)?.path,
+            reason.reason.clone(),
+        ]),
+        InputFlow::Invalid { graph, fault } => {
+            if &graph.owner != owner || flow::analyze(graph).as_ref().err() != Some(fault) {
+                return Err(NodeBindingError::InvalidField(
+                    "ownership graph refusal mismatch".into(),
+                ));
+            }
+            row.push("invalid".into());
+            input_flow::project(positions, graph, ordinary, inline_captures, &mut row)?;
+            if ordinary {
+                project_place_accesses(positions, &graph.pending_alias_accesses, &mut row)?;
+            }
+            row.push(fault.0.into());
+        }
+    }
+    Ok(row)
+}
+
+/// Whether any capture proof needs to encode a closure without a local destination.
+fn has_inline_captures(graph: &flow::Graph) -> bool {
+    graph.closures.values().any(|capture| capture.local.is_none())
+}
+
+/// Version 11 extends the selected input-flow layout with inline capture destinations. Preserve the existing
+/// encoding for graphs whose captures all belong to local closures.
+fn project_flow_schema(row: &mut Vec<String>, base: &str, inline_captures: bool) {
+    if inline_captures {
+        row.push("11".into());
+    }
+    row.push(base.into());
 }
 
 /// Persist only the exact unresolved slots for a checked place graph already in the same record.
@@ -226,10 +254,11 @@ fn project_pending_place_checks(
         "input-flow".into(),
         positions.nodes.anchor(pending.owner)?.path,
         "graph".into(),
-        if patterns { "8".into() } else { "7".into() },
-        "prospective".into(),
     ];
-    input_flow::project(positions, &pending.graph, true, &mut row)?;
+    let inline_captures = has_inline_captures(&pending.graph);
+    project_flow_schema(&mut row, if patterns { "8" } else { "7" }, inline_captures);
+    row.push("prospective".into());
+    input_flow::project(positions, &pending.graph, true, inline_captures, &mut row)?;
     row.push(pending.first.to_string());
     row.push(pending.accesses.len().to_string());
     for access in &pending.accesses {
@@ -267,7 +296,15 @@ fn project_pending_place_checks(
 /// Decode one complete ownership protocol row. Neither missing owners nor duplicate rows can introduce authority.
 pub(super) fn restore(positions: &Positions, local: &mut BodyLocal, row: &[String]) -> Result<(), NodeBindingError> {
     let anchor = positions.span(&row[1])?;
-    let schema = match row.get(3).map(String::as_str) {
+    let mut reader = Reader::new(positions, &row[4..]);
+    let version = row.get(3).map(String::as_str);
+    let inline_captures = version == Some("11") && row[0] == "input-flow" && row[2] == "graph";
+    let base = if inline_captures {
+        Some(reader.token()?)
+    } else {
+        version
+    };
+    let schema = match base {
         Some("1") => 1,
         Some("2") => 2,
         Some("5") => 5,
@@ -277,7 +314,6 @@ pub(super) fn restore(positions: &Positions, local: &mut BodyLocal, row: &[Strin
         Some("9") if row[0] == "input-flow" && row[2] == "graph" => 9,
         _ => return Err(NodeBindingError::Unsupported("input record schema")),
     };
-    let mut reader = Reader::new(positions, &row[4..]);
     match (row[0].as_str(), row[2].as_str()) {
         ("input-copy", "types") => restore_input_copy(&mut reader, local, anchor, schema)?,
         ("input-call", "contract") => restore_input_call(&mut reader, local, anchor, schema)?,
@@ -286,9 +322,9 @@ pub(super) fn restore(positions: &Positions, local: &mut BodyLocal, row: &[Strin
         }
         ("input-local", "mode") => restore_input_local(&mut reader, local, anchor, schema)?,
         ("input-flow", "graph") if matches!(schema, 7 | 8) => {
-            restore_pending_place_checks(&mut reader, local, anchor, schema)?
+            restore_pending_place_checks(&mut reader, local, anchor, schema, inline_captures)?
         }
-        ("input-flow", "graph") => restore_input_flow(&mut reader, local, anchor, schema)?,
+        ("input-flow", "graph") => restore_input_flow(&mut reader, local, anchor, schema, inline_captures)?,
         _ => return Err(NodeBindingError::MissingNode),
     }
     reader.finish()
@@ -348,11 +384,12 @@ fn restore_pending_place_checks(
     local: &mut BodyLocal,
     owner: Span,
     schema: usize,
+    inline_captures: bool,
 ) -> Result<(), NodeBindingError> {
     if reader.token()? != "prospective" {
         return Err(NodeBindingError::MissingNode);
     }
-    let mut graph = reader.graph(schema)?;
+    let mut graph = reader.graph(schema, inline_captures)?;
     let first = reader.number()?;
     if span_of(&graph.owner) != owner || first >= graph.loans.len() {
         return Err(NodeBindingError::WrongOwner);
@@ -589,12 +626,13 @@ fn restore_input_flow(
     local: &mut BodyLocal,
     anchor: Span,
     schema: usize,
+    inline_captures: bool,
 ) -> Result<(), NodeBindingError> {
     if !matches!(schema, 5 | 6 | 9) {
         return Err(NodeBindingError::Unsupported("input-flow record schema"));
     }
     let (owner, flow) = match reader.token()? {
-        "unavailable" => {
+        "unavailable" if !inline_captures => {
             let owner = reader.identity()?;
             let span = reader.span()?;
             let reason = reader.token()?.to_owned();
@@ -605,7 +643,7 @@ fn restore_input_flow(
         }
         state @ ("checked" | "invalid") => {
             let checked = state == "checked";
-            let mut graph = reader.graph(schema)?;
+            let mut graph = reader.graph(schema, inline_captures)?;
             if schema == 9 {
                 restore_place_accesses(reader, &mut graph)?;
             }

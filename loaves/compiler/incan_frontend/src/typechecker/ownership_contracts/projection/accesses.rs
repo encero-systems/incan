@@ -169,7 +169,7 @@ impl SourceAccesses<'_, '_> {
             .graph
             .closures
             .values()
-            .find(|closure| &closure.local == identity)
+            .find(|closure| closure.local.as_ref() == Some(identity))
     }
 
     /// Read every source a closure retains, proving that a direct call or call-bounded loan uses all captures.
@@ -931,7 +931,7 @@ impl SourceAccesses<'_, '_> {
             .closures
             .get(&value.span)
             .ok_or("source closure binding has no checked captures")?;
-        if closure.local != *root {
+        if closure.local.as_ref() != Some(root) {
             return Err("source closure binding differs from its checked local");
         }
         let free = crate::body_ir::free_vars::free_vars_in_closure_body(params, body, Some(self.proof.facts));

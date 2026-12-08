@@ -30,7 +30,7 @@ impl Builder<'_> {
     ) -> Result<Vec<usize>, Unavailable> {
         let captured = self.evaluate_closure_captures(closure, false, incoming)?;
         let record = ClosureCaptures {
-            local: local.clone(),
+            local: Some(local.clone()),
             captures: captured.identities,
             loans: captured.loans,
             reads: captured.reads,
@@ -40,7 +40,8 @@ impl Builder<'_> {
         Ok(captured.incoming)
     }
 
-    /// Evaluate captures of a literal callable input. Its consuming invocation keeps the borrowed captures live.
+    /// Evaluate a literal's captures for its invocation. Preserve exact alias captures for the deferred Body IR
+    /// frame, which can read the capture slots but cannot resolve aliases in the enclosing frame.
     pub(super) fn inline_closure_input(
         &mut self,
         closure: &Spanned<Expr>,
@@ -48,9 +49,25 @@ impl Builder<'_> {
     ) -> Result<RetainedResult, Unavailable> {
         let project_owned_captures = self.prospective || self.executable_stop.is_some();
         let captured = self.evaluate_closure_captures(closure, project_owned_captures, incoming)?;
+        let loans = captured.loans.iter().map(|(_, loan)| *loan).collect();
+        if captured
+            .identities
+            .iter()
+            .any(|identity| self.aliases.contains_key(identity))
+        {
+            self.graph.closures.insert(
+                closure.span,
+                ClosureCaptures {
+                    local: None,
+                    captures: captured.identities,
+                    loans: captured.loans,
+                    reads: captured.reads,
+                },
+            );
+        }
         Ok(RetainedResult {
             incoming: captured.incoming,
-            loans: captured.loans.into_iter().map(|(_, loan)| loan).collect(),
+            loans,
         })
     }
 
