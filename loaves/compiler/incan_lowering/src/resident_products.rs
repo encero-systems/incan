@@ -19,7 +19,7 @@ use incan_mir_plan_native::{
 use sha2::{Digest, Sha256};
 
 use crate::plan_indices::recorded_length;
-use crate::plan_modules::{AdmittedPage, AdmittedProduct};
+use crate::plan_modules::{AdmittedPage, AdmittedProduct, SegmentRange};
 use crate::program_entries::modules::PositionedModule;
 use crate::record_positions::placed_record;
 use crate::scalar_store::AdmittedPayload;
@@ -92,6 +92,13 @@ struct PositionedOutcomes {
     module: Option<Arc<PositionedModule>>,
 }
 
+/// Admitted member products and the authenticated segment that supplies their immutable page.
+#[derive(Default)]
+struct RestoredProducts {
+    members: HashMap<[u8; 32], Arc<AdmittedPayload>>,
+    segment: Option<SegmentRange>,
+}
+
 /// What a product restored from a module page is a function of besides the page's bytes: the body's frame name, its
 /// file and line, overflow policy, checker witness, producer profile, and independently selected meaning and positions.
 /// A page without a new placement keeps the event's own current position map.
@@ -147,8 +154,8 @@ pub struct ResidentPage {
     /// The bytes the page was read from; none for a page read for one request only.
     bytes: u64,
     cache_key: Option<[u8; 32]>,
-    /// Each restored product by the digest of its restore inputs, so a kept product holds no copy of them.
-    restored: Mutex<HashMap<[u8; 32], Arc<AdmittedPayload>>>,
+    /// Products by their restore inputs, sharing the page's last verified segment identity.
+    restored: Mutex<RestoredProducts>,
     /// One completed positioned inventory for this content, keyed by the checked body inputs.
     finalized: Mutex<Option<PositionedOutcomes>>,
 }
@@ -168,9 +175,23 @@ impl ResidentPage {
             page,
             bytes: 0,
             cache_key: None,
-            restored: Mutex::new(HashMap::new()),
+            restored: Mutex::new(RestoredProducts::default()),
             finalized: Mutex::new(None),
         })
+    }
+
+    /// Compare the current opened range with the one that authenticated this page's content.
+    pub(crate) fn authenticated_segment(&self, range: &SegmentRange) -> bool {
+        self.restored
+            .lock()
+            .is_ok_and(|held| held.segment.as_ref() == Some(range))
+    }
+
+    /// Retain the identity of the verified range for an unchanged request.
+    pub(crate) fn remember_segment(&self, range: SegmentRange) {
+        if let Ok(mut held) = self.restored.lock() {
+            held.segment = Some(range);
+        }
     }
 
     /// The product restored from this page for `inputs`, restored with `restore` the first time; a product that does
@@ -182,13 +203,13 @@ impl ResidentPage {
     ) -> Result<Arc<AdmittedPayload>, E> {
         let key = inputs.digest();
         if let Ok(guard) = self.restored.lock()
-            && let Some(kept) = guard.get(&key)
+            && let Some(kept) = guard.members.get(&key)
         {
             return Ok(kept.clone());
         }
         let payload = Arc::new(restore()?);
         if let Ok(mut guard) = self.restored.lock() {
-            guard.insert(key, payload.clone());
+            guard.members.insert(key, payload.clone());
         }
         Ok(payload)
     }
@@ -242,11 +263,16 @@ impl ResidentPage {
                     pages.finalized_bytes += self.bytes;
                 }
                 let outcomes = kept.get_or_insert_with(PositionedOutcomes::default);
-                if let Some(slots) = slots {
+                if module.is_some() && self.page.reuse.is_some() {
+                    if let Ok(mut restored) = self.restored.lock() {
+                        restored.members.clear();
+                    }
+                    outcomes.slots = None;
+                } else if let Some(slots) = slots {
                     if let Ok(mut restored) = self.restored.lock() {
                         for ((key, _, _), member) in &slots {
                             if member.lending.is_some() {
-                                restored.remove(key);
+                                restored.members.remove(key);
                             }
                         }
                     }
@@ -285,7 +311,7 @@ pub fn resident_page(
         page,
         bytes,
         cache_key: Some(key),
-        restored: Mutex::new(HashMap::new()),
+        restored: Mutex::new(RestoredProducts::default()),
         finalized: Mutex::new(None),
     });
     if let Ok(mut guard) = PAGES.lock() {
@@ -381,7 +407,7 @@ pub fn resident_inventory() -> Vec<(&'static str, usize, u64)> {
         let bytes = pages.iter().map(|page| page.bytes).sum();
         let restored = pages
             .iter()
-            .map(|page| page.restored.lock().map_or(0, |restored| restored.len()))
+            .map(|page| page.restored.lock().map_or(0, |restored| restored.members.len()))
             .sum();
         inventory.push(("lowering module pages", pages.len(), bytes));
         inventory.push(("lowering restored products", restored, 0));

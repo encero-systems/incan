@@ -1,8 +1,10 @@
 //! Shared declaration context for a project whose individual owning modules have been validated.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use incan_semantics_core::body_ir::{BodyIrModule, EnumDeclaration, LoafCallable, NominalDeclaration};
+use incan_semantics_core::CanonicalSymbolId;
+use incan_semantics_core::body_ir::BodyIrModule;
 
 use crate::parallel_ranges::{WORKER_LIMIT, balanced_module_ranges};
 use crate::plan_indices::plan_index;
@@ -109,6 +111,9 @@ fn project_module(modules: &[BodyIrModule], position: usize) -> Result<BodyIrMod
 /// Merge independently projected modules in source order under the existing collision rules.
 fn merge_project_modules(context: &mut BodyIrModule, projections: Vec<BodyIrModule>) -> Result<Vec<String>, String> {
     let mut owners = Vec::with_capacity(projections.len());
+    let mut nominal_slots = DeclarationSlots::default();
+    let mut enum_slots = DeclarationSlots::default();
+    let mut callable_slots = HashMap::<String, Vec<usize>>::new();
     for projection in projections {
         owners.push(projection.module_id.path().to_owned());
         context.bodies.extend(projection.bodies);
@@ -116,12 +121,28 @@ fn merge_project_modules(context: &mut BodyIrModule, projections: Vec<BodyIrModu
             .inherited_receiver_bodies
             .extend(projection.inherited_receiver_bodies);
         for declaration in projection.nominal_declarations {
-            if !retains_nominal(context, &declaration)? {
+            if !nominal_slots.previous(
+                &declaration.canonical,
+                &declaration.name,
+                &declaration.name,
+                "nominal",
+                context.nominal_declarations.len(),
+                |index| context.nominal_declarations[index].canonical == declaration.canonical,
+                |index| context.nominal_declarations[index] == declaration,
+            )? {
                 context.nominal_declarations.push(declaration);
             }
         }
         for declaration in projection.enum_declarations {
-            if !retains_enum(context, &declaration)? {
+            if !enum_slots.previous(
+                &declaration.canonical,
+                &declaration.carrier_name(),
+                &declaration.name,
+                "enum",
+                context.enum_declarations.len(),
+                |index| context.enum_declarations[index].canonical == declaration.canonical,
+                |index| context.enum_declarations[index] == declaration,
+            )? {
                 context.enum_declarations.push(declaration);
             }
         }
@@ -136,7 +157,9 @@ fn merge_project_modules(context: &mut BodyIrModule, projections: Vec<BodyIrModu
         context.static_declarations.extend(projection.static_declarations);
         context.decorated_bindings.extend(projection.decorated_bindings);
         for declaration in projection.loaf_callables {
-            if !retains_callable(context, &declaration) {
+            let slots = callable_slots.entry(declaration.item.clone()).or_default();
+            if !slots.iter().any(|&index| context.loaf_callables[index] == declaration) {
+                slots.push(context.loaf_callables.len());
                 context.loaf_callables.push(declaration);
             }
         }
@@ -147,51 +170,42 @@ fn merge_project_modules(context: &mut BodyIrModule, projections: Vec<BodyIrModu
     Ok(owners)
 }
 
-/// Reuse an exact authenticated callable record, including its native arguments, signature and declaration frame.
-fn retains_callable(context: &BodyIrModule, candidate: &LoafCallable) -> bool {
-    context.loaf_callables.iter().any(|callable| callable == candidate)
+/// The current joined source order, addressed by the independent checked owner and native carrier name.
+#[derive(Default)]
+struct DeclarationSlots {
+    identities: HashMap<CanonicalSymbolId, usize>,
+    carriers: HashMap<String, usize>,
 }
 
-/// Reuse one exact published record; canonical duplicates with differing layout or execution facts remain refused.
-fn retains_nominal(context: &BodyIrModule, candidate: &NominalDeclaration) -> Result<bool, String> {
-    for declaration in &context.nominal_declarations {
-        if declaration.canonical == candidate.canonical {
-            if declaration != candidate {
-                return Err(format!(
-                    "unsupported Body IR conflicting project nominal records {}",
-                    candidate.name
-                ));
+impl DeclarationSlots {
+    /// Select only the earliest conflicting slot, preserving the original source-order refusal and equality check.
+    #[allow(clippy::too_many_arguments)]
+    fn previous(
+        &mut self,
+        identity: &CanonicalSymbolId,
+        carrier: &str,
+        name: &str,
+        kind: &str,
+        position: usize,
+        same_owner: impl FnOnce(usize) -> bool,
+        same_record: impl FnOnce(usize) -> bool,
+    ) -> Result<bool, String> {
+        let prior = [self.identities.get(identity), self.carriers.get(carrier)]
+            .into_iter()
+            .flatten()
+            .copied()
+            .min();
+        if let Some(prior) = prior {
+            if !same_owner(prior) {
+                return Err(format!("unsupported Body IR ambiguous project {kind} carrier {name}"));
+            }
+            if !same_record(prior) {
+                return Err(format!("unsupported Body IR conflicting project {kind} records {name}"));
             }
             return Ok(true);
         }
-        if declaration.name == candidate.name {
-            return Err(format!(
-                "unsupported Body IR ambiguous project nominal carrier {}",
-                candidate.name
-            ));
-        }
+        self.identities.insert(identity.clone(), position);
+        self.carriers.insert(carrier.to_owned(), position);
+        Ok(false)
     }
-    Ok(false)
-}
-
-/// Keep distinct checked enum owners while refusing conflicting records or unqualified carrier collisions.
-fn retains_enum(context: &BodyIrModule, candidate: &EnumDeclaration) -> Result<bool, String> {
-    for declaration in &context.enum_declarations {
-        if declaration.canonical == candidate.canonical {
-            if declaration != candidate {
-                return Err(format!(
-                    "unsupported Body IR conflicting project enum records {}",
-                    candidate.name
-                ));
-            }
-            return Ok(true);
-        }
-        if declaration.carrier_name() == candidate.carrier_name() {
-            return Err(format!(
-                "unsupported Body IR ambiguous project enum carrier {}",
-                candidate.name
-            ));
-        }
-    }
-    Ok(false)
 }

@@ -29,6 +29,7 @@ use crate::record_positions::{
 };
 use crate::resident_products::resident_placed;
 use crate::runtime_calls::sealed_runtime_path;
+use crate::trace_channel::emit;
 
 /// A record whose key is its checked meaning; its spans name Body IR nodes by ordinal through a request-local position
 /// map.
@@ -266,6 +267,14 @@ fn write_scalar_refusal(
         function: function.to_owned(),
         refusal: reason.to_owned(),
     };
+    if std::env::var_os("INCAN_NATIVE_TIMING").is_some() {
+        let fields = [identity, function, reason].map(|field| field.replace(['\n', '\r', '\t'], " "));
+        emit(
+            "native_timing",
+            "OVEN_TRACE",
+            &format!("lowering-refusal\t{}\t{}", std::process::id(), fields.join("\t")),
+        );
+    }
     let (key, encoded) = match inputs {
         Some(inputs) if !identity.is_empty() => {
             let key = scalar_key(inputs)?;
