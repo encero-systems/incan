@@ -41,14 +41,13 @@ pub def test_local_graph_builds_a_root_macro_and_its_links_for_the_host() -> Res
     harness root stays a target executable.
     """
     path = io_result(Path("tests/fixtures/local-test-graph/macro").resolve())?
-    demand = LocalDemand(project=path.0, domain=DependencyDomain.Target, features=[], defaults=true)
+    mut demand = LocalDemand(project=path.0, domain=DependencyDomain.Target, features=[], defaults=true)
     facets = local_facets(demand, configuration())?
     assert len(facets) == 2
     for facet in facets:
         assert facet.domain == DependencyDomain.Host, facet.key()
-    mut harness = demand
-    harness.purpose = ActivationPurpose.Test
-    for facet in local_facets(harness, configuration())?:
+    demand.purpose = ActivationPurpose.Test
+    for facet in local_facets(demand, configuration())?:
         if facet.project == path.0:
             assert facet.domain == DependencyDomain.Target, facet.key()
     return Ok(None)
@@ -84,8 +83,7 @@ def declarations_control_registry_supply() -> Result[None, str]:
     declaration = RegistryOffer(request=offered, version="1.0.0", defines_default=true)
     supply = Some(index_offers([declaration])?)
     ready = registry_fixture("serde", "serde-direct", [], ["derive", "default"])
-    mut augmented = ready
-    augmented.features = ["derive", "default", "alloc"]
+    augmented = registry_fixture("serde", "serde-direct", [], ["derive", "default", "alloc"])
     extra = registry_fixture("serde_core", "serde-transitive", [], ["alloc"])
     for units in [[ready], [augmented, extra]]:
         catalog = RegistryUnits(units=units, search=[], offers=supply)
@@ -144,7 +142,7 @@ def registry_closure_controls() -> Result[None, str]:
     assert pinned.select([serde], "debug")?.bindings[serde.key()] == "serde-a"
     mut debug_serde = registry_fixture("serde", "serde-debug", ["core-a"], ["derive", "alloc"])
     debug_serde.profile = "debug"
-    profiled = RegistryUnits(
+    mut profiled = RegistryUnits(
         units=registry.units + [debug_serde],
         search=[],
         recorded_bindings=[("target", "serde-a"), ("target", "serde-debug")],
@@ -154,9 +152,8 @@ def registry_closure_controls() -> Result[None, str]:
     unrecorded_profiles = RegistryUnits(units=[serde_a, debug_serde, core_a], search=[])
     assert unrecorded_profiles.select([serde], "release")?.bindings[serde.key()] == "serde-a"
     assert unrecorded_profiles.select([serde], "debug")?.bindings[serde.key()] == "serde-debug"
-    mut anchored_profiles = profiled
-    anchored_profiles.anchors = [("target", "serde-a")]
-    assert anchored_profiles.select([serde], "debug")?.bindings[serde.key()] == "serde-a"
+    profiled.anchors = [("target", "serde-a")]
+    assert profiled.select([serde], "debug")?.bindings[serde.key()] == "serde-a"
     host_serde = RegistryDemand(selection=serde.selection, domain="host")
     domains = RegistryUnits(
         units=registry.units,
@@ -177,16 +174,15 @@ def registry_closure_controls() -> Result[None, str]:
         Ok(_) => fail("an incompatible recorded producer fell back to another catalog entry")
         Err(reason) =>
             assert "recorded registry closure does not satisfy" in reason
-    installation = RegistryUnits(
+    mut installation = RegistryUnits(
         units=registry.units,
         search=[],
         installation_bindings=[("target", "serde-b")],
     )
     assert installation.select([alloc], "release")?.bindings[alloc.key()] == "serde-a"
     assert installation.select([serde], "release")?.bindings[serde.key()] == "serde-b"
-    mut published = installation
-    published.anchors = [("target", "core-a")]
-    assert published.select([serde], "release")?.bindings[serde.key()] == "serde-a"
+    installation.anchors = [("target", "core-a")]
+    assert installation.select([serde], "release")?.bindings[serde.key()] == "serde-a"
     unavailable_requests: list[Tuple[str, list[str]]] = [("999", []), ("1", ["not_a_feature"])]
     for requirement, features in unavailable_requests:
         unavailable = RegistryDemand(
@@ -258,7 +254,7 @@ def check_installed_registry_binding(home: Path, root: Path) -> Result[None, str
     readings = NativeClosureInput()
     mut relocated = RegistryUnits(units=[carried], search=[])
     relocation = bind_standard_registry_facets(relocated, stdlib, [facet], readings)
-    mut replacement = original
+    mut replacement = original.clone()
     replacement.entry = other
     mut substituted = RegistryUnits(units=[replacement], search=[])
     substitution = bind_standard_registry_facets(substituted, stdlib, [facet], readings)

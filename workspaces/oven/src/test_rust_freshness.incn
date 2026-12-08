@@ -599,7 +599,7 @@ def verify_installed_rust_producer(scratch: Path) -> Result[None, str]:
     """
     # 1. This synthetic producer's compiler path is deliberately not executable.
     setup = rust_crate(scratch)?
-    consumer = fixture(scratch.joinpath("consumer"))?
+    mut consumer = fixture(scratch.joinpath("consumer"))?
     mut facet = LocalFacet(
         project=setup.facet.0,
         domain=DependencyDomain.Target,
@@ -888,9 +888,9 @@ def require_installed_refusal(
 ) -> Result[None, str]:
     """Require an invalid output refusal, or a changed input to enter the local producer."""
     rebuild = cause in ["compiler", "sources", "environment"]
-    mut local = output.clone()
-    if rebuild:
-        local = output.joinpath(cause)
+    local = match rebuild:
+        true => output.joinpath(cause)
+        false => output
     match compile_rust_library(facet, declared, local, request, built, []):
         Ok(unit) =>
             assert rebuild and not unit.reused, f"changed {cause} authorized stale installed support"
