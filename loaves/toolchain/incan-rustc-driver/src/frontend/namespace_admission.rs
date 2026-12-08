@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use incan_frontend::checker_records::{
-    GraphNamespaceAdmission, GraphNamespaceHeader, GraphNamespaceInterface, RecordAdapterFault,
+    GraphNamespaceAdmission, GraphNamespaceHeader, GraphNamespaceInterface, NamespaceCallTargets, RecordAdapterFault,
 };
 use incan_frontend::diagnostics::{CompileError, ErrorKind};
 use incan_frontend::typechecker::ModuleDependencyInterface;
@@ -100,6 +100,7 @@ pub(super) fn admit_header(
     header: &NamespaceReference,
     interface: &NamespaceReference,
     resident: Option<Arc<ResidentInterfaces>>,
+    call_targets: Option<Arc<dyn NamespaceCallTargets>>,
 ) -> Result<GraphNamespaceAdmission, RecordAdapterFault> {
     let _span = tracing::trace_span!(
         target: "incan::invocation", "incan_rustc_driver::admit_namespace_header",
@@ -144,6 +145,7 @@ pub(super) fn admit_header(
         warnings: checked_warnings(&warnings)?,
         package_roots: checked_package_roots(value.package_roots)?,
         lowering_inputs: lowering_inputs.into(),
+        call_targets,
         interface: Arc::new(FrameInterface {
             source: source.to_owned(),
             name: identity.name,

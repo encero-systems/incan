@@ -35,6 +35,7 @@ use incan_frontend::{diagnostics, lexer, parser, vocab_desugar_pass};
 mod static_storage_tests;
 
 mod namespace_bodies;
+pub(crate) use namespace_bodies::RetainedNamespace;
 use namespace_bodies::{NamespaceBodies, NamespaceBody};
 
 /// Checked products produced by one [`CompilationSession`] analysis pass: each module's checked facts, which Body IR
@@ -88,7 +89,7 @@ impl CompilationAnalysis {
     pub(crate) fn read_admitted_namespace_bodies(
         &self,
         modules: &[ParsedModule],
-    ) -> Result<Vec<Option<Arc<incan_semantics_core::body_ir::BodyIrModule>>>, CliDiagnosticFailure> {
+    ) -> Result<Vec<Option<RetainedNamespace>>, CliDiagnosticFailure> {
         self.namespace_bodies.read_admitted_namespace_bodies(modules)
     }
 
@@ -488,7 +489,10 @@ impl CompilationSession {
             type_info_by_path.insert(module.file_path.clone(), Arc::clone(&type_info));
             type_info_by_module_path.insert(module.path_segments.clone(), type_info);
             if let Some(header) = header {
-                namespace_bodies.insert(module.file_path.clone(), NamespaceBody::selected(header.source.clone()));
+                namespace_bodies.insert(
+                    module.file_path.clone(),
+                    NamespaceBody::selected(header.source.clone(), header.call_targets.clone()),
+                );
                 namespace_package_roots.extend(header.package_roots.iter().cloned());
                 lowering_namespaces.push(header);
             } else if let Some(body) = namespace_body {
@@ -803,22 +807,24 @@ fn admitted_namespace_body(
     records: &GraphBodyRecords,
     source: &str,
 ) -> Result<GraphNamespaceRecord, CliDiagnosticFailure> {
-    let refused = |message: String| {
-        CliDiagnosticFailure::single(
-            "",
-            "",
-            diagnostics::CompileError::new(message, Span::default()),
-            diagnostics::DiagnosticPhase::Tooling,
-        )
-    };
     records
         .namespace(source)
-        .map_err(|error| refused(format!("graph namespace `{source}` refused: {error:?}")))?
+        .map_err(|error| namespace_body_refusal(format!("graph namespace `{source}` refused: {error:?}")))?
         .ok_or_else(|| {
-            refused(format!(
+            namespace_body_refusal(format!(
                 "graph namespace `{source}` was admitted by its header but has no frame"
             ))
         })
+}
+
+/// Render a failed namespace read as a tooling error rather than a source refusal.
+fn namespace_body_refusal(message: String) -> CliDiagnosticFailure {
+    CliDiagnosticFailure::single(
+        "",
+        "",
+        diagnostics::CompileError::new(message, Span::default()),
+        diagnostics::DiagnosticPhase::Tooling,
+    )
 }
 
 /// The Rust paths a unit imports directly or names through `@rust.derive`.

@@ -751,6 +751,7 @@ impl PendingNamespaceValue {
                 call_reads,
                 warnings: self.warnings,
                 lowering_inputs: self.settled_inputs.into(),
+                call_targets: None,
             });
             let owners = &header.lowering_inputs;
             if !owners.windows(2).any(|pair| pair[0].0.path() == pair[1].0.path()) {

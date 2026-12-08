@@ -162,6 +162,8 @@ struct CheckedProgram {
     /// Existing checker authority for selected generic methods, without source positions in their stable names.
     member_owners: BTreeMap<CanonicalSymbolId, String>,
     retained_namespaces: Vec<checked_program::RetainedNamespaceBody>,
+    /// Checked locator updates to apply to the retained planning records for each authored source.
+    rebound_calls: incan_driver::body_ir::NamespaceRebindings,
     /// Position of the original authored callables in the entry module's current linked catalog.
     authored_callable_start: Option<usize>,
     dependencies: RuntimeDependencyContext,
@@ -974,7 +976,7 @@ fn lower_authored_modules(
     bodies: &mut Vec<BodyIrModule>,
     files: &mut Vec<String>,
     receipt: &RefusalReceipt,
-) -> Result<BTreeSet<PathBuf>, String> {
+) -> Result<incan_driver::body_ir::NamespaceRebindings, String> {
     let _invocation =
         tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::build_body_ir", modules = modules.len())
             .entered();
