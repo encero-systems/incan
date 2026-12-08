@@ -1,0 +1,100 @@
+"""Memory admission for releases on small Linux runners."""
+
+from rust::std::env::consts import OS
+from rust::std::thread import sleep
+from rust::std::time import Duration, Instant
+from std.environ import get_or
+from std.fs import Path
+from pub::incan_platform.probes import DeploymentMemory, deployment_memory
+from check_support import read
+
+const GIB: int = 1073741824
+# The largest observed standalone release command used 8,946 MiB. Keep another GiB for its launcher and the kernel.
+const HEADROOM: int = 10 * GIB
+const SMALL_RUNNER_MEMORY: int = 16 * GIB
+# A compiler worker that retains project work can wait for 15 minutes. Allow it to retire on its ordinary deadline.
+const WAIT_SECONDS: u64 = 960
+
+
+pub def guarded_release_memory(physical: int) -> int:
+    """The capacity of a small Linux release that needs guarded admission, or zero outside that schedule."""
+    if OS != "linux" or get_or("INCAN_RELEASE_ARCHIVE", "") == "":
+        return 0
+    mut capacity = physical
+    if let DeploymentMemory.Limited(limit) = deployment_memory():
+        if physical <= 0 or limit < physical:
+            capacity = limit
+    if small_release_host(capacity):
+        return capacity
+    return 0
+
+
+pub def small_release_host(physical: int) -> bool:
+    """Whether the reported physical memory calls for the small-runner release schedule."""
+    return physical > 0 and physical <= SMALL_RUNNER_MEMORY
+
+
+pub def release_launch_reserve(capacity: int) -> int:
+    """Reserve 10 GiB on a 15 GiB runner and scale down the reserve on smaller deployments."""
+    return min([HEADROOM, (capacity // 3) * 2])
+
+
+pub def await_release_headroom(capacity: int) -> Result[None, str]:
+    """Wait for retained compiler processes to leave room for the next command under the existing memory budget."""
+    required = release_launch_reserve(capacity)
+    started = Instant.now()
+    mut available = release_headroom(capacity)?
+    while available < required:
+        if started.elapsed().as_secs() >= WAIT_SECONDS:
+            return Err(f"installed verification needs {required} free bytes after {WAIT_SECONDS}s; saw {available}")
+        sleep(Duration.from_secs(1))
+        available = release_headroom(capacity)?
+    if started.elapsed().as_secs() > 0:
+        println(f"verify-installation: waited {started.elapsed().as_secs()}s for release memory headroom")
+    return Ok(None)
+
+
+def release_headroom(capacity: int) -> Result[int, str]:
+    """Measure live Linux headroom with a deployment limit when one applies, otherwise use the kernel's host estimate."""
+    if let DeploymentMemory.Limited(limit) = deployment_memory():
+        root = memory_cgroup()?
+        stats = read(root.joinpath("memory.stat"))?
+        anonymous = stat_value(stats, "anon")?
+        kernel = stat_value(stats, "kernel")?
+        shared = stat_value(stats, "shmem")?
+        swapped = byte_count(read(root.joinpath("memory.swap.current"))?, "memory.swap.current")?
+        # File cache can be reclaimed. Swapped anonymous pages still belong to the same admitted work.
+        return Ok(min([limit, capacity]) - anonymous - kernel - shared - swapped)
+    stats = read(Path("/proc/meminfo"))?
+    available = stat_value(stats, "MemAvailable:")?
+    swap_total = stat_value(stats, "SwapTotal:")?
+    swap_free = stat_value(stats, "SwapFree:")?
+    return Ok((available - swap_total + swap_free) * 1024)
+
+
+def memory_cgroup() -> Result[Path, str]:
+    """Locate the cgroup v2 memory counters for this process."""
+    for line in read(Path("/proc/self/cgroup"))?.split("\n"):
+        if line.startswith("0::"):
+            return Ok(Path("/sys/fs/cgroup" + line[3:]))
+    return Err("installed verification cannot locate its cgroup v2 memory counters")
+
+
+def stat_value(stats: str, key: str) -> Result[int, str]:
+    """Read one unsigned counter from a Linux cgroup memory table or meminfo."""
+    for line in stats.split("\n"):
+        fields = [field for field in line.split(" ") if field != ""]
+        if len(fields) >= 2 and fields[0] == key:
+            return byte_count(fields[1], key)
+    return Err(f"installed verification cannot read memory counter {key}")
+
+
+def byte_count(raw: str, name: str) -> Result[int, str]:
+    """Parse a nonnegative Linux memory counter that fits the release's integer type."""
+    value = raw.strip()
+    if len(value) == 0 or len(value) > 18:
+        return Err(f"invalid installed verification memory counter {name}: {value}")
+    for digit in value:
+        if digit not in "0123456789":
+            return Err(f"invalid installed verification memory counter {name}: {value}")
+    return Ok(int(value))
