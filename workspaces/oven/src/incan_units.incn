@@ -106,11 +106,12 @@ pub def check_unit(unit: UnitDescription, toolchain: Toolchain, format: str) -> 
 
 
 pub def check_prepared(
-    ready: UnitDescription,
+    unit: UnitDescription,
     toolchain: Toolchain,
     format: str,
     pages: Option[Path] = None,
     editor: bool = false,
+    keyed: Option[Key] = None,
 ) -> Result[CheckedUnit, str]:
     """
     Check a prepared unit. With a directory of the engine's selected checked-body pages, the compiler restores each
@@ -120,22 +121,24 @@ pub def check_prepared(
     2. Name the page directory and the sidecar the compiler reports its bodies in.
     3. Replay the stored report for this key and format, or check and retain a certified report.
     """
-    # 1. Select the records before deciding which reports this check can replay.
-    key = unit_key(ready, toolchain)?
+    # 1. An unchanged description is kept as it is. A whole-unit check admits an already produced extraction.
+    ready = match pages:
+        Some(_) => unit
+        None => bind_request_rust_records(unit, toolchain, produce=false)?
+    key = match keyed:
+        Some(known) => known
+        None => unit_key(ready, toolchain)?
     typed = toolchain.typed_unit_descriptions()
     reads_records = supports_rust_records(toolchain)
-    selected = match (reads_records, pages is None):
-        (true, true) => bind_request_rust_records(ready, toolchain)?
-        _ => ready
     reader: Option[Toolchain] = match reads_records:
         true => None
         false => Some(toolchain)
-    path = write_unit(selected, crate_name(selected), None, described_by(key), reader, typed=typed)?
+    path = write_unit(ready, crate_name(ready), None, described_by(key), reader, typed=typed)?
     # An editor view's JSON check also reports the editor document of its root module, a product of its own identity.
     mut document: list[str] = []
     mut products: list[str] = []
-    if selected.graph_rust_cache != "":
-        products.append(rust_record_digest(selected.graph_rust_cache))
+    if ready.graph_rust_cache != "":
+        products.append(rust_record_digest(ready.graph_rust_cache))
     if editor and toolchain.editor_document and format == "json":
         document.append("--editor-document")
         products.append(EDITOR_DOCUMENT_SCHEMA)
@@ -159,7 +162,7 @@ pub def check_prepared(
     options.extend(document)
     options.extend(records)
     # 3. The record's identity covers the key, the report format and its products, so reports are kept apart.
-    code = check_or_replay(selected, toolchain, path, format, bakery()?, key, options, products)?
+    code = check_or_replay(ready, toolchain, path, format, bakery()?, key, options, products)?
     mut bodies = CheckedBodyCounts()
     if let Some(report) = sidecar:
         bodies = checked_body_counts(report)?

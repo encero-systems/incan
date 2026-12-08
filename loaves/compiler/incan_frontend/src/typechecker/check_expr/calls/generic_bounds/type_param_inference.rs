@@ -450,6 +450,17 @@ impl TypeChecker {
                     .iter()
                     .filter(|bound| !(bound.inferred && is_hash_key_bound(bound)))
                 {
+                    if bound.type_args.is_empty()
+                        && let Some(marker) = self.native_thread_marker(&bound.name)
+                        && self.native_thread_safety_evidence(actual_ty, marker).1
+                    {
+                        self.errors.push(errors::rust_thread_safety_evidence_missing(
+                            &self.diagnostic_type(actual_ty),
+                            marker,
+                            call_span,
+                        ));
+                        continue;
+                    }
                     let satisfies = if project_source {
                         self.type_satisfies_explicit_bound_info(actual_ty, bound, bindings)
                     } else {

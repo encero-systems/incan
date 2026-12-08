@@ -783,3 +783,4 @@ behavior/ownership_values_and_fields/singleton_tuple_projection
 interop/calls/index_cloned_fixed_array
 behavior/execution_collections/dictionary_nested_list_values
 behavior/ownership_values_and_fields/debug_collection_interpolation
+interop/calls/rust_thread_safety_evidence
