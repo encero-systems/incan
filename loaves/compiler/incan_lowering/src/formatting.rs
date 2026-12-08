@@ -16,6 +16,7 @@ use crate::collections::{is_collection, is_owned_collection};
 use crate::display_projections::{SharedDisplayPath, structured_display_type};
 use crate::element_places::{element_place_type, is_element_place};
 use crate::enum_display::{borrowed_enum_debug, display_enum_place, native_enum_owner, native_enum_text};
+use crate::explicit_arguments::reference_contract;
 use crate::frame::{
     Builder, dereferenced_place, drop_owned, forget_owned, place_type, read_place, temporary, terminate_call,
     value_type,
@@ -93,13 +94,20 @@ fn debug_operand(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan
     }
     if let SourceOperand::Place(read) = value {
         if is_element_place(builder, &read.place)? {
+            let ty = element_place_type(builder, &read.place)?;
             // An indexed model, including an opaque native one, materializes once for its retained Debug call.
-            if let PlanType::Model(..) = element_place_type(builder, &read.place)? {
+            if let PlanType::Model(..) = ty {
                 return debug_model_operand(builder, value, span);
+            }
+            if structural_debug_type(&ty)
+                && let Some(place) = SharedDisplayPath::local(builder, &read.place, span)?
+            {
+                return debug_borrowed_storage(builder, place, &ty, span);
             }
         } else if read.place.global().is_none() {
             let place = scalar_place(builder, &read.place, span)?;
-            match place_type(&builder.locals, &place) {
+            let ty = place_type(&builder.locals, &place);
+            match ty {
                 PlanType::Model(..) => return debug_model_operand(builder, value, span),
                 PlanType::Enum(owner, _) => return debug_enum_operand(builder, place, owner, span),
                 PlanType::ValidationError | PlanType::ValidationErrorRef => {
@@ -109,6 +117,7 @@ fn debug_operand(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan
                 PlanType::StringRef | PlanType::StrRef => {
                     return debug_plan_operand(builder, read_place(place, false, span), span);
                 }
+                _ if structural_debug_type(&ty) => return debug_borrowed_storage(builder, place, &ty, span),
                 _ => {}
             }
         }
@@ -135,11 +144,52 @@ fn debug_operand(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan
                 | PlanType::StringRef
                 | PlanType::StrRef
         )
-        || is_owned_list(&ty)
+        || structural_debug_type(&ty)
     {
         return debug_plan_operand(builder, operand, span);
     }
     Err("unsupported Body IR nonmodel FormatStyle.Debug".into())
+}
+
+/// Containers format through their exact native structural Debug implementations.
+fn structural_debug_type(ty: &PlanType) -> bool {
+    matches!(
+        ty,
+        PlanType::List(..)
+            | PlanType::ListRef(..)
+            | PlanType::ListMutRef(..)
+            | PlanType::Set(_)
+            | PlanType::SetRef(_)
+            | PlanType::SetMutRef(_)
+            | PlanType::Dict(..)
+            | PlanType::DictRef(..)
+            | PlanType::DictMutRef(..)
+            | PlanType::Tuple(_)
+            | PlanType::TupleRef(_)
+            | PlanType::TupleMutRef(_)
+            | PlanType::FrozenCollection(..)
+            | PlanType::FrozenCollectionRef(..)
+            | PlanType::SliceRef(_)
+            | PlanType::SliceMutRef(_)
+    )
+}
+
+/// Observe a container where it is stored, reborrowing an exclusive view for this one formatting call.
+fn debug_borrowed_storage(
+    builder: &mut Builder,
+    place: Place,
+    ty: &PlanType,
+    span: &SourceSpan,
+) -> Result<Place, String> {
+    let argument = match reference_contract(ty) {
+        Ok((_, false)) => read_place(place, false, span),
+        Ok((referent, true)) => {
+            let source = dereferenced_place(&place, referent, span)?;
+            borrow_observed_place(builder, source, span)?
+        }
+        Err(_) => borrow_observed_place(builder, place, span)?,
+    };
+    debug_plan_operand(builder, argument, span)
 }
 
 /// Produce an owned `String` holding a value's display text, honoring the value's ownership fact.
