@@ -1,0 +1,12 @@
+# behavior: A native Clone declaration whose concrete bound fails is refused at the call (#4159)
+# expect-diagnostic: INCAN-T0001
+
+from rust::std::boxed import Box
+from rust::std::sync import Mutex
+
+def snapshot(value: Borrowed[Box[Mutex[int]]]) -> Box[Mutex[int]]:
+    return value.clone()
+
+def main() -> None:
+    value: Box[Mutex[int]] = Box.new(Mutex.new(4))
+    copied = snapshot(value)

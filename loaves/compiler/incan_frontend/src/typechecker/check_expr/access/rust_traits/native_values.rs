@@ -426,7 +426,7 @@ impl TypeChecker {
 
     /// Close omitted native owner defaults once, before matching either impl members or associated type templates.
     /// Native slices retain the signature parser's structural owner instead of acquiring nominal generic syntax.
-    pub(in crate::typechecker::check_expr::access) fn rust_closed_owner(
+    pub(in crate::typechecker) fn rust_closed_owner(
         &self,
         ty: &ResolvedType,
         info: &RustTypeInfo,
