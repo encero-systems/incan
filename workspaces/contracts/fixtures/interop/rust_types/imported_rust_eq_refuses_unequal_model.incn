@@ -1,0 +1,13 @@
+# behavior: An imported Rust Eq bound refuses a model without equality at the call (#4161)
+# expect-diagnostic: INCAN-T0001
+
+from rust::std::cmp import Eq as RustEq
+
+model WithoutEquality:
+    name: str
+
+def needs_eq[T with RustEq](value: T) -> int:
+    return 1
+
+def main() -> None:
+    println(needs_eq(WithoutEquality(name="status")))
