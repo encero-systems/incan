@@ -9,10 +9,12 @@ from std.tempfile import TemporaryDirectory
 from bakery import claim, fact_file, find, seal, staging
 from bakery_records import Fact
 from bakery_roots import register_root
+from callable_products import rust_record_context, select_graph_rust_facts
 from compiler_body_keys import IDENTITY_PROFILE
 from compiler_graph_records import decode_record_key
 from files import json_text, parse_json, read
 from graph_queries import nested
+from home_paths import bakery
 from json_fields import array_value, required_text, string_value
 from pub::incan_platform.error_text import io_result, store_result
 from pub::incan_platform.store import Snapshot, Transaction, get, keys_with_prefix, stage_delete, stage_put
@@ -20,13 +22,13 @@ from pub::internal_models.checker_records import CHECKER_PROFILE, decode_owned_r
 from pub::internal_models.records import RecordKey, encode_record_key
 from pub::internal_models.source_value_records import SOURCE_PROFILE, encode_source_text
 from toolchain import Toolchain
-from unit import UnitDescription
-from unit_freshness import compiler_fingerprint, fingerprint
+from unit import GRAPH_RUST_RECORDS, UnitDescription
+from unit_freshness import collect_program_reach, compiler_fingerprint, fingerprint
 from unit_sources import SourceGraph
 from unit_transport import captured_source_arguments, descriptor_path, publish_unit_document
+from target_selection import cross_target
 
 
-pub const GRAPH_RUST_RECORDS: str = "graph_rust_records"
 pub const RUST_SLOT: str = "declaration-lookup"
 pub const LIBRARY_DECLARATION: str = "library-declaration"
 const FACTS: str = "facts.rustabi"
@@ -64,15 +66,45 @@ pub def bind_program_rust_records(
     return Ok(unit)
 
 
+pub def bind_request_rust_records(unit: UnitDescription, toolchain: Toolchain) -> Result[UnitDescription, str]:
+    """Select Rust facts from the program import graph or exact whole-unit demand, including generated tests."""
+    if unit.graph_rust_cache != "" or unit.trust_stop != "" or not supports_rust_records(toolchain):
+        return Ok(unit)
+    mut graph: Option[SourceGraph] = None
+    if unit.kind == "program":
+        graph = collect_program_reach(unit, toolchain)?
+    if let Some(reach) = graph:
+        if reach.imports is not None:
+            return bind_program_rust_records(bakery()?, select_graph_rust_facts(unit, graph)?, toolchain, graph)
+    paths = rust_record_demand(unit, toolchain)?
+    requested = [path for path in paths if path.split("::")[0] not in ["std", "core", "alloc"]]
+    if len(requested) == 0 and not unit.rust_public_records:
+        return Ok(unit)
+    mut ready = select_graph_rust_facts(unit, graph)?
+    if ready.rust_facts_context == "":
+        ready.rust_facts_context = rust_record_context(ready, toolchain)?
+    if let Some(records) = prepare_rust_records(bakery()?, ready, toolchain, requested, exact=true)?:
+        ready.graph_rust_cache = records.cache
+        ready.graph_rust_slots = records.slots
+    return Ok(ready)
+
+
 pub def prepare_rust_records(
-    store: Path, unit: UnitDescription, toolchain: Toolchain, demand: list[str], native_options: list[str] = [],
+    store: Path, unit: UnitDescription, toolchain: Toolchain, demand: list[str], exact: bool = false,
 ) -> Result[Option[SelectedRustRecords], str]:
     """Select one bounded extraction by the native bindings and the authored Rust import surface."""
-    if not supports_rust_records(toolchain) or len(demand) == 0:
+    if not supports_rust_records(toolchain) or (len(demand) == 0 and not unit.rust_public_records):
         return Ok(None)
+    target = cross_target()
+    mut native_options: list[str] = []
+    if target != "":
+        native_options = ["--rustc-arg", f"--target={target}"]
+    mut scope = [unit.project_root, unit.source, unit.kind, unit.profile]
+    if exact:
+        scope = ["exact Rust import paths"]
     identity = fingerprint(
-        ["incan.oven.selected-rust-records/1", compiler_fingerprint(toolchain)?, unit.rust_facts_context,
-         unit.project_root, unit.source, unit.kind, unit.profile] + demand + native_options,
+        ["incan.oven.selected-rust-records/1", compiler_fingerprint(toolchain)?, unit.rust_facts_context]
+        + scope + demand + native_options,
     )?
     mark = f"selected-rust-records\t{unit.kind}\t{unit.source}"
     held = claim(store, identity)?
@@ -91,6 +123,20 @@ pub def bind_provider_rust_records(
     """Prepare a missed library's native declarations and admit own-facet reuse from their winners."""
     if not supports_rust_records(toolchain) or unit.own_rust_facade == "" or unit.checked_context is None:
         return Ok(unit)
+    paths = rust_record_demand(unit, toolchain)?
+    selection = match prepare_rust_records(store, unit, toolchain, paths, exact=true)?:
+        Some(records) => records
+        None => return Ok(unit)
+    signature = own_facet_signature(selection, unit.own_rust_facade)?
+    mut prepared = unit
+    prepared.graph_rust_cache = selection.cache
+    prepared.graph_rust_slots = selection.slots
+    prepared.own_rust_signature = signature.unwrap_or("")
+    return Ok(prepared)
+
+
+def rust_record_demand(unit: UnitDescription, toolchain: Toolchain) -> Result[list[str], str]:
+    """Collect import paths from a unit whose native key uses its whole source listing."""
     held = io_result(TemporaryDirectory.try_new())?
     description = descriptor_path(held.path(), "demand", toolchain.typed_unit_descriptions())
     publish_unit_document(description, unit, toolchain.typed_unit_descriptions())?
@@ -100,16 +146,7 @@ pub def bind_provider_rust_records(
     if not output.status.success():
         return Err(str(from_utf8(output.stderr).map_err((error) => str(error))?))
     demand = parse_json(str(from_utf8(output.stdout).map_err((error) => str(error))?))?
-    paths = [string_value(path)? for path in array_value(demand)?]
-    selection = match prepare_rust_records(store, unit, toolchain, paths)?:
-        Some(records) => records
-        None => return Ok(unit)
-    signature = own_facet_signature(selection, unit.own_rust_facade)?
-    mut prepared = unit
-    prepared.graph_rust_cache = selection.cache
-    prepared.graph_rust_slots = selection.slots
-    prepared.own_rust_signature = signature.unwrap_or("")
-    return Ok(prepared)
+    return Ok([string_value(path)? for path in array_value(demand)?])
 
 
 def extract_records(

@@ -5,14 +5,13 @@
 pub(crate) fn publish_checked_program(
     unit: UnitDescription,
     dependencies: Dependencies,
-    sysroot: &Path,
     resident: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if unit.kind != UnitKind::Program || dependencies.library {
         return Err("checked graph output requires a program unit".into());
     }
     let _trace = tracing::trace_span!(target: "incan::invocation", "incan_driver::check_pipeline").entered();
-    let rust = dependencies.rust_facts(&unit, sysroot);
+    let rust = dependencies.rust_facts();
     let mut program = check_compilation_source(
         unit,
         rust,
@@ -41,7 +40,7 @@ pub fn dependency_report(arguments: &[String]) -> Result<(), Box<dyn std::error:
     }
     let (kind, source, project_root) = (unit.kind, unit.source.clone(), unit.project_root.clone());
     let overflow_checks = unit.profile != "release";
-    let rust = dependencies.rust_facts(&unit, Path::new(sysroot));
+    let rust = dependencies.rust_facts();
     let receipt = RefusalReceipt(None);
     let loaves = unit.loaves.clone();
     let mut program = check_compilation_source(
@@ -204,7 +203,7 @@ pub fn source_interface(arguments: &[String]) -> Result<(), Box<dyn std::error::
         return Err("a source interface cannot replace a compiled library's publication".into());
     }
     let dependencies = dependencies(&unit, options)?;
-    let rust = dependencies.rust_facts(&unit, Path::new(sysroot));
+    let rust = dependencies.rust_facts();
     if checked_metadata {
         let inspection = dependencies.inspection;
         let report = incan_frontend::compiler_stack::run_on_compiler_stack(move || {

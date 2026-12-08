@@ -162,7 +162,10 @@ pub def inspect_prepared(
         export_metadata(ready, toolchain, pending_entry, interface, digest, reads_rust_facts)?
     else:
         # 3. The compiler writes its output beside the entry's name, so a failed export leaves nothing at the entry.
-        description = write_unit(ready, crate_name(ready), Some(cache_root), typed=toolchain.typed_unit_descriptions())?
+        description = write_unit(
+            ready, crate_name(ready), Some(cache_root), rust_reader=Some(toolchain),
+            typed=toolchain.typed_unit_descriptions(),
+        )?
         output = Path(f"{pending_entry.0}.{id()}.analysis")
         pending = Path(f"{interface.0}.{id()}.analysis")
         mut arguments = ["--codegraph", description.0, toolchain.sysroot, output.0]

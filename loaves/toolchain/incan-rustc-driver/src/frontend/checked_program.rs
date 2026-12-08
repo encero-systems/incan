@@ -191,7 +191,7 @@ pub(super) fn runtime_declarations(
 /// and its generated case entries (`crate::test_cases`), and in a batch the other modules and hosting conftests. The
 /// test module keeps its logical identity, as ordinary collection gives it; outside the source root, a batch's entry
 /// module is spelled from the batch's frame, as the modules it imports are (`crate::test_batch`).
-fn collect_test_entries(
+pub(crate) fn collect_test_entries(
     path: &Path,
     sources: Vec<(PathBuf, String)>,
     frame: Option<&Path>,
