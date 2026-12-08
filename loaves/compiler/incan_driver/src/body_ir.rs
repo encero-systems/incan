@@ -61,6 +61,9 @@ pub enum BodyIrError {
     /// A source use requires a callable's input to lend a value that the selected frame cannot lend.
     #[error("source callable input check refused")]
     CallableInputs(Box<crate::diagnostics::CliDiagnosticFailure>),
+    /// The selected graph could not supply a namespace's authenticated executable frame.
+    #[error("retained namespace Body IR refused")]
+    NamespaceBody(Box<crate::diagnostics::CliDiagnosticFailure>),
 }
 
 impl From<BodyIrError> for String {
@@ -88,10 +91,9 @@ pub fn lower_authored_modules(
     session: &CompilationSession,
     bodies: &mut Vec<BodyIrModule>,
 ) -> Result<(), BodyIrError> {
-    let namespaces = modules
-        .iter()
-        .map(|module| analysis.namespace_body_by_path.get(&module.file_path).cloned())
-        .collect();
+    let namespaces = analysis
+        .read_admitted_namespace_bodies(modules)
+        .map_err(|failure| BodyIrError::NamespaceBody(Box::new(failure)))?;
     lower_with_namespaces(modules, analysis, session, bodies, namespaces).map(|_| ())
 }
 
@@ -103,14 +105,12 @@ pub fn lower_compilation_modules(
     session: &CompilationSession,
     bodies: &mut Vec<BodyIrModule>,
 ) -> Result<BTreeSet<std::path::PathBuf>, BodyIrError> {
-    let retained = std::mem::take(&mut analysis.namespace_body_by_path);
-    let namespaces = modules
-        .iter()
-        .map(|module| retained.get(&module.file_path).cloned())
-        .collect();
+    let namespaces = analysis
+        .read_admitted_namespace_bodies(modules)
+        .map_err(|failure| BodyIrError::NamespaceBody(Box::new(failure)))?;
     // A test unit may deliberately name one source twice. Each module keeps a handle, while the ordinary
     // one-source/one-module case transfers the sole owner into its worker.
-    drop(retained);
+    analysis.release_namespace_bodies();
     lower_with_namespaces(modules, analysis, session, bodies, namespaces)
 }
 
@@ -579,7 +579,8 @@ pub(crate) fn check_callable_inputs(
     analysis: &CompilationAnalysis,
     session: &CompilationSession,
 ) -> Result<(), CliDiagnosticFailure> {
-    let result = check_selected_frames(modules, analysis, session);
+    let namespaces = analysis.read_admitted_namespace_bodies(modules)?;
+    let result = check_selected_frames(modules, analysis, session, namespaces);
     let refusal = |error: BodyIrError| match error {
         BodyIrError::CallableInputs(failure) => *failure,
         error => CliError::failure(error.to_string()).into(),
@@ -592,6 +593,7 @@ fn check_selected_frames(
     modules: &[ParsedModule],
     analysis: &CompilationAnalysis,
     session: &CompilationSession,
+    namespaces: Vec<Option<Arc<BodyIrModule>>>,
 ) -> Result<(), BodyIrError> {
     let requested = required_loaf_identities(modules, analysis, &session.unit().package)?;
     let mut dependencies = incan_frontend::executable_resolution::resolve_loaf_declarations(
@@ -600,10 +602,6 @@ fn check_selected_frames(
         &BTreeSet::new(),
     )
     .map_err(BodyIrError::LoafDeclaration)?;
-    let namespaces = modules
-        .iter()
-        .map(|module| analysis.namespace_body_by_path.get(&module.file_path).cloned())
-        .collect();
     lower_with_namespaces(modules, analysis, session, &mut dependencies.modules, namespaces).map(|_| ())
 }
 
@@ -618,7 +616,7 @@ pub fn required_loaf_identities(
 ) -> Result<BTreeSet<CanonicalSymbolId>, BodyIrError> {
     let checked = modules
         .iter()
-        .filter(|module| analysis.namespace_body_for_path(&module.file_path).is_none())
+        .filter(|module| !analysis.namespace_admitted(&module.file_path))
         .map(|module| {
             let info = analysis
                 .type_info_for_path(&module.file_path)

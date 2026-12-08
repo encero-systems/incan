@@ -314,7 +314,7 @@ fn analyzed_attempt(
     })
 }
 
-/// The project-relative modules whose namespace Body IR the analysis restored.
+/// The project-relative modules with a checked namespace in the selected graph.
 fn restored_modules(
     unit: &UnitDescription,
     modules: &[incan_frontend::ParsedModule],
@@ -322,7 +322,7 @@ fn restored_modules(
 ) -> BTreeSet<String> {
     modules
         .iter()
-        .filter(|module| analysis.namespace_body_for_path(&module.file_path).is_some())
+        .filter(|module| analysis.namespace_admitted(&module.file_path))
         .filter_map(|module| module.file_path.strip_prefix(&unit.project_root).ok())
         .map(|path| path.to_string_lossy().into_owned())
         .collect()
