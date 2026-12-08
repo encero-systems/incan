@@ -77,10 +77,8 @@ pub(super) fn borrowed_pattern_bindings(pattern: &bir::Pattern, bindings: &mut V
     });
 }
 
-/// Bind a payload by reference when its arm only reads it (#1607), instead of copying it into an owned binding that
-/// the arm then drops. A copied payload qualifies when its arm reads it and its enclosing place without changing
-/// either. Nested fields use the same test. The binding's local becomes a reference and its fact a borrow, after
-/// callable signatures have settled.
+/// Lend a whole enum or a supported payload when its arm only reads the binding and the scrutinee. Nested payloads use
+/// the same proof. The binding becomes a reference after callable signatures have settled.
 pub(super) fn retain_borrowed_payload_bindings(
     body: &mut bir::Body,
     signatures: &Signatures,
@@ -122,10 +120,12 @@ pub(super) fn retain_borrowed_payload_bindings(
             return;
         }
         for arm in arms {
-            if !pattern_selects_shared_carrier(&arm.pattern) || !arm_only_reads(arm, &context(root)) {
+            if !(matches!(arm.pattern, bir::Pattern::Var(_)) || pattern_selects_shared_carrier(&arm.pattern))
+                || !arm_only_reads(arm, &context(root))
+            {
                 continue;
             }
-            let bindings = copied_payload_bindings(&arm.pattern, &body.locals, &body.named_type_identities);
+            let bindings = lendable_arm_bindings(&arm.pattern, &body.locals, &body.named_type_identities);
             for local in bindings {
                 if !lent.contains(&local)
                     && arm_only_reads(arm, &context(local))
@@ -225,18 +225,26 @@ fn scrutinee_root(scrutinee: &bir::Operand) -> Option<bir::LocalId> {
         .flatten()
 }
 
-/// Collect the bindings that take a copy of a payload with a shared lowering form.
-fn copied_payload_bindings(
+/// Collect a whole enum binding or nested payload bindings that have a shared lowering form.
+fn lendable_arm_bindings(
     pattern: &bir::Pattern,
     locals: &[bir::LocalDecl],
     identities: &bir::SharedIdentities,
 ) -> Vec<bir::LocalId> {
+    let whole_subject = matches!(pattern, bir::Pattern::Var(_));
     let mut bindings = Vec::new();
     visit_pattern_bindings(pattern, &mut |binding| {
         if matches!(binding.fact, bir::OwnershipFact::Clone | bir::OwnershipFact::Borrow)
-            && locals
-                .get(binding.local.index())
-                .is_some_and(|local| lendable_payload(&local.ty, identities))
+            && locals.get(binding.local.index()).is_some_and(|local| {
+                if whole_subject {
+                    matches!(&local.ty, IncanType::Named(name) if identities.get(name).is_some_and(|identity| {
+                        identity.kind == SemanticSourceTargetKind::Enum
+                            && matches!(identity.origin, SymbolOrigin::Module(_) | SymbolOrigin::Package { .. })
+                    }))
+                } else {
+                    lendable_payload(&local.ty, identities)
+                }
+            })
         {
             bindings.push(binding.local);
         }
