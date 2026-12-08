@@ -359,6 +359,8 @@ pub model SourceReading:
     pub raw_digest: str
     pub positioned_digest: str
     pub comments: str = ""
+    # Set only by capture after it proves the file's metadata and rechecks it across the read.
+    pub stamp: str = ""
 
 
 pub def source_reading(text: str, raw_digest: str, retain_comments: bool = false) -> SourceReading:
@@ -413,10 +415,8 @@ pub model Ledger:
 
     pub def digest(mut self, path: Path) -> Result[str, str]:
         """The digest of `path`'s bytes, read only when its metadata differs from the retained observation."""
-        if let Some(readings) = self.readings:
-            captured = readings.as_ref()
-            if path.0 in captured:
-                return Ok(captured[path.0].raw_digest)
+        if let Some(captured) = self.captured_source(path.0):
+            return Ok(captured.digest)
         metadata = observed_metadata(path)?
         observed = Observation.editable(path, metadata)
         found = match self.captured_digest(path.0, metadata):
@@ -454,10 +454,8 @@ pub model Ledger:
         metadata differs from the retained observation or no code digest was retained. A comment edit that moves no
         code leaves it unchanged.
         """
-        if let Some(readings) = self.readings:
-            captured = readings.as_ref()
-            if path.0 in captured:
-                return Ok(captured[path.0].positioned_digest)
+        if let Some(captured) = self.captured_source(path.0):
+            return Ok(captured.code)
         observed = observe(path)?
         if path.0 in self.files and self.files[path.0].stamp == observed.stamp and self.files[path.0].code != "":
             return Ok(self.files[path.0].code)
@@ -475,6 +473,18 @@ pub model Ledger:
         self.hashed += 1
         self.remember_file(path.0, FileEntry(stamp=stamp, digest=content, code=code))
         return Ok(code)
+
+    def captured_source(mut self, path: str) -> Option[FileEntry]:
+        """Carry a proved capture's two digests into the ledger without keeping its source text."""
+        if let Some(readings) = self.readings:
+            captured = readings.as_ref()
+            if path in captured:
+                reading = captured[path]
+                entry = FileEntry(stamp=reading.stamp, digest=reading.raw_digest, code=reading.positioned_digest)
+                if entry.stamp != "":
+                    self.remember_file(path, entry)
+                return Some(entry)
+        return None
 
     def remember_file(mut self, path: str, entry: FileEntry) -> None:
         """Retain new evidence for a file and leave identical observations out of the next write."""
