@@ -200,8 +200,9 @@ pub use explicit_arguments::reference_contract;
 pub use incan_mir_plan_native::{Plan, PlanType, SourceSpan};
 pub use lowering::{UnitContinuation, UnitPlanning};
 pub use method_refusals::{LoafDiagnosticSite, LoafLoweringRefusal, LoafProducerSite};
-pub use nominal_records::RecordedLayouts;
+pub use nominal_records::{PlanFrameSource, RecordedLayouts};
 pub use plan_modules::{AuthenticatedWholeAdmission, PlanAdmissions, PlanModuleSelection};
+pub use plan_product_inputs::namespace_plan_frames;
 pub use runtime_requirements::{RefusalPlanning, RuntimeRequirement};
 pub use trace_channel::emit as emit_engine_trace;
 

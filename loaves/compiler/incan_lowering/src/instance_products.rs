@@ -10,22 +10,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use incan_mir_plan_native::{
     CHECKED_MEMBER_INSTANCE, ExternalFunction, Function, UnitNominals, decode_instance_request, encode_instance_request,
 };
-use incan_semantics_core::body_ir::{Body, BodyIrModule, CallableParamDefault};
+use incan_semantics_core::body_ir::{Body, BodyIrModule};
 use incan_semantics_core::semantic_digest::semantic_digest;
 use incan_semantics_core::stable_identity::StableDeclarationId;
-use incan_semantics_core::stable_identity::source_signature::SourceSignatureContext;
 use incan_semantics_core::{
-    CompilerNodeId, IncanCallableParam, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin,
-    encode_incan_symbol_identity,
+    CompilerNodeId, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin, encode_incan_symbol_identity,
 };
 use internal_models_native::compiler_records::RUNTIME_INSTANCE_IDENTITY;
 use sha2::{Digest, Sha256};
 
-use crate::checked_values::location;
 use crate::compiler_record_adapters::{checked_type, checked_type_matches_native, native_checked_type};
 use crate::nominal_frames::closed_type;
 use crate::nominal_records::retain_named_scalar;
-use crate::plan_product_inputs::{graph_owner, linked_crates, ordinary_product_inputs, producer_generation};
+use crate::plan_product_inputs::{
+    ProductInputs, graph_owner, linked_crates, ordinary_product_inputs, producer_generation, signed_template,
+};
 use crate::program_context::ProgramContext;
 use crate::scalar_store::{ProductEvent, report_scalar, report_scalar_refusal, reported, retained_scalar};
 use crate::trace_channel::frame_product;
@@ -69,8 +68,11 @@ pub struct InstanceSource<'a> {
 /// A freshly lowered closed instance: its function, runtime demand, synthesized frames and its own requests.
 pub type LoweredInstance<'a> = (&'a Function, &'a [ExternalFunction], &'a [Function], &'a [Instance]);
 
-/// A closed instance's product key inputs, generic positions and event identity.
-type InstanceKey = (Vec<String>, Vec<(i64, i64)>, String);
+/// A located instance product and the exact declaration identity used for its event.
+pub struct InstanceKey<'a> {
+    inputs: ProductInputs<'a>,
+    identity: String,
+}
 
 /// Name a free generic request without source coordinates, preserving its existing wire.
 ///
@@ -205,52 +207,44 @@ pub fn restore_requests(
 
 /// Read a closed instance's product when its generic body and request identity are unchanged.
 ///
-/// 1. Key the instance by its generic body's witness and the request identity; an unkeyable instance has none.
-/// 2. Restore the product at the template's current node positions, with the requests it carries.
-/// 3. Report it as a reuse, unless an earlier pass of this request already reported it.
+/// Restore the product at the template's current node positions with the requests it carries. Report the reuse
+/// unless an earlier pass of the request already reported it.
 pub fn reused_instance(
     products: &InstanceProducts,
     context: &BodyIrModule,
     program: &ProgramContext,
-    request: &Instance,
-    body: &Body,
-    frame: &InstanceSource<'_>,
+    InstanceKey { inputs, identity }: &InstanceKey<'_>,
     nominals: &UnitNominals,
 ) -> Result<Option<InstanceProduct>, String> {
-    // 1. The generic must have a current checker witness and a unique request identity.
-    let Some((inputs, positions, identity)) = instance_key(products, context, program, request, frame)? else {
-        return Ok(None);
-    };
     // A runtime retry drains the instances again. The first pass already reused or retained this product and reported
     // which, so the retry restores the same product and keeps that verdict.
-    let settled = reported(products.report.as_deref(), &inputs)?;
-    let current = location(&body.span, frame.source, frame.file);
-    // 2. A missing or stale product, or a generic it requests that is gone, is an ordinary miss.
+    let settled = reported(products.report.as_deref(), &inputs.key)?;
+    // A missing or stale product, or a generic it requests that is gone, is an ordinary miss.
     let Some((function, runtime, references, frames, encoded)) = retained_scalar(
         &products.directory,
-        &inputs,
+        &inputs.key,
         nominals,
         &products.linked,
         None,
-        Some(&current),
-        &positions,
+        Some(&inputs.span),
+        &inputs.positions,
     ) else {
         return Ok(None);
     };
     let Some(requests) = restore_requests(&encoded, context, Some(program)) else {
         return Ok(None);
     };
-    // 3. Only the first pass that reads the product counts it.
+    // Only the first pass that reads the product counts it.
     if !settled {
         let event = ProductEvent {
             products: &products.directory,
-            inputs: &inputs,
-            identity: &identity,
+            inputs: &inputs.key,
+            identity,
             function: &function.name,
             reused: true,
             runtime: runtime.len(),
             references: &references,
-            positions: &positions,
+            positions: &inputs.positions,
             module: "",
         };
         report_scalar(products.report.as_deref(), &event)?;
@@ -271,13 +265,12 @@ pub fn retain_instance_product(
     products: &InstanceProducts,
     context: &BodyIrModule,
     program: &ProgramContext,
-    request: &Instance,
+    key: Option<&InstanceKey<'_>>,
     (function, runtime, frames, pending): LoweredInstance<'_>,
-    frame: &InstanceSource<'_>,
     nominals: &UnitNominals,
 ) -> Result<(), String> {
     let report = products.report.as_deref();
-    let Some((inputs, positions, identity)) = instance_key(products, context, program, request, frame)? else {
+    let Some(InstanceKey { inputs, identity }) = key else {
         return report_scalar_refusal(
             report,
             "",
@@ -288,33 +281,33 @@ pub fn retain_instance_product(
     frame_product("lowered", "instance", &function.name);
     let encoded = match encode_requests(pending, context, program) {
         Ok(encoded) => encoded,
-        Err(reason) => return report_scalar_refusal(report, &identity, &function.name, &reason),
+        Err(reason) => return report_scalar_refusal(report, identity, &function.name, &reason),
     };
     match retain_named_scalar(
         &products.directory,
-        &inputs,
+        &inputs.key,
         function,
         runtime,
         nominals,
-        &positions,
+        &inputs.positions,
         frames,
         &encoded,
     ) {
         Ok(references) => {
             let event = ProductEvent {
                 products: &products.directory,
-                inputs: &inputs,
-                identity: &identity,
+                inputs: &inputs.key,
+                identity,
                 function: &function.name,
                 reused: false,
                 runtime: runtime.len(),
                 references: &references,
-                positions: &positions,
+                positions: &inputs.positions,
                 module: "",
             };
             report_scalar(report, &event)
         }
-        Err(reason) => report_scalar_refusal(report, &identity, &function.name, &reason),
+        Err(reason) => report_scalar_refusal(report, identity, &function.name, &reason),
     }
 }
 
@@ -323,13 +316,13 @@ pub fn retain_instance_product(
 /// A generic of the toolchain's runtime Loaf has no checker witness: no consumer checks its published body. It keys by
 /// its own checked meaning under the installed producer instead, and its event names the generic as a runtime
 /// instance.
-fn instance_key(
+pub fn instance_key<'a>(
     products: &InstanceProducts,
     context: &BodyIrModule,
-    program: &ProgramContext,
+    program: &'a ProgramContext,
     request: &Instance,
     frame: &InstanceSource<'_>,
-) -> Result<Option<InstanceKey>, String> {
+) -> Result<Option<InstanceKey<'a>>, String> {
     let Some(canonical) = &request.body.canonical else {
         return Ok(None);
     };
@@ -350,49 +343,27 @@ fn instance_key(
         products.report.is_some(),
         products.generation.as_deref(),
         unchecked,
+        &program.recorded,
     )?;
-    let Some((mut inputs, positions)) = selected else {
+    let Some(mut inputs) = selected else {
         return Ok(None);
     };
     let Ok(named) = encode_selected_request(request, context, program) else {
         return Ok(None);
     };
-    inputs.push(INSTANCE_FUNCTION.to_owned());
-    inputs.push(format!("sha256:{}", hex::encode(Sha256::digest(&named))));
+    inputs.key.push(INSTANCE_FUNCTION.to_owned());
+    inputs
+        .key
+        .push(format!("sha256:{}", hex::encode(Sha256::digest(&named))));
     if let Some(owner) = program.member_owners.get(canonical) {
-        inputs.push(format!("{CHECKED_MEMBER_INSTANCE}{owner}"));
+        inputs.key.push(format!("{CHECKED_MEMBER_INSTANCE}{owner}"));
     }
-    Ok(Some((inputs, positions, identity)))
+    Ok(Some(InstanceKey { inputs, identity }))
 }
 
 /// Whether a generic is published by the toolchain's runtime Loaf, whose bodies are fixed for an installation.
 fn runtime_generic(origin: &SymbolOrigin) -> bool {
     matches!(origin, SymbolOrigin::Package { library, .. } if library == RUNTIME_LIBRARY)
-}
-
-/// Project the checked generic overload through the same source signature used by the checker.
-fn signed_template(body: &Body) -> Option<StableDeclarationId> {
-    let canonical = body.canonical.as_ref()?;
-    let parameters: Vec<IncanCallableParam> = body
-        .params
-        .iter()
-        .map(|param| IncanCallableParam {
-            name: None,
-            ty: param.ty.clone(),
-            kind: param.kind.clone(),
-            has_default: !matches!(param.default, CallableParamDefault::Required),
-            is_partial_preset: false,
-            is_mut: param.mutable,
-            native_owned: param.native_owned,
-            input_access: param.input_access,
-        })
-        .collect();
-    let signature = SourceSignatureContext {
-        nominals: body.named_type_identities.as_ref(),
-        binders: &body.type_parameters,
-    };
-    let value = signature.method(&parameters, &body.return_type, body.is_async, &body.implements)?;
-    StableDeclarationId::from_canonical(canonical, Some(value), None)
 }
 
 /// Restore one uniquely matching overload. Older unsigned requests require a unique declaration.

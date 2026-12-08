@@ -3,13 +3,15 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use incan_semantics_core::body_ir::{
-    ArgumentElement, Block, Body, BodyIrModule, CallableTarget, Callee, Constant, MatchArm, MethodTarget, Operand,
-    Rvalue, StatementKind, StaticInitializer,
+    ArgumentElement, Block, Body, BodyIrModule, CallableTarget, Callee, Constant, LocalOrigin, MatchArm, MethodTarget,
+    Operand, Rvalue, StatementKind, StaticInitializer,
 };
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind};
 
 use crate::native_type_identity::ConstructorIndex;
-use crate::type_parameters::{UNBOUND_TYPE_PARAMETER, indexed_static_type_arguments, instantiate, substitute};
+use crate::type_parameters::{
+    UNBOUND_TYPE_PARAMETER, indexed_static_type_arguments, instantiated_layout_types, substitute,
+};
 
 /// One selected method identity together with the checked receiver that owns this invocation.
 #[derive(Clone, Debug, PartialEq)]
@@ -18,15 +20,65 @@ pub struct SelectedMember {
     pub receiver: IncanType,
 }
 
-/// Inventory selected member identities in one executable frame without admitting unused protocol defaults.
-pub fn called_members(body: &Body) -> Vec<SelectedMember> {
-    let mut selected = Vec::new();
-    collect_member_block(body, &body.block, &mut selected);
-    selected
+/// The storage and selected-member inputs of a nominal frame. Closing a generic's types does not copy its statements.
+pub struct NominalFrame<'a> {
+    body: &'a Body,
+    closed: Option<(Vec<IncanType>, IncanType)>,
+}
+
+impl<'a> NominalFrame<'a> {
+    /// Borrow the storage of a source frame that needs no substitution.
+    pub fn authored(body: &'a Body) -> Self {
+        Self { body, closed: None }
+    }
+
+    /// Close a checked generic frame's storage while borrowing the member calls from its original block.
+    fn instantiated(body: &'a Body, arguments: &[IncanType]) -> Result<Self, String> {
+        Ok(Self {
+            body,
+            closed: Some(instantiated_layout_types(body, arguments)?),
+        })
+    }
+
+    /// Borrow one checked local's effective type for member selection.
+    fn local_type(&self, index: usize) -> &IncanType {
+        match &self.closed {
+            Some((locals, _)) => &locals[index],
+            None => &self.body.locals[index].ty,
+        }
+    }
+
+    /// Borrow the type of the declaring receiver used for nominal ownership.
+    pub fn receiver(&self) -> Option<&IncanType> {
+        self.body
+            .locals
+            .first()
+            .filter(|local| matches!(local.origin, LocalOrigin::Receiver { .. }))
+            .map(|_| self.local_type(0))
+    }
+
+    /// Lend the instantiated result when one was closed, or the checked authored result otherwise.
+    pub fn result(&self) -> &IncanType {
+        self.closed
+            .as_ref()
+            .map_or(&self.body.return_type, |(_, result)| result)
+    }
+
+    /// Lend each effective local type in stable slot order.
+    pub fn local_types(&self) -> impl Iterator<Item = &IncanType> {
+        (0..self.body.locals.len()).map(|index| self.local_type(index))
+    }
+
+    /// Inventory selected member identities without admitting unused protocol defaults.
+    pub fn called_members(&self) -> Vec<SelectedMember> {
+        let mut selected = Vec::new();
+        collect_member_block(self, &self.body.block, &mut selected);
+        selected
+    }
 }
 
 /// Collect the selected members a block's statements call, in statement order.
-fn collect_member_block(body: &Body, block: &Block, selected: &mut Vec<SelectedMember>) {
+fn collect_member_block(body: &NominalFrame<'_>, block: &Block, selected: &mut Vec<SelectedMember>) {
     for statement in &block.stmts {
         collect_member_statement(body, &statement.kind, selected);
     }
@@ -34,7 +86,7 @@ fn collect_member_block(body: &Body, block: &Block, selected: &mut Vec<SelectedM
 
 /// Collect the member a method call selects for its first argument's receiver, and the members called in nested
 /// branches, loops, unsafe regions, race arms and match arms.
-fn collect_member_statement(body: &Body, kind: &StatementKind, selected: &mut Vec<SelectedMember>) {
+fn collect_member_statement(body: &NominalFrame<'_>, kind: &StatementKind, selected: &mut Vec<SelectedMember>) {
     match kind {
         StatementKind::Call {
             callee: Callee::Method(target),
@@ -66,7 +118,7 @@ fn collect_member_statement(body: &Body, kind: &StatementKind, selected: &mut Ve
 }
 
 /// Collect the members called in the arms of an assigned match; other values call none.
-fn collect_member_value(body: &Body, value: &Rvalue, selected: &mut Vec<SelectedMember>) {
+fn collect_member_value(body: &NominalFrame<'_>, value: &Rvalue, selected: &mut Vec<SelectedMember>) {
     if let Rvalue::Match { arms, .. } = value {
         for arm in arms {
             collect_member_arm(body, arm, selected);
@@ -77,7 +129,7 @@ fn collect_member_value(body: &Body, value: &Rvalue, selected: &mut Vec<Selected
 /// Record a method target's canonical identity with the receiver type its first argument proves, once per identity and
 /// receiver; an unproven receiver or a target without an identity adds nothing.
 fn collect_member_target(
-    body: &Body,
+    body: &NominalFrame<'_>,
     target: &MethodTarget,
     argument: &ArgumentElement,
     selected: &mut Vec<SelectedMember>,
@@ -100,7 +152,7 @@ fn collect_member_target(
 }
 
 /// Collect the members a match arm calls, its guard statements before its body.
-fn collect_member_arm(body: &Body, arm: &MatchArm, selected: &mut Vec<SelectedMember>) {
+fn collect_member_arm(body: &NominalFrame<'_>, arm: &MatchArm, selected: &mut Vec<SelectedMember>) {
     for statement in &arm.guard_stmts {
         collect_member_statement(body, &statement.kind, selected);
     }
@@ -110,7 +162,7 @@ fn collect_member_arm(body: &Body, arm: &MatchArm, selected: &mut Vec<SelectedMe
 }
 
 /// A checked local receiver or static type token; projected receivers grant no unproven owner.
-fn selected_receiver_type(body: &Body, argument: &ArgumentElement) -> Option<IncanType> {
+fn selected_receiver_type(body: &NominalFrame<'_>, argument: &ArgumentElement) -> Option<IncanType> {
     match argument {
         ArgumentElement::One(value) => selected_operand_type(body, value),
         _ => None,
@@ -119,7 +171,7 @@ fn selected_receiver_type(body: &Body, argument: &ArgumentElement) -> Option<Inc
 
 /// The type an operand proves: a type token's represented type or an unprojected local's checked type; other constants
 /// and projected places prove none.
-fn selected_operand_type(body: &Body, value: &Operand) -> Option<IncanType> {
+fn selected_operand_type(body: &NominalFrame<'_>, value: &Operand) -> Option<IncanType> {
     match value {
         Operand::Constant(Constant::TypeToken(ty)) => Some(ty.clone()),
         Operand::Constant(_) => None,
@@ -127,7 +179,9 @@ fn selected_operand_type(body: &Body, value: &Operand) -> Option<IncanType> {
             if !read.place.projection.is_empty() {
                 return None;
             }
-            read.place.local_id().map(|local| body.locals[local.index()].ty.clone())
+            read.place
+                .local_id()
+                .map(|local| body.local_type(local.index()).clone())
         }
     }
 }
@@ -177,10 +231,10 @@ fn computed_static_frames(module: &BodyIrModule) -> impl Iterator<Item = &Body> 
 }
 
 /// Prepare only newly closed callable frames. Complete scheduling before the caller consumes the layout inputs.
-pub fn instantiated_nominal_frames(
+pub fn instantiated_nominal_frames<'a>(
     constructors: &ConstructorIndex,
-    module: &BodyIrModule,
-) -> Result<Vec<Body>, String> {
+    module: &'a BodyIrModule,
+) -> Result<Vec<NominalFrame<'a>>, String> {
     let mut frames = Vec::new();
     let mut pending = ScheduledFrames::default();
     for body in &module.bodies {
@@ -195,7 +249,7 @@ pub fn instantiated_nominal_frames(
         // This inventory closes layout types only; executable callable ownership is selected by call lowering. A
         // method or property whose owner placeholders the recorded arguments leave open grants no layout; every other
         // instantiation failure is refused.
-        match instantiate(request.body, &request.arguments, &[]) {
+        match NominalFrame::instantiated(request.body, &request.arguments) {
             Ok(frame) => frames.push(frame),
             Err(error) => {
                 if owner_dependent(request.body) && error.starts_with(UNBOUND_TYPE_PARAMETER) {
