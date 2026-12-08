@@ -1,0 +1,8 @@
+"""Exercise the standard import of this Loaf's date type."""
+
+from std.datetime import LocalDate
+
+
+def test_local_date() -> None:
+    """The public facade names the model with the local constructor."""
+    assert LocalDate.from_year(2026).year == 2026
