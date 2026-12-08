@@ -69,15 +69,10 @@ impl Place {
     /// Conservatively overlap dynamic elements while distinguishing disjoint static fields and tuple slots.
     pub(super) fn overlaps(&self, other: &Self) -> bool {
         self.root == other.root
-            && self
-                .projection
-                .iter()
-                .zip(&other.projection)
-                .all(|(left, right)| match (left, right) {
-                    (Projection::Field(a), Projection::Field(b)) => a == b,
-                    (Projection::TupleSlot(a), Projection::TupleSlot(b)) => a == b,
-                    _ => true,
-                })
+            && super::lending::projections_overlap(
+                self.projection.iter().map(Projection::overlap_key),
+                other.projection.iter().map(Projection::overlap_key),
+            )
     }
 }
 
