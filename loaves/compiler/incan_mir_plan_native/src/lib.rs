@@ -53,11 +53,12 @@ pub use records::layout::{
 pub use records::lowering_events::{
     ADMITTED_DEFINITIONS, AdmittedDefinition, AdmittedFunction, AdmittedModule, AdmittedPlacement, EventPosition,
     EventReference, INTERFACE_REPORT, LoweringEvent, LoweringRefusal, NATIVE_DEFINITIONS, NativeInterface,
-    RequestModuleNote, admitted_definitions_filename, decode_admitted_definitions, decode_lowering_event,
-    decode_lowering_refusal, decode_module_note, decode_native_interface, decode_request_module_note,
-    encode_admitted_definitions, encode_evaluated_lowering_refusal, encode_lowering_event, encode_lowering_refusal,
-    encode_module_note, encode_native_interface, lowering_refusal_evidence, native_interface_filename,
-    open_lowering_event, place_admitted_event, placed_admission, read_module_admission, write_module_placement,
+    PositionedEvent, RequestModuleNote, admitted_definitions_filename, decode_admitted_definitions,
+    decode_lowering_event, decode_lowering_refusal, decode_module_note, decode_native_interface,
+    decode_request_module_note, encode_admitted_definitions, encode_evaluated_lowering_refusal, encode_lowering_event,
+    encode_lowering_refusal, encode_module_note, encode_native_interface, lowering_refusal_evidence,
+    native_interface_filename, open_lowering_event, open_positioned_event, place_admitted_event, placed_admission,
+    read_module_admission, write_module_placement,
 };
 pub use records::plan_function::{
     CHECKED_MEMBER_INSTANCE, LoweringDemands, PlanFunctionRecord, decode_plan_function_record, encode_entry_record,

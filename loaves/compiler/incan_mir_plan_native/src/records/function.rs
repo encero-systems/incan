@@ -576,14 +576,19 @@ fn place_stored_product(value: &Wire, positions: &WirePositions) -> Result<Store
     let mapping = match &positions.change {
         PositionChange::Relocate(_, _, file, line) => {
             let root = product_root_span(value, &WirePositions::preserve())?;
-            WirePositions::new(PositionChange::Relocate(root.file, root.line, file.clone(), *line))
+            WirePositions::new(PositionChange::Relocate(
+                root.file.to_string(),
+                root.line,
+                file.clone(),
+                *line,
+            ))
         }
         PositionChange::PlaceAt(nodes, _, _, file, line) => {
             let placing = WirePositions::new(PositionChange::Place(nodes.clone()));
             let root = product_root_span(value, &placing)?;
             WirePositions::new(PositionChange::PlaceAt(
                 nodes.clone(),
-                root.file,
+                root.file.to_string(),
                 root.line,
                 file.clone(),
                 *line,
