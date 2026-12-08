@@ -11,17 +11,12 @@ use crate::resolved_type_subst::{substitute_resolved_type, type_param_subst_map}
 use crate::symbols::TypeInfo;
 
 impl Builder<'_> {
-    /// Use the constructor binding already selected for the exact call, including module-qualified fields in
-    /// the prospective graph.
+    /// Use the constructor binding selected for the exact call, including foreign and module-qualified layouts.
     pub(super) fn selected_constructor_fields(
         &self,
         span: Span,
     ) -> Option<&crate::typechecker::type_info::ConstructorFieldBinding> {
-        if self.prospective {
-            self.checker.type_info.body_ir_constructor_field_binding(span)
-        } else {
-            self.checker.type_info.constructor_field_binding(span)
-        }
+        self.checker.type_info.body_ir_constructor_field_binding(span)
     }
 
     /// Evaluate the checked call and its indices once, then carry any source loan needed by the projected value.
@@ -560,19 +555,24 @@ impl Builder<'_> {
         mut incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
         let facts = &self.checker.type_info;
-        if self.prospective
-            && let Some(owner) = facts.body_ir_native_constructor_identity(span)
-        {
+        let projected = facts.constructor_field_binding(span).is_none();
+        if projected && !self.prospective {
+            self.project_after_executable_stop(Unavailable {
+                span,
+                reason: "call has no selected explicit input access facts".into(),
+            })?;
+        }
+        if let Some(owner) = facts.body_ir_native_constructor_identity(span) {
             return self.native_construction(owner, arguments, span, incoming);
         }
-        let owner = if self.prospective {
+        let owner = if self.prospective || projected {
             facts
                 .resolved_identity(span)
                 .or_else(|| facts.resolved_identity(callee.span))
         } else {
             facts.resolved_identity(callee.span)
         };
-        if (!self.prospective && !matches!(callee.node, Expr::Ident(_)))
+        if (!self.prospective && !projected && !matches!(callee.node, Expr::Ident(_)))
             || owner.is_none_or(|owner| {
                 !matches!(
                     owner.kind,

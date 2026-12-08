@@ -344,7 +344,6 @@ impl TypeChecker {
             && !may_take_loop_items
             && !retains_lazy_result;
         if needs_input_flow {
-            self.remove_prospective_call_headers(&identity);
             self.retain_input_copy_values(&identity, span);
         }
         if body.is_some() {
@@ -373,6 +372,7 @@ impl TypeChecker {
             graph = Err(stop);
             reports.view_errors.truncate(view_error_count);
         }
+        self.remove_prospective_call_headers(&identity);
         let view_refused = !reports.view_errors.is_empty();
         self.errors.extend(reports.view_errors);
         let mut output = self.settled_input_flow(graph, view_refused, borrow_conflicts_only, span);
@@ -641,12 +641,18 @@ pub(super) fn checked_graph_place(expression: &Spanned<Expr>, facts: &TypeCheckI
         }),
         Expr::Paren(inner) => checked_graph_place(inner, facts),
         Expr::Field(object, _) => {
-            let field = facts
-                .resolved_identity(expression.span)
-                .filter(|identity| identity.kind == SemanticSourceTargetKind::Field)?
-                .clone();
+            let field = facts.resolved_identity(expression.span)?;
+            if field.kind == SemanticSourceTargetKind::Static {
+                return Some(flow::Place {
+                    root: flow::Root::Binding(field.clone()),
+                    projection: Vec::new(),
+                });
+            }
+            if field.kind != SemanticSourceTargetKind::Field {
+                return None;
+            }
             let mut place = checked_graph_place(object, facts)?;
-            place.projection.push(flow::Projection::Field(field));
+            place.projection.push(flow::Projection::Field(field.clone()));
             Some(place)
         }
         _ => None,

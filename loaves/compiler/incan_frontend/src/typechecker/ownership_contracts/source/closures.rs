@@ -28,7 +28,7 @@ impl Builder<'_> {
         closure: &Spanned<Expr>,
         incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
-        let captured = self.evaluate_closure_captures(closure, incoming)?;
+        let captured = self.evaluate_closure_captures(closure, false, incoming)?;
         let record = ClosureCaptures {
             local: local.clone(),
             captures: captured.identities,
@@ -46,17 +46,20 @@ impl Builder<'_> {
         closure: &Spanned<Expr>,
         incoming: Vec<usize>,
     ) -> Result<RetainedResult, Unavailable> {
-        let captured = self.evaluate_closure_captures(closure, incoming)?;
+        let project_owned_captures = self.prospective || self.executable_stop.is_some();
+        let captured = self.evaluate_closure_captures(closure, project_owned_captures, incoming)?;
         Ok(RetainedResult {
             incoming: captured.incoming,
             loans: captured.loans.into_iter().map(|(_, loan)| loan).collect(),
         })
     }
 
-    /// Evaluate the checked capture list in order with the same permissions for local and inline closures.
+    /// Evaluate checked captures in order. An ordinary inline value may copy a capture into its own environment.
+    /// Copies of the outer value still preserve dependencies held inside that value.
     fn evaluate_closure_captures(
         &mut self,
         closure: &Spanned<Expr>,
+        project_owned_captures: bool,
         mut incoming: Vec<usize>,
     ) -> Result<EvaluatedCaptures, Unavailable> {
         let refuse = |reason: &str| Unavailable {
@@ -100,7 +103,13 @@ impl Builder<'_> {
                 },
             };
             let retained_place = path.through.is_some() || self.borrowed_inputs.contains(&path.place.root);
-            if self.copy_value(&capture.ty) && !retained_place {
+            let copies_value = self.copy_value(&capture.ty)
+                || (project_owned_captures
+                    && !capture.writes
+                    && self.checker.is_clone_type(&capture.ty)
+                    && !self.checker.type_holds_borrow(&capture.ty)
+                    && !self.checker.type_holds_native_loan(&capture.ty));
+            if copies_value && !retained_place {
                 let read = Event::Access {
                     place: path.place.clone(),
                     access: Access::Read,

@@ -123,7 +123,7 @@ impl Builder<'_> {
                 reason: "store has unresolved source or destination type".into(),
             });
         }
-        if self.checker.type_holds_borrow(destination) || self.checker.type_holds_native_loan(destination) {
+        if self.checker.type_holds_borrow(destination) || self.checker.type_holds_source_storage_loan(destination) {
             return Err(missing_dependencies(value.span));
         }
         // A selected borrowed result can be materialized into an owned slot. Its source loan ends after the copy,
@@ -205,7 +205,8 @@ impl Builder<'_> {
         incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
         self.require_operator_call_access(value)?;
-        if self.checker.type_holds_borrow(value_type(ty)) || self.checker.type_holds_native_loan(value_type(ty)) {
+        if self.checker.type_holds_borrow(value_type(ty)) || self.checker.type_holds_source_storage_loan(value_type(ty))
+        {
             return Err(missing_dependencies(value.span));
         }
         let can_copy = self.source_can_copy(ty);

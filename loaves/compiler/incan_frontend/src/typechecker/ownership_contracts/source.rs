@@ -619,10 +619,13 @@ impl<'a> Builder<'a> {
             Expr::Slice(base, slice) => self.builtin_slice(base, slice, expression.span, incoming),
             Expr::ListComp(comprehension) => self.list_comprehension(comprehension, expression.span, incoming),
             Expr::DictComp(comprehension) => self.dict_comprehension(comprehension, expression.span, incoming),
-            Expr::Match(scrutinee, arms)
-                if self.prospective
-                    && let Some(result) = self.checked_match_storage(expression.span) =>
-            {
+            Expr::Match(scrutinee, arms) if let Some(result) = self.checked_match_storage(expression.span) => {
+                if !self.prospective {
+                    self.project_after_executable_stop(Unavailable {
+                        span: expression.span,
+                        reason: "expression needs checked call or dependency access facts".into(),
+                    })?;
+                }
                 self.match_statement(scrutinee, arms, matches::MatchUse::Store(result), incoming)
             }
             Expr::Dict(entries) if self.prospective && entries.is_empty() => Ok(incoming),
@@ -860,7 +863,7 @@ impl<'a> Builder<'a> {
             }
             return self.variant_construction(arguments, expression.span, incoming);
         }
-        if self.prospective && self.selected_constructor_fields(expression.span).is_some() {
+        if self.selected_constructor_fields(expression.span).is_some() {
             return self.model_construction(expression, arguments, expression.span, incoming);
         }
         if let Some(receiver) = super::builtins::builtin_str_encode_receiver(&self.checker.type_info, expression) {
@@ -868,30 +871,54 @@ impl<'a> Builder<'a> {
             let (incoming, dependency) = self.retain_operation_operand(receiver, incoming)?;
             return self.finish_operation(expression.span, dependency.into_iter().collect(), incoming);
         }
-        if self.prospective
-            && let Some(operation) = self.checker.type_info.resolved_builtin_method_call(expression.span)
-        {
-            if super::builtins::observes_inputs(operation, arguments) {
-                return self.builtin_method_read(receiver, arguments, expression.span, incoming);
-            }
-            if super::builtins::extracts_carrier_payload(operation) || super::builtins::transforms_result(operation) {
+        if let Some(operation) = self.checker.type_info.resolved_builtin_method_call(expression.span) {
+            let observes = super::builtins::observes_inputs(operation, arguments);
+            let carrier = super::builtins::extracts_carrier_payload(operation)
+                || (super::builtins::transforms_result(operation)
+                    && (self.prospective
+                        || operation
+                            != incan_lang::lang::builtins::BuiltinMethodId::Result(
+                                incan_lang::lang::surface::result_methods::ResultMethodId::MapErr,
+                            )));
+            if observes || carrier {
+                if !self.prospective {
+                    self.project_after_executable_stop(Unavailable {
+                        span: expression.span,
+                        reason: "call has no selected explicit input access facts".into(),
+                    })?;
+                }
+                if observes {
+                    return self.builtin_method_read(receiver, arguments, expression.span, incoming);
+                }
                 return self.builtin_carrier_operation(receiver, arguments, expression.span, incoming);
             }
-            if operation
-                == incan_lang::lang::builtins::BuiltinMethodId::Dict(
-                    incan_lang::lang::surface::dict_methods::DictMethodId::Get,
-                )
+            if self.prospective
+                && operation
+                    == incan_lang::lang::builtins::BuiltinMethodId::Dict(
+                        incan_lang::lang::surface::dict_methods::DictMethodId::Get,
+                    )
                 && let [CallArg::Positional(key), CallArg::Positional(default)] = arguments
             {
                 return self.builtin_defaulted_lookup(receiver, key, default, expression.span, incoming);
             }
         }
-        match super::builtins::builtin_place_method_writes(&self.checker.type_info, expression.span) {
-            Some(writes) => self.builtin_place_method(receiver, writes, arguments, expression.span, incoming),
-            None if self.uses_ordinary_iteration_access(expression.span) => {
+        self.checked_place_method(receiver, arguments, expression.span, incoming)
+    }
+
+    /// Apply a selected place method or its checked invocation when the builtin has no value-only projection.
+    fn checked_place_method(
+        &mut self,
+        receiver: &Spanned<Expr>,
+        arguments: &[CallArg],
+        span: Span,
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        match super::builtins::builtin_place_method_writes(&self.checker.type_info, span) {
+            Some(writes) => self.builtin_place_method(receiver, writes, arguments, span, incoming),
+            None if self.uses_ordinary_iteration_access(span) => {
                 self.ordinary_iteration_call(Some(receiver), arguments, incoming)
             }
-            None if self.checker.type_info.resolved_builtin_method_call(expression.span)
+            None if self.checker.type_info.resolved_builtin_method_call(span)
                 == Some(incan_lang::lang::builtins::BuiltinMethodId::Dict(
                     incan_lang::lang::surface::dict_methods::DictMethodId::Insert,
                 ))
@@ -900,15 +927,15 @@ impl<'a> Builder<'a> {
                     .type_info
                     .protocols
                     .explicit_input_calls
-                    .contains_key(&expression.span) =>
+                    .contains_key(&span) =>
             {
                 self.project_after_executable_stop(Unavailable {
-                    span: expression.span,
+                    span,
                     reason: "call has no selected explicit input access facts".into(),
                 })?;
-                self.builtin_place_method(receiver, true, arguments, expression.span, incoming)
+                self.builtin_place_method(receiver, true, arguments, span, incoming)
             }
-            None => self.apply_call(Some(receiver), arguments, expression.span, incoming),
+            None => self.apply_call(Some(receiver), arguments, span, incoming),
         }
     }
 

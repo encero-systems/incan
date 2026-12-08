@@ -35,7 +35,7 @@ impl<'a> Builder<'a> {
         call: &super::super::InputCall,
     ) -> Result<Option<&'a crate::ownership_metadata::CheckedOwnershipContract>, &'static str> {
         let facts = &self.checker.type_info;
-        if self.prospective {
+        if self.prospective || call.prospective_only {
             facts.selected_prospective_input_contract(call)
         } else {
             facts.selected_input_contract(call)
@@ -140,12 +140,10 @@ impl Builder<'_> {
 
     /// Recognize a callable-trait invocation only when the checker selected its indirect input header.
     pub(super) fn selected_callable_bound_input(&self, span: Span) -> bool {
-        self.prospective
-            && self
-                .checker
-                .type_info
-                .resolved_operator_call(span)
-                .is_some_and(|call| call.kind == crate::typechecker::ResolvedOperatorKind::Call)
+        self.checker
+            .type_info
+            .resolved_operator_call(span)
+            .is_some_and(|call| call.kind == crate::typechecker::ResolvedOperatorKind::Call)
             && self
                 .checker
                 .type_info
@@ -565,6 +563,12 @@ impl Builder<'_> {
                 span,
                 reason: "call has no selected explicit input access facts".into(),
             })?;
+        if call.prospective_only && !self.prospective {
+            self.project_after_executable_stop(Unavailable {
+                span,
+                reason: "call has no selected explicit input access facts".into(),
+            })?;
+        }
         let contract = self.selected_call_contract(call).map_err(|reason| Unavailable {
             span,
             reason: reason.into(),
@@ -594,30 +598,21 @@ impl Builder<'_> {
             result_requirement,
             selected_result_map_err,
             path_join_independent_result,
+            check_retained_sources,
         } = self.call_result_shape(call, contract, view.is_some(), receiver, arguments, span)?;
-        let paired = match right_operand {
-            Some(right) => vec![(right, Some(0))],
-            None => TypeChecker::arguments_with_parameter_slots(&call.parameters, arguments),
-        };
-        if paired.len() != arguments.len() + usize::from(right_operand.is_some()) {
-            return Err(Unavailable {
-                span,
-                reason: "unpacked call requires checked argument expansion".into(),
-            });
-        }
-        // ---- Existing call evaluation policy, separate from written provenance ----
-        // `call` admits only unqualified fixed calls; the language reference defines declaration-order evaluation
-        // for that surface. A method retains written order. Do not change this when adding ownership requests.
-        let mut paired = paired.into_iter().enumerate().collect::<Vec<_>>();
-        if receiver.is_none() && call.kind != super::super::InputCallKind::Indirect {
-            paired.sort_by_key(|(_, (_, slot))| *slot);
-        }
+        let declaration_order = receiver.is_none() && call.kind != super::super::InputCallKind::Indirect;
+        let paired = Self::ordered_call_inputs(call, arguments, right_operand, declaration_order)?;
         let mut reservations: Vec<Reservation> = Vec::new();
         let mut invocation = empty_invocation(call.callee.clone(), result_requirement, paired.len());
-        let receiver_value_use = if selected_result_map_err {
-            Some(self.map_err_receiver_use(receiver, arguments, span)?)
-        } else {
-            None
+        let receiver_value_use = match (selected_result_map_err, receiver) {
+            (true, Some(receiver)) => match self.map_err_receiver_use(receiver, arguments, span) {
+                Ok(plan) => Some(plan),
+                Err(stop) => {
+                    self.project_after_executable_stop(stop)?;
+                    return self.builtin_carrier_operation(receiver, arguments, span, incoming);
+                }
+            },
+            _ => None,
         };
         if let Some(receiver) = receiver {
             let start_node = self.graph.nodes.len();
@@ -648,11 +643,49 @@ impl Builder<'_> {
             let tracking = (&mut invocation, &mut reservations);
             incoming = self.evaluate_call_argument(&site, written_position, expression, slot, incoming, tracking)?;
         }
+        if check_retained_sources
+            && self.invocation_has_stored_dependencies(&invocation)
+            && self
+                .checker
+                .type_info
+                .expr_type(span)
+                .is_some_and(|ty| self.checker.type_holds_native_loan(ty))
+        {
+            return Err(Unavailable {
+                span,
+                reason: "call result needs a checked relation to its retained input".into(),
+            });
+        }
         incoming = self.complete_invocation(span, invocation, &reservations, incoming)?;
         if selected_result_map_err {
             self.require_retained_map_err(receiver, arguments, span)?;
         }
         Ok(incoming)
+    }
+
+    /// Keep each written argument's provenance when a fixed free call evaluates in declaration order.
+    /// Method and indirect calls evaluate in written order.
+    fn ordered_call_inputs<'e>(
+        call: &super::super::InputCall,
+        arguments: &'e [CallArg],
+        right_operand: Option<&'e Spanned<Expr>>,
+        declaration_order: bool,
+    ) -> Result<Vec<(usize, (&'e Spanned<Expr>, Option<usize>))>, Unavailable> {
+        let paired = match right_operand {
+            Some(right) => vec![(right, Some(0))],
+            None => TypeChecker::arguments_with_parameter_slots(&call.parameters, arguments),
+        };
+        if paired.len() != arguments.len() + usize::from(right_operand.is_some()) {
+            return Err(Unavailable {
+                span: call.site,
+                reason: "unpacked call requires checked argument expansion".into(),
+            });
+        }
+        let mut paired = paired.into_iter().enumerate().collect::<Vec<_>>();
+        if declaration_order {
+            paired.sort_by_key(|(_, (_, slot))| *slot);
+        }
+        Ok(paired)
     }
 
     /// Return whether semantic method resolution selected the standard `Clone.clone` slot for this call. A source
@@ -890,10 +923,24 @@ impl Builder<'_> {
             && !standard_path_join_result
             && !independent_native_result
         {
-            return Err(Unavailable {
+            let stop = Unavailable {
                 span: expression.span,
                 reason: "temporary argument needs retained dependency facts".into(),
-            });
+            };
+            let selected = self
+                .checker
+                .type_info
+                .protocols
+                .explicit_input_calls
+                .get(&expression.span);
+            if selected.is_none_or(|call| {
+                call.kind != super::super::InputCallKind::Ordinary || call.generic_result_source.is_some()
+            }) || self.checker.type_holds_borrow(ty)
+                || self.checker.type_holds_native_loan(ty)
+            {
+                return Err(stop);
+            }
+            self.project_after_executable_stop(stop)?;
         }
         let outgoing = self.expression(expression, incoming, true)?;
         Ok((self.call_temporary(expression.span, invocation), outgoing))

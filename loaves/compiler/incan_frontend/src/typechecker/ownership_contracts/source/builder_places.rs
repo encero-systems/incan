@@ -93,20 +93,36 @@ impl Builder<'_> {
         }
     }
 
-    /// Register a checked local owner once. Parameters must arrive from the prepared declaration, not this fallback.
+    /// Register a checked local or module static once. Parameters arrive from the prepared declaration.
+    /// Static guards permit reading the storage, never transferring its owner.
     pub(super) fn root(&mut self, identity: &CanonicalSymbolId, span: Span) -> Result<Place, Unavailable> {
         let root = Root::Binding(identity.clone());
         if !self.graph.permissions.contains_key(&root) {
-            if identity.kind != SemanticSourceTargetKind::Local {
-                return Err(Unavailable {
+            let permission = match identity.kind {
+                SemanticSourceTargetKind::Static => {
+                    if !self.prospective {
+                        self.project_after_executable_stop(Unavailable {
+                            span,
+                            reason: "place is not a prepared parameter or checked local".into(),
+                        })?;
+                    }
+                    Permission {
+                        exclusive: false,
+                        writable: false,
+                        transferable: false,
+                    }
+                }
+                SemanticSourceTargetKind::Local => self.locals.get(identity).copied().ok_or(Unavailable {
                     span,
-                    reason: "place is not a prepared parameter or checked local".into(),
-                });
-            }
-            let permission = self.locals.get(identity).copied().ok_or(Unavailable {
-                span,
-                reason: "missing checked local permissions".into(),
-            })?;
+                    reason: "missing checked local permissions".into(),
+                })?,
+                _ => {
+                    return Err(Unavailable {
+                        span,
+                        reason: "place is not a prepared parameter or checked local".into(),
+                    });
+                }
+            };
             self.graph.permissions.insert(root.clone(), permission);
         }
         Ok(Place {
@@ -118,7 +134,9 @@ impl Builder<'_> {
     /// Read only checked storage projections. Properties and native accessors are calls, even when spelled as fields.
     pub(super) fn place(&mut self, expression: &Spanned<Expr>) -> Result<Path, Unavailable> {
         match &expression.node {
-            Expr::Ident(_) | Expr::SelfExpr => {
+            Expr::Ident(_) | Expr::SelfExpr | Expr::Field(..)
+                if !matches!(expression.node, Expr::Field(..)) || self.module_static(expression.span) =>
+            {
                 let identity = self
                     .checker
                     .type_info
@@ -257,6 +275,7 @@ impl Builder<'_> {
     ) -> Result<Vec<usize>, Unavailable> {
         match &expression.node {
             Expr::Ident(_) | Expr::SelfExpr => Ok(incoming),
+            Expr::Field(..) if self.module_static(expression.span) => Ok(incoming),
             Expr::Paren(base) | Expr::Field(base, _) => self.evaluate_place(base, incoming),
             Expr::Index(base, index) => {
                 let incoming = self.evaluate_place(base, incoming)?;
@@ -276,6 +295,14 @@ impl Builder<'_> {
                 reason: "unsupported place evaluation".into(),
             }),
         }
+    }
+
+    /// A qualified static names storage directly. Its qualifier is a namespace, so evaluating it has no effect.
+    fn module_static(&self, span: Span) -> bool {
+        self.checker
+            .type_info
+            .resolved_identity(span)
+            .is_some_and(|identity| identity.kind == SemanticSourceTargetKind::Static)
     }
 
     /// Evaluate a stored projection whose root is a checked returned-view call. The call creates the retained loan;
@@ -506,6 +533,9 @@ impl Builder<'_> {
         loop {
             if self.checker.type_info.immutable_ownership_value(root) {
                 return Ok(None);
+            }
+            if matches!(root.node, Expr::Field(..)) && self.module_static(root.span) {
+                return self.place(expression).map(Some);
             }
             match &root.node {
                 Expr::Field(_, _) if self.fresh_newtype_slot(root).is_some() => return Ok(None),
