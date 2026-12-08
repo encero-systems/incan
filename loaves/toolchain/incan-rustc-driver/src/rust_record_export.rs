@@ -11,7 +11,7 @@ use incan_driver::session::{CompilationSession, RustFactsSetup};
 use incan_driver::sources::captured_source_options;
 use incan_driver::unit::{UnitDescription, UnitKind};
 use incan_frontend::loaf_index::LoafIndex;
-use incan_frontend::rust_abi_cache::{NativeFacts, encode_native_facts};
+use incan_frontend::rust_abi_cache::{NativeFacts, encode_native_facts, rust_signature_row};
 use internal_models_native::library_declaration_rows::{LibraryDeclarationRow, encode_library_declaration};
 use serde::Serialize;
 
@@ -137,15 +137,7 @@ fn write_slots(
                 {
                     Some(hex::encode(encode_library_declaration(
                         &record.definition,
-                        LibraryDeclarationRow {
-                            language: "rust".into(),
-                            library: record.defining_library.clone(),
-                            exported: item.visibility == incan_lang::interop::RustVisibility::Public,
-                            signature: serde_json::to_vec(&item.kind)?,
-                            references: Vec::new(),
-                            storage: None,
-                            body_digest: None,
-                        },
+                        rust_signature_row(record, item)?,
                     )?))
                 }
                 _ => None,
