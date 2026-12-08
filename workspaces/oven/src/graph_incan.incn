@@ -2,19 +2,15 @@
 
 from rust::incan_loaf_names import artifact_stem
 from rust::std::process import id
-from std.encoding.hex import hexlify
 from std.fs import Path
 from view_lock import write_project_view_lock
 from rust::std::mem import drop
-from std.hash import sha256
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
-from std.vocab import VocabRegistration, registration_metadata
-from checked_vocabulary import project_vocabulary
 from features import FeatureRequest
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
-from files import json_text, make_directory, parse_json, read, read_bytes, remove, write
+from files import json_text, make_directory, parse_json, read, read_bytes, remove
 from graph_cache import content_facts, interface_inputs, is_unchecked, publish_unchecked
 from graph_exports import claim_export, exported, pending_export, publish_export as admit_export
 from publication import publish, publish_binary
@@ -42,10 +38,10 @@ from unit_compiler import crate_name, run_compiler, write_unit
 from toolchain import NativeCrate, Toolchain
 from unit import UnitDescription, UnitLoaf, describe
 from unit_rust import prepare_linked, prepare_linked_inputs
+from vocabulary import read_vocabulary
 from registry_units import RegistryUnits
 from intake import ManifestReader
 from loaf_local_graph import LocalFacet
-from error_text import json_result
 from pub::incan_platform.error_text import io_result
 
 # The version of the key an export is cached under; changing it discards every cached export.
@@ -135,7 +131,9 @@ pub def inspect_incan_with_unit(
         checked_loaves = [loaf for loaf in unit.loaves if loaf.is_dependency() and loaf.name in interfaces]
         unit = inputs.bind(unit)
         reads_rust_facts = inputs.reads_facts
-    ready = prepared_unit(unit, toolchain, built, interfaces, checked_loaves, registry, metadata_only)?
+    mut ready = prepared_unit(unit, toolchain, built, interfaces, checked_loaves, registry, metadata_only)?
+    if metadata_only:
+        ready = read_vocabulary(ready, toolchain)?
     # 2. Export the prepared unit through the same cache used by explicit native-library publication.
     path = inspect_prepared(ready, toolchain, owner, metadata_only, reads_rust_facts)?
     return Ok((path, ready))
@@ -166,7 +164,7 @@ pub def inspect_prepared(
     directory = interface_directory(pending_entry)
     interface = directory.joinpath(f"{artifact_stem(ready.package)}.incnlib")
     if metadata_only:
-        export_metadata(ready, toolchain, pending_entry, interface, digest, reads_rust_facts)?
+        export_metadata(ready, toolchain, pending_entry, interface, reads_rust_facts)?
     else:
         # 3. The compiler writes its output beside the entry's name, so a failed export leaves nothing at the entry.
         description = write_unit(
@@ -199,31 +197,17 @@ def export_metadata(
     toolchain: Toolchain,
     pending_entry: Path,
     interface: Path,
-    digest: str,
     reads_rust_facts: bool,
 ) -> Result[None, str]:
-    """
-    Publish one dependency's strict checked interface and the grammar admitted with it.
-
-    1. Check the dependency once, binding any vocabulary report to the export claim.
-    2. Finalize the checked parser projection before publishing the interface and graph.
-    """
-    # 1. A vocabulary report is private to this description and export claim.
+    """Publish a dependency's checked interface with the vocabulary of its selected registration unit."""
     temporary = io_result(TemporaryDirectory.try_new())?
     directory = temporary.path()
     description = write_metadata_unit(ready, toolchain, directory, reads_rust_facts)?
-    arguments = ["--source-interface", description.0, toolchain.sysroot, directory.0]
-    has_vocabulary = ready.vocab_entry is not None
-    mut check = arguments + ["--checked-metadata"]
-    if has_vocabulary:
-        check.extend(["--export-digest", digest])
+    check = ["--source-interface", description.0, toolchain.sysroot, directory.0, "--checked-metadata"]
     status = run_compiler(toolchain, check)?
     if status != 0:
         return Err(f"Incan checked dependency export failed for {ready.package}")
 
-    # 2. The driver validates the projection against the private report before the interface leaves this directory.
-    if has_vocabulary:
-        finalize_checked_vocabulary(toolchain, arguments, directory, digest, ready.package)?
     make_directory(interface.parent())?
     stem = artifact_stem(ready.package)
     return publish_export(
@@ -234,52 +218,6 @@ def export_metadata(
         directory.joinpath(f"{stem}.incnlib"),
         true,
     )
-
-
-pub def finalize_checked_vocabulary(
-    toolchain: Toolchain,
-    arguments: list[str],
-    directory: Path,
-    digest: str,
-    package: str,
-) -> Result[None, str]:
-    """
-    Attach the checked parser projection to the private manifest in `directory` as publication would.
-
-    The driver checks the projection against the manifest rules native publication applies, so a registration native
-    publication refuses is refused here with the same diagnostic. `arguments` name the description, sysroot and
-    `directory` exactly as the checking run did, and `digest` is the export claim that run was given.
-    """
-    if let Some(projection) = checked_vocabulary_projection(directory)?:
-        payload = directory.joinpath("checked-vocabulary-projection.json")
-        write(payload, json_text(projection)?)?
-        finished = run_compiler(toolchain, arguments + ["--finalize-checked-metadata", digest, payload.0])?
-        if finished != 0:
-            return Err(f"Incan checked vocabulary finalization failed for {package} (exit {finished})")
-    return Ok(None)
-
-
-def checked_vocabulary_projection(directory: Path) -> Result[Option[JsonValue], str]:
-    """Project the provider's parser descriptors and name the exact checked report the projection consumed."""
-    path = directory.joinpath("checked-vocabulary.json")
-    report = io_result(path.read_bytes())?
-    text = match report.decode("utf-8", "strict"):
-        Ok(decoded) => decoded
-        Err(error) => return Err(f"{path.0}: {error}")
-    document = match parse_json(text):
-        Ok(parsed) => parsed
-        Err(error) => return Err(f"{path.0}: {error}")
-    registration = json_result(document.require("registration"))?
-    if registration.is_null():
-        return Ok(None)
-    surfaces = project_vocabulary(registration)?
-    if len(surfaces) == 0:
-        return Ok(None)
-    metadata = registration_metadata(VocabRegistration.new().with_surfaces(surfaces))
-    return Ok(Some(JsonValue.object({
-        "report_sha256": JsonValue.string(hexlify(sha256.digest(report))),
-        "metadata": metadata,
-    })))
 
 
 pub def published_library_graph(ready: UnitDescription, toolchain: Toolchain, directory: Path) -> Result[i32, str]:
@@ -403,8 +341,6 @@ def export_digest(
         inputs.extend(["vocabulary", vocabulary_facts(Path(vocabulary))?])
     if let Some(entry) = ready.vocab_entry:
         inputs.extend(["vocabulary-entry", relative_name(entry, project)])
-        if metadata_only:
-            inputs.append("checked-vocabulary/1")
     for loaf in ready.loaves:
         inputs.extend([loaf.key, loaf.name] + interface_inputs(Path(loaf.dir), loaf.name)?)
     return Ok((fingerprint(inputs)?, portable))

@@ -7,8 +7,6 @@
 mod exports;
 pub(crate) mod vocab;
 
-pub use vocab::{CheckedVocabularyReport, checked_source_vocab_exports};
-
 use incan_loaf_names::artifact_stem;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -39,7 +37,7 @@ use incan_frontend::library_manifest::{
     ExecutableRepresentationExport, LibraryManifest, LibraryRustAbi, MadePrivateTypeExport, NativeUnionExport,
     NativeUnionOwnerExport, PackageInternalExports, TypeRef,
 };
-use incan_frontend::loaf_index::{LoafIndex, LoafNativeClosure, NativeAnchors};
+use incan_frontend::loaf_index::{LoafNativeClosure, NativeAnchors};
 use incan_frontend::parsed_module::ParsedModule;
 use incan_frontend::registry_metadata::{
     CHECKED_REGISTRY_METADATA_SCHEMA_VERSION, CheckedRegistryMetadataModule, CheckedRegistryMetadataPackage,
@@ -118,14 +116,6 @@ impl PreparedLoafPublication {
     }
 }
 
-/// The common checked library manifest and any explicitly requested vocabulary report.
-pub struct LibraryPublication {
-    /// Checked declarations, exports and package metadata.
-    pub manifest: LibraryManifest,
-    /// The reporter's invocation-local vocabulary, when requested.
-    pub checked_vocabulary: Option<CheckedVocabularyReport>,
-}
-
 /// What a library unit's checking pass collects for its publication, one module at a time.
 pub struct PublicationFacts {
     /// The package identity every declaration of the unit carries.
@@ -146,7 +136,8 @@ pub struct PublicationFacts {
     /// unit's non-public registries and names the entry module's registries by its source file (`lib` for `lib.incn`,
     /// `main` for `main.incn`), as RFC 113's source-package inspection does.
     inspection: bool,
-    checked_vocabulary: Option<vocab::CheckedVocabularyCapture>,
+    /// Source metadata renders understandable type names after deriving checked identities.
+    readable_api: bool,
     /// First inspected fact per exact canonical query path, shared across module visits until ABI publication.
     rust_items: BTreeMap<String, Arc<RustItemMetadata>>,
     rust_declarations: BTreeMap<String, NativeDeclaration>,
@@ -169,7 +160,7 @@ impl PublicationFacts {
             rust_declarations: BTreeMap::new(),
             retained_thread_safety: false,
             inspection: false,
-            checked_vocabulary: None,
+            readable_api: false,
         }
     }
 
@@ -179,14 +170,14 @@ impl PublicationFacts {
         self
     }
 
-    /// Select the one canonical source that collection and checked publication will share.
-    pub fn checked_vocabulary_source(unit: &UnitDescription) -> CliResult<Option<std::path::PathBuf>> {
-        vocab::checked_vocabulary_source(unit)
+    /// Select the authored entry when source metadata includes its public API.
+    pub fn selected_vocabulary_source(unit: &UnitDescription) -> CliResult<Option<std::path::PathBuf>> {
+        vocab::selected_vocabulary_source(unit)
     }
 
-    /// Request checked vocabulary from the same selected source the collector was given.
-    pub fn for_checked_metadata(mut self, source: Option<std::path::PathBuf>, loaves: &Arc<LoafIndex>) -> Self {
-        self.checked_vocabulary = Some(vocab::CheckedVocabularyCapture::new(source, loaves));
+    /// Present checked type names for documentation without changing the saved declaration identities.
+    pub fn for_checked_metadata(mut self) -> Self {
+        self.readable_api = true;
         self
     }
 
@@ -196,9 +187,6 @@ impl PublicationFacts {
     /// file's name for an inspection; a migration tombstone from that same module is published at the package root
     /// because that is where consumers import its former name.
     pub fn visit(&mut self, module: &ParsedModule, checker: &TypeChecker, entry: bool) {
-        if let Some(vocabulary) = &mut self.checked_vocabulary {
-            vocabulary.visit(module, checker.type_info());
-        }
         self.collect_native_rust_items(module, checker);
         let exports = collect_checked_public_exports(&module.ast, checker);
         let published_module_path = if entry {
@@ -304,31 +292,13 @@ impl PublicationFacts {
     /// public registries, prepared vocabulary and publishable contract models. `modules` are the unit's checked
     /// modules, for diagnostics. Their analysis identifies the declarations named by checked API type carriers.
     pub fn library_manifest(
-        self,
-        modules: &[ParsedModule],
-        entry: &ParsedModule,
-        unit: &UnitDescription,
-        analysis: &CompilationAnalysis,
-        model_bundles: &[CanonicalModelBundle],
-    ) -> CliResult<LibraryManifest> {
-        self.library_publication(modules, entry, unit, analysis, model_bundles)
-            .map(|publication| publication.manifest)
-    }
-
-    /// Finish the library manifest and, for a checked source inspection, make its API readable after deriving
-    /// semantic identities. Ordinary publication keeps the checked type keys needed by library consumers.
-    pub fn library_publication(
         mut self,
         modules: &[ParsedModule],
         entry: &ParsedModule,
         unit: &UnitDescription,
         analysis: &CompilationAnalysis,
         model_bundles: &[CanonicalModelBundle],
-    ) -> CliResult<LibraryPublication> {
-        let checked_vocabulary = self
-            .checked_vocabulary
-            .map(vocab::CheckedVocabularyCapture::finish)
-            .transpose()?;
+    ) -> CliResult<LibraryManifest> {
         materialize_api_alias_projections(&mut self.api_modules);
         // A project's shared library is checked as its program is: it publishes no API, so its docstrings are free.
         let documented = if unit.program_checks {
@@ -361,9 +331,7 @@ impl PublicationFacts {
                 .then_with(|| left.name.cmp(&right.name))
         });
         manifest.made_private_types = self.made_private_types;
-        if checked_vocabulary.is_none() {
-            manifest.vocab = vocab::prepared_registration(unit)?;
-        }
+        manifest.vocab = vocab::prepared_registration(unit)?;
         manifest.rust_abi =
             LibraryRustAbi::from_items(self.rust_items.into_values().map(Arc::unwrap_or_clone).collect());
         if let Some(abi) = &mut manifest.rust_abi {
@@ -411,7 +379,7 @@ impl PublicationFacts {
             .identity_graph
             .extend_checked_api_exports(&self.package, &api, &self.exports_by_source_module)
             .map_err(|error| CliError::failure(format!("failed to publish checked module identities: {error}")))?;
-        if self.inspection && checked_vocabulary.is_some() {
+        if self.inspection && self.readable_api {
             for module in &mut api.modules {
                 let checked = checked_api_module(analysis, &module.module_path)?;
                 present_checked_api_type_names(module, checked);
@@ -438,10 +406,7 @@ impl PublicationFacts {
             }),
             modules: self.registry_modules,
         });
-        Ok(LibraryPublication {
-            manifest,
-            checked_vocabulary,
-        })
+        Ok(manifest)
     }
 }
 

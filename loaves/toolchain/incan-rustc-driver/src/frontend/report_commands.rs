@@ -169,32 +169,14 @@ pub fn source_interface(arguments: &[String]) -> Result<(), Box<dyn std::error::
     };
     let unit_path = Path::new(unit_path);
     let directory = Path::new(directory);
-    if let [flag, finalization @ ..] = options
-        && flag == "--finalize-checked-metadata"
-    {
-        let [export_digest, payload] = finalization else {
-            return Err("--finalize-checked-metadata requires EXPORT_DIGEST PAYLOAD".into());
-        };
-        return finalize_checked_source_interface(unit_path, directory, export_digest, Path::new(payload));
-    }
-    let (checked_metadata, export_digest, options) = match options {
-        [flag, claim, digest, rest @ ..] if flag == "--checked-metadata" && claim == "--export-digest" => {
-            (true, Some(digest.as_str()), rest)
-        }
-        [flag, rest @ ..] if flag == "--checked-metadata" => (true, None, rest),
-        _ => (false, None, options),
+    let (checked_metadata, options) = match options {
+        [flag, rest @ ..] if flag == "--checked-metadata" => (true, rest),
+        _ => (false, options),
     };
 
     // ---- Checking inputs without an existing native publication ----
     crate::identity::verify(Path::new(sysroot))?;
-    let (unit, export) = if let Some(digest) = export_digest {
-        let described = std::fs::read(unit_path)?;
-        let unit = UnitDescription::parse(&described, unit_path).map_err(|error| error.message)?;
-        let export = CheckedVocabularyOrigin::from_description(&unit, &described, digest)?;
-        (unit, Some(export))
-    } else {
-        (UnitDescription::read(unit_path).map_err(|error| error.message)?, None)
-    };
+    let unit = UnitDescription::read(unit_path).map_err(|error| error.message)?;
     if unit.kind != UnitKind::Library {
         return Err("a source interface requires a library unit".into());
     }
@@ -209,7 +191,7 @@ pub fn source_interface(arguments: &[String]) -> Result<(), Box<dyn std::error::
         let report = incan_frontend::compiler_stack::run_on_compiler_stack(move || {
             checked_program::checked_source_metadata(&unit, &rust, inspection)
         })?;
-        return write_checked_source_interface(directory, report, export);
+        return write_checked_source_interface(directory, report);
     }
     let loaf_links = unit.loaves.iter().map(|loaf| native_crate_name(&loaf.name)).collect();
     let mut closure = LoafNativeClosure {
@@ -252,124 +234,11 @@ pub fn source_interface(arguments: &[String]) -> Result<(), Box<dyn std::error::
 fn write_checked_source_interface(
     directory: &Path,
     report: checked_program::CheckedSourceMetadata,
-    export: Option<CheckedVocabularyOrigin>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let stem = incan_loaf_names::artifact_stem(&report.manifest.name);
     let manifest = report.manifest.to_json_string()?;
-    let vocabulary = if let Some(origin) = export {
-        if report.manifest.name != origin.provider || report.manifest.vocab.is_some() {
-            return Err("checked vocabulary report does not match the source-only provider manifest".into());
-        }
-        serde_json::to_vec(&CheckedVocabularyExport {
-            origin,
-            manifest_sha256: hex::encode(Sha256::digest(manifest.as_bytes())),
-            registration: report.vocabulary,
-        })?
-    } else {
-        serde_json::to_vec(&report.vocabulary)?
-    };
     std::fs::create_dir_all(directory)?;
-    std::fs::write(directory.join("checked-vocabulary.json"), vocabulary)?;
     std::fs::write(directory.join(format!("{stem}.incngraph")), report.graph)?;
     std::fs::write(directory.join(format!("{stem}.incnlib")), manifest)?;
-    Ok(())
-}
-
-/// Bind the source report to the selected provider and to the exact unit bytes that checked it.
-#[derive(serde::Deserialize, serde::Serialize)]
-struct CheckedVocabularyOrigin {
-    entry: String,
-    provider: String,
-    export_digest: String,
-    unit_sha256: String,
-}
-
-impl CheckedVocabularyOrigin {
-    /// Capture the strict dependency claim before checked-source analysis consumes its unit.
-    fn from_description(unit: &UnitDescription, bytes: &[u8], digest: &str) -> Result<Self, String> {
-        if unit.vocab.is_some() || unit.vocabulary {
-            return Err("a checked vocabulary export cannot use a native registration".into());
-        }
-        let entry = unit
-            .vocab_entry
-            .as_deref()
-            .and_then(Path::to_str)
-            .ok_or("a checked vocabulary export requires its canonical entry")?;
-        if !incan_worker_host_native::valid_digest(digest) {
-            return Err("checked vocabulary export digest must be a lowercase SHA-256 digest".into());
-        }
-        Ok(Self {
-            entry: entry.to_owned(),
-            provider: unit.package.clone(),
-            export_digest: digest.to_owned(),
-            unit_sha256: hex::encode(Sha256::digest(bytes)),
-        })
-    }
-}
-
-/// A private checked report and the pre-projection manifest it is allowed to complete.
-#[derive(serde::Deserialize, serde::Serialize)]
-struct CheckedVocabularyExport<Registration> {
-    origin: CheckedVocabularyOrigin,
-    manifest_sha256: String,
-    registration: Registration,
-}
-
-/// The authored projection and the exact checked report bytes it consumed.
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CheckedVocabularyProjection {
-    report_sha256: String,
-    metadata: serde_json::Value,
-}
-
-/// Validate and attach one authored parser payload to the matched private manifest before Oven seals it.
-fn finalize_checked_source_interface(
-    unit: &Path,
-    directory: &Path,
-    export_digest: &str,
-    payload: &Path,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let projection: CheckedVocabularyProjection = serde_json::from_slice(&std::fs::read(payload)?)?;
-    let report = std::fs::read(directory.join("checked-vocabulary.json"))?;
-    if hex::encode(Sha256::digest(&report)) != projection.report_sha256 {
-        return Err("checked vocabulary projection belongs to a different source report".into());
-    }
-    let report: CheckedVocabularyExport<Option<serde::de::IgnoredAny>> = serde_json::from_slice(&report)?;
-    let origin = report.origin;
-    if origin.export_digest != export_digest || origin.unit_sha256 != hex::encode(Sha256::digest(std::fs::read(unit)?))
-    {
-        return Err("checked vocabulary report belongs to a different export".into());
-    }
-    if report.registration.is_none() {
-        return Err("checked vocabulary report has no eligible registration".into());
-    }
-    let library = directory.join(format!("lib{}.rlib", native_crate_name(&origin.provider)));
-    if library.exists() {
-        return Err("a source interface cannot replace a compiled library's publication".into());
-    }
-    let stem = incan_loaf_names::artifact_stem(&origin.provider);
-    let path = directory.join(format!("{stem}.incnlib"));
-    let content = std::fs::read_to_string(&path)?;
-    if hex::encode(Sha256::digest(content.as_bytes())) != report.manifest_sha256 {
-        return Err("checked vocabulary report belongs to a different private manifest".into());
-    }
-    let mut manifest = LibraryManifest::from_json_str(&content)?;
-    if manifest.name != origin.provider || manifest.vocab.is_some() {
-        return Err("checked vocabulary report does not match the source-only provider manifest".into());
-    }
-    manifest.vocab = Some(
-        incan_driver::loaf_publication::checked_source_vocab_exports(
-            origin.entry,
-            origin.provider,
-            origin.export_digest,
-            projection.metadata,
-        )
-        .map_err(|error| error.message)?,
-    );
-    let content = manifest.to_json_string()?;
-    let mut pending = tempfile::NamedTempFile::new_in(directory)?;
-    std::io::Write::write_all(pending.as_file_mut(), content.as_bytes())?;
-    pending.persist(path)?;
     Ok(())
 }

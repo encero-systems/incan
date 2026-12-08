@@ -353,7 +353,11 @@ impl UnitDescription {
                 .map_err(|error| CliError::failure(format!("{}: {error}", origin.display())))?;
         }
         unit.merge_search_index()?;
-        crate::loaf_publication::vocab::prepared_registration(&unit)?;
+        if let Some(registration) = crate::loaf_publication::vocab::prepared_registration(&unit)? {
+            registration
+                .validate_descriptors()
+                .map_err(|error| CliError::failure(error.to_string()))?;
+        }
         Ok(unit)
     }
 
