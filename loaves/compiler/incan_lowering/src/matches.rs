@@ -859,7 +859,7 @@ pub fn bind_structural_pattern(
     Ok(())
 }
 
-/// The shared-reference carrier a binding takes to a matched scalar, text or model component; Unit when none.
+/// The shared-reference carrier for a matched scalar, text, model or enum, or Unit when none is available.
 fn borrowed_binding_type(ty: &PlanType) -> PlanType {
     if numeric_carrier(ty) || *ty == PlanType::Bool {
         return PlanType::ScalarRef(vec![ty.clone()]);
@@ -867,6 +867,7 @@ fn borrowed_binding_type(ty: &PlanType) -> PlanType {
     match ty {
         PlanType::String => PlanType::StringRef,
         PlanType::Model(index, name) => PlanType::ModelRef(*index, name.clone()),
+        PlanType::Enum(index, name) => PlanType::EnumRef(*index, name.clone()),
         _ => PlanType::Unit,
     }
 }
