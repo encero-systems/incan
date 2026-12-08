@@ -1,20 +1,30 @@
 //! Native planning inputs published beside one checked editable namespace.
 
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use incan_semantics_core::{CanonicalSymbolId, decode_incan_symbol_identity, encode_incan_symbol_identity};
+
 use crate::checker_field_grammar::full_digest;
 use crate::crumb_rows::{ModelField, model_description, required_value};
 use crate::graph_crumb_fields::{decode_graph_row, encode_graph_row, integer, number, text_value};
 use internal_models_bindings::{Description, Value};
 
-const ROW: &[u8] = b"nslay2\x00";
+const ROW: &[u8] = b"nslay3\x00";
 
 /// Inputs and witnesses carried by a successful checked namespace.
+#[derive(Debug)]
 pub struct NamespaceLayoutRecord {
     /// Digest of the complete checked namespace value produced alongside these layouts.
     pub namespace: String,
     /// Source layouts in identity order, with their checked input identities for rechecking this namespace.
     pub layouts: Vec<LayoutWitness>,
     /// Checked free callable inputs sorted by the selected frame's node identity.
-    pub frames: Vec<PlanFrameWitness>,
+    pub frames: Arc<[PlanFrameWitness]>,
+    /// Positioned canonical targets of imported calls, in canonical order without duplicate locators.
+    pub call_targets: Arc<[CanonicalSymbolId]>,
+    /// Typed checked storage and member selections with their own Crumb description.
+    pub nominal_frames: Vec<u8>,
 }
 
 /// Exact input to a free callable's Plan key, with the positions of that revision stored beside its meaning.
@@ -35,6 +45,7 @@ pub struct PlanFrameWitness {
 }
 
 /// One model or enum and its witness, with the exact declaration serialization that can prove it again.
+#[derive(Debug)]
 pub struct LayoutWitness {
     /// The compiler's canonical symbol token. Also identifies whether this declaration is a model or enum.
     pub identity: String,
@@ -48,8 +59,9 @@ pub struct LayoutWitness {
 fn description() -> Description {
     model_description(
         ROW,
-        "incan.compiler.namespace-layouts/2",
+        "incan.compiler.namespace-layouts/3",
         &[
+            ModelField::new(b"calls_", "call_targets", "list<string>"),
             ModelField::new(
                 b"frames",
                 "frames",
@@ -57,6 +69,7 @@ fn description() -> Description {
             ),
             ModelField::new(b"layout", "layouts", "list<tuple<string,string,string,string>>"),
             ModelField::new(b"ns____", "namespace", "string"),
+            ModelField::new(b"types_", "nominal_frames", "binary"),
         ],
     )
 }
@@ -105,6 +118,8 @@ pub fn encode_namespace_layouts(
     namespace: String,
     layouts: Vec<LayoutWitness>,
     frames: &[PlanFrameWitness],
+    call_targets: BTreeSet<CanonicalSymbolId>,
+    nominal_frames: Vec<u8>,
 ) -> Result<Vec<u8>, String> {
     validate(&namespace, &layouts, frames)?;
     let layouts = layouts
@@ -123,9 +138,19 @@ pub fn encode_namespace_layouts(
         ROW,
         &description(),
         vec![
+            required_value(
+                b"calls_",
+                Value::List(
+                    call_targets
+                        .iter()
+                        .map(|target| Value::Text(encode_incan_symbol_identity(target)))
+                        .collect(),
+                ),
+            ),
             required_value(b"frames", Value::List(frames.iter().map(encode_frame).collect())),
             required_value(b"layout", Value::List(layouts)),
             required_value(b"ns____", Value::Text(namespace)),
+            required_value(b"types_", Value::Binary(nominal_frames)),
         ],
     )
 }
@@ -180,7 +205,7 @@ fn decode_frame(row: Value) -> Result<PlanFrameWitness, String> {
 
 /// Read a bounded companion. Its namespace digest still needs to be matched to the selected producer value.
 pub fn decode_namespace_layouts(bytes: &[u8]) -> Result<NamespaceLayoutRecord, String> {
-    let [frames, layouts, namespace]: [_; 3] = decode_graph_row(bytes, ROW, &description(), 3)?
+    let [calls, frames, layouts, namespace, nominal_frames]: [_; 5] = decode_graph_row(bytes, ROW, &description(), 5)?
         .try_into()
         .map_err(|_| "invalid checked namespace layout fields")?;
     let Value::List(layouts) = layouts.value else {
@@ -201,20 +226,51 @@ pub fn decode_namespace_layouts(bytes: &[u8]) -> Result<NamespaceLayoutRecord, S
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
+    let Value::List(calls) = calls.value else {
+        return Err("invalid namespace call-target inventory".into());
+    };
+    let call_targets = decode_call_targets(calls)?;
+    let Value::Binary(nominal_frames) = nominal_frames.value else {
+        return Err("invalid namespace nominal frame payload".into());
+    };
     let record = NamespaceLayoutRecord {
         namespace: text_value(namespace.value)?,
         layouts,
         frames: match frames.value {
-            Value::List(rows) => rows.into_iter().map(decode_frame).collect::<Result<_, _>>()?,
+            Value::List(rows) => rows
+                .into_iter()
+                .map(decode_frame)
+                .collect::<Result<Vec<_>, _>>()?
+                .into(),
             _ => return Err("invalid namespace Plan frame inventory".into()),
         },
+        call_targets,
+        nominal_frames,
     };
     validate(&record.namespace, &record.layouts, &record.frames)?;
     Ok(record)
 }
 
+/// Authenticate the checked canonical locator roster before it can steer dependency rebinding.
+fn decode_call_targets(rows: Vec<Value>) -> Result<Arc<[CanonicalSymbolId]>, String> {
+    let mut previous = Vec::with_capacity(rows.len());
+    for row in rows {
+        let token = text_value(row)?;
+        let identity = decode_incan_symbol_identity(&token)
+            .map_err(|error| error.to_string())?
+            .ok_or("namespace call target has no canonical identity")?;
+        if previous.last().is_some_and(|last| last >= &identity) {
+            return Err("invalid or unordered namespace call targets".into());
+        }
+        previous.push(identity);
+    }
+    Ok(previous.into())
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::{PlanFrameWitness, decode_namespace_layouts, encode_namespace_layouts};
 
     /// Keep a stable owner and exact positioned inputs, and refuse a projection that loses its final owner node.
@@ -229,13 +285,19 @@ mod tests {
             column: 7,
             positions: vec![(-1, 4), (1, 8), (0, 7)],
         };
-        let encoded = encode_namespace_layouts(namespace.clone(), Vec::new(), std::slice::from_ref(&frame))?;
+        let encoded = encode_namespace_layouts(
+            namespace.clone(),
+            Vec::new(),
+            std::slice::from_ref(&frame),
+            BTreeSet::new(),
+            Vec::new(),
+        )?;
         let decoded = decode_namespace_layouts(&encoded)?;
         assert_eq!(decoded.namespace, namespace);
-        assert_eq!(decoded.frames, vec![frame.clone()]);
+        assert_eq!(decoded.frames.as_ref(), std::slice::from_ref(&frame));
         assert!(decoded.layouts.is_empty());
         frame.positions.pop();
-        assert!(encode_namespace_layouts(namespace, Vec::new(), &[frame]).is_err());
+        assert!(encode_namespace_layouts(namespace, Vec::new(), &[frame], BTreeSet::new(), Vec::new()).is_err());
         Ok(())
     }
 }

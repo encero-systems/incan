@@ -412,6 +412,7 @@ fn prepared_lowering(
         inputs.package_versions,
         &modules[entry],
         &empty_templates,
+        inputs.recorded_layouts,
     )?;
     let context = Arc::new(context);
     let mut closed_carrier_signatures = ClosedCarrierSignatures::default();
@@ -1077,6 +1078,7 @@ pub fn plan_contexts(
     package_versions: &BTreeMap<String, String>,
     validation_context: &BodyIrModule,
     retained_templates: &ConstructorIndex,
+    recorded: &crate::RecordedLayouts,
 ) -> Result<PlanContexts, String> {
     let footprint_trace = traced("INCAN_TRACE_LOWERING_FOOTPRINT");
     trace_lowering(trace, "validate modules");
@@ -1093,6 +1095,7 @@ pub fn plan_contexts(
         footprint_trace,
         trace,
         &mut nominal_signatures,
+        recorded,
     )?;
     Ok(PlanContexts {
         source_context,
@@ -1117,6 +1120,7 @@ fn plan_contexts_parallel(
     package_versions: &BTreeMap<String, String>,
     validation_context: &BodyIrModule,
     retained_templates: &ConstructorIndex,
+    recorded: &crate::RecordedLayouts,
 ) -> Result<PlanContexts, String> {
     let footprint_trace = traced("INCAN_TRACE_LOWERING_FOOTPRINT");
     trace_lowering(trace, "validate resumed modules");
@@ -1133,6 +1137,7 @@ fn plan_contexts_parallel(
         footprint_trace,
         trace,
         &mut nominal_signatures,
+        recorded,
     )?;
     Ok(PlanContexts {
         source_context,
@@ -1154,6 +1159,7 @@ fn specialize_plan_context(
     footprint_trace: bool,
     trace: bool,
     nominal_signatures: &mut crate::signature_lifetimes::NominalSignatures,
+    recorded: &crate::RecordedLayouts,
 ) -> Result<(BodyIrModule, ConstructorIndex, Vec<NominalInstance>, Vec<String>), String> {
     trace_lowering_footprint(footprint_trace, "joined project");
     // Later generic-instance and publication work reads only source nominal and enum declarations. Retain that
@@ -1174,7 +1180,7 @@ fn specialize_plan_context(
     let enum_layouts = specialized_enum_layouts(context)?;
     trace_lowering(trace, "specialize nominals");
     let nominal_instances =
-        specialize_nominals_with_instances(&constructors, context, &enum_layouts, nominal_signatures)?;
+        specialize_nominals_with_instances(&constructors, context, &enum_layouts, nominal_signatures, recorded)?;
     trace_lowering_footprint(footprint_trace, "specialized nominals");
     trace_lowering(trace, "specialize enums");
     specialize_enums(context)?;

@@ -4,8 +4,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use incan_frontend::checker_records::GraphBodyRecords;
+use incan_frontend::checker_records::{GraphBodyRecords, NamespaceCallTargets};
 use incan_frontend::parsed_module::ParsedModule;
+use incan_semantics_core::CanonicalSymbolId;
 use incan_semantics_core::body_ir::BodyIrModule;
 
 use crate::diagnostics::CliDiagnosticFailure;
@@ -18,15 +19,17 @@ pub(super) enum NamespaceBody {
     /// The selected header names an executable frame that may be needed later.
     Selected {
         source: String,
+        targets: Option<Arc<dyn NamespaceCallTargets>>,
         loaded: Arc<OnceLock<Result<Arc<BodyIrModule>, CliDiagnosticFailure>>>,
     },
 }
 
 impl NamespaceBody {
     /// Select a source in the request-scoped graph without opening its executable frame.
-    pub(super) fn selected(source: String) -> Self {
+    pub(super) fn selected(source: String, targets: Option<Arc<dyn NamespaceCallTargets>>) -> Self {
         Self::Selected {
             source,
+            targets,
             loaded: Arc::default(),
         }
     }
@@ -35,12 +38,38 @@ impl NamespaceBody {
     fn open(&self, records: &GraphBodyRecords) -> Result<&Arc<BodyIrModule>, CliDiagnosticFailure> {
         match self {
             Self::Ready(body) => Ok(body),
-            Self::Selected { source, loaded } => loaded
+            Self::Selected { source, loaded, .. } => loaded
                 .get_or_init(|| super::admitted_namespace_body(records, source).map(|record| Arc::new(record.body_ir)))
                 .as_ref()
                 .map_err(Clone::clone),
         }
     }
+
+    /// Resolve the imported call roster separately from the executable payload it can later relocate.
+    fn for_lowering(&self, records: &GraphBodyRecords) -> Result<RetainedNamespace, CliDiagnosticFailure> {
+        let call_targets = match self {
+            Self::Selected {
+                source,
+                targets: Some(targets),
+                ..
+            } => Some(targets.read_targets().map_err(|why| {
+                super::namespace_body_refusal(format!("graph namespace `{source}` planning companion refused: {why}"))
+            })?),
+            _ => None,
+        };
+        Ok(RetainedNamespace {
+            body: Arc::clone(self.open(records)?),
+            call_targets,
+        })
+    }
+}
+
+/// One verified executable payload and the prepared facts for its imported call rebinding.
+pub(crate) struct RetainedNamespace {
+    /// The exact authored namespace body selected in the request.
+    pub(crate) body: Arc<BodyIrModule>,
+    /// The independent canonical call roster supplied by the selected companion.
+    pub(crate) call_targets: Option<Arc<[CanonicalSymbolId]>>,
 }
 
 /// The request's admitted source roster and its reader for exact executable frames.
@@ -70,7 +99,7 @@ impl NamespaceBodies {
     pub(super) fn read_admitted_namespace_bodies(
         &self,
         modules: &[ParsedModule],
-    ) -> Result<Vec<Option<Arc<BodyIrModule>>>, CliDiagnosticFailure> {
+    ) -> Result<Vec<Option<RetainedNamespace>>, CliDiagnosticFailure> {
         let _span = tracing::trace_span!(
             target: "incan::invocation",
             "incan_driver::read_admitted_namespace_bodies",
@@ -82,7 +111,7 @@ impl NamespaceBodies {
             .map(|module| {
                 self.entries
                     .get(&module.file_path)
-                    .map(|entry| entry.open(&self.records).map(Arc::clone))
+                    .map(|entry| entry.for_lowering(&self.records))
                     .transpose()
             })
             .collect()
@@ -125,7 +154,7 @@ mod tests {
             records: Arc::new(GraphBodyRecords::from_source(reader.clone())),
             entries: ["main.incn", "peer.incn"]
                 .into_iter()
-                .map(|source| (source.into(), NamespaceBody::selected(source.into())))
+                .map(|source| (source.into(), NamespaceBody::selected(source.into(), None)))
                 .collect(),
         };
         assert!(namespaces.contains(Path::new("main.incn")));
