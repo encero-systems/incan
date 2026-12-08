@@ -129,13 +129,18 @@ pub model Submit:
     pub directory: str = ""
     # The canonical unit options the client parsed (`engine_unit_options`); empty for an ordinary unit.
     pub unit_options: str = ""
+    # Oven's runtime inputs arrive with the request and do not enter its immutable unit options.
+    pub runtime_environment: bytes = b""
+    pub temp_root: str = ""
+    pub issuing_oven: str = ""
 
     pub def encode(self) -> Result[bytes, Refusal]:
-        """Encode the bounded command and descriptor fields of Submit v3."""
+        """Encode the bounded command, descriptor and runtime fields of Submit v4."""
         return Ok(joined([
-            scalar(3, 2), text(self.command)?, text(self.view)?, text(self.input_selection)?,
+            scalar(4, 2), text(self.command)?, text(self.view)?, text(self.input_selection)?,
             text(self.requested_roots)?, text(self.options)?, text(self.observation_policy)?,
-            text(self.directory)?, text(self.unit_options)?,
+            text(self.directory)?, text(self.unit_options)?, binary(self.runtime_environment)?, text(self.temp_root)?,
+            text(self.issuing_oven)?,
         ]))
 
     @staticmethod
@@ -149,6 +154,9 @@ pub model Submit:
         observation_policy = reader.text()?
         directory = reader.text()?
         unit_options = reader.text()?
+        runtime_environment = reader.binary()?
+        temp_root = reader.text()?
+        issuing_oven = reader.text()?
         return Ok(
             Submit(
                 command=command,
@@ -159,6 +167,9 @@ pub model Submit:
                 observation_policy=observation_policy,
                 directory=directory,
                 unit_options=unit_options,
+                runtime_environment=runtime_environment,
+                temp_root=temp_root,
+                issuing_oven=issuing_oven,
             ),
         )
 
@@ -708,7 +719,7 @@ pub enum Message:
             return Err(Refusal(kind=RefusalKind.Oversized, detail="engine body exceeds 65536 bytes"))
         mut reader = Decoder(raw=raw)
         expected: u64 = match tag:
-            3 => 3
+            3 => 4
             _ => 1
         if reader.number(2)? != expected:
             return Err(Refusal(kind=RefusalKind.Version, detail="unsupported body schema version"))

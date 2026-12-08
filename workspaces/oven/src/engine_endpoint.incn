@@ -7,16 +7,15 @@ from rust::std::os::unix::fs import MetadataExt
 from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
 from std.fs import Path
-from std.environ import get_or
 from pub::incan_platform.ipc import Connection, dial, dial_socket
-from core_process import executable as current_executable, spawn_detached, running, terminate
+from core_process import executable as current_executable, service_inputs, spawn_detached, running, terminate
 from engine_channel import Channel, SendOutcome
 from engine_messages import Message, Stop
 from engine_state import Identity
 from engine_wire import Refusal, RefusalKind, zero_id
 from resident_endpoints import bindable, prepare_directory, record_socket, recorded_socket, socket_prefix
 from unit_freshness import fingerprint
-from home_paths import BAKERY_OVERRIDE
+from home_paths import BAKERY_OVERRIDE, home
 from files import discard_file
 from publication import publish
 from observation import trace
@@ -120,7 +119,7 @@ def connect_once(root: Path, identity: Identity, executable: str, idle: int) -> 
         identity.compiler_generation,
         str(idle),
     ]
-    mut child = spawn_detached(executable, arguments, engine_environment(root)).map_err(transport)?
+    mut child = spawn_detached(executable, arguments, engine_environment(root).map_err(transport)?).map_err(transport)?
     for _poll in range(STARTUP_POLLS):
         match dial(selected.socket):
             Ok(transport) => return handshake(Channel(transport=transport), identity, selected.lock)
@@ -192,16 +191,17 @@ def locked_without_socket() -> Refusal:
     )
 
 
-def engine_environment(root: Path) -> dict[str, str]:
+pub def engine_environment(root: Path) -> Result[dict[str, str], str]:
     """
-    What the engine runs with beyond the starter's environment. It runs in its resident directory, so a Bakery the
-    starter selected by `INCAN_BAKERY` is handed to it by its one spelling, `root`, which a relative value would not
-    name from there.
+    Give the coordinator and settlement their canonical home and Bakery, plus the settings they bind at launch.
     """
     mut environment = idle_memory_environment()
-    if get_or(BAKERY_OVERRIDE, "") != "":
-        environment[BAKERY_OVERRIDE] = root.0
-    return environment
+    settings = service_inputs()?
+    for name in settings.keys():
+        environment[name] = settings[name]
+    environment[BAKERY_OVERRIDE] = root.0
+    environment["INCAN_HOME"] = home()?.0
+    return Ok(environment)
 
 
 def idle_memory_environment() -> dict[str, str]:

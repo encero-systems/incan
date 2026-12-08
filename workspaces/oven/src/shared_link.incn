@@ -4,7 +4,7 @@ from rust::std::env::consts import OS
 from target_selection import cross_target
 from rust::std::fs import metadata
 from rust::std::os::unix::fs import PermissionsExt
-from std.environ import get_or
+from request_environment import get_or
 from std.fs import Path
 from std.json import parse
 from bakery import fact_file

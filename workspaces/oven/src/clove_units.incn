@@ -11,7 +11,7 @@ from rust::std::env::consts import ARCH, OS
 from rust::std::process import Command
 from rust::std::string import String as RustString
 from std.encoding.hex import hexlify
-from std.environ import get_or
+from request_environment import get_or
 from std.fs import Path
 from std.hash import sha256
 from std.json import JsonValue
