@@ -381,14 +381,30 @@ pub(crate) fn resident_placed(
     Ok((placed, false))
 }
 
-/// Drop every lowering page, placement and restored product this worker keeps, as an idle worker does; the next
-/// request reads its pages again.
-pub fn release_resident() {
+/// Drop scratch placements and individually decoded member products. A complete module can still lend its immutable
+/// slots after the next request has authenticated the exact selected page and checked placement context.
+pub fn release_idle_scratch() {
     if let Ok(mut guard) = PLACED.lock() {
         *guard = None;
     }
-    if let Ok(mut guard) = PAGES.lock() {
-        *guard = None;
+    if let Ok(mut guard) = PAGES.lock()
+        && let Some(pages) = guard.as_mut()
+    {
+        pages.pages.retain(|_, page| {
+            let Ok(mut outcomes) = page.finalized.lock() else {
+                return false;
+            };
+            let Some(outcomes) = outcomes.as_mut().filter(|outcomes| outcomes.module.is_some()) else {
+                return false;
+            };
+            outcomes.slots = None;
+            if let Ok(mut restored) = page.restored.lock() {
+                restored.members = HashMap::new();
+            }
+            true
+        });
+        pages.pages.shrink_to_fit();
+        pages.finalized_bytes = pages.pages.values().map(|page| page.bytes).sum();
     }
     if let Ok(mut guard) = FULL_PAGES.lock() {
         *guard = None;
