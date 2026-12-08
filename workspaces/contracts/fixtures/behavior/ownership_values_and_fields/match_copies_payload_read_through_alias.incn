@@ -1,0 +1,23 @@
+# behavior: An owned match result can copy an ordinary payload selected through a read-only alias (RFC 129)
+# expect-stdout:
+#   driver
+#   missing
+
+model Compiler:
+    driver: str
+
+model Request:
+    compiler: Option[Compiler]
+
+def driver(request: Request) -> str:
+    """Select the compiler through a named read-only alias."""
+    selected = request
+    compiler = match selected.compiler:
+        Some(value) => value
+        None => return "missing"
+    return compiler.driver
+
+def main() -> None:
+    """Read the selected driver and exercise the missing compiler branch."""
+    println(driver(Request(compiler=Some(Compiler(driver="driver")))))
+    println(driver(Request(compiler=None)))
