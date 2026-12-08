@@ -128,6 +128,7 @@ fn attached_output(
         &[],
         &std::collections::BTreeMap::new(),
         None,
+        false,
     )?;
     Ok((output, scratch))
 }

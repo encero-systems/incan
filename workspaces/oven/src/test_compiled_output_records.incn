@@ -4,6 +4,8 @@ callee contract, and a rechecked namespace reads the imports whose bodies were r
 from checker_record_fixtures import empty_checker_record, executable_namespace, executable_owner
 from compiler_graph_record_fixtures import required
 from store_selection_records import read_binding
+from std.encoding.hex import hexlify
+from std.primitives.hash import sha256
 from pub::incan_platform.store import (
     Snapshot,
     begin,
@@ -36,7 +38,11 @@ from pub::internal_models import (
     encode_compiled_body_rows,
 )
 from pub::internal_models.checker_records import CHECKER_PROFILE, CheckedFamily
-from pub::internal_models.namespace_references import namespace_interface_key
+from pub::internal_models.namespace_references import (
+    namespace_interface_key,
+    namespace_layout_key,
+    namespace_layout_output_directory,
+)
 from compiler_namespace_products import contract_key, interface_key, member_key
 from compiler_graph_records import reusable_evaluation
 from compiler_prepared_records import PreparedBodyRecordSource, member_plan_inputs
@@ -950,8 +956,7 @@ def publish_compiled_output(output: Path, outputs: CompiledBodyOutputs) -> Resul
 
 
 pub def test_a_published_namespace_has_a_header_beside_its_frame() -> Result[None, str]:
-    """A namespace published with the compiler's identity proof has a small header record beside its frame, with the
-    same reads: it is reusable exactly while the namespace is, and carries the module but not its payloads."""
+    """The header, positioned interface and planning companion share the executable namespace's selected inputs."""
     scratch = scratch_directory()?
     root = scratch.path().joinpath("program")
     io_result(root.mkdir(true, true))?
@@ -971,6 +976,9 @@ pub def test_a_published_namespace_has_a_header_beside_its_frame() -> Result[Non
     )
     output = scratch.path().joinpath("compiled-body-output")
     publish_compiled_output(output, CompiledBodyOutputs(namespaces=[namespace], values=[], fallbacks=[]))?
+    layouts = output.joinpath(namespace_layout_output_directory())
+    io_result(layouts.mkdir(true, true))?
+    publish_binary(layouts.joinpath(hexlify(sha256.digest("main.incn".encode("utf-8")))), b"compiler planning facts")?
     empty = store_result(store_snapshot(memory_root()))?
     published = publish_compiled_bodies(empty, unit, output)?
     header = match reusable_evaluation(published.snapshot, namespace_header_key("main", "main.incn"), CHECKER_PROFILE)?:
@@ -981,8 +989,13 @@ pub def test_a_published_namespace_has_a_header_beside_its_frame() -> Result[Non
     match reusable_evaluation(published.snapshot, interface_key, CHECKER_PROFILE)?:
         Some(found) => assert found.value == b"interface"
         None => return Err("a published namespace has no positioned interface")
+    layout_key = namespace_layout_key("main", "main.incn")
+    match reusable_evaluation(published.snapshot, layout_key, CHECKER_PROFILE)?:
+        Some(found) => assert found.value == b"compiler planning facts"
+        None => return Err("a published namespace has no planning companion")
     edited = publish_source_projection(published.snapshot, project_source("main", "main.incn", "def main() -> None:\n    \"\"\"Docs.\"\"\"\n    println(\"edited\")\n")?)?
     assert reusable_evaluation(edited.snapshot, namespace_key("main", "main.incn"), CHECKER_PROFILE)?.is_none()
     assert reusable_evaluation(edited.snapshot, namespace_header_key("main", "main.incn"), CHECKER_PROFILE)?.is_none()
     assert reusable_evaluation(edited.snapshot, interface_key, CHECKER_PROFILE)?.is_none()
+    assert reusable_evaluation(edited.snapshot, layout_key, CHECKER_PROFILE)?.is_none()
     return Ok(None)

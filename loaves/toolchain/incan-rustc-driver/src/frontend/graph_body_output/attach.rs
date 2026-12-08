@@ -17,6 +17,7 @@ struct ModuleAttachment<'a> {
     call_reads: Option<&'a Vec<incan_frontend::body_ir::SettledCallRead>>,
     owners: Option<&'a OwnersBySpan>,
     scopes: &'a ExecutableScopeRecords,
+    capture_preparation: bool,
 }
 
 impl GraphBodyOutput {
@@ -29,6 +30,7 @@ impl GraphBodyOutput {
         lowering_inputs: &[(incan_semantics_core::CompilerNodeId, String)],
         call_reads: &std::collections::BTreeMap<String, Vec<incan_frontend::body_ir::SettledCallRead>>,
         access: Option<&incan_frontend::body_ir::SettledCallInputs>,
+        capture_preparation: bool,
     ) -> Result<(), String> {
         if self.path.is_none() {
             return Ok(());
@@ -65,6 +67,7 @@ impl GraphBodyOutput {
                 call_reads: call_reads.get(&module_path),
                 owners,
                 scopes: &scopes,
+                capture_preparation,
             };
             if let Some(namespace) = namespace.as_deref_mut() {
                 attach_namespace(namespace, &attachment, lowered, &lowering, access, &self.values, retain)?;
@@ -168,6 +171,13 @@ fn attach_namespace(
     }
     if let Some(access) = access {
         namespace.call_contracts = Some(settled_call_contracts(namespace, module, lowered, access, values)?);
+    }
+    if retain && module.capture_preparation {
+        namespace.preparation = Some(crate::frontend::namespace_preparation::project(
+            module_path,
+            lowered,
+            module.scopes,
+        )?);
     }
     namespace.member_witnesses.sort();
     namespace

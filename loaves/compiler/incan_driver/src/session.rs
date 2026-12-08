@@ -35,6 +35,7 @@ use incan_frontend::{diagnostics, lexer, parser, vocab_desugar_pass};
 mod static_storage_tests;
 
 mod namespace_bodies;
+pub use namespace_bodies::DeferredNamespace;
 pub(crate) use namespace_bodies::RetainedNamespace;
 use namespace_bodies::{NamespaceBodies, NamespaceBody};
 
@@ -85,6 +86,14 @@ impl CompilationAnalysis {
         self.namespace_bodies.open(path)
     }
 
+    /// Return the independently authenticated preparation reader of an admitted source namespace.
+    pub fn namespace_planning(
+        &self,
+        path: &Path,
+    ) -> Option<&Arc<dyn incan_frontend::checker_records::NamespacePlanningSource>> {
+        self.namespace_bodies.planning(path)
+    }
+
     /// Supply the selected payloads to the Body IR consumers and transfer the request's owners if requested.
     pub(crate) fn read_admitted_namespace_bodies(
         &self,
@@ -98,6 +107,14 @@ impl CompilationAnalysis {
         self.namespace_bodies.entries.clear();
     }
 
+    /// Transfer the source declarations to native preparation without opening their selected executables.
+    pub(crate) fn take_namespace_planning_modules(
+        &mut self,
+        modules: &[ParsedModule],
+    ) -> Result<Vec<Option<RetainedNamespace>>, CliDiagnosticFailure> {
+        self.namespace_bodies.take_planning_modules(modules)
+    }
+
     /// Project the inheritance demands the native request adds to its ordinary Loaf declaration roots.
     pub fn receiver_selection(
         &self,
@@ -107,7 +124,7 @@ impl CompilationAnalysis {
         ReceiverSelection::collect(
             modules,
             &self.source_receivers,
-            |index| self.namespace_body_for_path(&modules[index].file_path),
+            |index| self.namespace_bodies.declarations(&modules[index].file_path),
             package,
         )
     }
@@ -123,7 +140,17 @@ impl CompilationAnalysis {
         selection.validate(
             modules,
             &self.source_receivers,
-            |index| self.namespace_body_for_path(&modules[index].file_path),
+            |index| self.namespace_bodies.declarations(&modules[index].file_path),
+            |index| {
+                let source = &modules[index].file_path;
+                let Some(planning) = self.namespace_planning(source) else {
+                    return Ok(None);
+                };
+                planning
+                    .read_preparation()
+                    .map(|facts| Some(facts.receiver_calls.as_slice()))
+                    .map_err(|why| namespace_body_refusal(format!("graph namespace {}: {why}", source.display())))
+            },
             published,
             package,
         )
@@ -491,7 +518,7 @@ impl CompilationSession {
             if let Some(header) = header {
                 namespace_bodies.insert(
                     module.file_path.clone(),
-                    NamespaceBody::selected(header.source.clone(), header.call_targets.clone()),
+                    NamespaceBody::selected(header.source.clone(), header.planning.clone()),
                 );
                 namespace_package_roots.extend(header.package_roots.iter().cloned());
                 lowering_namespaces.push(header);
@@ -531,9 +558,15 @@ impl CompilationSession {
         let namespace = |index: usize| {
             if let Some(header) = &checked.header_admitted[index] {
                 retained[index]
-                    .get_or_init(|| admitted_namespace_body(&self.graph_body_records, &header.source))
+                    .get_or_init(|| match &header.planning {
+                        Some(planning) => planning
+                            .read_declarations()
+                            .map_err(|why| namespace_body_refusal(format!("graph namespace {}: {why}", header.source))),
+                        None => admitted_namespace_body(&self.graph_body_records, &header.source)
+                            .map(|record| record.body_ir),
+                    })
                     .as_ref()
-                    .map(|record| Some(&record.body_ir))
+                    .map(Some)
                     .map_err(Clone::clone)
             } else {
                 Ok(checked.namespace_bodies[index].as_ref())
@@ -548,7 +581,26 @@ impl CompilationSession {
             &Default::default(),
         )
         .map_err(|error| selection.unavailable(modules, error.to_string()))?;
-        selection.validate(modules, &checked.source_receivers, namespace, &admitted.modules, None)
+        let receiver_calls = |index: usize| {
+            let Some(header) = &checked.header_admitted[index] else {
+                return Ok(None);
+            };
+            let Some(planning) = &header.planning else {
+                return Ok(None);
+            };
+            planning
+                .read_preparation()
+                .map(|facts| Some(facts.receiver_calls.as_slice()))
+                .map_err(|why| namespace_body_refusal(format!("graph namespace {}: {why}", header.source)))
+        };
+        selection.validate(
+            modules,
+            &checked.source_receivers,
+            namespace,
+            receiver_calls,
+            &admitted.modules,
+            None,
+        )
     }
 
     /// Check the unit once and combine retained expansion errors with ordinary diagnostics and warnings.

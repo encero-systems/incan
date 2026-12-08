@@ -73,38 +73,25 @@ pub(super) fn checked_attempt(
     let mut requested = required_loaf_identities(&modules, &analysis, package_identity)?;
     let checked_local = checked_local_identities(manifest.as_ref());
     let (runtime_callable_bindings, runtime_binding_scopes) = runtime_declarations(&session, manifest.as_ref())?;
-    let inheritance = analysis
-        .receiver_selection(&modules, package_identity)
-        .map_err(|failure| request.receipt.diagnostic(failure))?;
-    requested.extend(inheritance.parents().iter().cloned());
-    let resolved = incan_frontend::executable_resolution::resolve_loaf_declarations_for_inheritance(
-        session.loaves(),
-        &requested,
-        inheritance.parents(),
+    let resolved = resolve_attempt_loaves(
+        request,
+        &session,
+        &analysis,
+        &modules,
+        entry,
+        &mut requested,
         &checked_local,
-        &Default::default(),
-    )
-    .map_err(incan_driver::body_ir::BodyIrError::LoafDeclaration)
-    .map_err(|error| super::executable_diagnostics::checked_requirement(error, &modules, &analysis, &[], entry))?;
-    analysis
-        .validate_receiver_inheritance(
-            &inheritance,
-            &modules,
-            &resolved.modules,
-            library.then_some(package_identity),
-        )
-        .map_err(|failure| request.receipt.diagnostic(failure))?;
+    )?;
     drop(body_ir_inputs_invocation);
 
     let mut program = ProgramBodies::reaching(resolved, unit, entry);
     let restored = restored_modules(unit, &modules, &analysis);
-    let rebound = lower_authored_modules(
+    let namespace_plan = program.prepare_authored(
         &modules,
         &mut analysis,
         &session,
-        &mut program.bodies,
-        &mut program.files,
-        request.receipt,
+        request,
+        graph_body_records.publishes_namespace_planning(),
     )?;
     program.reach_retained_calls(
         &modules,
@@ -113,6 +100,7 @@ pub(super) fn checked_attempt(
         package_identity,
         &mut requested,
         &checked_local,
+        &namespace_plan.rebindings,
     )?;
     let string_conversion_contract = incan_frontend::body_ir::compilation_string_conversion_contract(
         modules.iter().map(|module| &module.ast),
@@ -157,7 +145,7 @@ pub(super) fn checked_attempt(
         &modules,
         &analysis,
         &restored,
-        &rebound,
+        &namespace_plan.rebindings,
         graph_body_records,
         library && request.collect_codegraph,
         request.resident && unit.kind == UnitKind::Program && !request.inspection,
@@ -174,7 +162,7 @@ pub(super) fn checked_attempt(
         cacheable_bodies,
         member_owners,
         retained_namespaces,
-        rebound_calls: rebound,
+        namespace_plan,
         manifest,
         graph,
         tests,
@@ -182,6 +170,41 @@ pub(super) fn checked_attempt(
     let program = checked.into_program(program, &session, requested, &checked_local, package_identity)?;
     session.loaves().validate_demands().map_err(|error| error.to_string())?;
     Ok(CheckedAttempt::Complete(program))
+}
+
+/// Resolve checked package roots and validate inherited receiver uses against the same reached declarations.
+fn resolve_attempt_loaves(
+    request: &AttemptRequest<'_>,
+    session: &CompilationSession,
+    analysis: &CompilationAnalysis,
+    modules: &[incan_frontend::ParsedModule],
+    entry: usize,
+    requested: &mut BTreeSet<CanonicalSymbolId>,
+    checked_local: &BTreeSet<CanonicalSymbolId>,
+) -> Result<incan_frontend::executable_resolution::ResolvedExecutableModules, String> {
+    let package = request.unit.package.as_str();
+    let inheritance = analysis
+        .receiver_selection(modules, package)
+        .map_err(|failure| request.receipt.diagnostic(failure))?;
+    requested.extend(inheritance.parents().iter().cloned());
+    let resolved = incan_frontend::executable_resolution::resolve_loaf_declarations_for_inheritance(
+        session.loaves(),
+        requested,
+        inheritance.parents(),
+        checked_local,
+        &Default::default(),
+    )
+    .map_err(incan_driver::body_ir::BodyIrError::LoafDeclaration)
+    .map_err(|error| super::executable_diagnostics::checked_requirement(error, modules, analysis, &[], entry))?;
+    analysis
+        .validate_receiver_inheritance(
+            &inheritance,
+            modules,
+            &resolved.modules,
+            (request.unit.kind == UnitKind::Library).then_some(package),
+        )
+        .map_err(|failure| request.receipt.diagnostic(failure))?;
+    Ok(resolved)
 }
 
 /// Check a library once for its checked source metadata: analysis only, with no Body IR and no native products.
@@ -501,7 +524,14 @@ impl AttemptObservers {
     > {
         let cacheable_bodies = lowering_inputs(self.callable_products, modules, own_bodies, analysis, reads_by_module)?;
         let mut graph_body_output = self.graph_body_output;
-        graph_body_output.attach_body_ir(modules, own_bodies, &cacheable_bodies, reads_by_module, settled_inputs)?;
+        graph_body_output.attach_body_ir(
+            modules,
+            own_bodies,
+            &cacheable_bodies,
+            reads_by_module,
+            settled_inputs,
+            graph_body_records.publishes_namespace_planning(),
+        )?;
         let member_owners =
             graph_body_output.selected_generic_members(modules, own_bodies, analysis, &cacheable_bodies)?;
         graph_body_output.publish(graph_body_records)?;
@@ -521,9 +551,42 @@ struct ProgramBodies {
     diagnostics: incan_semantics_core::executable_representation::ExecutableDiagnosticFacts,
     layout_admissions: incan_frontend::executable_resolution::LinkedLayoutAdmissions,
     reached_loaves: BTreeMap<String, Vec<Vec<CanonicalSymbolId>>>,
+    namespace_planning: crate::frontend::namespace_preparation::SelectedNamespaces,
 }
 
 impl ProgramBodies {
+    /// Assemble authored declarations with exact retained planning handles before completing package call roots.
+    fn prepare_authored(
+        &mut self,
+        modules: &[incan_frontend::ParsedModule],
+        analysis: &mut CompilationAnalysis,
+        session: &CompilationSession,
+        request: &AttemptRequest<'_>,
+        publishes_planning: bool,
+    ) -> Result<incan_driver::body_ir::CompilationNamespacePlan, String> {
+        self.namespace_planning = modules
+            .iter()
+            .filter_map(|module| {
+                let path = &module.file_path;
+                Some((path.clone(), std::sync::Arc::clone(analysis.namespace_planning(path)?)))
+            })
+            .collect();
+        let defer_executables = request.unit.kind == UnitKind::Program
+            && !request.inspection
+            && request.graph_body_output.is_some()
+            && publishes_planning
+            && std::env::var_os(crate::frontend::REFUSAL_REPORT).is_none();
+        lower_authored_modules(
+            modules,
+            analysis,
+            session,
+            &mut self.bodies,
+            &mut self.files,
+            request.receipt,
+            defer_executables,
+        )
+    }
+
     /// The declarations the program reaches in its Loaves, ahead of its own modules; `entry` indexes those modules.
     fn reaching(
         resolved: incan_frontend::executable_resolution::ResolvedExecutableModules,
@@ -549,6 +612,7 @@ impl ProgramBodies {
             diagnostics: resolved.diagnostics,
             layout_admissions: resolved.layout_admissions,
             reached_loaves: resolved.entries,
+            namespace_planning: BTreeMap::new(),
         }
     }
 
@@ -562,13 +626,21 @@ impl ProgramBodies {
         package_identity: &str,
         requested: &mut BTreeSet<CanonicalSymbolId>,
         checked_local: &BTreeSet<CanonicalSymbolId>,
+        rebound: &incan_driver::body_ir::NamespaceRebindings,
     ) -> Result<(), String> {
         let retained_calls =
             tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::recover_retained_call_requirements")
                 .entered();
         let owners = retained_generated_member_owners(modules, analysis, &self.bodies[..self.loaf_modules])?;
-        let retained_requirements =
-            retained_body_call_requirements(&self.bodies[self.loaf_modules..], package_identity, &owners);
+        let retained_requirements = retained_body_call_requirements(
+            self.bodies[self.loaf_modules..]
+                .iter()
+                .zip(&self.files[self.loaf_modules..]),
+            package_identity,
+            &owners,
+            &self.namespace_planning,
+            rebound,
+        )?;
         drop(retained_calls);
         if retained_requirements
             .iter()
@@ -816,7 +888,7 @@ struct AttemptProducts {
     cacheable_bodies: Vec<(incan_semantics_core::CompilerNodeId, String)>,
     member_owners: BTreeMap<CanonicalSymbolId, String>,
     retained_namespaces: Vec<RetainedNamespaceBody>,
-    rebound_calls: incan_driver::body_ir::NamespaceRebindings,
+    namespace_plan: incan_driver::body_ir::CompilationNamespacePlan,
     manifest: Option<LibraryManifest>,
     graph: Option<Vec<u8>>,
     tests: Vec<crate::test_unit::CollectedTest>,
@@ -841,7 +913,9 @@ impl AttemptProducts {
                 cacheable_bodies: self.cacheable_bodies,
                 member_owners: self.member_owners,
                 retained_namespaces: self.retained_namespaces,
-                rebound_calls: self.rebound_calls,
+                namespace_planning: program.namespace_planning,
+                rebound_calls: self.namespace_plan.rebindings,
+                deferred_namespaces: self.namespace_plan.executables,
                 authored_callable_start: None,
                 dependencies: RuntimeDependencyContext {
                     loaves: std::sync::Arc::clone(session.loaves()),

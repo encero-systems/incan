@@ -45,6 +45,7 @@ mod namespace_admission;
 mod namespace_crumb;
 mod namespace_layout_pages;
 pub(crate) mod namespace_pages;
+mod namespace_preparation;
 mod runtime_plan_records;
 mod unit_compilation;
 
@@ -162,8 +163,12 @@ struct CheckedProgram {
     /// Existing checker authority for selected generic methods, without source positions in their stable names.
     member_owners: BTreeMap<CanonicalSymbolId, String>,
     retained_namespaces: Vec<checked_program::RetainedNamespaceBody>,
+    /// Preparation facts for restored editable sources, shared with the selected namespace's Plan reader.
+    namespace_planning: namespace_preparation::SelectedNamespaces,
     /// Checked locator updates to apply to the retained planning records for each authored source.
     rebound_calls: incan_driver::body_ir::NamespaceRebindings,
+    /// Exact selected executable payloads of authored modules whose declarations are already prepared.
+    deferred_namespaces: BTreeMap<String, incan_driver::session::DeferredNamespace>,
     /// Position of the original authored callables in the entry module's current linked catalog.
     authored_callable_start: Option<usize>,
     dependencies: RuntimeDependencyContext,
@@ -976,19 +981,19 @@ fn lower_authored_modules(
     bodies: &mut Vec<BodyIrModule>,
     files: &mut Vec<String>,
     receipt: &RefusalReceipt,
-) -> Result<incan_driver::body_ir::NamespaceRebindings, String> {
+    defer_executables: bool,
+) -> Result<incan_driver::body_ir::CompilationNamespacePlan, String> {
     let _invocation =
         tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::build_body_ir", modules = modules.len())
             .entered();
     let own = bodies.len();
     let rebound =
-        incan_driver::body_ir::lower_compilation_modules(modules, analysis, session, bodies).map_err(|error| {
-            match error {
+        incan_driver::body_ir::lower_compilation_modules(modules, analysis, session, bodies, defer_executables)
+            .map_err(|error| match error {
                 incan_driver::body_ir::BodyIrError::CallableInputs(failure)
                 | incan_driver::body_ir::BodyIrError::NamespaceBody(failure) => receipt.diagnostic(*failure),
                 error => error.to_string(),
-            }
-        })?;
+            })?;
     for (module, body_ir) in modules.iter().zip(&bodies[own..]) {
         validate_retained_storage(&module.ast, &body_ir)
             .map_err(|error| format!("{}: {error}", module.file_path.display()))?;

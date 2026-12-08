@@ -58,7 +58,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-pub use canonical_rebinding::{CallRebindings, DependencyCallTargets, retained_dependency_call_targets};
+pub use canonical_rebinding::{
+    CallRebindings, DependencyCallTargets, apply_body_call_rebindings, retained_dependency_call_targets,
+};
 pub use context_modules::{ContextModules, ContextModulesIter};
 pub use free_function_baseline::verify_module as verify_free_function_inputs;
 pub use nominal_carriers::{linked_enum_item, linked_model_item, publish_linked_layout};
@@ -641,7 +643,7 @@ mod trait_partials;
 mod async_;
 
 mod class_inheritance;
-pub use class_inheritance::retained_receiver_argument_call;
+pub use class_inheritance::{retained_receiver_argument_call, visit_receiver_argument_calls};
 mod literals;
 mod liveness;
 mod nominal_carriers;

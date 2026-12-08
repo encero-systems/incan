@@ -5,8 +5,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use incan_frontend::body_ir::retained_dependency_call_targets;
-use incan_frontend::checker_records::NamespaceCallTargets;
+use incan_frontend::checker_records::NamespacePlanningSource;
 use incan_frontend::typechecker::executable_frames::nominal_planning::{decode_nominal_frames, encode_nominal_frames};
+use incan_frontend::typechecker::executable_frames::restore_graph_namespace_declarations;
 use incan_lowering::{PlanFrameSource, RecordedLayouts, namespace_nominal_frames, namespace_plan_frames};
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::semantic_digest::{DigestError, enum_layout_witness, model_layout_witness};
@@ -14,18 +15,22 @@ use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, encode_incan_symbo
 use internal_models::NamespaceReference;
 use internal_models_native::namespace_layout_output_directory;
 use internal_models_native::namespace_layout_records::{
-    LayoutWitness, NamespaceLayoutRecord, PlanFrameWitness, decode_namespace_layouts, encode_namespace_layouts,
+    LayoutWitness, NamespaceLayoutRecord, NamespacePreparationRecord, PlanFrameWitness, decode_namespace_layouts,
+    encode_namespace_layouts,
 };
 use internal_models_native::namespace_nominal_records::NominalFrameFacts;
 use sha2::{Digest, Sha256};
 
+use super::graph_scope_access::GraphScopeAccess;
 use super::namespace_admission::FrameAccess;
+use super::namespace_pages::EXECUTABLE_NAMESPACE;
 
 #[derive(Debug)]
 pub(super) struct LayoutPages {
     pub(super) layouts: Vec<NamespaceReference>,
     pub(super) previous: Vec<NamespaceReference>,
     pub(super) access: FrameAccess,
+    pub(super) scopes: Arc<GraphScopeAccess>,
     /// One authoritative decoded planning value per source and selected namespace revision.
     pub(super) selections: Mutex<HashMap<(String, String), Arc<SelectedPlanning>>>,
 }
@@ -36,6 +41,7 @@ pub(super) struct SelectedPlanning {
     reference: NamespaceReference,
     namespace: String,
     access: FrameAccess,
+    scopes: Arc<GraphScopeAccess>,
     decoded: OnceLock<Result<NamespaceLayoutRecord, String>>,
 }
 
@@ -80,10 +86,29 @@ impl PlanFrameSource for SelectedPlanning {
     }
 }
 
-impl NamespaceCallTargets for SelectedPlanning {
+impl NamespacePlanningSource for SelectedPlanning {
     /// Lend the positioned targets from the same authenticated companion the Plan can consume.
     fn read_targets(&self) -> Result<Arc<[CanonicalSymbolId]>, String> {
         Ok(Arc::clone(&self.read()?.call_targets))
+    }
+
+    /// Recover only preparation data and scope bindings, leaving executable statements unopened.
+    fn read_declarations(&self) -> Result<BodyIrModule, String> {
+        let _span = tracing::trace_span!(
+            target: "incan::invocation", "incan_rustc_driver::decode_namespace_declarations",
+            module = self.reference.key.identity.as_str(),
+        )
+        .entered();
+        let source = &self.reference.key.identity;
+        let preparation = self.read_preparation()?;
+        let reader = EXECUTABLE_NAMESPACE.as_ref().map_err(Clone::clone)?;
+        let value = internal_models_native::decode_prepared_checked_projection(reader, &preparation.declarations)?;
+        restore_graph_namespace_declarations(value, source, |digest| self.scopes.resolve(source, digest))
+    }
+
+    /// Borrow the call and construction facts from the same verified companion.
+    fn read_preparation(&self) -> Result<&NamespacePreparationRecord, String> {
+        Ok(&self.read()?.preparation)
     }
 }
 
@@ -111,6 +136,7 @@ impl LayoutPages {
                     reference: reference.clone(),
                     namespace: namespace.value_digest.clone(),
                     access: self.access.clone(),
+                    scopes: Arc::clone(&self.scopes),
                     decoded: OnceLock::new(),
                 })
             });
@@ -125,6 +151,7 @@ impl LayoutPages {
         (ir, text): (&mut BodyIrModule, &str),
         admitted: &BTreeSet<&CompilerNodeId>,
         digest: String,
+        preparation: NamespacePreparationRecord,
         output: &Path,
         recorded: &mut RecordedLayouts,
     ) -> Result<(), String> {
@@ -176,7 +203,7 @@ impl LayoutPages {
         } else {
             encode_nominal_frames(&nominal_frames)?
         };
-        let bytes = encode_namespace_layouts(digest, layouts, &frames, call_targets, nominal_payload)?;
+        let bytes = encode_namespace_layouts(digest, layouts, &frames, call_targets, nominal_payload, preparation)?;
         recorded.record_plan_frames(ir.module_id.path(), frames, nominal_frames)?;
         let directory = output.join(namespace_layout_output_directory());
         std::fs::create_dir_all(&directory).map_err(|error| {

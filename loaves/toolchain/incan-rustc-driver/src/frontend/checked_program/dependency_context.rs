@@ -89,7 +89,13 @@ pub(super) fn complete_dependency_context_in_place(
     };
     let layouts = take_rust_layouts::<NominalDeclaration>(&mut program.modules, program.own, retained)?;
     let mut opaque = incan_semantics_core::body_ir::held_rust_items(&program.modules);
-    let constructed = incan_semantics_core::body_ir::constructed_rust_field_items(&program.modules, &layouts, &opaque);
+    let constructed = constructed_field_items(
+        &program.modules,
+        &program.files,
+        &program.namespace_planning,
+        &layouts,
+        &opaque,
+    )?;
     opaque.extend(constructed);
     let native_enums = take_rust_layouts::<incan_semantics_core::body_ir::EnumDeclaration>(
         &mut program.modules,
@@ -126,6 +132,32 @@ pub(super) fn complete_dependency_context_in_place(
         .ok_or("selected Body IR entry is missing")?;
     entry_module.native_union_declarations.extend(layouts);
     Ok(())
+}
+
+/// Resolve Rust field storage with the exact construction witnesses of selected and freshly lowered modules.
+fn constructed_field_items(
+    modules: &[BodyIrModule],
+    files: &[String],
+    namespaces: &crate::frontend::namespace_preparation::SelectedNamespaces,
+    layouts: &[NominalDeclaration],
+    held: &[NominalDeclaration],
+) -> Result<Vec<NominalDeclaration>, String> {
+    use incan_semantics_core::body_ir::{constructed_rust_items, resolve_constructed_rust_fields};
+
+    let mut fresh = BTreeSet::new();
+    let mut selected = Vec::new();
+    for (module, file) in modules.iter().zip(files) {
+        if let Some(record) = namespaces.get(std::path::Path::new(file)) {
+            selected.push(&record.read_preparation()?.constructed_rust);
+        } else {
+            constructed_rust_items(module, &mut fresh);
+        }
+    }
+    Ok(resolve_constructed_rust_fields(
+        |path| fresh.contains(path) || selected.iter().any(|paths| paths.contains(path)),
+        layouts,
+        held,
+    ))
 }
 
 /// Complete only a selected path whose canonical declaration does not yet exist in the planning context.
