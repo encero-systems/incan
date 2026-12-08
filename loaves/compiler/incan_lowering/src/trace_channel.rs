@@ -5,6 +5,7 @@
 //! Otherwise, for one more release, a category's former variable selects its former destination: standard output
 //! for `lowering` and `lowering_footprint`, the file `OVEN_TRACE` names for `redo`.
 
+use std::ffi::OsStr;
 use std::io::Write;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -14,13 +15,20 @@ const CHANNEL: &str = "INCAN_ENGINE_TRACE";
 pub(crate) struct PlanningStage {
     name: &'static str,
     started: Option<Instant>,
+    opening_heap: Option<u64>,
 }
 
 /// Record a planning stage under the same switch as native phase timing.
 pub(crate) fn planning_stage(name: &'static str) -> PlanningStage {
+    let timing = std::env::var_os("INCAN_NATIVE_TIMING");
+    let opening_heap = timing
+        .as_deref()
+        .filter(|value| *value == OsStr::new("heap"))
+        .and_then(|_| incan_platform::current_process_live_allocated().ok());
     PlanningStage {
         name,
-        started: std::env::var_os("INCAN_NATIVE_TIMING").map(|_| Instant::now()),
+        started: timing.map(|_| Instant::now()),
+        opening_heap,
     }
 }
 
@@ -41,7 +49,52 @@ impl Drop for PlanningStage {
                     started.elapsed().as_nanos(),
                 ),
             );
+            if let Some(before) = self.opening_heap
+                && let Ok(after) = incan_platform::current_process_live_allocated()
+            {
+                emit(
+                    "native_timing",
+                    "OVEN_TRACE",
+                    &format!(
+                        "lowering-stage-heap\t{}\t{}\t{}\t{before}\t{after}",
+                        self.name,
+                        std::process::id(),
+                        ending.as_nanos()
+                    ),
+                );
+            }
         }
+    }
+}
+
+/// Sample live allocation and physical bytes after the named planning owner has completed its work.
+pub(crate) fn trace_lowering_footprint(enabled: bool, boundary: &str) {
+    if !enabled {
+        return;
+    }
+    let live = incan_platform::current_process_live_allocated()
+        .ok()
+        .and_then(|bytes| i64::try_from(bytes).ok())
+        .unwrap_or(-1);
+    let footprint = incan_platform::current_process_footprint()
+        .ok()
+        .and_then(|bytes| i64::try_from(bytes).ok())
+        .unwrap_or(-1);
+    emit(
+        "lowering_footprint",
+        "INCAN_TRACE_LOWERING_FOOTPRINT",
+        &format!("lowering footprint: {boundary}: {live} live bytes, {footprint} physical bytes"),
+    );
+    if let Ok(ending) = SystemTime::now().duration_since(UNIX_EPOCH) {
+        emit(
+            "native_timing",
+            "OVEN_TRACE",
+            &format!(
+                "lowering-heap-boundary\t{boundary}\t{}\t{}\t{live}\t{footprint}",
+                std::process::id(),
+                ending.as_nanos()
+            ),
+        );
     }
 }
 

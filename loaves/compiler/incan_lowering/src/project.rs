@@ -8,15 +8,16 @@ use incan_semantics_core::body_ir::BodyIrModule;
 
 use crate::parallel_ranges::{WORKER_LIMIT, balanced_module_ranges};
 use crate::plan_indices::plan_index;
-use crate::traits::append_specialized_project_trait_bodies;
+use crate::traits::ProjectTraits;
 
 /// One joined planning context and the source-provenance order of its owning modules.
 pub fn project_context(modules: &[BodyIrModule], entry: usize) -> Result<(BodyIrModule, Vec<String>), String> {
     let _stage = crate::trace_channel::planning_stage("join_checked_project");
     let mut context = selected_context(modules, entry);
+    let traits = ProjectTraits::new(modules);
     let mut projections = Vec::with_capacity(modules.len());
-    for position in 0..modules.len() {
-        projections.push(project_module(modules, position)?);
+    for module in modules {
+        projections.push(project_module(module, &traits)?);
     }
     let owners = merge_project_modules(&mut context, projections)?;
     Ok((context, owners))
@@ -29,6 +30,7 @@ pub fn project_context_parallel(
 ) -> Result<(BodyIrModule, Vec<String>), String> {
     let _stage = crate::trace_channel::planning_stage("join_runtime_delta");
     let mut context = selected_context(&modules, entry);
+    let traits = ProjectTraits::new(&modules);
     let weights: Vec<i64> = modules
         .iter()
         .map(|module| plan_index(module.bodies.len().max(1)))
@@ -39,7 +41,13 @@ pub fn project_context_parallel(
             .iter()
             .map(|&(start, end)| {
                 let modules = &modules;
-                scope.spawn(move || (start..end).map(|position| project_module(modules, position)).collect())
+                let traits = &traits;
+                scope.spawn(move || {
+                    modules[start..end]
+                        .iter()
+                        .map(|module| project_module(module, traits))
+                        .collect()
+                })
             })
             .collect();
         workers
@@ -78,10 +86,9 @@ fn selected_context(modules: &[BodyIrModule], entry: usize) -> BodyIrModule {
 }
 
 /// Normalize one validated module's declarations into a mergeable source-order projection.
-fn project_module(modules: &[BodyIrModule], position: usize) -> Result<BodyIrModule, String> {
-    let module = &modules[position];
+fn project_module(module: &BodyIrModule, traits: &ProjectTraits<'_>) -> Result<BodyIrModule, String> {
     let mut projection = BodyIrModule::declarations_only(module.module_id.path().to_owned());
-    append_specialized_project_trait_bodies(module, modules, &mut projection.bodies)?;
+    traits.append_bodies(module, &mut projection.bodies)?;
     projection.inherited_receiver_bodies = module.inherited_receiver_bodies.clone();
     for declaration in &module.nominal_declarations {
         let mut declaration = declaration.clone();
