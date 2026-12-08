@@ -8,7 +8,7 @@ use incan_semantics_core::body_ir::{
     FieldlessEnumVariantTarget, OwnershipFact, Pattern, ValueEnumBacking,
 };
 
-use crate::decls::{ViewLifetimeLayout, has_derive, library_enum_item, serde_propagation, with_serde_derives};
+use crate::decls::{LayoutFacts, ViewLifetimeLayout, has_derive, library_enum_item, with_serde_derives};
 use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
 use crate::plan_indices::plan_index;
@@ -39,8 +39,8 @@ pub fn lower_enum_declarations(
     module: &BodyIrModule,
     file: &str,
     intrinsics: &[PlanEnumDeclaration],
+    facts: &LayoutFacts<'_>,
 ) -> Result<Vec<PlanEnumDeclaration>, String> {
-    let reached = serde_propagation(module)?;
     let nominals = &module.nominal_declarations;
     let layouts = &module.enum_declarations;
     let mut declarations = Vec::with_capacity(layouts.len());
@@ -81,7 +81,7 @@ pub fn lower_enum_declarations(
                 )?);
             }
         }
-        let selected = with_serde_derives(declaration.derives.clone(), &declaration.name, &reached);
+        let selected = with_serde_derives(declaration.derives.clone(), &declaration.name, &facts.serde);
         let mut derives: Vec<String> = Vec::new();
         if item.is_empty() {
             derives = selected

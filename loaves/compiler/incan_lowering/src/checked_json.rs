@@ -22,7 +22,6 @@ use crate::options::{result_layout, retain_body_carriers, retain_carrier};
 use crate::plan_indices::{plan_index, table_position};
 use crate::string_input::owned_string_frame;
 use crate::type_parameters::{Instance, merge_instance_requests, request_instance};
-use crate::unions::collect_unions;
 
 /// The selected source hook and the checked owner and result carriers one ingress function joins.
 struct CheckedIngress<'a> {
@@ -44,6 +43,7 @@ pub fn lower_checked_deserialize(
     intrinsics: &mut Vec<EnumDeclaration>,
     start: usize,
     recorded: &crate::RecordedLayouts,
+    unions: &[IncanType],
 ) -> Result<(Vec<Function>, Vec<ExternalFunction>, Vec<Instance>), String> {
     let mut functions = Vec::new();
     let mut externals = Vec::new();
@@ -73,20 +73,12 @@ pub fn lower_checked_deserialize(
             constructors,
             nominals,
             enums,
-            &collect_unions(module),
+            unions,
             &selected.return_type,
             intrinsics,
             "",
         )?;
-        let result = native_source_type(
-            constructors,
-            nominals,
-            enums,
-            &collect_unions(module),
-            &output,
-            intrinsics,
-            "",
-        )?;
+        let result = native_source_type(constructors, nominals, enums, unions, &output, intrinsics, "")?;
         let span = plan_span(file, 1, 1);
         let ingress = CheckedIngress {
             hook: &hook,

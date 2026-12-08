@@ -573,8 +573,26 @@ pub(super) fn verify_executable_frames(mut module: BodyIrModule) -> Result<(), S
                 .and_then(|bytes| open_graph_executable_scope(bytes, source, digest).map_err(String::from))
         },
     )?;
-    let planning = encode_namespace_plan_roster(source, &mut module, &packed)?;
+    let planning = encode_namespace_plan_roster(source, &mut module, &packed, &[])?;
     let default_rows = NamespaceDefaultRows::open(&planning)?;
+    let native = open_namespace_plan_roster(&planning, source, None, |_, reason, owner| {
+        Err(format!(
+            "native preparation opened full nominal bindings of {owner}: {reason}"
+        ))
+    })?;
+    use incan_semantics_core::semantic_digest::{enum_layout_witness, model_layout_witness};
+    for (live, planned) in restored.nominal_declarations.iter().zip(&native.nominal_declarations) {
+        assert_eq!(
+            model_layout_witness(live).map_err(|error| error.to_string())?,
+            model_layout_witness(planned).map_err(|error| error.to_string())?
+        );
+    }
+    for (live, planned) in restored.enum_declarations.iter().zip(&native.enum_declarations) {
+        assert_eq!(
+            enum_layout_witness(live).map_err(|error| error.to_string())?,
+            enum_layout_witness(planned).map_err(|error| error.to_string())?
+        );
+    }
     let mut receiver = open_namespace_plan_roster(&planning, source, Some("receiver inheritance"), |digest, _, _| {
         packed
             .values
