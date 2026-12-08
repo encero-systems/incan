@@ -170,6 +170,7 @@ mod static_link_exports;
 mod static_matches;
 mod static_methods;
 mod static_observations;
+mod static_projections;
 mod static_storage;
 mod stored_types;
 mod string_conversion;
