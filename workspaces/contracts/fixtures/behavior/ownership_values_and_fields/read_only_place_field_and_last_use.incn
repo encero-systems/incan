@@ -1,0 +1,62 @@
+# behavior: A reader uses a borrowed parameter field or wrapped path, and the owner can change after the last dependent use (#3531).
+# expect-stdout:
+#   2
+#   1
+#   tree
+#   leaf
+
+from std.fs import Path
+
+model Shelf:
+    labels: list[str]
+
+
+model Selection:
+    root: Path
+
+
+def count(labels: list[str]) -> int:
+    """Count the labels supplied by the caller."""
+    return len(labels)
+
+
+def count_labels(shelf: Shelf) -> int:
+    """Read an existing field through a local alias."""
+    labels = shelf.labels
+    return count(labels)
+
+
+def describe_selection(selection: Selection) -> str:
+    """Read the checked wrapped storage through a read-only alias."""
+    root = selection.root
+    return root.0
+
+
+def describe_tuple() -> str:
+    """Select a checked structural slot through a read-only alias."""
+    pair = ("leaf", 1)
+    let held = pair
+    return held.0
+
+
+def unavailable() -> Result[int, str]:
+    """Supply an error to an inline callback."""
+    return Err("unavailable")
+
+
+def explain_label(shelf: Shelf, index: int) -> Result[int, str]:
+    """Keep the original indexed label available to the inline callback."""
+    label = shelf.labels[index]
+    return unavailable().map_err((error) => f"{label}: {error}")
+
+
+def main() -> None:
+    """Replace the field after using its shared alias."""
+    mut shelf = Shelf(labels=["ink", "paper"])
+    let labels = shelf.labels
+    println(count(labels))
+    shelf.labels = ["plum"]
+    println(count_labels(shelf))
+    println(describe_selection(Selection(root=Path("tree"))))
+    println(describe_tuple())
+    assert explain_label(shelf, 0) == Err("plum: unavailable")

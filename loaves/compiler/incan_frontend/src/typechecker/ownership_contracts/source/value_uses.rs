@@ -1,6 +1,7 @@
 //! One current-source classification for stored reads, moves, materializations and independent call results.
 
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
+use incan_lang::lang::types::ownership::OwnershipMode;
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind};
 
 use super::super::flow::{ResultMapErrUse, ValueUse, ValueUseAccess, ValueUseKind, ValueUseRole};
@@ -150,8 +151,8 @@ impl Builder<'_> {
                     }),
                 })),
             ValueUseContext::MatchAssignment(arms) => {
-                Ok(self.match_payload(value, arms)?.map(|payload| ValueUsePlan {
-                    kind: ValueUseKind::Move,
+                Ok(self.match_payload(value, arms)?.map(|(payload, copied)| ValueUsePlan {
+                    kind: if copied { ValueUseKind::Read } else { ValueUseKind::Move },
                     call_result: None,
                     independent_local: None,
                     match_payload: Some(payload),
@@ -285,6 +286,8 @@ impl Builder<'_> {
 
     /// Evaluate one classified match extraction and retain its exact subject and payload moves under the outer
     /// expression span. The shared `Move` classification, rather than a second replay classifier, owns both events.
+    /// A subject read through a bare declaration's read-only loan keeps its storage: the `Read` classification owns
+    /// the subject read and the payload copy instead.
     pub(super) fn apply_match_value_use(
         &mut self,
         value: &Spanned<Expr>,
@@ -301,24 +304,27 @@ impl Builder<'_> {
             span: scrutinee.span,
             reason: "match extraction has no stored subject".into(),
         })?;
-        self.constrained.insert(subject.place.root.clone());
+        let (usage, expected) = if plan.kind == ValueUseKind::Read {
+            (super::matches::MatchUse::Copy(&payload), super::Access::Read)
+        } else {
+            self.constrained.insert(subject.place.root.clone());
+            (super::matches::MatchUse::Bind(&payload), super::Access::Move)
+        };
         let first = self.graph.nodes.len();
-        let outgoing = self.match_statement(scrutinee, arms, super::matches::MatchUse::Bind(&payload), incoming)?;
+        let outgoing = self.match_statement(scrutinee, arms, usage, incoming)?;
         let payload_place = super::Place {
-            root: Root::Binding(payload),
+            root: Root::Binding(payload.clone()),
             projection: Vec::new(),
         };
         let mut subject_access = None;
         let mut payload_access = None;
         for (index, node) in self.graph.nodes.iter().enumerate().skip(first) {
-            let super::Event::Access {
-                place,
-                access: super::Access::Move,
-                ..
-            } = &node.event
-            else {
+            let super::Event::Access { place, access, .. } = &node.event else {
                 continue;
             };
+            if *access != expected {
+                continue;
+            }
             if place == &subject.place {
                 subject_access = Some(index);
             } else if place == &payload_place {
@@ -351,7 +357,7 @@ impl Builder<'_> {
                 value.span,
                 ValueUse {
                     value_type,
-                    kind: ValueUseKind::Move,
+                    kind: plan.kind,
                     accesses,
                     result_map_err: None,
                 },
@@ -462,7 +468,10 @@ impl Builder<'_> {
         let Root::Binding(identity) = &path.place.root else {
             return false;
         };
-        if path.through.is_some()
+        let element_loan = path
+            .through
+            .is_some_and(|loan| self.independent_element_loan(loan, &path.place));
+        if (path.through.is_some() && !element_loan)
             || self.borrowed_inputs.contains(&path.place.root)
             || self.graph.local_loans.contains_key(identity)
             || self.graph.dependent_locals.contains_key(identity)
@@ -503,8 +512,45 @@ impl Builder<'_> {
                         .expr_type(value.span)
                         .is_some_and(|actual| self.same_source_value_type(actual, expected))
             }
+            [super::Projection::Element(_), super::Projection::Element(_)] => element_loan,
             _ => false,
         }
+    }
+
+    /// Whether a loan is the read-only borrow a bare declaration takes of one element of an immutable ordinary list
+    /// parameter (RFC 129). That borrow replaced an independent snapshot of the element, so reading one of its
+    /// elements observes the same value, while the loan keeps the parameter borrowed for the flow analysis.
+    fn independent_element_loan(&self, loan: super::LoanId, place: &super::Place) -> bool {
+        let Some(lent) = self.declared_read_loan(loan) else {
+            return false;
+        };
+        matches!(lent.source.projection.as_slice(), [super::Projection::Element(_)])
+            && place.root == lent.source.root
+            && place.projection.starts_with(&lent.source.projection)
+            && matches!(&lent.source.root,
+                Root::Binding(parameter) if parameter.kind == SemanticSourceTargetKind::Parameter)
+            && !self.borrowed_inputs.contains(&lent.source.root)
+            && !self.constrained.contains(&lent.source.root)
+    }
+
+    /// The read-only loan a bare `name = place` declaration takes of its place (RFC 129), when this is one.
+    fn declared_read_loan(&self, loan: super::LoanId) -> Option<&super::Loan> {
+        let lent = self.graph.loans.get(loan.0)?;
+        let declared = self.graph.local_loans.iter().any(|(local, id)| {
+            *id == loan
+                && self
+                    .checker
+                    .type_info
+                    .protocols
+                    .explicit_local_modes
+                    .get(local)
+                    .is_some_and(|mode| {
+                        mode.mode == OwnershipMode::Borrowed
+                            && !mode.writable
+                            && mode.annotation == local.declaration_span
+                    })
+        });
+        (declared && lent.kind == super::LoanKind::Shared && !lent.writable && lent.parent.is_none()).then_some(lent)
     }
 
     /// Classify a whole-value transfer for a direct parameter or a fixed callback text slot. The callback takes
@@ -724,12 +770,13 @@ impl Builder<'_> {
             && !self.checked_clone_call(call_expression.span)
     }
 
-    /// Select one continuing canonical enum-payload arm; every other arm binds no payload and terminates.
+    /// Select one continuing canonical enum-payload arm; every other arm binds no payload and terminates. The flag
+    /// is set when the subject is read through a bare declaration's read-only loan, so the payload is copied.
     fn match_payload(
         &mut self,
         value: &Spanned<Expr>,
         arms: &[Spanned<MatchArm>],
-    ) -> Result<Option<CanonicalSymbolId>, Unavailable> {
+    ) -> Result<Option<(CanonicalSymbolId, bool)>, Unavailable> {
         let Expr::Match(scrutinee, _) = &value.node else {
             return Ok(None);
         };
@@ -739,14 +786,24 @@ impl Builder<'_> {
         let Root::Binding(subject) = &path.place.root else {
             return Ok(None);
         };
+        let copied = path.through.is_some();
+        if copied
+            && (path.through.and_then(|loan| self.declared_read_loan(loan)).is_none()
+                || !self
+                    .checker
+                    .type_info
+                    .expr_type(value.span)
+                    .is_some_and(|ty| self.source_can_copy(ty)))
+        {
+            return Ok(None);
+        }
         let enum_subject = matches!(self.checker.type_info.expr_type(scrutinee.span),
             Some(ResolvedType::Named(owner) | ResolvedType::Generic(owner, _))
                 if matches!(self.checker.lookup_type_info(owner), Some(TypeInfo::Enum(_)))
                     || self.checker.type_info.declarations.enum_derives.contains_key(owner)
                     || self.source_nominal_identity(owner)
                         .is_some_and(|identity| identity.kind == SemanticSourceTargetKind::Enum));
-        if path.through.is_some()
-            || subject.kind != SemanticSourceTargetKind::Local
+        if subject.kind != SemanticSourceTargetKind::Local
             || self.graph.local_loans.contains_key(subject)
             || self.graph.dependent_locals.contains_key(subject)
             || !enum_subject
@@ -800,6 +857,6 @@ impl Builder<'_> {
                 _ => return Ok(None),
             }
         }
-        Ok(payload)
+        Ok(payload.map(|payload| (payload, copied)))
     }
 }

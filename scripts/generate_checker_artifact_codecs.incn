@@ -106,7 +106,6 @@ def protocol_fields() -> list[ArtifactField]:
         ArtifactField(name="native_input_contracts", codec="derived"),
         ArtifactField(name="explicit_local_modes", codec="legacy"),
         ArtifactField(name="explicit_input_flow", codec="legacy"),
-        ArtifactField(name="pending_place_checks", codec="legacy"),
         ArtifactField(name="mutation_flows", codec="derived"),
         ArtifactField(name="explicit_input_copy", codec="legacy"),
         ArtifactField(name="body_ir_truthiness_receivers", codec="span-identity"),
@@ -803,7 +802,7 @@ mod generated_tests {
         use sha2::{Digest, Sha256};
         let source = include_bytes!("../../../../../../../scripts/generate_checker_artifact_codecs.incn");
         assert_eq!(format!("{:x}", Sha256::digest(source)), GENERATOR_SHA256);
-        assert_eq!(PROTOCOL_ARTIFACT_SCHEMA.len(), 13);
+        assert_eq!(PROTOCOL_ARTIFACT_SCHEMA.len(), 14);
         let source = "def owner(value: int) -> bool:\n    return bool(value)\n";
         let (program, checker, owner) = super::super::fixture(source, "owner")?;
         let local = checker.checked_body(owner).ok_or("missing checked body")?.local.as_ref();

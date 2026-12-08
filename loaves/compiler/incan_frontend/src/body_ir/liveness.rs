@@ -12,7 +12,7 @@
 //! transfer here when nothing reads the owner afterward. Inside a loop the owner must be declared in that loop, so
 //! each round reads a value of its own.
 
-use super::{BodyBuilder, CanonicalSymbolId, HashSet, IncanType, TypeCheckInfo, bir, shared_reads};
+use super::{BodyBuilder, CanonicalSymbolId, HashMap, HashSet, IncanType, TypeCheckInfo, bir, shared_reads};
 
 /// Locals some statement on some later path still reads.
 type Live = HashSet<bir::LocalId>;
@@ -33,6 +33,8 @@ struct Liveness<'a> {
     /// The body's locals and scopes, which place an owner inside or outside a loop.
     locals: &'a [bir::LocalDecl],
     scopes: &'a [bir::ScopeInfo],
+    /// Evaluated indexed aliases retain their physical roots while their reference locals are in use.
+    indexed_alias_sources: &'a HashMap<bir::LocalId, bir::Place>,
     /// Checked call inputs that may supply an independent value if a later phase settles an owning slot.
     facts: &'a TypeCheckInfo,
     /// Enclosing loops of the statement being visited, innermost last.
@@ -71,6 +73,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             fields: &self.field_transfer_candidates,
             locals: &self.locals,
             scopes: &self.scopes,
+            indexed_alias_sources: &self.indexed_alias_sources,
             facts: self.type_info,
             loops: Vec::new(),
             exit: Live::new(),
@@ -134,14 +137,13 @@ impl Liveness<'_> {
             return;
         };
         let Some(local) = place.local_id() else {
-            read_projection(place, live);
+            self.read_projection(place, live);
             return;
         };
         if place.projection.is_empty() {
             live.remove(&local);
         } else {
-            live.insert(local);
-            read_projection(place, live);
+            self.read_place(place, live);
         }
     }
 
@@ -192,12 +194,18 @@ impl Liveness<'_> {
     }
 
     /// The independent frame of a closure or generator body, whose captures outlive each run of it.
-    fn frame(&self, exit: Live) -> Liveness<'_> {
+    fn frame(&self, mut exit: Live) -> Liveness<'_> {
+        let captured_alias_roots = exit
+            .iter()
+            .filter_map(|local| self.alias_root(*local))
+            .collect::<Vec<_>>();
+        exit.extend(captured_alias_roots);
         Liveness {
             owners: self.owners,
             fields: self.fields,
             locals: self.locals,
             scopes: self.scopes,
+            indexed_alias_sources: self.indexed_alias_sources,
             facts: self.facts,
             loops: Vec::new(),
             exit,
@@ -304,9 +312,14 @@ impl Liveness<'_> {
             })
             .collect::<Live>();
         lent.extend(callable.as_ref().and_then(bir::Place::local_id));
+        let lent_alias_roots = lent
+            .iter()
+            .filter_map(|local| self.alias_root(*local))
+            .collect::<Vec<_>>();
+        lent.extend(lent_alias_roots);
         for (index, operand) in operands.into_iter().enumerate().rev() {
             if iterates {
-                read_operand(operand, live);
+                self.read_operand(operand, live);
             } else {
                 if self.apply
                     && taking_slots.contains(&index)
@@ -325,7 +338,7 @@ impl Liveness<'_> {
             }
         }
         if let Some(place) = &callable {
-            read_place(place, live);
+            self.read_place(place, live);
         }
     }
 
@@ -345,7 +358,46 @@ impl Liveness<'_> {
             read.fact = bir::OwnershipFact::Move;
             read.last_use = true;
         }
-        read_place(&read.place, live);
+        self.read_place(&read.place, live);
+    }
+
+    /// Keep a retained indexed alias's owner live without evaluating its original index again.
+    fn alias_root(&self, local: bir::LocalId) -> Option<bir::LocalId> {
+        self.indexed_alias_sources.get(&local).and_then(bir::Place::local_id)
+    }
+
+    /// Keep an operand's root and the operands of its projection live.
+    fn read_operand(&self, operand: &bir::Operand, live: &mut Live) {
+        if let bir::Operand::Place(read) = operand {
+            self.read_place(&read.place, live);
+        }
+    }
+
+    /// Keep both the reference local and the original owner when reading through a retained alias.
+    fn read_place(&self, place: &bir::Place, live: &mut Live) {
+        if let Some(local) = place.local_id() {
+            live.insert(local);
+            live.extend(self.alias_root(local));
+        }
+        self.read_projection(place, live);
+    }
+
+    /// Keep live the operands a projection evaluates. Fields, members, payloads and dereferences add no operands.
+    fn read_projection(&self, place: &bir::Place, live: &mut Live) {
+        for element in &place.projection {
+            match element {
+                bir::PlaceElem::Index(index) => self.read_operand(index, live),
+                bir::PlaceElem::Slice { start, end, step } => {
+                    for bound in [start, end, step].into_iter().flatten() {
+                        self.read_operand(bound, live);
+                    }
+                }
+                bir::PlaceElem::Field { .. }
+                | bir::PlaceElem::UnionMember { .. }
+                | bir::PlaceElem::OptionPayload { .. }
+                | bir::PlaceElem::Deref => {}
+            }
+        }
     }
 
     /// Whether a copied read of `place` is a whole read of an owner outside every loop.
@@ -411,40 +463,6 @@ fn bind_pattern(pattern: &bir::Pattern, live: &mut Live) {
             }
         }
         bir::Pattern::Wildcard | bir::Pattern::Literal(_) | bir::Pattern::FieldlessEnumVariant(_) => {}
-    }
-}
-
-/// Keep an operand's root and the operands of its projection live.
-fn read_operand(operand: &bir::Operand, live: &mut Live) {
-    if let bir::Operand::Place(read) = operand {
-        read_place(&read.place, live);
-    }
-}
-
-/// Keep a place's root local and the operands of its projection live.
-fn read_place(place: &bir::Place, live: &mut Live) {
-    if let Some(local) = place.local_id() {
-        live.insert(local);
-    }
-    read_projection(place, live);
-}
-
-/// Keep live the operands a projection evaluates: index operands and slice bounds. Fields, members, payloads and
-/// dereferences read nothing.
-fn read_projection(place: &bir::Place, live: &mut Live) {
-    for element in &place.projection {
-        match element {
-            bir::PlaceElem::Index(index) => read_operand(index, live),
-            bir::PlaceElem::Slice { start, end, step } => {
-                for bound in [start, end, step].into_iter().flatten() {
-                    read_operand(bound, live);
-                }
-            }
-            bir::PlaceElem::Field { .. }
-            | bir::PlaceElem::UnionMember { .. }
-            | bir::PlaceElem::OptionPayload { .. }
-            | bir::PlaceElem::Deref => {}
-        }
     }
 }
 

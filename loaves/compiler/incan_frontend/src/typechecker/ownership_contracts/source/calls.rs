@@ -129,7 +129,7 @@ impl Builder<'_> {
         if !matches!(callee.node, Expr::Ident(_)) {
             if self.checked_copy_callable(callee) {
                 if !self.prospective {
-                    self.project_after_executable_stop(Unavailable {
+                    self.require_source_profile(Unavailable {
                         span,
                         reason: "callee evaluation needs checked access facts".into(),
                     })?;
@@ -276,7 +276,7 @@ impl Builder<'_> {
                 && !self.transparent_selected_call_argument(value)
                 && !self.builtin_list_concat_argument(value)
             {
-                self.project_after_executable_stop(Unavailable {
+                self.require_source_profile(Unavailable {
                     span: value.span,
                     reason: "a non-Copy builtin method argument needs checked ownership transfer materialization"
                         .into(),
@@ -610,7 +610,7 @@ impl Builder<'_> {
         let paired = Self::ordered_call_inputs(call, arguments, right_operand, declaration_order)?;
         self.retain_alias_call_overlaps(call, receiver, &paired);
         if call.prospective_only && !self.prospective {
-            self.project_after_executable_stop(Unavailable {
+            self.require_source_profile(Unavailable {
                 span,
                 reason: "call has no selected explicit input access facts".into(),
             })?;
@@ -637,7 +637,7 @@ impl Builder<'_> {
             (true, Some(receiver)) => match self.map_err_receiver_use(receiver, arguments, span) {
                 Ok(plan) => Some(plan),
                 Err(stop) => {
-                    self.project_after_executable_stop(stop)?;
+                    self.require_source_profile(stop)?;
                     return self.builtin_carrier_operation(receiver, arguments, span, incoming);
                 }
             },
@@ -998,7 +998,7 @@ impl Builder<'_> {
             {
                 return Err(stop);
             }
-            self.project_after_executable_stop(stop)?;
+            self.require_source_profile(stop)?;
         }
         let outgoing = self.expression(expression, incoming, true)?;
         Ok((self.call_temporary(expression.span, invocation), outgoing))

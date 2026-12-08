@@ -344,6 +344,17 @@ pub fn lower_list_method(
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
+    if method == ListMethodId::Clone
+        && let [receiver] = arguments
+        && let Some(SourceOperand::Place(read)) = receiver.as_one()
+        && let Some(global) = read.place.global()
+    {
+        let value = read_static(builder, &read.place, global, OwnershipFact::Clone, span)?;
+        let ty = value_type(builder, &value)?;
+        let output = call_destination(builder, destination, ty, span)?;
+        builder.emit(plan_assign(output, RvalueKind::Use(value), span));
+        return Ok(());
+    }
     if matches!(method, ListMethodId::Reserve | ListMethodId::ReserveExact) {
         let exact = method == ListMethodId::ReserveExact;
         return lower_list_reservation(builder, exact, arguments, destination, span);

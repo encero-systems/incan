@@ -1,17 +1,13 @@
-# behavior: a call cannot lend a local field alias and keep the enclosing model in owned storage (#4276)
+# behavior: a call cannot lend a local field alias and keep an owner that cannot supply an independent copy (#4276)
 # expect-diagnostic: INCAN-T0126
 
-model Item:
-    name: str
+from rust::std::sync import Mutex
 
-model Shelf:
-    first: Item
-
-pub def keep(item: Item, shelf: Shelf) -> None:
-    saved = Some(shelf)
-    println(item.name, saved.is_some())
+pub def keep(item: Mutex[int], pair: tuple[Mutex[int], int]) -> None:
+    saved = Some(pair)
+    println(item.is_poisoned(), saved.is_some())
 
 def main() -> None:
-    shelf = Shelf(first=Item(name="root"))
-    let item: Borrowed[Item] = shelf.first
-    keep(shelf=shelf, item=item)
+    pair: tuple[Mutex[int], int] = (Mutex.new(4), 7)
+    let item: Borrowed[Mutex[int]] = pair.0
+    keep(pair=pair, item=item)

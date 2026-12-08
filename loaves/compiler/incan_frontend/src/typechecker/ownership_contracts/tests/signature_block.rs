@@ -75,8 +75,9 @@ fn checked_graph(source: &str, owner: &str) -> Result<flow::Graph, Box<dyn std::
 /// Exact classified places, loan paths and match roles cannot be replaced while retaining an access tag or span.
 #[test]
 fn signature_block_value_use_mutations_reject_access_substitution() -> Result<(), Box<dyn std::error::Error>> {
+    // RFC 129: `header` borrows the element read-only, so the classified accesses are the two reads through it.
     let snapshot = checked_graph(
-        "enum Family:\n    Local\ndef read_family(value: str) -> Result[Family, str]:\n    return Ok(Family.Local)\ndef collect(seed: Owned[int], rows: list[list[str]]) -> Result[Family, str]:\n    header = rows[0]\n    family = read_family(header[3])?\n    return Ok(family)\n",
+        "enum Family:\n    Local\ndef read_family(value: str) -> Result[Family, str]:\n    return Ok(Family.Local)\ndef collect(seed: Owned[int], rows: list[list[str]]) -> Result[Family, str]:\n    header = rows[0]\n    family = read_family(header[3])?\n    fallback = read_family(header[2])?\n    return Ok(family)\n",
         "collect",
     )?;
     let retained = snapshot

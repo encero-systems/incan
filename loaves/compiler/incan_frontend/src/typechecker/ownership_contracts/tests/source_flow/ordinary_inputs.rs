@@ -10,32 +10,31 @@ fn ordinary_input_obligations_require_uncopyable_reuse() -> Result<(), Box<dyn s
     return 1
 
 def read_twice[T](value: T, count: int) -> int:
-    let sample = count
+    let saved = value
     first = read(value)
-    return first + read(value) + sample
+    return first + read(saved) + count
 
 def read_once[T](value: T, count: int) -> int:
     let sample = count
     return read(value) + sample
 
 def read_copied(value: str, count: int) -> int:
-    let sample = count
+    let saved = value
     first = read(value)
-    return first + read(value) + sample
+    return first + read(saved) + count
 
 def read_bounded[T with Clone](value: T, count: int) -> int:
-    let sample = count
+    let saved = value
     first = read(value)
-    return first + read(value) + sample
+    return first + read(saved) + count
 "#,
     )?;
     assert!(checker.errors.is_empty(), "{:#?}", checker.errors);
-    let pending = checker.type_info.pending_place_checks().collect::<Vec<_>>();
-    assert_eq!(pending.len(), 1, "{:#?}", checker.warnings());
-    let inputs = pending[0]
-        .targets()
+    let inputs = checker
+        .type_info
+        .required_place_alias_targets()
         .map(|target| target.declaration_name.as_str())
         .collect::<Vec<_>>();
-    assert_eq!(inputs, ["read"]);
+    assert_eq!(inputs, ["read", "read"]);
     Ok(())
 }

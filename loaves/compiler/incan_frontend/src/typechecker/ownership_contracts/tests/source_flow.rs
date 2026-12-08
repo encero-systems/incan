@@ -822,15 +822,15 @@ const BRANCH_AND_LOOP_CASES: &[(&str, bool)] = &[
         true,
     ),
     (
-        "def branch(value: Owned[str], flag: bool) -> str:\n    if flag:\n        taken = value\n    return value\n",
+        "def branch(value: Owned[str], flag: bool) -> str:\n    if flag:\n        let taken: Owned[str] = value\n    return value\n",
         true,
     ),
     (
-        "def repeat(value: Owned[str]) -> None:\n    loop:\n        taken = value\n        continue\n",
+        "def repeat(value: Owned[str]) -> None:\n    loop:\n        let taken: Owned[str] = value\n        continue\n",
         true,
     ),
     (
-        "def restore(mut value: Owned[str]) -> str:\n    taken = value\n    value = \"new\"\n    return value\n",
+        "def restore(mut value: Owned[str]) -> str:\n    let taken: Owned[str] = value\n    value = \"new\"\n    return value\n",
         false,
     ),
     (
@@ -971,19 +971,19 @@ fn source_flow_refuses_unprojected_dependencies() -> Result<(), Box<dyn std::err
 fn explicit_transfer_uses_copy_evidence() -> Result<(), Box<dyn std::error::Error>> {
     for (source, conflict) in [
         (
-            "def exclusive(value: Owned[&mut int]) -> &mut int:\n    first = value\n    return value\n",
+            "def exclusive(value: Owned[&mut int]) -> &mut int:\n    let first: Owned[&mut int] = value\n    return value\n",
             true,
         ),
         (
-            "def shared(value: Owned[&int]) -> &int:\n    first = value\n    return value\n",
+            "def shared(value: Owned[&int]) -> &int:\n    let first: Owned[&int] = value\n    return value\n",
             false,
         ),
         (
-            "def derived(value: Owned[Point]) -> Point:\n    first = value\n    return value\n@derive(Copy)\nmodel Point:\n    x: int\n",
+            "def derived(value: Owned[Point]) -> Point:\n    let first: Owned[Point] = value\n    return value\n@derive(Copy)\nmodel Point:\n    x: int\n",
             false,
         ),
         (
-            "def optional(value: Owned[Option[int]]) -> Option[int]:\n    first = value\n    return value\n",
+            "def optional(value: Owned[Option[int]]) -> Option[int]:\n    let first: Owned[Option[int]] = value\n    return value\n",
             false,
         ),
     ] {

@@ -72,7 +72,7 @@ impl Builder<'_> {
     /// A legacy executable move can implement a cloneable source store without affecting what the source observes.
     /// Keep its exact event for executable consumers and project a shared read for RFC 129 place analysis.
     pub(super) fn record_store_read(&mut self, value: &Spanned<Expr>, frontier: &[usize]) {
-        if !self.prospective && self.place_binding_candidates.is_empty() {
+        if !self.prospective {
             return;
         }
         let mut source = value;

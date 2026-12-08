@@ -100,7 +100,7 @@ fn explicit_conflicts_report_origin_and_dependent_use() -> Result<(), Box<dyn st
             .any(|error| error.stable_code() == Some("INCAN-T0123"))
     );
 
-    let source = "def transfer(value: Owned[str]) -> str:\n    first = value\n    return value\n";
+    let source = "def transfer(value: Owned[str]) -> str:\n    let first: Owned[str] = value\n    return value\n";
     let checker = checked(source)?;
     let conflict = checker
         .errors
