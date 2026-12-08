@@ -140,6 +140,8 @@ struct Builder<'a> {
     graph: Graph,
     locals: BTreeMap<CanonicalSymbolId, Permission>,
     aliases: BTreeMap<CanonicalSymbolId, Path>,
+    /// Ordinary match bindings whose only loan keeps the selected storage readable during evaluation.
+    pattern_read_dependencies: BTreeSet<CanonicalSymbolId>,
     /// Locals bound to a call that carries a view, not yet consumed. Each aliases the view's place under the call's
     /// result loan, which it holds until a `match` or `?` takes the view out; any other use of it is refused.
     carriers: BTreeMap<CanonicalSymbolId, matches::BoundCarrier>,
@@ -433,6 +435,7 @@ impl<'a> Builder<'a> {
             declared_constrained_inputs: BTreeSet::new(),
             borrowed_inputs: BTreeSet::new(),
             aliases: BTreeMap::new(),
+            pattern_read_dependencies: BTreeSet::new(),
             carriers: BTreeMap::new(),
             taken_carriers: BTreeSet::new(),
             closures: BTreeMap::new(),
