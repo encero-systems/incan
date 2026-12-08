@@ -9,7 +9,7 @@ use super::primitives::{
     string_helper_for_binop,
 };
 use super::{
-    AbiV0RuntimeRequirement, BodyBuilder, CollectionTypeId, CompoundIndexRead, HirSourceSpan, IncanPrimitiveType,
+    AbiV0RuntimeRequirement, BodyBuilder, CollectionTypeId, CompoundPlaceRead, HirSourceSpan, IncanPrimitiveType,
     IncanType, ResolvedOperatorKind, SemanticSourceTargetKind, ast, bir, hir_span, numeric_destinations,
 };
 
@@ -568,7 +568,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 Some(self.lower_operator_dispatch(&method, operand, &[], ty, expr.span, scope, out))
             }
             (ast::Expr::Index(base, index), ResolvedOperatorKind::Index) => {
-                if let Some(CompoundIndexRead::Hook(receiver, index)) = self.take_compound_index_read(expr.span) {
+                if let Some(CompoundPlaceRead::Hook(receiver, index)) = self.take_compound_place_read(expr.span) {
                     let elements = vec![bir::ArgumentElement::One(receiver), bir::ArgumentElement::One(index)];
                     return Some(self.emit_operator_dispatch(&method, elements, ty, expr.span, scope, out));
                 }
