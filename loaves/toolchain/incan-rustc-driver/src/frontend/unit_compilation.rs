@@ -161,15 +161,23 @@ impl CheckedUnit<'_> {
     fn lower(&mut self) -> Result<LoweredUnit, Box<dyn std::error::Error>> {
         let program = &mut self.program;
         let recorded_layouts = match (&self.dependencies.namespace_pages, &self.dependencies.graph_body_output) {
-            (Some(pages), Some(output)) => pages.prepare_layouts(program, &self.project_root, output)?,
+            (Some(pages), Some(output)) => tracing::trace_span!(
+                target: "incan::invocation", "incan_rustc_driver::prepare_namespace_layouts",
+            )
+            .in_scope(|| pages.prepare_layouts(program, &self.project_root, output))?,
             _ => Arc::default(),
         };
+        let release = tracing::trace_span!(
+            target: "incan::invocation", "incan_rustc_driver::release_checked_context",
+        )
+        .entered();
         // Checking is done, and the Rust items it decoded are not lowering inputs. Lowering keeps the index for runtime
         // resolution, so release the items rather than carry them through lowering and rustc.
         program.dependencies.loaves.release_resolved_rust_items();
         // Checking freed its analysis and the session; return those pages before lowering allocates its contexts.
         incan_platform::release_free_heap();
         self.timing.mark("checked_heap_released");
+        drop(release);
         let mut fragments = prepare_native_executable_surface(program)?;
         let linked_static_exports = fragments.as_mut().map_or_else(Arc::default, |surface| {
             Arc::new(std::mem::take(&mut surface.fragments.linked_statics))
@@ -252,6 +260,10 @@ impl CheckedUnit<'_> {
             tests,
         } = lowered;
         let dependencies = self.dependencies;
+        let native_inputs = tracing::trace_span!(
+            target: "incan::invocation", "incan_rustc_driver::prepare_native_inputs",
+        )
+        .entered();
         let library_facades = crate::library_exports::resolve_facades(&plan, self.program.manifest.as_ref())?;
         let native_externs = crate::native_crates::link_externs(
             &plan,
@@ -275,6 +287,11 @@ impl CheckedUnit<'_> {
             closure,
         )?;
         self.timing.mark("native_inputs_prepared");
+        drop(native_inputs);
+        let release = tracing::trace_span!(
+            target: "incan::invocation", "incan_rustc_driver::release_planning_context",
+        )
+        .entered();
         checked_program::return_retained_namespaces(&mut self.program, &dependencies.graph_body_records);
         dependencies.graph_body_records.settle_namespace_retention();
         let body_evaluations = self.program.body_evaluations;
@@ -287,6 +304,7 @@ impl CheckedUnit<'_> {
         // heap.
         incan_platform::release_free_heap();
         self.timing.mark("frontend_heap_released");
+        drop(release);
         // Clove archives a checked binding links are found in the directories Oven compiled them into (RFC 159).
         let mut rustc_args = dependencies.rustc_args;
         rustc_args.extend(
