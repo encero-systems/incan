@@ -673,11 +673,16 @@ impl NamespacePages {
         let Some(held) = resident.as_mut().filter(|held| &held.scope == scope) else {
             return;
         };
-        if held.values.len() >= RETAINED_NAMESPACES || held.wire_bytes + selected.wire_bytes > RETAINED_BODY_BYTES {
+        let previous = held.values.get(&source);
+        let replaced_bytes = previous.map_or(0, |held| held.selected.wire_bytes);
+        let next_bytes = held.wire_bytes - replaced_bytes;
+        if (previous.is_none() && held.values.len() >= RETAINED_NAMESPACES)
+            || selected.wire_bytes > RETAINED_BODY_BYTES.saturating_sub(next_bytes)
+        {
             return;
         }
         let body = body();
-        held.wire_bytes += selected.wire_bytes;
+        held.wire_bytes = next_bytes + selected.wire_bytes;
         match &body {
             ResidentBodyIr::Decoded(_) => tracing::trace!(target: "incan::invocation",
                 module = source.as_str(), wire_bytes = selected.wire_bytes, "kept decoded namespace Body IR"),
@@ -862,10 +867,15 @@ pub(super) fn frame_reference(
     }
 }
 
-/// Drop the namespace bodies this worker keeps, as an idle worker does; the next request reads them again.
-pub(crate) fn release_resident() {
-    if let Ok(mut guard) = RESIDENT.lock() {
-        *guard = None;
+/// Release executable bodies and decoded interfaces on the idle turn. Keep the bounded verified planning frame
+/// ranges for the same project so an edit can reopen its companions without reading their unchanged payloads.
+pub(crate) fn release_idle_scratch() {
+    if let Ok(mut guard) = RESIDENT.lock()
+        && let Some(held) = guard.as_mut()
+    {
+        held.values = HashMap::new();
+        held.wire_bytes = 0;
+        held.installed_interfaces = Arc::default();
     }
 }
 
