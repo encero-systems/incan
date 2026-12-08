@@ -1,15 +1,12 @@
 """
-Submit unit compilations, checks and formatting runs to one serial compiler worker per home, compiler generation and
-inherited environment.
+Submit each compilation to an idle driver in the home's pool for its immutable compiler launch identity.
 """
 
-from rust::std::env import vars_os
-from rust::std::ffi import OsString
 from rust::std::io import Error as IoError, Write, stderr, stdout
 from rust::std::os::unix::process import CommandExt
 from rust::std::process import Child, Command, Stdio, id
 from rust::std::string import String as RustString
-from rust::std::thread import available_parallelism, sleep
+from rust::std::thread import sleep
 from std.environ import get_or
 from rust::std::time import Duration
 from std.fs import Path
@@ -17,7 +14,8 @@ from std.fs.locking import FileLock
 from std.json import JsonValue
 from pub::incan_platform.children import retain_child
 from pub::incan_platform.ipc import Connection, Listener, listen
-from files import discard_file, json_text, open_stream
+from pub::incan_platform.probes import DeploymentMemory, deployment_memory, usable_physical_memory
+from files import discard_file, json_text, open_stream, write
 from git_store import GitStore
 from home import owners_dir
 from pub::incan_worker_host.protocol import SCHEMA, compile_frame, read_completion, read_ready
@@ -30,22 +28,28 @@ from pub::incan_worker_host.record_protocol import (
     record_frame,
 )
 from observation import trace, trace_boundary
-from core_process import executable, resident_directory, status_code
+from core_process import issuing_oven, resident_directory, set_environment, status_code
 from resident_endpoints import Endpoint, bindable, prepare_directory, record_socket, socket_prefix, worker_record
 from decimal_text import digits_only
 from toolchain import Toolchain
 from request_directory import working_directory
+from request_environment import environment_value, temporary_root
 from unit_freshness import compiler_fingerprint, fingerprint
 from driver_command import driver_command
 from compiler_plan_values import canonical_digest
+from compiler_environment_inputs import COMPILER_REQUEST_INPUTS
+from c_interop_target import selected_abi_clang
+from engine_wire import joined
+from compiler_launch import compiler_launch_environment
 from pub::incan_platform.trace import Operation
 from jec import begin, record, invocation_key
+from trace_adapter import worker_retired, worker_waited
 
 const READINESS_POLLS: int = 7500
-# The resident memory one worker may reach while it compiles, which bounds how many physical memory holds.
-const WORKER_CEILING_BYTES: int = 4294967296
-# The pool size when physical memory cannot be read.
-const UNBOUNDED_WORKERS: int = 1024
+# The engine's working budget takes three of the four shares of effective memory.
+const MEMORY_SHARES: int = 4
+const RETENTION_LIMIT: str = "INCAN_WORKER_RETENTION_BYTES"
+const ACTIVATION_SCHEMA: str = "incan.compiler-activation/1"
 # Where the unit and the output sit in a driver invocation `--unit UNIT CRATE OUTPUT SYSROOT [OPTION...]`, as
 # `unit_compiler` issues it, and where its options start after those fixed operands.
 const UNIT_ARGUMENT: int = 1
@@ -136,13 +140,15 @@ pub def activate_record(toolchain: Toolchain, request: RecordMessage, snapshot_a
     protocol fault. Immutable roots in the message name the engine-owned staged values; no compiler heap crosses it.
     """
     connecting = begin()
-    found_connection = connection_for(toolchain, Some(snapshot_authority))
+    found_connection = connection_for(toolchain)
     record(Operation.WorkerConnect, toolchain.driver, connecting)
-    connected_socket, generation, _slot = found_connection?
+    connected_socket, generation, _slot, retirements = found_connection?
     mut connected = connected_socket.clone()
     clock = begin()
-    connected.send(record_frame(request, generation)?)?
-    payload = connected.receive()?
+    connected.send(activation_frame(record_frame(request, generation)?, "", "", snapshot_authority.0, {})?)?
+    received = connected.receive()
+    observe_retirements(retirements)?
+    payload = received?
     reply = decode_record_message(payload, generation)?
     accepted = accept_record_reply(request, reply)?
     record(Operation.DriverRequest, RECORD_SCHEMA, clock)
@@ -277,7 +283,7 @@ def compile_at(toolchain: Toolchain, arguments: list[str]) -> Result[Option[i32]
             return Ok(None)
         Ok(found) =>
             # The slot stays held until this request completes, so no other caller queues behind it.
-            connected_socket, generation, slot = found
+            connected_socket, generation, slot, retirements = found
             mut connected = connected_socket.clone()
             # 2. Once submission begins, failure cannot silently run the same compilation twice.
             clock = begin()
@@ -290,10 +296,13 @@ def compile_at(toolchain: Toolchain, arguments: list[str]) -> Result[Option[i32]
                 f"{toolchain.console}.err",
                 toolchain.retire_worker,
             )
-            connected.send(frame?)?
+            context = compiler_request_inputs(toolchain)?
+            connected.send(activation_frame(frame?, issuing_oven()?, temporary_root()?, "", context)?)?
             observe_plan_module_dispatch(arguments, "worker", generation)
             # 3. A completed request grants only its actual exit code, never a retained checking result.
-            reply = read_completion(connected.receive()?, generation)?
+            received = connected.receive()
+            observe_retirements(retirements)?
+            reply = read_completion(received?, generation)?
             record(Operation.DriverRequest, invocation_key(arguments), clock)
             # 4. Retirement is an ordinary completion: the worker withdrew its endpoint before it replied.
             if reply.retired:
@@ -368,205 +377,214 @@ def rustc_from_handoff(toolchain: Toolchain, path: str) -> Result[i32, str]:
         None => return Ok(1)
 
 
-def connection_for(toolchain: Toolchain, snapshot_authority: Option[Path] = None) -> Result[tuple[Connection, str, FileLock], str]:
+def connection_for(toolchain: Toolchain) -> Result[tuple[Connection, str, FileLock, Path], str]:
     """
-    Take an idle slot of the worker pool and connect to its worker before any source request is submitted.
-
-    1. Take the first slot nobody holds; a slot is held for exactly one request.
-    2. With every slot of the pool held, wait for this caller's own slot.
-    3. Connect to the slot's worker, starting it when there is none.
+    1. Derive the home pool and immutable launch selection without consulting the request's console.
+    2. Prefer a listening idle worker in any existing slot, independent of this command's jobs limit.
+    3. Open an unclaimed slot when they are all busy. The home memory budget handles admission.
     """
-    mut generation = generation_of(toolchain)?
-    if let Some(authority) = snapshot_authority:
-        generation = fingerprint([generation, "compiler-snapshot-authority", authority.0])?
-    directory = Path(toolchain.console).parent()
-    prepare_directory(directory.0)?
-    # 1. and 2. A slot nobody holds, or this caller's own slot once the pool is full.
-    slot, held = take_slot(directory, generation)?
-    endpoint = slot_endpoint(directory, generation, slot)?
+    # 1. Keep all sockets under the same prefix so shutdown finds the whole home's pool.
+    environment = compiler_launch_environment(toolchain)?
+    generation = launch_generation(toolchain, compiler_fingerprint(toolchain)?, environment)?
+    directory = resident_directory()?
+    pool = CompilerPool(directory=directory, generation=generation, prefix=socket_prefix(directory.0)?)
+    prepare_directory(pool.slots().0)?
+    # 2. and 3. A slot is held for exactly one request. A hole cannot hide a listener in a higher slot.
+    found = pool.select()?
+    endpoint, held, idle = found
     trace_boundary("worker_selected")
-    # 3. The slot's lock also arbitrates startup: only its holder can start the slot's worker.
-    connected = slot_connection(toolchain, endpoint, snapshot_authority)?
+    connected = match idle:
+        Some(connection) => connection
+        None => start_connection(toolchain, endpoint, environment)?
     trace_boundary("worker_connected")
-    return Ok((connected, generation, held))
+    return Ok((connected, generation, held, retirement_receipts(endpoint)))
 
 
-def take_slot(directory: Path, generation: str) -> Result[tuple[int, FileLock], str]:
-    """
-    Hold the first slot nobody holds, trying from the first so the pool grows only while every lower slot is busy;
-    with the whole pool busy, wait for this caller's own slot, which spreads waiting callers over the pool.
-    """
-    match try_slot(directory, generation, 0)?:
-        Some(lock) => return Ok((0, lock))
-        None => pass
-    size = pool_size()
-    for slot in range(1, size):
-        match try_slot(directory, generation, slot)?:
-            Some(lock) => return Ok((slot, lock))
-            None => pass
-    own = int(id()) % size
-    lock = Path(slot_endpoint(directory, generation, own)?.lock)
-        .lock_exclusive()
-        .map_err((error) => f"cannot {error.message()}")?
-    return Ok((own, lock))
+model CompilerPool:
+    """The stable names of one home's slots. Slot numbers grow only when every known slot is held."""
+
+    directory: Path
+    generation: str
+    prefix: str
+
+    def slots(self) -> Path:
+        """Where the contiguous, never-unlinked slot lock files of this generation live."""
+        return self.directory.joinpath(f"c-{self.generation}")
+
+    def select(self) -> Result[tuple[Endpoint, FileLock, Option[Connection]], str]:
+        """Claim the first available slot and reuse any established listener before filling a hole."""
+        mut slot = 0
+        while true:
+            endpoint = self.endpoint(slot)?
+            if let Some(held) = Path(endpoint.lock).try_lock_exclusive().map_err((error) => error.message())?:
+                if let Some(connected) = attach_worker(endpoint)?:
+                    return Ok((endpoint, held, Some(connected)))
+                if let Some(reused) = self.idle_after(slot + 1)?:
+                    selected, own, connection = reused
+                    return Ok((selected, own, Some(connection)))
+                return Ok((endpoint, held, None))
+            slot += 1
+
+    def idle_after(self, first: int) -> Result[Option[tuple[Endpoint, FileLock, Connection]], str]:
+        """Check every higher slot until the first absent lock, which ends the contiguous allocation."""
+        mut slot = first
+        while true:
+            endpoint = self.endpoint(slot)?
+            if not Path(endpoint.lock).is_file():
+                return Ok(None)
+            if let Some(held) = Path(endpoint.lock).try_lock_exclusive().map_err((error) => error.message())?:
+                if let Some(connected) = attach_worker(endpoint)?:
+                    return Ok(Some((endpoint, held, connected)))
+            slot += 1
+
+    def endpoint(self, slot: int) -> Result[Endpoint, str]:
+        """Name this slot's socket, lock, and the readiness endpoint unique to its starting caller."""
+        worker = fingerprint([self.generation, str(slot)])?[0:16]
+        readiness = fingerprint([self.generation, str(slot), str(id())])?[0:16]
+        socket = f"{self.prefix}c-{worker}.sock"
+        ready = f"{self.prefix}r-{readiness}.ready"
+        bindable(socket)?
+        bindable(ready)?
+        return Ok(Endpoint(
+            generation=self.generation, directory=self.directory.0, socket=socket,
+            lock=self.slots().joinpath(f"{slot}.lock").0, ready=ready, mailbox="",
+        ))
 
 
-def try_slot(directory: Path, generation: str, slot: int) -> Result[Option[FileLock], str]:
-    """The lock of one slot when nobody holds it."""
-    path = Path(slot_endpoint(directory, generation, slot)?.lock)
-    return path.try_lock_exclusive().map_err((error) => f"cannot {error.message()}")
+def attach_worker(endpoint: Endpoint) -> Result[Option[Connection], str]:
+    """Measure the socket dial separately from slot discovery and budget admission."""
+    clock = begin()
+    connected = endpoint.attach()
+    record(Operation.WorkerSocketIo, "dial", clock)
+    return connected
 
 
-def slot_connection(toolchain: Toolchain, endpoint: Endpoint, snapshot_authority: Option[Path]) -> Result[Connection, str]:
-    """Connect to the held slot's worker, or start it and connect after its readiness acknowledgment."""
-    match endpoint.attach()?:
-        Some(found) => return Ok(found)
-        None => pass
-    launch(toolchain, endpoint, snapshot_authority)?
-    match endpoint.attach()?:
+def start_connection(
+    toolchain: Toolchain, endpoint: Endpoint, environment: dict[str, str],
+) -> Result[Connection, str]:
+    """Start the worker of the held slot and connect only once it acknowledges readiness."""
+    launch(toolchain, endpoint, environment)?
+    match attach_worker(endpoint)?:
         Some(found) => return Ok(found)
         None => return Err("the compiler worker disappeared after readiness")
 
 
-def generation_of(toolchain: Toolchain) -> Result[str, str]:
-    """The worker generation the caller pinned, or the one this invocation's compiler and environment select."""
-    if toolchain.worker_generation != "":
-        return Ok(toolchain.worker_generation)
-    return generation_for(toolchain, compiler_fingerprint(toolchain)?)
+def retirement_receipts(endpoint: Endpoint) -> Path:
+    """The slot carries retirement reasons separately from the closed compiler reply protocols."""
+    return Path(f"{endpoint.lock}.retirements")
 
 
-pub def slot_endpoint(directory: Path, generation: str, slot: int) -> Result[Endpoint, str]:
+def observe_retirements(path: Path) -> Result[None, str]:
+    """Transfer the worker's reasons to the engine report while the caller still owns the slot."""
+    contents = collected(path)?
+    if len(contents) != 0:
+        reasons = str(RustString.from_utf8_lossy(contents).into_owned())
+        for reason in reasons.split("\n"):
+            if reason.startswith("compiler worker waited:"):
+                worker_waited(reason)
+            elif reason != "":
+                worker_retired(reason)
+    return Ok(None)
+
+
+def retention_budget() -> Result[int, str]:
     """
-    The private endpoint of one slot of the pool bound to the complete compiler fingerprint and inherited
-    nonincidental environment. Its lock stays beside the console sinks; its sockets go to the user's endpoint
-    directory, so their path does not grow with the home's depth.
+    Leave the working budget to running requests. Idle drivers share the remaining quarter of effective memory.
+    A home used alongside other work can set a lower cap in bytes.
     """
-    prefix = socket_prefix(directory.0)?
-    worker = fingerprint([generation, str(slot)])?[0:16]
-    readiness = fingerprint([generation, str(slot), str(id())])?[0:16]
-    socket = f"{prefix}c-{worker}.sock"
-    ready = f"{prefix}r-{readiness}.ready"
-    bindable(socket)?
-    bindable(ready)?
-    return Ok(
-        Endpoint(
-            generation=generation,
-            directory=directory.0,
-            socket=socket,
-            lock=directory.joinpath(f"c-{generation}-{slot}.lock").0,
-            ready=ready,
-            mailbox="",
-        ),
-    )
-
-
-pub def pool_size() -> int:
-    """
-    How many workers one compiler generation may run at once: `INCAN_JOBS` when the run sets its concurrency, else the
-    CPU count; never more than physical memory holds at the workers' footprint ceiling, and never fewer than one.
-    """
-    mut size = 1
-    match available_parallelism():
-        Ok(count) => size = int(count.get())
-        # A host that does not report its CPUs runs one worker unless `INCAN_JOBS` says otherwise.
-        Err(_) => pass
-    configured = get_or("INCAN_JOBS", "")
-    if configured != "" and digits_only(configured):
-        size = int(configured)
-    memory = memory_workers()
-    if memory < size:
-        size = memory
-    if size < 1:
-        return 1
-    return size
-
-
-def memory_workers() -> int:
-    """How many workers at their footprint ceiling physical memory holds; unknown memory does not limit the pool."""
-    match Command.new("/usr/sbin/sysctl").arg("-n").arg("hw.memsize").stderr(Stdio.null()).output():
-        Err(_) => return UNBOUNDED_WORKERS
-        Ok(found) =>
-            if not found.status.success():
-                return UNBOUNDED_WORKERS
-            match RustString.from_utf8(found.stdout):
-                Err(_) => return UNBOUNDED_WORKERS
-                Ok(decoded) =>
-                    text = str(decoded).strip()
-                    if not digits_only(text):
-                        return UNBOUNDED_WORKERS
-                    return int(text) // WORKER_CEILING_BYTES
+    physical = usable_physical_memory()
+    mut effective = 0
+    match deployment_memory():
+        DeploymentMemory.Limited(limit) => effective = limit
+        _ => pass
+    match physical:
+        Ok(bytes) =>
+            if effective == 0 or bytes < effective:
+                effective = bytes
+        Err(reason) =>
+            if effective == 0:
+                return Err(reason)
+    budget = effective // MEMORY_SHARES
+    lowered = get_or(RETENTION_LIMIT, "")
+    if lowered == "":
+        return Ok(budget)
+    if len(lowered) > 18 or not digits_only(lowered):
+        return Err(f"{RETENTION_LIMIT} must be a nonnegative byte count")
+    return Ok(min([budget, int(lowered)]))
 
 
 pub def generation_for(toolchain: Toolchain, compiler: str) -> Result[str, str]:
-    """
-    Bind a worker to the complete observed compiler identity, the compiler-record set its launch selects and this
-    process's inherited configuration.
+    """The compiler's installed bytes, executable and immutable launch settings identify its home pool."""
+    return launch_generation(toolchain, compiler, compiler_launch_environment(toolchain)?)
 
-    The record set is no unit input, but a worker keeps reading the set it was launched with, so another set needs
-    another worker. Every caller derives it for the request; source, checking and compilation are never
-    retained.
-    """
-    mut selected = [SCHEMA, RECORD_SCHEMA, compiler, "reopened-peer-reader/1", executable()?]
-    if let Some(pin) = toolchain.compiler_records:
-        selected.append(f"compiler-records {pin.digest}")
-        if pin.directory != "":
-            selected.append(f"compiler-directory {pin.directory}")
-    identity = fingerprint(selected + environment()?)?[0:16]
+
+def launch_generation(toolchain: Toolchain, compiler: str, environment: dict[str, str]) -> Result[str, str]:
+    """Bind the exact driver path and both wire schemas to the environment selected for process startup."""
+    selected = [ACTIVATION_SCHEMA, SCHEMA, RECORD_SCHEMA, compiler, toolchain.driver]
+    settings = [f"{name}={environment[name]}" for name in sorted([key for key in environment.keys()])]
+    identity = fingerprint(selected + settings)?[0:16]
     if toolchain.worker_protocol_crumb:
         return Ok(PREFIX + identity)
     return Ok(identity)
 
 
-def environment() -> Result[list[str], str]:
-    """Hash inherited configuration without recording its values; non-Unicode inputs keep the cold path."""
-    mut entries: list[str] = []
-    for key, value in vars_os():
-        name = unicode_environment(key)?
-        if incidental_environment(name):
-            continue
-        text = unicode_environment(value)?
-        entries.append(f"{name}={text}")
-    return Ok(sorted(entries))
+def activation_frame(
+    payload: bytes, oven: str, temporary: str, authority: str, environment: dict[str, JsonValue],
+) -> Result[bytes, str]:
+    """Prepend the request's named context to the compiler or record protocol message."""
+    header = json_text(JsonValue.array([
+        JsonValue.string(ACTIVATION_SCHEMA), JsonValue.string(oven), JsonValue.string(temporary),
+        JsonValue.string(authority), JsonValue.object(environment),
+    ]))?
+    return Ok(joined([(header + "\n").encode(), payload]))
 
 
-def incidental_environment(name: str) -> bool:
+def compiler_request_inputs(toolchain: Toolchain) -> Result[dict[str, JsonValue], str]:
+    """Select only the named controls the resident Incan compiler reads during one activation."""
+    mut selected: dict[str, JsonValue] = {}
+    for name in COMPILER_REQUEST_INPUTS:
+        if let Some(value) = environment_value(name)?:
+            selected[name] = JsonValue.string(value)
+    clang = selected_abi_clang(toolchain.c_compiler, environment_value("INCAN_C_ABI_CLANG")?.unwrap_or(""))
+    if clang != "":
+        selected["INCAN_C_ABI_CLANG"] = JsonValue.string(clang)
+    return Ok(selected)
+
+
+def launch(toolchain: Toolchain, endpoint: Endpoint, environment: dict[str, str]) -> Result[None, str]:
     """
-    Exclude console routing, the removed bootstrap switch and the shell's own bookkeeping from compiler configuration
-    identity. A shell rewrites `_`, `PWD`, `OLDPWD` and `SHLVL` for every command and directory; each request carries
-    its actual working directory, so commands from any directory share one worker.
-    """
-    if name == "OVEN_TRACE" or name == "RUSTC_BOOTSTRAP":
-        return true
-    return name == "_" or name == "PWD" or name == "OLDPWD" or name == "SHLVL"
-
-
-def unicode_environment(value: OsString) -> Result[str, str]:
-    """Require exact Unicode for an environment observation, so lossy replacement cannot alias two configurations."""
-    return value.into_string().map_err((_) => "a compiler environment entry is not Unicode")
-
-
-def launch(toolchain: Toolchain, endpoint: Endpoint, snapshot_authority: Option[Path]) -> Result[None, str]:
-    """
-    Start the exact driver detached from the owner, with protocol and console on separate streams. The worker decides
-    its own retirement, after its idle period among others.
+    Start the exact driver detached from the owner with only its immutable launch environment.
     """
     mut listener = listen(f"{endpoint.ready}", false)?
-    mut command = driver_command(toolchain)?
+    mut command = Command.new(toolchain.driver)
+    set_environment(command, environment)
     command.arg("--resident").arg(f"{endpoint.socket}").arg(f"{endpoint.generation}")
     command.arg(f"{endpoint.ready}").arg(f"{endpoint.directory}")
-    if let Some(authority) = snapshot_authority:
-        command.arg(authority.0)
     command.stdin(Stdio.null()).stdout(Stdio.null()).stderr(Stdio.null())
     command.process_group(0)
     # A worker returns to its own directory after each request, so it must start where nothing deletes it.
-    command.current_dir(resident_directory()?.0)
+    directory = resident_directory()?
+    prepare_directory(directory.0)?
+    command.current_dir(directory.0)
+    settings = Path(f"{endpoint.ready}.retention")
+    write(settings, json_text(JsonValue.array([
+        JsonValue.string(directory.joinpath("worker-retention").0),
+        JsonValue.int(retention_budget()?),
+        JsonValue.string(endpoint.lock),
+        JsonValue.string(retirement_receipts(endpoint).0),
+    ]))?)?
     clock = begin()
-    mut child = command.spawn().map_err((error) => f"cannot start compiler worker: {error}")?
+    started_child = command.spawn().map_err((error) => f"cannot start compiler worker: {error}")
+    if started_child.is_err():
+        discard_file(settings)
+    mut child = started_child?
     record(Operation.DriverSpawn, toolchain.driver, clock)
     waiting = begin()
     started = await_ready(listener, child, endpoint)
+    discard_file(settings)
+    discard_file(readiness_wait(endpoint))
     if started.is_ok():
-        # This environment chose where the worker listens; the record lets a stop from any environment find it.
+        # Record the stable socket for the home owner's stop.
         _ = record_socket(worker_record(endpoint)?, endpoint.socket)
     # The worker outlives this request and retires on its own; its handle is kept so it is reaped once it exits (D.9).
     retain_child(child)?
@@ -577,7 +595,8 @@ def launch(toolchain: Toolchain, endpoint: Endpoint, snapshot_authority: Option[
 
 def await_ready(mut listener: Listener, mut child: BorrowedMut[Child], endpoint: Endpoint) -> Result[None, str]:
     """Require the child's protocol, generation and PID; a silent or failed child never receives a request."""
-    for poll in range(READINESS_POLLS):
+    mut polls = 0
+    while polls < READINESS_POLLS or readiness_wait(endpoint).is_file():
         match listener.poll()?:
             Some(waiting) =>
                 mut connected = waiting.clone()
@@ -589,5 +608,11 @@ def await_ready(mut listener: Listener, mut child: BorrowedMut[Child], endpoint:
         if child.try_wait().map_err((error) => f"compiler worker readiness: {error}")? is not None:
             return Err("the compiler worker exited before readiness")
         sleep(Duration.from_millis(2))
+        polls += 1
     _ = child.kill()
     return Err("the compiler worker did not acknowledge readiness")
+
+
+def readiness_wait(endpoint: Endpoint) -> Path:
+    """A budget-blocked child stays eligible past the startup watchdog until it can announce readiness."""
+    return Path(endpoint.ready[:-len(".ready")] + ".waiting")

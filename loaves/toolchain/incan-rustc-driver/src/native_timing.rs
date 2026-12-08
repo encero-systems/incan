@@ -357,7 +357,11 @@ fn record_codegen(codegen_link: Option<Duration>, link_seconds: Option<f64>, llv
 
 /// Redirect stderr into a new anonymous file, keeping the original descriptor.
 fn hold() -> std::io::Result<Held> {
-    let path = std::env::temp_dir().join(format!("incan-timing-{}-{:?}", std::process::id(), Instant::now()));
+    let path = incan_driver::invocation_inputs::temporary_root().join(format!(
+        "incan-timing-{}-{:?}",
+        std::process::id(),
+        Instant::now()
+    ));
     let file = OpenOptions::new()
         .create_new(true)
         .read(true)

@@ -93,7 +93,7 @@ pub(crate) fn retain_checked_sources(checked: &[(PathBuf, String)]) -> Result<()
             .map(|byte| format!("{byte:02x}"))
             .collect();
         let stem = file.file_stem().and_then(|stem| stem.to_str()).unwrap_or("test");
-        let copy = std::env::temp_dir().join(format!("{stem}-{digest}.incn"));
+        let copy = incan_driver::invocation_inputs::temporary_root().join(format!("{stem}-{digest}.incn"));
         if std::fs::read_to_string(&copy).ok().as_deref() != Some(text.as_str()) {
             std::fs::write(&copy, text)
                 .map_err(|error| format!("cannot write checked test source {}: {error}", copy.display()))?;

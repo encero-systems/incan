@@ -19,7 +19,7 @@ struct MonoRecord {
 /// Write the requested plan census after rustc analysis, forcing the same cached monomorphization query codegen uses.
 /// `INCAN_NATIVE_PLAN_REPORT` names the output; ordinary compilations do not run the query early or write a report.
 pub(crate) fn write(plan: &Plan, tcx: TyCtxt<'_>) -> Result<(), String> {
-    let Some(path) = std::env::var_os("INCAN_NATIVE_PLAN_REPORT") else {
+    let Some(path) = incan_driver::invocation_inputs::setting("INCAN_NATIVE_PLAN_REPORT") else {
         return Ok(());
     };
     let mut report = String::from("incan-native-plan-report\t2\n");

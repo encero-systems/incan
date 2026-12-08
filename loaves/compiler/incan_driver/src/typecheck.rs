@@ -853,8 +853,8 @@ fn restore_dependency_interfaces(
         return restore(selected, &parent, loaves);
     }
     let available = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-    let jobs = std::env::var("INCAN_JOBS")
-        .ok()
+    let jobs = crate::invocation_inputs::setting("INCAN_JOBS")
+        .and_then(|value| value.into_string().ok())
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(MAX_WORKERS);
     let workers = available.min(jobs).clamp(1, MAX_WORKERS);

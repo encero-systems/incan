@@ -11,6 +11,7 @@ pub mod check;
 pub mod diagnostics;
 pub mod error;
 pub mod inspect;
+pub mod invocation_inputs;
 pub mod invocation_trace;
 pub mod loaf_publication;
 pub mod modules;

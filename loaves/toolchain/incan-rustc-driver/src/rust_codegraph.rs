@@ -30,12 +30,14 @@ fn run(arguments: &[String], codegen: bool) -> Result<(), Box<dyn std::error::Er
     let [output, root, rustc_arguments @ ..] = arguments else {
         return Err("usage: --rust-codegraph OUTPUT ROOT RUSTC_ARGS...".into());
     };
+    let (environment, rustc_arguments) = session_environment(rustc_arguments)?;
     let mut args = vec!["incan-rustc-driver".to_owned()];
     args.extend_from_slice(rustc_arguments);
     let mut callbacks = Observer {
         root: root.clone(),
         records: Vec::new(),
         codegen,
+        environment,
     };
     let capture = crate::native_timing::Capture::begin();
     let analyzed = rustc_driver::catch_fatal_errors(|| rustc_driver::run_compiler(&args, &mut callbacks));
@@ -52,6 +54,25 @@ fn run(arguments: &[String], codegen: bool) -> Result<(), Box<dyn std::error::Er
         &incan_codegraph::artifact::encode_graph(&callbacks.records, std::path::Path::new(root))?,
     )?;
     Ok(())
+}
+
+/// Consume the names from the dependency scan. The disposable child carries the exact request environment, so
+/// an absent input remains absent on rustc's fallback process lookup as well as in its session map.
+fn session_environment(mut arguments: &[String]) -> Result<(Vec<(String, String)>, &[String]), String> {
+    let mut selected = Vec::new();
+    while let Some(flag) = arguments
+        .first()
+        .filter(|flag| *flag == "--incan-rust-session-environment")
+    {
+        let Some(name) = arguments.get(1) else {
+            return Err(format!("{flag} requires an observed environment name"));
+        };
+        if let Ok(value) = std::env::var(name) {
+            selected.push((name.clone(), value));
+        }
+        arguments = &arguments[2..];
+    }
+    Ok((selected, arguments))
 }
 
 /// Give rustc's code-generation members and their link metadata matching stable names before baking.
@@ -344,11 +365,15 @@ struct Observer {
     records: Vec<CodegraphRecord>,
     /// Compilation continues only for an ordinary unit build; inspection remains analysis-only.
     codegen: bool,
+    environment: Vec<(String, String)>,
 }
 
 impl rustc_driver::Callbacks for Observer {
     /// Give hand-written Rust invocations the same opt-in phase diagnostics as Incan's native boundary.
     fn config(&mut self, config: &mut interface::Config) {
+        for (name, value) in self.environment.drain(..) {
+            config.opts.logical_env.entry(name).or_insert(value);
+        }
         crate::native_timing::Timing::requested().configure(config);
         crate::cross_target::configure(config);
         if self.codegen {

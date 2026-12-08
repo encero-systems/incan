@@ -3,6 +3,7 @@
 from rust::std::process import Command
 from std.environ import get_or
 from std.fs import Path
+from std.fs.locking import FileLock
 from std.testing import fixture as test_fixture
 from pub::incan_platform.error_text import io_result
 from pub::incan_platform.ipc import dial_live
@@ -38,6 +39,32 @@ pub def test_a_resident_uses_the_next_requests_scratch_after_its_starter_is_remo
     return Ok(None)
 
 
+pub def test_compiler_pool_reuses_idle_drivers_and_skips_slots_held_by_other_callers() -> Result[None, str]:
+    """Change caller-owned settings, then hold the first slot as an outstanding request would."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    home = linked_home(root.joinpath("home"))?
+    bakery = root.joinpath("bakery")
+    binary = oven_binary()
+    make_directory(bakery)?
+    owners = home.joinpath("owners")
+    for label in ["first", "second", "concurrent"]:
+        folder = root.joinpath(label)
+        make_directory(folder)?
+        write(folder.joinpath("source.incn"), f'def main() -> None:\n    println("{label}")\n')?
+    _ = format_from(binary, home, bakery, root.joinpath("first"), "4")?
+    first = residents(owners, "endpoint-c-")?
+    assert len(first) == 1, "expected one idle compiler driver after the first command"
+    _ = format_from(binary, home, bakery, root.joinpath("second"), "1")?
+    assert residents(owners, "endpoint-c-")? == first, "request context split the compiler generation"
+
+    _ = format_while_held(binary, home, bakery, root.joinpath("concurrent"), first_slot(owners)?)?
+    after = residents(owners, "endpoint-c-")?
+    owner_stop(binary, home, bakery)?
+    assert len(after) == 2 and first[0] in after, "the caller with one job did not open a second slot"
+    return Ok(None)
+
+
 def provider_project(root: Path) -> Result[Path, str]:
     """Create a fresh path dependency whose native provider needs request scratch."""
     provider = root.joinpath("catalog")
@@ -53,6 +80,25 @@ def provider_project(root: Path) -> Result[Path, str]:
     entry = root.joinpath("src/main.incn")
     write(entry, "from pub::catalog import amount\n\ndef main() -> None:\n    println(amount())\n")?
     return Ok(entry)
+
+
+def first_slot(owners: Path) -> Result[Path, str]:
+    """Find the only pool opened by the first compiler command."""
+    for entry in io_result(owners.iterdir())?:
+        if entry.name().startswith("c-") and entry.is_dir():
+            return Ok(entry.joinpath("0.lock"))
+    return Err("the compiler pool did not create its first slot")
+
+
+def format_while_held(binary: str, home: Path, bakery: Path, folder: Path, slot: Path) -> Result[str, str]:
+    """Leave the first slot pending while the one-job invocation takes another."""
+    held: FileLock = io_result(slot.lock_exclusive())?
+    return format_from(binary, home, bakery, folder, "1")
+
+
+def format_from(binary: str, home: Path, bakery: Path, folder: Path, jobs: str) -> Result[str, str]:
+    """Format distinct source from a distinct working, runtime, and scratch directory."""
+    return invoked(binary, home, bakery, "fmt", folder.joinpath("source.incn"), folder.0, jobs)
 
 
 def invoked(

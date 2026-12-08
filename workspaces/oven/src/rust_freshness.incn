@@ -302,6 +302,15 @@ pub def dependency_arguments(arguments: list[str], dependencies: Path) -> list[s
     return without_emission(arguments) + ["--emit", f"dep-info={dependencies.0}"]
 
 
+pub def session_environment_arguments(dependencies: Path) -> Result[list[str], str]:
+    """Select only the environment names reported by rustc's dependency scan for this compilation session."""
+    _, names = dependency_inputs(read(dependencies)?)?
+    mut arguments: list[str] = []
+    for name in sorted(names):
+        arguments.extend(["--incan-rust-session-environment", name])
+    return Ok(arguments)
+
+
 pub def graph_arguments(arguments: list[str]) -> list[str]:
     """Analyze the native inputs without writing a library or replacing its retained dependency evidence."""
     return without_emission(arguments) + ["--emit", "metadata"]
