@@ -1,0 +1,18 @@
+# behavior: Explicit Rust trait method calls are refused when a closed implementation bound fails, including nested obligations (#4159).
+# expect-diagnostic: INCAN-T0001
+
+from rust::std::boxed import Box
+from rust::std::sync import Mutex
+
+def copy_locked(value: Borrowed[Box[Mutex[int]]]) -> Box[Mutex[int]]:
+    """Require the outer Box implementation of Clone."""
+    return value.clone()
+
+def copy_nested(value: Borrowed[Box[Box[Mutex[int]]]]) -> Box[Box[Mutex[int]]]:
+    """Require Clone through two applications of the Box implementation."""
+    return value.clone()
+
+def main() -> None:
+    boxed: Box[Mutex[int]] = Box.new(Mutex.new(4))
+    copy_locked(boxed)
+    copy_nested(Box.new(boxed))
