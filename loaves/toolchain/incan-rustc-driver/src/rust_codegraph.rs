@@ -5,6 +5,8 @@ use incan_codegraph::{
     CODEGRAPH_SCHEMA_VERSION, CodegraphHeaderRecord, CodegraphLanguage, CodegraphMode, CodegraphPackage,
     CodegraphRecord,
 };
+use incan_frontend::rust_abi_cache::{encode_native_facts, rust_signature_row};
+use internal_models_native::library_declaration_rows::library_declaration_semantic_digest;
 use rustc_interface::interface;
 use rustc_middle::ty::TyCtxt;
 use rustc_middle::ty::print::{with_no_trimmed_paths, with_no_visible_paths, with_resolve_crate_name};
@@ -34,23 +36,19 @@ fn run(arguments: &[String], codegen: bool) -> Result<(), Box<dyn std::error::Er
     args.extend_from_slice(rustc_arguments);
     let mut callbacks = Observer {
         root: root.clone(),
-        records: Vec::new(),
+        observation: None,
         codegen,
     };
     let capture = crate::native_timing::Capture::begin();
     let analyzed = rustc_driver::catch_fatal_errors(|| rustc_driver::run_compiler(&args, &mut callbacks));
     drop(capture);
     analyzed.map_err(|_| "Rust analysis failed; no graph was published")?;
+    let (graph, items) = callbacks.observation.ok_or("Rust analysis produced no graph")??;
     if codegen {
         canonicalize_rlib(rustc_arguments)?;
     }
-    if callbacks.records.is_empty() {
-        return Err("Rust analysis produced no graph".into());
-    }
-    write_graph(
-        output,
-        &incan_codegraph::artifact::encode_graph(&callbacks.records, std::path::Path::new(root))?,
-    )?;
+    std::fs::write(format!("{output}.rustabi"), items)?;
+    write_graph(output, &graph)?;
     Ok(())
 }
 
@@ -341,7 +339,7 @@ fn write_graph(output: &str, bytes: &[u8]) -> Result<(), Box<dyn std::error::Err
 /// Retain records outside rustc's arena; the caller decides whether this invocation continues through codegen.
 struct Observer {
     root: String,
-    records: Vec<CodegraphRecord>,
+    observation: Option<Result<(Vec<u8>, Vec<u8>), String>>,
     /// Compilation continues only for an ordinary unit build; inspection remains analysis-only.
     codegen: bool,
 }
@@ -358,7 +356,19 @@ impl rustc_driver::Callbacks for Observer {
 
     /// Extract only after name resolution and type checking succeeded; method targets come from typeck results.
     fn after_analysis(&mut self, _compiler: &interface::Compiler, tcx: TyCtxt<'_>) -> rustc_driver::Compilation {
-        self.records.push(CodegraphRecord::Header(CodegraphHeaderRecord {
+        self.observation = Some(self.observe(tcx));
+        if self.codegen && self.observation.as_ref().is_some_and(Result::is_ok) {
+            rustc_driver::Compilation::Continue
+        } else {
+            rustc_driver::Compilation::Stop
+        }
+    }
+}
+
+impl Observer {
+    /// Encode the declaration set and project its checked meanings into the graph of this exact rustc session.
+    fn observe(&self, tcx: TyCtxt<'_>) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let mut graph = vec![CodegraphRecord::Header(CodegraphHeaderRecord {
             schema_version: CODEGRAPH_SCHEMA_VERSION,
             compiler_version: incan_lang::version::INCAN_VERSION.to_owned(),
             mode: CodegraphMode::Strict,
@@ -373,17 +383,27 @@ impl rustc_driver::Callbacks for Observer {
             }),
             semantic_contexts: Vec::new(),
             degraded: false,
-        }));
+        })];
+        let (items, bindings) = crate::rust_facts::checked_local_crate(tcx);
+        let mut digests = std::collections::HashMap::with_capacity(bindings.len());
+        for (def, path) in bindings {
+            let record = items
+                .declarations
+                .get(&path)
+                .ok_or_else(|| format!("missing Rust declaration {path}"))?;
+            let item = &items.items[&path];
+            let row = rust_signature_row(record, item).map_err(|error| error.to_string())?;
+            let digest = library_declaration_semantic_digest(&record.definition, row)?;
+            digests.insert(def, hex::encode(digest));
+        }
         // Identities must print identically in a defining crate and a consumer, regardless of reexports or aliases.
         with_resolve_crate_name!(with_no_trimmed_paths!(with_no_visible_paths!({
-            crate::rust_graph_records::declarations(tcx, &mut self.records);
-            crate::rust_graph_bodies::references(tcx, &mut self.records);
+            crate::rust_graph_records::declarations(tcx, digests, &mut graph);
+            crate::rust_graph_bodies::references(tcx, &mut graph);
         })));
-        if self.codegen {
-            rustc_driver::Compilation::Continue
-        } else {
-            rustc_driver::Compilation::Stop
-        }
+        let graph = incan_codegraph::artifact::encode_graph(&graph, Path::new(&self.root))
+            .map_err(|error| error.to_string())?;
+        Ok((graph, encode_native_facts(&items)?))
     }
 }
 
