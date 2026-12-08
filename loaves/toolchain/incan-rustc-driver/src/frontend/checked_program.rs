@@ -71,30 +71,51 @@ fn remember_generated_member_owner<'a>(
     Ok(())
 }
 
-/// Recover nonlocal call roots from accepted Body IR when a reused checker record no longer carries the reference
-/// edge that originally selected the body. The canonical target is producer evidence; source spelling is not.
-fn retained_body_call_requirements(
-    modules: &[BodyIrModule],
+/// Recover nonlocal roots from selected call sites or freshly checked statements. A generated member is resolved
+/// through its checked declaring owner before selecting the package root.
+fn retained_body_call_requirements<'a>(
+    modules: impl Iterator<Item = (&'a BodyIrModule, &'a String)>,
     package_identity: &str,
     generated_member_owners: &BTreeMap<CanonicalSymbolId, &CanonicalSymbolId>,
-) -> BTreeSet<CanonicalSymbolId> {
+    selected: &super::namespace_preparation::SelectedNamespaces,
+    rebound: &incan_driver::body_ir::NamespaceRebindings,
+) -> Result<BTreeSet<CanonicalSymbolId>, String> {
     let mut requirements = BTreeSet::new();
     use incan_semantics_core::body_ir::{CallableTarget, Callee};
 
-    for body in modules.iter().flat_map(|module| &module.bodies) {
-        let _ = executable_diagnostics::find_checked_call(&body.block.stmts, &mut |callee, _| {
-            if let Callee::Function(CallableTarget::Named(target)) = callee
-                && let Some(identity) = &target.canonical
-            {
-                let requirement = generated_member_owners.get(identity).copied().unwrap_or(identity);
-                if matches!(&requirement.origin, SymbolOrigin::Package { library, .. } if library != package_identity) {
-                    requirements.insert(requirement.clone());
+    let mut retain = |identity: &CanonicalSymbolId| {
+        let requirement = generated_member_owners.get(identity).copied().unwrap_or(identity);
+        if matches!(&requirement.origin, SymbolOrigin::Package { library, .. } if library != package_identity) {
+            requirements.insert(requirement.clone());
+        }
+    };
+    for (module, file) in modules {
+        let path = std::path::Path::new(file);
+        if let Some(record) = selected.get(path) {
+            let current = rebound.get(path);
+            for site in &record.read_preparation()?.calls {
+                if site.named {
+                    retain(
+                        current
+                            .and_then(|moved| moved.get(&site.target))
+                            .unwrap_or(&site.target),
+                    );
                 }
             }
-            None::<()>
-        });
+        } else {
+            for body in &module.bodies {
+                super::namespace_preparation::find_checked_call(&body.block.stmts, &mut |callee, _| {
+                    if let Callee::Function(CallableTarget::Named(target)) = callee
+                        && let Some(identity) = &target.canonical
+                    {
+                        retain(identity);
+                    }
+                    None::<()>
+                });
+            }
+        }
     }
-    requirements
+    Ok(requirements)
 }
 
 /// Carry checker-selected native nominal identities into governed source bodies before publication drops held layouts.
@@ -797,6 +818,8 @@ mod tests {
                     rust_layouts: Default::default(),
                 },
             ],
+            namespace_planning: Default::default(),
+            deferred_namespaces: Default::default(),
             authored_callable_start: Some(start),
             modules,
             entry: 4,

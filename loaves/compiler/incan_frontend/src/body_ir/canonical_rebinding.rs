@@ -43,37 +43,66 @@ impl<'a> DependencyCallTargets<'a> {
         authored: &[&bir::BodyIrModule],
         selected: Option<&[CanonicalSymbolId]>,
     ) -> CallRebindings {
-        let authored_targets = OnceCell::new();
-        let current = |previous: &CanonicalSymbolId| {
-            let fixed = self.callables.get_or_init(|| index_call_targets(self.modules));
-            let local = authored_targets.get_or_init(|| index_call_targets(authored.iter().copied()));
-            let name = previous.declaration_name.as_str();
-            let fixed = fixed.get(name).map(Vec::as_slice).unwrap_or_default();
-            let local = local.get(name).map(Vec::as_slice).unwrap_or_default();
-            displaced_call_target(previous, fixed, local)
-        };
-        let rebound = selected.map(|targets| {
-            targets
-                .iter()
-                .filter_map(|previous| current(previous).map(|target| (previous, target)))
-                .collect::<HashMap<_, _>>()
-        });
-        if rebound.as_ref().is_some_and(HashMap::is_empty) {
-            return CallRebindings::new();
+        if let Some(targets) = selected {
+            let changed = self.select(authored, targets);
+            if !changed.is_empty() {
+                for body in &mut module.bodies {
+                    apply_body_call_rebindings(body, &changed, true);
+                }
+            }
+            return changed;
         }
+        let current = self.resolver(authored);
         let mut changed = CallRebindings::new();
         visit_dependency_targets(module, &mut |previous| {
-            let selected = match &rebound {
-                Some(rebound) => rebound.get(&*previous).copied(),
-                None => current(previous),
-            };
-            if let Some(selected) = selected {
+            if let Some(selected) = current(previous) {
                 let old = std::mem::replace(previous, selected.clone());
                 changed.entry(old).or_insert_with(|| selected.clone());
             }
         });
         changed
     }
+
+    /// Resolve the selected namespace's imported call locators from its declaration context alone.
+    pub fn select(&self, authored: &[&bir::BodyIrModule], targets: &[CanonicalSymbolId]) -> CallRebindings {
+        let current = self.resolver(authored);
+        targets
+            .iter()
+            .filter_map(|previous| Some((previous.clone(), current(previous)?.clone())))
+            .collect()
+    }
+
+    /// Share the fixed Loaf index while obtaining the authored component's declarations only when needed.
+    fn resolver<'b>(
+        &'b self,
+        authored: &'b [&'b bir::BodyIrModule],
+    ) -> impl Fn(&CanonicalSymbolId) -> Option<&'b CanonicalSymbolId> {
+        let authored_targets = OnceCell::new();
+        move |previous: &CanonicalSymbolId| {
+            let fixed = self.callables.get_or_init(|| index_call_targets(self.modules));
+            let local = authored_targets.get_or_init(|| index_call_targets(authored.iter().copied()));
+            let name = previous.declaration_name.as_str();
+            let fixed = fixed.get(name).map(Vec::as_slice).unwrap_or_default();
+            let local = local.get(name).map(Vec::as_slice).unwrap_or_default();
+            displaced_call_target(previous, fixed, local)
+        }
+    }
+}
+
+/// Apply resolved locators to a demanded body or to declaration-owned defaults alone.
+pub fn apply_body_call_rebindings(body: &mut bir::Body, changed: &CallRebindings, executable: bool) {
+    if changed.is_empty() {
+        return;
+    }
+    let mut replace = |previous: &mut CanonicalSymbolId| {
+        if let Some(target) = changed.get(previous) {
+            *previous = target.clone();
+        }
+    };
+    if executable {
+        refresh_statements(&mut body.block.stmts, &mut replace);
+    }
+    visit_parameter_defaults(body, &mut replace);
 }
 
 /// Record each positioned import locator a retained namespace could rebind. The executable adapter applies
@@ -92,10 +121,15 @@ pub fn retained_dependency_call_targets(module: &mut bir::BodyIrModule) -> BTree
 fn visit_dependency_targets(module: &mut bir::BodyIrModule, visit: &mut impl FnMut(&mut CanonicalSymbolId)) {
     for body in &mut module.bodies {
         refresh_statements(&mut body.block.stmts, visit);
-        for parameter in &mut body.params {
-            if let bir::CallableParamDefault::Source(default) = &mut parameter.default {
-                refresh_statements(&mut default.stmts, visit);
-            }
+        visit_parameter_defaults(body, visit);
+    }
+}
+
+/// Visit imported calls in declaration-owned defaults, which callers can execute independently of the body.
+fn visit_parameter_defaults(body: &mut bir::Body, visit: &mut impl FnMut(&mut CanonicalSymbolId)) {
+    for parameter in &mut body.params {
+        if let bir::CallableParamDefault::Source(default) = &mut parameter.default {
+            refresh_statements(&mut default.stmts, visit);
         }
     }
 }
