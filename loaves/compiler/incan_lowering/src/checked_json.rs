@@ -43,6 +43,7 @@ pub fn lower_checked_deserialize(
     file: &str,
     intrinsics: &mut Vec<EnumDeclaration>,
     start: usize,
+    recorded: &crate::RecordedLayouts,
 ) -> Result<(Vec<Function>, Vec<ExternalFunction>, Vec<Instance>), String> {
     let mut functions = Vec::new();
     let mut externals = Vec::new();
@@ -57,8 +58,8 @@ pub fn lower_checked_deserialize(
             continue;
         }
         let arguments = checked_owner_arguments(declaration, instances)?;
-        let (hook, selected) = selected_deserialize_hook(module, declaration, &arguments)?;
-        retain_body_carriers(constructors, module, intrinsics, &selected, file)?;
+        let (hook, selected) = selected_deserialize_hook(module, declaration, &arguments, recorded)?;
+        retain_body_carriers(constructors, module, intrinsics, &selected, file, recorded)?;
         let owner = PlanType::Model(plan_index(owner_index), declaration.name.to_string());
         let success = checked_success(&selected)?;
         let output = generic(

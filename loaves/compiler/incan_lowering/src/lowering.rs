@@ -423,6 +423,7 @@ fn prepared_lowering(
         inputs.package_versions,
         Vec::new(),
         Some(&mut closed_carrier_signatures),
+        inputs.recorded_layouts,
     )?;
     let constructors = Arc::new(with_generic_constructor_arities(
         constructor_table,
@@ -441,6 +442,7 @@ fn prepared_lowering(
         inputs.overflow_checks,
         trace,
         &mut inventories,
+        inputs.recorded_layouts,
     )?;
     program.recorded = Arc::clone(inputs.recorded_layouts);
     program.member_owners = Arc::clone(inputs.member_owners);
@@ -600,6 +602,7 @@ fn finish_unit_plan(
         &mut inventories,
         &mut intrinsics,
         kind,
+        &retained_program.recorded,
     )?;
     // ---- Completed publication ----
     let (exports, templates, enum_templates) = if kind == "library" {
@@ -807,10 +810,11 @@ pub fn initial_plan_roots(
     overflow_checks: bool,
     trace: bool,
     inventories: &mut Inventories,
+    recorded: &crate::RecordedLayouts,
 ) -> Result<ProgramContext, String> {
     trace_lowering(trace, "checked deserialize");
     let (checked_functions, checked_runtime, checked_instances) =
-        lower_checked_deserialize(&constructors, context, nominal_instances, file, intrinsics, 0)?;
+        lower_checked_deserialize(&constructors, context, nominal_instances, file, intrinsics, 0, recorded)?;
     trace_lowering(trace, "string conversions");
     let (string_functions, conversion_runtime) = lower_string_conversions(&constructors, context, file, intrinsics, 0)?;
     let (prepared_models, prepared_enums, program) = initial_plan_layouts(
@@ -867,6 +871,7 @@ fn resume_plan_roots(
         file,
         intrinsics,
         previous_nominal_count,
+        &program.recorded,
     )?;
     let (string_functions, conversion_runtime) =
         lower_string_conversions(&constructors, context, file, intrinsics, previous_nominal_count)?;
@@ -942,6 +947,7 @@ pub(crate) fn layout_tables(
     package_versions: &BTreeMap<String, String>,
     retained_intrinsics: Vec<EnumDeclaration>,
     closed_carrier_signatures: Option<&mut ClosedCarrierSignatures>,
+    recorded: &crate::RecordedLayouts,
 ) -> Result<(ConstructorIndex, BodyIndex, Vec<IncanType>, Vec<EnumDeclaration>), String> {
     let constructors = index_constructors(&context.nominal_declarations, source_files, package_versions);
     let body_indices = body_index(context);
@@ -954,6 +960,7 @@ pub(crate) fn layout_tables(
         retained_intrinsics,
         "initial",
         closed_carrier_signatures,
+        recorded,
     )?;
     trace_union_selection("initial", unions.len(), unions.len(), &unions);
     Ok((constructors, body_indices, unions, intrinsics))
@@ -1014,6 +1021,7 @@ fn finish_instance_layouts(
     inventories: &mut Inventories,
     intrinsics: &mut Vec<EnumDeclaration>,
     kind: &str,
+    recorded: &crate::RecordedLayouts,
 ) -> Result<Vec<ZipCarrier>, String> {
     let zip_carriers = runtime_zip_carriers(retained_constructors, context, intrinsics)?;
     // Closed frames keep their native layouts; source exports retain the original declaration inventory.
@@ -1024,6 +1032,7 @@ fn finish_instance_layouts(
         inventories,
         intrinsics,
         kind == "library",
+        recorded,
     )?;
     Ok(zip_carriers)
 }
@@ -1035,6 +1044,7 @@ fn finalize_plan_layouts(
     inventories: &mut Inventories,
     intrinsics: &mut Vec<EnumDeclaration>,
     publish: bool,
+    recorded: &crate::RecordedLayouts,
 ) -> Result<(), String> {
     // Instance lowering can append carriers needed by a callable or coroutine capture.
     let sources = inventories.enums.len();
@@ -1050,7 +1060,7 @@ fn finalize_plan_layouts(
     if publish {
         publish_local_layouts(&mut inventories.models, &mut inventories.enums);
     }
-    validate_futures(constructors, context, intrinsics)?;
+    validate_futures(constructors, context, intrinsics, recorded)?;
     Ok(())
 }
 

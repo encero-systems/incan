@@ -75,30 +75,39 @@ struct ResidentPages {
 }
 
 /// What a product restored from a module page is a function of besides the page's bytes: the body's frame name, its
-/// file and line, its overflow policy, its checker witness, the producer profile, and the body's current node
-/// positions when its page asks for placement (`None` keeps the event's own positions).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct RestoreInputs {
-    pub frame: String,
-    pub file: String,
+/// file and line, overflow policy, checker witness, producer profile, and independently selected meaning and positions.
+/// A page without a new placement keeps the event's own current position map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RestoreInputs<'a> {
+    pub frame: &'a str,
+    pub file: &'a str,
     pub line: i64,
     pub overflow: bool,
-    pub reads: String,
-    pub generation: String,
-    pub positions: Option<Vec<(i64, i64)>>,
+    pub reads: &'a str,
+    pub generation: &'a str,
+    /// Checked frame meaning if the selected namespace carries it separately.
+    pub meaning: Option<&'a str>,
+    /// Current node placement when the admitted page requires it.
+    pub positions: Option<&'a [(i64, i64)]>,
 }
 
-impl RestoreInputs {
+impl RestoreInputs<'_> {
     /// The digest of every input, each length-prefixed, the positions after whether there are any.
     pub(crate) fn digest(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
-        for text in [&self.frame, &self.file, &self.reads, &self.generation] {
+        for text in [
+            self.frame,
+            self.file,
+            self.reads,
+            self.generation,
+            self.meaning.unwrap_or(""),
+        ] {
             hasher.update(recorded_length(text.len()).to_le_bytes());
             hasher.update(text.as_bytes());
         }
         hasher.update(self.line.to_le_bytes());
         hasher.update([u8::from(self.overflow)]);
-        match &self.positions {
+        match self.positions {
             None => hasher.update([0]),
             Some(positions) => {
                 hasher.update([1]);
@@ -150,7 +159,7 @@ impl ResidentPage {
     /// not restore is not kept, so its reason is given again.
     pub fn restored<E>(
         &self,
-        inputs: &RestoreInputs,
+        inputs: &RestoreInputs<'_>,
         restore: impl FnOnce() -> Result<AdmittedPayload, E>,
     ) -> Result<Arc<AdmittedPayload>, E> {
         let key = inputs.digest();

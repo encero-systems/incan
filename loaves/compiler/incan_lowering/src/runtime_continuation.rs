@@ -252,6 +252,7 @@ fn refresh_continuation_layouts(
             std::mem::take(&mut c.intrinsic_layouts),
             "continuation",
             Some(&mut c.closed_carrier_signatures),
+            &c.program.recorded,
         )?;
     }
     Ok(retained_union_count)
