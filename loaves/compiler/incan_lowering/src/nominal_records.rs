@@ -19,7 +19,6 @@ use std::sync::{Arc, OnceLock};
 use sha2::{Digest, Sha256};
 
 use crate::classes::body_module_identity;
-use crate::nominal_frames::records_nominal_frame;
 use crate::program_context::ProgramContext;
 use crate::scalar_store::retain_scalar;
 use crate::symbols::model_symbol;
@@ -78,6 +77,7 @@ pub struct RecordedLayouts {
     models: HashMap<CanonicalSymbolId, (String, String)>,
     enums: HashMap<CanonicalSymbolId, (String, String)>,
     frames: HashMap<String, Arc<RecordedPlanFrames>>,
+    pub(crate) executables: HashMap<String, Arc<dyn crate::NamespaceExecutableSource>>,
 }
 
 /// Read the positioned Plan inputs from one independently authenticated namespace companion.
@@ -100,7 +100,7 @@ enum RecordedPlanFrames {
         source: Arc<dyn PlanFrameSource>,
         opened: OnceLock<Result<Arc<[PlanFrameWitness]>, String>>,
         nominals: OnceLock<Result<Arc<[NominalFrameFacts]>, String>>,
-        rebound_calls: BTreeMap<CanonicalSymbolId, CanonicalSymbolId>,
+        rebound_calls: Arc<BTreeMap<CanonicalSymbolId, CanonicalSymbolId>>,
     },
 }
 
@@ -113,17 +113,15 @@ pub(crate) struct RecordedNominalFrame<'a> {
 }
 
 impl RecordedPlanFrames {
-    /// Find a frame in produced or authenticated data, opening the selected record only on demand.
-    fn frame(&self, id: &CompilerNodeId) -> Result<Option<&PlanFrameWitness>, String> {
-        let rows: &[PlanFrameWitness] = match self {
+    /// Borrow the complete positioned roster, opening a selected record only on demand.
+    fn frames(&self) -> Result<&[PlanFrameWitness], String> {
+        Ok(match self {
             Self::Produced { frames, .. } => frames,
             Self::Selected { source, opened, .. } => opened
                 .get_or_init(|| source.read_plan_frames())
                 .as_ref()
                 .map_err(Clone::clone)?,
-        };
-        let index = rows.binary_search_by(|row| row.owner.as_str().cmp(id.path()));
-        Ok(index.ok().map(|position| &rows[position]))
+        })
     }
 
     /// Locate an exact authored frame's layout and member facts without loading its checked statements.
@@ -140,7 +138,7 @@ impl RecordedPlanFrames {
                     .get_or_init(|| source.read_nominal_frames())
                     .as_ref()
                     .map_err(Clone::clone)?,
-                Some(rebound_calls),
+                Some(rebound_calls.as_ref()),
             ),
         };
         let index = rows.binary_search_by(|row| row.owner.as_str().cmp(body.direct_call_id.path()));
@@ -148,6 +146,9 @@ impl RecordedPlanFrames {
             .ok()
             .map(|position| &rows[position])
             .filter(|row| body.canonical.as_ref() == Some(&row.canonical));
+        if available.is_some_and(|row| row.local_count != body.locals.len()) {
+            return Err(format!("namespace frame storage differs for {}", body.direct_call_id));
+        }
         Ok(available.map(|facts| RecordedNominalFrame { facts, rebound_calls }))
     }
 }
@@ -181,7 +182,7 @@ impl RecordedLayouts {
         &mut self,
         module: &str,
         source: Arc<dyn PlanFrameSource>,
-        rebound_calls: BTreeMap<CanonicalSymbolId, CanonicalSymbolId>,
+        rebound_calls: Arc<BTreeMap<CanonicalSymbolId, CanonicalSymbolId>>,
     ) -> Result<(), String> {
         self.add_plan_frames(
             module,
@@ -194,6 +195,18 @@ impl RecordedLayouts {
         )
     }
 
+    /// Associate an authored declaration roster with its exact executable supplier for this request.
+    pub fn select_executable(
+        &mut self,
+        module: String,
+        source: Arc<dyn crate::NamespaceExecutableSource>,
+    ) -> Result<(), String> {
+        if !self.frames.contains_key(&module) || self.executables.insert(module, source).is_some() {
+            return Err("namespace executable has no unique selected planning roster".into());
+        }
+        Ok(())
+    }
+
     /// A module gets exactly one producer roster in this request, including an explicitly empty roster.
     fn add_plan_frames(&mut self, module: &str, frames: RecordedPlanFrames) -> Result<(), String> {
         if self.frames.insert(module.to_owned(), Arc::new(frames)).is_some() {
@@ -204,24 +217,47 @@ impl RecordedLayouts {
 
     /// Borrow the already authenticated input of one declaration in the selected source graph.
     pub(crate) fn plan_frame(&self, module: &str, id: &CompilerNodeId) -> Result<Option<&PlanFrameWitness>, String> {
+        Ok(plan_frame_witness(self.plan_frames(module)?, id))
+    }
+
+    /// Lend the positioned roster once for all of a module's product lookups.
+    pub(crate) fn plan_frames(&self, module: &str) -> Result<&[PlanFrameWitness], String> {
         match self.frames.get(module) {
-            Some(frames) => frames.frame(id),
-            None => Ok(None),
+            Some(frames) => frames.frames(),
+            None => Ok(&[]),
         }
     }
 
-    /// Borrow the published nominal facts of a frame that has not been specialized or adopted by this planner.
-    pub(crate) fn nominal_frame(
+    /// Find a source frame's statement-derived facts even after closing its receiver or generic bindings.
+    pub(crate) fn namespace_frame(
         &self,
         body: &incan_semantics_core::body_ir::Body,
     ) -> Result<Option<RecordedNominalFrame<'_>>, String> {
-        if !records_nominal_frame(body) {
+        if self.frames.is_empty() || body.canonical.is_none() {
             return Ok(None);
         }
-        match self.frames.get(&body_module_identity(body)?) {
+        let owner = body_module_identity(body)?;
+        let frame = match self.frames.get(&owner) {
             Some(frames) => frames.nominal(body),
             None => Ok(None),
+        }?;
+        if frame.is_none() && self.executables.contains_key(&owner) {
+            return Err(format!(
+                "namespace planning omits selected frame {}",
+                body.direct_call_id
+            ));
         }
+        Ok(frame)
+    }
+
+    /// Whether this frame owns a yield, from its original statements or their independently checked demand.
+    pub(crate) fn is_generator(&self, body: &incan_semantics_core::body_ir::Body) -> Result<bool, String> {
+        if !body.block.stmts.is_empty() {
+            return Ok(body.is_generator());
+        }
+        Ok(self
+            .namespace_frame(body)?
+            .map_or_else(|| body.is_generator(), |frame| frame.facts.demands.generator))
     }
 
     /// The witness recorded for a source model, which carries no type arguments.
@@ -239,6 +275,15 @@ impl RecordedLayouts {
         }
         self.enums.get(&declaration.canonical).cloned()
     }
+}
+
+/// Find the exact positioned frame in one authenticated, owner-ordered roster.
+pub(crate) fn plan_frame_witness<'a>(
+    rows: &'a [PlanFrameWitness],
+    id: &CompilerNodeId,
+) -> Option<&'a PlanFrameWitness> {
+    let index = rows.binary_search_by(|row| row.owner.as_str().cmp(id.path())).ok()?;
+    Some(&rows[index])
 }
 
 #[cfg(test)]

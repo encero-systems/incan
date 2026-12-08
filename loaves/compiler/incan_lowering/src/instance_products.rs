@@ -23,7 +23,8 @@ use crate::compiler_record_adapters::{checked_type, checked_type_matches_native,
 use crate::nominal_frames::closed_type;
 use crate::nominal_records::retain_named_scalar;
 use crate::plan_product_inputs::{
-    ProductInputs, graph_owner, linked_crates, ordinary_product_inputs, producer_generation, signed_template,
+    ProductInputs, graph_owner, linked_crates, ordinary_product_inputs, producer_generation, recorded_frame,
+    signed_template,
 };
 use crate::program_context::ProgramContext;
 use crate::scalar_store::{ProductEvent, report_scalar, report_scalar_refusal, reported, retained_scalar};
@@ -126,6 +127,9 @@ fn encode_selected_request(
     program: &ProgramContext,
 ) -> Result<Vec<u8>, String> {
     if graph_owner(&request.body) {
+        if let Some(frame) = recorded_frame(&program.recorded, &request.body)? {
+            return encode_named_request(request, &frame.declaration);
+        }
         return request_identity(request);
     }
     let id = request

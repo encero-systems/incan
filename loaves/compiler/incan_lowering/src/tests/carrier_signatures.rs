@@ -1,15 +1,18 @@
 //! Carrier discovery reads only the ordered, checked overloads of the selected callable.
 
 use incan_mir_plan_native::record_types::CheckedType;
-use incan_semantics_core::body_ir::{ArgumentBinding, CallableParam, CallableParamDefault, LoafCallable, LocalId};
+use incan_semantics_core::body_ir::{
+    ArgumentBinding, CallableParam, CallableParamDefault, LoafCallable, LocalId, NamedCallableTarget,
+};
 use incan_semantics_core::{
     CanonicalSymbolId, HirSourceSpan, IncanCallableParamKind, IncanInputAccess, IncanPrimitiveType,
+    SemanticSourceTargetKind,
 };
 use sha2::{Digest, Sha256};
 
 use super::{
     BodyIrModule, CarrierPass, CarrierSignatures, ClosedCarrierSignatures, ConstructorIndex, EnumDeclaration,
-    IncanType, NamedCallableTarget, generic,
+    IncanType, generic,
 };
 use crate::body_index::{BodyIndex, body_index, extend_body_index};
 use crate::compiler_record_adapters::checked_type_restorations;
@@ -20,7 +23,7 @@ fn identity(name: &str) -> CanonicalSymbolId {
     CanonicalSymbolId::module_declaration(
         vec!["app".into()],
         name,
-        super::SemanticSourceTargetKind::Function,
+        SemanticSourceTargetKind::Function,
         HirSourceSpan::new(0, 10),
     )
 }
@@ -114,10 +117,10 @@ fn a_named_carrier_demand_visits_only_its_ordered_signatures() -> Result<(), Str
         None,
     );
     let started = std::time::Instant::now();
-    pass.retain_call(&target)?;
+    retain_checked_call(&mut pass, &target)?;
     let mut same_target = target.clone();
     same_target.name = "another_local_alias".into();
-    pass.retain_call(&same_target)?;
+    retain_checked_call(&mut pass, &same_target)?;
     let work = (pass.body_candidates, pass.loaf_candidates, pass.borrowed_position_bytes);
     println!(
         "source candidates={}, linked candidates={}, borrowed position bytes={}, borrowed parameter slot bytes={}, ns={}",
@@ -157,7 +160,7 @@ fn a_named_carrier_demand_visits_only_its_ordered_signatures() -> Result<(), Str
         None,
     );
     assert_eq!(
-        pass.retain_call(&target),
+        retain_checked_call(&mut pass, &target),
         Err("the standard library carrier type argument count is unsupported".into())
     );
     assert_eq!(
@@ -194,10 +197,16 @@ impl SignatureContinuation {
             Some(&mut self.closed_signatures),
         );
         for target in targets {
-            pass.retain_call(target)?;
+            retain_checked_call(&mut pass, target)?;
         }
         Ok((pass.body_candidates, pass.loaf_candidates, pass.borrowed_position_bytes))
     }
+}
+
+/// Pass the exact selected signature, independently of the spelling at this fixture's call site.
+fn retain_checked_call<'a>(pass: &mut CarrierPass<'a>, target: &'a NamedCallableTarget) -> Result<(), String> {
+    let identity = target.canonical.as_ref().ok_or("fixture call has no checked target")?;
+    pass.retain_call(identity, &target.type_args)
 }
 
 /// Preserve the exact layout sequence and refusals when a continuation changes only some callable owners.

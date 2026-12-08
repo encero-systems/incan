@@ -560,7 +560,7 @@ impl NamespacePages {
                 if needs_layouts(ir) {
                     admit_layouts(ir, planning.read()?, &mut recorded);
                 }
-                let rebound = program.rebound_calls.remove(Path::new(path)).unwrap_or_default();
+                let rebound = Arc::new(program.rebound_calls.remove(Path::new(path)).unwrap_or_default());
                 recorded.select_plan_frames(ir.module_id.path(), planning, rebound)?;
             }
         }

@@ -12,7 +12,7 @@ use crate::native_type_identity::{
     ConstructorIndex, argument_identities, named_positions, native_owner, representation_arguments,
 };
 use crate::nominal_frames::{
-    NominalFrame, SelectedMember, authored_nominal_frames, closed_arguments, declaration_storage,
+    NominalFrame, SelectedMember, closed_arguments, computed_static_frames, declaration_storage,
     instantiated_nominal_frames,
 };
 use crate::nominal_records::RecordedLayouts;
@@ -220,7 +220,7 @@ pub fn specialize_nominals_with_instances(
         replacements.push((index, frames));
     }
     let retained_bodies = module.bodies.len() - replacements.len();
-    let inherited = specialize_classes(module, &declarations)?;
+    let inherited = specialize_classes(module, &declarations, recorded)?;
     replace_template_bodies(module, inherited, replacements);
     if crate::trace_channel::tracing_products() {
         let row = serde_json::json!({
@@ -246,14 +246,15 @@ fn discover_frame_layouts(
     let instantiated = instantiated_nominal_frames(constructors, module, recorded)?;
     let instantiated_count = instantiated.len();
     let mut visited = 0;
-    let authored = authored_nominal_frames(module).map(|body| {
-        recorded.nominal_frame(body).map(|facts| {
+    let authored = module.bodies.iter().map(|body| {
+        recorded.namespace_frame(body).map(|facts| {
             facts.map_or(NominalFrame::Authored(body), |selection| {
-                NominalFrame::Recorded(selection.facts)
+                NominalFrame::Projected(body, selection.facts)
             })
         })
     });
-    for frame in authored.chain(instantiated.into_iter().map(Ok)) {
+    let statics = computed_static_frames(module).map(|body| Ok(NominalFrame::Authored(body)));
+    for frame in authored.chain(statics).chain(instantiated.into_iter().map(Ok)) {
         let frame = frame?;
         visited += 1;
         let closed_result;

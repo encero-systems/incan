@@ -462,7 +462,14 @@ fn retain_governed_body(
     }
     let file = external.span.file.to_string();
     let constructors = frames.program.constructors.clone();
-    retain_body_carriers(&constructors, module, governed.intrinsics, &closed, &file)?;
+    retain_body_carriers(
+        &constructors,
+        module,
+        governed.intrinsics,
+        &closed,
+        &file,
+        &frames.program.recorded,
+    )?;
     let nominals = &module.nominal_declarations;
     let enums = &module.enum_declarations;
     let symbol = function_name(module, &closed);
