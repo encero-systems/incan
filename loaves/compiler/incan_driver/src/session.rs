@@ -103,7 +103,7 @@ impl CompilationAnalysis {
         )
     }
 
-    /// Return lowering witnesses carried by complete namespaces admitted in this analysis pass.
+    /// Return lowering witnesses from the selected namespace headers.
     pub fn namespace_lowering_inputs(&self) -> impl Iterator<Item = &(incan_semantics_core::CompilerNodeId, String)> {
         self.lowering_namespaces
             .iter()
@@ -493,32 +493,32 @@ impl CompilationSession {
         })
     }
 
-    /// Read the Body IR, lowering witnesses and package roots of every namespace checking admitted by its header, for
-    /// the consumers that lower them. Checking itself read no frame of these namespaces beyond installed interfaces.
+    /// Read executable bodies for the admitted namespaces. Lowering witnesses and roots come from the selected header.
     fn read_admitted_namespace_bodies(
         &self,
         modules: &[ParsedModule],
-        header_admitted: &[bool],
+        header_admitted: &[Option<incan_frontend::checker_records::GraphNamespaceAdmission>],
         bodies: &mut [Option<incan_semantics_core::body_ir::BodyIrModule>],
         lowering_namespaces: &mut Vec<Arc<incan_frontend::checker_records::GraphNamespaceHeader>>,
         package_roots: &mut BTreeSet<incan_semantics_core::CanonicalSymbolId>,
     ) -> Result<(), CliDiagnosticFailure> {
-        if !header_admitted.contains(&true) {
+        let count = header_admitted.iter().flatten().count();
+        if count == 0 {
             return Ok(());
         }
         let _invocation = tracing::trace_span!(
             target: "incan::invocation",
             "incan_driver::read_admitted_namespace_bodies",
-            modules = header_admitted.iter().filter(|admitted| **admitted).count(),
+            modules = count,
         )
         .entered();
         for ((module, admitted), body) in modules.iter().zip(header_admitted).zip(bodies.iter_mut()) {
-            if !admitted {
+            let Some(header) = admitted else {
                 continue;
-            }
+            };
             let record = self.admitted_namespace_body(module)?;
-            lowering_namespaces.push(Arc::clone(&record.header));
-            package_roots.extend(record.header.package_roots.iter().cloned());
+            lowering_namespaces.push(Arc::clone(header));
+            package_roots.extend(header.package_roots.iter().cloned());
             *body = Some(record.body_ir);
         }
         Ok(())
@@ -571,7 +571,7 @@ impl CompilationSession {
             .map(|_| std::cell::OnceCell::new())
             .collect::<Vec<_>>();
         let namespace = |index: usize| {
-            if checked.header_admitted[index] {
+            if checked.header_admitted[index].is_some() {
                 retained[index]
                     .get_or_init(|| self.admitted_namespace_body(&modules[index]))
                     .as_ref()

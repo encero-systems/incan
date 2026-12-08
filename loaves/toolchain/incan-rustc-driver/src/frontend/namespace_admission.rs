@@ -1,13 +1,15 @@
-//! Admit an unchanged editable namespace by the small header Oven offers beside its frame (DD-0015 §9): checking reads
-//! the header, and opens the namespace frame only for an interface a checked module installs.
+//! Admit an unchanged editable namespace by its header. A consumer installs the separately selected interface on
+//! demand (DD-0015 §9).
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use incan_frontend::checker_records::{GraphNamespaceAdmission, GraphNamespaceInterface, RecordAdapterFault};
+use incan_frontend::checker_records::{
+    GraphNamespaceAdmission, GraphNamespaceHeader, GraphNamespaceInterface, RecordAdapterFault,
+};
 use incan_frontend::diagnostics::{CompileError, ErrorKind};
 use incan_frontend::typechecker::ModuleDependencyInterface;
-use incan_semantics_core::CanonicalSymbolId;
+use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, CompilerNodeKind, SymbolOrigin};
 use internal_models::NamespaceReference;
 use internal_models_native::MappedView;
 use internal_models_native::records::RecordKey;
@@ -20,6 +22,7 @@ struct FrameRevision {
     key: RecordKey,
     frame_digest: Vec<u8>,
     value_digest: String,
+    proof: Arc<[u8]>,
 }
 
 const MAX_INSTALLED_INTERFACES: usize = 512;
@@ -67,17 +70,15 @@ impl FrameAccess {
         }
     }
 
-    /// The verified view of `source`'s frame at `reference`, read and authenticated the first time it is asked for.
+    /// Authenticate a selected executable frame once for this request.
     pub(super) fn frame(&self, source: &str, reference: &NamespaceReference) -> Result<MappedView, RecordAdapterFault> {
         let poisoned = |_| RecordAdapterFault::InvalidField("Bakery namespace frames are poisoned".into());
-        if let Some(view) = self.verified.lock().map_err(poisoned)?.get(source) {
+        let mut verified = self.verified.lock().map_err(poisoned)?;
+        if let Some(view) = verified.get(source) {
             return Ok(view.clone());
         }
         let view = self.read(reference)?;
-        self.verified
-            .lock()
-            .map_err(poisoned)?
-            .insert(source.to_owned(), view.clone());
+        verified.insert(source.to_owned(), view.clone());
         Ok(view)
     }
 
@@ -92,13 +93,12 @@ impl FrameAccess {
     }
 }
 
-/// Admit `source` by its header frame at `header`, with its declaration surface opened from its namespace frame at
-/// `frame` only when installed.
+/// Admit `source` by its header, deferring reads of the independently selected interface until it is consumed.
 pub(super) fn admit_header(
     access: &FrameAccess,
     source: &str,
     header: &NamespaceReference,
-    frame: &NamespaceReference,
+    interface: &NamespaceReference,
     resident: Option<Arc<ResidentInterfaces>>,
 ) -> Result<GraphNamespaceAdmission, RecordAdapterFault> {
     let _span = tracing::trace_span!(
@@ -117,7 +117,7 @@ pub(super) fn admit_header(
     }
     let identity = internal_models_native::namespace_proof_identity(&value.identity_proof)
         .map_err(RecordAdapterFault::InvalidField)?;
-    let call_reads = value
+    let call_reads: Arc<[_]> = value
         .call_reads
         .into_iter()
         .map(|read| incan_frontend::body_ir::SettledCallRead {
@@ -126,19 +126,52 @@ pub(super) fn admit_header(
             digest: read.digest,
         })
         .collect();
-    Ok(GraphNamespaceAdmission {
+    let mut lowering_inputs = value
+        .lowering_inputs
+        .into_iter()
+        .map(|pair| {
+            let [owner, witness]: [String; 2] = pair
+                .try_into()
+                .map_err(|_| RecordAdapterFault::InvalidField("namespace witness has the wrong field count".into()))?;
+            Ok((CompilerNodeId::new(CompilerNodeKind::Declaration, owner), witness))
+        })
+        .collect::<Result<Vec<_>, RecordAdapterFault>>()?;
+    super::checked_program::settle_lowering_witnesses(&mut lowering_inputs, call_reads.iter())
+        .map_err(RecordAdapterFault::InvalidField)?;
+    Ok(Arc::new(GraphNamespaceHeader {
+        source: value.module,
         call_reads,
         warnings: checked_warnings(&warnings)?,
+        package_roots: checked_package_roots(value.package_roots)?,
+        lowering_inputs: lowering_inputs.into(),
         interface: Arc::new(FrameInterface {
             source: source.to_owned(),
             name: identity.name,
             path: identity.path,
-            frame: frame.clone(),
+            proof: value.identity_proof.into(),
+            frame: interface.clone(),
             access: access.clone(),
             resident,
             admitted: OnceLock::new(),
+            opened: OnceLock::new(),
         }),
-    })
+    }))
+}
+
+/// Validate the exact dependency roots retained by a selected namespace.
+pub(super) fn checked_package_roots(encoded: Vec<String>) -> Result<Arc<[CanonicalSymbolId]>, RecordAdapterFault> {
+    encoded
+        .into_iter()
+        .map(|encoded| {
+            incan_semantics_core::decode_incan_symbol_identity(&encoded)
+                .ok()
+                .flatten()
+                .filter(|identity| matches!(identity.origin, SymbolOrigin::Package { .. }))
+                .ok_or_else(|| {
+                    RecordAdapterFault::InvalidField("graph namespace has an invalid package declaration root".into())
+                })
+        })
+        .collect()
 }
 
 /// Admit the same positioned warnings whether the request selected the entire namespace or only its header.
@@ -159,16 +192,18 @@ pub(super) fn checked_warnings(encoded: &[u8]) -> Result<Arc<[CompileError]>, Re
     Ok(warnings.into())
 }
 
-/// A namespace's declaration surface known by its header's identity, opened from its frame on installation.
+/// A namespace's positioned declaration surface, selected by its header's identity proof.
 #[derive(Debug)]
 struct FrameInterface {
     source: String,
     name: String,
     path: Vec<String>,
+    proof: Arc<[u8]>,
     frame: NamespaceReference,
     access: FrameAccess,
     resident: Option<Arc<ResidentInterfaces>>,
     admitted: OnceLock<Result<Arc<ModuleDependencyInterface>, String>>,
+    opened: OnceLock<Result<Arc<dyn GraphNamespaceInterface>, String>>,
 }
 
 impl FrameInterface {
@@ -180,6 +215,7 @@ impl FrameInterface {
                 key: frame.key,
                 frame_digest: frame.frame_digest,
                 value_digest: frame.value_digest,
+                proof: Arc::clone(&self.proof),
             };
             (interfaces, revision)
         });
@@ -198,22 +234,21 @@ impl FrameInterface {
         Ok(interface)
     }
 
-    /// Open the frame and admit its interface exactly as a complete namespace read admits it.
+    /// Authenticate the exact checked interface frame and bind it to the compiler's proof in the selected header.
     fn open(&self) -> Result<Arc<dyn GraphNamespaceInterface>, String> {
+        self.opened.get_or_init(|| self.read()).clone()
+    }
+
+    /// Open the selected interface frame once for both signature installation and member lookup.
+    fn read(&self) -> Result<Arc<dyn GraphNamespaceInterface>, String> {
         let _span = tracing::trace_span!(
             target: "incan::invocation", "incan_rustc_driver::open_installed_namespace_interface",
             module = self.source.as_str(),
+            segment = self.frame.segment.as_str(), offset = self.frame.offset, bytes = self.frame.length,
         )
         .entered();
-        let view = self
-            .access
-            .frame(&self.source, &self.frame)
-            .map_err(|fault| format!("{fault:?}"))?;
-        let record = internal_models::decode_graph_namespace_view(&view).map_err(|error| format!("{error:?}"))?;
-        if record.module != self.source {
-            return Err("graph namespace page disagrees with its requested source".into());
-        }
-        let (interface, _) = namespace_crumb::admit(&self.source, &record.identity_proof, record.interface)?;
+        let view = self.access.read(&self.frame).map_err(|fault| format!("{fault:?}"))?;
+        let (interface, _) = namespace_crumb::admit(&self.source, &self.proof, view)?;
         if !interface.belongs_to(&self.name, &self.path) {
             return Err("checked namespace identity disagrees with its admitted header".into());
         }
