@@ -514,7 +514,7 @@ impl<'a> Builder<'a> {
     }
 }
 
-impl Builder<'_> {
+impl<'a> Builder<'a> {
     /// Keep the first unsupported executable access. The same graph can continue for place diagnostics
     /// without publishing its new facts as part of the executable proof.
     pub(super) fn project_after_executable_stop(&mut self, stop: Unavailable) -> Result<(), Unavailable> {
@@ -619,8 +619,11 @@ impl Builder<'_> {
             Expr::Slice(base, slice) => self.builtin_slice(base, slice, expression.span, incoming),
             Expr::ListComp(comprehension) => self.list_comprehension(comprehension, expression.span, incoming),
             Expr::DictComp(comprehension) => self.dict_comprehension(comprehension, expression.span, incoming),
-            Expr::Match(scrutinee, arms) if self.prospective && self.checked_independent_match(expression.span) => {
-                self.match_statement(scrutinee, arms, None, incoming)
+            Expr::Match(scrutinee, arms)
+                if self.prospective
+                    && let Some(result) = self.checked_match_storage(expression.span) =>
+            {
+                self.match_statement(scrutinee, arms, matches::MatchUse::Store(result), incoming)
             }
             Expr::Dict(entries) if self.prospective && entries.is_empty() => Ok(incoming),
             Expr::Set(entries) if self.prospective && entries.is_empty() => Ok(incoming),
@@ -649,6 +652,13 @@ impl Builder<'_> {
             {
                 self.evaluate_dict_entries(entries, incoming, !self.checker.native_borrow_pass)
             }
+            Expr::Dict(_) | Expr::Set(_) if self.prospective => {
+                let ty = self.checker.type_info.expr_type(expression.span).ok_or(Unavailable {
+                    span: expression.span,
+                    reason: "display has no checked storage type".into(),
+                })?;
+                self.stored_value(expression, ty, incoming)
+            }
             Expr::Closure(..) => Err(Unavailable {
                 span: expression.span,
                 reason: "a closure needs a local binding before it is called".into(),
@@ -660,13 +670,12 @@ impl Builder<'_> {
         }
     }
 
-    /// An independent, copyable match value reads its selected arm without lending its storage to the result.
-    fn checked_independent_match(&self, span: Span) -> bool {
-        self.checker.type_info.expr_type(span).is_some_and(|ty| {
-            self.checker.argument_has_checked_copy(ty)
-                && !self.checker.type_holds_borrow(ty)
-                && !self.checker.type_holds_native_loan(ty)
-        })
+    /// An independent match result stores each selected arm under the checked destination type.
+    fn checked_match_storage(&self, span: Span) -> Option<&'a ResolvedType> {
+        self.checker
+            .type_info
+            .expr_type(span)
+            .filter(|ty| !self.checker.type_holds_borrow(ty) && !self.checker.type_holds_native_loan(ty))
     }
 
     /// Require checked callable access before projecting the source effects of an overloaded operator.
@@ -682,6 +691,7 @@ impl Builder<'_> {
                 .type_info
                 .held_function_call_target(expression.span)
                 .is_none()
+            && !self.selected_callable_bound_input(expression.span)
             && self
                 .checker
                 .type_info
@@ -1005,8 +1015,8 @@ impl Builder<'_> {
         Ok(outgoing)
     }
 
-    /// A checked builtin text or list slice reads its base and Copy bounds, then returns fresh storage. A selected
-    /// user operator needs callable access facts, and reference-carrying list elements need dependency facts.
+    /// A checked builtin text, byte or list slice reads its base and Copy bounds, then returns fresh storage.
+    /// Selected user operators need callable facts, and borrowed list elements need dependency facts.
     fn builtin_slice(
         &mut self,
         base: &Spanned<Expr>,
@@ -1028,7 +1038,9 @@ impl Builder<'_> {
             && !self.checker.type_holds_borrow(result_ty)
             && !self.checker.type_holds_native_loan(result_ty);
         let builtin_text = *result_ty == ResolvedType::Str && self.checker.is_builtin_text_slice_base(base_ty);
-        if !builtin_list && !builtin_text {
+        let builtin_bytes = *result_ty == ResolvedType::Bytes
+            && (matches!(base_ty, ResolvedType::Bytes) || super::super::helpers::is_frozen_bytes(base_ty));
+        if !builtin_list && !builtin_text && !builtin_bytes {
             return Err(Unavailable {
                 span,
                 reason: "slice needs builtin borrow-free list or text facts".into(),

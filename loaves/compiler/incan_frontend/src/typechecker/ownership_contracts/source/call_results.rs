@@ -99,6 +99,23 @@ pub(in crate::typechecker::ownership_contracts) fn stored_projection_identity<'a
     Some(identity)
 }
 
+/// The checked ordinal of a builtin tuple projection. The type and exact result are recorded by field checking.
+pub(in crate::typechecker::ownership_contracts) fn stored_tuple_field(
+    facts: &TypeCheckInfo,
+    expression: &Spanned<Expr>,
+) -> Option<usize> {
+    let Expr::Field(base, member) = &expression.node else {
+        return None;
+    };
+    let mut ty = facts.expr_type(base.span)?;
+    while let ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) = ty {
+        ty = inner;
+    }
+    let elements = ty.tuple_elements()?;
+    let slot = crate::typechecker::helpers::tuple_field_slot(member, elements.len())?;
+    (facts.expr_type(expression.span) == elements.get(slot)).then_some(slot)
+}
+
 /// Authenticate a direct method result before its checked newtype `.0` slot is treated as a fresh value. Ordinary
 /// zero-parameter methods preserve the existing independent-source policy. The one parameterized exception is the
 /// exact canonical standard-library `Path.joinpath` surface already admitted by source-call construction.

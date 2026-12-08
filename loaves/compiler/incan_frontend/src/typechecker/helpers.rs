@@ -29,3 +29,8 @@ pub(crate) fn is_none_literal(expr: &Expr) -> bool {
         _ => false,
     }
 }
+
+/// A checked builtin tuple's dot-position names a slot only when the ordinal is in its structural layout.
+pub(in crate::typechecker) fn tuple_field_slot(member: &str, arity: usize) -> Option<usize> {
+    member.parse::<usize>().ok().filter(|&slot| slot < arity)
+}

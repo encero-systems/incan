@@ -155,6 +155,13 @@ impl Builder<'_> {
             }
             Expr::Paren(inner) => self.place(inner),
             Expr::Field(base, _) => {
+                if self.prospective
+                    && let Some(slot) = super::call_results::stored_tuple_field(&self.checker.type_info, expression)
+                {
+                    let mut path = self.place(base)?;
+                    path.place.projection.push(Projection::TupleSlot(slot));
+                    return Ok(path);
+                }
                 if self
                     .checker
                     .type_info
@@ -223,8 +230,10 @@ impl Builder<'_> {
 
     /// Binding the value of a checked list or tuple index keeps the dependencies stored by its owner.
     pub(super) fn indexed_value_dependencies(&self, value: &Spanned<Expr>, place: &Path) -> Option<Vec<super::LoanId>> {
-        let Expr::Index(base, _) = &super::super::builtins::view_call(value).node else {
-            return None;
+        let base = match &super::super::builtins::view_call(value).node {
+            Expr::Index(base, _) => base,
+            Expr::Field(base, _) if matches!(place.place.projection.last(), Some(Projection::TupleSlot(_))) => base,
+            _ => return None,
         };
         let mut ty = self.checker.type_info.expr_type(base.span)?;
         while let ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) = ty {

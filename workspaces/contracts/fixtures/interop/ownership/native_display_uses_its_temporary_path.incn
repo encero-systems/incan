@@ -1,0 +1,11 @@
+# behavior: A Rust display value can borrow a temporary path until the enclosing string conversion finishes
+# expect-stdout:
+#   green
+
+from rust::std::path import PathBuf
+
+def main() -> None:
+    component = "green"
+    name = component
+    rendered = str(PathBuf.from(name).display())
+    println(rendered)

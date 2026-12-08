@@ -75,7 +75,7 @@ impl Builder<'_> {
                 .map(|result| (result, None));
         }
         if let Some(relation) = self.native_result_relation(expression)? {
-            let (incoming, loans) = self.evaluate_native_result(expression, &relation, incoming)?;
+            let (incoming, loans) = self.evaluate_native_input(expression, &relation, incoming)?;
             let place = match loans.as_slice() {
                 [loan] if relation.carried.is_none() => Some(Path {
                     place: self.graph.loans[loan.0].source.clone(),

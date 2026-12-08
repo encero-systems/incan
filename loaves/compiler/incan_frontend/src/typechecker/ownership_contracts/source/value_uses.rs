@@ -303,7 +303,7 @@ impl Builder<'_> {
         })?;
         self.constrained.insert(subject.place.root.clone());
         let first = self.graph.nodes.len();
-        let outgoing = self.match_statement(scrutinee, arms, Some(&payload), incoming)?;
+        let outgoing = self.match_statement(scrutinee, arms, super::matches::MatchUse::Bind(&payload), incoming)?;
         let payload_place = super::Place {
             root: Root::Binding(payload),
             projection: Vec::new(),
