@@ -186,6 +186,11 @@ pub def unit_key(unit: UnitDescription, toolchain: Toolchain, compiler: str = ""
     return Ok(key)
 
 
+pub def descriptor_digest(unit: UnitDescription) -> Result[str, str]:
+    """Witness the exact published invocation, including facts that do not alter its portable compilation key."""
+    return fingerprint([json_text(unit.to_json())?])
+
+
 pub def unit_key_and_reach(
     unit: UnitDescription, toolchain: Toolchain, compiler: str = "",
 ) -> Result[tuple[Key, Option[SourceGraph]], str]:
@@ -200,7 +205,7 @@ pub def unit_key_and_reach(
                         parts=[],
                         provenance=[unit.project_root, unit.source],
                         refusal=reason,
-                        descriptor=fingerprint([json_text(unit.to_json())?])?,
+                        descriptor=descriptor_digest(unit)?,
                     ), None),
                 )
             return Err(reason)
@@ -610,7 +615,7 @@ pub def unit_key_with(
             compiler, described, source_contents(unit, project, graph, false)?,
             artifacts, content_description, vocabulary,
         )?.digest
-    mut descriptor = fingerprint([json_text(unit.to_json())?])?
+    mut descriptor = descriptor_digest(unit)?
     if let Some(profile) = unit.publication_profile():
         if unit.kind == "library":
             # Reuse and refusal replay must select this output contract, even with the same driver and code generation.
