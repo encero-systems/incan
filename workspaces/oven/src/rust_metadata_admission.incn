@@ -10,6 +10,7 @@ from std.fs import Path
 from std.json import JsonValue
 from bakery import find, library_directory
 from bakery_views import read_view
+from compiler_rust_records import GRAPH_RUST_RECORDS, supports_rust_records
 from files import json_text, read, write
 from intake import library_source
 from loaf_local_graph import LocalFacet, root_purpose
@@ -223,10 +224,36 @@ pub def write_metadata_unit(
 ) -> Result[Path, str]:
     """Keep the request's unit description and its Rust facts index together, where every source checker reads them."""
     name = crate_name(unit)
-    description = write_unit(unit, name, Some(directory), typed=toolchain.typed_unit_descriptions())?
+    mut ready = unit
+    if reads_rust_facts and supports_rust_records(toolchain):
+        if let Some(cache) = admitted_record_set(unit)?:
+            ready.graph_rust_cache = cache
+    description = write_unit(ready, name, Some(directory), typed=toolchain.typed_unit_descriptions())?
     if reads_rust_facts:
-        place_admitted_facts(unit, description.parent().joinpath(f"{name}.rust-facts"))?
+        if ready.graph_rust_cache == "":
+            place_admitted_facts(unit, description.parent().joinpath(f"{name}.rust-facts"))?
     return Ok(description)
+
+
+def admitted_record_set(unit: UnitDescription) -> Result[Option[str], str]:
+    """Open a graph extraction already admitted for these exact native artifacts, without starting native work."""
+    selected = FactBindings(
+        externs=native_artifacts(unit.externs), search=set(unit.search), search_index=unit.search_index.unwrap_or(""),
+    )
+    units = Path(unit.project_root).joinpath("target/incan/units")
+    if not units.is_dir():
+        return Ok(None)
+    for entry in sorted([file.0 for file in units.iterdir().map_err((error) => error.message())?]):
+        if not (entry.endswith(".unit.crumb") or entry.endswith(".unit.json")):
+            continue
+        document = match read_unit_document(Path(entry)):
+            Ok(value) => value
+            Err(_) => continue
+        if let Ok(cache) = required_text(document, GRAPH_RUST_RECORDS):
+            if required_text(document, "search_index").unwrap_or("") == selected.search_index:
+                if selected.extra_bindings(document)? is not None and Path(cache).is_file():
+                    return Ok(Some(cache))
+    return Ok(None)
 
 
 def place_admitted_facts(unit: UnitDescription, facts: Path) -> Result[None, str]:

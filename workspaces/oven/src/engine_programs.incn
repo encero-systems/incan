@@ -61,6 +61,8 @@ from unit_compiler import (
 from unit_rust import compile_library_unit, prepare_native
 from unit_transport import CompilerSourceCapture
 from callable_products import desugared_by_a_dependency, select_graph_rust_facts
+from compiler_rust_records import bind_program_rust_records, supports_rust_records
+from home_paths import bakery as selected_bakery
 from unit_freshness import Key, collect_program_reach, fingerprint, unit_key, unit_key_and_reach
 from unit_sources import SourceGraph
 from observation import FileMetadata, SourceReading, file_metadata, trace
@@ -162,14 +164,18 @@ pub def check_program(
         )
         return Ok(CheckOutcome(code=1, console=console, preparation_stop=Some(stopped)))
     # A unit without per-declaration records is checked whole, keyed by its full inputs as every check is.
-    whole = whole_unit_reason(ready, unit_options)?
+    whole = whole_unit_reason(ready, toolchain, unit_options)?
     if whole != "":
         trace(f"unit {ready.package} {ready.kind}: whole-unit check ({whole})")
         whole_check = check_prepared(ready, toolchain, format, None, is_editor_view(view))?
         return Ok(CheckOutcome(code=whole_check.code, console=console))
-    if len(ready.rust_fact_facades) > 0 or ready.rust_fact_imported_abi != "":
+    if (
+        len(ready.rust_crates) > 0 or len(ready.rust_fact_facades) > 0
+        or ready.rust_fact_imported_abi != "" or ready.rust_public_records
+    ):
         graph = collect_program_reach(ready, toolchain)?
         ready = select_graph_rust_facts(ready, graph)?
+        ready = bind_program_rust_records(store, ready, toolchain, graph)?
     # Only the owners this request's edit reaches change between keystrokes; the view's pages are kept for the rest.
     reading = body_reading(admission, view, ready, epoch.inputs, record_writer)?
     invalidating = begin_work()
@@ -301,6 +307,7 @@ def finish_prepared_program(
     """Keep the request's preparation diagnostics and provider work with its selected root outcome."""
     bodies, incomplete = providers.with_root(outcome.body_evaluations)
     outcome.body_evaluations = bodies
+    outcome.rust_unit_builds = providers.rust_unit_builds
     outcome.incomplete_provider_proof = incomplete
     if let Some(mut unit) = take(outcome.unit):
         unit.preparation = diagnostics
@@ -600,7 +607,7 @@ pub def prepare_program(
         None => ProviderBodyTotal()
     if ready.trust_stop != "":
         return Err(ready.trust_stop)
-    mut whole = whole_unit_reason(ready, unit_options)?
+    mut whole = whole_unit_reason(ready, toolchain, unit_options)?
     if whole == "" and shared and ready.project_library is None:
         whole = "shared library refused"
     mut key: Option[Key] = None
@@ -608,6 +615,7 @@ pub def prepare_program(
     if whole == "":
         keyed, graph = unit_key_and_reach(ready, toolchain)?
         ready = select_graph_rust_facts(ready, graph)?
+        ready = bind_program_rust_records(selected_bakery()?, ready, toolchain, graph)?
         key = Some(keyed)
         reach = graph
     record_work(Operation.EnginePrepare, epoch.roots[0], preparing)
@@ -660,13 +668,15 @@ def requested_unit(
     return Ok(described)
 
 
-pub def whole_unit_reason(ready: UnitDescription, unit_options: str) -> Result[str, str]:
+pub def whole_unit_reason(ready: UnitDescription, toolchain: Toolchain, unit_options: str) -> Result[str, str]:
     """
     Why the records producer cannot give this unit per-declaration records, or empty when it can. Each reason is a gap
     the producer has yet to close; until it does, the engine compiles the unit whole, keyed by its full inputs.
     """
     if ready.kind != "program":
         return Ok(f"{ready.kind} unit")
+    if not supports_rust_records(toolchain):
+        return Ok("compiler has no graph Rust record reader")
     if ready.vocabulary:
         return Ok("owned vocabulary")
     if len(ready.contract_models) > 0:

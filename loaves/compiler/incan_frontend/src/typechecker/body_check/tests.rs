@@ -5,6 +5,92 @@ use super::baseline_compare::canonical_debug;
 use super::{AnchorFault, BodyLocal, CheckedBodyView, DiagnosticPositions, DiagnosticValueFault, TypeChecker};
 use crate::ast::Span;
 
+/// An owner reading an attached import still reports its winning Rust declaration, even when collection read both.
+#[test]
+fn rust_record_reads_stay_with_each_checked_owner() -> Result<(), Box<dyn std::error::Error>> {
+    let program = parsed(concat!(
+        "from rust::native import a, b\n",
+        "def first() -> int:\n    return a()\n",
+        "def second() -> int:\n    return b()\n",
+    ))?;
+    let mut loaves = crate::loaf_index::LoafIndex::default();
+    use crate::rust_abi_cache::{
+        LibraryDeclarationKey, LibraryDeclarationKind, NativeDeclaration, NativeFacts, RustAbiCache,
+        encode_native_facts,
+    };
+    use incan_lang::interop::{RustFunctionSig, RustItemKind, RustItemMetadata, RustVisibility};
+    let mut facts = NativeFacts::new();
+    for path in ["native::a", "native::b"] {
+        facts.items.insert(
+            path.to_owned(),
+            RustItemMetadata {
+                canonical_path: path.to_owned(),
+                definition_path: None,
+                visibility: RustVisibility::Public,
+                kind: RustItemKind::Function(RustFunctionSig {
+                    receiver_contract: None,
+                    type_params: Vec::new(),
+                    bounds: Vec::new(),
+                    params: Vec::new(),
+                    return_type: "i64".into(),
+                    is_async: false,
+                    is_unsafe: false,
+                }),
+            },
+        );
+        facts.declarations.insert(
+            path.to_owned(),
+            NativeDeclaration {
+                definition: LibraryDeclarationKey {
+                    kind: LibraryDeclarationKind::Function,
+                    identity: path.to_owned(),
+                },
+                defining_library: "native".into(),
+                exporting_library: None,
+                alias: None,
+                body_digest: None,
+                references: Vec::new(),
+                fields: Vec::new(),
+            },
+        );
+    }
+    loaves.add_rust_abi_cache(super::Arc::new(RustAbiCache::decode_owned(encode_native_facts(
+        &facts,
+    )?)?));
+    let mut checker = TypeChecker::new();
+    checker.set_loaves(super::Arc::new(loaves));
+    checker
+        .check_test_program(&program)
+        .map_err(|errors| format!("{errors:?}"))?;
+
+    let owners = program
+        .declarations
+        .iter()
+        .filter(|declaration| matches!(&declaration.node, crate::ast::Declaration::Function(_)));
+    for (owner, path) in owners.zip(["native::a", "native::b"]) {
+        let body = checker.checked_body(owner.span).ok_or("missing checked body")?;
+        let mut rows = Vec::new();
+        body.local.rust_record_reads.project(&mut rows);
+        assert_eq!(
+            rows,
+            [vec!["native-read", "", path, "declaration", "function", path, ""]]
+        );
+    }
+    Ok(())
+}
+
+/// A failed Rust item lookup stays in the exact owner's read set as an absence.
+#[test]
+fn rust_record_reads_keep_an_absent_slot() {
+    let mut checker = TypeChecker::new();
+    let scope = super::BodyCheckScope::enter(&mut checker);
+    assert!(checker.rust_item_metadata_for_path("native::missing").is_none());
+    let local = scope.finish(&mut checker);
+    let mut rows = Vec::new();
+    local.rust_record_reads.project(&mut rows);
+    assert_eq!(rows, [vec!["native-read", "", "native::missing", "absent"]]);
+}
+
 #[test]
 fn graph_body_records_restore_through_checked_body_assembly() -> Result<(), Box<dyn std::error::Error>> {
     let source = "def main() -> None:\n    println(\"hello\")\n";

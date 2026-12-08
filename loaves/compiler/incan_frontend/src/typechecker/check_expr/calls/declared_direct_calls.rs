@@ -256,6 +256,7 @@ impl TypeChecker {
             .clone()
             .or_else(|| self.rust_item_metadata_for_path(info.path.as_str()));
         if let Some(meta) = metadata.as_ref() {
+            self.observe_attached_rust_metadata(&info.path, meta);
             return Some(self.check_rust_metadata_direct_call(&info.path, &meta.kind, call));
         }
         if let Some(sig) = metadata_free_function_signature(info.path.as_str()) {

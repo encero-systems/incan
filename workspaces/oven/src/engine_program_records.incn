@@ -228,6 +228,7 @@ pub model ProgramOutcome:
     pub body_page_decodes: int = 0
     pub body_ir_evaluations: int = 0
     pub native_bakes: int = 0
+    pub rust_unit_builds: int = 0
     pub plan_function_evaluations: int = 0
     pub plan_function_reuses: int = 0
     pub lowering_demand_evaluations: int = 0

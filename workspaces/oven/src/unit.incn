@@ -142,8 +142,16 @@ pub model UnitDescription:
     pub lowering_context: Option[str] = None
     # Native artifact and ABI identities for graph receipts. The compiler descriptor does not carry this digest.
     pub rust_facts_context: str = ""
+    # This activation's admitted bounded declaration set and its selected lookup inventory.
+    pub graph_rust_cache: str = ""
+    pub graph_rust_slots: str = ""
+    # Exact own-facet admission used only by the library's checked-product selection.
+    pub own_rust_facade: str = ""
+    pub own_rust_signature: str = ""
     # Provider ABI behind ordinary Incan interfaces, selected only when the source graph can read it through Rust.
     pub rust_fact_imported_abi: str = ""
+    # Mutable Rust facts exposed by a selected Loaf's Incan interface, even without an authored Rust import.
+    pub rust_public_records: bool = false
     # An Incan facade can also be imported as Rust. Its artifact is selected after module collection.
     pub rust_fact_facades: list[NativeCrate] = []
     # Oven retains the selected graph in memory; it is not part of the compiler's unit description.
@@ -199,6 +207,8 @@ pub model UnitDescription:
             fields["c_abi_target"] = target.to_json()
         if len(self.unadmitted_rust) > 0:
             fields["rust_admission_refusals"] = JsonValue.array([item.to_json() for item in self.unadmitted_rust])
+        if self.graph_rust_cache != "":
+            fields["graph_rust_records"] = JsonValue.string(self.graph_rust_cache)
         if len(self.test_batch) > 0:
             fields["test_batch"] = texts(self.test_batch)
         if let Some(library) = self.project_library:

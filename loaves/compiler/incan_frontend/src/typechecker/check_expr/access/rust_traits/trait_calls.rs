@@ -496,13 +496,15 @@ impl TypeChecker {
             format!("{:?}", self.native_call_type_parameters()),
         );
         if let Some(selected) = self.native_queries.native_iteration_calls.borrow().get(&key) {
-            return selected.clone();
+            return selected.read(self);
         }
-        let selected = self.select_rust_iteration_call(expression, owner, trait_path, method);
+        let (selected, memo) = crate::typechecker::rust_record_reads::RustReadMemo::capture(self, || {
+            self.select_rust_iteration_call(expression, owner, trait_path, method)
+        });
         self.native_queries
             .native_iteration_calls
             .borrow_mut()
-            .insert(key, selected.clone());
+            .insert(key, memo);
         selected
     }
 

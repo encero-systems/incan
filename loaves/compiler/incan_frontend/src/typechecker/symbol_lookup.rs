@@ -39,7 +39,13 @@ impl TypeChecker {
     ///   - `symbols.lookup(name)` → `Option<SymbolId>`
     ///   - `symbols.get(id)` → `Option<&Symbol>`
     pub fn lookup_symbol(&self, name: &str) -> Option<&Symbol> {
-        self.check_environment().lookup(name).map(|binding| binding.symbol)
+        let symbol = self.check_environment().lookup(name)?.symbol;
+        if let SymbolKind::RustItem(info) = &symbol.kind
+            && let Some(metadata) = &info.metadata
+        {
+            self.observe_attached_rust_metadata(&info.path, metadata);
+        }
+        Some(symbol)
     }
 
     /// Return the generic-parameter name for a type-like placeholder visible in the current scope.

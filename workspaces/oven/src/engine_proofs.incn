@@ -46,6 +46,7 @@ pub def prepare_report(
         "body_page_decodes": produced.body_page_decodes,
         "body_ir_evaluations": produced.body_ir_evaluations,
         "native_bakes": produced.native_bakes,
+        "rust_unit_builds": produced.rust_unit_builds,
         "reusable_declarations": produced.reusable_declarations,
         "all_declarations": produced.all_declarations,
         "source_stats": editable.stats,
