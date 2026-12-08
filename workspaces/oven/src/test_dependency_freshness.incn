@@ -803,7 +803,7 @@ def namespace_family_case(edit: SemanticEdit, declarations: list[str], append_st
             "    println(stable())",
         ],
     )
-    mut independent_lines = declarations
+    mut independent_lines = declarations.clone()
     if append_stable:
         independent_lines.extend(["", "", "pub def stable() -> int:", "    return 7"])
     independent = fixture_source(independent_lines)
@@ -930,7 +930,7 @@ def verify_request_artifact_identities(scratch: Path) -> Result[None, str]:
 
 def verify_worker_publication(scratch: Path) -> Result[None, str]:
     """Carried workers keep their baked identity; payload admission stays separate from library identity."""
-    setup = fixture(scratch)?
+    mut setup = fixture(scratch)?
     worker = scratch.joinpath("vocabulary/desugar")
     write(worker, "one native worker")?
     worker_id = fingerprint(["worker producer"])?
@@ -959,7 +959,7 @@ def verify_worker_publication(scratch: Path) -> Result[None, str]:
 
 def verify_requested_loaf_roots(scratch: Path) -> Result[None, str]:
     """Requested native roots keep their offered identity; unrelated published bindings do not become graph anchors."""
-    setup = fixture(scratch)?
+    mut setup = fixture(scratch)?
     mut unit = setup.unit
     unit.loaves = [unit.loaves[0]]
     directory = Path(unit.loaves[0].dir)
@@ -1013,7 +1013,7 @@ def verify_completed_library_abi(scratch: Path) -> Result[None, str]:
     3. Require one compiler invocation and retain the published ABI cache.
     """
     # 1. The optional cache appears only after the first compiler invocation.
-    setup = fixture(scratch)?
+    mut setup = fixture(scratch)?
     attempts = scratch.joinpath("attempts")
     driver = Path(setup.toolchain.driver)
     mut script = "#!/bin/sh\n[ \"${3:-}\" = --source-graph ] && exit 2\nset -eu\n"

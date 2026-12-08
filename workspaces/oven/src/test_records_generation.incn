@@ -11,11 +11,11 @@ from scratch import scratch_directory
 pub def test_two_ovens_of_one_compiler_generation_write_records_of_different_generations() -> Result[None, str]:
     """Compiler or service byte changes rekey records; a different executable placement only scopes its endpoint."""
     first = Identity(store_id="store", profile="incan.engine.unit-records/1", service_generation="oven-a", compiler_generation="compiler-a", uid=501)
-    mut other_oven = first
+    mut other_oven = first.clone()
     other_oven.service_generation = "oven-b"
-    mut other_compiler = first
+    mut other_compiler = first.clone()
     other_compiler.compiler_generation = "compiler-b"
-    mut other_placement = first
+    mut other_placement = first.clone()
     other_placement.profile = "incan.engine.unit-records/1/other-placement"
     generation = records_generation(first)?
     assert generation != records_generation(other_oven)?, "two Ovens of one compiler generation share a records generation"

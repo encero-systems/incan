@@ -161,14 +161,14 @@ def verify_be34_position_changes(scratch: Path) -> Result[None, str]:
 
 def verify_source_move(scratch: Path) -> Result[None, str]:
     """Moving or renaming the root source without changing code or invocation facts preserves identity."""
-    setup = fixture(scratch)?
+    mut setup = fixture(scratch)?
     before = reconcile(scratch, setup)?
-    mut moved = setup.clone()
-    moved.unit.source_root = setup.root.joinpath("moved-sources").0
-    moved.unit.source = Path(moved.unit.source_root).joinpath("another-name.incn").0
-    write(Path(moved.unit.source), read(Path(setup.unit.source))?)?
-    remove(Path(setup.unit.source))?
-    assert reconcile(scratch, moved)?.key == before.key
+    original = Path(setup.unit.source)
+    setup.unit.source_root = setup.root.joinpath("moved-sources").0
+    setup.unit.source = Path(setup.unit.source_root).joinpath("another-name.incn").0
+    write(Path(setup.unit.source), read(original)?)?
+    remove(original)?
+    assert reconcile(scratch, setup)?.key == before.key
     return Ok(None)
 
 
