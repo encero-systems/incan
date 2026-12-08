@@ -1,8 +1,8 @@
 //! Match lowering, scrutinee temporaries, owned payload moves and statement pattern arms.
 
 use super::{
-    BodyBuilder, DeriveId, HashMap, HashSet, HirSourceSpan, IncanType, PatternAccess, ast, bir, derives, hir_span,
-    intersect_local_states, match_pattern_is_supported, parameter_types, storage_names_reference,
+    BodyBuilder, CollectionTypeId, DeriveId, HashMap, HashSet, HirSourceSpan, IncanType, PatternAccess, ast, bir,
+    derives, hir_span, intersect_local_states, match_pattern_is_supported, parameter_types, storage_names_reference,
     without_payload_binding,
 };
 
@@ -252,6 +252,16 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             bir::Pattern::Result { fields, .. } | bir::Pattern::Enum { fields, .. } => fields,
             _ => return,
         };
+        if local.origin == bir::LocalOrigin::Temporary
+            && matches!(
+                local.ty.collection(),
+                Some((CollectionTypeId::Option | CollectionTypeId::Result, _))
+            )
+            && let [tuple @ bir::Pattern::Tuple(_)] = fields.as_mut_slice()
+        {
+            self.transfer_temporary_tuple_bindings(tuple);
+            return;
+        }
         let [bir::Pattern::Var(binding)] = fields.as_mut_slice() else {
             return;
         };
@@ -273,9 +283,33 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         }
     }
 
+    /// Mark foreign owners bound through a fresh carrier's tuple payload. The unguarded arm has already matched
+    /// before the transfer, and no source can use the carrier again. Unbound fields stay owned by the tuple.
+    fn transfer_temporary_tuple_bindings(&mut self, pattern: &mut bir::Pattern) {
+        match pattern {
+            bir::Pattern::Tuple(items) => {
+                for item in items {
+                    self.transfer_temporary_tuple_bindings(item);
+                }
+            }
+            bir::Pattern::Var(binding)
+                if matches!(binding.fact, bir::OwnershipFact::Borrow | bir::OwnershipFact::Clone)
+                    && self
+                        .locals
+                        .get(binding.local.index())
+                        .is_some_and(|local| self.payload_needs_owned_transfer(&local.ty)) =>
+            {
+                binding.fact = bir::OwnershipFact::Move;
+                binding.last_use = true;
+                self.native_enum_payload_bindings.insert(binding.local);
+            }
+            _ => {}
+        }
+    }
+
     /// Identify native owners and checked non-Clone tuple newtypes through owned carrier arguments.
     /// References never grant an owned transfer, and source declarations are selected by retained canonical identity.
-    pub(super) fn payload_needs_owned_transfer(&self, ty: &IncanType) -> bool {
+    pub(in crate::body_ir) fn payload_needs_owned_transfer(&self, ty: &IncanType) -> bool {
         let name = match ty {
             IncanType::Generic { base, args } => {
                 if args.iter().any(|argument| self.payload_needs_owned_transfer(argument)) {
