@@ -85,7 +85,11 @@ impl NamespaceBody {
     }
 
     /// Transfer the authored declarations and keep an unopened exact executable handle for the native planner.
-    fn into_planning(self, records: &Arc<GraphBodyRecords>) -> Result<RetainedNamespace, CliDiagnosticFailure> {
+    fn into_planning(
+        self,
+        records: &Arc<GraphBodyRecords>,
+        source_import: bool,
+    ) -> Result<RetainedNamespace, CliDiagnosticFailure> {
         let Self::Selected {
             source,
             targets: Some(planning),
@@ -95,19 +99,25 @@ impl NamespaceBody {
         else {
             return self.for_lowering(records);
         };
-        let body = match Arc::try_unwrap(declarations) {
-            Ok(declarations) => declarations.into_inner().unwrap_or_else(|| {
-                read_declarations(planning.as_ref(), &source, NamespaceDeclarationUse::NativePlanContext)
-            }),
-            Err(declarations) => declarations
-                .get_or_init(|| {
-                    read_declarations(planning.as_ref(), &source, NamespaceDeclarationUse::NativePlanContext)
-                })
-                .clone(),
-        }?;
         let call_targets = planning
             .read_targets()
             .map_err(|why| preparation_refusal(&source, &why))?;
+        let body = if source_import || declarations.get().is_some() {
+            match Arc::try_unwrap(declarations) {
+                Ok(declarations) => declarations.into_inner().unwrap_or_else(|| {
+                    read_declarations(planning.as_ref(), &source, NamespaceDeclarationUse::SourceImports)
+                }),
+                Err(declarations) => declarations
+                    .get_or_init(|| {
+                        read_declarations(planning.as_ref(), &source, NamespaceDeclarationUse::SourceImports)
+                    })
+                    .clone(),
+            }
+        } else {
+            planning
+                .read_plan_roster()
+                .map_err(|why| preparation_refusal(&source, &why))
+        }?;
         Ok(RetainedNamespace {
             body: Arc::new(body),
             call_targets: Some(call_targets),
@@ -226,13 +236,17 @@ impl NamespaceBodies {
     pub(super) fn take_planning_modules(
         &mut self,
         modules: &[ParsedModule],
+        imports: &crate::modules::SourceModuleImports,
     ) -> Result<Vec<Option<RetainedNamespace>>, CliDiagnosticFailure> {
+        let restored: Vec<_> = modules.iter().map(|module| self.contains(&module.file_path)).collect();
+        let (_, source_imports) = imports.checker_dependencies(&restored);
         modules
             .iter()
-            .map(|module| {
+            .zip(source_imports)
+            .map(|(module, source_import)| {
                 self.entries
                     .remove(&module.file_path)
-                    .map(|entry| entry.into_planning(&self.records))
+                    .map(|entry| entry.into_planning(&self.records, source_import))
                     .transpose()
             })
             .collect()
@@ -294,6 +308,11 @@ mod tests {
             Ok(BodyIrModule::declarations_only("main".into()))
         }
 
+        /// Supply the empty planner inventory independently of signature and executable requests.
+        fn read_plan_roster(&self) -> Result<BodyIrModule, String> {
+            Ok(BodyIrModule::declarations_only("main".into()))
+        }
+
         /// The fixture's empty namespace has no checked requirements.
         fn read_preparation(&self) -> Result<&NamespacePreparationRecord, String> {
             Ok(&self.1)
@@ -345,7 +364,7 @@ mod tests {
             .ok_or("namespace declarations are absent")?;
         assert_eq!(module.module_id.path(), "main");
         let prepared = namespace
-            .into_planning(&records)
+            .into_planning(&records, true)
             .map_err(|error| error.render_human())?;
         assert_eq!(declarations.0.load(Ordering::Relaxed), 1);
         assert_eq!(reader.0.load(Ordering::Relaxed), 0);

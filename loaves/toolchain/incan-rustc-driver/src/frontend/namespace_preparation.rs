@@ -7,10 +7,13 @@ use std::sync::Arc;
 use incan_driver::session::DeferredNamespace;
 use incan_frontend::body_ir::{CallRebindings, apply_body_call_rebindings, visit_receiver_argument_calls};
 use incan_frontend::checker_records::NamespacePlanningSource;
-use incan_frontend::typechecker::executable_frames::{ExecutableScopeRecords, encode_graph_namespace_declarations};
+use incan_frontend::typechecker::executable_frames::{
+    ExecutableScopeRecords, encode_namespace_plan_roster, has_deferred_declaration,
+};
 use incan_lowering::{NamespaceBodyDemand, NamespaceExecutableSource};
 use incan_semantics_core::body_ir::{
-    Body, BodyIrModule, CallableTarget, Callee, Rvalue, Statement, StatementKind, constructed_rust_items,
+    Body, BodyIrModule, CallableParamDefault, CallableTarget, Callee, DefaultComputation, Rvalue, Statement,
+    StatementKind, constructed_rust_items,
 };
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan};
 use internal_models_native::namespace_layout_records::{
@@ -25,6 +28,7 @@ pub(super) type SelectedNamespaces = BTreeMap<PathBuf, Arc<dyn NamespacePlanning
 pub(super) struct SelectedExecutable {
     pub(super) namespace: DeferredNamespace,
     pub(super) rebindings: Arc<CallRebindings>,
+    pub(super) planning: Arc<super::namespace_layout_pages::SelectedPlanning>,
 }
 
 impl NamespaceExecutableSource for SelectedExecutable {
@@ -54,8 +58,43 @@ impl NamespaceExecutableSource for SelectedExecutable {
         body.block.clone_from(&source.block);
         body.panic_facts.clone_from(&source.panic_facts);
         body.scopes.clone_from(&source.scopes);
+        if has_deferred_declaration(frame) {
+            for (param, original) in body.params.iter_mut().zip(&source.params) {
+                param.default.clone_from(&original.default);
+            }
+        }
+        if !Arc::ptr_eq(&body.named_type_identities, &source.named_type_identities) {
+            let extra = std::mem::replace(
+                &mut body.named_type_identities,
+                Arc::clone(&source.named_type_identities),
+            );
+            if extra.keys().any(|name| !body.named_type_identities.contains_key(name)) {
+                let bindings = Arc::make_mut(&mut body.named_type_identities);
+                for (name, identity) in extra.iter() {
+                    bindings.entry(name.clone()).or_insert_with(|| identity.clone());
+                }
+            }
+        }
         apply_body_call_rebindings(&mut body, &self.rebindings, true);
         Ok(body)
+    }
+
+    /// Fetch just the callable's declaration-owned computation when the lowered caller omits its argument.
+    fn source_default<'a>(
+        &'a self,
+        frame: &'a Body,
+        slot: usize,
+    ) -> Result<std::borrow::Cow<'a, DefaultComputation>, String> {
+        use std::borrow::Cow;
+        if !has_deferred_declaration(frame) {
+            return match &frame.params[slot].default {
+                CallableParamDefault::Source(default) => Ok(Cow::Borrowed(default)),
+                _ => Err("retained frame has no source default".into()),
+            };
+        }
+        self.planning
+            .read_default(frame, slot, &self.rebindings)
+            .map(Cow::Borrowed)
     }
 }
 /// Publish preparation facts from the same settled source bodies and scope slots as the executable frame.
@@ -66,7 +105,7 @@ pub(super) fn project(
 ) -> Result<NamespacePlanningProjection, String> {
     let mut constructed_rust = BTreeSet::new();
     constructed_rust_items(module, &mut constructed_rust);
-    let declarations = encode_graph_namespace_declarations(source, module, &scopes.digests, &scopes.slots)
+    let declarations = encode_namespace_plan_roster(source, module, scopes)
         .map_err(|error| format!("checked namespace declarations for {source}: {error}"))?;
     Ok(NamespacePlanningProjection {
         declarations,
