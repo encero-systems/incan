@@ -287,6 +287,44 @@ pub def test_release_builds_use_the_selected_path_loaf_version() -> Result[None,
     return stopped
 
 
+pub def test_a_source_reexport_reads_the_selected_path_loaf_declaration() -> Result[None, str]:
+    """A release rebuild follows a facade call's declaration when an unrelated path Loaf body moves it."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    provider = (
+        "pub def untouched() -> str:\n    return \"a\"\n\n"
+        + "pub def compare(left: int, right: int) -> int:\n    return left - right\n"
+    )
+    main = "from facade import compare\n\ndef main() -> None:\n    println(compare(1, 2))\n"
+    app = write_path_dependency(root, provider, main)?
+    module = root.joinpath("lib/src/lib.incn")
+    write(app.joinpath("src/facade.incn"), "pub from pub::pathlib import compare\n")?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    store = root.joinpath("store")
+    output = root.joinpath("out")
+    source = app.joinpath("src/main.incn")
+    assert build_facade_probe(binary, source, output, store)? == b"-1\n"
+    write(module, provider.replace("return \"a\"", "return \"a longer dependency edit\""))?
+    assert build_facade_probe(binary, source, output, store)? == b"-1\n"
+    return stop_example_engine(binary, store)
+
+
+def build_facade_probe(binary: str, source: Path, output: Path, store: Path) -> Result[bytes, str]:
+    """Build and launch the fixture through the selected Bakery."""
+    built = Command
+        .new(binary)
+        .args(["build", source.0, output.0, "--profile", "release"])
+        .env("INCAN_BAKERY", store.0)
+        .output()
+        .map_err((error) => str(error))?
+    if not built.status.success():
+        return Err(built.stderr.decode().unwrap_or("<non-UTF-8 build diagnostics>"))
+    launched = Command.new(output.joinpath("pathapp").0).output().map_err((error) => str(error))?
+    if not launched.status.success():
+        return Err(launched.stderr.decode().unwrap_or("<non-UTF-8 program diagnostics>"))
+    return Ok(launched.stdout)
+
+
 def exercise_release_versions(root: Path, binary: str, warm: Path, fresh: Path) -> Result[None, str]:
     """
     1. Release-build a program that passes a model from its project library to a path Loaf.
