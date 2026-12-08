@@ -133,8 +133,8 @@ pub fn lower_ordinary_bodies(
     let mut layout = (kind == "program" && directory.is_some() && record_report.is_some())
         .then(|| ModuleContext::new(inventories, context, &keyed, program.overflow_checks))
         .flatten();
-    let mut ordinary_routes = (kind == "program" && std::env::var_os("INCAN_NATIVE_TIMING").is_some()).then(Vec::new);
-    let (mut members, mut recorded, mut resident) = (0, 0, 0);
+    let mut routes =
+        (kind == "program" && std::env::var_os("INCAN_NATIVE_TIMING").is_some()).then(ModuleRoutes::default);
     for (index, owner) in owners.iter().enumerate() {
         let positions = module_bodies.get(owner).map(Vec::as_slice).unwrap_or_default();
         let reused = OrdinaryModule {
@@ -160,42 +160,53 @@ pub fn lower_ordinary_bodies(
             &mut signatures,
             admitted_records,
         )?;
-        match reused {
-            ModuleReuse::Members(reason) => {
-                members += 1;
-                if let Some(routes) = &mut ordinary_routes {
-                    routes.push((owner.as_str(), reason));
-                }
-            }
-            ModuleReuse::Recorded => recorded += 1,
-            ModuleReuse::Resident => resident += 1,
+        if let Some(routes) = &mut routes {
+            routes.push(owner, reused);
         }
     }
-    if let Some(ordinary_routes) = ordinary_routes
-        && let Ok(timestamp) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-    {
-        if let Ok(routes) = serde_json::to_string(&ordinary_routes) {
-            emit(
-                "native_timing",
-                "OVEN_TRACE",
-                &format!(
-                    "ordinary-modules\t{}\t{}\t{routes}",
-                    std::process::id(),
-                    timestamp.as_nanos()
-                ),
-            );
+    if let Some(routes) = routes {
+        routes.emit();
+    }
+    Ok(())
+}
+
+/// Record each settled module's actual source of Plan functions when native timing is enabled.
+#[derive(Default)]
+struct ModuleRoutes<'a> {
+    ordinary: Vec<(&'a str, &'static str)>,
+    whole: Vec<(&'a str, &'static str)>,
+}
+
+impl<'a> ModuleRoutes<'a> {
+    /// Keep a borrowed module identity and the final admission route.
+    fn push(&mut self, owner: &'a str, reuse: ModuleReuse) {
+        match reuse {
+            ModuleReuse::Members(reason) => self.ordinary.push((owner, reason)),
+            ModuleReuse::Recorded => self.whole.push((owner, "recorded")),
+            ModuleReuse::Resident => self.whole.push((owner, "resident")),
         }
+    }
+
+    /// Report member routes and whole-module admissions under the same compiler activation timestamp.
+    fn emit(&self) {
+        let Ok(timestamp) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+            return;
+        };
+        let scope = format!("{}\t{}", std::process::id(), timestamp.as_nanos());
+        for (label, routes) in [("ordinary-modules", &self.ordinary), ("whole-modules", &self.whole)] {
+            if let Ok(routes) = serde_json::to_string(routes) {
+                emit("native_timing", "OVEN_TRACE", &format!("{label}\t{scope}\t{routes}"));
+            }
+        }
+        let members = self.ordinary.len();
+        let recorded = self.whole.iter().filter(|(_, route)| *route == "recorded").count();
+        let resident = self.whole.len() - recorded;
         emit(
             "native_timing",
             "OVEN_TRACE",
-            &format!(
-                "plan-module-reuse\t{}\t{}\t{members}\t{recorded}\t{resident}",
-                std::process::id(),
-                timestamp.as_nanos()
-            ),
+            &format!("plan-module-reuse\t{scope}\t{members}\t{recorded}\t{resident}"),
         );
     }
-    Ok(())
 }
 
 /// Match a positioned Plan page to the exact content and event census selected for its owner.
@@ -375,6 +386,25 @@ pub struct ModuleAdmission<'a> {
 }
 
 impl ModuleAdmission<'_> {
+    /// Lend a placement-independent member from the selected roster and report its existing native evidence.
+    fn lend_positioned(&mut self, body: &Body) -> Option<OrdinaryFrame> {
+        let member = self.retained.as_mut()?.remove(&body.direct_call_id)?;
+        let (slot, runtime) = member.lending.as_ref()?;
+        let references = member.references.iter().map(event_reference).collect::<Vec<_>>();
+        if let Some(effects) = &mut self.module_effects {
+            effects.note_member(slot, &[], &references);
+        }
+        self.restored.push(AdmittedFunction {
+            function: slot.name.clone(),
+            identity: member.identity.clone(),
+            references,
+            placement: None,
+        });
+        self.products.push(member.product.clone());
+        frame_product("direct", "ordinary", &frame_label(body));
+        Some((slot.clone(), runtime.clone(), Vec::new(), Vec::new()))
+    }
+
     /// Authorize compact publication only with a complete unplaced roster and authenticated backing bytes.
     fn authenticated_positioned_content(
         &self,
@@ -510,25 +540,8 @@ fn lower_ordinary_frame(
     keyed: &mut KeyedProducts<'_>,
     admission: &mut ModuleAdmission<'_>,
 ) -> Result<OrdinaryFrame, FrameRefusal> {
-    if let Some(member) = admission
-        .retained
-        .as_mut()
-        .and_then(|slots| slots.remove(&body.direct_call_id))
-        && let Some((slot, runtime)) = &member.lending
-    {
-        let references: Vec<_> = member.references.iter().map(event_reference).collect();
-        if let Some(effects) = &mut admission.module_effects {
-            effects.note_member(slot, &[], &references);
-        }
-        admission.restored.push(AdmittedFunction {
-            function: slot.name.clone(),
-            identity: member.identity.clone(),
-            references,
-            placement: None,
-        });
-        admission.products.push(member.product.clone());
-        frame_product("direct", "ordinary", &frame_label(body));
-        return Ok((slot.clone(), runtime.clone(), Vec::new(), Vec::new()));
+    if let Some(lent) = admission.lend_positioned(body) {
+        return Ok(lent);
     }
     let page_miss = match restore_admitted(context, program, body, frame, intrinsics, keyed, admission) {
         Admission::Restored(restored) => {

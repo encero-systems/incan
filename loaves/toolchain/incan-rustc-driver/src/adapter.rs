@@ -138,11 +138,7 @@ pub fn compile(
     let features = declared_features(access)?;
 
     // ---- Validated source plan ----
-    write_validation_report(&plan, kind)?;
-    validation::validate(&plan, kind != UnitKind::Program)?;
-    if crate_name.is_empty() || !crate_name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
-        return Err(DriverError::Invocation("crate name must be a Rust identifier".into()));
-    }
+    validate_compile_plan(&plan, kind, crate_name)?;
     timing.mark("validated_plan");
 
     // ---- Optional shared native dependencies ----
@@ -234,6 +230,16 @@ pub fn compile(
         capture.store_result(output);
     }
     callbacks.timing.mark("loader_witness");
+    Ok(())
+}
+
+/// Admit the plan and the crate name before acquiring native compilation state.
+fn validate_compile_plan(plan: &Plan, kind: UnitKind, crate_name: &str) -> Result<(), DriverError> {
+    write_validation_report(plan, kind)?;
+    validation::validate(plan, kind != UnitKind::Program)?;
+    if crate_name.is_empty() || !crate_name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
+        return Err(DriverError::Invocation("crate name must be a Rust identifier".into()));
+    }
     Ok(())
 }
 

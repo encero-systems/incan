@@ -462,34 +462,14 @@ fn incomplete_compact_member(
 /// An incomplete interface retains real scalar, compact note and helper bytes while validating borrowed nominal
 /// references.
 fn verify_incomplete_compact_publication() -> Result<(), String> {
-    use incan_mir_plan_native::record_types::{CheckedPrimitiveType, CheckedType};
     use incan_mir_plan_native::{
-        ADMITTED_MODULE_NOTE, EnumDeclaration, EnumVariant, POSITIONED_MODULE_PAGE, carrier_index,
-        compact_admission_pin, decode_whole_module_admission, encode_whole_module_admission,
+        ADMITTED_MODULE_NOTE, POSITIONED_MODULE_PAGE, carrier_index, compact_admission_pin,
+        decode_whole_module_admission, encode_whole_module_admission,
     };
     use sha2::{Digest, Sha256};
 
     let mut request = Request::new("incomplete-positioned-compact")?;
-    let mut layout = EnumDeclaration::new(
-        "Option_i64".into(),
-        false,
-        vec![
-            EnumVariant {
-                name: "None".into(),
-                fields: Vec::new(),
-            },
-            EnumVariant {
-                name: "Some".into(),
-                fields: vec![PlanType::Int],
-            },
-        ],
-        Vec::new(),
-        keyed_span(),
-    );
-    layout.semantic_key = Some(CheckedType::Generic(
-        "Option".into(),
-        vec![CheckedType::Primitive(CheckedPrimitiveType::Int)],
-    ));
+    let layout = compact_option_layout();
     let mut unchanged = unit_function("unchanged", 1);
     unchanged.locals.push(Local {
         ty: PlanType::Enum(carrier_index(0), layout.name.clone()),
@@ -581,6 +561,34 @@ fn verify_incomplete_compact_publication() -> Result<(), String> {
         "publication materialized settled events or revisited member names"
     );
     Ok(())
+}
+
+/// A checked `Option[int]` carrier whose pre-fold index crosses the compact admission boundary.
+fn compact_option_layout() -> incan_mir_plan_native::EnumDeclaration {
+    use incan_mir_plan_native::record_types::{CheckedPrimitiveType, CheckedType};
+    use incan_mir_plan_native::{EnumDeclaration, EnumVariant};
+
+    let mut layout = EnumDeclaration::new(
+        "Option_i64".into(),
+        false,
+        vec![
+            EnumVariant {
+                name: "None".into(),
+                fields: Vec::new(),
+            },
+            EnumVariant {
+                name: "Some".into(),
+                fields: vec![PlanType::Int],
+            },
+        ],
+        Vec::new(),
+        keyed_span(),
+    );
+    layout.semantic_key = Some(CheckedType::Generic(
+        "Option".into(),
+        vec![CheckedType::Primitive(CheckedPrimitiveType::Int)],
+    ));
+    layout
 }
 
 /// Decode the actual native inputs and require the helper order, keys and exact ABI-bound payload bytes.
@@ -892,14 +900,7 @@ fn settled_positioned_module_emits_one_compact_note() -> Result<(), String> {
     let note_digest = Sha256::digest(&encoded);
     let verified = compact_admission_pin([("m", note_digest.into())])?;
     assert_eq!(settled.pin, Some(verified));
-    let reread = crate::plan_modules::read_plan_module_admissions(&products, request.admissions.selection())?;
-    assert!(
-        settled
-            .definitions
-            .into_iter()
-            .eq(reread.into_iter().flat_map(|module| module.definitions)),
-        "the in-process fingerprints differ from the independently authenticated handoff"
-    );
+    require_matching_handoff(&request, settled.definitions)?;
     let note = decode_whole_module_admission(&encoded)?;
     assert_eq!(
         (note.module, note.output, note.digest, note.count, note.selection),
@@ -929,6 +930,22 @@ fn settled_positioned_module_emits_one_compact_note() -> Result<(), String> {
         hex::encode(Sha256::digest(&interface)),
     );
     assert_interface_plan_matches(&request, &unit)
+}
+
+/// Compare in-process definition fingerprints with what a separate native process authenticates from the selection.
+fn require_matching_handoff(
+    request: &Request,
+    definitions: Vec<incan_mir_plan_native::AdmittedDefinition>,
+) -> Result<(), String> {
+    let reread =
+        crate::plan_modules::read_plan_module_admissions(Path::new(&request.products), request.admissions.selection())?;
+    assert!(
+        definitions
+            .into_iter()
+            .eq(reread.into_iter().flat_map(|module| module.definitions)),
+        "the in-process fingerprints differ from the independently authenticated handoff"
+    );
+    Ok(())
 }
 
 /// Assert that the interface plan a request recorded encodes exactly as the unit plan it was built from.
