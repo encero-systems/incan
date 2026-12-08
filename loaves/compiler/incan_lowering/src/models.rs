@@ -284,7 +284,8 @@ pub fn model_prefix(
         let fields = field_path(tables, referent, &value.projection, count)?;
         return place(Projection::DerefFields(fields));
     }
-    // An enum method's shared receiver reads the whole enum through its reference.
+    // An enum method's shared receiver reads the whole enum through its reference. A lent enum, an optional or result
+    // input say, reads a narrowed payload through it.
     match slot_type {
         PlanType::TupleRef(elements) => {
             if count == 0 {
@@ -294,10 +295,12 @@ pub fn model_prefix(
             return place(Projection::DerefFields(fields));
         }
         PlanType::EnumRef(owner, name) => {
+            let referent = PlanType::Enum(*owner, name.clone());
             if count == 0 {
-                return place(Projection::Deref(PlanType::Enum(*owner, name.clone())));
+                return place(Projection::Deref(referent));
             }
-            return Err("unsupported Body IR projection through an enum receiver".into());
+            let fields = field_path(tables, referent, &value.projection, count)?;
+            return place(Projection::DerefFields(fields));
         }
         _ => {}
     }

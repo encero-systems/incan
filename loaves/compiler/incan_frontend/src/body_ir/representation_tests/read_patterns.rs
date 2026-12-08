@@ -514,8 +514,8 @@ def matched(seed: Owned[int]) -> int:
 }
 
 /// Only an input whose checked type has a shared executable form borrows at entry. A generator that the callee
-/// advances and a dictionary that a standard method reads keep their by-value inputs, while the model, text, bytes
-/// and list inputs beside them borrow.
+/// advances keeps its by-value input, while the dictionary a standard method reads and the model, text, bytes and
+/// list inputs beside it borrow.
 #[test]
 fn shared_inputs_require_a_shared_executable_form() -> Result<(), Box<dyn std::error::Error>> {
     let source = r#"
@@ -542,7 +542,7 @@ def lookup(table: dict[str, int], item: Item, text: str, data: bytes, items: lis
     let shared = incan_semantics_core::IncanInputAccess::InferredShared;
     let expected = vec![
         ("advance", vec![inferred, shared]),
-        ("lookup", vec![inferred, shared, shared, shared, shared]),
+        ("lookup", vec![shared, shared, shared, shared, shared]),
     ];
     let mut actual = Vec::new();
     for (name, _) in &expected {

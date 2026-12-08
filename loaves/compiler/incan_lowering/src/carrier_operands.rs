@@ -159,6 +159,16 @@ pub fn boundary_plan_operand(
     }
     // A borrowed source model that reaches a destination owning one was admitted by the checker there, so it is cloned.
     match (&source, target) {
+        (PlanType::TupleRef(from) | PlanType::TupleMutRef(from), PlanType::Tuple(to))
+            if let OperandKind::Copy(place) | OperandKind::Move(place) = value.kind =>
+        {
+            let snapshot = clone_tuple_operand(builder, place, span)?;
+            return if from == to {
+                Ok(snapshot)
+            } else {
+                converted_tuple_operand(builder, snapshot, from, to, span)
+            };
+        }
         (PlanType::Tuple(from), PlanType::Tuple(to)) => {
             if source != *target {
                 return converted_tuple_operand(builder, value, from, to, span);
@@ -189,8 +199,19 @@ pub fn boundary_plan_operand(
         }
         _ => {}
     }
-    let mut operand = value;
-    if source == PlanType::FrozenStr && frozen_text_union_member(builder, target)? {
+    inject_boundary_value(builder, value, &source, target, span)
+}
+
+/// Materialize the checked union or carrier injection after explicit representation conversions have settled.
+/// A native alias keeps its target type and transfers the same storage and drop obligation.
+fn inject_boundary_value(
+    builder: &mut Builder,
+    mut operand: Operand,
+    source: &PlanType,
+    target: &PlanType,
+    span: &SourceSpan,
+) -> Result<Operand, String> {
+    if *source == PlanType::FrozenStr && frozen_text_union_member(builder, target)? {
         let text = display_plan_operand(builder, operand, span)?;
         operand = read_place(text, true, span);
     }
