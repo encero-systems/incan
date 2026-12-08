@@ -1,8 +1,13 @@
 """A stored payload that cannot be read is an I/O failure, never damage to report, replace or quarantine."""
 
 from rust::std::fs import Permissions, set_permissions
+from rust::std::mem import drop
 from rust::std::os::unix::fs import PermissionsExt
+from std.fs import Path
 from std.tempfile import TemporaryDirectory
+from bakery_roots import collect
+from home_paths import BakeryLocation
+from store_status import store_status
 from pub::incan_platform.store.disk import root as disk_root
 from pub::incan_platform.store.failure_kind import StoreFailure
 from pub::incan_platform.store.payloads import checked_payload, payload_intact, payload_path, put_payload
@@ -11,6 +16,37 @@ from pub::incan_platform.error_text import io_result, store_result
 
 # The read-only mode a stored payload keeps, `0o444`.
 const STORED_MODE: u32 = 292
+
+
+pub def test_collection_reports_and_reclaims_an_abandoned_relink_payload() -> Result[None, str]:
+    """Preparing a replacement, then abandoning it before publication, leaves reclaimable bytes in the store."""
+    scratch = io_result(TemporaryDirectory.try_new())?
+    store = scratch.path().joinpath("bakery")
+    root = disk_root(store.0)
+    source = scratch.path().joinpath("replacement")
+    contents = b"unpublished relink replacement"
+    io_result(source.write_bytes(contents))?
+    prepared = store_result(put_payload(root, disk_root(source.0)))?
+    digest = prepared.digest.clone()
+    stored = payload_path(root, digest)
+    interrupted = Path(f"{stored.value}.42.tmp")
+    io_result(interrupted.write_bytes(b"partial"))?
+    bytes = len(contents) + len("partial")
+    location = BakeryLocation(path=store, source="default")
+    during = store_status(location)?
+    assert during.collectable.payload_bytes == 0
+    assert during.retained_payload_bytes() == bytes
+    # Release the preparation without committing the record that would own it.
+    drop(prepared)
+    before = store_status(location)?
+    assert before.collectable.payload_bytes == bytes
+    assert before.retained_payload_bytes() == 0
+    collected = collect(store, 0)?
+    assert collected.payloads_removed == 2
+    assert collected.payload_bytes_reclaimed == bytes
+    assert not stored.is_file()
+    assert not interrupted.is_file()
+    return Ok(None)
 
 
 pub def test_an_unreadable_payload_is_an_io_failure_and_stays_in_place() -> Result[None, str]:

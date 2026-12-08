@@ -156,11 +156,16 @@ pub def installed_versions(carrier: Path) -> Result[list[str], str]:
 pub def installed_libraries() -> Result[list[Path], str]:
     """
     The native libraries the selected installation links into builds, which collection keeps whatever project
-    registered them; a home with nothing installed links none.
+    registered them. Read the selected page, or its installation description if the home has yet to admit it.
+    Retention inspection never admits an installation as a side effect.
     """
-    if not toolchain_directory()?.joinpath("toolchain.json").is_file():
+    selected = toolchain_directory()?
+    if not selected.joinpath("toolchain.json").is_file():
         return Ok([])
-    return Ok([Path(native.path) for native in load_toolchain()?.externs])
+    directory = io_result(selected.resolve())?
+    if let Some(page) = recall_installation(directory)?:
+        return Ok([Path(native.path) for native in page.toolchain.select().externs])
+    return Ok([Path(native.path) for native in parsed_without_admission(directory)?.externs])
 
 
 pub def load_toolchain_at(directory: Path) -> Result[Toolchain, str]:
