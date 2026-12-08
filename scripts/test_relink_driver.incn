@@ -916,14 +916,12 @@ def test_same_version_relink_detects_installed_support_source_changes() -> Resul
 
 
 def test_a_home_relink_builds_this_trees_oven_when_its_source_identity_is_missing() -> Result[None, str]:
-    """
-    A missing Oven source record calls for a new Oven even when the unit schema agrees. The home's pair builds it
-    before the driver changes, using the seed's tool source. If that build refuses, the home keeps its installation.
-    """
+    """An explicit seed supplies the helper while the driver and Oven build from the live tree."""
     temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     home = observed_home(root, false)?
     relink = observed_home_relink(root, home, home_oven("unadmitted_rust"))?
+    write(relink.repo.joinpath("loaves/kernel/incan_lang/relink-marker"), "working")?
     before = digest(home.joinpath("bin/incan"))?
     match run(relink):
         Ok(_) => assert false, "the fixture's home Oven builds no Oven"
@@ -931,7 +929,7 @@ def test_a_home_relink_builds_this_trees_oven_when_its_source_identity_is_missin
             assert reason.startswith("relink stopped before the driver changed, and the home is unchanged"), reason
             assert "source identity requires a replacement Oven" in reason, reason
     observed = read(root.joinpath("requests"))?
-    assert observed == "source\nhelper:seed\ndriver:candidate\noven:seed\n", observed
+    assert observed == "source\nhelper:seed\ndriver:working\noven:working\n", observed
     driver = manifest_path(home.joinpath(TOOLCHAIN_DIRECTORY), "driver")?
     assert driver.endswith("bin/incan-rustc-driver-a"), driver
     assert digest(home.joinpath("bin/incan"))? == before, "a stopped relink replaced the Oven"
