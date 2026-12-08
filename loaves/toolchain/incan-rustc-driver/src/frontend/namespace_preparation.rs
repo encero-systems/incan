@@ -10,7 +10,7 @@ use incan_frontend::checker_records::NamespacePlanningSource;
 use incan_frontend::typechecker::executable_frames::{
     ExecutableScopeRecords, encode_namespace_plan_roster, has_deferred_declaration,
 };
-use incan_lowering::{NamespaceBodyDemand, NamespaceExecutableSource};
+use incan_lowering::{NamespaceBodyDemand, NamespaceExecutableSource, namespace_nominal_frames};
 use incan_semantics_core::body_ir::{
     Body, BodyIrModule, CallableParamDefault, CallableTarget, Callee, DefaultComputation, Rvalue, Statement,
     StatementKind, constructed_rust_items,
@@ -105,10 +105,12 @@ pub(super) fn project(
 ) -> Result<NamespacePlanningProjection, String> {
     let mut constructed_rust = BTreeSet::new();
     constructed_rust_items(module, &mut constructed_rust);
-    let declarations = encode_namespace_plan_roster(source, module, scopes)
+    let nominal_frames = namespace_nominal_frames(module);
+    let declarations = encode_namespace_plan_roster(source, module, scopes, &nominal_frames)
         .map_err(|error| format!("checked namespace declarations for {source}: {error}"))?;
     Ok(NamespacePlanningProjection {
         declarations,
+        nominal_frames,
         preparation: NamespacePreparationRecord {
             calls: call_sites(module),
             constructed_rust,

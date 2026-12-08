@@ -8,7 +8,7 @@ use incan_frontend::body_ir::retained_dependency_call_targets;
 use incan_frontend::checker_records::{NamespaceDeclarationUse, NamespacePlanningSource};
 use incan_frontend::typechecker::executable_frames::nominal_planning::{decode_nominal_frames, encode_nominal_frames};
 use incan_frontend::typechecker::executable_frames::{NamespaceDefaultRows, open_namespace_plan_roster};
-use incan_lowering::{PlanFrameSource, RecordedLayouts, namespace_nominal_frames, namespace_plan_frames};
+use incan_lowering::{PlanFrameSource, RecordedLayouts, namespace_plan_frames};
 use incan_semantics_core::body_ir::{Body, BodyIrModule, DefaultComputation};
 use incan_semantics_core::semantic_digest::{DigestError, enum_layout_witness, model_layout_witness};
 use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, encode_incan_symbol_identity};
@@ -249,7 +249,7 @@ impl LayoutPages {
         (ir, text): (&mut BodyIrModule, &str),
         admitted: &BTreeSet<&CompilerNodeId>,
         digest: String,
-        preparation: NamespacePlanningProjection,
+        mut preparation: NamespacePlanningProjection,
         output: &Path,
         recorded: &mut RecordedLayouts,
     ) -> Result<(), String> {
@@ -294,14 +294,15 @@ impl LayoutPages {
         let frames = namespace_plan_frames(ir, text, admitted);
         layouts.sort_unstable_by(|left, right| left.identity.cmp(&right.identity));
         let call_targets = retained_dependency_call_targets(ir);
-        let nominal_frames = namespace_nominal_frames(ir);
+        let nominal_frames = std::mem::take(&mut preparation.nominal_frames);
         let nominal_payload = if nominal_frames.is_empty() {
             Vec::new()
         } else {
             encode_nominal_frames(&nominal_frames)?
         };
         let bytes = encode_namespace_layouts(digest, layouts, &frames, call_targets, nominal_payload, preparation)?;
-        recorded.record_plan_frames(ir.module_id.path(), frames, nominal_frames)?;
+        let revision = hex::encode(Sha256::digest(&bytes));
+        recorded.record_plan_frames(ir.module_id.path(), frames, nominal_frames, revision)?;
         let directory = output.join(namespace_layout_output_directory());
         std::fs::create_dir_all(&directory).map_err(|error| {
             format!(
