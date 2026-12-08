@@ -291,6 +291,12 @@ impl TypeChecker {
                 let SymbolKind::Variable(info) = &binding.symbol.kind else {
                     return None;
                 };
+                if binding
+                    .canonical
+                    .is_some_and(|identity| identity.kind == incan_semantics_core::SemanticSourceTargetKind::Const)
+                {
+                    return None;
+                }
                 Some(Capture {
                     name: name.clone(),
                     ty: info.ty.clone(),

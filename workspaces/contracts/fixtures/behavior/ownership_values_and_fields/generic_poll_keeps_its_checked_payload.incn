@@ -1,0 +1,22 @@
+# behavior: A selected generic iterator poll supplies the checked payload to its match arm (#3531).
+# expect-stdout:
+#   first
+
+
+from std.derives.collection import Iterator, ListIterator
+from std.derives.copying import Clone
+
+
+def first[T with Clone](mut source: ListIterator[T], label: str) -> Option[T]:
+    name = label
+    match source.__next__():
+        Some(item) =>
+            println(name)
+            return Some(item)
+        None => return None
+
+
+def main() -> None:
+    match first(ListIterator(items=[4], index=0), "first"):
+        Some(item) => assert item == 4
+        None => assert false

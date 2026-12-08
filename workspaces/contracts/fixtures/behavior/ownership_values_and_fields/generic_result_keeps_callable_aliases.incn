@@ -1,0 +1,39 @@
+# behavior: A generic call returns both checked callable values in its owned result (#3531).
+# expect-stdout:
+#   6:8
+
+from std.traits.callable import Callable1
+
+
+model Adapter[F with (Clone, Callable1[int, int])]:
+    callback: F
+
+    def apply(self, value: int) -> int:
+        callback = self.callback
+        return callback(value)
+
+
+def keep[F with (Clone, Callable1[int, int])](callback: F) -> Adapter[F]:
+    return Adapter(callback=callback)
+
+
+def pair[T, U](callback: (T) -> U) -> tuple[(T) -> U, (T) -> U]:
+    alias = callback
+    return (callback, alias)
+
+
+def double(value: int) -> int:
+    return value * 2
+
+
+def main() -> None:
+    callbacks = pair(double)
+    first = callbacks[0]
+    second = callbacks[1]
+    println(f"{first(3)}:{second(4)}")
+    prefix = "row"
+    adapter = keep((value) => value + len(prefix))
+    alias = adapter
+    assert adapter.apply(4) == 7
+    assert alias.apply(5) == 8
+    assert prefix == "row"
