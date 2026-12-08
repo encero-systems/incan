@@ -7,7 +7,7 @@ use std::sync::Arc;
 use incan_mir_plan_native::{
     AdmittedFunction, AdmittedPlacement, Carrier, EnumDeclaration, EventPosition, ExternalFunction, Function,
     FunctionSlot, GenericEnumDeclaration, GenericModelDeclaration, ModelDeclaration, NominalReference, PlanExport,
-    PlanType, SourceSpan, UnitNominals, decode_lowering_event, resolve_nominals, source_span, unresolved_nominal,
+    PlanType, SourceSpan, UnitNominals, open_lowering_event, resolve_nominals, source_span, unresolved_nominal,
 };
 use incan_semantics_core::body_ir::{Body, BodyIrModule};
 use incan_semantics_core::{
@@ -17,7 +17,7 @@ use internal_models_native::namespace_layout_records::PlanFrameWitness;
 
 use crate::async_::{async_entry, async_test_name, boxed_future_constructor, evaluator_name};
 use crate::body_positions::indexed_body_positions;
-use crate::checked_values::{indexed_location, line_starts, location};
+use crate::checked_values::{indexed_location, location};
 use crate::classes::{body_module_identity, function_name, is_program_entry};
 use crate::decorator_caches::DecoratorFrame;
 use crate::frame_instances::{
@@ -32,12 +32,13 @@ use crate::method_refusals::FrameRefusal;
 use crate::namespace_executable::NamespaceBodyDemand;
 use crate::nominal_records::{plan_frame_witness, product_nominal_table, retain_named_scalar, sync_carriers};
 use crate::plan_indices::table_position;
-use crate::plan_modules::{AdmittedProduct, ModulePage, PlanAdmissions, admitted_page, report_admitted};
+use crate::plan_modules::{AdmittedProduct, ModulePage, PlanAdmissions};
 use crate::plan_product_inputs::{
     ProductInputs, linked_crates, ordinary_product_inputs, producer_generation, recorded_meaning,
 };
 use crate::producer_trace::{enter_producer, finish_producer};
 use crate::program_context::ProgramContext;
+
 use crate::resident_products::{FinalizedMember, FinalizedSlots, RestoreInputs};
 use crate::runtime_calls::sealed_runtime_path;
 use crate::scalar_store::{
@@ -47,6 +48,11 @@ use crate::scalar_store::{
 use crate::trace_channel::{emit, frame_product, tracing_products};
 use crate::traits::is_lazy_method_body;
 use crate::type_parameters::{Instance, merge_instance_requests, request_instance};
+
+#[path = "program_modules.rs"]
+pub(crate) mod modules;
+
+use modules::{ModuleContext, ModuleEffects, OrdinaryModule};
 
 /// Emitted frames in the immutable checked body inventory, indexed without retaining executable snapshots.
 #[derive(Clone, Debug, Default)]
@@ -88,9 +94,6 @@ pub fn no_emitted_frames() -> EmittedFrames {
 #[allow(clippy::too_many_arguments)]
 pub fn lower_ordinary_bodies(
     context: &BodyIrModule,
-    source_context: &BodyIrModule,
-    source_files: &BTreeMap<String, String>,
-    package_versions: &BTreeMap<String, String>,
     program: &mut ProgramContext,
     owners: &[String],
     sources: &[String],
@@ -105,11 +108,9 @@ pub fn lower_ordinary_bodies(
     trace: bool,
     scalar_products: Option<String>,
     scalar_bodies: &BTreeMap<CompilerNodeId, String>,
-    overflow_checks: bool,
     record_report: Option<&str>,
     admitted_records: &mut PlanAdmissions,
 ) -> Result<(), crate::LoweringError> {
-    let _ = (source_context, source_files, package_versions, overflow_checks);
     let directory = scalar_products.as_deref();
     let mut keyed = KeyedProducts {
         directory,
@@ -128,76 +129,34 @@ pub fn lower_ordinary_bodies(
     }
     let mut names = function_names();
     let mut signatures = external_index();
+    let mut layout = (kind == "program" && admitted_records.selection().is_some())
+        .then(|| ModuleContext::new(inventories, context, &keyed, program.overflow_checks))
+        .flatten();
     for (index, owner) in owners.iter().enumerate() {
         let positions = module_bodies.get(owner).map(Vec::as_slice).unwrap_or_default();
-        // The module's admitted plan record and the functions restored from it; without a page every body takes the
-        // keyed route.
-        let page = admitted_page(keyed.directory, owner, keyed.generation.as_deref());
-        let positioned = kind == "program" && selected_positioned_page(admitted_records, owner, &page);
-        let placement_lines = if !page.events.is_empty() && page.inspect_placement {
-            line_starts(&sources[index])
-        } else {
-            Vec::new()
-        };
-        let frame = FrameSource {
+        OrdinaryModule {
+            owner,
             source: &sources[index],
             file: &files[index],
-            witnesses: if page.events.is_empty() {
-                &[]
-            } else {
-                program.recorded.plan_frames(owner)?
-            },
-        };
-        let retained = if positioned {
-            sync_carriers(&mut keyed.nominals, intrinsics);
-            positioned_slots(&page, positions, context, program, emitted_frames, &frame, &keyed)
-        } else {
-            None
-        };
-        let seeding = positioned && retained.is_none();
-        let mut admission = ModuleAdmission {
-            page: &page,
-            placement_lines: &placement_lines,
-            restored: Vec::new(),
-            products: Vec::new(),
-            seeding,
-            retained,
-            finalized: FinalizedSlots::new(),
-        };
-        let ordinary = lower_ordinary_module_frames(
+            positions,
+            kind,
+            is_entry: index == entry,
+        }
+        .settle(
             context,
             program,
-            positions,
-            &frame,
-            owner,
-            kind,
-            index == entry,
             tests,
             intrinsics,
             inventories,
             emitted_frames,
             unions,
             trace,
+            layout.as_mut(),
             &mut keyed,
-            &mut admission,
             &mut names,
             &mut signatures,
-        )?;
-        let positioned_content = admission.authenticated_positioned_content(owner, ordinary, positioned)?;
-        report_admitted(
             admitted_records,
-            record_report,
-            owner,
-            admission.restored,
-            admission.products,
-            ordinary,
-            page.inspect_placement,
-            keyed.directory,
-            positioned_content,
         )?;
-        if positioned && ordinary != 0 && ordinary == admission.finalized.len() && ordinary == page.events.len() {
-            page.keep_finalized(admission.finalized);
-        }
     }
     Ok(())
 }
@@ -280,6 +239,7 @@ fn lower_ordinary_module_frames(
             );
         }
         emitted_frames.record(body, position);
+        let helper_count = synthesized.len();
         append_synthesized(&mut inventories.functions, names, synthesized)?;
         append_async_entry(
             context,
@@ -300,6 +260,11 @@ fn lower_ordinary_module_frames(
             intrinsics,
             program.recorded.is_generator(body)?,
         )?;
+        if let Some(effects) = &mut admission.module_effects
+            && effects.note_runtime(&runtime, helper_count).is_err()
+        {
+            admission.module_effects = None;
+        }
         merge_indexed(&mut inventories.externals, signatures, runtime)?;
     }
     Ok(ordinary)
@@ -369,6 +334,7 @@ pub struct ModuleAdmission<'a> {
     seeding: bool,
     retained: Option<BTreeMap<CompilerNodeId, Arc<FinalizedMember>>>,
     finalized: FinalizedSlots,
+    module_effects: Option<ModuleEffects>,
 }
 
 impl ModuleAdmission<'_> {
@@ -396,6 +362,9 @@ impl ModuleAdmission<'_> {
 
     /// Record a received product and the helper names emitted with it.
     fn report_product(&mut self, payload: &AdmittedPayload, frames: &[Function]) {
+        if let Some(effects) = &mut self.module_effects {
+            effects.note_requests(&payload.requests);
+        }
         self.products.push(AdmittedProduct {
             key: payload.event.key.clone(),
             digest: payload.digest.clone(),
@@ -444,11 +413,8 @@ fn positioned_slots(
         let key = (inputs.digest(), identity, placement.span.column);
         let (kept_key, member) = slots.get_key_value(&key)?;
         carries_helpers |= member.lending.is_none();
-        let placed = &member.product.function;
-        let nominals = placed.nominals();
-        if !placed.applies_to(&member.applicability, &keyed.linked, &allows)
-            || nominals.len() != member.references.len()
-        {
+        let nominals = &member.nominals;
+        if !member.applicability.applies_to(&keyed.linked, &allows) || nominals.len() != member.references.len() {
             return None;
         }
         for (nominal, reference) in nominals.iter().zip(&member.references) {
@@ -506,14 +472,13 @@ fn lower_ordinary_frame(
         .and_then(|slots| slots.remove(&body.direct_call_id))
         && let Some((slot, runtime)) = &member.lending
     {
-        let event = &member.product.event;
         admission.restored.push(AdmittedFunction {
             function: slot.name.clone(),
-            identity: event.identity.clone(),
+            identity: member.identity.clone(),
             references: member.references.iter().map(event_reference).collect(),
             placement: None,
         });
-        admission.report_product(&member.product, &[]);
+        admission.products.push(member.product.clone());
         frame_product("direct", "ordinary", &frame_label(body));
         return Ok((slot.clone(), runtime.clone(), Vec::new(), Vec::new()));
     }
@@ -836,9 +801,9 @@ fn restore_admitted(
         positions: current,
     };
     let restored = admission.page.restored(&inputs, || {
-        let event = admission.page.event_bytes(&name).ok_or("its page event is gone")?;
+        let event = admission.page.event_view(&name).ok_or("its page event is gone")?;
         admitted_payload(
-            event,
+            &event,
             span,
             &name,
             program.overflow_checks,
@@ -899,7 +864,7 @@ fn restore_admitted(
             .then_some((&restored.slot, restored.runtime.as_slice()));
         admission.finalized.insert(
             key,
-            FinalizedMember::retain(payload, resolved, lending, restored.applicability),
+            FinalizedMember::retain(&payload, resolved, lending, restored.applicability),
         );
     }
     admission.restored.push(AdmittedFunction {
@@ -913,7 +878,7 @@ fn restore_admitted(
 
 /// The node positions the page event of `function` recorded, read from this request's page.
 fn recorded_nodes(page: &ModulePage, function: &str) -> Option<Vec<EventPosition>> {
-    let event = decode_lowering_event(page.event_bytes(function)?).ok()?;
+    let (event, _) = open_lowering_event(&page.event_view(function)?).ok()?;
     Some(event.positions)
 }
 
