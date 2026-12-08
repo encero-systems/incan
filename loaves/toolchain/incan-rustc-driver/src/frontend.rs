@@ -918,7 +918,14 @@ fn plan_lowering_attempt(
         }
     };
     planned.map_err(|error| {
-        request.receipt.deterministic();
+        // A selected cache page can change independently of the user's source and native input identity.
+        // Only a refusal of the current program can be replayed under that identity.
+        if matches!(
+            &error,
+            incan_lowering::LoweringError::Refused(_) | incan_lowering::LoweringError::Loaf(_)
+        ) {
+            request.receipt.deterministic();
+        }
         checked_program::executable_diagnostics::lowering_refusal(error, program, request.loaves).into()
     })
 }

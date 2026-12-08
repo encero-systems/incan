@@ -5,9 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use incan_mir_plan_native::{
-    AdmittedFunction, AdmittedPlacement, Carrier, EnumDeclaration, EventPosition, ExternalFunction, Function,
-    FunctionSlot, GenericEnumDeclaration, GenericModelDeclaration, ModelDeclaration, NominalReference, PlanExport,
-    PlanType, SourceSpan, UnitNominals, open_lowering_event, resolve_nominals, source_span, unresolved_nominal,
+    AdmittedFunction, AdmittedPlacement, Carrier, EnumDeclaration, EventPosition, EventReference, ExternalFunction,
+    Function, FunctionSlot, GenericEnumDeclaration, GenericModelDeclaration, ModelDeclaration, NominalReference,
+    PlanExport, PlanType, SourceSpan, UnitNominals, open_lowering_event, resolve_nominals, source_span,
+    unresolved_nominal,
 };
 use incan_semantics_core::body_ir::{Body, BodyIrModule};
 use incan_semantics_core::{
@@ -52,7 +53,7 @@ use crate::type_parameters::{Instance, merge_instance_requests, request_instance
 #[path = "program_modules.rs"]
 pub(crate) mod modules;
 
-use modules::{ModuleContext, ModuleEffects, OrdinaryModule};
+use modules::{ModuleContext, ModuleEffects, ModuleReuse, OrdinaryModule};
 
 /// Emitted frames in the immutable checked body inventory, indexed without retaining executable snapshots.
 #[derive(Clone, Debug, Default)]
@@ -129,12 +130,13 @@ pub fn lower_ordinary_bodies(
     }
     let mut names = function_names();
     let mut signatures = external_index();
-    let mut layout = (kind == "program" && admitted_records.selection().is_some())
+    let mut layout = (kind == "program" && directory.is_some() && record_report.is_some())
         .then(|| ModuleContext::new(inventories, context, &keyed, program.overflow_checks))
         .flatten();
+    let (mut members, mut recorded, mut resident) = (0, 0, 0);
     for (index, owner) in owners.iter().enumerate() {
         let positions = module_bodies.get(owner).map(Vec::as_slice).unwrap_or_default();
-        OrdinaryModule {
+        let reused = OrdinaryModule {
             owner,
             source: &sources[index],
             file: &files[index],
@@ -157,6 +159,25 @@ pub fn lower_ordinary_bodies(
             &mut signatures,
             admitted_records,
         )?;
+        match reused {
+            ModuleReuse::Members => members += 1,
+            ModuleReuse::Recorded => recorded += 1,
+            ModuleReuse::Resident => resident += 1,
+        }
+    }
+    if std::env::var_os("INCAN_NATIVE_TIMING").is_some()
+        && kind == "program"
+        && let Ok(timestamp) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+    {
+        emit(
+            "native_timing",
+            "OVEN_TRACE",
+            &format!(
+                "plan-module-reuse\t{}\t{}\t{members}\t{recorded}\t{resident}",
+                std::process::id(),
+                timestamp.as_nanos()
+            ),
+        );
     }
     Ok(())
 }
@@ -361,9 +382,16 @@ impl ModuleAdmission<'_> {
     }
 
     /// Record a received product and the helper names emitted with it.
-    fn report_product(&mut self, payload: &AdmittedPayload, frames: &[Function]) {
+    fn report_product(
+        &mut self,
+        payload: &AdmittedPayload,
+        function: &Function,
+        frames: &[Function],
+        references: &[EventReference],
+    ) {
         if let Some(effects) = &mut self.module_effects {
             effects.note_requests(&payload.requests);
+            effects.note_member(function, frames, references);
         }
         self.products.push(AdmittedProduct {
             key: payload.event.key.clone(),
@@ -472,10 +500,14 @@ fn lower_ordinary_frame(
         .and_then(|slots| slots.remove(&body.direct_call_id))
         && let Some((slot, runtime)) = &member.lending
     {
+        let references: Vec<_> = member.references.iter().map(event_reference).collect();
+        if let Some(effects) = &mut admission.module_effects {
+            effects.note_member(slot, &[], &references);
+        }
         admission.restored.push(AdmittedFunction {
             function: slot.name.clone(),
             identity: member.identity.clone(),
-            references: member.references.iter().map(event_reference).collect(),
+            references,
             placement: None,
         });
         admission.products.push(member.product.clone());
@@ -528,6 +560,11 @@ fn lower_ordinary_frame(
             positions,
         ) && let Some(requests) = restore_requests(&encoded, context, Some(program))
         {
+            if let Some(effects) = &mut admission.module_effects {
+                effects.note_requests(&encoded);
+                let selected: Vec<_> = references.iter().map(event_reference).collect();
+                effects.note_member(&function, &frames, &selected);
+            }
             report_scalar(
                 keyed.report,
                 &owner.event(
@@ -568,6 +605,7 @@ fn lower_ordinary_frame(
         &owner,
         inputs.as_ref(),
         NamespaceBodyDemand::OrdinaryFrame { page_miss },
+        admission.module_effects.as_mut(),
     )
 }
 
@@ -584,6 +622,7 @@ fn lower_fresh_ordinary_frame(
     owner: &RecordOwner,
     inputs: Option<&ProductInputs<'_>>,
     demand: NamespaceBodyDemand,
+    effects: Option<&mut modules::ModuleEffects>,
 ) -> Result<OrdinaryFrame, FrameRefusal> {
     let executable = program.recorded.executable(body, demand)?;
     let attempt = enter_producer(
@@ -604,7 +643,16 @@ fn lower_fresh_ordinary_frame(
         DecoratorFrame::Normal,
     )?;
     finish_producer(attempt, "produced");
-    record_lowered_ordinary(body, &lowered, intrinsics, keyed, owner, inputs, (context, program))?;
+    record_lowered_ordinary(
+        body,
+        &lowered,
+        intrinsics,
+        keyed,
+        owner,
+        inputs,
+        (context, program),
+        effects,
+    )?;
     let (function, runtime, pending, synthesized) = lowered;
     Ok((function.into(), runtime, pending, synthesized))
 }
@@ -618,6 +666,7 @@ fn record_lowered_ordinary(
     owner: &RecordOwner,
     inputs: Option<&ProductInputs<'_>>,
     (context, program): (&BodyIrModule, &ProgramContext),
+    effects: Option<&mut modules::ModuleEffects>,
 ) -> Result<(), String> {
     let (function, runtime, pending, synthesized) = lowered;
     let mut kept = false;
@@ -641,6 +690,11 @@ fn record_lowered_ordinary(
                 ) {
                     Ok(references) => {
                         kept = true;
+                        if let Some(effects) = effects {
+                            effects.note_requests(&requests);
+                            let selected: Vec<_> = references.iter().map(event_reference).collect();
+                            effects.note_member(function, synthesized, &selected);
+                        }
                         let event = owner.event(
                             directory,
                             witness,
@@ -855,7 +909,7 @@ fn restore_admitted(
     } else {
         None
     };
-    admission.report_product(&payload, &restored.frames);
+    admission.report_product(&payload, &restored.slot, &restored.frames, &references);
     if admission.seeding && !moved && restored.slot.future_callee.is_none() && requests.is_empty() {
         let key = (inputs.digest(), current_identity.clone(), span.column);
         let lending = restored

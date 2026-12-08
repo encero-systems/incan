@@ -14,12 +14,14 @@ from pub::incan_mir_plan import (
     MAX_PLAN_MODULE_SELECTION_BYTES,
     PARTIAL_MODULE_NOTE,
     PLAN_MODULE_FAMILY,
+    PLAN_MODULE_REUSE_REPORT,
     WHOLE_ADMISSION_SELECTOR,
     PlanModuleFunction,
     PlanModuleValue,
     WholeModuleAdmission,
     decode_whole_module_admission,
     encode_plan_module,
+    encode_plan_module_with_reuse,
 )
 from pub::internal_models.records import ReadWitness, ReadScope, RecordRequest, RecordKey, encode_record_key
 from compiler_source_projection import positioned_source_key
@@ -35,6 +37,7 @@ from compiler_positioned_demands import refresh_positioned_demand
 from compiler_prepared_records import PreparedBodyRecordSource, prepared_product_request
 from jec import begin as begin_work, record as record_work
 from error_text import encoding_result
+from files import read_bytes
 from pub::incan_platform.error_text import io_result
 
 pub model StagedPlan:
@@ -78,10 +81,16 @@ def ordered_plans(plans: list[StagedPlan]) -> Result[list[StagedPlan], str]:
     return Ok([ordered[name] for name in sorted([name for name in ordered.keys()])])
 
 
-def module_value(plans: list[StagedPlan]) -> Result[bytes, str]:
-    """Encode the plan-module record of non-empty, already ordered `plans`, named by the first plan's module."""
+def module_value(plans: list[StagedPlan], report: Option[Path]) -> Result[bytes, str]:
+    """Commit a complete module's compiler-authored effects alongside its exact positioned function products."""
     functions = [plan.function for plan in plans]
-    return encode_plan_module(PlanModuleValue(module=plans[0].module, functions=functions)).map_err(
+    module = plans[0].module
+    mut reuse: bytes = b""
+    if let Some(output) = report:
+        page = output.joinpath(hexlify(module.encode("utf-8")) + PLAN_MODULE_REUSE_REPORT)
+        if page.is_file():
+            reuse = read_bytes(page)?
+    return encode_plan_module_with_reuse(PlanModuleValue(module=module, functions=functions), reuse).map_err(
         (error) => f"plan-module record refused: {error:?}",
     )
 
@@ -463,6 +472,7 @@ pub def stage_plan_modules(
     admitted: list[AdmittedPlanModule],
     cutoff: EditCutoff = EditCutoff(),
     plan_reads: PlanReads = PlanReads(),
+    report: Option[Path] = None,
 ) -> Result[tuple[list[RecordKey], int, Dict[str, str]], str]:
     """
     Keep one plan record per module current, and return the records of the modules the compiler restored.
@@ -532,7 +542,7 @@ pub def stage_plan_modules(
         if len(plans) == 0:
             continue
         attempt = enter_producer("oven", "plan-module", file, "fold")
-        value = module_value(plans)?
+        value = module_value(plans, report)?
         finish_producer(attempt, "produced")
         key = plan_module_key(origin, file, value)
         # A folded module can publish independent order only when every function supplies the same proof.

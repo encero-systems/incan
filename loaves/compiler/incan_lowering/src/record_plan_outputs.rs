@@ -402,8 +402,14 @@ fn finalize_plan_products<'a>(
             &event.product,
         )?;
         finish_producer(attempt, "produced");
-        if last != event.product {
-            event.product = last;
+        if last.encoded != event.product {
+            event.product = last.encoded;
+            if let Some(order) = last.reference_order {
+                event.references = order
+                    .into_iter()
+                    .map(|position| event.references[position].clone())
+                    .collect();
+            }
             file_access::write_file(
                 &report.join(format!("{}.event", event.key)),
                 &encode_lowering_event(&event)?,

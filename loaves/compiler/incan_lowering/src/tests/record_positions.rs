@@ -7,8 +7,9 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use incan_mir_plan_native::{
-    Function, Local, PlanType, SourceSpan, TerminatorKind, block, decode_plan_function_record, decode_product_parts,
-    encode_product, product_identities, source_span, unit_nominals,
+    Function, Local, NominalKind, PlanType, ProductNominal, SourceSpan, TerminatorKind, block,
+    decode_plan_function_record, decode_product_parts, encode_product, product_identities, product_nominals,
+    source_span, unit_nominals,
 };
 
 use crate::file_access;
@@ -16,7 +17,7 @@ use crate::record_positions::{
     index_positions, indexed_product, place_positions, placed_record, positioned_product, relocate_product,
 };
 use crate::resident_products::resident_placed;
-use crate::scalar_store::{finalized_plan_product, record_scalar_inputs, retain_scalar, retained_scalar};
+use crate::scalar_store::{finalized_plan_product, record_scalar_inputs, retain_scalar, retained_scalar, scalar_path};
 
 /// A function whose block starts on one body line and whose return sits on another.
 fn positioned(name: &str, owner: &SourceSpan, statement_line: i64, exit_line: i64) -> Function {
@@ -243,6 +244,7 @@ fn finalization_matches_every_carried_frame_before_reusing_capture() -> Result<(
     assert!(placed == positioned_product(&product, &nodes, "positions.incn", 10, &mut Vec::new())?);
     let finalize = |reused: bool, frames: &[Function]| {
         finalized_plan_product(&text, &key, &function, reused, Vec::new(), &nodes, frames, &captured)
+            .map(|product| product.encoded)
     };
     assert!(finalize(false, &[frame.clone()])? == captured);
     assert!(finalize(true, &[frame])? == captured);
@@ -251,6 +253,67 @@ fn finalization_matches_every_carried_frame_before_reusing_capture() -> Result<(
     let replaced = finalize(false, &[changed])?;
     assert!(replaced != captured);
     assert!(file_access::read_file(&path)? == replaced);
+    let _ = std::fs::remove_dir_all(&directory);
+    Ok(())
+}
+
+/// A whole-program change can remove a captured layout. Reopening must use the final product's ordinal table.
+#[test]
+fn finalization_rebinds_the_changed_product_ordinals() -> Result<(), String> {
+    let directory = products("final-ordinals")?;
+    let products = directory.to_str().ok_or("non-UTF-8 product path")?;
+    let owner = source_span("positions.incn", 10, 1);
+    let mut captured = positioned("work", &owner, 11, 12);
+    for (index, name) in [(0, "Removed"), (1, "Kept")] {
+        captured.locals.push(Local {
+            ty: PlanType::Model(index, name.into()),
+            span: owner.clone(),
+        });
+    }
+    let references = product_nominals(&captured, &[], &[])?;
+    let identities = references
+        .iter()
+        .map(|reference| ProductNominal {
+            kind: NominalKind::Model,
+            identity: reference.name.clone(),
+            digest: format!("checked {}", reference.name),
+        })
+        .collect::<Vec<_>>();
+    let nodes = [(0, 1), (1, 5), (2, 5)];
+    let inputs = record_scalar_inputs("meaning", &captured.name, &owner, false, "reads", nodes.len());
+    retain_scalar(products, &inputs, &captured, &[], &identities, &nodes, &[], &[])?;
+    let path = scalar_path(products, &inputs)?;
+    let key = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .ok_or("product lacks a key")?;
+    let original = file_access::read_file(&path)?;
+
+    let mut current = captured;
+    current.locals.remove(1);
+    let finalized = finalized_plan_product(
+        products,
+        key,
+        &current,
+        false,
+        references.clone(),
+        &nodes,
+        &[],
+        &original,
+    )?;
+    let order = finalized
+        .reference_order
+        .ok_or("finalization kept the stale position table")?;
+    assert_eq!(order, [1]);
+    let event_positions = order
+        .into_iter()
+        .map(|position| references[position].clone())
+        .collect::<Vec<_>>();
+    let product = decode_plan_function_record(&finalized.encoded)?;
+    let placed = placed_record(&product.function, &nodes, owner.file.as_str(), owner.line)?;
+    assert!(placed.restore(&references, &BTreeSet::new()).is_err());
+    let (restored, _, _) = placed.restore(&event_positions, &BTreeSet::new())?;
+    assert!(restored == current);
     let _ = std::fs::remove_dir_all(&directory);
     Ok(())
 }

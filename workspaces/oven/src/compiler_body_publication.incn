@@ -1182,6 +1182,7 @@ def prepare_lowering_records(
         admitted,
         cutoff,
         plan_reads,
+        Some(report),
     )?
     # A complete request report can describe generated functions without giving them graph body witnesses.
     # The separate entry event proves the compiler covered the plan with graph products.

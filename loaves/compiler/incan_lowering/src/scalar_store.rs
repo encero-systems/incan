@@ -29,6 +29,7 @@ use crate::record_positions::{
 };
 use crate::resident_products::resident_placed;
 use crate::runtime_calls::sealed_runtime_path;
+use crate::trace_channel::emit;
 
 /// A record whose key is its checked meaning; its spans name Body IR nodes by ordinal through a request-local position
 /// map.
@@ -266,6 +267,14 @@ fn write_scalar_refusal(
         function: function.to_owned(),
         refusal: reason.to_owned(),
     };
+    if std::env::var_os("INCAN_NATIVE_TIMING").is_some() {
+        let fields = [identity, function, reason].map(|field| field.replace(['\n', '\r', '\t'], " "));
+        emit(
+            "native_timing",
+            "OVEN_TRACE",
+            &format!("lowering-refusal\t{}\t{}", std::process::id(), fields.join("\t")),
+        );
+    }
     let (key, encoded) = match inputs {
         Some(inputs) if !identity.is_empty() => {
             let key = scalar_key(inputs)?;
@@ -453,6 +462,12 @@ fn valid_record(encoded: &[u8], inputs: &[String]) -> bool {
     record_payload(encoded, inputs, None, &[]).is_some_and(|(placed, _)| placed.restores_at_own_ordinals())
 }
 
+/// A finalized event payload and, if its declaration order changed, the original references each new ordinal uses.
+pub struct FinalizedPlanProduct {
+    pub encoded: Vec<u8>,
+    pub reference_order: Option<Vec<usize>>,
+}
+
 /// Retain the whole-program plan's final function under a keyed product's unchanged inputs and lowering demand.
 ///
 /// 1. Read the product lowering retained or reused for this declaration, at the positions this request resolved.
@@ -469,7 +484,7 @@ pub fn finalized_plan_product(
     positions: &[(i64, i64)],
     frames: &[Function],
     reported: &[u8],
-) -> Result<Vec<u8>, String> {
+) -> Result<FinalizedPlanProduct, String> {
     // 1. The event key names the product by its complete producer inputs.
     let path = Path::new(directory).join(format!("{key}.incnfunction"));
     let encoded = std::fs::read(&path).map_err(|error| format!("cannot read plan-function product {error}"))?;
@@ -489,19 +504,20 @@ pub fn finalized_plan_product(
         if record.digest != plan_function_digest(&record.function, &record.requests)? {
             return Err("plan-function product digest disagrees with its capture".into());
         }
-        return Ok(encoded);
+        return Ok(FinalizedPlanProduct {
+            encoded,
+            reference_order: None,
+        });
     }
     let whole = product_nominals(function, &demand, frames)?;
     let mut nominals = Vec::with_capacity(whole.len());
+    let mut order = Vec::with_capacity(whole.len());
     for reference in &whole {
-        let named = references
-            .iter()
-            .zip(&identities)
-            .filter(|(candidate, _)| *candidate == reference)
-            .map(|(_, identity)| identity.clone())
-            .last();
-        match named {
-            Some(nominal) => nominals.push(nominal),
+        match references.iter().rposition(|candidate| candidate == reference) {
+            Some(position) => {
+                nominals.push(identities[position].clone());
+                order.push(position);
+            }
             None => {
                 return Err(format!(
                     "plan-function {} names a declaration its keyed product does not",
@@ -522,7 +538,10 @@ pub fn finalized_plan_product(
     )?;
     finish_producer(retried, "produced");
     if last == encoded {
-        return Ok(encoded);
+        return Ok(FinalizedPlanProduct {
+            encoded,
+            reference_order: None,
+        });
     }
     // 3. A reused product was already final when retained, so any difference is a lowering defect, never a refresh.
     if reused {
@@ -532,7 +551,11 @@ pub fn finalized_plan_product(
         ));
     }
     publish_record(directory, &record.inputs, &last)?;
-    Ok(last)
+    let reference_order = (whole != references).then_some(order);
+    Ok(FinalizedPlanProduct {
+        encoded: last,
+        reference_order,
+    })
 }
 
 /// A product restored once from its selected module page and its exact native publication identity.
