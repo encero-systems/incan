@@ -275,7 +275,7 @@ impl Liveness<'_> {
                             && overlaps
                                 .pairs
                                 .iter()
-                                .any(|pair| pair.owner_slot == slot && pair.uncloneable.is_none())
+                                .any(|pair| pair.owner_slot == slot && pair.allows_copy())
                     })
                 })
                 .collect::<Vec<_>>()

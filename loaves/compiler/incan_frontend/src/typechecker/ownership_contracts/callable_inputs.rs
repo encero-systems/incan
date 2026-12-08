@@ -74,14 +74,7 @@ impl CallableInputCheck {
             let InputRequirement::Overlap(pair) = &self.requirement else {
                 return None;
             };
-            let frame = frame?;
-            let projected = frame.params.get(pair.projected_slot)?.input_access;
-            let owner = frame.params.get(pair.owner_slot)?.input_access;
-            return if projected.is_shared() && matches!(owner, IncanInputAccess::Owned | IncanInputAccess::Inferred) {
-                pair.refusal()
-            } else {
-                None
-            };
+            return pair.refusal(frame?);
         };
         let target = &self.target.declaration_name;
         let error = match frame.and_then(|frame| frame.params.get(*slot)) {
@@ -541,7 +534,7 @@ impl TypeCheckInfo {
         self.protocols.call_input_overlaps.values().flat_map(|call| {
             call.pairs
                 .iter()
-                .filter(|pair| pair.uncloneable.is_some())
+                .filter(|pair| !pair.allows_copy())
                 .map(|pair| CallableInputCheck {
                     target: call.target.clone(),
                     requirement: InputRequirement::Overlap(pair.clone()),

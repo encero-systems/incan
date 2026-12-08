@@ -12,7 +12,7 @@ pub(in crate::typechecker) mod appended_values;
 mod builtins;
 mod call_overlap;
 mod callable_inputs;
-pub(crate) use call_overlap::{CallInputOverlap, CallInputOverlaps};
+pub(crate) use call_overlap::{CallInputOverlap, CallInputOverlaps, OverlapRepair};
 pub use callable_inputs::CallableInputCheck;
 mod checked;
 mod copy;
@@ -359,6 +359,9 @@ impl TypeChecker {
             Some((&place_bindings, !needs_input_flow)),
         );
         self.native_borrow_pass = false;
+        for (site, pairs) in std::mem::take(&mut reports.call_alias_overlaps) {
+            self.retain_overlap_pairs(site, pairs);
+        }
         if !needs_input_flow {
             let pending = place_bindings::settle(warnings, span, graph, &reports.view_errors, &self.type_info);
             self.retain_pending_place_checks(span, pending);
