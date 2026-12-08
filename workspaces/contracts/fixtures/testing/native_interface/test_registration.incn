@@ -1,0 +1,7 @@
+# behavior: The native harness registers a collected Incan test (#4264)
+# expect-stdout-contains:
+#   test_registration.incn::test_answer PASSED
+
+def test_answer() -> None:
+    """Exercise an entry registered by the native test table."""
+    assert 6 * 7 == 42

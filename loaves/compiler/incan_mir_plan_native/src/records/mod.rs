@@ -4,6 +4,7 @@
 pub mod body;
 pub mod codec;
 pub mod function;
+mod interface_tables;
 pub mod layout;
 pub mod lowering_events;
 pub mod plan_function;

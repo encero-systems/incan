@@ -1,0 +1,3 @@
+pub def answer() -> int:
+    """Publish a function through the library crate root."""
+    return 42

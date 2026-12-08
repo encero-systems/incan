@@ -1,0 +1,16 @@
+# behavior: A computed static initializes once and retains a new value through another access (#4264)
+# expect-stdout:
+#   42
+
+static counter: int = initial_value()
+
+
+def initial_value() -> int:
+    """Supply the counter's initial value."""
+    return 40
+
+
+def main() -> None:
+    """Write the computed storage and read it again."""
+    counter = counter + 2
+    println(counter)

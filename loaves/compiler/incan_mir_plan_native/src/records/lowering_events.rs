@@ -11,8 +11,9 @@ use crate::records::plan_module::{
     WHOLE_ADMISSION, WHOLE_ADMISSION_SELECTOR, WholeModuleAdmission, whole_admission_fields,
 };
 use crate::wire::{
-    MAX_RECORD_BYTES, Schema, Shape, ShapeBody, ShapeField, Wire, WireField, admit_root_view, admit_row, boolean_value,
-    borrowed_text, decode_graph_row, encode_graph_row, items, number, required, text, tuple_items,
+    MAX_INTERFACE_BYTES, MAX_RECORD_BYTES, Schema, Shape, ShapeBody, ShapeField, Wire, WireField, admit_root_view,
+    admit_row, boolean_value, borrowed_text, decode_graph_row, encode_graph_row, items, number, required, text,
+    tuple_items, write_bounded_wire,
 };
 
 const EVENT: &[u8] = b"lowevt\x00";
@@ -493,31 +494,36 @@ fn require_evaluated_refusal_key(key: &str, identity: &str) -> Result<(), String
 
 /// Write the verified native plan in its versioned interface envelope.
 pub fn encode_native_interface(value: &NativeInterface) -> Result<Vec<u8>, String> {
-    encode_graph_row(
+    write_bounded_wire(
         INTERFACE,
         &INTERFACE_SCHEMA,
-        vec![required(b"plan__", Wire::Binary(value.plan.clone()))],
+        Wire::Record(vec![required(b"plan__", Wire::Binary(value.plan.clone()))]),
+        MAX_INTERFACE_BYTES,
     )
 }
 
 /// Read the complete plan from a current or bootstrap seed producer. The seed's keyed entry key is authenticated by
 /// its row description and remains in its separate entry event.
 pub fn decode_native_interface(encoded: &[u8]) -> Result<NativeInterface, String> {
-    let (row, dictionary) = admit_row(encoded, &READ_INTERFACE_SCHEMA, MAX_RECORD_BYTES)?;
+    let (row, dictionary) = admit_row(encoded, &READ_INTERFACE_SCHEMA, MAX_INTERFACE_BYTES)?;
     if row.records() != 1 || dictionary.entries != 1 || dictionary.inline {
         return Err("native interface must contain one exact described row".into());
     }
     let (selector, value) = row.read_root()?;
-    let Wire::Record(fields) = value else {
+    let Wire::Record(mut fields) = value else {
         return Err("expected a native interface record".into());
     };
-    let plan = match (selector.as_slice(), fields.as_slice()) {
-        (INTERFACE, [plan]) | (SEED_INTERFACE, [_, plan]) => plan,
+    match (selector.as_slice(), fields.len()) {
+        (INTERFACE, 1) | (SEED_INTERFACE, 2) => {}
         _ => return Err("unexpected native interface selector or fields".into()),
-    };
-    Ok(NativeInterface {
-        plan: binary(&plan.value, "native interface has no binary plan")?,
-    })
+    }
+    match fields.pop() {
+        Some(WireField {
+            value: Wire::Binary(plan),
+            ..
+        }) => Ok(NativeInterface { plan }),
+        _ => Err("native interface has no binary plan".into()),
+    }
 }
 
 /// A seed driver can still send its previous envelope to the Oven compiled from the new sources.

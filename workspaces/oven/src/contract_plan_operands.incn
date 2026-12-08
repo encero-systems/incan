@@ -42,8 +42,19 @@ def main() -> None:
 
 def operands(arguments: list[str]) -> Result[JsonValue, str]:
     """Select the ordinary unit once and issue both compiler requests against the same dependency inputs."""
+    compiler_routes = arguments[0:1] == ["--compiler-routes"]
+    if compiler_routes:
+        return selected_operands(arguments[1:], true)
+    return selected_operands(arguments, false)
+
+
+def selected_operands(arguments: list[str], compiler_routes: bool) -> Result[JsonValue, str]:
+    """Keep the census on Oven's routing and allow an explicit compiler parity probe for a test unit."""
     if len(arguments) < 3:
-        return Err("give an operand directory, run or build, and the original source arguments")
+        return Err("give an operand directory, run, build, or test, and the original source arguments")
+    testing = arguments[1] == "test"
+    if testing and not compiler_routes:
+        return Ok(refusal("test unit"))
     output = Path(arguments[0])
     own, _passed = program_arguments(arguments[2:])
     options = parse_options(own, ".", outputs=arguments[1] == "build")?
@@ -58,11 +69,13 @@ def operands(arguments: list[str]) -> Result[JsonValue, str]:
     )?
     unit.program_entries = options.program_entries
     unit = with_c_abi_target(unit, options.interop_target)?
-    if source.name() == "lib.incn":
+    if testing:
+        unit.kind = "test"
+    elif source.name() == "lib.incn":
         unit.kind = "library"
     toolchain = toolchain_for(unit)?
     reason = whole_unit_reason(unit, toolchain, unit_options_text(options)?)?
-    if reason != "":
+    if reason != "" and not (compiler_routes and testing):
         return Ok(refusal(reason))
     key = unit_key(unit, toolchain)?
     if key.refusal != "":

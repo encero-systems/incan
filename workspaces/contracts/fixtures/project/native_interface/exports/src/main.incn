@@ -1,0 +1,8 @@
+# behavior: A library builds with a public function that its crate exports (#4264)
+# cli-commands:
+#   build src/lib.incn
+# expect-exit: 0
+
+def main() -> None:
+    """Provide the project fixture entry."""
+    pass

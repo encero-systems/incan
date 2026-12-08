@@ -15,8 +15,12 @@ use internal_models_bindings::{
 };
 use internal_models_native::record_lengths::record_length;
 
-/// The largest encoded plan or graph record, in bytes.
+/// The byte boundary for independently reused plan products and graph records.
 pub(crate) const MAX_RECORD_BYTES: i64 = 67_108_864;
+/// A complete unit's interface aggregates thousands of independently bounded products.
+pub(crate) const MAX_INTERFACE_BYTES: i64 = 536_870_912;
+/// Crumb charges intermediate cells, indexed lists, row copies and envelope assembly separately.
+const INTERFACE_WORK_MULTIPLIER: i64 = 16;
 /// Logical element allowance of one record operation.
 const ELEMENTS: i64 = 4_194_304;
 /// Nesting allowance of one record operation.
@@ -32,6 +36,7 @@ pub(crate) struct ShapeField {
 }
 
 /// One described enum alternative and its positional payload fields.
+#[derive(Clone, Copy)]
 pub(crate) struct ShapeVariant {
     pub identity: &'static [u8],
     pub name: &'static str,
@@ -530,8 +535,18 @@ struct Budget {
 impl Budget {
     /// The graph record bound: four times the record byte limit, the shared element bound and nesting depth.
     fn graph() -> Self {
+        Self::record(MAX_RECORD_BYTES)
+    }
+
+    /// Scale the outer byte allowance to the record boundary without relaxing element or depth checks.
+    fn record(maximum: i64) -> Self {
+        let multiplier = if maximum == MAX_INTERFACE_BYTES {
+            INTERFACE_WORK_MULTIPLIER
+        } else {
+            4
+        };
         Self {
-            bytes: MAX_RECORD_BYTES * 4,
+            bytes: maximum.saturating_mul(multiplier),
             elements: ELEMENTS,
             depth: DEPTH,
         }
@@ -658,8 +673,8 @@ fn settle(budget: &mut Budget, used: (i64, i64), category: &str, offset: i64) ->
 // ---- Writing ----
 
 /// Write one row through the native writer under the graph record allowance, as `write_rows` does.
-pub(crate) fn write_row(schema: &Schema, key: &[u8], value: Wire) -> Result<Vec<u8>, String> {
-    let mut budget = Budget::graph();
+fn write_row(schema: &Schema, key: &[u8], value: Wire, maximum: i64) -> Result<Vec<u8>, String> {
+    let mut budget = Budget::record(maximum);
     let mut request = RowWriteRequest::new(false);
     request.record(key.to_vec());
     let mut revisions = 0;
@@ -788,7 +803,7 @@ pub(crate) fn admit_row(encoded: &[u8], schema: &Schema, maximum: i64) -> Result
     if record_length(encoded.len()) > maximum {
         return Err("encoded Crumb rows exceed their byte boundary".to_owned());
     }
-    let mut budget = Budget::graph();
+    let mut budget = Budget::record(maximum);
     let mut request = RowRequest::new(encoded.to_vec(), false, true);
     schema.supply(&mut request);
     request.allow(budget.bytes, budget.elements, budget.depth);
@@ -1083,8 +1098,13 @@ fn build_fields(read: &mut RowRead, count: usize) -> Result<Vec<WireField>, Stri
 
 /// Write one plan-profile row under its root selector, refusing a row past the record byte limit.
 pub(crate) fn write_wire(key: &[u8], schema: &Schema, value: Wire) -> Result<Vec<u8>, String> {
-    let encoded = write_row(schema, key, value)?;
-    if record_length(encoded.len()) > MAX_RECORD_BYTES {
+    write_bounded_wire(key, schema, value, MAX_RECORD_BYTES)
+}
+
+/// Write a typed record using the byte budget of its enclosing format.
+pub(crate) fn write_bounded_wire(key: &[u8], schema: &Schema, value: Wire, maximum: i64) -> Result<Vec<u8>, String> {
+    let encoded = write_row(schema, key, value, maximum)?;
+    if record_length(encoded.len()) > maximum {
         return Err("native plan wire exceeds its byte limit".to_owned());
     }
     Ok(encoded)
@@ -1092,7 +1112,12 @@ pub(crate) fn write_wire(key: &[u8], schema: &Schema, value: Wire) -> Result<Vec
 
 /// Authenticate every reachable schema and the sole root selector before interpreting the native payload.
 pub(crate) fn read_wire(encoded: &[u8], key: &[u8], schema: &Schema) -> Result<Wire, String> {
-    let (row, dictionary) = admit_row(encoded, schema, MAX_RECORD_BYTES)?;
+    read_bounded_wire(encoded, key, schema, MAX_RECORD_BYTES)
+}
+
+/// Read a typed record while retaining the caller's exact description and byte boundaries.
+pub(crate) fn read_bounded_wire(encoded: &[u8], key: &[u8], schema: &Schema, maximum: i64) -> Result<Wire, String> {
+    let (row, dictionary) = admit_row(encoded, schema, maximum)?;
     if row.records() != 1 || dictionary.entries != schema.len() {
         return Err("native plan wire requires one row and its exact declaration closure".to_owned());
     }
@@ -1108,7 +1133,7 @@ pub(crate) fn read_wire(encoded: &[u8], key: &[u8], schema: &Schema) -> Result<W
 
 /// Serialize exactly one typed compiler graph record, as `graph_crumb_fields.encode_graph_row` does.
 pub(crate) fn encode_graph_row(key: &[u8], schema: &Schema, fields: Vec<WireField>) -> Result<Vec<u8>, String> {
-    let encoded = write_row(schema, key, Wire::Record(fields))?;
+    let encoded = write_row(schema, key, Wire::Record(fields), MAX_RECORD_BYTES)?;
     if record_length(encoded.len()) > MAX_RECORD_BYTES {
         return Err(format!(
             "encoded Crumb rows need {} bytes, limit {MAX_RECORD_BYTES}",

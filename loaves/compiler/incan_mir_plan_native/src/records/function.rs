@@ -1018,6 +1018,16 @@ fn store_target(target: &CalleeKind, remap: &mut NominalRemap) -> Result<StoredT
         CalleeKind::StaticLoad(slot) => StoredTarget::StaticLoad(remap.slot(NominalKind::Static, *slot, "")?.index),
         CalleeKind::StaticStore(slot) => StoredTarget::StaticStore(remap.slot(NominalKind::Static, *slot, "")?.index),
         CalleeKind::StaticForce(slot) => StoredTarget::StaticForce(remap.slot(NominalKind::Static, *slot, "")?.index),
+        CalleeKind::ModuleInitialized(slot) => {
+            StoredTarget::ModuleInitialized(remap.slot(NominalKind::Static, *slot, "")?.index)
+        }
+        CalleeKind::ModuleComplete(slot) => {
+            StoredTarget::ModuleComplete(remap.slot(NominalKind::Static, *slot, "")?.index)
+        }
+        CalleeKind::FieldMetadata(owner, index) => {
+            StoredTarget::FieldMetadata(remap.slot(NominalKind::Model, *owner, "")?.index, *index)
+        }
+        CalleeKind::InstallPanicHook(signature) => StoredTarget::InstallPanicHook(store_types(signature, remap)?),
         CalleeKind::StaticMethod(slot, name) => {
             StoredTarget::StaticMethod(remap.slot(NominalKind::Static, *slot, "")?.index, name.clone())
         }
@@ -1093,6 +1103,16 @@ fn restore_target(target: &StoredTarget, remap: &mut NominalRemap) -> Result<Cal
         StoredTarget::StaticForce(ordinal) => {
             CalleeKind::StaticForce(remap.slot(NominalKind::Static, *ordinal, "")?.index)
         }
+        StoredTarget::ModuleInitialized(ordinal) => {
+            CalleeKind::ModuleInitialized(remap.slot(NominalKind::Static, *ordinal, "")?.index)
+        }
+        StoredTarget::ModuleComplete(ordinal) => {
+            CalleeKind::ModuleComplete(remap.slot(NominalKind::Static, *ordinal, "")?.index)
+        }
+        StoredTarget::FieldMetadata(owner, index) => {
+            CalleeKind::FieldMetadata(remap.slot(NominalKind::Model, *owner, "")?.index, *index)
+        }
+        StoredTarget::InstallPanicHook(signature) => CalleeKind::InstallPanicHook(restore_types(signature, remap)?),
         StoredTarget::StaticMethod(ordinal, name) => {
             CalleeKind::StaticMethod(remap.slot(NominalKind::Static, *ordinal, "")?.index, name.clone())
         }
