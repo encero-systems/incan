@@ -307,7 +307,12 @@ pub fn element_read(builder: &mut Builder, source: &SourcePlace, span: &SourceSp
                 };
                 return Ok(Some(projected_element_read(builder, source, text, 0, span)?));
             }
-            PlanType::NativeArray(..) | PlanType::FrozenCollection(..) if projected => {
+            PlanType::NativeArray(..)
+            | PlanType::NativeArrayRef(..)
+            | PlanType::NativeArrayMutRef(..)
+            | PlanType::FrozenCollection(..)
+                if projected =>
+            {
                 return Ok(Some(projected_element_read(builder, source, root, 0, span)?));
             }
             _ => {}
@@ -401,9 +406,11 @@ fn read_indexed_element(
         return read_element_field(builder, place, &source.projection[slot], span);
     }
     match &ty {
-        PlanType::NativeArray(elements, _) => {
+        PlanType::NativeArray(elements, _)
+        | PlanType::NativeArrayRef(elements, _)
+        | PlanType::NativeArrayMutRef(elements, _) => {
             let index = list_index_operand(builder, source, slot, span)?;
-            return read_native_text_array(builder, place, elements, index, span);
+            return read_native_array(builder, place, elements, index, span);
         }
         PlanType::FrozenCollection(name, _) => {
             if name == "FrozenDict" {
@@ -431,37 +438,22 @@ fn read_indexed_element(
     read_list_element(builder, place, argument, span)
 }
 
-/// Borrow a native array of sized text references as a slice and reuse core's checked signed-index operation.
-fn read_native_text_array(
+/// Borrow the exact fixed-array carrier as a slice and use the same signed index and element read as a slice input.
+fn read_native_array(
     builder: &mut Builder,
     place: Place,
     elements: &[PlanType],
     index: Operand,
     span: &SourceSpan,
 ) -> Result<Place, String> {
-    if elements != [PlanType::StrRef] {
-        return Err("unsupported Body IR native array element carrier".into());
-    }
+    let [element] = elements else {
+        return Err("invalid Body IR native array element arity".into());
+    };
     let Some(view) = borrow_array_slice(builder, &place, elements, false, &OwnershipFact::Borrow, span)? else {
         return Err("unsupported Body IR native array element read without an array carrier".into());
     };
-    let result_type = PlanType::ScalarRef(vec![PlanType::StrRef]);
-    let result = temporary(builder, result_type.clone(), span);
-    instantiated_external_call(
-        builder,
-        "incan_std_primitives::collections::list_get",
-        vec![PlanType::StrRef],
-        vec![PlanType::SliceRef(elements.to_vec()), PlanType::Int],
-        result_type,
-        vec![view, index],
-        result.clone(),
-        span,
-    )?;
-    Ok(Place {
-        local: result.local,
-        projection: Projection::Deref(PlanType::StrRef),
-        span: span.clone(),
-    })
+    let shared = slice_element_place(builder, view, element, index, span)?;
+    owned_slice_element(builder, shared, span)
 }
 
 /// Borrow retained String storage for a Unicode-scalar read, using the loop's checkpoints for invariant text.
@@ -646,6 +638,9 @@ pub fn owned_slice_element(builder: &mut Builder, shared: Place, span: &SourceSp
 /// references; exclusive references cannot be duplicated out of a container.
 fn materialize_element_field(builder: &mut Builder, field: Place, span: &SourceSpan) -> Result<Place, String> {
     let ty = place_type(&builder.locals, &field);
+    if ty == PlanType::StrRef {
+        return Ok(field);
+    }
     if let Ok((_, writable)) = reference_contract(&ty) {
         if writable {
             return Err("unsupported Body IR exclusive reference field inside a list element".into());
@@ -690,7 +685,11 @@ fn materialize_element_field(builder: &mut Builder, field: Place, span: &SourceS
         };
     }
     // Static frozen handles copy only their shared backing pointer, never their elements or the containing record.
-    if !numeric_carrier(&ty) && ty != PlanType::Bool && !callable_copy_type(&ty) && !frozen_observation_type(&ty) {
+    if !numeric_carrier(&ty)
+        && !matches!(ty, PlanType::Bool | PlanType::Unit)
+        && !callable_copy_type(&ty)
+        && !frozen_observation_type(&ty)
+    {
         return Err(format!(
             "unsupported Body IR list element field type {ty:?} in {}",
             builder.name

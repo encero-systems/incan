@@ -1,0 +1,20 @@
+# behavior: A fixed Rust array returned through a Clone bound retains its element type when indexed (#4236).
+# expect-stdout:
+#   9
+
+from rust::std::clone import Clone
+from rust::std::net import Ipv4Addr
+
+
+def retained[T with Clone](item: T) -> T:
+    """Return a clone using the caller's concrete type."""
+    return item.clone()
+
+
+def main() -> None:
+    """Read octets through checked forward and negative indexing."""
+    address = Ipv4Addr.new(127u8, 0u8, 0u8, 1u8)
+    result = retained(address.octets())
+    assert result[0] == 127u8
+    assert result[-1] == 1u8
+    println(9)
