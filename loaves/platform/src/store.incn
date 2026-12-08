@@ -47,9 +47,7 @@ from std.primitives.views import MappedFile, MappedView
 from crate.trace.schema import Clock, Operation
 from crate.ipc import session_id
 from crate.store.files import file_digest
-from crate.store.index import Location, entries as index_entries, find as index_find, insert
-from crate.store.index import first_stored_key as index_first_stored_key
-from crate.store.index import entries_with_prefix as index_entries_with_prefix
+from crate.store.index import Location, entries as index_entries, insert
 from crate.store.index import read_page as index_page, search as index_search
 from crate.store.index import copied_index_bytes, page_directory, page_path, page_checked_bytes, page_reads, pages_checked, view_digest
 from crate.store.index import PageWriter, install_pack, installed_reference
@@ -81,6 +79,10 @@ from crate.store.pending import pending_writes
 from crate.store.request_reads import frame_address, observed_frame, requested_frame, retain_frame
 pub from crate.store.segment_reads import SegmentValue
 from crate.store.segment_reads import begin_segment_reads, end_segment_reads, open_segment
+from crate.store.view_layers import (
+    first_visible_key, inherited_index, revision, validate_layer_writes, visible_entries, visible_location,
+    visible_prefix_entries,
+)
 pub from crate.store.request_reads import (
     FrameRead, Lookup, begin_request_reads, end_request_reads, measure_frame_reads, finish_frame_reads,
 )
@@ -457,7 +459,7 @@ pub def lookup(view: Snapshot, key: str) -> Result[Lookup, StoreError]:
     The view's index names at most one frame for the key; a damaged page or frame is an error, so an older value is
     never returned in its place.
     """
-    match index_find(view.root, view.index, key).map_err(index_failure)?:
+    match visible_location(view, key)?:
         None => return Ok(Lookup.Absent)
         Some(location) =>
             return read_frame(view.root, key, location)
@@ -465,7 +467,7 @@ pub def lookup(view: Snapshot, key: str) -> Result[Lookup, StoreError]:
 
 pub def locate_value(view: Snapshot, key: str) -> Result[Option[Location], StoreError]:
     """Select a live frame address from a pinned index. The consumer authenticates the frame when it opens it."""
-    found = index_find(view.root, view.index, key).map_err(index_failure)?
+    found = visible_location(view, key)?
     if let Some(location) = found:
         if not location.tombstone:
             return Ok(found)
@@ -484,7 +486,14 @@ pub def lookup_binding_metadata(view: Snapshot, key: str) -> Result[BindingLooku
 
 def select_binding(view: Snapshot, key: str, materialize: bool) -> Result[BindingLookup, StoreError]:
     """Use the same index, frame checks and binding identities for both exact selections."""
-    searched = index_search(view.root, view.index, key).map_err(index_failure)?
+    mut searched = index_search(view.root, view.index, key).map_err(index_failure)?
+    if searched.location is None:
+        parent = inherited_index(view)
+        if parent != "":
+            mut inherited = index_search(view.root, parent, key).map_err(index_failure)?
+            evidence = searched.path_digest + "\n" + inherited.path_digest
+            inherited.path_digest = hexlify(sha256.digest(evidence.encode("utf-8")))
+            searched = inherited
     match searched.location:
         None => return Ok(BindingLookup.Absent(AbsentBinding(exclusion_digest=searched.path_digest)))
         Some(location) =>
@@ -537,7 +546,7 @@ def select_members(
     mut members: list[MemberBinding] = []
     mut next = "end"
     start = prefix + "\t"
-    for entry in index_entries(view.root, view.index).map_err(index_failure)?:
+    for entry in visible_entries(view)?:
         if not entry.key.startswith(start) or (lower != "" and entry.key < lower):
             continue
         if upper != "" and entry.key >= upper:
@@ -567,7 +576,7 @@ def select_members(
                         return Err(
                             failure(StoreFailure.Integrity, entry.key, "an indexed member disappeared during lookup"),
                         )
-    mut evidence = [view.index, prefix, lower, upper, continuation, next]
+    mut evidence = [revision(view), prefix, lower, upper, continuation, next]
     for member in members:
         evidence.append(member.key)
         evidence.append(member.revision)
@@ -643,7 +652,7 @@ def part(path: Path, found: Option[MappedView], detail: str) -> Result[MappedVie
 pub def keys(view: Snapshot) -> Result[list[str], StoreError]:
     """Every full key whose state in the view is a value, sorted; a maintenance read over every page."""
     mut live: list[str] = []
-    for entry in index_entries(view.root, view.index).map_err(index_failure)?:
+    for entry in visible_entries(view)?:
         match entry.location:
             Some(location) =>
                 if not location.tombstone:
@@ -662,7 +671,7 @@ pub def index_levels(view: Snapshot) -> Result[int, StoreError]:
 
 pub def first_stored_key(view: Snapshot, lower: str) -> Result[Option[str], StoreError]:
     """Seek one physical index key, including deleted keys, without reading or listing its neighboring records."""
-    found = index_first_stored_key(view.root, view.index, lower).map_err(index_failure)?
+    found = first_visible_key(view, lower)?
     if found is not None:
         counted["listed"] = counted.get("listed", 0) + 1
     return Ok(found)
@@ -674,7 +683,7 @@ pub def keys_with_prefix(view: Snapshot, prefix: str) -> Result[list[str], Store
     that key range: what a request reads stays the same however many other records the store holds.
     """
     mut live: list[str] = []
-    for entry in index_entries_with_prefix(view.root, view.index, prefix).map_err(index_failure)?:
+    for entry in visible_prefix_entries(view, prefix)?:
         match entry.location:
             Some(location) =>
                 if not location.tombstone:
@@ -691,7 +700,7 @@ pub def revisions_with_prefix(view: Snapshot, prefix: str) -> Result[list[str], 
     exactly when a key in the range arrives, leaves or takes another value.
     """
     mut live: list[str] = []
-    for entry in index_entries_with_prefix(view.root, view.index, prefix).map_err(index_failure)?:
+    for entry in visible_prefix_entries(view, prefix)?:
         match entry.location:
             Some(location) =>
                 if not location.tombstone:
@@ -757,8 +766,8 @@ pub def begin(view: Snapshot) -> Transaction:
 
 pub def begin_compared(view: Snapshot) -> Transaction:
     """
-    A transaction on `view` that publishes only onto the revision it read. When another publication moved the view
-    on, writes that would still change it are refused as a conflict; writes it already holds publish nothing.
+    A transaction on `view` that compares the writable index it read. An inherited parent may advance independently.
+    When the writable index moves, writes that would still change it conflict; writes it already holds publish nothing.
     """
     mut transaction = begin(view)
     transaction.compared = Some(view.index)
@@ -911,6 +920,7 @@ pub class PublicationOrder:
             base_moved = view in compared and compared[view] != current.index
             if require_unchanged and base_moved:
                 return Err(revision_conflict(view))
+            validate_layer_writes(current, writes[view])?
             remaining = pending_writes(current, writes[view])?
             if len(remaining) > 0:
                 if base_moved:

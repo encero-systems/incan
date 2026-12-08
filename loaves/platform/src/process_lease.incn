@@ -1,9 +1,8 @@
 """
-Process leases: a lease file that is held while any process holding its descriptor runs.
+Process leases: a published file that records a process's ownership through an OS-backed lock.
 
-The holder locks the file shared and keeps its descriptor open across `exec` and in every process it starts, so the
-lease lasts until the holder, the program it became and every program they started have all exited. No process records
-the lease's end: an operating-system lock ends with the last descriptor, however its holders exit.
+An inheritable lease follows exec and the children of its holder. An owner-scoped lease ends with the current
+process. The operating system releases the lock when its last descriptor closes.
 """
 
 from rust::std::fs import File, OpenOptions, remove_file, rename
@@ -25,19 +24,30 @@ pub class ProcessLease:
 
 
 pub def hold(directory: str, name: str) -> Result[ProcessLease, str]:
+    """Keep the published process lease alive across exec and in each subprocess the holder starts."""
+    return publish_lease(directory, name, inherit=true)
+
+
+pub def hold_for_owner(directory: str, name: str) -> Result[ProcessLease, str]:
+    """Publish a lease for the current process, so a detached subprocess cannot extend its ownership."""
+    return publish_lease(directory, name, inherit=false)
+
+
+def publish_lease(directory: str, name: str, inherit: bool) -> Result[ProcessLease, str]:
     """
     Publish the lease `directory/name`, already held.
 
     1. Create and lock a private name, so no reader sees the lease before it is held.
-    2. Keep the descriptor open across `exec` and in started processes.
+    2. Enable descriptor inheritance for a lease that follows subprocesses.
     3. Rename it into place.
     """
     # 1. A reader skips names that start with a dot, so a lease is never seen unheld.
     staged = f"{directory}/.{name}.{id()}"
     file = open_lease(staged, true).map_err((error) => f"{staged}: {error}")?
     flock(file.as_fd(), FlockOperation.LockShared).map_err((error) => f"{staged}: {error}")?
-    # 2. The program this process becomes, and every program it starts, hold the same lock.
-    fcntl_setfd(file.as_fd(), FdFlags.empty()).map_err((error) => f"{staged}: {error}")?
+    # 2. Leave the descriptor close-on-exec for an owner scoped to this process.
+    if inherit:
+        fcntl_setfd(file.as_fd(), FdFlags.empty()).map_err((error) => f"{staged}: {error}")?
     # 3. The lock belongs to the open file, so it holds under the published name.
     target = f"{directory}/{name}"
     rename(RustPath.new(staged), RustPath.new(target)).map_err((error) => f"{target}: {error}")?
