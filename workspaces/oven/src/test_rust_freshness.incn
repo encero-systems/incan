@@ -315,7 +315,7 @@ def verify_retained_binary_pair(
 ) -> Result[None, str]:
     """Retain both selected Facts atomically and reject a changed scan or an occupied report path."""
     report = companion.parent().joinpath("retained-pair.json")
-    retain_binary_pair(store, driver, companion, report)?
+    assert retain_binary_pair(store, driver, companion, report)?
     document = read_json(report)?
     assert required_text(document, "schema")? == "incan.release-driver-facts/1"
     for role, identity in [("driver", driver_identity), ("companion", companion_identity)]:
