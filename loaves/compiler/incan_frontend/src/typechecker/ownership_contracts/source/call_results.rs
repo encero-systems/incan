@@ -67,14 +67,14 @@ pub(in crate::typechecker::ownership_contracts) fn call_result_projection<'a>(
 
 /// Select the checked identity for one stored projection.
 ///
-/// Ordinary fields carry their canonical `Field` identity. A newtype's physical `.0` slot deliberately carries the
-/// canonical `Newtype` owner used by Body IR, so accept it only when the exact member spelling and the base
-/// expression's checked root nominal identity agree. Computed properties never become stored projections.
+/// Ordinary fields carry their canonical `Field` identity. A newtype's physical slot carries the declaration
+/// identity used by Body IR, including generic instantiations reached through an imported field.
+/// A computed property has no stored projection.
 pub(in crate::typechecker::ownership_contracts) fn stored_projection_identity<'a>(
     facts: &'a TypeCheckInfo,
     expression: &Spanned<Expr>,
 ) -> Option<&'a CanonicalSymbolId> {
-    let Expr::Field(base, member) = &expression.node else {
+    let Expr::Field(_, member) = &expression.node else {
         return None;
     };
     if facts.computed_property_access(expression.span).is_some() {
@@ -84,19 +84,7 @@ pub(in crate::typechecker::ownership_contracts) fn stored_projection_identity<'a
     if identity.kind == SemanticSourceTargetKind::Field {
         return Some(identity);
     }
-    if member != "0"
-        || identity.namespace != SymbolNamespace::OrdinaryLexical
-        || identity.kind != SemanticSourceTargetKind::Newtype
-        || facts
-            .expressions
-            .expression_type_identities
-            .get(&base.span)
-            .and_then(|identities| identities.get(&Vec::new()))
-            != Some(identity)
-    {
-        return None;
-    }
-    Some(identity)
+    facts.checked_newtype_slot_owner(member, expression.span)
 }
 
 /// The checked ordinal of a builtin tuple projection. The type and exact result are recorded by field checking.

@@ -399,7 +399,11 @@ impl Builder<'_> {
                 span: expression.span,
                 reason: reason.into(),
             })?;
-        if let Some(closure) = self.closure_local(expression) {
+        // An independent closure uses the selected ordinary slot just like other stored callable values.
+        if let Some(closure) = self.closure_local(expression)
+            && (!self.closures[&closure].is_empty()
+                || self.checker.closure_parameter_only_called(&site.call.callee, slot))
+        {
             let (outgoing, argument) = self.closure_argument(
                 &closure,
                 &site.call.callee,

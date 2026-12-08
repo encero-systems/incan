@@ -124,6 +124,16 @@ impl Builder<'_> {
             });
         }
         if !matches!(callee.node, Expr::Ident(_)) {
+            if self.checked_copy_callable(callee) {
+                if !self.prospective {
+                    self.project_after_executable_stop(Unavailable {
+                        span,
+                        reason: "callee evaluation needs checked access facts".into(),
+                    })?;
+                }
+                self.require_independent_builtin_result(span)?;
+                return self.builtin_read_call(Some(callee), None, arguments, span, incoming);
+            }
             return Err(Unavailable {
                 span,
                 reason: "callee evaluation needs checked access facts".into(),
@@ -136,6 +146,21 @@ impl Builder<'_> {
             return self.ordinary_iteration_call(None, arguments, incoming);
         }
         self.apply_call(None, arguments, span, incoming)
+    }
+
+    /// The checked result of an expression can be invoked as a plain function value. A copyable ordinary slot
+    /// observes its argument under either settled passing mode. Explicit or noncopyable slots need a selected
+    /// input contract and cannot use this projection.
+    fn checked_copy_callable(&self, callee: &Spanned<Expr>) -> bool {
+        let Some(ResolvedType::Function(parameters, _)) = self.checker.type_info.expr_type(callee.span) else {
+            return false;
+        };
+        parameters.iter().all(|parameter| {
+            parameter.kind == ParamKind::Normal
+                && !parameter.is_mut
+                && self.checker.function_input_mode(&parameter.ty).is_none()
+                && self.source_can_copy(&parameter.ty)
+        })
     }
 
     /// Recognize a callable-trait invocation only when the checker selected its indirect input header.
@@ -365,7 +390,7 @@ impl Builder<'_> {
     }
 
     /// Project a value input selected by a builtin operation through the same checked copy and transfer relation.
-    fn builtin_value_input(
+    pub(super) fn builtin_value_input(
         &mut self,
         value: &Spanned<Expr>,
         incoming: Vec<usize>,
@@ -417,7 +442,7 @@ impl Builder<'_> {
     pub(super) fn finish_value_inputs(
         &mut self,
         span: Span,
-        dependencies: Vec<LoanId>,
+        dependencies: impl IntoIterator<Item = LoanId>,
         mut incoming: Vec<usize>,
     ) -> Vec<usize> {
         for loan in dependencies {
@@ -839,15 +864,17 @@ impl Builder<'_> {
             })
     }
 
-    /// A fresh scalar or owned byte-string expression, or a list literal of Copy scalars, may be borrowed for this
-    /// call. Existing places keep their original permissions even through parentheses; evaluating a temporary
-    /// preserves nested moves and loans.
+    /// Lend a checked place with its original permissions or use short-lived storage for an independent value.
+    /// Immutable values need no source evaluation. Other temporaries retain nested moves and loans.
     fn borrowed_input_source(
         &mut self,
         expression: &Spanned<Expr>,
         invocation: Span,
         incoming: Vec<usize>,
     ) -> Result<(Path, Vec<usize>), Unavailable> {
+        if self.checker.type_info.immutable_ownership_value(expression) {
+            return Ok((self.call_temporary(expression.span, invocation), incoming));
+        }
         if let Some(view) = self.view_source(expression)? {
             let (outgoing, source) = self.evaluate_view_source(expression, view, incoming)?;
             return Ok((source, outgoing));
