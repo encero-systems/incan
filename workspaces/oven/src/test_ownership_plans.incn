@@ -299,9 +299,9 @@ def main() -> None:
 
 
 pub def test_a_value_read_once_on_each_path_is_transferred_at_that_read() -> Result[None, str]:
-    """A value read once on each branch moves there uncopied (#1604). A read inside a loop keeps its copy."""
+    """A value read once on each branch or only on a loop exit moves there uncopied (#1604)."""
     report = plan_report("paths", PATH_READS, "5\n7")?
-    for function in ["each_branch"]:
+    for function in ["each_branch", "leaving_loop"]:
         copies = clones(report, function)?
         assert copies == 0, f"{function} holds {copies} clone calls"
     return Ok(None)

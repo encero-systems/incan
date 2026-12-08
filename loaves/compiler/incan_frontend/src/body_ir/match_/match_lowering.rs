@@ -1,8 +1,8 @@
 //! Match lowering, scrutinee temporaries, owned payload moves and statement pattern arms.
 
 use super::{
-    BodyBuilder, DeriveId, HashMap, HashSet, HirSourceSpan, IncanType, PatternAccess, PatternReadScope, ast, bir,
-    derives, hir_span, intersect_local_states, match_pattern_is_supported, parameter_types, storage_names_reference,
+    BodyBuilder, DeriveId, HashMap, HashSet, HirSourceSpan, IncanType, PatternAccess, ast, bir, derives, hir_span,
+    intersect_local_states, match_pattern_is_supported, parameter_types, storage_names_reference,
     without_payload_binding,
 };
 
@@ -96,13 +96,12 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 &scrutinee_ty,
                 &scrutinee_place,
                 arm_scope,
-                &PatternReadScope::MatchArm(&arm.node),
                 &mut seen,
                 &mut saved_bindings,
             );
             self.pattern_access = enclosing;
             if access == PatternAccess::Ordinary && arm.node.guard.is_none() {
-                self.retain_owned_carrier_payload_move(&scrutinee_place, &mut pattern);
+                self.retain_carrier_payload_candidate(&scrutinee_place, &mut pattern);
             }
 
             let lowered_arm = self.lower_match_arm_body(arm, arm_scope, pattern, &subjects, &mut reaching_moves);
@@ -228,15 +227,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         self.insert_statement_temporary_drops(out, scope, first_temporary, Some(kept), hir_span(subject));
     }
 
-    /// Transfer a single owned payload from an unguarded match on a carrier no later read can reuse: a fresh enum
-    /// temporary, or the last read of an owned local binding. A successful arm has no other payload to preserve, so
-    /// the binding takes the payload and is its only owner: cloning it would leave the clone and the carrier to be
-    /// dropped, running the payload's drop twice. A native payload, which cannot be cloned, also transfers from the
-    /// last read of an owned native iterator item or owned parameter. Borrowed parameters, loop-reused carriers, nested
-    /// patterns and guards retain their facts. A final owned local read authorizes transfer independently of whether
-    /// its payload's declaration is available in this consumer. Checked non-Clone tuple newtypes retain the same
-    /// transfer boundary as their native payload; reference payloads retain their existing facts.
-    pub(super) fn retain_owned_carrier_payload_move(&mut self, source: &bir::Place, pattern: &mut bir::Pattern) {
+    /// Retain the checked native type and candidate binding for a single owned payload of an unguarded arm.
+    /// Liveness decides whether the carrier can transfer on that arm, after its body is available.
+    pub(super) fn retain_carrier_payload_candidate(&mut self, source: &bir::Place, pattern: &mut bir::Pattern) {
         if !source.projection.is_empty() {
             return;
         }
@@ -246,22 +239,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         let Some(local) = self.locals.get(id.index()) else {
             return;
         };
-        if matches!(local.ty, IncanType::Ref(_) | IncanType::RefMut(_)) {
-            return;
-        }
-        let owned_last_read = (self.native_enum_payload_bindings.contains(&id)
-            || matches!(
+        if matches!(local.ty, IncanType::Ref(_) | IncanType::RefMut(_))
+            || self.is_borrowed_parameter(id)
+            || !matches!(
                 local.origin,
-                bir::LocalOrigin::Parameter | bir::LocalOrigin::UserBinding
-            ))
-            && !self.is_borrowed_parameter(id)
-            && !self.loop_reuses_local(id)
-            && !self.pending_argument_reads.contains(&id)
-            && self
-                .remaining_reads
-                .get(&id)
-                .is_some_and(|remaining| remaining.remaining == 1);
-        if local.origin != bir::LocalOrigin::Temporary && !owned_last_read {
+                bir::LocalOrigin::Temporary | bir::LocalOrigin::UserBinding | bir::LocalOrigin::Parameter
+            )
+        {
             return;
         }
         let fields = match pattern {
@@ -274,23 +258,24 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         let Some(payload) = self.locals.get(binding.local.index()) else {
             return;
         };
-        let unread_carrier = (local.origin == bir::LocalOrigin::Temporary
-            || (local.origin == bir::LocalOrigin::UserBinding && owned_last_read))
-            && !matches!(payload.ty, IncanType::Ref(_) | IncanType::RefMut(_));
-        if (unread_carrier || self.payload_needs_owned_transfer(&payload.ty))
+        let owned_carrier = matches!(
+            local.origin,
+            bir::LocalOrigin::Temporary | bir::LocalOrigin::UserBinding
+        ) && !matches!(payload.ty, IncanType::Ref(_) | IncanType::RefMut(_));
+        if (owned_carrier || self.payload_needs_owned_transfer(&payload.ty))
             && matches!(
                 binding.fact,
                 bir::OwnershipFact::Borrow | bir::OwnershipFact::Clone | bir::OwnershipFact::Move
             )
         {
-            binding.fact = bir::OwnershipFact::Move;
+            self.pattern_transfer_candidates.insert(binding.local);
             self.native_enum_payload_bindings.insert(binding.local);
         }
     }
 
     /// Identify native owners and checked non-Clone tuple newtypes through owned carrier arguments.
     /// References never grant an owned transfer, and source declarations are selected by retained canonical identity.
-    pub(super) fn payload_needs_owned_transfer(&self, ty: &IncanType) -> bool {
+    pub(in crate::body_ir) fn payload_needs_owned_transfer(&self, ty: &IncanType) -> bool {
         let name = match ty {
             IncanType::Generic { base, args } => {
                 if args.iter().any(|argument| self.payload_needs_owned_transfer(argument)) {
@@ -369,13 +354,12 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             scrutinee_ty,
             scrutinee_place,
             arm_scope,
-            &PatternReadScope::FollowingStatements(body),
             &mut seen,
             &mut saved_bindings,
         );
         self.pattern_access = enclosing;
         if access == PatternAccess::Ordinary {
-            self.retain_owned_carrier_payload_move(scrutinee_place, &mut lowered_pattern);
+            self.retain_carrier_payload_candidate(scrutinee_place, &mut lowered_pattern);
         }
 
         let mut body_stmts = Vec::new();
