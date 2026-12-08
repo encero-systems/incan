@@ -153,6 +153,31 @@ def measure_delta(changes: Dict[str, list[int]], key: str) -> int:
     return delta[0] + delta[1]
 
 
+def unavailable() -> Result[int, str]:
+    """Supply an error to an inline callback."""
+    return Err("unavailable")
+
+
+def explain_selection(items: list[str], index: int) -> Result[int, str]:
+    """Capture the selected element in an inline callback."""
+    let key: Borrowed[str] = items[index]
+    return unavailable().map_err((error) => f"{key}: {error}")
+
+
+def child_entries() -> Result[list[str], str]:
+    """Provide one entry for the queue."""
+    return Ok(["child"])
+
+
+def scan_entries() -> Result[str, str]:
+    """Release the callback's capture before extending its source list."""
+    mut pending = ["parent"]
+    let directory: Borrowed[str] = pending[0]
+    for entry in child_entries().map_err((error) => f"cannot list {directory}: {error}")?:
+        pending.append(entry)
+    return Ok(pending[1].clone())
+
+
 def main() -> None:
     """Exercise native list, dictionary, and field borrows through explicit locals."""
     mut items = [Item(name="one"), Item(name="two")]
@@ -170,4 +195,6 @@ def main() -> None:
     assert buffers.count("buffer", false) == 3
     assert measure_delta({"file": [2, 3]}, "file") == 5
     assert measure_delta({"binary": [-1, 0]}, "binary") == -1
+    assert explain_selection(["ink"], 0) == Err("ink: unavailable")
+    assert scan_entries() == Ok("child")
     println("indexed local borrows passed")

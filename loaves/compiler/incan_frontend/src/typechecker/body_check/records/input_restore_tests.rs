@@ -5,6 +5,47 @@ use std::collections::BTreeMap;
 use super::super::{BodyLocal, Positions, fixture};
 use super::{InputFlow, Reader, restore};
 
+/// An inline callback replays the identity and parent loan of a captured alias without introducing a local closure.
+#[test]
+fn inline_callback_roundtrips_its_alias_capture() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"def unavailable() -> Result[int, str]:
+    return Err("unavailable")
+
+def selection(items: list[str], index: int) -> Result[int, str]:
+    let key: Borrowed[str] = items[index]
+    return unavailable().map_err((error) => f"{key}: {error}")
+"#;
+    let (program, checker, owner) = fixture(source, "selection")?;
+    let view = checker.checked_body(owner).ok_or("missing closure owner")?;
+    let positions = Positions::for_local(&checker, &program, owner, &view.local)?;
+    let mut fields = Vec::new();
+    super::project(&positions, &view.local, &mut fields)?;
+    let row = fields
+        .into_iter()
+        .find(|row| row.first().is_some_and(|family| family == "input-flow"))
+        .ok_or("missing inline closure flow")?;
+    assert_eq!(row[3], "11");
+    let mut restored = BodyLocal {
+        owner,
+        ..BodyLocal::default()
+    };
+    restore(&positions, &mut restored, &row)?;
+    let Some(InputFlow::Checked { graph, .. }) = restored.protocols.explicit_input_flow.values().next() else {
+        return Err("missing replayed closure graph".into());
+    };
+    let closure = graph.closures.values().next().ok_or("missing replayed closure")?;
+    let [(binding, loan)] = closure.loans.as_slice() else {
+        return Err("the callback must retain one capture loan".into());
+    };
+    assert!(closure.local.is_none());
+    assert_eq!(binding.declaration_name, "key");
+    assert_eq!(graph.loans[loan.0].parent.as_ref(), graph.local_loans.get(binding));
+    let mut roundtrip = Vec::new();
+    super::project(&positions, &restored, &mut roundtrip)?;
+    assert_eq!(roundtrip, vec![row]);
+    Ok(())
+}
+
 /// A checked pattern names a source-frame binding independently of the call-parameter records in the same graph.
 #[test]
 fn prospective_pattern_transfer_roundtrips_its_selected_binding() -> Result<(), Box<dyn std::error::Error>> {
@@ -534,7 +575,7 @@ fn invalid_graph_restore_requires_the_exact_analysis_fault() -> Result<(), Box<d
     assert_eq!(checked.get(4).map(String::as_str), Some("checked"));
 
     let mut reader = Reader::new(&positions, &checked[5..]);
-    let graph = reader.graph(5)?;
+    let graph = reader.graph(5, false)?;
     reader.finish()?;
     let invalid_entry = graph.nodes.len();
     let mut invalid = checked.clone();
@@ -589,7 +630,7 @@ fn owned_initializer_restore_requires_the_exact_source_event() -> Result<(), Box
         .ok_or("missing owned initializer graph")?;
     assert_eq!(checked.get(4).map(String::as_str), Some("checked"));
     let mut reader = Reader::new(&positions, &checked[5..]);
-    let graph = reader.graph(5)?;
+    let graph = reader.graph(5, false)?;
     reader.finish()?;
     let initializer = graph.owned_locals.values().next().ok_or("missing owned initializer")?;
     assert!(initializer.source.is_some());
@@ -617,7 +658,7 @@ fn owned_initializer_restore_requires_the_exact_source_event() -> Result<(), Box
             initializer.access_node = Some(node_count);
         }
         let mut row = checked[..5].to_vec();
-        super::input_flow::project(&positions, &altered, false, &mut row)?;
+        super::input_flow::project(&positions, &altered, false, false, &mut row)?;
         let mut refused = BodyLocal {
             owner,
             ..BodyLocal::default()
@@ -644,7 +685,7 @@ fn operation_dependency_restore_requires_its_exact_analysis_fault() -> Result<()
         .find(|row| row.first().is_some_and(|family| family == "input-flow"))
         .ok_or("missing observed operation graph")?;
     let mut reader = Reader::new(&positions, &checked[5..]);
-    let graph = reader.graph(5)?;
+    let graph = reader.graph(5, false)?;
     reader.finish()?;
     assert_eq!(graph.operations.len(), 1);
     for completion in [true, false] {
@@ -660,7 +701,7 @@ fn operation_dependency_restore_requires_its_exact_analysis_fault() -> Result<()
             .err()
             .ok_or("invalid operation unexpectedly analyzed")?;
         let mut row = checked[..5].to_vec();
-        super::input_flow::project(&positions, &altered, false, &mut row)?;
+        super::input_flow::project(&positions, &altered, false, false, &mut row)?;
         let mut refused = BodyLocal {
             owner,
             ..BodyLocal::default()
@@ -705,7 +746,7 @@ fn invocation_evaluation_restore_requires_its_exact_analysis_fault() -> Result<(
         .find(|row| row.first().is_some_and(|family| family == "input-flow"))
         .ok_or("missing invocation graph")?;
     let mut reader = Reader::new(&positions, &checked[5..]);
-    let graph = reader.graph(5)?;
+    let graph = reader.graph(5, false)?;
     reader.finish()?;
     assert_eq!(graph.invocations.len(), 1);
     let mut positive = BodyLocal {
@@ -734,7 +775,7 @@ fn invocation_evaluation_restore_requires_its_exact_analysis_fault() -> Result<(
             .ok_or("invalid invocation unexpectedly analyzed")?;
         assert_eq!(fault.0, "invocation event link is outside callable");
         let mut row = checked[..5].to_vec();
-        super::input_flow::project(&positions, &altered, false, &mut row)?;
+        super::input_flow::project(&positions, &altered, false, false, &mut row)?;
         let mut refused = BodyLocal {
             owner,
             ..BodyLocal::default()
