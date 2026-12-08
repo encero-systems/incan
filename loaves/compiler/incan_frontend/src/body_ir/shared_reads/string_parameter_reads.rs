@@ -1,6 +1,6 @@
 use super::{
     Candidate, FieldTypes, HashMap, HashSet, IncanPrimitiveType, IncanType, ReadContext, Signatures, argument_uses,
-    bir, call_argument_slot, call_parameter, overlapping, temporary_is_read_only, walk, walk_mut,
+    bir, call_argument_slot, call_parameter, temporary_is_read_only, walk, walk_mut,
 };
 use crate::typechecker::TypeCheckInfo;
 
@@ -115,7 +115,7 @@ fn has_retainable_initializer(
             return;
         }
         if let bir::StatementKind::Call { callee, args, .. } = &statement.kind
-            && args.iter().any(|argument| argument_uses(argument, local))
+            && args.iter().any(|argument| argument_uses(argument, context))
         {
             if let Some(inputs) = facts.and_then(|facts| facts.call_input_overlaps(statement.span))
                 && let Some(source) = &source
@@ -125,7 +125,7 @@ fn has_retainable_initializer(
                         return false;
                     };
                     read.fact == bir::OwnershipFact::Move
-                        && overlapping(source, &read.place)
+                        && context.field_types.places.overlaps(source, &read.place, locals)
                         && call_argument_slot(callee, index).is_some_and(|(target, _, slot)| {
                             target == &inputs.target && inputs.pairs.iter().any(|pair| pair.owner_slot == slot)
                         })
@@ -140,7 +140,9 @@ fn has_retainable_initializer(
             ..
         } = &statement.kind
             && read.fact == bir::OwnershipFact::Move
-            && source.as_ref().is_some_and(|source| overlapping(source, &read.place))
+            && source
+                .as_ref()
+                .is_some_and(|source| context.field_types.places.overlaps(source, &read.place, locals))
             && !read
                 .place
                 .local_id()
