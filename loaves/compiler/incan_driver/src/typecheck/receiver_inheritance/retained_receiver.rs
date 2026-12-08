@@ -3,27 +3,31 @@
 use std::collections::BTreeMap;
 
 use incan_frontend::ast::Span;
+use incan_frontend::checker_records::NamespaceReceiverCall;
 use incan_semantics_core::body_ir::{Body, BodyIrModule, LocalOrigin, SharedIdentities};
 use incan_semantics_core::{CanonicalSymbolId, IncanType, canonical_module_identity};
 
 use crate::diagnostics::CliDiagnosticFailure;
 
 /// The linked receiver sections and the checked source namespaces that a request can borrow by exact identity.
-pub(super) struct RetainedReceiverFrames<'a, 'sources, N> {
+pub(super) struct RetainedReceiverFrames<'a, 'sources, N, R> {
     published: BTreeMap<&'a str, &'a BodyIrModule>,
     authored: &'sources BTreeMap<String, usize>,
     namespace: N,
+    receiver_calls: R,
 }
 
-impl<'a, 'sources, N> RetainedReceiverFrames<'a, 'sources, N>
+impl<'a, 'sources, N, R> RetainedReceiverFrames<'a, 'sources, N, R>
 where
     N: Fn(usize) -> Result<Option<&'a BodyIrModule>, CliDiagnosticFailure>,
+    R: Fn(usize) -> Result<Option<&'a [NamespaceReceiverCall]>, CliDiagnosticFailure>,
 {
     /// Index reached Loaf frames without opening any additional provider or copying executable bodies.
     pub(super) fn new(
         published: &'a [BodyIrModule],
         authored: &'sources BTreeMap<String, usize>,
         namespace: N,
+        receiver_calls: R,
     ) -> Self {
         Self {
             published: published
@@ -32,6 +36,7 @@ where
                 .collect(),
             authored,
             namespace,
+            receiver_calls,
         }
     }
 
@@ -60,10 +65,31 @@ where
         let Some(owner) = nominal_owner(&receiver.ty, &body.named_type_identities) else {
             return Ok(None);
         };
-        let call = incan_frontend::body_ir::retained_receiver_argument_call(body, |target, slot| {
-            self.requires_owner(target, slot, owner, body)
-        })?;
+        let call = self.call(method, body, owner)?;
         Ok(call.map(|call| (owner.clone(), call)))
+    }
+
+    /// Apply checked argument-slot facts from the exact authored namespace or its linked Loaf frame.
+    fn call(
+        &self,
+        method: &CanonicalSymbolId,
+        body: &Body,
+        owner: &CanonicalSymbolId,
+    ) -> Result<Option<Span>, CliDiagnosticFailure> {
+        let authored = canonical_module_identity(method).and_then(|module| self.authored.get(&module).copied());
+        if let Some(index) = authored
+            && let Some(calls) = (self.receiver_calls)(index)?
+        {
+            for call in calls.iter().filter(|call| &call.method == method) {
+                if self.requires_owner(&call.target, call.slot, owner, body)? {
+                    return Ok(Some(call.span));
+                }
+            }
+            return Ok(None);
+        }
+        incan_frontend::body_ir::retained_receiver_argument_call(body, |target, slot| {
+            self.requires_owner(target, slot, owner, body)
+        })
     }
 
     /// At the checked slot, compare the callee's declared nominal identity against the receiver's declaring class.

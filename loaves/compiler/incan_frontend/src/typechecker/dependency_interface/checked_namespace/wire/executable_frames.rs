@@ -404,6 +404,51 @@ pub fn encode_graph_executable_namespace(
     .map_err(CheckedNamespaceError::Codec)
 }
 
+/// Project the authored declaration tables and frame roster with the same scope directory as the executable.
+///
+/// Callable statements and panic sites belong to the independently addressed executable record. Parameter defaults
+/// remain part of the declaration contract because a different callable can evaluate them.
+pub fn encode_graph_namespace_declarations(
+    source: &str,
+    module: &mut BodyIrModule,
+    scopes: &[Option<String>],
+    slots: &[usize],
+) -> Result<Vec<u8>, CheckedNamespaceError> {
+    let executables = module
+        .bodies
+        .iter_mut()
+        .map(|body| {
+            (
+                std::mem::take(&mut body.block.stmts),
+                std::mem::take(&mut body.panic_facts),
+            )
+        })
+        .collect::<Vec<_>>();
+    let encoded = encode_graph_executable_namespace(source, module, scopes, slots);
+    for (body, (statements, panics)) in module.bodies.iter_mut().zip(executables) {
+        body.block.stmts = statements;
+        body.panic_facts = panics;
+    }
+    encoded
+}
+
+/// Restore the declaration projection from a verified planning companion and the selected scope directory.
+pub fn restore_graph_namespace_declarations(
+    value: NamespaceAtom,
+    source: &str,
+    resolve: impl FnMut(&str) -> Result<SharedIdentities, String>,
+) -> Result<BodyIrModule, String> {
+    let module = restore_graph_executable_namespace(value, source, resolve)?;
+    if module
+        .bodies
+        .iter()
+        .any(|body| !body.block.stmts.is_empty() || !body.panic_facts.is_empty())
+    {
+        return Err("namespace declarations contain executable callable statements".into());
+    }
+    Ok(module)
+}
+
 /// Install the exact namespace's independently admitted scope map into each checked owner before lowering. The
 /// resolver's error is the caller's own; a namespace that does not restore converts into it.
 pub fn restore_graph_executable_namespace<E: From<CheckedNamespaceError>>(
