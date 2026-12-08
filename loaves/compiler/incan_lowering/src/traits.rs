@@ -258,7 +258,7 @@ fn concrete_self_type(
 
 /// Retain a concrete default's checked declaring-trait bindings beside its class and method arguments.
 ///
-/// 1. Select the receiver's canonical owner from its validated frame.
+/// 1. Select the canonical owner of the receiver's shared or exclusive frame.
 /// 2. Read only that owner's implementation of this exact default body.
 /// 3. Close the bindings in the adopter scope before entering the default's declaring scope.
 pub fn append_default_type_bindings(
@@ -274,7 +274,7 @@ pub fn append_default_type_bindings(
     }
     let owner = match receiver {
         PlanType::ModelRef(index, name) | PlanType::ModelMutRef(index, name) => PlanType::Model(*index, name.clone()),
-        PlanType::EnumRef(index, name) => PlanType::Enum(*index, name.clone()),
+        PlanType::EnumRef(index, name) | PlanType::EnumMutRef(index, name) => PlanType::Enum(*index, name.clone()),
         _ => receiver.clone(),
     };
     let identity = owner_identity(module, &owner)?;

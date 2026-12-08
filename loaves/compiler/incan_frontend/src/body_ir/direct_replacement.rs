@@ -475,7 +475,7 @@ pub(super) fn is_bare_derive(decorator: &ast::Decorator) -> bool {
 
 /// Determine whether an enum carries the narrow source-local RFC 032 scalar declaration fact.
 ///
-/// The checked native enum layout and its derives accompany this scalar registry. Immutable ordinary and static
+/// The checked native enum layout and its derives accompany this scalar registry. Ordinary and static
 /// methods contribute independent checked bodies and do not change the variants or raw values. Variant aliases retain
 /// their checker's physical variant identity. Trait dispatch, generic substitution, payloads, and other method shapes
 /// remain excluded rather than inferred from a layout.
@@ -500,16 +500,14 @@ pub fn is_direct_replacement_value_enum(enum_decl: &ast::EnumDecl) -> bool {
         })
 }
 
-/// Admit only concrete immutable or static enum bodies whose receiver contract already crosses the ordinary method
-/// boundary.
+/// Admit concrete value enum bodies whose receiver contract crosses the ordinary method boundary.
 ///
-/// Class receivers, mutable receivers, async bodies, and method binders need separate proof; their presence must not
-/// silently broaden the scalar registry's source admission. Decorators are checked by the shared builtin registry.
+/// Both shared and exclusive instance receivers use the checked enum layout. Decorators are checked by the shared
+/// builtin registry.
 pub(super) fn has_direct_value_enum_method_shape(method: &ast::MethodDecl) -> bool {
     method.body.is_some()
         && method.type_params.is_empty()
         && !method.is_async()
-        && method.receiver != Some(ast::Receiver::Mutable)
         && has_direct_replacement_method_decorators(method)
         && !method.decorators.iter().any(|decorator| {
             incan_lang::lang::decorators::from_segments(&decorator.node.path.segments)
