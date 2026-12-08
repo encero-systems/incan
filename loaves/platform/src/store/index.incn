@@ -371,6 +371,48 @@ pub def entries_with_prefix(root: Path, top: str, prefix: str) -> Result[list[En
     return limited_entries_with_prefix(root, top, prefix, 0)
 
 
+pub def entries_with_prefixes(root: Path, top: str, prefixes: list[str]) -> Result[list[Entry], IndexError]:
+    """Select the union of key prefixes in index order, authenticating each reached page once."""
+    mut ranges: list[str] = []
+    for prefix in sorted(prefixes):
+        if len(ranges) == 0 or not prefix.startswith(ranges[len(ranges) - 1]):
+            ranges.append(prefix)
+    if top == "" or len(ranges) == 0:
+        return Ok([])
+    if len(ranges) == 1:
+        return entries_with_prefix(root, top, ranges[0])
+    return prefix_entries_below(root, top, ranges)
+
+
+def prefix_entries_below(root: Path, reference: str, prefixes: list[str]) -> Result[list[Entry], IndexError]:
+    """Group the requested prefix intersections by child before following any child reference."""
+    page = mapped_page(root, reference)?
+    mut entries: list[Entry] = []
+    mut children: Dict[int, list[str]] = {}
+    for prefix in prefixes:
+        boundary, exact = seek_position(page, prefix).map_err((detail) => malformed_at(reference, detail))?
+        mut start = boundary.clone()
+        if page.level != 0 and not exact and start > 0:
+            start -= 1
+        for position in range(start, len(page.spans.as_ref())):
+            span = page.spans.as_ref()[position]
+            if position >= boundary and not has_key_prefix(page.view, span, prefix).map_err(
+                (detail) => malformed_at(reference, detail),
+            )?:
+                break
+            if page.level == 0:
+                entries.append(entry_at(page, span).map_err((detail) => malformed_at(reference, detail))?)
+            else:
+                if position not in children:
+                    children[position] = []
+                children[position].append(prefix)
+    for position in sorted([position for position in children.keys()]):
+        span = page.spans.as_ref()[position]
+        child = child_at(page, span).map_err((detail) => malformed_at(reference, detail))?
+        entries.extend(prefix_entries_below(root, child, children[position])?)
+    return Ok(entries)
+
+
 pub def limited_entries_with_prefix(root: Path, top: str, prefix: str, limit: int) -> Result[list[Entry], IndexError]:
     """Walk the matching key range in place. Copy only selected leaf entries and traversed child references."""
     mut result: list[Entry] = []
