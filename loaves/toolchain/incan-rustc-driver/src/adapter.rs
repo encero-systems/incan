@@ -234,7 +234,7 @@ pub fn compile(
 
 /// Keep the optional first-refusal report ahead of the normal validation result.
 fn write_validation_report(plan: &Plan, kind: UnitKind) -> Result<(), DriverError> {
-    if let Some(path) = std::env::var_os("INCAN_DIRECT_VALIDATION_REPORT") {
+    if let Some(path) = incan_driver::invocation_inputs::setting("INCAN_DIRECT_VALIDATION_REPORT") {
         let mut report = String::new();
         for refusal in validation::refusals(plan, kind != UnitKind::Program) {
             report.push_str(&refusal.to_string().replace('\n', " "));
@@ -463,7 +463,7 @@ impl PrivateOutput {
 /// Force one malformed-plan failure for the end-to-end refusal-retention contract, consuming the named sentinel.
 /// An absent sentinel leaves ordinary compilation unchanged; a sentinel that cannot be consumed is a host failure.
 fn force_plan_failure_once() -> Result<(), DriverError> {
-    let Some(path) = std::env::var_os("INCAN_TEST_PLAN_FAILURE_ONCE") else {
+    let Some(path) = incan_driver::invocation_inputs::setting("INCAN_TEST_PLAN_FAILURE_ONCE") else {
         return Ok(());
     };
     match std::fs::remove_file(&path) {
