@@ -48,7 +48,7 @@ def show_empty_nominal_list() -> None:
     println(len(empty_values[int]()))
     println(count_values[int](one_value[int](7)))
     source = [1, 2]
-    mut copied = source
+    mut copied = source.clone()
     copied.append(3)
     println(f"{len(copied)} {len(source)}")
     selected = copied[1]

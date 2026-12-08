@@ -2,6 +2,7 @@
 
 use incan_lang::lang::types::ownership::OwnershipMode;
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanInputAccess, IncanType};
+use std::borrow::Cow;
 
 use super::{BodyBuilder, ast, bir, hir_span};
 use crate::typechecker::CheckedInputSource;
@@ -11,7 +12,7 @@ mod reads;
 
 /// Physical place selected by a checked canonical alias. The source graph, not this map, owns lifetime analysis.
 pub(super) struct LocalInputAlias {
-    /// Existing owner and static field projection; no separate reference-valued frame slot is introduced.
+    /// Existing storage or the dereference of an evaluated indexed loan.
     pub place: bir::Place,
     /// Binding-level write permission remains separate from having exclusive access.
     pub writable: bool,
@@ -91,7 +92,9 @@ impl BodyBuilder<'_, '_> {
                 return Err("explicit returned local requires checked dependency materialization".into());
             }
             let loan = proof.local_loan(&identity, assignment.value.span)?;
-            self.retain_input_local_binding(assignment, &identity, loan.access);
+            if !self.type_info.ordinary_place_body(proof.canonical_owner()) {
+                self.retain_input_local_binding(assignment, &identity, loan.access);
+            }
             let ty = self.checked_type(loan.value_type);
             if self.resolve_ty(assignment.value.span) != ty {
                 return Err("explicit local loan cannot coerce or copy its source".into());
@@ -104,16 +107,75 @@ impl BodyBuilder<'_, '_> {
             if writable && loan.access != incan_semantics_core::IncanInputAccess::Exclusive {
                 return Err("shared local loan cannot acquire write permission".into());
             }
+            let access = loan.access;
             let place = self.lower_expr_to_place(&assignment.value, scope, out);
             self.authenticate_input_place(&place, &root, &fields, &elements)?;
             self.consume_input_source_read(&assignment.value, &place);
             if self.identity_bindings.contains_key(&destination) || self.input_aliases.contains_key(&destination) {
                 return Err("explicit local alias already has an owner or another source place".into());
             }
+            let place = self.retain_indexed_alias(place, ty, access, scope, span, out);
             self.input_aliases
                 .insert(destination, LocalInputAlias { place, writable });
             Ok(())
         })())
+    }
+
+    /// Evaluate an indexed loan when it is declared. Its key and bounds check execute once, regardless of which
+    /// later path reads the alias. Direct fields and an already-evaluated alias need no reference slot.
+    fn retain_indexed_alias(
+        &mut self,
+        place: bir::Place,
+        ty: IncanType,
+        access: IncanInputAccess,
+        scope: bir::ScopeId,
+        span: HirSourceSpan,
+        out: &mut Vec<bir::Statement>,
+    ) -> bir::Place {
+        if !place
+            .projection
+            .iter()
+            .any(|step| matches!(step, bir::PlaceElem::Index(_)))
+        {
+            return place;
+        }
+        let (reference, fact) = if access == IncanInputAccess::Exclusive {
+            (IncanType::RefMut(Box::new(ty)), bir::OwnershipFact::MutBorrow)
+        } else {
+            (IncanType::Ref(Box::new(ty)), bir::OwnershipFact::Borrow)
+        };
+        let local = self.new_temp(reference, scope, span);
+        let source = self.indexed_alias_source(&place).into_owned();
+        self.indexed_alias_sources.insert(local, source);
+        self.retained_statement_temporaries.insert(local);
+        let mut selected = bir::Place::from_local(local);
+        out.push(bir::Statement {
+            kind: bir::StatementKind::Assign {
+                place: selected.clone(),
+                rvalue: bir::Rvalue::Use(bir::Operand::place(place, fact, false)),
+            },
+            span,
+        });
+        selected.projection.push(bir::PlaceElem::Deref);
+        selected
+    }
+
+    /// Resolve a retained reference back to its authenticated path for proof checks only. The executable place
+    /// keeps the reference, so following a derived alias never evaluates the original key again.
+    pub(super) fn indexed_alias_source<'place>(&'place self, place: &'place bir::Place) -> Cow<'place, bir::Place> {
+        if let Some(source) = place.local_id().and_then(|id| self.indexed_alias_sources.get(&id)) {
+            let tail = match place.projection.as_slice() {
+                [bir::PlaceElem::Deref, tail @ ..] => tail,
+                tail => tail,
+            };
+            if tail.is_empty() {
+                return Cow::Borrowed(source);
+            }
+            let mut source = source.clone();
+            source.projection.extend_from_slice(tail);
+            return Cow::Owned(source);
+        }
+        Cow::Borrowed(place)
     }
 
     /// Bind an unannotated view local using the checked result storage. Direct aliases name the substituted

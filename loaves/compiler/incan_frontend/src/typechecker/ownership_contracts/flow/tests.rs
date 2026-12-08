@@ -47,6 +47,8 @@ fn graph(events: Vec<Event>, edges: Vec<Vec<usize>>, loans: Vec<Loan>) -> Graph 
         taking_moves: BTreeMap::new(),
         dictionary_lookups: BTreeMap::new(),
         local_loans: BTreeMap::new(),
+        ordinary_place_aliases: false,
+        pending_alias_accesses: Vec::new(),
         place_bindings: Vec::new(),
         place_binding_read_only_indices: BTreeMap::new(),
         prospective_store_reads: BTreeSet::new(),

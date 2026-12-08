@@ -60,7 +60,7 @@ def double_values(mut numbers: list[int]) -> None:
 
 # Function with complex logic
 def find_max(numbers: list[int]) -> int:
-    mut max_val: int = numbers[0]
+    mut max_val: int = numbers[0].clone()
     for num in numbers:
         if num > max_val:
             max_val = num

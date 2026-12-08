@@ -117,13 +117,13 @@ def check_wrapped_reads() -> None:
         Err(_) => assert false
     match owned_ok(packet):
         Ok(values) =>
-            mut selected = values
+            mut selected = values.clone()
             selected.append("independent")
             assert len(selected) == 2
         Err(_) => assert false
     match owned_some(packet):
         Some(values) =>
-            mut selected = values
+            mut selected = values.clone()
             selected.append("independent")
             assert len(selected) == 2
         None => assert false

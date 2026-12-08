@@ -150,10 +150,11 @@ fn selected_declaration_is_republished_with_a_fresh_local_body() -> Result<(), B
     Ok(())
 }
 
-/// A private settlement writer receives the same migration warning as the original full check.
+/// A private settlement writer receives the same read-only migration warning as the original full check.
 #[test]
 fn scoped_settlement_keeps_local_diagnostic_values() -> Result<(), Box<dyn std::error::Error>> {
-    let source = "def first(rows: list[str]) -> str:\n    mut value = rows[0]\n    return value\n";
+    let source =
+        "def first() -> str:\n    mut rows = [\"old\"]\n    value = rows[0]\n    rows[0] = \"new\"\n    return value\n";
     let declaration = super::records::fixture_record(source, "first", true)?;
     let mut local = super::records::produce_local_record(source, "first", declaration, Vec::new())?;
     local

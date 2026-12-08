@@ -117,8 +117,8 @@ def measure(mode: str) -> Result[int, str]:
 def repeated(text: str, count: int) -> str:
     """Build a large string with logarithmically many concatenations."""
     mut output = ""
-    mut piece = text
-    mut remaining = count
+    mut piece = text.clone()
+    mut remaining = count.clone()
     while remaining > 0:
         if remaining % 2 == 1:
             output += piece
