@@ -400,7 +400,7 @@ def select_evaluation(
         Some(authority) => authority
         None => return Ok(None)
     if let Some(reach) = plan_reach:
-        mut scoped = reach
+        mut scoped = reach.clone()
         if not scoped.permits(selected, output, receipt.preparation.rank_certificate)?:
             return Ok(None)
     value_key = evaluation.output
@@ -922,7 +922,7 @@ def select_input_readers(
 def index_components(selected: Snapshot, prefix: str) -> Result[list[str], str]:
     """Seek each immediately nested component once. A tab's byte successor skips the entire component."""
     mut components: list[str] = []
-    mut lower = prefix
+    mut lower = prefix.clone()
     while let Some(key) = store_result(first_stored_key(selected, lower))?:
         if not key.startswith(prefix):
             break

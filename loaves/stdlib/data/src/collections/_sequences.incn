@@ -168,7 +168,7 @@ pub model Deque[T with (Clone, Eq)]:
         Returns:
             The value that was at the front of the deque.
         """
-        value = self.items[0]
+        value = self.items[0].clone()
         self.items.remove(0)
         return value
 
@@ -297,7 +297,7 @@ pub model PriorityQueue[T with (Clone, Ord)]:
         Returns:
             The smallest or largest queued value, depending on the queue order.
         """
-        value = self.items[0]
+        value = self.items[0].clone()
         self.items.remove(0)
         return value
 
@@ -332,7 +332,7 @@ pub model PriorityQueue[T with (Clone, Ord)]:
 
     pub def bubble_value_left(mut self, start: int) -> None:
         """Move the value at `start` ahead of every value it outranks; equal values keep their insertion order."""
-        mut index = start
+        mut index = start.clone()
         while index > 0 and self.higher_priority(self.items[index], self.items[index - 1]):
             self.items.swap(index, index - 1)
             index -= 1

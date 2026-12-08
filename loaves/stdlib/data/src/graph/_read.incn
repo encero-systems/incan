@@ -31,7 +31,7 @@ model _ScopeToken:
     @staticmethod
     pub def fresh() -> _ScopeToken:
         """Construct one package-owned scope capability from the module counter."""
-        value = next_scope_id
+        value = next_scope_id.clone()
         next_scope_id += 1
         return _ScopeToken(value=value)
 
@@ -484,7 +484,7 @@ pub model _GraphStore[T]:
         index = self.node_index(node)
         if index < 0:
             return Err(unknown_node(node))
-        mut incident = self.nodes[index].outgoing
+        mut incident = self.nodes[index].outgoing.clone()
         for edge in self.nodes[index].incoming:
             incident.append(edge)
         for edge in incident:
@@ -579,7 +579,7 @@ pub model _GraphStore[T]:
         mut values: list[ScopedNodeId] = []
         mut examined = 0
         mut tombstones = 0
-        mut next_position = position
+        mut next_position = position.clone()
         while next_position < self.node_slot_count() and not budget.is_full(len(values)):
             match self.node_at(next_position):
                 Some(node) => values.append(issue_node(scope, node))
@@ -914,7 +914,7 @@ pub model _GraphStore[T]:
         index = self.edge_index(edge)
         if index < 0:
             return
-        mut stored = self.edges[index]
+        mut stored = self.edges[index].clone()
         stored.active = false
         self.edges[index] = stored
         self.record_outgoing_tombstone(stored.from_)

@@ -655,7 +655,7 @@ def describe_build_sources(arguments: list[str]) -> None:
 
 def records_validated(command: str, options: Options) -> Options:
     """Validate a records command's options; the records engine produces the engine report run and build ask for."""
-    mut shared = options
+    mut shared = options.clone()
     if command in ["run", "build"]:
         shared.engine_report = false
     _ = validated(command, shared)
@@ -694,7 +694,7 @@ def run(arguments: list[str]) -> None:
     directory, the program is the enclosing Loaf's; `-c CODE` runs CODE as a direct source module.
     """
     own, passed = program_arguments(arguments)
-    mut unit_arguments = own
+    mut unit_arguments = own.clone()
     match inline_arguments(own, invoked()):
         Err(reason) => syntax_error("run", reason)
         Ok(replaced) => unit_arguments = replaced
@@ -717,7 +717,7 @@ def located(command: str, options: Options) -> Options:
     match enclosing_loaf(Path(options.path)):
         Err(reason) => fail(f"{invoked()} {command}: {reason}", 1)
         Ok(root) =>
-            mut selected = options
+            mut selected = options.clone()
             selected.path = root.0
             return selected
     return options
@@ -827,7 +827,7 @@ def ran(options: Options, passed: list[str]) -> Result[i32, str]:
     if made.code != 0:
         return Ok(made.code)
     # 2. The process becomes the program, so its exit status is the run's; it keeps the view's name as its own.
-    mut argv0 = binary.0
+    mut argv0 = binary.0.clone()
     if let Some(selected) = options.argv0:
         argv0 = selected
     return run_program(made.launch, passed, Some(argv0), false, made.identity)
@@ -904,7 +904,7 @@ def module_cases(options: Options, runner: RunnerOptions, sources: list[Path], r
     its compilation status. Under one job, the modules that share a plain session conftest fixture run from one batch
     unit instead, its cases in place of theirs (`test_batches`).
     """
-    mut here = root
+    mut here = root.clone()
     match Path.cwd():
         Ok(directory) => here = directory
         # Only how reports name modules depends on it: without a readable working directory they name them from `root`.
@@ -915,7 +915,7 @@ def module_cases(options: Options, runner: RunnerOptions, sources: list[Path], r
         if not may_select(runner, source, relative_name(source, root))?:
             found.append([])
             continue
-        mut selected = options
+        mut selected = options.clone()
         selected.path = source.0
         code, binary = compiled_tests(selected, runner)?
         if code != 0:
@@ -967,7 +967,7 @@ def batch_cases(
         match module_of(test_case, members, Path(unit.project_root)):
             None => return Err(f"batch unit {binary.0} reports a case of an unknown module {test_case.module}")
             Some(module) =>
-                mut named = test_case
+                mut named = test_case.clone()
                 named.file = relative_name(module, root)
                 named.label = module.name()
                 named.path = relative_name(module, here)
@@ -977,7 +977,7 @@ def batch_cases(
 
 def relative_name(source: Path, root: Path) -> str:
     """A module's path below `root`, as listings and reports name it."""
-    mut prefix = root.0
+    mut prefix = root.0.clone()
     if not prefix.endswith("/"):
         prefix += "/"
     if source.0.startswith(prefix):

@@ -64,8 +64,8 @@ pub def compile_binary(
     Reuse the binary only after keying its current sources and link inputs. A prior Bakery scan can supply the inputs
     to check in an empty view. On a miss, discover the current dependencies before compiling.
     """
-    name = selected_binary.name
-    mut output_name = name
+    name = selected_binary.name.clone()
+    mut output_name = name.clone()
     if testing:
         output_name = f"{test_role}-{name}-tests"
     crate_id = name.replace("-", "_")
@@ -87,7 +87,7 @@ pub def compile_binary(
     store = rust_store()?
     unit_name = rust_unit_name("binary", output_name, "")
     mut discovery_scratch: Option[TemporaryDirectory] = None
-    mut proposed = dependencies
+    mut proposed = dependencies.clone()
     if link.refusal == "" and not dependencies.is_file():
         prior = io_result(TemporaryDirectory.try_new_with(".rust-dependencies-", "", Some(directory)))?
         proposed = prior.path().joinpath(f"prior-{dependencies.name()}")
@@ -213,12 +213,12 @@ pub def binary_arguments(
 ) -> Result[list[str], str]:
     """Frame crate and link arguments, preserving the planner's explicit host library for a macro test consumer."""
     arguments = [source, "--crate-name", name.replace("-", "_"), "--crate-type", "bin", "--edition", declared.edition]
-    mut selected = arguments
+    mut selected = arguments.clone()
     if testing and source == declared.library:
         selected = library_arguments(declared)
     if testing:
         selected.append("--test")
-    mut library = root_library_key
+    mut library = root_library_key.clone()
     if library == "":
         library = facet.key()
     elif library not in built:
@@ -240,7 +240,7 @@ pub def binary_arguments(
 
 def binary_directory(output: Path, libraries: Option[ToolchainLibraries]) -> Result[Path, str]:
     """Choose the ordinary profile bin or a physical view of one admitted Rust runtime."""
-    mut root = output
+    mut root = output.clone()
     if let Some(selected) = libraries:
         if let Some(runtime) = selected.admitted_runtime:
             placement = fingerprint([runtime.digest, runtime.root, runtime.install_scope, selected.runtime_stamp])?
@@ -357,7 +357,7 @@ pub def binary_environment(
         toolchain = match selected:
             Some(pinned) => pinned
             None => load_toolchain()?
-        mut checked = toolchain
+        mut checked = toolchain.clone()
         if target != "":
             checked.sysroot = target_compiler_sysroot()?
         sysroot = checked.sysroot
@@ -384,7 +384,7 @@ def with_libraries(
     environment: Dict[str, str], libraries: ToolchainLibraries,
 ) -> tuple[Dict[str, str], Option[ToolchainLibraries]]:
     """A binary's package environment with the identity of the compiler libraries it links."""
-    mut selected = environment
+    mut selected = environment.clone()
     for variable in sorted([key for key in libraries.environment.keys()]):
         selected[variable] = libraries.environment[variable]
     return (selected, Some(libraries))

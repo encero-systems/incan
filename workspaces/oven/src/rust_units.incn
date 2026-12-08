@@ -123,7 +123,7 @@ def build_prepared_rust(request: RustBuild) -> Result[list[str], str]:
     3. Any report fails the build, and the error carries them all.
     4. Publish the receipt of the libraries built, which the code graph reads.
     """
-    mut graph_request = request
+    mut graph_request = request.clone()
     # 1. The graph is the one the pinned rustc's own target selects, and every unit comes after those it links.
     configuration = target_configuration(graph_request.rustc)?
     root = Path(graph_request.project).resolve().map_err((error) => f"{graph_request.project}: {error.message()}")?
@@ -394,7 +394,7 @@ def admitted_generation(facets: list[LocalFacet], request: RustBuild) -> Result[
     if not request.check_only:
         return Err(mismatch(differing))
     trace(f"check keeps the prebuilt {", ".join(differing)} for its consumers and lints the edited sources")
-    mut checking = request
+    mut checking = request.clone()
     checking.schedule_rust_units = false
     return Ok(checking)
 
@@ -436,7 +436,7 @@ def require_coherent_installed_generation(facets: list[LocalFacet], request: Rus
             if native is None:
                 unavailable[facet.key()] = declared.crate_name
                 continue
-        mut selected = native
+        mut selected = native.clone()
         if provider:
             selected = None
             if facet.project in standard_roots:
@@ -454,7 +454,7 @@ def with_own_native(facade: Option[BuiltUnit], native: Option[BuiltUnit]) -> Opt
     match facade:
         None => return None
         Some(unit) =>
-            mut carried = unit
+            mut carried = unit.clone()
             if let Some(own) = native:
                 carried.native_crate = own.crate_name
                 carried.native_artifact = own.artifact
@@ -502,7 +502,7 @@ def build_prepared_dependencies(
     Analysis may leave out the project's own library (`include_root` false) when no binary links it.
     """
     root = Path(request.project).resolve().map_err((error) => f"cannot {error.message()}")?
-    mut dependency_request = request
+    mut dependency_request = request.clone()
     validate_native_sources(facets)?
     validate_incan_packages(facets, root.0, dependency_request.manifests)?
     # A source build that would mix native generations is refused before any unit compiles; an Incan provider inside a
@@ -563,7 +563,7 @@ def unit_outputs(
     """Compile one facet's library, and the root facet's binaries."""
     declared = rust_facet(facet.project, true, request.manifests)?
     mut library: Option[BuiltUnit] = None
-    mut local_built = built
+    mut local_built = built.clone()
     if declared.kind != "":
         mut unit = prepare_unit_library(facet, declared, output, request, built, search)?
         unit.reused = unit.reused and worker_reused
@@ -634,7 +634,7 @@ pub def compile_library(
 
 def covered_unit(unit: BuiltUnit, facet: LocalFacet, request: RustBuild) -> BuiltUnit:
     """Attach stable trust evidence for this selected Loaf without making it part of artifact identity."""
-    mut result = unit
+    mut result = unit.clone()
     if facet.package in request.covered_by:
         result.covered_by = request.covered_by[facet.package]
     return result
@@ -679,7 +679,7 @@ pub def require_coherent_installed_producer(
 pub def stored_library(unit: BuiltUnit) -> Result[BuiltUnit, str]:
     """Bind compiler consumers to the library's store-owned filenames, never a project's replaceable target."""
     directory = library_directory(bakery()?, Path(unit.directory))?
-    mut stored = unit
+    mut stored = unit.clone()
     stored.artifact = directory.joinpath(Path(unit.artifact).name()).0
     stored.directory = directory.0
     return Ok(stored)
@@ -701,7 +701,7 @@ def installed_rust_library(
     3. Return that same artifact to every consumer profile, or let changed inputs rebuild from available source.
     """
     # 1. Direct callers may lack the prepared request's shared name index.
-    mut artifacts = request.installed
+    mut artifacts = request.installed.clone()
     if len(artifacts) == 0:
         artifacts = native_artifacts(toolchain.externs)
     if declared.crate_name not in artifacts:
@@ -1003,7 +1003,7 @@ def compile_local_rust_library(
 
 def publisher_proof(unit: BuiltUnit, request: RustBuild, externs: list[NativeCrate]) -> BuiltUnit:
     """Keep the aliases from the actual invocation or the exact keyed reuse with its published library."""
-    mut result = unit
+    mut result = unit.clone()
     if let Some(inputs) = request.publisher:
         result.publisher_externs = externs
         result.publisher_archives = inputs.archives
@@ -1222,7 +1222,7 @@ def compile_incan_library(
         return Err(f"Incan library {declared.package} failed with exit code {completed.code}")
     # 3. Rust's extern edge names the same public facade an Incan consumer receives, or the provider's own Rust facet
     #    when the edge names it by that facet's crate name.
-    mut stored = directory
+    mut stored = directory.clone()
     mut shapes: Option[FactFile] = None
     if let Some(fact) = completed.library_fact:
         stored = bind_library_fact(bakery()?, fact)?
@@ -1268,7 +1268,7 @@ def provider_dependencies(
     if not needs_facade:
         return Ok(built)
     # The same graph producer prepares the provider's ordinary Incan dependency closure; compiled units are shared.
-    mut provider = request
+    mut provider = request.clone()
     provider.project = facet.project
     provider.features = facet.features
     provider.default_features = false

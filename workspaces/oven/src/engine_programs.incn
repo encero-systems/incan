@@ -150,7 +150,7 @@ pub def check_program(
     if len(epoch.roots) != 1:
         return Err("unit records require exactly one program root")
     home = program_home(selected_home)?
-    mut toolchain = home.toolchain
+    mut toolchain = home.toolchain.clone()
     toolchain.console = console
     asked = requested_unit(Path(epoch.roots[0]), epoch.selection.profile, unit_options, toolchain, home.standard)?
     verify_scheduled_origin(asked, scheduled_origin)?
@@ -358,12 +358,12 @@ def obtain_record_program(
     if request.compiled_key.refusal != "":
         return Err(request.compiled_key.refusal)
     # Diagnosis has a separate native identity: a normal successful unit is not proof that all bodies were rechecked.
-    mut native_key = request.compiled_key
+    mut native_key = request.compiled_key.clone()
     if request.listing_refusals:
         native_key = refusal_diagnostic_key(request.compiled_key)?
     # Build and run ask for the same debug program, including its existing shared native linkage policy.
     shared_link = development_link(ready, true)
-    mut held_view = previous_view
+    mut held_view = previous_view.clone()
     if not shared_link:
         held_view = None
     key = linkage_key(native_key, shared_link)?
@@ -467,8 +467,8 @@ def settle_record_program(
         require_captured_file(Path(input.path), input.metadata)?
     record_work(Operation.EngineInputVerification, epoch.roots[0], verifying_inputs)
     shared_graph = graph.view == HOME_VIEW
-    mut request_transaction = projected.transaction
-    mut native = produced.transaction
+    mut request_transaction = projected.transaction.clone()
+    mut native = produced.transaction.clone()
     if shared_graph:
         request_transaction = merge_request_transaction(produced.transaction, projected.transaction)?
         native = None
@@ -581,7 +581,7 @@ pub def prepare_program(
     """Prepare the unit and collect its graph once under the pinned compiler and private source lease."""
     preparing = begin_work()
     home = program_home(selected_home)?
-    mut toolchain = home.toolchain
+    mut toolchain = home.toolchain.clone()
     toolchain.console = console
     mut asked = requested_unit(Path(epoch.roots[0]), epoch.selection.profile, unit_options, toolchain, home.standard)?
     asked.source_readings = source_readings
@@ -835,7 +835,7 @@ def merge_request_transaction(native: Option[Transaction], source: Transaction) 
                 or (value.compared is not None and value.compared != source.compared)
             ):
                 return Err("native and source transactions do not share a compatible request view")
-            mut combined = value
+            mut combined = value.clone()
             combined.base = source.base
             combined.compared = source.compared
             combined.writes.extend(source.writes)

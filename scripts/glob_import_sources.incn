@@ -176,7 +176,7 @@ pub class GlobSite:
         for index in range(len(self.groups)):
             if name in self.groups[index].names:
                 visibility = self.groups[index].visibility.clone()
-                test = self.groups[index].test
+                test = self.groups[index].test.clone()
                 _ = self.reject(name)
                 self.insert(f"{name}::{{self}}", visibility, test)
                 return true
@@ -196,7 +196,7 @@ pub class GlobSite:
                 found = index
         if found < 0:
             return false
-        test = self.groups[found].test
+        test = self.groups[found].test.clone()
         narrower = narrower_visibility(self.groups[found].visibility, self.module)
         self.groups[found].names = [kept for kept in self.groups[found].names if kept != name]
         self.insert(name, narrower, test)

@@ -94,7 +94,7 @@ pub model Resolved:
         for key in self.scripts.keys():
             scripts[key] = JsonValue.array([JsonValue.string(word) for word in self.scripts[key]])
         chain = ["project"] + self.chain
-        mut directory = root
+        mut directory = root.clone()
         if self.cwd != ".":
             directory = root.joinpath(self.cwd)
         mut fields: Dict[str, JsonValue] = {}
@@ -178,7 +178,7 @@ pub def parse_env(arguments: list[str]) -> Result[EnvRequest, str]:
 
 def admitted(request: EnvRequest, operands: list[str]) -> Result[EnvRequest, str]:
     """Each action takes its own operands: none for `list`, an optional ENV for `show`, ENV and SCRIPT for `run`."""
-    mut checked = request
+    mut checked = request.clone()
     if checked.format not in ["text", "json"] or (checked.action == "run" and checked.format != "text"):
         return Err(f"`--format` is text or json for list and show, got `{checked.format}`")
     mut limit = 0
@@ -407,7 +407,7 @@ pub def toolchain_satisfies(requirement: VersionReq, active: Version) -> bool:
     for comparator in requirement.comparators:
         if len(comparator.prerelease) > 0 and comparator.parts == [active.major, active.minor, active.patch]:
             return requirement_matches(requirement, active)
-    mut release = active
+    mut release = active.clone()
     release.prerelease = []
     return requirement_matches(requirement, release)
 
@@ -458,7 +458,7 @@ def run_script(
     if script not in resolved.scripts:
         return Err(f"script `{script}` is not configured in resolved environment `{name}`")
     argv = resolved.scripts[script] + request.passed
-    mut directory = root
+    mut directory = root.clone()
     if resolved.cwd != ".":
         directory = root.joinpath(resolved.cwd)
     if request.dry_run:
@@ -528,7 +528,7 @@ def overview_document(document: TomlValue, declared: Dict[str, TomlValue]) -> Re
 
 def pad(text: str, width: int) -> str:
     """Left-aligned text in a column of at least `width` characters."""
-    mut padded = text
+    mut padded = text.clone()
     while len(padded) < width:
         padded += " "
     return padded

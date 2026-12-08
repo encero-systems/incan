@@ -87,7 +87,7 @@ pub model ReaderFrontier:
                                 return Err("ranked reader certificate differs from its content identity")
                             mut dependencies: list[str] = []
                             mut summaries: list[RecordKey] = []
-                            mut declaration = key
+                            mut declaration = key.clone()
                             mut declaration_digest = ""
                             mut module = ""
                             for witness in selected.receipt.witnesses:
@@ -149,7 +149,7 @@ pub model ReaderFrontier:
 
     pub def defer(mut self, reader: Reader, keys: list[RecordKey]) -> Result[None, str]:
         """Only authenticated, outstanding predecessor keys may delay this reader."""
-        mut waiting = reader
+        mut waiting = reader.clone()
         if len(keys) == 0:
             return Err("ranked reader asked for an empty prerequisite set")
         mut added: set[str] = set()
@@ -189,7 +189,7 @@ pub def evaluate_reader(
     """Run the compiler's sole-owner statement entry without invoking lowering, code generation or the linker."""
     scratch = scratch_directory()?
     directory = scratch.path()
-    mut demand = reader.target
+    mut demand = reader.target.clone()
     demand.family = "ranked-reader"
     demand.facet = reader.module
     work = directory.joinpath("work.crumb")

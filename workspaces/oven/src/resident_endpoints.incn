@@ -196,7 +196,7 @@ def endpoint_root(uid: u32) -> str:
 
 def without_trailing_slashes(path: str) -> str:
     """Remove incidental trailing separators without changing the filesystem location."""
-    mut normalized = path
+    mut normalized = path.clone()
     while len(normalized) > 1 and normalized.endswith("/"):
         normalized = normalized[:-1]
     return normalized

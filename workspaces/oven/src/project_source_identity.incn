@@ -57,7 +57,7 @@ pub def source_lock_digest(
     for index in range(len(selected.lock.loaves)):
         entry = selected.lock.loaves[index]
         mut rule = REGISTRY_RULE
-        mut digest = entry.checksum
+        mut digest = entry.checksum.clone()
         if entry.origin != "toolchain":
             rule = ARCHIVE_RULE
             digest = reads.digest(selected.local[index], options.manifests)?
@@ -79,7 +79,7 @@ def source_fact(entry: LockLoaf, rule: str, digest: str) -> Result[str, str]:
     for edge in entry.dependencies:
         fields = [edge.key, edge.loaf, edge.version, edge.domain]
         edges.append(json_text(texts(fields))?)
-    mut role = entry.registry
+    mut role = entry.registry.clone()
     if entry.origin == "root":
         role = "root"
     fields = [role, entry.name, entry.version, rule, digest]

@@ -149,8 +149,8 @@ pub model ObservedSubmit:
         mut environment: Option[list[tuple[str, str]]] = None
         if self.defer_compiler_inputs and not self.check_only and self.needs_environment():
             environment = self.read_environment()?
-        mut captured = self.captured
-        mut outcome = self.outcome
+        mut captured = self.captured.clone()
+        mut outcome = self.outcome.clone()
         if let Some(observed) = environment:
             if captured.epoch.compiler_environment != Some(observed):
                 captured.epoch.compiler_environment = Some(observed)
@@ -400,7 +400,7 @@ pub def admit_compiler_inputs(
 
 def below_frozen_root(path: Path, frozen: set[str]) -> bool:
     """Keep immutable native inputs covered by their admission rather than a new editable witness."""
-    mut current = path
+    mut current = path.clone()
     while not names_current_directory(current.0):
         if current.0 in frozen:
             return true
@@ -442,7 +442,7 @@ def refreshed_request(
     reach: Option[SourceGraph],
 ) -> Result[CapturedRequest, str]:
     """Stage the selected epoch with its reach and the identity already established by the caller."""
-    mut refreshed = captured
+    mut refreshed = captured.clone()
     refreshed.epoch = epoch
     refreshed.reach = reach
     stage_epoch(refreshed)?

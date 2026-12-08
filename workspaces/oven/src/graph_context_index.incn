@@ -273,7 +273,7 @@ pub class ContextIndex:
         """Decode one ranked node and attach its globally joined identity, leaving unrelated payloads unread."""
         if identifier in self.extra:
             return Ok(self.extra[identifier])
-        row = self.nodes[identifier]
+        row = self.nodes[identifier].clone()
         record = self.payload(row.position)?
         mut fields = json_result(record.expect_object())?
         if row.key != "":
@@ -357,7 +357,7 @@ def prepare(unit: GraphUnit, toolchain: Toolchain, owner: Path) -> Result[Path, 
     # 1. A changed export, package or anchor selects another immutable index.
     anchors = anchor_root(owner).0
     author = unit.author(anchors).json()
-    mut projection_root = anchors
+    mut projection_root = anchors.clone()
     # Virtual package anchors are independent of the project requesting their records.
     if unit.root.0.startswith("@"):
         projection_root = ""
@@ -371,7 +371,7 @@ def prepare(unit: GraphUnit, toolchain: Toolchain, owner: Path) -> Result[Path, 
     document = unit.read_graph(toolchain, "", context_fields()?)?
     mut rows: list[str] = []
     mut vocabulary: Dict[str, list[str]] = {}
-    mut package = unit.package
+    mut package = unit.package.clone()
     mut offset = 0
     mut count = 0
     for line in document.split("\n"):

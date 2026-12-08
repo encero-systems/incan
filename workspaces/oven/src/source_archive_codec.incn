@@ -57,7 +57,7 @@ pub def read_archive(data: bytes) -> Result[list[TarEntry], str]:
         content = read_exact(stream, size, name)?
         skip(stream, padding(size), name)?
         # Only POSIX ustar has a prefix field; a GNU header ("ustar " plus a space) uses those bytes for times.
-        mut path = name
+        mut path = name.clone()
         if magic == "ustar" and len(prefix) > 0:
             path = prefix + "/" + name
         match pending_path:
@@ -196,7 +196,7 @@ def ustar_split(path: str) -> Option[list[str]]:
 def last_component(path: str, width: int) -> str:
     """A short stand-in name for an entry a pax record names in full; readers take the pax path."""
     parts = path.split("/")
-    mut name = parts[len(parts) - 1]
+    mut name = parts[len(parts) - 1].clone()
     while len(name.encode()) > width:
         name = name[1:]
     return name
@@ -268,7 +268,7 @@ def padding(size: int) -> int:
 def octal(value: int, width: int) -> str:
     """`value` in octal, zero-padded to `width` digits."""
     mut digits = ""
-    mut rest = value
+    mut rest = value.clone()
     while rest > 0:
         digits = str(rest % 8) + digits
         rest = rest // 8
