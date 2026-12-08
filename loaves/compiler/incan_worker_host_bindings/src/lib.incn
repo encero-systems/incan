@@ -83,7 +83,7 @@ pub def bound_reads(mut connection: Connection, seconds: u64) -> None:
     connection.wait_at_most(seconds)
 
 
-pub def bound_writes(connection: Connection, seconds: u64) -> None:
+pub def bound_writes(mut connection: Connection, seconds: u64) -> None:
     """Bound each write by `seconds`."""
     connection.write_at_most(seconds)
 

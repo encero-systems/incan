@@ -12,7 +12,7 @@ requesting project's root, so the same identity replays at any path exactly as a
 """
 
 from rust::std::io import Write, stderr, stdout
-from rust::std::process import Command, Stdio, id
+from rust::std::process import Stdio, id
 from rust::std::string import String as RustString
 from request_environment import get_or
 from std.fs import Path
@@ -25,7 +25,7 @@ from driver_command import driver_command
 from compiler_worker import Completion, captured_resident, observe_plan_module_dispatch, show_compiler_warnings
 from files import json_text, open_stream, read_bytes
 from observation import trace
-from core_process import status_code
+from core_process import capture_command, status_code
 from publication import publish_binary
 from toolchain import Toolchain
 from unit import UnitDescription
@@ -294,15 +294,15 @@ def cold_completion(toolchain: Toolchain, arguments: list[str]) -> Result[Comple
     for argument in arguments:
         command.arg(argument)
     clock = begin()
-    result = command.output().map_err((error) => f"cannot run {toolchain.driver}: {error}")?
+    status, output, error = capture_command(command, toolchain.driver)?
     record(Operation.DriverSpawn, invocation_key(arguments), clock)
     observe_plan_module_dispatch(arguments, "cold")
     mut code: i32 = 1
     mut exited = false
-    if let Some(status) = result.status.code():
-        code = status
+    if let Some(exited_code) = status.code():
+        code = exited_code
         exited = true
-    return Ok(Completion(code=code, exited=exited, output=result.stdout, error=result.stderr))
+    return Ok(Completion(code=code, exited=exited, output=output, error=error))
 
 
 def fresh_certificate(store: Path, identity: str, warnings: bool = false) -> Result[Path, str]:

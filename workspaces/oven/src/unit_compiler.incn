@@ -1,7 +1,7 @@
 """Write and compile one prepared unit through the installed compiler, without resolving dependencies."""
 
 from rust::incan_loaf_names import native_crate_name
-from rust::std::process import Command, Stdio
+from rust::std::process import Stdio
 from rust::std::fs import remove_dir_all
 from rust::std::mem import take
 from pub::incan_mir_plan import (
@@ -41,6 +41,7 @@ from bakery import bakery
 from compiler_refusals import PreparedWarnings, check_for_warnings, compile_or_replay, replay_checked_warnings
 from compiler_rust_records import bind_request_rust_records, supports_rust_records
 from compiler_worker import compile_resident, served_resident
+from core_process import wait_for_command
 from engine_lowering_evidence import EvaluatedLoweringRefusal, PlanRefusalReport
 from files import discard_file, json_text, open_stream, read, read_bytes
 from observation import trace, trace_boundary
@@ -696,14 +697,7 @@ pub def run_compiler(toolchain: Toolchain, arguments: list[str]) -> Result[i32, 
         command.stdout(Stdio.from(open_stream(f"{toolchain.console}.out")?))
         command.stderr(Stdio.from(open_stream(f"{toolchain.console}.err")?))
     # 3. Signal termination remains a failure, like any other compiler exit.
-    return status_of(command, toolchain.driver)
-
-
-def status_of(mut command: BorrowedMut[Command], program: str) -> Result[i32, str]:
-    """Run with the caller's streams, mapping a signal termination to exit code one."""
-    match command.status():
-        Err(error) => return Err(f"cannot run {program}: {error}")
-        Ok(status) =>
-            match status.code():
-                Some(code) => return Ok(code)
-                None => return Ok(1)
+    status = wait_for_command(command, toolchain.driver)?
+    match status.code():
+        Some(code) => return Ok(code)
+        None => return Ok(1)
