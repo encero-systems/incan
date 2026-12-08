@@ -81,13 +81,16 @@ pub struct RecordedLayouts {
     enums: HashMap<CanonicalSymbolId, (String, String)>,
     frames: HashMap<String, Arc<RecordedPlanFrames>>,
     pub(crate) executables: HashMap<String, Arc<dyn crate::NamespaceExecutableSource>>,
-    rust: Option<Arc<dyn RustDeclarationSource>>,
+    dependencies: Option<Arc<dyn PlanDependencySource>>,
 }
 
-/// Authenticated Rust declarations selected by the current compilation's native bindings.
-pub trait RustDeclarationSource: std::fmt::Debug + Send + Sync {
+/// Authenticated provider generations selected by the current compilation's dependency bindings.
+pub trait PlanDependencySource: std::fmt::Debug + Send + Sync {
     /// Resolve a checked lookup spelling to the defining library and declaration key. A re-export selects its target.
     fn definition(&self, path: &str) -> Option<(String, LibraryDeclarationKey)>;
+
+    /// Resolve a checked package owner to its exact admitted manifest generation.
+    fn package_generation(&self, library: &str) -> Option<Arc<str>>;
 }
 
 /// Read the positioned Plan inputs from one independently authenticated namespace companion.
@@ -170,9 +173,14 @@ impl RecordedPlanFrames {
 }
 
 impl RecordedLayouts {
-    /// Bind native layouts to the same admitted declaration source the checker used.
-    pub fn select_rust_declarations(&mut self, source: Arc<dyn RustDeclarationSource>) {
-        self.rust = Some(source);
+    /// Bind Plan products to the same admitted declarations and provider generations the checker used.
+    pub fn select_dependencies(&mut self, source: Arc<dyn PlanDependencySource>) {
+        self.dependencies = Some(source);
+    }
+
+    /// Identify the selected provider generation for a governed body that has no authored namespace roster.
+    pub(crate) fn dependency_generation(&self, library: &str) -> Option<Arc<str>> {
+        self.dependencies.as_ref()?.package_generation(library)
     }
 
     /// Identify editable source namespaces that have an exact produced or selected placement roster.
@@ -588,7 +596,7 @@ fn declaration_nominal(
     };
     let identity = match &canonical.origin {
         SymbolOrigin::RustCrate(path) => recorded
-            .rust
+            .dependencies
             .as_ref()
             .and_then(|source| source.definition(&path.join("::")))
             .and_then(|(library, key)| semantic_digest(&("rust", library, key.kind.name(), key.identity)).ok()),

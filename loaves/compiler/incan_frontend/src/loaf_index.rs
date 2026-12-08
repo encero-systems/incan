@@ -820,7 +820,7 @@ impl LoafIndex {
     }
     /// The identity of the indexed entry under `key`, read from its metadata record on first demand. `None` when no
     /// entry has that key; an error when the record is unreadable, missing or disagrees with the global contributors.
-    pub(crate) fn package_identity(&self, key: &str) -> Result<Option<&LoafIdentity>, LoafIndexError> {
+    pub fn package_identity(&self, key: &str) -> Result<Option<&LoafIdentity>, LoafIndexError> {
         self.entries
             .get(key)
             .map(|entry| entry.summary().map(|s| &s.identity))

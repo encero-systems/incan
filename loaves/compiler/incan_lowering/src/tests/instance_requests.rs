@@ -1,14 +1,20 @@
 //! Generic instance requests a keyed product carries restore the exact overload they were made for.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
 use incan_mir_plan_native::{decode_instance_request, encode_instance_request};
 use incan_semantics_core::body_ir::{BodyIrModule, CallableParam, CallableParamDefault, LocalId};
 use incan_semantics_core::{
     CanonicalSymbolId, CompilerNodeId, HirSourceSpan, IncanCallableParamKind, IncanInputAccess,
-    SemanticSourceTargetKind,
+    SemanticSourceTargetKind, SymbolOrigin,
 };
+use internal_models_native::library_declaration_rows::LibraryDeclarationKey;
 
 use super::bodies::empty_body;
-use crate::instance_products::{request_identity, restore_requests};
+use crate::instance_products::{InstanceProducts, InstanceSource, instance_key, request_identity, restore_requests};
+use crate::nominal_records::PlanDependencySource;
+use crate::program_context::synthetic_program_context;
 use crate::type_parameters::Instance;
 
 fn function_identity(name: &str, start: usize, end: usize) -> CanonicalSymbolId {
@@ -27,6 +33,55 @@ fn instance(body: incan_semantics_core::body_ir::Body) -> Instance {
         owned_callable_slots: Vec::new(),
         original_callable: false,
     }
+}
+
+/// A checked dependency has a selected manifest and no Rust declaration lookups.
+#[derive(Debug)]
+struct Provider;
+
+impl PlanDependencySource for Provider {
+    /// There is no native item in this unit.
+    fn definition(&self, _path: &str) -> Option<(String, LibraryDeclarationKey)> {
+        None
+    }
+
+    /// Only the selected package supplies a checked template generation.
+    fn package_generation(&self, library: &str) -> Option<Arc<str>> {
+        (library == "provider").then(|| Arc::from("provider@1#current"))
+    }
+}
+
+/// The consumer need not check a body again when its exact governed provider supplies the instance witness.
+#[test]
+fn governed_generic_instances_use_the_selected_provider_witness() -> Result<(), String> {
+    let mut template = empty_body("pick");
+    let mut canonical = function_identity("pick", 0, 10);
+    canonical.origin = SymbolOrigin::Package {
+        library: "provider".into(),
+        module_path: vec!["lib".into()],
+    };
+    template.canonical = Some(canonical);
+    template.type_parameters.push("T".into());
+    let request = instance(template);
+    let mut module = BodyIrModule::declarations_only("app".into());
+    module.bodies.push(request.body.clone());
+    let mut program = synthetic_program_context(&module, Arc::default());
+    let products = InstanceProducts {
+        directory: "products".into(),
+        generation: Some("compiler".into()),
+        admitted: BTreeMap::new(),
+        report: Some("report".into()),
+        overflow_checks: false,
+        linked: BTreeSet::new(),
+    };
+    let source = InstanceSource {
+        source: "",
+        file: "provider/lib.incn",
+    };
+    assert!(instance_key(&products, &module, &program, &request, &source)?.is_err());
+    Arc::make_mut(&mut program.recorded).select_dependencies(Arc::new(Provider));
+    assert!(instance_key(&products, &module, &program, &request, &source)?.is_ok());
+    Ok(())
 }
 
 /// Reordering overloads preserves signed requests. An old unsigned request requires a unique match.
