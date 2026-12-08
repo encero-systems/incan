@@ -33,7 +33,7 @@ def receipt_frame(selected: Snapshot, key: str, location: Location) -> Result[Ma
     """Authenticate the selected key and digest against the physical frame."""
     note_graph_demand("receipt-frame", selected, key)
     match store_result(read_frame(selected.root, key, location))?:
-        Lookup.Found(mapped) => return Ok(mapped)
+        Lookup.Found(mapped) => return Ok(mapped.view)
         Lookup.Deleted | Lookup.Absent => return Err("selected compiler evaluation is incomplete")
 
 
