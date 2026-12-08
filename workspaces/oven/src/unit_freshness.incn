@@ -217,7 +217,9 @@ def identified_unit(
     unit: UnitDescription, toolchain: Toolchain, compiler: str,
 ) -> Result[tuple[Key, Option[SourceGraph]], str]:
     """Finish identity only when the compiler and every linked unit have admitted identities."""
+    loading = begin()
     mut project = source_ledger(unit)
+    record_work(Operation.EngineGraphStaging, "unit-source-ledger-open", loading)
     mut base_compiler = compiler.clone()
     if base_compiler == "":
         base_compiler = compiler_fingerprint(toolchain)?
@@ -225,8 +227,12 @@ def identified_unit(
     selected_compiler = selected_unit_compiler(unit, toolchain, base_compiler)?
     described = description_digest(unit)?
     # A program or test unit is keyed by what its collection read and probed, as the compiler reports it.
+    collecting = begin()
     graph = source_graph(unit, toolchain, f"{selected_compiler} {described}", project)?
+    record_work(Operation.EngineGraphStaging, "unit-source-graph", collecting)
+    reconciling = begin()
     mut key = reconciled_key(unit, selected_compiler, described, project, graph)?
+    record_work(Operation.EngineGraphStaging, "unit-source-ledger-reconcile", reconciling)
     # Revalidation receives the reusable base and derives the unit-specific SDK dimension once again.
     key.compiler = base_compiler
     key.source_modules = collected_project_modules(unit, graph)

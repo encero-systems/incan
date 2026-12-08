@@ -8,7 +8,7 @@ from graph_read_demands import note_graph_demand, note_graph_witness_demand
 from pub::incan_platform.error_text import store_result
 from pub::incan_platform.store import Lookup, Snapshot, owned, read_frame_cached
 from pub::incan_platform.store.files import index_failure
-from pub::incan_platform.store.index import Location, find, view_digest
+from pub::incan_platform.store.index import Location, entries_for_keys, find, view_digest
 from pub::incan_mir_plan import PLAN_MODULE_FAMILY
 from pub::internal_models.records import RecordKey, RecordRequest
 from std.encoding.hex import hexlify
@@ -35,6 +35,17 @@ pub model PlanReads:
     """Share one request's frame owner through selection and publication."""
 
     state: Rc[RefCell[PlanReadState]] = Rc.new(RefCell.new(PlanReadState()))
+    pub shared_graph_inputs: bool = false
+
+    pub def select_locations(self, selected: Snapshot, keys: list[str]) -> Result[None, str]:
+        """Select exact addresses in one authenticated index walk before opening their frames."""
+        mut held = self.state.as_ref().borrow_mut()
+        return held.deref_mut().select_locations(selected, keys)
+
+    pub def location(self, selected: Snapshot, key: str) -> Result[Option[Location], str]:
+        """Return this request's exact indexed frame address without opening the value."""
+        mut held = self.state.as_ref().borrow_mut()
+        return held.deref_mut().location(selected, key)
 
     pub def handles(self, key: Borrowed[RecordKey]) -> bool:
         """Recognize the opaque values published by the lowering settlement."""
@@ -84,6 +95,27 @@ class PlanReadState:
     absent: set[str] = set()
     authorities: Dict[str, PlanAuthority] = {}
     mappings: Dict[str, MappedFile] = {}
+    locations: Dict[str, Option[Location]] = {}
+
+    pub def select_locations(mut self, selected: Snapshot, keys: list[str]) -> Result[None, str]:
+        """Share the exact index paths for all requested keys and remember absent addresses too."""
+        self.bind(selected)?
+        needed = [key for key in keys if key not in self.locations]
+        entries = entries_for_keys(selected.root, selected.index, needed).map_err(
+            (error) => index_failure(error).message(),
+        )?
+        for key in needed:
+            self.locations[key] = None
+        for entry in entries:
+            self.locations[entry.key] = entry.location
+        return Ok(None)
+
+    pub def location(mut self, selected: Snapshot, key: str) -> Result[Option[Location], str]:
+        """Resolve an exact key against the same pinned graph, without reading its payload."""
+        self.bind(selected)?
+        match self.locations.get(key):
+            Some(found) => return Ok(found)
+            None => return find(selected.root, selected.index, key).map_err((error) => index_failure(error).message())
 
     pub def keep_authority(mut self, selected: Snapshot, key: str, authority: PlanAuthority) -> Result[None, str]:
         """Carry the selected evaluation's evidence when its product is dispatched."""
@@ -140,7 +172,7 @@ class PlanReadState:
         """Open the frame through the store's exact-key and integrity checks."""
         indexed = match location:
             Some(found) => Some(found)
-            None => find(selected.root, selected.index, key).map_err((error) => index_failure(error).message())?
+            None => self.location(selected, key)?
         selected_location = match indexed:
             Some(found) => found
             None =>

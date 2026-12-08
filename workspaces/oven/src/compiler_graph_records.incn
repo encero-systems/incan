@@ -33,7 +33,7 @@ from pub::incan_platform.store import (
 )
 from pub::incan_platform.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, matches_value_frame
 from pub::incan_platform.store.files import index_failure
-from pub::incan_platform.store.index import Location, entries_with_prefix
+from pub::incan_platform.store.index import Location, entries_with_prefix, entries_with_prefixes
 from pub::internal_models import (
     ProducerRank,
     ProducerStage,
@@ -50,7 +50,7 @@ from pub::internal_models.records import (
 )
 pub from compiler_graph_witnesses import witness_request, witnesses_validate
 pub from compiler_receipt_projections import ReceiptProjectionCache
-from compiler_receipt_projections import authenticated_receipt, validate_receipt_authority
+from compiler_receipt_projections import authenticated_receipt, receipt_record_key, validate_receipt_authority
 from compiler_graph_rows import (
     Evaluation, IncomingEdge, OutgoingEdge, encode_evaluation, encode_incoming, encode_pointer,
     evaluation_value_digest, read_evaluation, read_identity, read_incoming, read_outgoing, read_pointer,
@@ -368,7 +368,7 @@ def selected_evaluation(
         return Err("a reusable compiler evaluation requires a producer profile")
     evaluation_key = evaluation_record_key(profile, value_key)
     mut value: Option[bytes] = None
-    if profile == LOWERING_PROFILE:
+    if profile == LOWERING_PROFILE or plan_reads.shared_graph_inputs:
         value = plan_reads.value(selected, evaluation_key, "evaluation")?
     else:
         note_graph_demand("evaluation", selected, evaluation_key)
@@ -555,24 +555,34 @@ pub model NamespaceRecordSelection:
 
 pub def reusable_namespace_records(
     selected: Snapshot, profile: str, slots: OutputSlots, cutoff: EditCutoff, mut receipts: ReceiptProjectionCache,
+    frames: PlanReads,
 ) -> Result[NamespaceRecordSelection, str]:
     """Verify all selected namespace records under one shared set of witness reads."""
     mut verified: Dict[str, tuple[RecordRequest, str]] = {}
-    frames = select_namespace_records(selected, "namespace", profile, slots, verified, cutoff, receipts)?
-    headers = select_namespace_records(selected, "namespace-header", profile, slots, verified, cutoff, receipts)?
+    namespaces = select_namespace_records(selected, "namespace", profile, slots, verified, cutoff, receipts, frames)?
+    headers = select_namespace_records(selected, "namespace-header", profile, slots, verified, cutoff, receipts, frames)?
     interfaces = select_namespace_records(
-        selected, NAMESPACE_INTERFACE_FAMILY, profile, slots, verified, cutoff, receipts,
+        selected, NAMESPACE_INTERFACE_FAMILY, profile, slots, verified, cutoff, receipts, frames,
     )?
-    return Ok(NamespaceRecordSelection(frames=frames, headers=headers, interfaces=interfaces))
+    return Ok(NamespaceRecordSelection(frames=namespaces, headers=headers, interfaces=interfaces))
 
 
 pub def select_namespace_records(
     selected: Snapshot, family: str, profile: str, slots: OutputSlots,
     mut verified: Dict[str, tuple[RecordRequest, str]], cutoff: EditCutoff, mut receipts: ReceiptProjectionCache,
+    frames: PlanReads,
 ) -> Result[list[NamespaceRecord], str]:
     """Defer namespace payloads and retain only their certified metadata when witnesses need no recheck."""
+    outputs = family_outputs(selected, family, profile, Some(slots), frames)?
+    ordinary = [output for output in outputs if not cutoff.revalidates(output) and slots.plan_reach is None]
+    frames.select_locations(selected, ordinary + [evaluation_record_key(profile, output) for output in ordinary])?
+    mut completed: Dict[str, Evaluation] = {}
+    for output in ordinary:
+        if let Some(evaluation) = selected_evaluation(selected, output, profile, frames)?:
+            completed[output] = evaluation
+    frames.select_locations(selected, [receipt_record_key(evaluation.receipt_root) for evaluation in completed.values()])?
     mut records: list[NamespaceRecord] = []
-    for output in family_outputs(selected, family, profile, Some(slots))?:
+    for output in outputs:
         key = decode_record_key(output)?
         if cutoff.revalidates(output) or slots.plan_reach is not None:
             match select_evaluation(selected, key, profile, verified, true, cutoff, slots.plan_reach)?:
@@ -581,11 +591,14 @@ pub def select_namespace_records(
                         rank_certificate=full.receipt.preparation.rank_certificate))
                 None => pass
         else:
-            evaluation = match selected_evaluation(selected, output, profile)?:
+            evaluation = match completed.get(output):
                 Some(value) => value
                 None => continue
-            certificate = receipts.certificate(selected, evaluation)?
-            location = deferred_frame(selected, output)?
+            certificate = receipts.certificate(selected, evaluation, frames)?
+            note_graph_demand("evaluation-frame", selected, output)
+            location = match frames.location(selected, output)?:
+                Some(found) if not found.tombstone => found
+                _ => return Err("selected compiler evaluation is incomplete")
             records.append(NamespaceRecord(key=key, value_digest=evaluation.value_digest, location=Some(location),
                 rank_certificate=certificate))
     return Ok(records)
@@ -712,27 +725,28 @@ pub def family_outputs(
                     carried[indexed] = []
                 carried[indexed].append(output)
     mut listed: list[str] = []
-    for prefix in ranges:
-        entries = entries_with_prefix(selected.root, selected.index, prefix).map_err((error) => index_failure(error).message())?
-        for entry in entries:
-            indexed = entry.key
-            fields = indexed.split("\t")
-            if len(fields) != 7:
+    entries = entries_with_prefixes(selected.root, selected.index, ranges).map_err(
+        (error) => index_failure(error).message(),
+    )?
+    for entry in entries:
+        indexed = entry.key
+        fields = indexed.split("\t")
+        if len(fields) != 7:
+            continue
+        if let Some(scope) = slots:
+            if fields[OUTPUT_ORIGIN_FIELD] != scope.origin or fields[OUTPUT_IDENTITY_FIELD] in excluded:
                 continue
-            if let Some(scope) = slots:
-                if fields[OUTPUT_ORIGIN_FIELD] != scope.origin or fields[OUTPUT_IDENTITY_FIELD] in excluded:
+            if let Some(names) = included:
+                if fields[OUTPUT_IDENTITY_FIELD] not in names:
                     continue
-                if let Some(names) = included:
-                    if fields[OUTPUT_IDENTITY_FIELD] not in names:
-                        continue
-                if let Some(reach) = scope.plan_reach:
-                    if reach.named_owner(fields[OUTPUT_IDENTITY_FIELD]) == Some(false):
-                        continue
-            if let Some(location) = entry.location:
-                if not location.tombstone:
-                    prior = carried.get(indexed).unwrap_or([])
-                    if let Some(output) = uncarried_output(selected, profile, indexed, location, prior, plan_reads)?:
-                        listed.append(output)
+            if let Some(reach) = scope.plan_reach:
+                if reach.named_owner(fields[OUTPUT_IDENTITY_FIELD]) == Some(false):
+                    continue
+        if let Some(location) = entry.location:
+            if not location.tombstone:
+                prior = carried.get(indexed).unwrap_or([])
+                if let Some(output) = uncarried_output(selected, profile, indexed, location, prior, plan_reads)?:
+                    listed.append(output)
     return Ok(listed)
 
 
@@ -746,7 +760,7 @@ def uncarried_output(
         if store_result(matches_value_frame(pointer, location))?:
             return Ok(None)
     mut pointer: bytes = b""
-    if profile == LOWERING_PROFILE:
+    if profile == LOWERING_PROFILE or plan_reads.shared_graph_inputs:
         pointer = match plan_reads.value(selected, key, "output-slot", Some(location))?:
             Some(found) => found
             None => return Err("selected compiler evaluation is incomplete")
