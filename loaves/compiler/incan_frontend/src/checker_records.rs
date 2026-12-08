@@ -65,8 +65,8 @@ pub use internal_models_native::namespace_layout_records::{NamespacePreparationR
 pub enum NamespaceDeclarationUse {
     /// Validate the calling contract of an inherited receiver.
     ReceiverInheritance,
-    /// Assemble the project declarations and frame inventory used by native planning.
-    NativePlanContext,
+    /// Supply the declarations reached by a rechecked source's Body IR construction.
+    SourceImports,
 }
 
 /// Independently authenticated namespace facts used before opening executable statements.
@@ -79,6 +79,9 @@ pub trait NamespacePlanningSource: std::fmt::Debug + Send + Sync {
         &self,
         demand: NamespaceDeclarationUse,
     ) -> Result<incan_semantics_core::body_ir::BodyIrModule, String>;
+
+    /// Decode the Plan roster, retaining exact executable scope and default records by reference.
+    fn read_plan_roster(&self) -> Result<incan_semantics_core::body_ir::BodyIrModule, String>;
 
     /// Lend the positioned calls and exact constructions proved by this namespace.
     fn read_preparation(&self) -> Result<&NamespacePreparationRecord, String>;
