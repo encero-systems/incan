@@ -4,7 +4,7 @@ toolchain's libraries, and rustc invocation.
 """
 
 from rust::std::env::consts import OS
-from std.environ import get_or
+from request_environment import get_or
 from apple_sdk import sdk_paths, selected_sdk
 from compiler_facts import admit_fact, fact_identity
 from frozen_inputs import observation as admitted_observation
