@@ -1,0 +1,17 @@
+# behavior: a call cannot lend a local field alias and keep the enclosing model in owned storage (#4276)
+# expect-diagnostic: INCAN-T0126
+
+model Item:
+    name: str
+
+model Shelf:
+    first: Item
+
+pub def keep(item: Item, shelf: Shelf) -> None:
+    saved = Some(shelf)
+    println(item.name, saved.is_some())
+
+def main() -> None:
+    shelf = Shelf(first=Item(name="root"))
+    let item: Borrowed[Item] = shelf.first
+    keep(shelf=shelf, item=item)

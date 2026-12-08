@@ -6,6 +6,7 @@ use super::{
 };
 
 mod body_projection;
+mod call_overlaps;
 mod call_result_dependencies;
 mod callback_dependencies;
 mod contracts_and_modes;
