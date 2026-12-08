@@ -290,8 +290,8 @@ fn finish_match(
 /// Branch to `selected` when an arm's pattern matches the scrutinee and to `rejected` otherwise; return the variant.
 ///
 /// A plain variant pattern tests its checked native variant. A pattern with a literal or nested payload, or an
-/// alternation, runs the full pattern tests in source order. A wildcard selects every value (-1), and an alternation
-/// names no single variant to bind (-2).
+/// alternation, runs the full pattern tests in source order. A wildcard or whole-value binding selects every value
+/// (-1), and an alternation names no single variant to bind (-2).
 fn dispatch_enum_arm(
     builder: &mut Builder,
     source: &Place,
@@ -887,7 +887,7 @@ fn lower_enum_arm_body(module: &BodyIrModule, builder: &mut Builder, arm: &Match
     Ok(())
 }
 
-/// Bind payloads through native downcasts, preserving checked copies, borrows, clones and single-owner moves.
+/// Bind the whole carrier for a variable pattern, or bind variant payloads through native downcasts.
 pub fn bind_enum_payload(
     builder: &mut Builder,
     source: &Place,
@@ -896,6 +896,7 @@ pub fn bind_enum_payload(
     span: &SourceSpan,
 ) -> Result<(), String> {
     match pattern {
+        Pattern::Var(_) => bind_structural_pattern(builder, source, pattern, span),
         Pattern::UnionMember { fields, .. } | Pattern::Enum { fields, .. } | Pattern::Result { fields, .. } => {
             bind_enum_fields(builder, source, variant, fields, span)
         }
