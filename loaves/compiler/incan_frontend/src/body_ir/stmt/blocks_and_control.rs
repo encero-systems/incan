@@ -1,17 +1,13 @@
 //! Block and statement lowering, statement temporaries, returns, unsafe regions, `break` and `yield`.
 
 use super::{
-    AbiV0RuntimeRequirement, BodyBuilder, CompilerNodeId, HirSourceSpan, ast, bir, hir_span, may_leave_enclosing_loop,
-    unsupported_stmt_label,
+    AbiV0RuntimeRequirement, BodyBuilder, CompilerNodeId, HirSourceSpan, ast, bir, hir_span, unsupported_stmt_label,
 };
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
-    /// Lower every statement in `stmts` into `out`, within `scope`. Statements are lowered in source order and each
-    /// one is given the statement suffix that follows it (`&stmts[index + 1..]`), so last-use countdowns seeded by
-    /// [`Self::declare_new_local`] only count reads that can still occur after the declaration. Nested blocks cannot
-    /// change an enclosing static binding's handle selection: that needs a runtime handle fact, so it refuses
-    /// explicitly rather than retaining whichever branch happened to lower last. Non-escaping compiler temporaries
-    /// end at the source statement boundary, so a native borrow guard cannot remain live into the next statement.
+    /// Lower a block in source order. A nested block cannot change the handle selected by an enclosing static binding
+    /// without a runtime handle fact. Compiler temporaries end at their source statement so a native borrow guard
+    /// cannot remain live into the next statement.
     pub(in crate::body_ir) fn lower_block_into(
         &mut self,
         stmts: &[ast::Spanned<ast::Statement>],
@@ -23,30 +19,18 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         let enclosing_aliases = self.static_aliases.clone();
         let enclosing_handles = self.static_binding_locals.clone();
 
-        // ---- Context: source-order statements, on a path that ends here when the block returns ----
-        // Inside a loop the block is terminal only when nothing in it can break or continue out of that loop first.
-        let terminal = nested
-            && matches!(stmts.last().map(|stmt| &stmt.node), Some(ast::Statement::Return(_)))
-            && (self.loop_scopes.is_empty() || !may_leave_enclosing_loop(stmts));
-        if terminal {
-            self.enter_terminal_path(stmts, scope);
-        }
         for (index, stmt) in stmts.iter().enumerate() {
             // Documentation has no effect, so it never reaches Body IR or the plans keyed on it.
             if crate::documentation::is_documentation(stmt, &stmts[index + 1..]) {
                 continue;
             }
             let first_temporary = self.locals.len();
-            self.lower_stmt_into(stmt, &stmts[index + 1..], scope, out);
+            self.lower_stmt_into(stmt, scope, out);
             self.insert_statement_temporary_drops(out, scope, first_temporary, None, hir_span(stmt.span));
             if self.input_paths_checked && !super::conditional_inputs::reaches_join(std::slice::from_ref(stmt)) {
                 break;
             }
         }
-        if terminal {
-            self.terminal_paths.pop();
-        }
-
         // ---- Context: a handle selected by runtime control flow ----
         if nested {
             if enclosing_handles
@@ -93,10 +77,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         }
     }
 
-    /// Lower one statement into `out`, dispatching on its AST kind. `remaining` is the statement suffix following
-    /// `stmt` in its enclosing block, threaded through to [`Self::lower_assignment`] for last-use seeding. Statement
-    /// kinds outside v0's covered subset fall through to an explicit [`Self::push_unsupported_stmt`] rather than
-    /// panicking (see this module's module-level docs for the exact covered/uncovered split).
+    /// Lower one statement into `out` under the binding and storage facts of its source scope.
     ///
     /// Source unsafe regions retain their acknowledgment boundary rather than being silently flattened; see
     /// [`Self::lower_unsafe_region`]. Everything the catch-all still reaches is vocab/surface residue
@@ -107,13 +88,12 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     pub(in crate::body_ir) fn lower_stmt_into(
         &mut self,
         stmt: &ast::Spanned<ast::Statement>,
-        remaining: &[ast::Spanned<ast::Statement>],
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
     ) {
         let span = hir_span(stmt.span);
         match &stmt.node {
-            ast::Statement::Assignment(assignment) => self.lower_assignment(assignment, remaining, scope, span, out),
+            ast::Statement::Assignment(assignment) => self.lower_assignment(assignment, scope, span, out),
             ast::Statement::FieldAssignment(field_assignment) => {
                 self.lower_field_assignment(field_assignment, scope, span, out)
             }
@@ -126,14 +106,10 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 // span, and only the untranslated span can look one up.
                 self.lower_compound_assignment(compound_assignment, scope, stmt.span, out)
             }
-            ast::Statement::TupleUnpack(tuple_unpack) => {
-                self.lower_tuple_unpack(tuple_unpack, remaining, scope, span, out)
-            }
-            ast::Statement::TupleAssign(tuple_assign) => {
-                self.lower_tuple_assign(tuple_assign, remaining, scope, span, out)
-            }
+            ast::Statement::TupleUnpack(tuple_unpack) => self.lower_tuple_unpack(tuple_unpack, scope, span, out),
+            ast::Statement::TupleAssign(tuple_assign) => self.lower_tuple_assign(tuple_assign, scope, span, out),
             ast::Statement::ChainedAssignment(chained_assignment) => {
-                self.lower_chained_assignment(chained_assignment, remaining, scope, span, out)
+                self.lower_chained_assignment(chained_assignment, scope, span, out)
             }
             ast::Statement::Return(Some(returned)) if self.returned_view.is_some() => {
                 let view = self.returned_view.as_ref().map(|source| source.view.clone());
@@ -174,7 +150,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             ast::Statement::For(for_stmt) => {
                 self.lower_input_loop(true, |builder| builder.lower_for(for_stmt, scope, span, out))
             }
-            ast::Statement::Unsafe(region) => self.lower_unsafe_region(region, remaining, scope, span, out),
+            ast::Statement::Unsafe(region) => self.lower_unsafe_region(region, scope, span, out),
             ast::Statement::Expr(expr) => {
                 // `yield value` parses as an ordinary expression statement wrapping `ast::Expr::Yield(Some(_))`
                 // (there is no separate `ast::Statement::Yield` AST node). A bare `yield` falls through to ordinary
@@ -193,7 +169,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                     }
                 }
             }
-            ast::Statement::Assert(assert_stmt) => self.lower_assert(assert_stmt, remaining, scope, span, out),
+            ast::Statement::Assert(assert_stmt) => self.lower_assert(assert_stmt, scope, span, out),
             ast::Statement::Pass => {}
             ast::Statement::Break(value) => self.lower_break(value.as_ref(), scope, span, out),
             ast::Statement::Continue => {
@@ -209,10 +185,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         }
     }
 
-    /// Read a return value on a terminal function path, where enclosing loops cannot repeat the read.
-    /// New loops inside the return expression still establish their own repeated-read scopes. Borrowed receivers and
-    /// parameters retain their normal ownership rules, and Result constructors use the declared return channels.
-    /// Reads in sibling return branches cannot keep an owned local alive on this terminal path.
+    /// Lower a return value with the declared return destination and retain its owned boundary.
     pub(in crate::body_ir) fn lower_return_operand(
         &mut self,
         returned: &ast::Spanned<ast::Expr>,
@@ -221,44 +194,21 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     ) -> bir::Operand {
         let destination = self.owner_return_type.clone();
         self.settle_open_result_value(returned, &destination);
-        let enclosing_loops = std::mem::take(&mut self.loop_scopes);
-        let mut operand = self.lower_boundary_value(returned, Some(&destination), scope, out);
-        self.loop_scopes = enclosing_loops;
-        if let bir::Operand::Place(read) = &mut operand
-            && read.place.projection.is_empty()
-            && read.fact == bir::OwnershipFact::Clone
-            && let Some(local) = read.place.local_id()
-            && !self.is_receiver_local(local)
-            && !self.is_borrowed_parameter(local)
-            && !self.pending_argument_reads.contains(&local)
-        {
-            read.fact = bir::OwnershipFact::Move;
-            read.last_use = true;
-            self.moved_out.insert(local);
-        }
+        let operand = self.lower_boundary_value(returned, Some(&destination), scope, out);
         self.owned_parameter_operand(returned, operand)
     }
 
     /// Retain a source acknowledgment and its operations without introducing an Incan binding or drop scope.
-    ///
-    /// Every declaration sees the remaining region statements and then the enclosing suffix, so later reads retain
-    /// the same ownership countdown as legacy's flattened statement list. Admission remains the consumer's decision.
     pub(super) fn lower_unsafe_region(
         &mut self,
         region: &ast::UnsafeStmt,
-        remaining: &[ast::Spanned<ast::Statement>],
         scope: bir::ScopeId,
         span: HirSourceSpan,
         out: &mut Vec<bir::Statement>,
     ) {
         let mut operations = Vec::new();
-        for (index, statement) in region.body.iter().enumerate() {
-            let suffix = region.body[index + 1..]
-                .iter()
-                .chain(remaining)
-                .cloned()
-                .collect::<Vec<_>>();
-            self.lower_stmt_into(statement, &suffix, scope, &mut operations);
+        for statement in &region.body {
+            self.lower_stmt_into(statement, scope, &mut operations);
         }
         out.push(bir::Statement {
             kind: bir::StatementKind::UnsafeRegion {
@@ -281,8 +231,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// on the `Break` statement itself, matching [`bir::StatementKind::Break`]'s documented default. The innermost
     /// context comes from [`Self::loop_break_targets`], which every loop-lowering path pushes/pops around its own
     /// body so a `break` always targets the loop it is lexically inside, never an outer one.
-    /// The exited loop cannot repeat its value read, so that loop's ownership scope is suspended while the value is
-    /// evaluated. Enclosing loops and new loops within the value still protect their own repeated reads.
     pub(in crate::body_ir) fn lower_break(
         &mut self,
         value: Option<&ast::Spanned<ast::Expr>>,
@@ -292,9 +240,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     ) {
         let target = self.loop_break_targets.last().copied().flatten();
         let destination = target.map(|local| self.locals[local.index()].ty.clone());
-        let exited_loop = self.loop_scopes.pop();
         let operand = value.map(|expr| self.lower_boundary_value(expr, destination.as_ref(), scope, out));
-        self.loop_scopes.extend(exited_loop);
         self.retain_input_break();
         match (operand, target) {
             (Some(operand), Some(result_local)) => {

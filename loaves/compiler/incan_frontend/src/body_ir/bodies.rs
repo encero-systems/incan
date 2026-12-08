@@ -459,7 +459,6 @@ pub(super) fn lower_method_body(
         method,
         binding,
         receiver_ty,
-        body_stmts,
         decl_span,
         root_scope,
         class_receiver,
@@ -515,20 +514,7 @@ pub(super) fn lower_method_body(
         checked_input_profile,
         explicit_input_bindings: std::mem::take(&mut builder.input_local_bindings),
         returned_view,
-        callable_representation: Some(bir::CallableRepresentation {
-            function_pointer_locals: builder.function_pointer_locals,
-            closure_holding_locals: builder.closure_holding_locals,
-            closure_holding_parameters: method
-                .params
-                .iter()
-                .filter(|param| lowering_facts.type_info.is_closure_holding_param(param.span))
-                .filter_map(|param| params.iter().find(|retained| retained.span == hir_span(param.span)))
-                .map(|param| param.local)
-                .collect(),
-            closure_holding_return: lowering_facts
-                .type_info
-                .is_closure_returning_type(method.return_type.span),
-        }),
+        callable_representation: Some(method_callable_representation(&mut builder, method, &params)),
         named_type_identities,
         locals: builder.locals,
         params,
@@ -545,6 +531,28 @@ pub(super) fn lower_method_body(
         native_attributes: Vec::new(),
     })
 }
+
+/// Publish checked closure storage for authored parameters, pairing them by span because the frame can also hold a
+/// receiver. The representation owns the storage facts once the builder has finished lowering the method.
+fn method_callable_representation(
+    builder: &mut BodyBuilder<'_, '_>,
+    method: &ast::MethodDecl,
+    params: &[bir::CallableParam],
+) -> bir::CallableRepresentation {
+    bir::CallableRepresentation {
+        function_pointer_locals: std::mem::take(&mut builder.function_pointer_locals),
+        closure_holding_locals: std::mem::take(&mut builder.closure_holding_locals),
+        closure_holding_parameters: method
+            .params
+            .iter()
+            .filter(|param| builder.type_info.is_closure_holding_param(param.span))
+            .filter_map(|param| params.iter().find(|retained| retained.span == hir_span(param.span)))
+            .map(|param| param.local)
+            .collect(),
+        closure_holding_return: builder.type_info.is_closure_returning_type(method.return_type.span),
+    }
+}
+
 /// Record that a body needs the allocator when any of its locals is not trivially Copy.
 fn record_allocator_requirement(builder: &mut BodyBuilder<'_, '_>) {
     if builder
@@ -759,7 +767,7 @@ fn declare_function_parameters(
         if param.node.kind != ast::ParamKind::Normal {
             ty = builder.checked_rest_parameter_type(param);
         }
-        let local = builder.declare_new_local(param.node.name.clone(), ty, scope, hir_span(param.span), &function.body);
+        let local = builder.declare_new_local(param.node.name.clone(), ty, scope, hir_span(param.span));
         builder.locals[local.index()].origin = bir::LocalOrigin::Parameter;
         locals.push(local);
     }
@@ -774,7 +782,6 @@ fn lower_method_parameters(
     method: &ast::MethodDecl,
     binding: Option<&FunctionBindingInfo>,
     receiver_ty: &IncanType,
-    body: &[ast::Spanned<ast::Statement>],
     decl_span: ast::Span,
     scope: bir::ScopeId,
     class_receiver: bool,
@@ -825,7 +832,7 @@ fn lower_method_parameters(
         } else {
             close_self_type(ty, receiver_ty)
         };
-        let local = builder.declare_new_local(param.node.name.clone(), ty, scope, hir_span(param.span), body);
+        let local = builder.declare_new_local(param.node.name.clone(), ty, scope, hir_span(param.span));
         builder.locals[local.index()].origin = bir::LocalOrigin::Parameter;
         param_locals.push(local);
         ordinary_param_locals.push(local);

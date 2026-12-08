@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::control_flow::intersect_local_states;
 use super::primitives::{is_optional_union, lower_checked_literal, result_type_parts, result_variant_kind};
-use super::reads::{count_reads_in_match_arm, count_reads_in_stmts};
 use super::refusals::{match_pattern_is_supported, tuple_element_types};
 use super::{
     BodyBuilder, CanonicalSymbolId, CollectionTypeId, ConstructorId, DeriveId, HashMap, HashSet, HirSourceSpan,
@@ -93,31 +92,6 @@ fn visit_pattern_bindings(pattern: &bir::Pattern, visit: &mut impl FnMut(&bir::P
             }
         }
         bir::Pattern::Wildcard | bir::Pattern::Literal(_) | bir::Pattern::FieldlessEnumVariant(_) => {}
-    }
-}
-
-/// Where the names a pattern binds can still be read once that pattern has matched.
-///
-/// [`BodyBuilder::lower_match_pattern`] seeds each fresh binding's last-use countdown from this, and its two
-/// callers disagree about what "afterwards" means. A `match` arm's bindings are visible only inside that arm, so
-/// its guard and body are the whole live range. An `assert value is P` binding instead stays live for the rest of
-/// the enclosing block, so its live range is the statement suffix following the assertion. Passing the counting
-/// context in rather than hard-coding one keeps a single pattern lowerer serving both.
-pub(super) enum PatternReadScope<'ast> {
-    /// A `match` arm: its guard plus its body.
-    MatchArm(&'ast ast::MatchArm),
-    /// The statement suffix following an `assert value is P` in its enclosing block.
-    FollowingStatements(&'ast [ast::Spanned<ast::Statement>]),
-}
-
-impl PatternReadScope<'_> {
-    /// Count reads of `name` reachable from this scope, using the same source-order over-approximation
-    /// [`count_reads_in_stmts`] documents.
-    fn count_reads(&self, name: &str) -> usize {
-        match self {
-            Self::MatchArm(arm) => count_reads_in_match_arm(name, arm),
-            Self::FollowingStatements(stmts) => count_reads_in_stmts(name, stmts),
-        }
     }
 }
 
