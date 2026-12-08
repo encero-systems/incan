@@ -15,12 +15,14 @@ use crate::checked_values::{clone_nominal_operand, scalar_operand, scalar_place}
 use crate::closures::callable_copy_type;
 use crate::collections::{is_collection, is_owned_collection};
 use crate::decorator_caches::{binding_accessor_name, builder_signature, validate_instance_binding};
+use crate::element_borrows::shared_iteration_place;
 use crate::element_places::{element_place_type, is_element_place};
 use crate::frame::{
     Builder, bind_read_value, dereferenced_place, drop_owned, finish_fallthrough, place_type, read_place, temporary,
     terminate_call, track_rvalue_moves,
 };
 use crate::hashed_collections::cloned_collection;
+use crate::layout_types::shared_receiver_type;
 use crate::list_values::{list_base_place, list_borrow, list_index_operand, value_operand};
 use crate::lists::{is_list, list_element, require_list_shape};
 use crate::model_lists::{prefix_place, structural_prefix};
@@ -499,9 +501,9 @@ fn same_owners(left: &[i64], right: &[i64]) -> bool {
 
 /// Select the place a match inspects, borrowing the matched storage itself when an arm changes it in place.
 ///
-/// A list element is read as a copy unless an arm changes its payload in place; then it is reborrowed in its list, as
-/// legacy's checked `list_get_mut` does. A local, a field of one, a `mut` parameter and an exclusive loop item are
-/// already places the change reaches. A copied loop variable is not, so an in-place match over one stays refused.
+/// A checked list element is borrowed in its list, exclusively when an arm changes its payload. A local, a field
+/// of one, a `mut` parameter and an exclusive loop item are already places the change reaches. A copied loop
+/// variable stays read-only.
 fn match_scrutinee_place(
     builder: &mut Builder,
     scrutinee: &SourceOperand,
@@ -520,18 +522,16 @@ fn match_scrutinee_place(
     if indexed && in_place {
         return exclusive_element(builder, &read.place, span);
     }
-    if indexed {
-        // Collection reads clone one element before inspecting its tag. Evaluate the checked index once and keep the
-        // parent alive; an index cannot be interpreted as a model field projection.
-        let operand = value_operand(builder, scrutinee, span)?;
-        return match operand.kind {
-            OperandKind::Move(place) | OperandKind::Copy(place) => Ok(place),
-            _ => Err("unsupported Body IR nonplace enum match scrutinee".into()),
-        };
+    if indexed
+        && read.place.local_id().is_some()
+        && read.fact != OwnershipFact::Clone
+        && let Some(selected) = shared_iteration_place(builder, &read.place, span)?
+    {
+        return Ok(enum_pattern_place(builder, selected, span));
     }
-    if read.place.global().is_some() && arms.iter().any(|arm| arm.guard.is_some()) {
-        // A guard runs arbitrary source code and may write the static before the next pattern tests its subject.
-        // Retain the evaluated value across that boundary and release the storage lock before running any guard.
+    let static_value = read.place.global().is_some() && (indexed || arms.iter().any(|arm| arm.guard.is_some()));
+    if static_value || (indexed && is_element_place(builder, &read.place)?) {
+        // A value-producing accessor supplies its own scrutinee. A guarded static releases its lock before the guard.
         let operand = value_operand(builder, scrutinee, span)?;
         return match operand.kind {
             OperandKind::Move(place) | OperandKind::Copy(place) => Ok(place),
@@ -787,8 +787,9 @@ pub fn bind_structural_pattern(
             let ty = place_type(&builder.locals, source);
             if builder.locals[table_position(local)].ty != ty {
                 // A borrowed subject binds its components as shared references to them.
-                let reference = borrowed_binding_type(&ty);
-                if reference == PlanType::Unit || builder.locals[table_position(local)].ty != reference {
+                if !shared_receiver_type(ty)
+                    .is_ok_and(|reference| builder.locals[table_position(local)].ty == reference)
+                {
                     return Err("invalid Body IR structural pattern binding carrier".into());
                 }
                 builder.emit(plan_assign(
@@ -906,18 +907,6 @@ pub(crate) fn move_pattern_place(builder: &mut Builder, source: &Place, span: &S
     let local = temporary(builder, place_type(&builder.locals, source), span);
     bind_read_value(builder, local.local, read_place(source.clone(), true, span), span);
     local
-}
-
-/// The shared-reference carrier a binding takes to a matched scalar, text or model component; Unit when none.
-fn borrowed_binding_type(ty: &PlanType) -> PlanType {
-    if numeric_carrier(ty) || *ty == PlanType::Bool {
-        return PlanType::ScalarRef(vec![ty.clone()]);
-    }
-    match ty {
-        PlanType::String => PlanType::StringRef,
-        PlanType::Model(index, name) => PlanType::ModelRef(*index, name.clone()),
-        _ => PlanType::Unit,
-    }
 }
 
 /// Report whether a binding copies its matched value or clones it as text.

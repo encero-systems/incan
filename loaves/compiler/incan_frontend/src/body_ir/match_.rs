@@ -74,7 +74,7 @@ pub(crate) fn settled_pattern_accesses(
 }
 
 /// Visit the Body IR leaves that carry the settled access of a pattern name.
-fn visit_pattern_bindings(pattern: &bir::Pattern, visit: &mut impl FnMut(&bir::PatternBinding)) {
+pub(super) fn visit_pattern_bindings(pattern: &bir::Pattern, visit: &mut impl FnMut(&bir::PatternBinding)) {
     match pattern {
         bir::Pattern::Var(binding) => visit(binding),
         bir::Pattern::Tuple(items)
