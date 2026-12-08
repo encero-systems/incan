@@ -1,0 +1,11 @@
+# behavior: declaring a dictionary-value alias checks the key immediately and reports the usual lookup failure (RFC 129).
+# expect-stdout:
+# expect-stderr-contains:
+#   KeyError: 'missing' not found in dict
+# expect-exit: 101
+
+def main() -> None:
+    mut table: dict[str, int] = {"a": 1}
+    mut selected = table["missing"]
+    println("after the alias declaration")
+    selected += 1
