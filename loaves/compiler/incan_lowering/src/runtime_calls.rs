@@ -714,6 +714,9 @@ fn retain_runtime_redirect(
 
 /// Rewrite every redirected runtime call, preserving operands and edges and refusing reentry.
 pub fn redirect_runtime_calls(functions: &mut [FunctionSlot], redirects: &RuntimeRedirects) -> Result<(), String> {
+    if redirects.entries.is_empty() {
+        return Ok(());
+    }
     for function in functions.iter_mut() {
         for position in 0..function.blocks.len() {
             let TerminatorKind::Call(callee, ..) = &function.blocks[position].terminator.kind else {
