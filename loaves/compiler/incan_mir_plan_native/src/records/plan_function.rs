@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use incan_semantics_core::semantic_digest::semantic_digest;
-use internal_models_bindings::{MappedView, view_len};
+use internal_models_bindings::{MappedView, complete_view, take_mapped_bytes, view_len};
 use sha2::{Digest, Sha256};
 
 use crate::positions::WirePositions;
@@ -81,18 +81,34 @@ pub fn encode_plan_function_record(record: &PlanFunctionRecord) -> Result<Vec<u8
 
 /// Decode exactly one retained-product row without a legacy JSON fallback.
 pub fn decode_plan_function_record(encoded: &[u8]) -> Result<PlanFunctionRecord, String> {
-    let fields = decode_graph_row(encoded, PLAN_FUNCTION_ROOT, &PLAN_FUNCTION_SCHEMA, 4)?;
-    let record = PlanFunctionRecord {
-        digest: text_value(&fields[0].value)?,
-        function: binary_value(&fields[1].value)?,
-        inputs: text_values(&fields[2].value)?,
-        requests: items(&fields[3].value)?
-            .iter()
-            .map(binary_value)
-            .collect::<Result<_, _>>()?,
-    };
-    validate_record(&record)?;
-    Ok(record)
+    let owner = take_mapped_bytes(&mut encoded.to_vec())?;
+    let view = complete_view(&owner).ok_or("plan-function record has no complete view")?;
+    let (mut metadata, function) = open_plan_function_record(&view)?;
+    metadata.function = function.0.as_bytes().to_vec();
+    Ok(metadata)
+}
+
+/// Read a product's witness and requests while lending its function bytes from the same authenticated backing.
+///
+/// The metadata's `function` field stays empty. The returned range preserves the original product bytes.
+pub fn open_plan_function_record(view: &MappedView) -> Result<(PlanFunctionRecord, MappedView), String> {
+    let mut product = admit_root_view(view, PLAN_FUNCTION_ROOT, &PLAN_FUNCTION_SCHEMA, "Plan function")?;
+    let function = product.binary_view(b"funct_")?;
+    let inputs = text_values(&product.row.read_field(b"inputs")?)?;
+    let digest = validate_product_header(&mut product, inputs.is_empty(), view_len(&function))?;
+    let requests = items(&product.row.read_field(b"reques")?)?
+        .iter()
+        .map(binary_value)
+        .collect::<Result<_, _>>()?;
+    Ok((
+        PlanFunctionRecord {
+            digest,
+            function: Vec::new(),
+            inputs,
+            requests,
+        },
+        function,
+    ))
 }
 
 /// Authenticate the exact Crumb product and ordered instance requests with the compiler's framed digest.
@@ -149,7 +165,18 @@ pub(crate) fn projected_product_digest(view: &MappedView) -> Result<String, Stri
         &PLAN_FUNCTION_SCHEMA,
         "positioned Plan function",
     )?;
-    if items(&product.row.read_field(b"inputs")?)?.is_empty() || view_len(&product.binary_view(b"funct_")?) == 0 {
+    let empty_inputs = items(&product.row.read_field(b"inputs")?)?.is_empty();
+    let function_len = view_len(&product.binary_view(b"funct_")?);
+    validate_product_header(&mut product, empty_inputs, function_len)
+}
+
+/// Validate the product header in both its native fingerprint and ordinary restore projections.
+fn validate_product_header(
+    product: &mut crate::wire::MappedAdmittedRow<'_>,
+    empty_inputs: bool,
+    function_len: i64,
+) -> Result<String, String> {
+    if empty_inputs || function_len == 0 {
         return Err("incomplete plan-function record".into());
     }
     let digest = text_value(&product.row.read_field(b"digest")?)?;

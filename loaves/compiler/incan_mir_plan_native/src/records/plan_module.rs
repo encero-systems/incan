@@ -540,8 +540,9 @@ mod tests {
     };
     use crate::wire::{take_materialized_binary_bytes, take_owned_text_copies};
     use crate::{
-        Function, Local, PlanFunctionRecord, PlanType, RvalueKind, TerminatorKind, assign, block,
-        decode_plan_function_record, encode_plan_function_record, encode_product, integer, place, plan_function_digest,
+        Function, Local, PlanFunctionRecord, PlanType, RvalueKind, TerminatorKind, WirePositions, assign, block,
+        decode_plan_function_record, encode_plan_function_record, encode_product, integer, open_lowering_event,
+        open_plan_function_record, place, place_mapped_product_record, place_product_record, plan_function_digest,
         source_span,
     };
     use internal_models_bindings::{
@@ -611,10 +612,7 @@ mod tests {
         let old_product = decode_plan_function_record(&old_event.product)?;
         let body_bytes = old_product.function.len();
         assert!(body_bytes > 0);
-        assert_eq!(
-            take_materialized_binary_bytes(),
-            event.len() + old_event.product.len() + body_bytes
-        );
+        assert_eq!(take_materialized_binary_bytes(), event.len());
 
         let owner = mapped_bytes(&encoded)?;
         let backing = complete_view(&owner).ok_or("fixture has no bounded module view")?;
@@ -641,6 +639,28 @@ mod tests {
         assert_eq!(source.get(offset..offset + kept.len()), Some(kept));
         assert_eq!(kept, event);
         assert_eq!(take_materialized_binary_bytes(), 0);
+
+        let (mut indexed_event, product) = open_lowering_event(&view)?;
+        assert!(indexed_event.product.is_empty());
+        assert_eq!(product.0.as_bytes(), old_event.product);
+        let (mut indexed_product, function) = open_plan_function_record(&product)?;
+        assert!(indexed_product.function.is_empty());
+        assert_eq!(function.0.as_bytes(), old_product.function);
+        let body_start = function.0.as_bytes().as_ptr().addr() - source.as_ptr().addr();
+        assert_eq!(
+            source.get(body_start..body_start + body_bytes),
+            Some(function.0.as_bytes())
+        );
+        assert_eq!(take_materialized_binary_bytes(), 0);
+        indexed_event.product = product.0.as_bytes().to_vec();
+        indexed_product.function = function.0.as_bytes().to_vec();
+        assert_eq!(indexed_event, old_event);
+        assert_eq!(indexed_product, old_product);
+        let placement = WirePositions::preserve();
+        let linked = std::collections::BTreeSet::new();
+        let mapped = place_mapped_product_record(&function, &placement)?;
+        let owned = place_product_record(&old_product.function, &placement)?;
+        assert_eq!(mapped.restore(&[], &linked)?, owned.restore(&[], &linked)?);
 
         for (count, bytes, reason) in [(2, 1_048_576, "arity_mismatch"), (1, 1, "limit_exceeded")] {
             let refused = binary_list_field_views(&admitted, &backing, &field, count, &mut budget(bytes)?)

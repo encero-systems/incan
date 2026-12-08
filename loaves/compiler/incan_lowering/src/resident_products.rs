@@ -13,12 +13,14 @@ use std::ops::Deref;
 use std::sync::{Arc, Mutex};
 
 use incan_mir_plan_native::{
-    ExternalFunction, FunctionSlot, NominalReference, PlacedRecord, PlanModuleValue, RestoreApplicability,
+    ExternalFunction, FunctionSlot, NominalReference, PlacedRecord, PlanModuleValue, ProductNominal,
+    RestoreApplicability,
 };
 use sha2::{Digest, Sha256};
 
 use crate::plan_indices::recorded_length;
-use crate::plan_modules::AdmittedPage;
+use crate::plan_modules::{AdmittedPage, AdmittedProduct};
+use crate::program_entries::modules::PositionedModule;
 use crate::record_positions::placed_record;
 use crate::scalar_store::AdmittedPayload;
 
@@ -39,7 +41,9 @@ const MAX_FULL_PAGE_BYTES: u64 = 2 << 30;
 pub(crate) struct FinalizedMember {
     /// Helper-bearing members prove roster membership but use their ordinary restore to recover the helpers.
     pub lending: Option<(FunctionSlot, Vec<ExternalFunction>)>,
-    pub product: Arc<AdmittedPayload>,
+    pub product: AdmittedProduct,
+    pub identity: String,
+    pub nominals: Vec<ProductNominal>,
     pub references: Vec<NominalReference>,
     pub applicability: RestoreApplicability,
 }
@@ -47,14 +51,21 @@ pub(crate) struct FinalizedMember {
 impl FinalizedMember {
     /// Retain the checked inputs and the slot when the ordinary restore carries no helper frames.
     pub(crate) fn retain(
-        product: Arc<AdmittedPayload>,
+        payload: &AdmittedPayload,
         references: Vec<NominalReference>,
         lending: Option<(&FunctionSlot, &[ExternalFunction])>,
         applicability: RestoreApplicability,
     ) -> Arc<Self> {
         Arc::new(Self {
             lending: lending.map(|(slot, runtime)| (slot.clone(), runtime.to_vec())),
-            product,
+            product: AdmittedProduct {
+                key: payload.event.key.clone(),
+                digest: payload.digest.clone(),
+                // A helper-bearing member proves roster membership. Its body and helpers are restored together.
+                helpers: Vec::new(),
+            },
+            identity: payload.event.identity.clone(),
+            nominals: payload.function.nominals().to_vec(),
             references,
             applicability,
         })
@@ -72,6 +83,13 @@ pub(crate) type FinalizedSlots = HashMap<([u8; 32], String, i64), Arc<FinalizedM
 struct ResidentPages {
     pages: HashMap<[u8; 32], Arc<ResidentPage>>,
     finalized_bytes: u64,
+}
+
+/// Previously settled outcomes backed by one positioned page.
+#[derive(Default)]
+struct PositionedOutcomes {
+    slots: Option<Arc<FinalizedSlots>>,
+    module: Option<Arc<PositionedModule>>,
 }
 
 /// What a product restored from a module page is a function of besides the page's bytes: the body's frame name, its
@@ -132,7 +150,7 @@ pub struct ResidentPage {
     /// Each restored product by the digest of its restore inputs, so a kept product holds no copy of them.
     restored: Mutex<HashMap<[u8; 32], Arc<AdmittedPayload>>>,
     /// One completed positioned inventory for this content, keyed by the checked body inputs.
-    finalized: Mutex<Option<Arc<FinalizedSlots>>>,
+    finalized: Mutex<Option<PositionedOutcomes>>,
 }
 
 impl Deref for ResidentPage {
@@ -177,20 +195,27 @@ impl ResidentPage {
 
     /// Borrow the prior complete inventory while the current request checks its body witnesses.
     pub(crate) fn finalized(&self) -> Option<Arc<FinalizedSlots>> {
-        self.finalized.lock().ok()?.clone()
+        self.finalized.lock().ok()?.as_ref()?.slots.clone()
     }
 
-    /// Retain one complete inventory while its page remains resident and the encoded page budget permits it.
-    pub(crate) fn keep_finalized(&self, slots: FinalizedSlots) {
+    /// Borrow the complete module without consulting its member restoration cache.
+    pub(crate) fn positioned_module(&self) -> Option<Arc<PositionedModule>> {
+        self.finalized.lock().ok()?.as_ref()?.module.clone()
+    }
+
+    /// Retain the completed module alongside any reusable members while it fits the existing page budget.
+    pub(crate) fn keep_finalized(&self, slots: Option<FinalizedSlots>, module: Option<PositionedModule>) {
         let Some(key) = self.cache_key else {
             return;
         };
         if self.bytes == 0 || self.bytes > MAX_FULL_PAGE_BYTES {
             return;
         }
-        if slots.values().any(|member| member.lending.is_none())
-            && !slots.values().any(|member| member.lends_unchanged_in_mixed_module())
-        {
+        let slots = slots.filter(|slots| {
+            !slots.values().any(|member| member.lending.is_none())
+                || slots.values().any(|member| member.lends_unchanged_in_mixed_module())
+        });
+        if slots.is_none() && module.is_none() {
             return;
         }
         if let Ok(mut guard) = PAGES.lock()
@@ -203,7 +228,8 @@ impl ResidentPage {
             {
                 return;
             }
-            if pages.finalized_bytes.saturating_add(self.bytes) > MAX_FULL_PAGE_BYTES {
+            let exists = self.finalized.lock().is_ok_and(|value| value.is_some());
+            if !exists && pages.finalized_bytes.saturating_add(self.bytes) > MAX_FULL_PAGE_BYTES {
                 for page in pages.pages.values() {
                     if let Ok(mut value) = page.finalized.lock() {
                         *value = None;
@@ -215,7 +241,20 @@ impl ResidentPage {
                 if kept.is_none() {
                     pages.finalized_bytes += self.bytes;
                 }
-                *kept = Some(Arc::new(slots));
+                let outcomes = kept.get_or_insert_with(PositionedOutcomes::default);
+                if let Some(slots) = slots {
+                    if let Ok(mut restored) = self.restored.lock() {
+                        for ((key, _, _), member) in &slots {
+                            if member.lending.is_some() {
+                                restored.remove(key);
+                            }
+                        }
+                    }
+                    outcomes.slots = Some(Arc::new(slots));
+                }
+                if let Some(module) = module {
+                    outcomes.module = Some(Arc::new(module));
+                }
             }
         }
     }

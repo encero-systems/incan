@@ -272,7 +272,6 @@ fn lowered_plan(
     let files = inputs.files;
     // 1. Validate the checked inputs and prepare their shared layouts.
     let PreparedLowering {
-        source_files,
         entry,
         source_context,
         template_constructors,
@@ -300,9 +299,6 @@ fn lowered_plan(
     let ordinary = planning_stage("settle_ordinary_plan_frames");
     lower_ordinary_bodies(
         &context,
-        &source_context,
-        &source_files,
-        inputs.package_versions,
         &mut program,
         &owners,
         sources,
@@ -317,7 +313,6 @@ fn lowered_plan(
         trace,
         inputs.scalar_products.clone(),
         &scalar_bodies,
-        inputs.overflow_checks,
         inputs.record_report.as_deref(),
         admissions,
     )?;
@@ -371,7 +366,6 @@ fn lowered_plan(
 
 /// A unit's checked inputs prepared for lowering: its contexts, layout tables, inventories and plan roots.
 struct PreparedLowering {
-    source_files: BTreeMap<String, String>,
     entry: usize,
     source_context: Arc<BodyIrModule>,
     template_constructors: ConstructorIndex,
@@ -451,7 +445,6 @@ fn prepared_lowering(
     program.member_owners = Arc::clone(inputs.member_owners);
     program.nominal_signatures = Arc::new(nominal_signatures);
     Ok(PreparedLowering {
-        source_files,
         entry,
         source_context: Arc::new(source_context),
         template_constructors,
