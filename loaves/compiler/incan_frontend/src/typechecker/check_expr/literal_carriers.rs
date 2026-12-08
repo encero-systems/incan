@@ -43,7 +43,7 @@ impl TypeChecker {
         let list_refined = self.type_info.expr_type(value.span) != Some(&checked);
         fill_open_result_parts(&mut checked, settled, false);
         if list_refined {
-            self.retain_body_ir_list_carrier(value.span, checked.clone());
+            self.retain_body_ir_value_type(value.span, checked.clone());
         }
         if self.type_info.expr_type(value.span) != Some(&checked) {
             self.record_expr_type(value.span, checked.clone());
@@ -99,9 +99,9 @@ impl TypeChecker {
         }
     }
 
-    /// Publish the checked executable list type where Body IR constructs the literal. Branch results and the audited
-    /// append contract use the same expression fact, so an empty literal needs no element inference in lowering.
-    pub(super) fn retain_body_ir_list_carrier(&mut self, span: Span, ty: ResolvedType) {
+    /// Publish the settled executable type at the source expression. Body IR consumes this fact for literals,
+    /// collection reads and generic call results without inferring the storage type again.
+    pub(in crate::typechecker) fn retain_body_ir_value_type(&mut self, span: Span, ty: ResolvedType) {
         self.type_info.expressions.body_ir_expr_types.insert(span, ty);
     }
 
