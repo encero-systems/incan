@@ -7,8 +7,8 @@ use incan_semantics_core::body_ir::{
     ArgumentElement, Body, BodyIrModule, Callee, Constant, LocalOrigin, MethodTarget, Operand, StaticInitializer,
 };
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin};
-use internal_models_native::namespace_nominal_records::NominalFrameFacts;
 pub(crate) use internal_models_native::namespace_nominal_records::SelectedMember;
+use internal_models_native::namespace_nominal_records::{FrameMemberRead, FrameMemberReceiver, NominalFrameFacts};
 
 use crate::native_type_identity::ConstructorIndex;
 use crate::nominal_records::RecordedLayouts;
@@ -23,32 +23,33 @@ use calls::{GenericCall, visit_nominal_calls};
 pub enum NominalFrame<'a> {
     /// Checked storage available directly from a source or dependency that built executable Body IR.
     Authored(&'a Body),
-    /// Storage and selected members authenticated independently of the executable frame.
-    Recorded(&'a NominalFrameFacts),
+    /// Checked declaration storage with the original statement-derived member demands.
+    Projected(&'a Body, &'a NominalFrameFacts),
     /// The checked result of an in-request instantiation, with its template's executable statements still borrowed.
     Instantiated {
         template: &'a Body,
         locals: Vec<IncanType>,
         result: IncanType,
+        facts: Option<&'a NominalFrameFacts>,
     },
 }
 
 impl<'a> NominalFrame<'a> {
     /// Close a checked generic frame's storage while borrowing the member calls from its original block.
-    fn instantiated(body: &'a Body, arguments: &[IncanType]) -> Result<Self, String> {
+    fn instantiated(body: &'a Body, arguments: &[IncanType], recorded: &'a RecordedLayouts) -> Result<Self, String> {
         let (locals, result) = instantiated_layout_types(body, arguments)?;
         Ok(Self::Instantiated {
             template: body,
             locals,
             result,
+            facts: recorded.namespace_frame(body)?.map(|frame| frame.facts),
         })
     }
 
     /// Borrow one checked local's effective type for member selection.
     fn local_type(&self, index: usize) -> &IncanType {
         match self {
-            Self::Authored(body) => &body.locals[index].ty,
-            Self::Recorded(frame) => &frame.locals[index],
+            Self::Authored(body) | Self::Projected(body, _) => &body.locals[index].ty,
             Self::Instantiated { locals, .. } => &locals[index],
         }
     }
@@ -56,11 +57,10 @@ impl<'a> NominalFrame<'a> {
     /// Borrow the type of the declaring receiver used for nominal ownership.
     pub fn receiver(&self) -> Option<&IncanType> {
         let has_receiver = match self {
-            Self::Authored(body) | Self::Instantiated { template: body, .. } => body
+            Self::Authored(body) | Self::Projected(body, _) | Self::Instantiated { template: body, .. } => body
                 .locals
                 .first()
                 .is_some_and(|local| matches!(local.origin, LocalOrigin::Receiver { .. })),
-            Self::Recorded(frame) => frame.has_receiver,
         };
         has_receiver.then(|| self.local_type(0))
     }
@@ -68,8 +68,7 @@ impl<'a> NominalFrame<'a> {
     /// Lend the instantiated result when one was closed, or the checked authored result otherwise.
     pub fn result(&self) -> &IncanType {
         match self {
-            Self::Authored(body) => &body.return_type,
-            Self::Recorded(frame) => &frame.result,
+            Self::Authored(body) | Self::Projected(body, _) => &body.return_type,
             Self::Instantiated { result, .. } => result,
         }
     }
@@ -77,8 +76,7 @@ impl<'a> NominalFrame<'a> {
     /// Lend each effective local type in stable slot order.
     pub fn local_types(&self) -> impl Iterator<Item = &IncanType> {
         let count = match self {
-            Self::Authored(body) => body.locals.len(),
-            Self::Recorded(frame) => frame.locals.len(),
+            Self::Authored(body) | Self::Projected(body, _) => body.locals.len(),
             Self::Instantiated { locals, .. } => locals.len(),
         };
         (0..count).map(|index| self.local_type(index))
@@ -87,18 +85,20 @@ impl<'a> NominalFrame<'a> {
     /// Inventory selected member identities without admitting unused protocol defaults.
     pub fn retain_called_members(&self, selected: &mut Vec<SelectedMember>) {
         match self {
+            Self::Projected(_, facts) | Self::Instantiated { facts: Some(facts), .. } => {
+                for member in &facts.demands.members {
+                    let receiver = match &member.receiver {
+                        FrameMemberReceiver::Local(index) => self.local_type(*index),
+                        FrameMemberReceiver::Token(ty) => ty,
+                    };
+                    retain_member(&member.target, receiver, selected);
+                }
+            }
             Self::Authored(body) | Self::Instantiated { template: body, .. } => {
                 let _: Result<(), Infallible> = visit_nominal_calls(&body.block.stmts, &mut |callee, args| {
                     retain_member_call(self, callee, args, selected);
                     Ok(())
                 });
-            }
-            Self::Recorded(frame) => {
-                for member in &frame.members {
-                    if !selected.contains(member) {
-                        selected.push(member.clone());
-                    }
-                }
             }
         }
     }
@@ -107,7 +107,7 @@ impl<'a> NominalFrame<'a> {
 /// Keep one positioned source fact per unambiguous owner above the executable frame's statement boundary.
 pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts> {
     let mut owners = BTreeMap::new();
-    for body in authored_nominal_frames(module) {
+    for body in &module.bodies {
         if records_nominal_frame(body) {
             owners
                 .entry(body.direct_call_id.path())
@@ -119,11 +119,12 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
         .into_iter()
         .filter_map(|(owner, body)| {
             let body = body?;
-            let frame = NominalFrame::Authored(body);
-            let mut members = Vec::new();
             let mut generic_calls = Vec::new();
+            let mut member_reads = Vec::new();
             let _: Result<(), Infallible> = visit_nominal_calls(&body.block.stmts, &mut |callee, args| {
-                retain_member_call(&frame, callee, args, &mut members);
+                if let Some(read) = member_read(callee, args) {
+                    member_reads.push(read);
+                }
                 if let Some(call) = GenericCall::from_callee(callee) {
                     generic_calls.push(call.record());
                 }
@@ -132,18 +133,53 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
             Some(NominalFrameFacts {
                 owner: owner.to_owned(),
                 canonical: body.canonical.clone()?,
-                locals: frame.local_types().cloned().collect(),
-                result: frame.result().clone(),
-                has_receiver: frame.receiver().is_some(),
-                members,
+                local_count: body.locals.len(),
                 generic_calls,
+                demands: internal_models_native::namespace_nominal_records::FrameDemandFacts {
+                    generator: body.is_generator(),
+                    receiver_aliases: crate::class_inheritance::receiver_alias_edges(body),
+                    carriers: crate::carrier_reads::record_carrier_reads(body),
+                    members: member_reads,
+                },
             })
         })
         .collect()
 }
 
+/// Capture the same selected receiver input in a form that can be resolved after specialization.
+fn member_read(callee: &Callee, args: &[ArgumentElement]) -> Option<FrameMemberRead> {
+    let Callee::Method(target) = callee else { return None };
+    let ArgumentElement::One(operand) = args.first()? else {
+        return None;
+    };
+    let receiver = match operand {
+        Operand::Constant(Constant::TypeToken(ty)) => FrameMemberReceiver::Token(ty.clone()),
+        Operand::Place(read) if read.place.projection.is_empty() => {
+            FrameMemberReceiver::Local(read.place.local_id()?.index())
+        }
+        _ => return None,
+    };
+    Some(FrameMemberRead {
+        target: target.canonical.clone()?,
+        receiver,
+    })
+}
+
+/// Keep each checked target and receiver pair once in first-use order.
+fn retain_member(identity: &CanonicalSymbolId, receiver: &IncanType, selected: &mut Vec<SelectedMember>) {
+    if !selected
+        .iter()
+        .any(|retained| retained.identity == *identity && retained.receiver == *receiver)
+    {
+        selected.push(SelectedMember {
+            identity: identity.clone(),
+            receiver: receiver.clone(),
+        });
+    }
+}
+
 /// Exclude planner-derived frames whose storage may differ from their checked source template.
-pub(crate) fn records_nominal_frame(body: &Body) -> bool {
+fn records_nominal_frame(body: &Body) -> bool {
     body.canonical
         .as_ref()
         .is_some_and(|identity| matches!(identity.origin, SymbolOrigin::Module(_) | SymbolOrigin::Package { .. }))
@@ -177,16 +213,7 @@ fn collect_member_target(
         return;
     };
     if let Some(identity) = &target.canonical {
-        if selected
-            .iter()
-            .any(|retained| retained.identity == *identity && retained.receiver == receiver)
-        {
-            return;
-        }
-        selected.push(SelectedMember {
-            identity: identity.clone(),
-            receiver,
-        });
+        retain_member(identity, &receiver, selected);
     }
 }
 
@@ -243,13 +270,8 @@ pub fn declaration_storage(module: &BodyIrModule) -> impl Iterator<Item = &Incan
         })
 }
 
-/// Borrow the source and computed static frames in the order nominal layout discovery consumes them.
-pub fn authored_nominal_frames(module: &BodyIrModule) -> impl Iterator<Item = &Body> {
-    module.bodies.iter().chain(computed_static_frames(module))
-}
-
 /// Borrow the executable bodies of computed statics in declaration order.
-fn computed_static_frames(module: &BodyIrModule) -> impl Iterator<Item = &Body> {
+pub(crate) fn computed_static_frames(module: &BodyIrModule) -> impl Iterator<Item = &Body> {
     module
         .static_declarations
         .iter()
@@ -263,23 +285,31 @@ fn computed_static_frames(module: &BodyIrModule) -> impl Iterator<Item = &Body> 
 pub fn instantiated_nominal_frames<'a>(
     constructors: &ConstructorIndex,
     module: &'a BodyIrModule,
-    recorded: &RecordedLayouts,
+    recorded: &'a RecordedLayouts,
 ) -> Result<Vec<NominalFrame<'a>>, String> {
     let mut frames = Vec::new();
     let mut pending = ScheduledFrames::default();
     for body in &module.bodies {
         if body.type_parameters.is_empty() {
-            schedule_frame(constructors, module, body, recorded, (&[], &[]), &mut pending, &[])?;
+            schedule_frame(
+                constructors,
+                module,
+                body,
+                Some(recorded),
+                (&[], &[]),
+                &mut pending,
+                &[],
+            )?;
         }
     }
     for body in computed_static_frames(module) {
-        schedule_frame(constructors, module, body, recorded, (&[], &[]), &mut pending, &[])?;
+        schedule_frame(constructors, module, body, None, (&[], &[]), &mut pending, &[])?;
     }
     while let Some(request) = pending.pending.pop_front() {
         // This inventory closes layout types only; executable callable ownership is selected by call lowering. A
         // method or property whose owner placeholders the recorded arguments leave open grants no layout; every other
         // instantiation failure is refused.
-        match NominalFrame::instantiated(request.body, &request.arguments) {
+        match NominalFrame::instantiated(request.body, &request.arguments, recorded) {
             Ok(frame) => frames.push(frame),
             Err(error) => {
                 if owner_dependent(request.body) && error.starts_with(UNBOUND_TYPE_PARAMETER) {
@@ -297,7 +327,7 @@ pub fn instantiated_nominal_frames<'a>(
             constructors,
             module,
             request.body,
-            recorded,
+            Some(recorded),
             (&request.body.type_parameters, &request.arguments),
             &mut pending,
             &ancestry,
@@ -318,7 +348,7 @@ fn schedule_frame<'a>(
     constructors: &ConstructorIndex,
     module: &'a BodyIrModule,
     body: &Body,
-    recorded: &RecordedLayouts,
+    recorded: Option<&RecordedLayouts>,
     (names, arguments): (&[String], &[IncanType]),
     pending: &mut ScheduledFrames<'a>,
     ancestors: &[String],
@@ -340,7 +370,9 @@ fn schedule_frame<'a>(
         };
         schedule_call(module, target, type_args, names, arguments, pending, ancestors)
     };
-    if let Some(frame) = recorded.nominal_frame(body)? {
+    if let Some(recorded) = recorded
+        && let Some(frame) = recorded.namespace_frame(body)?
+    {
         for call in &frame.facts.generic_calls {
             schedule(GenericCall::from_record(call), frame.rebound_calls)?;
         }

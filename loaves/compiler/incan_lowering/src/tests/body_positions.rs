@@ -73,10 +73,10 @@ fn native_body_positions_keep_nested_order_and_utf8_offsets() -> Result<(), Stri
         ))))),
         Default::default(),
     )?;
-    let required = |records| {
+    let required = |frame, records| {
         ordinary_product_inputs(
             &module,
-            &body,
+            frame,
             text,
             "src/main.incn",
             false,
@@ -90,12 +90,14 @@ fn native_body_positions_keep_nested_order_and_utf8_offsets() -> Result<(), Stri
         .ok_or_else(|| "body has no keyed Plan input".to_owned())
     };
     let produced = RecordedLayouts::default();
-    let direct = required(&produced)?;
-    let restored = required(&recorded)?;
+    let direct = required(&body, &produced)?;
+    let mut declaration = body.clone();
+    declaration.block.stmts.clear();
+    let restored = required(&declaration, &recorded)?;
     assert!(matches!(restored.positions, std::borrow::Cow::Borrowed(_)));
     assert_eq!(direct.key, restored.key);
     assert_eq!(direct.span, restored.span);
     assert_eq!(direct.positions, restored.positions);
-    assert_eq!(required(&recorded)?.key, restored.key);
+    assert_eq!(required(&declaration, &recorded)?.key, restored.key);
     Ok(())
 }

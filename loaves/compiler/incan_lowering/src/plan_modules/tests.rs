@@ -326,13 +326,14 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
             let placed = admitted_page(Some(&products), "resident_gamma", Some("profile"));
             assert!(!Arc::ptr_eq(first.resident(), placed.resident()) && !placed.inspect_placement);
             let inputs = RestoreInputs {
-                frame: "a".into(),
-                file: "resident.incn".into(),
+                frame: "a",
+                file: "resident.incn",
                 line: 30,
                 overflow: true,
-                reads: "reads".into(),
-                generation: "profile".into(),
-                positions: Some(vec![(0, 1), (1, 5)]),
+                reads: "reads",
+                generation: "profile",
+                meaning: Some("sha256:original"),
+                positions: Some(&[(0, 1), (1, 5)]),
             };
             let mut restores = 0;
             let made = first.restored(&inputs, || {
@@ -347,10 +348,7 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
                 Arc::ptr_eq(&made, &kept) && restores == 1,
                 "a kept product was restored again"
             );
-            let moved = RestoreInputs {
-                line: 31,
-                ..inputs.clone()
-            };
+            let moved = RestoreInputs { line: 31, ..inputs };
             first.restored(&moved, || {
                 restores += 1;
                 restored_payload()
@@ -359,6 +357,15 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
                 restores, 2,
                 "a product restored at another line was read from the worker"
             );
+            let changed = RestoreInputs {
+                meaning: Some("sha256:changed"),
+                ..inputs
+            };
+            first.restored(&changed, || {
+                restores += 1;
+                restored_payload()
+            })?;
+            assert_eq!(restores, 3, "a different checked meaning reused the stored restore");
             let _ = std::fs::remove_dir_all(&root);
             Ok(())
         },

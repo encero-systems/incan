@@ -16,14 +16,14 @@ use incan_mir_plan_native::{
     carrier_position, place as plan_place, source_span,
 };
 use incan_semantics_core::body_ir::{
-    ArgumentElement, Block, Body, BodyIrModule, CallableTarget, Callee, LoafCallable, MatchArm, NamedCallableTarget,
-    Operand, OwnershipFact, Place as SourcePlace, Rvalue, StatementKind, StaticInitializer,
+    ArgumentElement, Body, BodyIrModule, LoafCallable, Operand, OwnershipFact, Place as SourcePlace, StaticInitializer,
 };
 use incan_semantics_core::body_ir::{Constant as SourceConstant, Pattern, ResultVariantKind};
-use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin, generic};
+use incan_semantics_core::{CanonicalSymbolId, IncanType, SymbolOrigin, generic};
 
 use crate::body_index::BodyIndex;
 use crate::carrier_operands::boundary_plan_operand;
+use crate::carrier_reads::{CarrierRead, visit_carrier_reads};
 use crate::checked_values::scalar_place;
 use crate::compiler_record_adapters::{authored_plan_checked_type, native_checked_type};
 use crate::enums::validate_payload_patterns;
@@ -33,13 +33,13 @@ use crate::frame::{
     temporary, terminate_call, track_rvalue_moves, variant_payload_place,
 };
 use crate::layout_types::{mutable_receiver_type, native_source_type};
-use crate::lists::taking_iterator_locals;
 use crate::native_type_identity::{ConstructorIndex, native_owner};
 use crate::nominal_frames::{closed_arguments, closed_type, declaration_storage};
+use crate::nominal_records::RecordedLayouts;
 use crate::numerics::numeric_carrier;
 use crate::plan_indices::{plan_index, table_position};
 use crate::program_entries::frame_label;
-use crate::static_matches::{binding_carrier, pattern_locals};
+use crate::static_matches::binding_carrier;
 use crate::text_plan::clone_text;
 use crate::trace_channel::{emit, tracing_products};
 use crate::tuples::{is_tuple_type, tuple_fields, tuple_has_owners};
@@ -62,6 +62,7 @@ pub(crate) fn intrinsic_declarations(
     retained: Vec<EnumDeclaration>,
     phase: &str,
     closed_signatures: Option<&mut ClosedCarrierSignatures>,
+    recorded: &RecordedLayouts,
 ) -> Result<Vec<EnumDeclaration>, String> {
     let mut declarations = retained;
     let retained_count = declarations.len();
@@ -118,7 +119,7 @@ pub(crate) fn intrinsic_declarations(
         if !body.type_parameters.is_empty() {
             continue;
         }
-        pass.retain_body(body)?;
+        pass.retain_body(body, Some(recorded))?;
         if tracing {
             bodies.push(body);
         }
@@ -126,7 +127,7 @@ pub(crate) fn intrinsic_declarations(
     for declaration in &module.static_declarations {
         pass.retain(&declaration.ty)?;
         if let StaticInitializer::Computed(body) = &declaration.initial {
-            pass.retain_body(body)?;
+            pass.retain_body(body, None)?;
         }
     }
     if let Some(started) = started {
@@ -162,8 +163,9 @@ pub fn retain_body_carriers(
     declarations: &mut Vec<EnumDeclaration>,
     body: &Body,
     file: &str,
+    recorded: &RecordedLayouts,
 ) -> Result<(), String> {
-    CarrierPass::new(constructors, module, declarations, file, None, None).retain_body(body)
+    CarrierPass::new(constructors, module, declarations, file, None, None).retain_body(body, Some(recorded))
 }
 
 /// Borrow ordered source positions and the current checked Loaf signatures for a whole declaration pass.
@@ -379,126 +381,64 @@ impl<'a> CarrierPass<'a> {
         Ok(())
     }
 
-    /// Retain a frame's return, local and consuming-iteration carriers; a refusal names the frame and its position.
-    fn retain_body(&mut self, body: &'a Body) -> Result<(), String> {
+    /// Retain a frame's result, local and statement carrier inputs in their native layout order.
+    fn retain_body(&mut self, body: &'a Body, recorded: Option<&'a RecordedLayouts>) -> Result<(), String> {
         self.retain(&body.return_type)
             .map_err(|reason| format!("{reason} in {} return carrier", body.name))?;
         for (index, local) in body.locals.iter().enumerate() {
             self.retain(&local.ty)
                 .map_err(|reason| format!("{reason} in {} local {index} carrier", body.name))?;
         }
-        let taking = taking_iterator_locals(&body.block);
-        self.retain_iteration_polls(body, &body.block, &taking)
+        self.retain_body_reads(body, recorded)
             .map_err(|reason| format!("{reason} in {} iteration carriers", body.name))
     }
 
-    /// Retain Iterator::next's Option output from a checked consuming loop's concrete item type before frame lowering.
-    fn retain_iteration_polls(&mut self, body: &'a Body, block: &'a Block, taking: &[i64]) -> Result<(), String> {
-        for statement in &block.stmts {
-            self.retain_poll_statement(body, &statement.kind, taking)?;
+    /// Apply authenticated operations to the current frame storage, or read the producer's live statements.
+    fn retain_body_reads(&mut self, body: &'a Body, recorded: Option<&'a RecordedLayouts>) -> Result<(), String> {
+        if let Some(recorded) = recorded
+            && let Some(frame) = recorded.namespace_frame(body)?
+        {
+            for read in &frame.facts.demands.carriers {
+                self.retain_read(body, read.into(), frame.rebound_calls)?;
+            }
+            return Ok(());
         }
-        Ok(())
+        visit_carrier_reads(body, &mut |read| self.retain_read(body, read, None))
     }
 
-    /// Retain the carriers one statement's calls and consuming iterations need, descending into nested blocks.
-    /// A baked argument may supply its checked carrier directly without introducing a frame local.
-    fn retain_poll_statement(&mut self, body: &'a Body, kind: &'a StatementKind, taking: &[i64]) -> Result<(), String> {
-        match kind {
-            StatementKind::Call { callee, args, .. } => {
-                if let Callee::Function(CallableTarget::Named(target)) = callee {
-                    self.retain_call(target)?;
-                }
-                for argument in args {
-                    if let Some(Operand::Constant(SourceConstant::FrozenAggregate(ty, _))) = argument.as_one() {
-                        self.retain(ty)?;
-                    }
-                }
+    /// Select one carrier using current local types and the checked dispatch locator.
+    fn retain_read(
+        &mut self,
+        body: &'a Body,
+        read: CarrierRead<'a>,
+        rebindings: Option<&'a BTreeMap<CanonicalSymbolId, CanonicalSymbolId>>,
+    ) -> Result<(), String> {
+        match read {
+            CarrierRead::Call(target, arguments, rebindable) => {
+                let identity = if rebindable {
+                    rebindings.and_then(|moved| moved.get(target)).unwrap_or(target)
+                } else {
+                    target
+                };
+                self.retain_call(identity, arguments)
             }
-            StatementKind::IterNext {
-                destination, iterator, ..
-            } => {
-                if let Operand::Place(read) = iterator
-                    && let Some(local) = read.place.local_id()
-                {
-                    let index = i64::from(local.0) + 1;
-                    if taking.contains(&index) {
-                        let Some(item) = destination.local_id() else {
-                            return Err("unsupported Body IR consuming iteration global item".into());
-                        };
-                        let ty = body.locals[item.index()].ty.clone();
-                        let output = generic("Option".into(), vec![ty]);
-                        self.retain(&output)?;
-                    }
-                }
+            CarrierRead::Argument(ty) => self.retain(ty),
+            CarrierRead::Iteration(item) => {
+                let local = item
+                    .and_then(|item| body.locals.get(item))
+                    .ok_or("unsupported Body IR consuming iteration global item")?;
+                self.retain(&generic("Option".into(), vec![local.ty.clone()]))
             }
-            StatementKind::Assign {
-                rvalue: Rvalue::Match { scrutinee, arms },
-                ..
-            } => {
-                if matches!(scrutinee, Operand::Place(read) if read.place.global().is_some())
-                    && arms.iter().all(|arm| arm.guard.is_none())
-                {
-                    self.retain_static_match_bindings(body, arms)?;
-                }
-                for arm in arms {
-                    self.retain_poll_arm(body, arm, taking)?;
-                }
+            CarrierRead::MatchBinding(local) => {
+                let local = body.locals.get(local).ok_or("invalid checked static match binding")?;
+                self.retain(&binding_carrier(&local.ty))
             }
-            StatementKind::Race { arms, .. } => {
-                for arm in arms {
-                    self.retain_iteration_polls(body, &arm.body, taking)?;
-                }
-            }
-            StatementKind::Loop { body: child } | StatementKind::UnsafeRegion { body: child, .. } => {
-                self.retain_iteration_polls(body, child, taking)?;
-            }
-            StatementKind::If {
-                then_block, else_block, ..
-            } => {
-                self.retain_iteration_polls(body, then_block, taking)?;
-                if let Some(child) = else_block {
-                    self.retain_iteration_polls(body, child, taking)?;
-                }
-            }
-            _ => {}
         }
-        Ok(())
-    }
-
-    /// Demand only the concrete optional carriers used to transport bindings out of a guarded selection.
-    fn retain_static_match_bindings(&mut self, body: &Body, arms: &[MatchArm]) -> Result<(), String> {
-        let mut locals = Vec::new();
-        for arm in arms {
-            pattern_locals(&arm.pattern, &mut |local| locals.push(local));
-        }
-        for local in locals {
-            self.retain(&binding_carrier(&body.locals[local.index()].ty))?;
-        }
-        Ok(())
-    }
-
-    /// Retain the carriers of a match arm's guard and body statements.
-    fn retain_poll_arm(&mut self, body: &'a Body, arm: &'a MatchArm, taking: &[i64]) -> Result<(), String> {
-        for statement in arm.guard_stmts.iter().chain(&arm.body_stmts) {
-            self.retain_poll_statement(body, &statement.kind, taking)?;
-        }
-        Ok(())
     }
 
     /// Retain closed source and published free-function signatures, including carriers absent from locals.
-    fn retain_call(&mut self, target: &'a NamedCallableTarget) -> Result<(), String> {
-        let Some(identity) = target
-            .canonical
-            .as_ref()
-            .filter(|identity| identity.kind == SemanticSourceTargetKind::Function)
-        else {
-            return Ok(());
-        };
-        if !closed_arguments(&target.type_args) {
-            return Ok(());
-        }
+    fn retain_call(&mut self, identity: &'a CanonicalSymbolId, arguments: &'a [IncanType]) -> Result<(), String> {
         // Local spellings can name the same closed target. This pass holds one immutable candidate table.
-        let arguments = target.type_args.as_slice();
         let demand = (identity, arguments);
         if self.retained_calls.contains(&demand) {
             return Ok(());
