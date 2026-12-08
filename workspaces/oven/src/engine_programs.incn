@@ -13,7 +13,7 @@ from bakery_roots import register_root
 from check_pages import check_page_directory, keep_check_pages
 from compiler_body_publication import LoweringDemandWork, PreparedSourceInputs, source_origin
 from compiler_body_values import body_owners_reading
-from compiler_plan_values import LOWERING_PROFILE, stage_plan_selection
+from compiler_plan_values import LOWERING_PROFILE
 from compiler_source_projection import SourceProjection
 from compiler_worker import relay_preparation_console
 from compiler_graph_records import (
@@ -508,7 +508,7 @@ def settle_record_program(
         body_reuses = bodies.body_reuses
         body_ir_evaluations = bodies.body_ir_evaluations
     # The plan-module selection is recorded with the request: the next one selects again only the slots that changed.
-    stage_plan_selection(request_transaction, origin, selected.kept_plans)?
+    selected.stage_next_plan_selection(request_transaction)?
     # Each slot keeps one indexed output: the request's new evaluations retire the outputs they replace.
     retire_compiler_versions(graph, request_transaction, origin, CHECKER_PROFILE)?
     retire_executable_predecessors(graph, request_transaction, origin, CHECKER_PROFILE)?
