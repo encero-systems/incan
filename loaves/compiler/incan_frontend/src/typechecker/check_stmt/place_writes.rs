@@ -265,7 +265,9 @@ impl TypeChecker {
         let errors_before = self.errors.len();
         // Check the object expression (should be a collection)
         let obj_ty = self.check_expr(&index_assign.object);
-        let obj_ty = self.empty_collection_index_receiver(&index_assign.object, obj_ty);
+        let obj_ty = self
+            .settled_empty_collection_receiver(&index_assign.object)
+            .unwrap_or(obj_ty);
         self.note_mut_param_write(&index_assign.object);
         self.refuse_mut_param_held_by(&index_assign.value);
         if let Some(place) = Self::self_rooted_place(&index_assign.object) {
