@@ -15,8 +15,8 @@ use crate::records::wire_schema::{
     STORED_INSTANCE_REQUEST_SCHEMA, STORED_LAYOUT_CHECKED_TYPE_SCHEMA, STORED_LAYOUT_ENUM_DECLARATION_SCHEMA,
     STORED_LAYOUT_MODEL_DECLARATION_SCHEMA, STORED_LAYOUT_ZIP_CARRIER_SCHEMA,
 };
-use crate::types::{SourceSpan, source_span};
-use crate::wire::{Wire, number, read_wire, required, text, wire_fields, write_wire};
+use crate::types::SourceSpan;
+use crate::wire::{Wire, borrowed_text, number, read_wire, required, text, wire_fields, write_wire};
 
 /// The root selector of one model layout.
 const MODEL_ROOT: &[u8] = b"\x9c\xff\xb7\x00\xc4\x1f\x00";
@@ -152,9 +152,9 @@ pub(crate) fn wire_source_span(value: &SourceSpan) -> Result<Wire, String> {
 pub(crate) fn read_source_span(value: &Wire, positions: &WirePositions) -> Result<SourceSpan, String> {
     let fields = wire_fields(value, 3)?;
     let (file, line, column) = positions.apply(
-        text(&fields[1].value)?,
+        borrowed_text(&fields[1].value)?,
         number(&fields[0].value)?,
         number(&fields[2].value)?,
     )?;
-    Ok(source_span(&file, line, column))
+    Ok(SourceSpan { file, line, column })
 }
