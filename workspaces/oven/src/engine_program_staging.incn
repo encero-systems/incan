@@ -16,7 +16,7 @@ from compiler_plan_reads import PlanReads
 from compiler_plan_modules import PlanModuleAdmissions, plan_module_admissions
 from compiler_plan_values import (
     AdmittedPlanModule, SelectedPlanModule, plan_reads_changed, select_plan_inventory_except,
-    select_plan_modules,
+    select_plan_modules, stage_plan_selection,
 )
 from compiler_ranked_build import RankedBuildInputs
 from compiler_reopened_peers import selection as reopen_selection
@@ -76,10 +76,17 @@ pub model SelectedProgramRecords:
     pub covered: CoveredBodyOwners
     pub plan_records: list[AdmittedPlanModule]
     pub kept_plans: list[SelectedPlanModule]
+    pub kept_plans_unchanged: bool = false
     pub plan_selection: Option[str]
     pub plan_reads: PlanReads
     pub runtime_key: str
     pub previous_link: Option[PreviousLinkMember]
+
+    pub def stage_next_plan_selection(self, mut transaction: Transaction) -> Result[None, str]:
+        """Publish only a selection whose kept slots differ from the request's pinned inventory."""
+        if self.kept_plans_unchanged:
+            return Ok(None)
+        return stage_plan_selection(transaction, self.origin, self.kept_plans)
 
 
 pub def select_program_records(
@@ -169,6 +176,7 @@ pub def select_program_records(
     return Ok(SelectedProgramRecords(
         origin=origin, bodies=retained_bodies, pages=selected_bodies, checker_page_count=checker_page_count, ranked=checking,
         covered=covered, plan_records=plan_modules.records, kept_plans=plan_modules.kept,
+        kept_plans_unchanged=plan_modules.kept_unchanged,
         plan_selection=expected_plan_selection,
         runtime_key=runtime_key, previous_link=previous_link, plan_reads=plan_frames,
     ))

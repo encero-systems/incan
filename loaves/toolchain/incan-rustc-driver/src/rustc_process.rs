@@ -78,17 +78,21 @@ pub(crate) struct RustcHandoff {
     /// Checked capture texts moved into an in-process native session. A fresh process uses the leased directory.
     #[serde(skip)]
     pub(crate) captured_texts: BTreeMap<String, String>,
+    /// Fingerprints already settled by lowering. A fresh process authenticates the staged notes instead.
+    #[serde(skip)]
+    pub(crate) compact_definitions: Option<Vec<incan_mir_plan_native::AdmittedDefinition>>,
 }
 
 impl RustcHandoff {
     /// Run rustc, then write the test report and publish the Loaf; native-boundary failures remain retryable.
-    pub(crate) fn compile(self, identity: &DriverIdentity) -> Result<(), Box<dyn std::error::Error>> {
+    pub(crate) fn compile(mut self, identity: &DriverIdentity) -> Result<(), Box<dyn std::error::Error>> {
         let native = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::native_compile", input = %self.output.display(), functions = self.plan.functions.len()).entered();
         let compact = {
             let _admission =
                 tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::native_compile_plan_admission")
                     .entered();
-            self.read_compact_definitions()?
+            let reopened = self.read_compact_definitions()?;
+            self.compact_definitions.take().unwrap_or(reopened)
         };
         let previous_link = self
             .plan_record_products
@@ -135,7 +139,7 @@ impl RustcHandoff {
         products.read_selection()
     }
 
-    /// Verify the exact published note set and resolve its native members before codegen.
+    /// Verify the exact published note set. A detached process also resolves its native members from the backing.
     fn read_compact_definitions(&self) -> Result<Vec<incan_mir_plan_native::AdmittedDefinition>, String> {
         let Some(products) = &self.plan_record_products else {
             return Ok(Vec::new());
@@ -152,7 +156,11 @@ impl RustcHandoff {
         if expected.is_some_and(|pin| pin.count == 0) && !self.plan_record_report.as_deref().is_some_and(Path::is_dir) {
             return Err("plan module selection has no native report directory".into());
         }
-        let whole = incan_lowering::read_plan_module_admissions(&products.root, selection.as_ref())?;
+        let whole = if self.compact_definitions.is_some() {
+            incan_lowering::read_plan_module_admission_notes(&products.root, selection.as_ref())?
+        } else {
+            incan_lowering::read_plan_module_admissions(&products.root, selection.as_ref())?
+        };
         if let Some(expected) = expected {
             let observed = incan_mir_plan_native::compact_admission_pin(
                 whole
@@ -165,6 +173,11 @@ impl RustcHandoff {
                     expected.count, observed.count
                 ));
             }
+        }
+        if let Some(definitions) = &self.compact_definitions
+            && i64::try_from(definitions.len()).ok() != Some(whole.iter().map(|module| module.note.count).sum())
+        {
+            return Err("published definition count differs from the authenticated note set".into());
         }
         Ok(whole.into_iter().flat_map(|admission| admission.definitions).collect())
     }
@@ -287,6 +300,7 @@ mod tests {
             checked_sources: Vec::new(),
             captured_sources: None,
             captured_texts: BTreeMap::new(),
+            compact_definitions: None,
         }
     }
 
@@ -455,7 +469,7 @@ mod tests {
         let fixture = Fixture::new()?;
         for interface in [false, true] {
             let (selection, notes) = fixture.stage_selection(SELECTION_A)?;
-            let requests = fixture.requests(selection, Some(notes), interface)?;
+            let mut requests = fixture.requests(selection, Some(notes), interface)?;
             let observed = requests[0].read_compact_definitions()?;
             assert_eq!(
                 observed.len(),
@@ -464,7 +478,10 @@ mod tests {
             );
             assert_eq!(observed[0].function, "probe_run");
             assert_eq!(observed[0].identity, "pub::probe::run");
-            let unpinned = handoff(fixture.root.path(), None);
+            requests[0].compact_definitions = Some(observed);
+            assert!(requests[0].read_compact_definitions()?.is_empty());
+            let mut unpinned = handoff(fixture.root.path(), None);
+            unpinned.compact_definitions = Some(Vec::new());
             assert!(matches!(
                 unpinned.read_compact_definitions(),
                 Err(reason) if reason.contains("no independently accepted selection")

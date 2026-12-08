@@ -151,7 +151,7 @@ fn restored_payload() -> Result<AdmittedPayload, String> {
         positions: Vec::new(),
     };
     Ok(AdmittedPayload {
-        function: placed,
+        function: crate::scalar_store::AdmittedPlanFunction::retain(placed),
         requests: Vec::new(),
         event,
         coordinates_match: true,
@@ -310,8 +310,8 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
                 "an unchanged page was read again"
             );
             assert!(first.inspect_placement && first.event("a").is_some());
-            // The kept page holds no event bytes; each request reads them from its own copy of the page.
-            assert!(first.event("a").is_some_and(|event| event.event.is_empty()));
+            // The kept page holds event ranges into authenticated request bytes.
+            assert!(first.event("a").is_some_and(|event| event.event.len() == 1));
             assert_eq!(again.event_bytes("a"), Some([2_u8].as_slice()));
             // The same bytes under another module name stay refused, and placed bytes are another page.
             let other = root.join(format!("{}.incnmodule.positioned", hex::encode("resident_delta")));
@@ -347,6 +347,10 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
             assert!(
                 Arc::ptr_eq(&made, &kept) && restores == 1,
                 "a kept product was restored again"
+            );
+            assert!(
+                matches!(&kept.function, crate::scalar_store::AdmittedPlanFunction::Independent(slot) if slot.keeps_placement()),
+                "a frame that is independent of the unit retained its second body representation"
             );
             let moved = RestoreInputs { line: 31, ..inputs };
             first.restored(&moved, || {

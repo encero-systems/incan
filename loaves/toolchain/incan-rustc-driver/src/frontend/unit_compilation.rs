@@ -78,6 +78,7 @@ struct LoweredUnit {
     surface: Option<PreparedSurface>,
     published_unions: Vec<NativeUnionDeclaration>,
     tests: serde_json::Value,
+    compact_definitions: Option<Vec<incan_mir_plan_native::AdmittedDefinition>>,
 }
 
 /// Read the invocation's options and dependencies against the unit, then check its source.
@@ -212,18 +213,21 @@ impl CheckedUnit<'_> {
             .transpose()?;
         self.timing.mark("plan_lowered");
         let tests = crate::test_unit::report(&program.tests, &plan.tests)?;
+        let mut compact_definitions = None;
         if let Some(report) = &self.dependencies.plan_record_report {
             if let Some(products) = &mut self.dependencies.plan_record_products {
                 let _publication = tracing::trace_span!(
                     target: "incan::invocation", "incan_rustc_driver::publish_plan_records",
                 )
                 .entered();
-                products.compact_notes = incan_lowering::publish_plan_records(
+                let published = incan_lowering::publish_plan_records(
                     &plan,
                     &products.root.to_string_lossy(),
                     &report.to_string_lossy(),
                     &plan_admissions,
                 )?;
+                products.compact_notes = published.pin;
+                compact_definitions = Some(published.definitions);
                 runtime_records.publish(&products.root)?;
             } else {
                 incan_lowering::publish_whole_plan_record(&plan, report)?;
@@ -234,6 +238,7 @@ impl CheckedUnit<'_> {
             surface,
             published_unions,
             tests,
+            compact_definitions,
         })
     }
 
@@ -250,6 +255,7 @@ impl CheckedUnit<'_> {
             surface,
             published_unions,
             tests,
+            compact_definitions,
         } = lowered;
         let dependencies = self.dependencies;
         let library_facades = crate::library_exports::resolve_facades(&plan, self.program.manifest.as_ref())?;
@@ -322,6 +328,7 @@ impl CheckedUnit<'_> {
             checked_sources: Vec::new(),
             captured_sources: self.captured_sources,
             captured_texts,
+            compact_definitions,
         };
         // A worker over its footprint ceiling answers with the handoff and retires; its caller runs rustc fresh.
         let completed = if hands_off.is_some_and(|hands_off| hands_off()) {
