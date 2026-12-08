@@ -80,11 +80,9 @@ fn validate(namespace: &str, layouts: &[LayoutWitness], frames: &[PlanFrameWitne
         return Err("invalid checked namespace layout companion".into());
     }
     let mut previous = "";
-    let mut declarations = std::collections::BTreeSet::new();
     for frame in frames {
         if frame.owner.as_str() <= previous
             || frame.declaration.is_empty()
-            || !declarations.insert(&frame.declaration)
             || !full_digest(&frame.meaning)
             || frame.line <= 0
             || frame.column <= 0

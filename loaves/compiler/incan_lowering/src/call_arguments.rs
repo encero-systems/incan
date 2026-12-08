@@ -165,7 +165,7 @@ pub fn call_parameter_type(builder: &Builder, body: &Body, parameter: &CallableP
     if parameter.input_access == IncanInputAccess::Inferred && parameter.mutable && lacks_exclusive_parameter(&ty) {
         return Err("unsupported Body IR mutable tuple or iterator parameter".into());
     }
-    stored_parameter_type(body, parameter, ty)
+    stored_parameter_type_for_frame(body, parameter, ty, builder.program.recorded.is_generator(body)?)
 }
 
 /// Report whether a resolved call leaves at least one declared slot to its default.
