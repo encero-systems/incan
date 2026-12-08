@@ -14,7 +14,8 @@ use incan_semantics_core::body_ir::{Body, BodyIrModule};
 use incan_semantics_core::semantic_digest::semantic_digest;
 use incan_semantics_core::stable_identity::StableDeclarationId;
 use incan_semantics_core::{
-    CompilerNodeId, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin, encode_incan_symbol_identity,
+    CanonicalSymbolId, CompilerNodeId, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin,
+    decode_incan_symbol_identity, encode_incan_symbol_identity,
 };
 use internal_models_native::compiler_records::RUNTIME_INSTANCE_IDENTITY;
 use sha2::{Digest, Sha256};
@@ -35,6 +36,8 @@ use crate::type_parameters::{Instance, request_instance};
 const INSTANCE_FUNCTION: &str = "incan.instance-function/2";
 /// A checker-qualified member name and exact closed receiver frame in a generic request.
 const MEMBER_REQUEST: &str = "incan.member-instance-request/1:";
+/// An already authenticated dependency's exact member and checked receiver.
+const DEPENDENCY_MEMBER_REQUEST: &str = "incan.dependency-member-instance-request/1:";
 /// The toolchain Loaf whose generics lowering instantiates for list and copy operations.
 const RUNTIME_LIBRARY: &str = "incan_native_runtime";
 /// Stands in for a checker witness in a runtime generic's instance key; its checked meaning is keyed beside it.
@@ -120,7 +123,7 @@ pub fn encode_requests(
         .collect()
 }
 
-/// Member frames need a unique current receiver; stored module requests keep their existing encoding.
+/// Select the checked source or frozen dependency member at its unique current receiver.
 fn encode_selected_request(
     request: &Instance,
     context: &BodyIrModule,
@@ -137,6 +140,25 @@ fn encode_selected_request(
         .canonical
         .as_ref()
         .ok_or("generic member has no checked identity")?;
+    if matches!(id.origin, SymbolOrigin::Package { .. })
+        && !program
+            .recorded
+            .has_source_roster(&crate::classes::body_module_identity(&request.body)?)
+    {
+        let frame = dependency_member_frame(&request.body).ok_or("generic dependency member has no checked frame")?;
+        let position = dependency_member_position(context, program, id, &frame)
+            .ok_or("generic dependency member has no unique checked receiver")?;
+        if context.bodies.get(position) != Some(&request.body) {
+            return Err("generic dependency member request selects another checked frame".into());
+        }
+        return encode_named_request(
+            request,
+            &format!(
+                "{DEPENDENCY_MEMBER_REQUEST}{}|{frame}",
+                encode_incan_symbol_identity(id)
+            ),
+        );
+    }
     let owner = program
         .member_owners
         .get(id)
@@ -148,6 +170,59 @@ fn encode_selected_request(
         return Err("generic member request selects another checked frame".into());
     }
     encode_named_request(request, &format!("{MEMBER_REQUEST}{owner}|{frame}"))
+}
+
+/// Qualify a dependency template by its checked callable shape and the receiver instantiation it represents.
+fn dependency_member_frame(body: &Body) -> Option<String> {
+    let canonical = body.canonical.as_ref()?;
+    if canonical.namespace != SymbolNamespace::Member
+        || canonical.kind != SemanticSourceTargetKind::Method
+        || !matches!(canonical.origin, SymbolOrigin::Package { .. })
+        || body.type_parameters.is_empty()
+        || body.trait_default_instantiation.is_some()
+        || !body
+            .nominal_instantiation
+            .iter()
+            .all(|binding| closed_type(&binding.argument))
+    {
+        return None;
+    }
+    semantic_digest(&(
+        &body.type_parameters,
+        &body.nominal_instantiation,
+        body.declaring_receiver_type(),
+        &body.params,
+        &body.return_type,
+        &body.implements,
+        &body.callable_representation,
+        &body.checked_input_profile,
+    ))
+    .ok()
+}
+
+/// Restore a frozen dependency request only at the independently selected and uniquely matching template.
+fn dependency_member_position(
+    context: &BodyIrModule,
+    program: &ProgramContext,
+    identity: &CanonicalSymbolId,
+    frame: &str,
+) -> Option<usize> {
+    let mut matching = program
+        .body_indices
+        .positions(identity)
+        .iter()
+        .copied()
+        .filter(|&position| {
+            context
+                .bodies
+                .get(position)
+                .filter(|body| body.canonical.as_ref() == Some(identity))
+                .and_then(dependency_member_frame)
+                .as_deref()
+                == Some(frame)
+        });
+    let position = matching.next()?;
+    matching.next().is_none().then_some(position)
 }
 
 /// Derive the receiver discriminator from its checked ordered owner bindings, independent of the method body.
@@ -194,7 +269,11 @@ pub fn restore_requests(
     let mut restored = Vec::new();
     for row in encoded {
         let (declaration, authored, slots, original) = decode_instance_request(row).ok()?;
-        let position = if let Some(member) = declaration.strip_prefix(MEMBER_REQUEST) {
+        let position = if let Some(member) = declaration.strip_prefix(DEPENDENCY_MEMBER_REQUEST) {
+            let (identity, frame) = member.rsplit_once('|')?;
+            let identity = decode_incan_symbol_identity(identity).ok()??;
+            dependency_member_position(context, program?, &identity, frame)?
+        } else if let Some(member) = declaration.strip_prefix(MEMBER_REQUEST) {
             let (owner, frame) = member.rsplit_once('|')?;
             member_position(context, program?, owner, frame)?
         } else {

@@ -286,31 +286,47 @@ pub(crate) const EXCLUSIVE_TARGET_VARIANTS: &[ShapeVariant] = &[EXCLUSIVE_TARGET
 pub(crate) const SPAWN_GENERATOR: &[u8] = b"\x85\xb4\x8c\x14\x50\x1c";
 pub(crate) const YIELD_GENERATOR: &[u8] = b"\xe3\x4a\xdd\xda\x3e\x76";
 pub(crate) const COLLECT_GENERATOR: &[u8] = b"\xc3\xae\xf8\x79\xdc\x41";
+const SPAWN_TARGET: ShapeVariant = variant(
+    SPAWN_GENERATOR,
+    "SpawnGenerator",
+    &[
+        field(b"_\xec\xebf\xff\xc8", "0", "string"),
+        field(b"k\x86\xb2s\xff4", "1", "enum@dd8db593bdc0"),
+        field(b"\xd4s^:&^", "2", "i64"),
+    ],
+);
+const YIELD_TARGET: ShapeVariant = variant(
+    YIELD_GENERATOR,
+    "YieldGenerator",
+    &[
+        field(b"_\xec\xebf\xff\xc8", "0", "enum@dd8db593bdc0"),
+        field(b"k\x86\xb2s\xff4", "1", "i64"),
+    ],
+);
+const COLLECT_TARGET: ShapeVariant = variant(
+    COLLECT_GENERATOR,
+    "CollectGenerator",
+    &[
+        field(b"_\xec\xebf\xff\xc8", "0", "enum@dd8db593bdc0"),
+        field(b"k\x86\xb2s\xff4", "1", "i64"),
+    ],
+);
 /// Generator calls keep their exact element carrier and depth alongside the spawn's producer name.
-pub(crate) const GENERATOR_TARGET_VARIANTS: &[ShapeVariant] = &[
+pub(crate) const GENERATOR_TARGET_VARIANTS: &[ShapeVariant] =
+    &[EXCLUSIVE_TARGET, SPAWN_TARGET, YIELD_TARGET, COLLECT_TARGET];
+
+pub(crate) const FIELD_METADATA: &[u8] = b"T?\x92[\xf5(";
+/// Reflection names both the checked owner and the standard metadata-model layout.
+pub(crate) const REFLECTION_TARGET_VARIANTS: &[ShapeVariant] = &[
     EXCLUSIVE_TARGET,
+    SPAWN_TARGET,
+    YIELD_TARGET,
+    COLLECT_TARGET,
     variant(
-        SPAWN_GENERATOR,
-        "SpawnGenerator",
+        FIELD_METADATA,
+        "FieldMetadata",
         &[
-            field(b"_\xec\xebf\xff\xc8", "0", "string"),
-            field(b"k\x86\xb2s\xff4", "1", "enum@dd8db593bdc0"),
-            field(b"\xd4s^:&^", "2", "i64"),
-        ],
-    ),
-    variant(
-        YIELD_GENERATOR,
-        "YieldGenerator",
-        &[
-            field(b"_\xec\xebf\xff\xc8", "0", "enum@dd8db593bdc0"),
-            field(b"k\x86\xb2s\xff4", "1", "i64"),
-        ],
-    ),
-    variant(
-        COLLECT_GENERATOR,
-        "CollectGenerator",
-        &[
-            field(b"_\xec\xebf\xff\xc8", "0", "enum@dd8db593bdc0"),
+            field(b"_\xec\xebf\xff\xc8", "0", "i64"),
             field(b"k\x86\xb2s\xff4", "1", "i64"),
         ],
     ),

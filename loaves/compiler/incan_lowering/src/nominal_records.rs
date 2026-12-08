@@ -100,6 +100,7 @@ enum RecordedPlanFrames {
     Produced {
         frames: Vec<PlanFrameWitness>,
         nominals: Vec<NominalFrameFacts>,
+        revision: String,
     },
     Selected {
         source: Arc<dyn PlanFrameSource>,
@@ -159,6 +160,11 @@ impl RecordedPlanFrames {
 }
 
 impl RecordedLayouts {
+    /// Identify editable source namespaces that have an exact produced or selected placement roster.
+    pub(crate) fn has_source_roster(&self, module: &str) -> bool {
+        self.frames.contains_key(module)
+    }
+
     /// Record the layout witness, its specialization and version digests, of the model declared at `canonical`.
     pub fn record_model(&mut self, canonical: CanonicalSymbolId, witness: (String, String)) {
         self.models.insert(canonical, witness);
@@ -175,11 +181,19 @@ impl RecordedLayouts {
         module: &str,
         frames: Vec<PlanFrameWitness>,
         nominals: Vec<NominalFrameFacts>,
+        revision: String,
     ) -> Result<(), String> {
         if frames.windows(2).any(|pair| pair[0].owner >= pair[1].owner) {
             return Err("invalid or duplicate namespace Plan witness order".into());
         }
-        self.add_plan_frames(module, RecordedPlanFrames::Produced { frames, nominals })
+        self.add_plan_frames(
+            module,
+            RecordedPlanFrames::Produced {
+                frames,
+                nominals,
+                revision,
+            },
+        )
     }
 
     /// Select a namespace planner's input record without reading it until a keyed frame requests its facts.
@@ -237,14 +251,16 @@ impl RecordedLayouts {
     pub(crate) fn positioned_revision(
         &self,
         module: &str,
-    ) -> Option<(&str, &BTreeMap<CanonicalSymbolId, CanonicalSymbolId>)> {
-        let RecordedPlanFrames::Selected {
-            source, rebound_calls, ..
-        } = self.frames.get(module)?.as_ref()
-        else {
-            return None;
-        };
-        Some((source.positioned_revision()?, rebound_calls))
+    ) -> Option<(&str, Option<&BTreeMap<CanonicalSymbolId, CanonicalSymbolId>>)> {
+        match self.frames.get(module)?.as_ref() {
+            RecordedPlanFrames::Produced { revision, .. } => Some((revision, None)),
+            RecordedPlanFrames::Selected {
+                source, rebound_calls, ..
+            } => Some((
+                source.positioned_revision()?,
+                (!rebound_calls.is_empty()).then_some(rebound_calls.as_ref()),
+            )),
+        }
     }
 
     /// Find a source frame's statement-derived facts even after closing its receiver or generic bindings.

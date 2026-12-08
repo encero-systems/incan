@@ -28,7 +28,6 @@ use crate::reflection_carriers::is_field_metadata_carrier;
 use crate::stored_types::stored_type;
 use crate::string_conversion_contracts::{conversion_name, conversion_trait};
 use crate::symbols::model_symbol;
-use crate::unions::collect_unions;
 
 const FROZEN: [&str; 6] = [
     "FrozenList",
@@ -65,9 +64,8 @@ pub fn lower_model_declarations(
     nominal_instances: &[NominalInstance],
     publish_generics: bool,
     start: usize,
+    facts: &LayoutFacts<'_>,
 ) -> Result<Vec<ModelDeclaration>, String> {
-    let unions = collect_unions(module);
-    let reached = serde_propagation(module)?;
     let comparisons = comparison_functions(constructors, module, intrinsics)?;
     let native_names = native_argument_names(module)?;
     let mut view_lifetimes = ViewLifetimeLayout::start(&module.nominal_declarations, &module.enum_declarations);
@@ -79,8 +77,8 @@ pub fn lower_model_declarations(
             file,
             nominal_instances,
             publish_generics,
-            unions: &unions,
-            reached: &reached,
+            unions: facts.unions,
+            reached: &facts.serde,
             native_names: &native_names,
         };
         models.push(lower_model_declaration(
@@ -92,6 +90,22 @@ pub fn lower_model_declarations(
         )?);
     }
     Ok(models)
+}
+
+/// Exact union positions and reached serde declarations for one joined native layout generation.
+pub struct LayoutFacts<'a> {
+    pub unions: &'a [IncanType],
+    pub serde: (Vec<String>, Vec<String>),
+}
+
+impl<'a> LayoutFacts<'a> {
+    /// Project declaration reach once for the models and enums that lower against these union positions.
+    pub fn from_module(module: &BodyIrModule, unions: &'a [IncanType]) -> Result<Self, String> {
+        Ok(Self {
+            unions,
+            serde: serde_propagation(module)?,
+        })
+    }
 }
 
 /// The per-unit facts every model layout reads.
@@ -182,7 +196,8 @@ fn lower_model_declaration(
             });
         }
     }
-    let (callable_name, callable_signature) = callable_methods(constructors, module, owner, native_names, intrinsics)?;
+    let (callable_name, callable_signature) =
+        callable_methods(constructors, module, owner, native_names, intrinsics, unions)?;
     let mut view_lifetime_count = 0;
     if item.is_empty() {
         validate_marker_traits(declaration)?;
@@ -206,8 +221,8 @@ fn lower_model_declaration(
     model.reflection_metadata = planned_field_metadata(module, constructors, declaration);
     model.field_metadata_carrier = is_field_metadata_carrier(declaration);
     model.comparison_methods = comparisons.to_vec();
-    model.fallible_iterator = fallible_methods(constructors, module, owner, native_names, intrinsics)?;
-    model.iterator = iterator_methods(constructors, module, owner, native_names, intrinsics)?;
+    model.fallible_iterator = fallible_methods(constructors, module, owner, native_names, intrinsics, unions)?;
+    model.iterator = iterator_methods(constructors, module, owner, native_names, intrinsics, unions)?;
     model.callable_method = callable_name;
     model.callable_signature = callable_signature;
     model.string_conversion_root = string_conversion_root;

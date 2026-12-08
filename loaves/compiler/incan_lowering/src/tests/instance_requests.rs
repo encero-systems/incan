@@ -89,5 +89,46 @@ fn generic_instance_requests_select_the_exact_overload() -> Result<(), String> {
         restore_requests(&[long], &module, None).is_none(),
         "two current bodies had the same signed identity"
     );
+    verify_frozen_member()
+}
+
+/// A checked dependency retains its generic method even when the nominal receiver itself has no type parameters.
+fn verify_frozen_member() -> Result<(), String> {
+    use std::sync::Arc;
+
+    use incan_semantics_core::SymbolOrigin;
+    use incan_semantics_core::body_ir::{LocalDecl, LocalOrigin, ScopeId};
+
+    use crate::body_index::body_index;
+    use crate::instance_products::encode_requests;
+    use crate::program_context::synthetic_program_context;
+
+    let mut nominal = function_identity("Table", 0, 40);
+    nominal.origin = SymbolOrigin::Package {
+        library: "provider".into(),
+        module_path: vec!["lib".into()],
+    };
+    let mut member = empty_body("get");
+    member.canonical = Some(nominal.generated_member("get", SemanticSourceTargetKind::Method));
+    member.type_parameters = vec!["T".into()];
+    member.locals.push(LocalDecl {
+        id: LocalId(0),
+        name: Some("self".into()),
+        identity: None,
+        ty: incan_semantics_core::IncanType::Named("Table".into()),
+        origin: LocalOrigin::Receiver { mutable: false },
+        scope: ScopeId(0),
+        span: member.span,
+    });
+    let mut module = BodyIrModule::declarations_only("consumer".into());
+    module.bodies.push(member.clone());
+    let mut program = synthetic_program_context(&module, Arc::default());
+    program.body_indices = body_index(&module);
+    let request = instance(member);
+    let encoded = encode_requests(std::slice::from_ref(&request), &module, &program)?;
+    assert_eq!(restore_requests(&encoded, &module, Some(&program)), Some(vec![request]));
+    module.bodies.push(module.bodies[0].clone());
+    program.body_indices = body_index(&module);
+    assert!(restore_requests(&encoded, &module, Some(&program)).is_none());
     Ok(())
 }

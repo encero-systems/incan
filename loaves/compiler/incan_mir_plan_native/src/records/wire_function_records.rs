@@ -4,7 +4,9 @@
 //! are read from their identity-ordered slots. A shape here and its description in `wire_schema.rs` change
 //! together.
 
-use super::schema_function_records::{CALL_EXCLUSIVE_CLOSURE, COLLECT_GENERATOR, SPAWN_GENERATOR, YIELD_GENERATOR};
+use super::schema_function_records::{
+    CALL_EXCLUSIVE_CLOSURE, COLLECT_GENERATOR, FIELD_METADATA, SPAWN_GENERATOR, YIELD_GENERATOR,
+};
 use super::wire_layout_type_records::{read_list_leaf, wire_list_leaf};
 use crate::records::prelude::{
     ProductNominal, StoredOperand, StoredPlace, StoredSpan, StoredStatement, StoredType, Wire, WireField,
@@ -389,6 +391,7 @@ pub(crate) enum StoredTarget {
     SpawnGenerator(String, ListLeaf, i64),
     YieldGenerator(ListLeaf, i64),
     CollectGenerator(ListLeaf, i64),
+    FieldMetadata(i64, i64),
 }
 
 /// Project one `StoredTarget` alternative onto its identity and positional payload.
@@ -452,6 +455,9 @@ pub(crate) fn wire_stored_target(value: &StoredTarget) -> Result<Wire, String> {
         }
         StoredTarget::CollectGenerator(leaf, depth) => {
             alternative(COLLECT_GENERATOR, vec![wire_list_leaf(leaf)?, Wire::integer(*depth)])
+        }
+        StoredTarget::FieldMetadata(owner, carrier) => {
+            alternative(FIELD_METADATA, vec![Wire::integer(*owner), Wire::integer(*carrier)])
         }
     })
 }
@@ -527,6 +533,9 @@ fn read_stored_target_alternative(
         }
         COLLECT_GENERATOR if fields.len() == 2 => {
             StoredTarget::CollectGenerator(read_list_leaf(&fields[0].value, positions)?, number(&fields[1].value)?)
+        }
+        FIELD_METADATA if fields.len() == 2 => {
+            StoredTarget::FieldMetadata(number(&fields[0].value)?, number(&fields[1].value)?)
         }
         _ => return Err("unknown or incomplete StoredTarget alternative".to_owned()),
     })

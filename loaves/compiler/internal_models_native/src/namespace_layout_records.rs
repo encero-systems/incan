@@ -31,6 +31,8 @@ pub struct NamespacePlanningProjection {
     pub declarations: Vec<u8>,
     /// Call and construction facts used independently of the declaration tables.
     pub preparation: NamespacePreparationRecord,
+    /// Ordered frame facts shared with the resolved binding projection and encoded by the layout publisher.
+    pub nominal_frames: Vec<crate::namespace_nominal_records::NominalFrameFacts>,
 }
 
 /// Checked facts consumed while assembling a program, before it demands an executable body.
