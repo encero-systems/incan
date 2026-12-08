@@ -1040,10 +1040,12 @@ def prepare_lowering_records(
     )?
     mut plan_keys = scalar.keys
     mut interface_namespace = scalar.namespace
+    mut entry_reported = false
     work = LoweringDemandWork(evaluations=scalar.evaluations, reuses=scalar.reuses)
     for event in events:
         if event.role != "entry":
             continue
+        entry_reported = true
         event_identity = event.identity
         if fallback_lowering_event(unit, fallbacks, event_identity)?:
             continue
@@ -1109,7 +1111,9 @@ def prepare_lowering_records(
         cutoff,
         plan_reads,
     )?
-    if not report.joinpath(INTERFACE_REPORT).is_file():
+    # A complete request report can describe generated functions without giving them graph body witnesses.
+    # The separate entry event proves the compiler covered the plan with graph products.
+    if not entry_reported or not report.joinpath(INTERFACE_REPORT).is_file():
         require_plan_refusal(report, refusals)?
         return Ok(work)
     prepare_native_interface(
@@ -1120,7 +1124,7 @@ def prepare_lowering_records(
 
 
 def require_plan_refusal(report: Path, decoded: Option[PlanRefusalReport]) -> Result[None, str]:
-    """Accept an incomplete native interface only with an explicit per-function refusal."""
+    """Require a lowering or entry refusal when the compiler could not witness a complete graph interface."""
     match decoded:
         Some(observed) =>
             if observed.present:
@@ -1130,7 +1134,7 @@ def require_plan_refusal(report: Path, decoded: Option[PlanRefusalReport]) -> Re
                 if entry.is_file() and entry.name().endswith(".refusal"):
                     _ = decode_lowering_refusal(read_bytes(entry)?)?
                     return Ok(None)
-    return Err("successful records compile omitted its native interface without a lowering refusal")
+    return Err("successful records compile omitted a graph interface without a lowering refusal")
 
 
 def check_reused_output(

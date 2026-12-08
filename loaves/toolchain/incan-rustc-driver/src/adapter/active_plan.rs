@@ -527,7 +527,6 @@ mod tests {
         let fingerprint =
             incan_semantics_core::semantic_digest::semantic_digest(&vec![compact.key.clone(), compact.digest.clone()])?;
         let interface = encode_native_interface(&NativeInterface {
-            entry: event.key,
             plan: encode_record_plan(&plan)?,
         })?;
         for with_interface in [false, true] {
