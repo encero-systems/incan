@@ -395,6 +395,7 @@ impl TypeChecker {
         arms: &[Spanned<MatchArm>],
         span: Span,
     ) {
+        let (subject_ty, _) = super::borrowed_pattern_subject(subject_ty);
         if let Some(members) = Self::expected_union_members(subject_ty) {
             let mut remaining = members.to_vec();
             let mut option_variants = HashSet::new();
