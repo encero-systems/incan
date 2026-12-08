@@ -6,7 +6,7 @@ use incan_lang::lang::builtins::BuiltinFnId;
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanInputAccess, SemanticSourceTargetKind};
 
 use super::{CheckedInputBody, flow};
-use crate::ast::{AssertKind, CallArg, Condition, Expr, FStringPart, ListEntry, MatchBody, Span, Spanned, Statement};
+use crate::ast::{CallArg, Condition, Expr, FStringPart, ListEntry, MatchBody, Span, Spanned, Statement};
 use crate::typechecker::ownership_contracts::CallableSource;
 use crate::typechecker::type_info::CheckedCallTarget;
 
@@ -138,9 +138,8 @@ impl CheckedInputBody<'_> {
                     return Ok(false);
                 }
                 Statement::Assert(value) => {
-                    let AssertKind::Condition(condition) = &value.kind else {
-                        return Err("operation coverage requires a checked ordinary assertion");
-                    };
+                    let condition = super::super::assertion_observation(&value.kind)
+                        .ok_or("operation coverage requires an assertion without payload bindings")?;
                     self.visit_operation_expression(condition, parameters, execution, seen)?;
                     if let Some(message) = &value.message {
                         self.visit_operation_expression(message, parameters, execution, seen)?;
@@ -268,17 +267,7 @@ impl CheckedInputBody<'_> {
                 )?;
             }
             Expr::FString(parts) => {
-                let operands = parts
-                    .iter()
-                    .filter_map(|part| match part {
-                        FStringPart::Expr { expr, .. } => Some(expr),
-                        FStringPart::Literal(_) => None,
-                    })
-                    .collect::<Vec<_>>();
-                for operand in &operands {
-                    self.visit_operation_expression(operand, parameters, execution, seen)?;
-                }
-                self.require_operation(expression.span, &operands, parameters, execution, seen)?;
+                self.visit_format_operation(expression.span, parts, parameters, execution, seen)?;
             }
             Expr::Call(callee, _, arguments) => match self.facts.checked_call_target(callee) {
                 CheckedCallTarget::Direct(callee) | CheckedCallTarget::Indexed(callee) => {
@@ -342,6 +331,28 @@ impl CheckedInputBody<'_> {
             _ => return Err("operation coverage requires an admitted expression"),
         }
         Ok(())
+    }
+
+    /// Verify the evaluations embedded in an interpolated string before requiring its formatting operation proof.
+    fn visit_format_operation(
+        &self,
+        span: Span,
+        parts: &[FStringPart],
+        parameters: &BTreeSet<CanonicalSymbolId>,
+        execution: &[usize],
+        seen: &mut SourceCoverage,
+    ) -> Result<(), &'static str> {
+        let operands = parts
+            .iter()
+            .filter_map(|part| match part {
+                FStringPart::Expr { expr, .. } => Some(expr),
+                FStringPart::Literal(_) => None,
+            })
+            .collect::<Vec<_>>();
+        for operand in &operands {
+            self.visit_operation_expression(operand, parameters, execution, seen)?;
+        }
+        self.require_operation(span, &operands, parameters, execution, seen)
     }
 
     /// Validate one free call from its selected builtin operands or explicit invocation record.
