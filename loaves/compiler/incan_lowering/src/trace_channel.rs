@@ -103,7 +103,7 @@ pub fn traced(former: &str) -> bool {
     !channel().is_empty() || std::env::var_os(former).is_some()
 }
 
-/// Trace one line of `category`: into the channel when it is on, otherwise where `former` sent it.
+/// Trace one line of `category` in the selected channel, compiler-only timing file, or legacy destination.
 pub fn emit(category: &str, former: &str, text: &str) {
     let directory = channel();
     if !directory.is_empty() {
@@ -113,6 +113,13 @@ pub fn emit(category: &str, former: &str, text: &str) {
             let record = format!("{head},\"operation\":\"{category}\",\"key\":{key},\"process\":{process}}}\n");
             append(&format!("{directory}/engine-compiler-{process}.jsonl"), &record);
         }
+        return;
+    }
+    if category == "native_timing"
+        && let Ok(destination) = std::env::var("INCAN_NATIVE_TIMING_FILE")
+        && !destination.is_empty()
+    {
+        append(&destination, &format!("{text}\n"));
         return;
     }
     if former == "OVEN_TRACE" {
