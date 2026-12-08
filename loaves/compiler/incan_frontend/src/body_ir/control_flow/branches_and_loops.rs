@@ -1,8 +1,8 @@
 //! Lowering of `if`, `if let`, `while let`, `loop`, `while` and `for` statements and branch blocks.
 
 use super::{
-    BodyBuilder, CollectionTypeId, HirSourceSpan, IncanPrimitiveType, IncanType, ast, bir, count_reads_in_stmts,
-    hir_span, intersect_local_states, match_pattern_is_supported, range_value_element_type, unsupported_for_pattern,
+    BodyBuilder, CollectionTypeId, HirSourceSpan, IncanPrimitiveType, IncanType, ast, bir, hir_span,
+    intersect_local_states, match_pattern_is_supported, range_value_element_type, unsupported_for_pattern,
 };
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
@@ -630,13 +630,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         };
         let Some(range) = range else {
             let loop_scope = self.new_scope(Some(scope), span);
-            let item_local = self.declare_for_item_local(
-                &for_stmt.pattern,
-                &item_ty,
-                loop_scope,
-                hir_span(for_stmt.pattern.span),
-                &|name| count_reads_in_stmts(name, &for_stmt.body),
-            );
+            let item_local =
+                self.declare_for_item_local(&for_stmt.pattern, &item_ty, loop_scope, hir_span(for_stmt.pattern.span));
             self.lower_general_iteration(
                 &for_stmt.iter,
                 item_local,
@@ -645,14 +640,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 span,
                 out,
                 |builder, loop_scope, body_stmts| {
-                    builder.bind_for_pattern(
-                        &for_stmt.pattern,
-                        &item_ty,
-                        item_local,
-                        loop_scope,
-                        &|name| count_reads_in_stmts(name, &for_stmt.body),
-                        body_stmts,
-                    );
+                    builder.bind_for_pattern(&for_stmt.pattern, &item_ty, item_local, loop_scope, body_stmts);
                     builder.lower_block_into(&for_stmt.body, loop_scope, body_stmts);
                     builder.insert_scope_drops(body_stmts, loop_scope);
                 },

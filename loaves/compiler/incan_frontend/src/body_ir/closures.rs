@@ -1,7 +1,6 @@
 //! Lowering for closures and partial applications, including how each computes and represents its captures.
 
 use super::free_vars::free_vars_in_closure_body;
-use super::reads::count_reads_in_expr;
 use super::{BodyBuilder, CanonicalSymbolId, IncanType, SemanticSourceTargetKind, ast, bir, hir_span, parameter_types};
 use incan_lang::lang::builtins::BuiltinFnId;
 use incan_semantics_core::IncanInputAccess;
@@ -47,44 +46,138 @@ fn canonical_zip_local(mut local: bir::LocalId, mut statements: &[bir::Statement
 }
 
 /// Retain consuming authority only when a captured canonical zip moves into a deferred generator source.
+///
+/// That source is the closure's only read of the capture, so the read takes the zip, as the closure's one run may.
+/// Liveness never transfers a capture, which outlives each run of a closure that does not consume it.
+///
+/// The closure then holds its own copy of the zip, as a loop over a shared zip walks its own copy: a checked shared
+/// capture becomes a copy, which liveness makes a move when nothing reads the zip afterward.
 fn consumes_zip_environment(
-    captures: &[bir::Operand],
+    captures: &mut [bir::Operand],
     capture_locals: &[bir::LocalId],
-    body: &[bir::Statement],
+    body: &mut [bir::Statement],
+    result: &bir::Operand,
     prefix: &[bir::Statement],
 ) -> bool {
-    body.iter().any(|statement| {
-        let bir::StatementKind::Assign {
-            rvalue:
-                bir::Rvalue::Generator {
-                    source: bir::Operand::Place(source),
-                    ..
-                },
+    let Some((position, local)) = body.iter().enumerate().find_map(|(position, statement)| {
+        zip_generator_capture(&statement.kind, captures, capture_locals, prefix).map(|local| (position, local))
+    }) else {
+        return false;
+    };
+    if local_reads(body, local) + usize::from(reads_local(result, local)) != 1 {
+        return false;
+    }
+    if let Some(index) = capture_locals.iter().position(|capture| *capture == local)
+        && let Some(bir::Operand::Place(outer)) = captures.get_mut(index)
+        && outer.fact == bir::OwnershipFact::Borrow
+    {
+        outer.fact = bir::OwnershipFact::Clone;
+        outer.last_use = false;
+    }
+    if let bir::StatementKind::Assign {
+        rvalue: bir::Rvalue::Generator {
+            source: bir::Operand::Place(source),
             ..
-        } = &statement.kind
-        else {
-            return false;
-        };
-        if source.fact != bir::OwnershipFact::Move || !source.place.projection.is_empty() {
-            return false;
-        }
-        let Some(local) = source.place.local_id() else {
-            return false;
-        };
-        let Some(index) = capture_locals.iter().position(|capture| *capture == local) else {
-            return false;
-        };
-        let Some(bir::Operand::Place(outer)) = captures.get(index) else {
-            return false;
-        };
-        if !outer.place.projection.is_empty() {
-            return false;
-        }
-        outer
+        },
+        ..
+    } = &mut body[position].kind
+    {
+        source.fact = bir::OwnershipFact::Move;
+        source.last_use = true;
+    }
+    true
+}
+
+/// The capture a generator takes whole as its source, when the closure captured a checked canonical zip there.
+fn zip_generator_capture(
+    kind: &bir::StatementKind,
+    captures: &[bir::Operand],
+    capture_locals: &[bir::LocalId],
+    prefix: &[bir::Statement],
+) -> Option<bir::LocalId> {
+    let bir::StatementKind::Assign {
+        rvalue: bir::Rvalue::Generator {
+            source: bir::Operand::Place(source),
+            ..
+        },
+        ..
+    } = kind
+    else {
+        return None;
+    };
+    if !matches!(source.fact, bir::OwnershipFact::Move | bir::OwnershipFact::Clone)
+        || !source.place.projection.is_empty()
+    {
+        return None;
+    }
+    let local = source.place.local_id()?;
+    let index = capture_locals.iter().position(|capture| *capture == local)?;
+    let Some(bir::Operand::Place(outer)) = captures.get(index) else {
+        return None;
+    };
+    let zip = outer.place.projection.is_empty()
+        && outer
             .place
             .local_id()
-            .is_some_and(|outer| canonical_zip_local(outer, prefix))
-    })
+            .is_some_and(|outer| canonical_zip_local(outer, prefix));
+    zip.then_some(local)
+}
+
+/// Count the operands that read `local` in a frame's statements, nested blocks and deferred bodies included.
+fn local_reads(statements: &mut [bir::Statement], local: bir::LocalId) -> usize {
+    statements
+        .iter_mut()
+        .map(|statement| statement_reads(&mut statement.kind, local))
+        .sum()
+}
+
+/// Count one statement's reads of `local`: its own operands, then those of the blocks and bodies it holds.
+fn statement_reads(kind: &mut bir::StatementKind, local: bir::LocalId) -> usize {
+    let own = {
+        let mut operands = Vec::new();
+        super::liveness::own_operands(kind, &mut operands);
+        operands.iter().filter(|operand| reads_local(operand, local)).count()
+    };
+    let nested = match kind {
+        bir::StatementKind::If {
+            then_block, else_block, ..
+        } => {
+            local_reads(&mut then_block.stmts, local)
+                + else_block
+                    .as_mut()
+                    .map_or(0, |block| local_reads(&mut block.stmts, local))
+        }
+        bir::StatementKind::Loop { body } | bir::StatementKind::UnsafeRegion { body, .. } => {
+            local_reads(&mut body.stmts, local)
+        }
+        bir::StatementKind::Race { arms, .. } => arms
+            .iter_mut()
+            .map(|arm| local_reads(&mut arm.body.stmts, local) + usize::from(reads_local(&arm.result, local)))
+            .sum(),
+        bir::StatementKind::Assign { rvalue, .. } => match rvalue {
+            bir::Rvalue::Match { arms, .. } => arms
+                .iter_mut()
+                .map(|arm| {
+                    local_reads(&mut arm.guard_stmts, local)
+                        + local_reads(&mut arm.body_stmts, local)
+                        + usize::from(arm.guard.as_ref().is_some_and(|guard| reads_local(guard, local)))
+                        + usize::from(reads_local(&arm.result, local))
+                })
+                .sum(),
+            bir::Rvalue::Closure { body, .. } => {
+                local_reads(&mut body.stmts, local) + usize::from(reads_local(&body.result, local))
+            }
+            bir::Rvalue::Generator { body, .. } => local_reads(&mut body.stmts, local),
+            _ => 0,
+        },
+        _ => 0,
+    };
+    own + nested
+}
+
+/// Whether an operand reads a place rooted at `local`.
+fn reads_local(operand: &bir::Operand, local: bir::LocalId) -> bool {
+    matches!(operand, bir::Operand::Place(read) if read.place.local_id() == Some(local))
 }
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
@@ -162,9 +255,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             };
             captured_operands.push(bir::Operand::place(outer_place, fact, last_use));
 
-            let total_reads = count_reads_in_expr(name, &body_expr.node);
-            let capture_local =
-                self.declare_new_local_with_reads(name.clone(), outer_ty, closure_scope, hir_span_value, total_reads);
+            let capture_local = self.declare_new_local(name.clone(), outer_ty, closure_scope, hir_span_value);
             self.locals[capture_local.index()].origin = bir::LocalOrigin::Captured;
             if let Some(identity) = identity {
                 self.locals[capture_local.index()].identity = Some(Box::new(identity.clone()));
@@ -179,14 +270,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         let mut closure_inputs = Vec::with_capacity(params.len());
         for (param, (ty, access)) in params.iter().zip(inputs) {
             let previous = self.bindings.get(&param.node.name).copied();
-            let total_reads = count_reads_in_expr(&param.node.name, &body_expr.node);
-            let local = self.declare_new_local_with_reads(
-                param.node.name.clone(),
-                ty,
-                closure_scope,
-                hir_span(param.span),
-                total_reads,
-            );
+            let local = self.declare_new_local(param.node.name.clone(), ty, closure_scope, hir_span(param.span));
             self.locals[local.index()].origin = bir::LocalOrigin::Parameter;
             closure_inputs.push((local, access));
             saved_bindings.push((param.node.name.clone(), previous));
@@ -219,11 +303,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         self.identity_bindings = enclosing_identity_bindings;
         self.materialized_range_locals = saved_materialized_range_locals;
 
+        let takes_zip =
+            consumes_zip_environment(&mut captured_operands, &capture_locals, &mut body_stmts, &result, out);
         let closure_body = bir::ClosureBody {
             native_storage: self.type_info.rust.closure_storage.get(&expr_span).cloned(),
             original_callable: None,
             function_item: false,
-            consumes_environment: consumes_zip_environment(&captured_operands, &capture_locals, &body_stmts, out),
+            consumes_environment: takes_zip,
             capture_locals,
             stmts: body_stmts,
             result,
@@ -271,7 +357,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         });
         let (fact, last_use) = if checked_loan {
             // The checked capture borrows the binding even on its final read, so its lexical drop remains due.
-            let _ = self.consume_place_read(&place);
             (bir::OwnershipFact::Borrow, false)
         } else {
             self.ownership_fact_for_place(&place, &ty)

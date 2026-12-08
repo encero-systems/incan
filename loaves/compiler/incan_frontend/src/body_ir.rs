@@ -361,8 +361,6 @@ struct CompoundPlaceTarget {
     read: ast::Span,
     /// The inputs already evaluated by the assignment.
     target: CompoundPlaceRead,
-    /// Each local's reads in the repeated text that the reuse does not lower, consumed when the read takes the place.
-    unlowered_reads: Vec<(bir::LocalId, usize)>,
 }
 
 /// Invocation-local inputs shared by the projected read and write of a compound assignment.
@@ -371,40 +369,6 @@ enum CompoundPlaceRead {
     Projection(bir::Place),
     /// A checked index hook receives the evaluated receiver and index as arguments.
     Hook(bir::Operand, bir::Operand),
-}
-
-/// Source reads still available for one local, including whether projections shortened the legacy countdown.
-#[derive(Clone, Copy)]
-struct ReadCountdown {
-    remaining: usize,
-    projected: bool,
-}
-
-impl ReadCountdown {
-    /// Seed an ordinary local or a synthetic chained-assignment value before any source read is consumed.
-    fn new(remaining: usize) -> Self {
-        Self {
-            remaining,
-            projected: false,
-        }
-    }
-}
-
-/// A block that ends by returning, such as a match arm that refuses its input. Only its own statements follow a read
-/// in it, so the reads it holds decide whether a read is an enclosing owner's last on this path. Inside a loop the
-/// block qualifies only when no `break` or `continue` in it can leave for the statements after the loop.
-struct TerminalPath {
-    /// The block's scope; owners declared inside it keep their ordinary countdown.
-    scope: bir::ScopeId,
-    /// Conditional depth when the block was entered. A read in a branch nested inside the block can leave the owner
-    /// live on a sibling path, and a read in a loop nested inside it can repeat, so only a read at this depth and
-    /// this loop depth transfers.
-    conditionals: usize,
-    /// Loop depth when the block was entered. A read deeper than this is inside a loop nested in the block and can
-    /// repeat; a `return` lowers its value outside every loop it leaves, so a shallower read is still on this path.
-    loops: usize,
-    /// Source reads the block still holds of each non-Copy owner declared before it.
-    reads: HashMap<bir::LocalId, usize>,
 }
 
 /// Per-function lowering state: fresh local/scope allocation, current name bindings, and accumulated body-level
@@ -518,39 +482,24 @@ struct BodyBuilder<'type_info, 'source> {
     /// Names lowering could not resolve to a tracked local (e.g. module-level `const`/`static`), reused across
     /// repeated reads instead of allocating a fresh external local per read.
     external_locals: HashMap<String, bir::LocalId>,
-    /// Remaining textual reads for each tracked (non-temporary) local, seeded at declaration time by counting
-    /// `Ident` occurrences of its name in the declaring scope's statement suffix (see [`count_reads_in_stmts`]).
-    /// Source operands consume their root's occurrence; generated projections do not. A final whole-owner read
-    /// selects [`bir::OwnershipFact::Move`] only when its control-flow and pending-operand guards also permit it.
-    remaining_reads: HashMap<bir::LocalId, ReadCountdown>,
-    /// Local owners whose earlier operands remain unread until a call, dictionary write, or comprehension insertion.
-    /// Nested evaluation cannot move one of these owners out from under the pending outer operand.
-    pending_argument_reads: Vec<bir::LocalId>,
     /// The evaluated place a compound field or index assignment writes, keyed by the read duplicated by the parser.
-    /// Reusing it keeps the receiver and any index in written order and consumes the skipped source reads.
+    /// Reusing it keeps the receiver and any index in written order.
     compound_place_target: Option<CompoundPlaceTarget>,
-    /// Active normalized loop scopes. Reads of enclosing owners must survive the next iteration even at their last
-    /// textual use.
+    /// Active normalized loop scopes for checked transfers and loop-local storage.
     loop_scopes: Vec<bir::ScopeId>,
-    /// Active conditional bodies. An enclosing owner cannot be marked unconditionally moved by just one path;
-    /// locals created within that body retain ordinary final transfers.
+    /// Active conditional bodies that constrain checked explicit transfers.
     conditional_scopes: Vec<bir::ScopeId>,
-    /// Active blocks that end by returning, innermost last. Statements after such a block are not on its path, so
-    /// an enclosing owner's last read in it transfers the owner although later statements still read it.
-    terminal_paths: Vec<TerminalPath>,
-    /// Assignment destination whose current value ends when its right-hand side completes, with the enclosing loop
-    /// depth. A loop nested inside that expression still repeats reads of the current value.
-    replacing_local: Option<(bir::LocalId, usize)>,
     /// Source-annotated function locals whose Rust representation is a function pointer rather than an inferred item.
     function_pointer_locals: Vec<bir::LocalId>,
     /// Local bindings the checker proved hold capturing callable values rather than function pointers.
     closure_holding_locals: Vec<bir::LocalId>,
-    /// Locals whose value has been moved out via a full-value (non-projected) read, so scope-exit drop insertion
-    /// skips them.
+    /// Locals already dropped or moved by an explicit transfer, so scope-exit cleanup does not repeat it.
     moved_out: HashSet<bir::LocalId>,
-    /// Owner and field of each copied source read of an enum field that may leave its owner. The liveness pass
+    /// Owner and field of each copied source read of a field that may leave its owner. The liveness pass
     /// transfers the field at such a read when nothing reads the owner afterward.
     field_transfer_candidates: HashSet<(bir::LocalId, CanonicalSymbolId)>,
+    /// Unguarded carrier bindings whose payload may transfer once the carrier is dead along the selected arm.
+    pattern_transfer_candidates: HashSet<bir::LocalId>,
     /// `mut` parameters of non-`Copy` type: the callee borrows the caller's value (#2022), so it never drops one.
     pub(super) borrowed_parameters: HashSet<bir::LocalId>,
     /// Rest packs and native collection value parameters own their storage, despite their builtin collection layout.
@@ -678,7 +627,6 @@ mod properties;
 mod provider_ops;
 mod refusals;
 
-mod reads;
 mod shared_reads;
 
 mod canonical_rebinding;
@@ -748,7 +696,6 @@ pub use direct_replacement::{
 use module_seed::{build_module_seed, build_module_seed_observed, named_leaf_paths, retain_module_representations};
 use provider_ops::ProviderOperationRecord;
 pub use provider_ops::{ProviderCatalogError, ProviderOperationCatalog};
-use reads::{count_reads_in_expr, count_reads_in_stmts};
 
 #[cfg(test)]
 mod representation_tests;

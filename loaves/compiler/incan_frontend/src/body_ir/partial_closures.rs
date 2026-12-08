@@ -214,7 +214,7 @@ impl BodyBuilder<'_, '_> {
             frame.captured_operands.push(value);
             let name = format!("__partial_preset_{preset}");
             let previous = self.bindings.get(&name).copied();
-            let local = self.declare_new_local_with_reads(name.clone(), ty, frame.scope, span, 1);
+            let local = self.declare_new_local(name.clone(), ty, frame.scope, span);
             self.locals[local.index()].origin = bir::LocalOrigin::Captured;
             frame.capture_locals.push(local);
             presets.insert(preset.clone(), local);
@@ -229,7 +229,7 @@ impl BodyBuilder<'_, '_> {
             let ty = super::input_access::value_type(self, target.binding.identity.as_ref(), index, &parameter.ty);
             let ty = super::variadics::parameter_storage_type(ty, parameter.kind);
             let previous = self.bindings.get(name).copied();
-            let local = self.declare_new_local_with_reads(name.clone(), ty.clone(), frame.scope, span, 1);
+            let local = self.declare_new_local(name.clone(), ty.clone(), frame.scope, span);
             self.locals[local.index()].origin = bir::LocalOrigin::Parameter;
             let source = target.defaults.as_ref().and_then(|defaults| defaults.get(index));
             let default = match presets.get(name).copied() {

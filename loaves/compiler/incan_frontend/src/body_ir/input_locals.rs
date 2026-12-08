@@ -42,7 +42,6 @@ impl BodyBuilder<'_, '_> {
                 );
             }
             let place = self.lower_expr_to_place(initializer, scope, out);
-            self.consume_input_source_read(initializer, &place);
             return bir::Operand::place(place, bir::OwnershipFact::Borrow, false);
         }
         self.lower_boundary_value(initializer, Some(destination), scope, out)
@@ -59,7 +58,6 @@ impl BodyBuilder<'_, '_> {
     pub(super) fn lower_local_input_binding(
         &mut self,
         assignment: &ast::AssignmentStmt,
-        remaining: &[ast::Spanned<ast::Statement>],
         scope: bir::ScopeId,
         span: HirSourceSpan,
         out: &mut Vec<bir::Statement>,
@@ -72,7 +70,7 @@ impl BodyBuilder<'_, '_> {
             return None;
         }
         if !self.type_info.has_local_input_annotation(&identity) {
-            return self.lower_view_local(assignment, &identity, remaining, scope, span, out);
+            return self.lower_view_local(assignment, &identity, scope, span, out);
         }
         Some((|| {
             let proof = self
@@ -86,7 +84,7 @@ impl BodyBuilder<'_, '_> {
                 .ok_or("explicit local alias has no checked annotation")?;
             if mode == OwnershipMode::Owned {
                 self.retain_input_local_binding(assignment, &identity, IncanInputAccess::Owned);
-                return self.lower_owned_input_binding(assignment, remaining, scope, span, out, &identity);
+                return self.lower_owned_input_binding(assignment, scope, span, out, &identity);
             }
             if !matches!(mode, OwnershipMode::Borrowed | OwnershipMode::BorrowedMut) {
                 return Err("explicit returned local requires checked dependency materialization".into());
@@ -110,7 +108,6 @@ impl BodyBuilder<'_, '_> {
             let access = loan.access;
             let place = self.lower_expr_to_place(&assignment.value, scope, out);
             self.authenticate_input_place(&place, &root, &fields, &elements)?;
-            self.consume_input_source_read(&assignment.value, &place);
             if self.identity_bindings.contains_key(&destination) || self.input_aliases.contains_key(&destination) {
                 return Err("explicit local alias already has an owner or another source place".into());
             }
@@ -226,7 +223,6 @@ impl BodyBuilder<'_, '_> {
         &mut self,
         assignment: &ast::AssignmentStmt,
         identity: &CanonicalSymbolId,
-        remaining: &[ast::Spanned<ast::Statement>],
         scope: bir::ScopeId,
         span: HirSourceSpan,
         out: &mut Vec<bir::Statement>,
@@ -250,7 +246,7 @@ impl BodyBuilder<'_, '_> {
                 let ty = super::returned_views::reference_carrier(self.resolve_ty(call), access, payload);
                 let value = self.lower_expr_to_operand(&assignment.value, scope, out);
                 let place = self
-                    .assignment_target_place(assignment, ty, remaining, scope, span, out)
+                    .assignment_target_place(assignment, ty, scope, span, out)
                     .ok_or("carried view local has no checked storage")?;
                 self.finish_assignment(assignment, place, value, false, span, out);
                 Ok(())
@@ -265,7 +261,7 @@ impl BodyBuilder<'_, '_> {
                 let value = self.lower_expr_to_operand(&assignment.value, scope, out);
                 self.retain_aggregate_view_temporary_dependencies(&value);
                 let place = self
-                    .assignment_target_place(assignment, ty, remaining, scope, span, out)
+                    .assignment_target_place(assignment, ty, scope, span, out)
                     .ok_or("aggregate view local has no checked storage")?;
                 self.finish_assignment(assignment, place, value, false, span, out);
                 Ok(())
@@ -320,7 +316,6 @@ impl BodyBuilder<'_, '_> {
         &mut self,
         unpack: &ast::TupleUnpackStmt,
         payload: usize,
-        remaining: &[ast::Spanned<ast::Statement>],
         scope: bir::ScopeId,
         span: HirSourceSpan,
         out: &mut Vec<bir::Statement>,
@@ -354,8 +349,7 @@ impl BodyBuilder<'_, '_> {
                 } else {
                     (bir::OwnershipFact::Move, true)
                 };
-                let target =
-                    self.bind_multi_target_name(name, element_ty, unpack.binding, scope, target_span, remaining)?;
+                let target = self.bind_multi_target_name(name, element_ty, unpack.binding, scope, target_span)?;
                 out.push(bir::Statement {
                     kind: bir::StatementKind::Assign {
                         place: target,

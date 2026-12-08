@@ -4,7 +4,6 @@ use incan_lang::lang::errors as runtime_errors;
 use incan_lang::lang::testing::{self, TestingAssertHelperId};
 use incan_semantics_core::SymbolOrigin;
 
-use super::match_::PatternReadScope;
 use super::refusals::match_pattern_is_supported;
 use super::{
     AbiV0RuntimeRequirement, BodyBuilder, CanonicalSymbolId, HashMap, HirSourceSpan, IncanType,
@@ -17,9 +16,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// requirement, because every form can panic. The optional failure message applies to all three and is lowered
     /// after the form's own operands. Condition messages run only in the failure branch, as on the legacy route.
     ///
-    /// `remaining` is the statement suffix following this assertion in its enclosing block. Only the `assert value is
-    /// P` form uses it: unlike a `match` arm, a pattern assertion binds `P`'s names for the rest of that block, so the
-    /// suffix is what seeds each binding's last-use countdown (see [`PatternReadScope`]).
     ///
     /// The pattern form reuses [`Self::lower_match_pattern`] rather than approximating the binding, so `v` in
     /// `assert value is Some(v)` becomes a declared local carrying the same [`bir::PatternBinding`]
@@ -29,12 +25,11 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     pub(super) fn lower_assert(
         &mut self,
         assert_stmt: &ast::AssertStmt,
-        remaining: &[ast::Spanned<ast::Statement>],
         scope: bir::ScopeId,
         span: HirSourceSpan,
         out: &mut Vec<bir::Statement>,
     ) {
-        let Some(kind) = self.lower_assert_kind(&assert_stmt.kind, remaining, scope, span, out) else {
+        let Some(kind) = self.lower_assert_kind(&assert_stmt.kind, scope, span, out) else {
             return;
         };
         if let (bir::AssertionKind::Condition { cond }, Some(message)) = (&kind, &assert_stmt.message) {
@@ -125,7 +120,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     fn lower_assert_kind(
         &mut self,
         kind: &ast::AssertKind,
-        remaining: &[ast::Spanned<ast::Statement>],
         scope: bir::ScopeId,
         span: HirSourceSpan,
         out: &mut Vec<bir::Statement>,
@@ -167,7 +161,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                     &scrutinee_ty,
                     &scrutinee_place,
                     scope,
-                    &PatternReadScope::FollowingStatements(remaining),
                     &mut seen,
                     &mut saved_bindings,
                 );

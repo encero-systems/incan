@@ -1,9 +1,6 @@
 //! Assignment lowering, assignment targets, and field and index assignments.
 
-use super::{
-    BodyBuilder, HirSourceSpan, IncanPrimitiveType, IncanType, ReadCountdown, ResolvedOperatorKind, ast, bir,
-    count_reads_in_expr, hir_span,
-};
+use super::{BodyBuilder, HirSourceSpan, IncanPrimitiveType, IncanType, ResolvedOperatorKind, ast, bir, hir_span};
 use crate::body_ir::{CompoundPlaceRead, CompoundPlaceTarget};
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
@@ -23,12 +20,11 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     pub(in crate::body_ir) fn lower_assignment(
         &mut self,
         assignment: &ast::AssignmentStmt,
-        remaining: &[ast::Spanned<ast::Statement>],
         scope: bir::ScopeId,
         span: HirSourceSpan,
         out: &mut Vec<bir::Statement>,
     ) {
-        if let Some(result) = self.lower_local_input_binding(assignment, remaining, scope, span, out) {
+        if let Some(result) = self.lower_local_input_binding(assignment, scope, span, out) {
             if let Err(reason) = result {
                 self.push_unsupported_stmt(reason, span, out);
             }
@@ -42,15 +38,26 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         }
         let materializes_range = self.expr_has_materialized_range_layout(&assignment.value);
         self.settle_open_result_value(&assignment.value, &ty);
-        let value = self.lower_assignment_value(assignment, &mut ty, scope, out);
+        let mut value = self.lower_assignment_value(assignment, &mut ty, scope, out);
         if assignment.name == "_" {
+            // A discard binds nothing, so it takes nothing from a named owner: it reads the value in place.
+            if let bir::Operand::Place(read) = &mut value
+                && matches!(read.fact, bir::OwnershipFact::Move | bir::OwnershipFact::Clone)
+                && read
+                    .place
+                    .local_id()
+                    .and_then(|local| self.locals.get(local.index()))
+                    .is_some_and(|local| local.origin != bir::LocalOrigin::Temporary)
+            {
+                self.retain_argument_borrow(read, false);
+            }
             out.push(bir::Statement {
                 kind: bir::StatementKind::Expr { value },
                 span,
             });
             return;
         }
-        let Some(place) = self.assignment_target_place(assignment, ty, remaining, scope, span, out) else {
+        let Some(place) = self.assignment_target_place(assignment, ty, scope, span, out) else {
             return;
         };
         self.finish_assignment(assignment, place, value, materializes_range, span, out);
@@ -67,9 +74,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         (!matches!(value, IncanType::Ref(_) | IncanType::RefMut(_))).then(|| referent.as_ref().clone())
     }
 
-    /// Evaluate the replacement before writing it, counting only reads of the destination's current value.
-    /// Later statements and loop backedges observe the replacement, while nested loops still protect repeated reads.
-    /// Pending call operands and borrowed parameter storage retain their ordinary ownership restrictions.
+    /// Evaluate the replacement and adapt it to the checked destination before writing it.
     pub(super) fn lower_assignment_value(
         &mut self,
         assignment: &ast::AssignmentStmt,
@@ -78,34 +83,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
         let replacement = self.reassigned_local(assignment);
-        let enclosing_replacement = self.replacing_local;
-        let reads = replacement.and_then(|local| self.remaining_reads.get(&local).copied());
-        let current_reads = count_reads_in_expr(&assignment.name, &assignment.value.node);
-        if let Some(local) = replacement {
-            self.remaining_reads.insert(
-                local,
-                ReadCountdown {
-                    remaining: current_reads,
-                    projected: reads.is_some_and(|countdown| countdown.projected),
-                },
-            );
-            self.replacing_local = Some((local, self.loop_scopes.len()));
-        }
         let mut value = self.lower_local_borrow_initializer(assignment, ty, scope, out);
-        self.replacing_local = enclosing_replacement;
-        if let Some(local) = replacement {
-            if let Some(mut reads) = reads {
-                // Projection history still protects conditional scope-exit drops after the replacement.
-                reads.projected |= self
-                    .remaining_reads
-                    .get(&local)
-                    .is_some_and(|countdown| countdown.projected);
-                reads.remaining = reads.remaining.saturating_sub(current_reads);
-                self.remaining_reads.insert(local, reads);
-            } else {
-                self.remaining_reads.remove(&local);
-            }
-        }
         if matches!(ty, IncanType::Ref(_))
             && let bir::Operand::Place(read) = &mut value
         {
@@ -305,19 +283,11 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         &mut self,
         assignment: &ast::AssignmentStmt,
         ty: IncanType,
-        remaining: &[ast::Spanned<ast::Statement>],
         scope: bir::ScopeId,
         span: HirSourceSpan,
         out: &mut Vec<bir::Statement>,
     ) -> Option<bir::Place> {
-        match self.bind_multi_target_name(
-            &assignment.name,
-            ty,
-            assignment.binding,
-            scope,
-            assignment.name_span,
-            remaining,
-        ) {
+        match self.bind_multi_target_name(&assignment.name, ty, assignment.binding, scope, assignment.name_span) {
             Ok(place) => Some(place),
             Err(reason) => {
                 self.push_unsupported_stmt(reason, span, out);
@@ -360,16 +330,11 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             self.push_unsupported_stmt(format!("assignment target `{target}` is not writable"), span, out);
             return;
         }
-        let pending_start = self.pending_argument_reads.len();
         if field_assignment.compound_op.is_some() {
-            if let Some(local) = place.local_id() {
-                self.pending_argument_reads.push(local);
-            }
             self.retain_compound_projection(&field_assignment.value, &place);
         }
         let value = self.lower_boundary_value(&field_assignment.value, None, scope, out);
         self.compound_place_target = None;
-        self.pending_argument_reads.truncate(pending_start);
         out.push(bir::Statement {
             kind: bir::StatementKind::Assign {
                 place,
@@ -399,11 +364,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         }
         let mut place = self.lower_expr_to_place(&index_assignment.object, scope, out);
         let index_operand = self.lower_expr_to_operand(&index_assignment.index, scope, out);
-        let pending_start = self.pending_argument_reads.len();
-        self.retain_pending_operand_read(&index_operand);
         place.projection.push(bir::PlaceElem::Index(Box::new(index_operand)));
         if !place.permits_write() {
-            self.pending_argument_reads.truncate(pending_start);
             let target = place.global().map_or_else(
                 || "index assignment target".to_string(),
                 |global| global.identity.render_compact(),
@@ -416,7 +378,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         }
         let value = self.lower_boundary_value(&index_assignment.value, None, scope, out);
         self.compound_place_target = None;
-        self.pending_argument_reads.truncate(pending_start);
         out.push(bir::Statement {
             kind: bir::StatementKind::Assign {
                 place,
@@ -446,19 +407,11 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         let receiver = bir::Operand::place(receiver, bir::OwnershipFact::Borrow, false);
         let index = self.lower_operator_argument(&assignment.index, span, 0, scope, out);
         let index = self.capture_compound_hook_index(&assignment.index, index, scope, out);
-        let pending_start = self.pending_argument_reads.len();
-        self.retain_pending_operand_read(&receiver);
-        self.retain_pending_operand_read(&index);
         let mut read_index = index.clone();
         retain_index_for_write(&mut read_index);
-        self.retain_compound_place_read(
-            &assignment.value,
-            CompoundPlaceRead::Hook(receiver.clone(), read_index),
-            None,
-        );
+        self.retain_compound_place_read(&assignment.value, CompoundPlaceRead::Hook(receiver.clone(), read_index));
         let value = self.lower_operator_argument(&assignment.value, span, 1, scope, out);
         self.compound_place_target = None;
-        self.pending_argument_reads.truncate(pending_start);
         let elements = [receiver, index, value]
             .into_iter()
             .map(bir::ArgumentElement::One)
@@ -498,37 +451,17 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 retain_index_for_write(index);
             }
         }
-        self.retain_compound_place_read(expanded, CompoundPlaceRead::Projection(read_place), place.local_id());
+        self.retain_compound_place_read(expanded, CompoundPlaceRead::Projection(read_place));
     }
 
-    /// Store the inputs reused by the expanded read and count source reads it skips.
-    fn retain_compound_place_read(
-        &mut self,
-        expanded: &ast::Spanned<ast::Expr>,
-        target: CompoundPlaceRead,
-        projected_root: Option<bir::LocalId>,
-    ) {
+    /// Store the evaluated inputs for the expanded read of the compound assignment.
+    fn retain_compound_place_read(&mut self, expanded: &ast::Spanned<ast::Expr>, target: CompoundPlaceRead) {
         let ast::Expr::Binary(read, _, _) = &expanded.node else {
             return;
         };
-        // A projected read consumes its root once when it takes the place.
-        let unlowered_reads = self
-            .bindings
-            .iter()
-            .filter_map(|(name, local)| {
-                let reads = count_reads_in_expr(name, &read.node);
-                let reads = if Some(*local) == projected_root {
-                    reads.saturating_sub(1)
-                } else {
-                    reads
-                };
-                (reads > 0).then_some((*local, reads))
-            })
-            .collect();
         self.compound_place_target = Some(CompoundPlaceTarget {
             read: read.span,
             target,
-            unlowered_reads,
         });
     }
 
@@ -537,13 +470,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         if self.compound_place_target.as_ref()?.read != span {
             return None;
         }
-        let target = self.compound_place_target.take()?;
-        for (local, reads) in target.unlowered_reads {
-            for _ in 0..reads {
-                self.consume_place_read(&bir::Place::from_local(local));
-            }
-        }
-        Some(target.target)
+        self.compound_place_target.take().map(|target| target.target)
     }
 }
 

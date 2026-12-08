@@ -111,11 +111,10 @@ impl BodyBuilder<'_, '_> {
         }
     }
 
-    /// Keep alias reads independent of the original owner's source-name countdown, while direct parameter reads
-    /// consume their own occurrence. Copy referents produce values; non-Copy reads retain the checked source borrow.
-    /// The source proof rejects consuming or escaping uses, so this cannot manufacture ownership from a loan. The one
-    /// transfer it admits is a read-only local alias of a whole place consumed at its last use, which moves that place
-    /// under its own permission. A field read at such a use keeps its checked borrow.
+    /// Produce a Copy value of the referent or retain its checked borrow. The source proof rejects consuming or
+    /// escaping uses, so this cannot manufacture ownership from a loan. The one transfer it admits is a read-only
+    /// local alias of a whole place consumed at its last use, which moves that place under its own permission. A
+    /// field read at such a use keeps its checked borrow.
     pub(in super::super) fn lower_checked_borrow_value(
         &mut self,
         expression: &ast::Spanned<ast::Expr>,
@@ -133,7 +132,6 @@ impl BodyBuilder<'_, '_> {
                 } else {
                     bir::OwnershipFact::Borrow
                 };
-                self.consume_place_read(&place);
                 return Ok(bir::Operand::place(place, fact, false));
             }
             let CheckedInputSource::Place { root, fields, elements } = source else {
@@ -141,7 +139,6 @@ impl BodyBuilder<'_, '_> {
             };
             self.authenticate_input_place(&place, &root, &fields, &elements)?;
             let ty = self.resolve_ty(expression.span);
-            self.consume_input_source_read(expression, &place);
             if ty.abi_v0_facts().ownership.is_trivially_copy() {
                 return Ok(bir::Operand::place(place, bir::OwnershipFact::Copy, false));
             }
@@ -154,18 +151,6 @@ impl BodyBuilder<'_, '_> {
             Ok(value) => value,
             Err(reason) => self.unsupported_operand(reason, scope, hir_span(expression.span), out),
         })
-    }
-
-    /// Only a direct source occurrence consumes the physical owner's name-based read budget. Alias uses were
-    /// counted under another canonical binding and must not make the original owner appear to reach its last use.
-    pub(in super::super) fn consume_input_source_read(
-        &mut self,
-        expression: &ast::Spanned<ast::Expr>,
-        place: &bir::Place,
-    ) {
-        if self.input_alias_source(expression).is_none() {
-            self.consume_place_read(place);
-        }
     }
 
     /// Whether this body's source proof hands an alias's source over at the use written at `span`.

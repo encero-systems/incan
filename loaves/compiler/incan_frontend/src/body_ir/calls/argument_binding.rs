@@ -21,10 +21,11 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
 
     /// Materialize a native owned argument's planned copy before later arguments can transfer its original owner.
     /// Borrowing display and formatting operations never acquire an owned snapshot from this boundary rule.
-    pub(super) fn retain_owned_native_argument(
+    fn retain_owned_native_argument(
         &mut self,
         expression: &ast::Spanned<ast::Expr>,
         value: bir::Operand,
+        later_arguments: bool,
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
@@ -34,6 +35,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             return value;
         };
         if read.fact != bir::OwnershipFact::Clone
+            || (!later_arguments && read.place.local_id().is_some() && read.place.projection.is_empty())
             || bir::rust_item_identity(name).is_none()
             || !self.type_info.rust.storage_types.values().any(|storage| storage == &ty)
         {
@@ -341,7 +343,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             order.sort_by_key(|(_, (slot, _))| *slot);
             order
         });
-        let pending_start = self.pending_argument_reads.len();
         for position in 0..planned.len() {
             let (written_position, (slot, expr)) = match &evaluation {
                 Some(order) => order[position],
@@ -374,15 +375,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 operand = self.borrow_for_mut_parameter(operand);
             } else {
                 operand = self.owned_parameter_operand(expr, operand);
-                operand = self.retain_owned_native_argument(expr, operand, scope, out);
+                operand = self.retain_owned_native_argument(expr, operand, position + 1 < planned.len(), scope, out);
                 operand = self.retain_evaluated_value_read(expr, operand, scope, out);
             }
-            self.retain_pending_operand_read(&operand);
             if let Some(entry) = lowered.get_mut(*slot) {
                 *entry = Some((operand, written_position));
             }
         }
-        self.pending_argument_reads.truncate(pending_start);
 
         let mut operands = Vec::with_capacity(planned.len());
         let mut arguments = Vec::with_capacity(planned.len());
@@ -421,28 +420,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 || owner
                     .collection_arguments(incan_lang::lang::types::collections::CollectionTypeId::List)
                     .is_some())
-    }
-
-    /// Keep a local owner's deferred operand read live until the enclosing operation is fully evaluated.
-    /// Calls, aggregates, dictionary writes, and comprehensions share this reservation. Copy scalars and hidden
-    /// temporary values need none. The caller restores its stack boundary, preserving reservations made by an
-    /// enclosing operation.
-    pub(in crate::body_ir) fn retain_pending_operand_read(&mut self, operand: &bir::Operand) {
-        let bir::Operand::Place(read) = operand else {
-            return;
-        };
-        let Some(local) = read.place.local_id() else {
-            return;
-        };
-        let Some(declaration) = self.locals.get(local.index()) else {
-            return;
-        };
-        if matches!(declaration.origin, bir::LocalOrigin::Temporary)
-            || declaration.ty.abi_v0_facts().ownership.is_trivially_copy()
-        {
-            return;
-        }
-        self.pending_argument_reads.push(local);
     }
 
     /// Bind only a checked imported SDK factory, with declaration-order effects and ownership from the frozen route.
