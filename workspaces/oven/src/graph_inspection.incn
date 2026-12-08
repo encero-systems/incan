@@ -6,6 +6,7 @@ from rust::std::time import Instant
 from std.fs import Path
 from std.json import JsonValue, parse
 from bakery import bakery, claim
+from codegen import rust_iteration
 from features import FeatureRequest
 from files import json_text, parse_json, read
 from graph_cache import (
@@ -19,10 +20,10 @@ from graph_cache import (
     unchecked_refusal,
     unchecked_warning,
 )
-from graph_dependencies import GraphDependencies, prepare_graph, unit_natives, unit_loaves
+from graph_dependencies import GraphDependencies, prepare_graph, unit_natives, unit_loaves, unit_rust_root
 from observation import Ledger, trace, watch_inputs, watched_inputs
 from graph_pages import GraphPage, publish_page, request_key, warm_page
-from graph_incan import inspect_incan
+from graph_incan import inspect_incan, inspect_incan_with_unit
 from graph_loaves import registry_artifacts, registry_graphs, standard_graphs
 from graph_queries import (
     QueryHit,
@@ -153,7 +154,7 @@ pub model GraphOptions:
             return Ok("")
         source = entry_source(path)
         mut parts = [self.presentation_domain(), path.0, source.0, self.profile, self.cached_format(), self.query]
-        parts = parts + [self.term]
+        parts = parts + [self.term, str(rust_iteration(self.profile))]
         parts = parts + [str(self.limit), str(self.strict), str(self.allow_errors), self.stale]
         if self.match_export_modes:
             parts.append("status:export-modes/1")
@@ -1151,7 +1152,7 @@ def own_unit_graph(
         if facet.project == root.0 and facet.domain.value() == "target":
             loaves = unit_loaves(facet, prepared.interfaces, prepared.request.manifests)?
             natives = unit_natives(facet, prepared.built, prepared.request, loaves)?
-            graph = inspect_incan(
+            graph, _ = inspect_incan_with_unit(
                 source,
                 prepared.request.profile,
                 toolchain,
@@ -1163,6 +1164,7 @@ def own_unit_graph(
                 registry=Some(prepared.registry),
                 reader=prepared.request.manifests,
                 facets=prepared.facets,
+                own_rust=unit_rust_root(facet, prepared.built, prepared.request)?,
             )?
             return Ok(GraphUnit(path=graph, root=root, source_root=root.0))
     return Err("inspection selected no source unit")

@@ -1,0 +1,17 @@
+# behavior: a checked Incan call names the Rust declaration and the Oven unit that supplied it
+# graph-commands:
+#   . --query defs receipt_value
+#   . --query callees bridge
+# expect-stdout-contains:
+#   declaration mixed_receipt_native::receipt_value rust/src/lib.rs:2
+#   call mixed_receipt_native::receipt_value src/main.incn:13
+
+from rust::mixed_receipt_native import receipt_value
+
+
+def bridge() -> int:
+    return receipt_value()
+
+
+def main() -> None:
+    println(bridge())
