@@ -8,7 +8,7 @@ local Rust crate is named to the compiler as missing or stale, and the compiler 
 
 from std.fs import Path
 from std.json import JsonValue
-from bakery import find, library_directory
+from bakery import find, selected_library_directory
 from bakery_views import read_view
 from compiler_rust_records import supports_rust_records
 from files import json_text, read, write
@@ -185,15 +185,15 @@ def admitted_library(
         if view.identity == identity and find(store, identity)? is not None:
             context = artifact_context(facet, declared, request.profile)?
             if let Some(artifact) = library_artifact(directory, name, context, declared.kind)?:
-                bound = library_directory(store, directory)?
-                unit = BuiltUnit(
-                    crate_name=name,
-                    artifact=bound.joinpath(artifact.name()).0,
-                    directory=bound.0,
-                    reused=true,
-                    search=facet_search(facet, built)?,
-                )
-                return Ok(RustAdmission(unit=Some(unit)))
+                if let Some(bound) = selected_library_directory(store, directory)?:
+                    unit = BuiltUnit(
+                        crate_name=name,
+                        artifact=bound.joinpath(artifact.name()).0,
+                        directory=bound.0,
+                        reused=true,
+                        search=facet_search(facet, built)?,
+                    )
+                    return Ok(RustAdmission(unit=Some(unit)))
     changed = changed_inputs(directory, current.parts)?
     if len(changed) == 0:
         return Ok(RustAdmission(unadmitted=Some(UnadmittedRust(crate_name=name, reason=UnadmittedReason.Missing))))

@@ -183,10 +183,10 @@ def executable_payload_for(
 def find_pinned_executable(
     store: Path, identity: str, name: str, digest: str, demand: ExecutablePayloadDemand,
 ) -> Result[Option[Fact], str]:
-    """An unknown digest is a miss; an absent selected unit and damaged required bytes are errors."""
+    """Treat an absent unit or unknown digest as a miss, while refusing damaged selected records and payloads."""
     variants = read_unit(store, identity)?
     if len(variants) == 0:
-        return Err("selected native unit record is missing")
+        return Ok(None)
     if len(variants) == 1:
         fact = variants[0].fact
         for file in fact.files:
@@ -665,13 +665,19 @@ pub def library_directory(store: Path, directory: Path) -> Result[Path, str]:
     Bind the directory of a library a producer has already selected. Direct and installed outputs keep their paths.
     A marked producer output must still be backed by the selected store when handed to a native consumer.
     """
+    match selected_library_directory(store, directory)?:
+        Some(found) => return Ok(found)
+        None => return Err(f"{directory.0}: selected library publication disappeared")
+
+
+pub def selected_library_directory(store: Path, directory: Path) -> Result[Option[Path], str]:
+    """Bind the marked library, returning a miss to the source producer when its unit is gone."""
     marker = match selected_view(directory)?:
         Some(existing) => existing
-        None => return Ok(directory)
-    fact = match library_fact(store, marker)?:
-        Some(found) => found
-        None => return Err(f"{directory.0}: selected library publication disappeared: {marker.identity}")
-    return bind_selected_library(store, marker, fact)
+        None => return Ok(Some(directory))
+    match library_fact(store, marker)?:
+        Some(fact) => return Ok(Some(bind_selected_library(store, marker, fact)?))
+        None => return Ok(None)
 
 
 pub def selected_view(directory: Path) -> Result[Option[ViewSelection], str]:
