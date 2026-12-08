@@ -574,8 +574,8 @@ impl Builder<'_> {
     }
 
     /// Evaluate a stored field destination before its replacement value. Only canonical stored fields participate;
-    /// computed setters remain unavailable. A builtin scalar or text compound update already contains its checked
-    /// read/operator expression. A static stored projection can reuse it without repeating an effectful destination.
+    /// computed setters remain unavailable. A builtin scalar, text or list update contains its checked read/operator
+    /// expression. A static stored projection can reuse it without repeating an effectful destination.
     pub(super) fn field_assignment(
         &mut self,
         assignment: &FieldAssignmentStmt,
@@ -603,7 +603,8 @@ impl Builder<'_> {
             let text = operation == crate::ast::CompoundOp::Add
                 && target == Some(&ResolvedType::Str)
                 && info.resolved_operator_call(assignment.value.span).is_none();
-            if (!scalar && !text)
+            let list = self.builtin_list_concat_argument(&assignment.value);
+            if (!scalar && !text && !list)
                 || path
                     .place
                     .projection
@@ -612,7 +613,7 @@ impl Builder<'_> {
             {
                 return Err(Unavailable {
                     span: assignment.target_span,
-                    reason: "compound field destination needs checked scalar single-evaluation facts".into(),
+                    reason: "compound field destination needs checked builtin single-evaluation facts".into(),
                 });
             }
         }
@@ -1009,7 +1010,7 @@ impl Builder<'_> {
         }
     }
 
-    /// Evaluate a checked boolean assertion. Its text message is read only on the terminating failure path, so the
+    /// Evaluate a checked assertion with no payload bindings. The text message is read only on the failure path, so the
     /// message's transfers never reach the statements that follow.
     fn assert_statement(
         &mut self,
@@ -1017,13 +1018,15 @@ impl Builder<'_> {
         assertion: &crate::ast::AssertStmt,
         incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
-        let crate::ast::AssertKind::Condition(condition) = &assertion.kind else {
+        let Some(condition) = super::super::assertion_observation(&assertion.kind) else {
             return Err(Unavailable {
                 span,
                 reason: "pattern assertion needs checked binding access".into(),
             });
         };
-        if self.checker.type_info.expr_type(condition.span) != Some(&ResolvedType::Bool) {
+        if matches!(assertion.kind, crate::ast::AssertKind::Condition(_))
+            && self.checker.type_info.expr_type(condition.span) != Some(&ResolvedType::Bool)
+        {
             return Err(Unavailable {
                 span: condition.span,
                 reason: "assertion truthiness needs checked callable access".into(),
