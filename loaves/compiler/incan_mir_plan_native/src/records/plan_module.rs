@@ -1,6 +1,7 @@
 //! A module's plan record: the plan function of every body of one module, as Bakery pages it for admission.
 
 use std::collections::HashSet;
+use std::ops::Range;
 
 use internal_models_bindings::{MappedView, view_len};
 use internal_models_native::record_lengths::record_length;
@@ -73,6 +74,69 @@ pub struct PlanModuleFunction {
 pub struct PlanModuleValue {
     pub module: String,
     pub functions: Vec<PlanModuleFunction>,
+}
+
+/// One Plan member's checked identity and the event's range relative to the admitted page.
+pub struct PlanModuleMember {
+    /// Stable source declaration identity.
+    pub identity: String,
+    /// Physical symbol named by this page's event.
+    pub symbol: String,
+    /// Native function name.
+    pub function: String,
+    /// Retained function's product key.
+    pub key: String,
+    /// Event extent, valid only against the exact page from which this directory was read.
+    pub event: Range<usize>,
+}
+
+/// Read a Plan page's directory without decoding or copying any of its stored events.
+///
+/// The caller binds the page bytes to their independently selected content before using any range.
+pub fn read_plan_module_directory(view: &MappedView) -> Result<(String, Vec<PlanModuleMember>), String> {
+    let mut page = admit_root_view(view, PLAN_MODULE_SELECTOR, &PLAN_MODULE_SCHEMA, "Plan module")?;
+    let module = text(&page.row.read_field(b"module")?)?;
+    let names = page.row.read_field(b"funcs_")?;
+    let fields = items(&names)?;
+    let count = fields.len() / FUNCTION_FIELDS;
+    if module.is_empty() || count == 0 || count > MAX_PLAN_MODULE_FUNCTIONS || fields.len() != count * FUNCTION_FIELDS {
+        return Err("malformed plan-module record".into());
+    }
+    let events = page.binary_list_views(b"events", record_length(count))?;
+    let backing = view.0.as_bytes();
+    let base = backing.as_ptr().addr();
+    let mut members = Vec::with_capacity(count);
+    let mut previous = String::new();
+    for (fields, event) in fields.chunks_exact(FUNCTION_FIELDS).zip(events) {
+        let [identity, symbol, function, key] = fields else {
+            return Err("malformed Plan module member".into());
+        };
+        let (identity, symbol, function, key) = (
+            borrowed_text(identity)?,
+            borrowed_text(symbol)?,
+            borrowed_text(function)?,
+            borrowed_text(key)?,
+        );
+        previous = member_order(identity, symbol, function, key, &previous)?;
+        let bytes = event.0.as_bytes();
+        let start = bytes
+            .as_ptr()
+            .addr()
+            .checked_sub(base)
+            .ok_or("Plan event precedes its page")?;
+        let end = start.checked_add(bytes.len()).ok_or("Plan event range overflowed")?;
+        if bytes.is_empty() || end > backing.len() {
+            return Err("Plan event has no bounded content".into());
+        }
+        members.push(PlanModuleMember {
+            identity: identity.to_owned(),
+            symbol: symbol.to_owned(),
+            function: function.to_owned(),
+            key: key.to_owned(),
+            event: start..end,
+        });
+    }
+    Ok((module, members))
 }
 
 // Oven prints these records in the reference models' `Name(field=value, ...)` text.
@@ -238,41 +302,31 @@ pub fn read_positioned_plan_members(
     if format!("{:x}", Sha256::digest(view.0.as_bytes())) != selected.digest {
         return Err("positioned Plan bytes do not match the selected page digest".into());
     }
-    let mut page = admit_root_view(
-        view,
-        PLAN_MODULE_SELECTOR,
-        &PLAN_MODULE_SCHEMA,
-        "positioned Plan module",
-    )?;
-    let module = text(&page.row.read_field(b"module")?)?;
+    let (module, members) = read_plan_module_directory(view)?;
     if module != selected.module {
         return Err("positioned Plan page differs from its selected module name".into());
     }
-    let functions = page.row.read_field(b"funcs_")?;
-    let fields = items(&functions)?
-        .iter()
-        .map(borrowed_text)
-        .collect::<Result<Vec<_>, _>>()?;
-    if usize::try_from(selected.count)
-        .ok()
-        .and_then(|count| count.checked_mul(FUNCTION_FIELDS))
-        != Some(fields.len())
-    {
+    if record_length(members.len()) != selected.count {
         return Err("positioned Plan declarations differ from the selected count".into());
     }
-    let events = page.binary_list_views(b"events", selected.count)?;
-    let mut names = HashSet::with_capacity(events.len());
-    let mut definitions = Vec::with_capacity(events.len());
-    let mut previous = String::new();
-    for (member, event) in fields.chunks_exact(FUNCTION_FIELDS).zip(events) {
-        let [identity, symbol, function, key] = member else {
-            return Err("malformed positioned Plan module member".into());
-        };
-        previous = member_order(identity, symbol, function, key, &previous)?;
-        if !canonical_digest(key) || !names.insert(*function) {
+    let mut names = HashSet::with_capacity(members.len());
+    let mut definitions = Vec::with_capacity(members.len());
+    for member in &members {
+        if !canonical_digest(&member.key) || !names.insert(member.function.as_str()) {
             return Err("positioned Plan page repeats a function or has a malformed member key".into());
         }
-        definitions.push(projected_definition(&event, &module, function, symbol, key)?);
+        let mut event = view.clone();
+        event.0 = view
+            .0
+            .slice(record_length(member.event.start), record_length(member.event.len()))
+            .ok_or("positioned Plan event extends outside its admitted page")?;
+        definitions.push(projected_definition(
+            &event,
+            &module,
+            &member.function,
+            &member.symbol,
+            &member.key,
+        )?);
     }
     Ok(definitions)
 }

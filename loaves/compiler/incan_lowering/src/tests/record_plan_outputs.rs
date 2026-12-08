@@ -557,7 +557,7 @@ fn verify_incomplete_compact_publication() -> Result<(), String> {
     assert_eq!(note, encode_whole_module_admission(&decoded)?);
     assert_eq!(file_access::read_file(&request.report(&name))?, note);
     assert_eq!(
-        settled,
+        settled.pin,
         Some(compact_admission_pin([("m", Sha256::digest(&note).into())])?)
     );
     assert_eq!(ordinary_events(&request)?, ["main"]);
@@ -902,7 +902,7 @@ fn settled_positioned_module_emits_one_compact_note() -> Result<(), String> {
     let before = staged_page_reads(&page);
     let settled = publish(&mut request, Some(selection), owner.clone(), evidence.clone(), &unit)?;
     assert_eq!(
-        settled.map_or(0, |pin| pin.count),
+        settled.pin.map_or(0, |pin| pin.count),
         1,
         "a settled complete positioned module emitted no compact note"
     );
@@ -914,7 +914,15 @@ fn settled_positioned_module_emits_one_compact_note() -> Result<(), String> {
     let encoded = file_access::read_file(&note_path)?;
     let note_digest = Sha256::digest(&encoded);
     let verified = compact_admission_pin([("m", note_digest.into())])?;
-    assert_eq!(settled, Some(verified));
+    assert_eq!(settled.pin, Some(verified));
+    let reread = crate::plan_modules::read_plan_module_admissions(&products, request.admissions.selection())?;
+    assert!(
+        settled
+            .definitions
+            .into_iter()
+            .eq(reread.into_iter().flat_map(|module| module.definitions)),
+        "the in-process fingerprints differ from the independently authenticated handoff"
+    );
     let note = decode_whole_module_admission(&encoded)?;
     assert_eq!(
         (note.module, note.output, note.digest, note.count, note.selection),
@@ -930,7 +938,9 @@ fn settled_positioned_module_emits_one_compact_note() -> Result<(), String> {
     assert_eq!(ordinary_events(&request)?, ["main"]);
     let interface = file_access::read_file(&request.report(INTERFACE_REPORT))?;
     file_access::remove_file(request.entry_event()?.ok_or("missing selected entry event")?)?;
-    assert_eq!(publish(&mut request, None, owner, evidence, &unit)?, None);
+    let scalar_publication = publish(&mut request, None, owner, evidence, &unit)?;
+    assert_eq!(scalar_publication.pin, None);
+    assert!(scalar_publication.definitions.is_empty());
     let scalar = read_module_admission(&note_path.to_string_lossy())?;
     assert!(scalar.complete && scalar.functions.len() == 1);
     assert_eq!(file_access::read_file(&request.report(INTERFACE_REPORT))?, interface);
