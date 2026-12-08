@@ -384,6 +384,7 @@ fn place_migration_quiet_for_safe_declarations() -> Result<(), Box<dyn std::erro
         "enum Category(str):\n    Compiler = \"compiler\"\ndef display(mut proof: BorrowedMut[int], size: int) -> str:\n    let limit = size\n    proof = limit\n    return f\"{Category.Compiler.value()} {limit}\"\n",
         "def lookup(mut proof: BorrowedMut[int], size: int) -> str:\n    mut entries: dict[str, str] = {}\n    entries[\"first\"] = \"value\"\n    let limit = size\n    proof = limit\n    if limit > 0:\n        return entries.get(\"key\", \"default\")\n    return \"\"\n",
         "def print_amount(amount: decimal[3, 1]) -> None:\n    let widened: decimal[4, 2] = amount\n    println(widened)\n",
+        "def select(size: int) -> int:\n    let limit = size\n    retained = loop:\n        if limit > 0:\n            break limit\n        break 0\n    return retained\n",
     ))?;
     assert!(checker.errors.is_empty(), "{:?}", checker.errors);
     assert!(

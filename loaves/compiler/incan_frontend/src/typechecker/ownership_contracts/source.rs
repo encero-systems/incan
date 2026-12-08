@@ -619,7 +619,7 @@ impl<'a> Builder<'a> {
             Expr::Slice(base, slice) => self.builtin_slice(base, slice, expression.span, incoming),
             Expr::ListComp(comprehension) => self.list_comprehension(comprehension, expression.span, incoming),
             Expr::DictComp(comprehension) => self.dict_comprehension(comprehension, expression.span, incoming),
-            Expr::Match(scrutinee, arms) if let Some(result) = self.checked_match_storage(expression.span) => {
+            Expr::Match(scrutinee, arms) if let Some(result) = self.checked_independent_result(expression.span) => {
                 if !self.prospective {
                     self.project_after_executable_stop(Unavailable {
                         span: expression.span,
@@ -627,6 +627,19 @@ impl<'a> Builder<'a> {
                     })?;
                 }
                 self.match_statement(scrutinee, arms, matches::MatchUse::Store(result), incoming)
+            }
+            Expr::Loop(loop_)
+                if self
+                    .checked_independent_result(expression.span)
+                    .is_some_and(|ty| self.copy_value(ty)) =>
+            {
+                if !self.prospective {
+                    self.project_after_executable_stop(Unavailable {
+                        span: expression.span,
+                        reason: "expression needs checked call or dependency access facts".into(),
+                    })?;
+                }
+                self.loop_block(&loop_.body, expression.span, incoming)
             }
             Expr::Dict(entries) if self.prospective && entries.is_empty() => Ok(incoming),
             Expr::Set(entries) if self.prospective && entries.is_empty() => Ok(incoming),
@@ -673,8 +686,8 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// An independent match result stores each selected arm under the checked destination type.
-    fn checked_match_storage(&self, span: Span) -> Option<&'a ResolvedType> {
+    /// Require a checked result type without a lifetime dependency before projecting a control-flow expression.
+    fn checked_independent_result(&self, span: Span) -> Option<&'a ResolvedType> {
         self.checker
             .type_info
             .expr_type(span)

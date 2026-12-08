@@ -967,23 +967,7 @@ impl Builder<'_> {
             Statement::CompoundAssignment(assignment) => self.compound_assignment(assignment, statement.span, incoming),
             Statement::If(branch) => self.if_statement(branch, incoming),
             Statement::While(loop_) => self.while_statement(statement.span, loop_, incoming),
-            Statement::Loop(loop_) => {
-                let header = self.event(incoming, Event::Nothing, statement.span)[0];
-                self.loops.push(LoopEdges {
-                    header,
-                    breaks: Vec::new(),
-                });
-                let body = self.block(&loop_.body, vec![header])?;
-                self.connect(&body, header);
-                Ok(self
-                    .loops
-                    .pop()
-                    .ok_or(Unavailable {
-                        span: statement.span,
-                        reason: "missing loop owner".into(),
-                    })?
-                    .breaks)
-            }
+            Statement::Loop(loop_) => self.loop_block(&loop_.body, statement.span, incoming),
             Statement::For(loop_) => self.for_loop(loop_, statement.span, incoming),
             Statement::Break(None) => {
                 self.loops
@@ -1122,6 +1106,31 @@ impl Builder<'_> {
             }
         }
         Ok(Vec::new())
+    }
+
+    /// Project an unconditional loop's common edges. A break evaluates its value before recording an exit, and
+    /// reaching the end of the body or a continue returns to the header.
+    pub(super) fn loop_block(
+        &mut self,
+        body: &[Spanned<Statement>],
+        span: Span,
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        let header = self.event(incoming, Event::Nothing, span)[0];
+        self.loops.push(LoopEdges {
+            header,
+            breaks: Vec::new(),
+        });
+        let frontier = self.block(body, vec![header])?;
+        self.connect(&frontier, header);
+        Ok(self
+            .loops
+            .pop()
+            .ok_or(Unavailable {
+                span,
+                reason: "missing loop owner".into(),
+            })?
+            .breaks)
     }
 
     /// Project a while loop: its condition, or its dictionary lookup binding, guards the body, the body loops back to
