@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use incan_semantics_core::body_ir::loaf_item_path;
 use incan_semantics_core::{SemanticSourceTargetKind, SymbolNamespace, decode_incan_symbol_identity};
+use internal_models_bindings::MappedView;
 use internal_models_native::record_lengths::record_length;
 
 use crate::body::{
@@ -33,7 +34,7 @@ use crate::records::wire_function_records::{
 };
 use crate::records::wire_schema::{STORED_EXTERNAL_SCHEMA, STORED_FUNCTION_SCHEMA, STORED_PRODUCT_SCHEMA};
 use crate::types::{PlanType, SourceSpan};
-use crate::wire::{Wire, read_wire, write_wire};
+use crate::wire::{Wire, admit_root_view, read_wire, write_wire};
 
 /// The root selector of a keyed function product.
 const PRODUCT_ROOT: &[u8] = b"G\xc7\x7f$\xca!\x00";
@@ -253,13 +254,16 @@ type RestoredProduct = (Function, Vec<ExternalFunction>, Vec<Function>);
 pub struct RestoreApplicability {
     crates: Vec<String>,
     pending_runtime: Option<Arc<BTreeSet<String>>>,
+    runtime_paths: Vec<String>,
 }
 
 impl RestoreApplicability {
     /// Whether the same product can use the decisions made when its slot was restored.
-    pub fn applies_to(&self, product: &PlacedRecord, linked: &BTreeSet<String>, allows: &dyn Fn(&str) -> bool) -> bool {
+    pub fn applies_to(&self, linked: &BTreeSet<String>, allows: &dyn Fn(&str) -> bool) -> bool {
         self.crates.iter().all(|name| linked.contains(name))
-            && runtime_candidates(&product.stored)
+            && self
+                .runtime_paths
+                .iter()
                 .all(|path| self.pending_runtime.as_ref().is_some_and(|paths| paths.contains(path)) == allows(path))
     }
 }
@@ -299,6 +303,7 @@ fn restore_for_unit(
         RestoreApplicability {
             crates,
             pending_runtime,
+            runtime_paths: Vec::new(),
         },
     ))
 }
@@ -429,7 +434,7 @@ pub fn positioned_product_requirements(
 /// from this one decode: the placed product is not written back to bytes, and those bytes are not read again.
 #[derive(Clone)]
 pub struct PlacedRecord {
-    stored: StoredProduct,
+    stored: Arc<StoredProduct>,
 }
 
 /// A restored ordinary slot and the current-unit inputs needed to use it again.
@@ -508,8 +513,9 @@ impl PlacedRecord {
         linked: &BTreeSet<String>,
         can_request_runtime: Option<&dyn Fn(&str) -> bool>,
     ) -> Result<RestoredSlot, String> {
-        let ((function, runtime, frames), applicability) =
+        let ((function, runtime, frames), mut applicability) =
             restore_for_unit(&self.stored, references, linked, can_request_runtime)?;
+        applicability.runtime_paths = runtime_candidates(&self.stored).map(str::to_owned).collect();
         let mut slot = FunctionSlot::from(function);
         // Every carrier position in a stored product is recorded in its nominal inventory. Avoid keeping a body whose
         // call target or runtime mode may still change in the current request.
@@ -552,21 +558,35 @@ impl PlacedRecord {
 /// the bytes that function returns.
 pub fn place_product_record(encoded: &[u8], positions: &WirePositions) -> Result<PlacedRecord, String> {
     Ok(PlacedRecord {
-        stored: positioned_record(encoded, positions)?,
+        stored: Arc::new(positioned_record(encoded, positions)?),
     })
 }
 
 /// Apply the selected coordinate mapping to one fully admitted typed product.
 fn positioned_record(encoded: &[u8], positions: &WirePositions) -> Result<StoredProduct, String> {
     let value = read_wire(encoded, PRODUCT_ROOT, &STORED_PRODUCT_SCHEMA)?;
+    place_stored_product(&value, positions)
+}
+
+/// Place a typed product through an authenticated module page range without copying the encoded product.
+pub fn place_mapped_product_record(view: &MappedView, positions: &WirePositions) -> Result<PlacedRecord, String> {
+    let product = admit_root_view(view, PRODUCT_ROOT, &STORED_PRODUCT_SCHEMA, "native plan wire")?;
+    let (_, value) = product.row.read_root()?;
+    Ok(PlacedRecord {
+        stored: Arc::new(place_stored_product(&value, positions)?),
+    })
+}
+
+/// Resolve the product's root coordinate before applying the same checked placement to all of its frames.
+fn place_stored_product(value: &Wire, positions: &WirePositions) -> Result<StoredProduct, String> {
     let mapping = match &positions.change {
         PositionChange::Relocate(_, _, file, line) => {
-            let root = product_root_span(&value, &WirePositions::preserve())?;
+            let root = product_root_span(value, &WirePositions::preserve())?;
             WirePositions::new(PositionChange::Relocate(root.file, root.line, file.clone(), *line))
         }
         PositionChange::PlaceAt(nodes, _, _, file, line) => {
             let placing = WirePositions::new(PositionChange::Place(nodes.clone()));
-            let root = product_root_span(&value, &placing)?;
+            let root = product_root_span(value, &placing)?;
             WirePositions::new(PositionChange::PlaceAt(
                 nodes.clone(),
                 root.file,
@@ -577,7 +597,7 @@ fn positioned_record(encoded: &[u8], positions: &WirePositions) -> Result<Stored
         }
         _ => positions.clone(),
     };
-    let stored = read_stored_product(&value, &mapping)?;
+    let stored = read_stored_product(value, &mapping)?;
     if stored.schema != SCHEMA {
         return Err("unknown native product schema".to_owned());
     }

@@ -13,17 +13,19 @@ use incan_mir_plan_native::{
     NominalKind, NominalReference, PlacedRecord, PlanFunctionRecord, PositionChange, ProductNominal,
     RestoreApplicability, RestoredSlot, SourceSpan, UnitNominals, WirePositions, decode_lowering_event,
     decode_plan_function_record, decode_product_parts, encode_evaluated_lowering_refusal, encode_lowering_event,
-    encode_lowering_refusal, encode_plan_function_record, encode_product, matches_product, place_product_record,
-    plan_function_digest, positioned_product_requirements, product_nominals, resolve_nominals, unresolved_nominal,
+    encode_lowering_refusal, encode_plan_function_record, encode_product, matches_product, open_lowering_event,
+    open_plan_function_record, place_mapped_product_record, place_product_record, plan_function_digest,
+    positioned_product_requirements, product_nominals, resolve_nominals, unresolved_nominal,
 };
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::semantic_digest::semantic_digest;
+use internal_models_bindings::MappedView;
 
 use crate::file_access;
 use crate::plan_indices::plan_index;
 use crate::producer_trace::{enter_producer, finish_producer};
 use crate::record_positions::{
-    index_positions, indexed_product, place_positions, placed_record, positioned_product, relocate_product,
+    index_positions, indexed_product, place_positions, positioned_product, relocate_product,
 };
 use crate::resident_products::resident_placed;
 use crate::runtime_calls::sealed_runtime_path;
@@ -564,19 +566,6 @@ impl AdmittedPlanFunction {
             Self::Independent(_) => &[],
         }
     }
-
-    /// Revalidate the checked decisions that affected the last finalized position.
-    pub(crate) fn applies_to(
-        &self,
-        applicability: &RestoreApplicability,
-        linked: &BTreeSet<String>,
-        allows: &dyn Fn(&str) -> bool,
-    ) -> bool {
-        match self {
-            Self::Bound(placed) => applicability.applies_to(placed, linked, allows),
-            Self::Independent(_) => true,
-        }
-    }
 }
 
 /// Read the product of a body from the final event of its module's admitted plan record.
@@ -587,7 +576,7 @@ impl AdmittedPlanFunction {
 /// to the keyed route.
 #[allow(clippy::too_many_arguments)]
 pub fn admitted_payload(
-    event: &[u8],
+    event: &MappedView,
     span: &SourceSpan,
     name: &str,
     overflow: bool,
@@ -596,9 +585,8 @@ pub fn admitted_payload(
     checked_meaning: Option<&str>,
     current: Option<&[(i64, i64)]>,
 ) -> Result<AdmittedPayload, &'static str> {
-    let mut decoded = decode_lowering_event(event).map_err(|_| "its page event does not decode")?;
-    let record = decode_plan_function_record(&std::mem::take(&mut decoded.product))
-        .map_err(|_| "its page product does not decode")?;
+    let (mut decoded, product) = open_lowering_event(event).map_err(|_| "its page event does not decode")?;
+    let (record, function) = open_plan_function_record(&product).map_err(|_| "its page product does not decode")?;
     let meaning = checked_meaning
         .or_else(|| record.inputs.get(1).map(String::as_str))
         .ok_or("its page product has no checked meaning")?;
@@ -611,7 +599,8 @@ pub fn admitted_payload(
     if positions.len() != decoded.positions.len() {
         return Err("its node positions differ in number from the page event's");
     }
-    let placed = placed_record(&record.function, &positions, &span.file.to_string(), span.line)
+    let change = PositionChange::PlaceAt(positions.to_vec(), String::new(), 0, span.file.to_string(), span.line);
+    let placed = place_mapped_product_record(&function, &WirePositions::new(change))
         .map_err(|_| "its page product does not place at the body's nodes")?;
     let recorded = event_nodes(&positions) == decoded.positions;
     decoded.positions = Vec::new();

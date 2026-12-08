@@ -42,8 +42,9 @@ pub use records::codec::{decode_record_plan, encode_entry_binding, encode_record
 pub use records::function::{
     NamedProduct, PlacedProduct, PlacedRecord, ProductParts, RestoreApplicability, RestoredSlot, decode_frames,
     decode_product, decode_product_parts, decode_runtime, decode_scalar, encode_product, encode_runtime, encode_scalar,
-    matches_product, native_crate, place_product_record, positioned_product_requirements, product_frame_names,
-    product_identities, product_nominals, restore_named_product, transform_product_positions, valid_ordinal_product,
+    matches_product, native_crate, place_mapped_product_record, place_product_record, positioned_product_requirements,
+    product_frame_names, product_identities, product_nominals, restore_named_product, transform_product_positions,
+    valid_ordinal_product,
 };
 pub use records::layout::{
     decode_enums, decode_instance_request, decode_models, decode_zip_carriers, encode_checked_layout, encode_enums,
@@ -56,11 +57,12 @@ pub use records::lowering_events::{
     decode_lowering_refusal, decode_module_note, decode_native_interface, decode_request_module_note,
     encode_admitted_definitions, encode_evaluated_lowering_refusal, encode_lowering_event, encode_lowering_refusal,
     encode_module_note, encode_native_interface, lowering_refusal_evidence, native_interface_filename,
-    place_admitted_event, placed_admission, read_module_admission, write_module_placement,
+    open_lowering_event, place_admitted_event, placed_admission, read_module_admission, write_module_placement,
 };
 pub use records::plan_function::{
     CHECKED_MEMBER_INSTANCE, LoweringDemands, PlanFunctionRecord, decode_plan_function_record, encode_entry_record,
-    encode_lowering_demand, encode_plan_function_record, plan_function_digest, verify_entry_record,
+    encode_lowering_demand, encode_plan_function_record, open_plan_function_record, plan_function_digest,
+    verify_entry_record,
 };
 pub use records::plan_module::{
     ADMITTED_MODULE_NOTE, CompactAdmissionPin, MAX_PLAN_MODULE_SELECTION_BYTES, PARTIAL_MODULE_NOTE,

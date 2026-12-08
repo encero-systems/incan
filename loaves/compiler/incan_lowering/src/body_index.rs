@@ -1,10 +1,11 @@
 //! Program-local positions of bodies selected by complete checker identity.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use incan_semantics_core::CanonicalSymbolId;
 use incan_semantics_core::body_ir::BodyIrModule;
+use incan_semantics_core::stable_identity::StableDeclarationId;
 
 /// Shared immutable candidate positions across ordinary, instantiated, and lifted frames; duplicates keep source
 /// order.
@@ -12,6 +13,7 @@ use incan_semantics_core::body_ir::BodyIrModule;
 pub struct BodyIndex {
     pub entries: Arc<BTreeMap<CanonicalSymbolId, Vec<usize>>>,
     pub count: usize,
+    templates: Arc<OnceLock<BTreeMap<String, Vec<usize>>>>,
 }
 
 impl BodyIndex {
@@ -32,6 +34,22 @@ impl BodyIndex {
             _ => None,
         }
     }
+
+    /// Limit a retained generic request to the current declaration's overload group.
+    ///
+    /// The stable names omit source positions. Signature comparison still uses the checked candidate bodies.
+    pub(crate) fn templates(&self, name: &str) -> &[usize] {
+        let names = self.templates.get_or_init(|| {
+            let mut names = BTreeMap::<String, Vec<usize>>::new();
+            for (identity, positions) in self.entries.iter() {
+                if let Some(stable) = StableDeclarationId::from_canonical(identity, None, None) {
+                    names.entry(stable.render_compact()).or_default().extend(positions);
+                }
+            }
+            names
+        });
+        names.get(name).map_or(&[], Vec::as_slice)
+    }
 }
 
 /// Read bodies by reference once after specialization, keeping canonical keys without copying statements.
@@ -45,6 +63,7 @@ pub fn body_index(module: &BodyIrModule) -> BodyIndex {
     BodyIndex {
         entries: Arc::new(entries),
         count: module.bodies.len(),
+        templates: Arc::default(),
     }
 }
 
@@ -52,6 +71,9 @@ pub fn body_index(module: &BodyIrModule) -> BodyIndex {
 pub fn extend_body_index(index: &mut BodyIndex, module: &BodyIrModule) -> Result<(), String> {
     if index.count > module.bodies.len() {
         return Err("invalid Body IR body index generation".into());
+    }
+    if index.count < module.bodies.len() {
+        index.templates = Arc::default();
     }
     for position in index.count..module.bodies.len() {
         if let Some(identity) = &module.bodies[position].canonical {
