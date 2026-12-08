@@ -1,0 +1,34 @@
+# behavior: Match results settle empty and nested list carriers (#4283), and an append settles an initializer (#2428)
+# expect-stdout:
+#   0
+
+def count(option: Option[int]) -> int:
+    values = match option:
+        Some(value) => [value]
+        None => []
+    return len(values)
+
+
+def count_nested(option: Option[int]) -> int:
+    rows = match option:
+        None => [[]]
+        Some(value) => [[value]]
+    return len(rows[0])
+
+
+def count_if(empty: bool) -> int:
+    mut values = []
+    choice = if empty:
+        pass
+    else:
+        values.append(1)
+    return len(values)
+
+
+def main() -> None:
+    assert count(Some(7)) == 1
+    assert count_nested(None) == 0
+    assert count_nested(Some(7)) == 1
+    assert count_if(True) == 0
+    assert count_if(False) == 1
+    println(count(None))

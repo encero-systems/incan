@@ -3,7 +3,7 @@
 //! Bindings and peer collection members may settle a constructor after its first check. Body IR reads each
 //! expression's own type, so that proof must reach the constructor and its literal descendants before lowering.
 
-use crate::ast::{CallArg, DictEntry, Expr, ListEntry, Literal, Spanned};
+use crate::ast::{CallArg, DictEntry, Expr, ListEntry, Literal, Span, Spanned};
 use crate::symbols::ResolvedType;
 use crate::typechecker::helpers::collection_type_id;
 use incan_lang::lang::surface::constructors::{self, ConstructorId};
@@ -12,8 +12,8 @@ use incan_lang::lang::types::collections::CollectionTypeId;
 use super::{TypeChecker, fill_open_result_parts};
 
 impl TypeChecker {
-    /// Retain only compatible open Option/Result parts of checked source literals, using the type already settled
-    /// by their binding or peers. Concrete leaves, arbitrary calls, identifiers and spreads remain untouched.
+    /// Retain compatible open Option/Result parts and empty list elements of checked source literals from the type
+    /// settled by their binding or peers. Concrete leaves, arbitrary calls, identifiers and spreads remain untouched.
     pub(in crate::typechecker) fn retain_literal_carrier_types(
         &mut self,
         value: &Spanned<Expr>,
@@ -39,7 +39,12 @@ impl TypeChecker {
         if !self.types_compatible(&checked, settled) {
             return;
         }
+        Self::refine_empty_list_member(&mut checked, settled, &value.node);
+        let list_refined = self.type_info.expr_type(value.span) != Some(&checked);
         fill_open_result_parts(&mut checked, settled, false);
+        if list_refined {
+            self.retain_body_ir_list_carrier(value.span, checked.clone());
+        }
         if self.type_info.expr_type(value.span) != Some(&checked) {
             self.record_expr_type(value.span, checked.clone());
         }
@@ -92,6 +97,12 @@ impl TypeChecker {
             }
             _ => {}
         }
+    }
+
+    /// Publish the checked executable list type where Body IR constructs the literal. Branch results and the audited
+    /// append contract use the same expression fact, so an empty literal needs no element inference in lowering.
+    pub(super) fn retain_body_ir_list_carrier(&mut self, span: Span, ty: ResolvedType) {
+        self.type_info.expressions.body_ir_expr_types.insert(span, ty);
     }
 
     /// Recognize only an unshadowed intrinsic constructor with one ordinary payload argument. A same-spelled user
