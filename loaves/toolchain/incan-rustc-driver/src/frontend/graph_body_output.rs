@@ -89,7 +89,7 @@ struct PendingNamespaceValue {
     call_contracts: Option<Vec<internal_models::SettledCallContract>>,
     body_ir: Vec<u8>,
     executable_scopes: Vec<ExecutableScopeWitness>,
-    preparation: Option<internal_models_native::namespace_layout_records::NamespacePreparationRecord>,
+    preparation: Option<internal_models_native::namespace_layout_records::NamespacePlanningProjection>,
     dependencies: Vec<String>,
     lowering_inputs: Vec<Vec<String>>,
 }

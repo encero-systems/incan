@@ -567,7 +567,9 @@ impl CompilationSession {
                 retained[index]
                     .get_or_init(|| match &header.planning {
                         Some(planning) => planning
-                            .read_declarations()
+                            .read_declarations(
+                                incan_frontend::checker_records::NamespaceDeclarationUse::ReceiverInheritance,
+                            )
                             .map_err(|why| namespace_body_refusal(format!("graph namespace {}: {why}", header.source))),
                         None => admitted_namespace_body(&self.graph_body_records, &header.source)
                             .map(|record| record.body_ir),

@@ -14,7 +14,7 @@ use incan_semantics_core::body_ir::{
 };
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan};
 use internal_models_native::namespace_layout_records::{
-    NamespaceCallSite, NamespacePreparationRecord, NamespaceReceiverCall,
+    NamespaceCallSite, NamespacePlanningProjection, NamespacePreparationRecord, NamespaceReceiverCall,
 };
 
 /// Preparation records by exact captured source path, independent of the order of the dependency closure.
@@ -28,7 +28,7 @@ pub(super) struct SelectedExecutable {
 }
 
 impl NamespaceExecutableSource for SelectedExecutable {
-    /// Rejoin only statements and panic positions to the exact selected frame, preserving its prepared binding types.
+    /// Rejoin the executable statements, panic sites and lexical scope tree to the prepared frame.
     fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Body, String> {
         let module = self
             .namespace
@@ -53,6 +53,7 @@ impl NamespaceExecutableSource for SelectedExecutable {
         let mut body = frame.clone();
         body.block.clone_from(&source.block);
         body.panic_facts.clone_from(&source.panic_facts);
+        body.scopes.clone_from(&source.scopes);
         apply_body_call_rebindings(&mut body, &self.rebindings, true);
         Ok(body)
     }
@@ -62,16 +63,18 @@ pub(super) fn project(
     source: &str,
     module: &mut BodyIrModule,
     scopes: &ExecutableScopeRecords,
-) -> Result<NamespacePreparationRecord, String> {
+) -> Result<NamespacePlanningProjection, String> {
     let mut constructed_rust = BTreeSet::new();
     constructed_rust_items(module, &mut constructed_rust);
     let declarations = encode_graph_namespace_declarations(source, module, &scopes.digests, &scopes.slots)
         .map_err(|error| format!("checked namespace declarations for {source}: {error}"))?;
-    Ok(NamespacePreparationRecord {
+    Ok(NamespacePlanningProjection {
         declarations,
-        calls: call_sites(module),
-        constructed_rust,
-        receiver_calls: receiver_calls(module),
+        preparation: NamespacePreparationRecord {
+            calls: call_sites(module),
+            constructed_rust,
+            receiver_calls: receiver_calls(module),
+        },
     })
 }
 
