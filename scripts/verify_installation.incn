@@ -28,6 +28,7 @@ from oven_tests import (
     run_all_failures,
     shared_memory,
 )
+from release_memory import guarded_release_memory
 from release_support import (
     FAMILIES,
     BaselineReport,
@@ -126,7 +127,7 @@ pub def verify(output: Path, jobs: int, timeout_seconds: int) -> Result[Path, st
     Verify an installed toolchain in three steps.
 
     1. Select only shipped standard packages and check the pristine installation and shared Rust library.
-    2. Concurrently audit relocation and run Oven, every Rust facet, direct-driver integration, the census (which builds
+    2. Audit relocation and run Oven, every Rust facet, direct-driver integration, the census (which builds
        its own runner and checks the installed language server live), and memory.
     3. Preserve every committed PASS key, require the language-server case, and keep all per-phase evidence.
     """
@@ -165,18 +166,21 @@ def verification_release_trace() -> Result[Option[ReleaseTrace], str]:
 
 def run_concurrent_gates(installation: Installation) -> Result[tuple[BaselineReport, int], str]:
     """Run independent installed gates through this built verifier and recover their typed results."""
-    plans = verification_phase_plans(installation.jobs)
+    physical = host_memory()
+    jobs, width = match guarded_release_memory(physical) > 0:
+        true => (1, 1)
+        false => (installation.jobs, verification_gate_width(installation.jobs))
+    plans = verification_phase_plans(jobs)
     executable = current_exe().map_err((error) => error.to_string())?
     verifier = pin_phase_verifier(Path(executable.to_string_lossy().into_owned()), installation.run)?
-    invocations = verification_invocations(installation, plans)?
-    memory = shared_memory(host_memory())
-    # The gates are independent: all of them start at once, bounded by their memory reservations, and each honors the
-    # requested jobs for its own children. A failing gate stops none of the others, so one run reports every failing
-    # gate.
+    invocations = verification_invocations(installation, plans, jobs)?
+    memory = shared_memory(physical)
+    # A small Linux runner gives each gate the machine and waits for headroom before starting the next one.
+    # A failing gate stops none of the others, so one run reports every failing gate.
     failed = run_all_failures(
         verifier.0,
         invocations,
-        verification_gate_width(installation.jobs),
+        width,
         memory,
         len(invocations),
     )?
@@ -197,7 +201,7 @@ def run_concurrent_gates(installation: Installation) -> Result[tuple[BaselineRep
 
 
 pub def verification_invocations(
-    installation: Installation, plans: list[VerificationPhasePlan],
+    installation: Installation, plans: list[VerificationPhasePlan], jobs: int,
 ) -> Result[list[Invocation], str]:
     """Prepare the gates with their own logs and traces, leaving shared residents to verifier teardown."""
     residents = shared_places(installation.home.0, release_builder_bakery())
@@ -213,7 +217,7 @@ pub def verification_invocations(
                 arguments=verification_phase_arguments(
                     name,
                     installation.run,
-                    installation.jobs,
+                    jobs,
                     installation.timeout_seconds,
                 ),
                 directory=installation.root.0,
@@ -297,16 +301,19 @@ pub def census_jobs(jobs: int) -> int:
     return 2 * verification_workers(jobs) + 1
 
 
-pub def oven_jobs(jobs: int) -> int:
+pub def oven_jobs(jobs: int, guarded: bool = false) -> int:
     """
-    The Oven step's invocations: twice the release's jobs. It outlasts every other gate, the census included, and
-    runs on alone after them, so it takes the processors they leave; its own pool still reserves each invocation's
-    memory.
+    A small Linux release admits a single Oven invocation so each one finishes before the next headroom check.
+    Otherwise the Oven step uses twice the release's jobs and its pool reserves each invocation's memory.
     """
+    if guarded:
+        return 1
     return 2 * verification_workers(jobs)
 
 
-pub def oven_test_arguments(oven: Path, checkout: Path, run: Path, jobs: int, timeout_seconds: int) -> list[str]:
+pub def oven_test_arguments(
+    oven: Path, checkout: Path, run: Path, jobs: int, timeout_seconds: int, guarded: bool = false,
+) -> list[str]:
     """Run the stable inventory at `oven_jobs` with the release's timeout applied independently to each invocation."""
     return [
         "run",
@@ -315,7 +322,7 @@ pub def oven_test_arguments(oven: Path, checkout: Path, run: Path, jobs: int, ti
         oven.0,
         run.0,
         "--jobs",
-        str(oven_jobs(jobs)),
+        str(oven_jobs(jobs, guarded)),
         "--timeout",
         str(timeout_seconds),
         # A release names every failing test in one run, so no later failure hides behind the first.
@@ -607,12 +614,14 @@ def build_runner(installation: Installation) -> Result[Path, str]:
 
 def run_oven_tests(installation: Installation, span: Option[ReleaseSpan]) -> Result[None, str]:
     """Run the stable Oven and Loaf Incan-test inventory through the installed toolchain."""
+    guarded = guarded_release_memory(host_memory()) > 0
     mut step = command_step(
         installation,
         "oven-tests",
         installation.oven.0,
         oven_test_arguments(
             installation.oven, installation.root, installation.run, installation.jobs, installation.timeout_seconds,
+            guarded,
         ),
         installation.root,
         installation.run.joinpath("oven-tests-command.log"),
