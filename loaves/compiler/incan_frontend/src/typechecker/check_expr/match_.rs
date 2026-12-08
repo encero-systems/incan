@@ -73,7 +73,7 @@ pub(super) fn borrowed_pattern_subject(mut subject: &ResolvedType) -> (&Resolved
 /// A literal spells one of a few scalar types, so a position of one of these families can say for certain whether a
 /// literal can ever match there. Following the literal rules of the numeric reference, an integer literal is an `int`
 /// and matches only an integer position, whose width then bounds its value; a float literal matches only a float
-/// position; `None` matches only an `Option` position.
+/// position; `None` matches an absent `Option` or the sole value of the `None` type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LiteralPatternFamily {
     Integer,
@@ -81,6 +81,7 @@ enum LiteralPatternFamily {
     Str,
     Bool,
     Option,
+    Unit,
 }
 
 impl LiteralPatternFamily {
@@ -93,6 +94,7 @@ impl LiteralPatternFamily {
             ResolvedType::Numeric(id) if numerics::is_binary_float(*id) => Some(Self::Float),
             ResolvedType::Numeric(_) | ResolvedType::Bool => Some(Self::Bool),
             ResolvedType::Str | ResolvedType::FrozenStr => Some(Self::Str),
+            ResolvedType::Unit => Some(Self::Unit),
             _ if ty.is_option() => Some(Self::Option),
             _ => None,
         }
@@ -122,7 +124,7 @@ impl LiteralPatternFamily {
             Literal::Float(_) => self == Self::Float,
             Literal::String(_) => self == Self::Str,
             Literal::Bool(_) => self == Self::Bool,
-            Literal::None => self == Self::Option,
+            Literal::None => matches!(self, Self::Option | Self::Unit),
             Literal::Decimal(_) | Literal::Bytes(_) => false,
         }
     }
