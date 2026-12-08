@@ -1,0 +1,15 @@
+# behavior: An alternate entry can call a source-root module with the same filename, directly or through a bridge (#3868).
+# cli-commands:
+#   run examples/tools/report_again.incn
+#   run examples/tools/report_again.incn
+#   run examples/qualified/report_again.incn
+#   run examples/bridge/report_again.incn
+#   run examples/tools/other_name.incn
+# expect-stdout:
+#   alternate entry
+#   source root
+# expect-stderr:
+
+def main() -> None:
+    """Provide the project's default entry."""
+    pass

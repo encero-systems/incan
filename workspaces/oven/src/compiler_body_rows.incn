@@ -16,10 +16,43 @@ from pub::internal_models import (
     CompiledNamespaceValue,
     decode_compiled_body_row,
 )
-from files import read_bytes
+from files import read_bytes, read_json
+from error_text import json_result
 from pub::incan_platform.error_text import io_result
 
 const MAX_COMPILED_BODY_ROW_BYTES: int = 67108864
+pub const PROJECT_SOURCE_MODULES_MARKER: str = ".project-source-modules-v1"
+pub const PROJECT_SOURCE_MODULES_FILE: str = "project-source-modules-v1.json"
+
+
+pub model CompiledBodyRows:
+    """Checked owner rows and the exact project sources named in their dependency reads."""
+
+    pub outputs: CompiledBodyOutputs
+    pub project_sources: Dict[str, str]
+
+
+def compiled_project_source_modules(page: Path) -> Result[Dict[str, str], str]:
+    """Read the compiler's logical-to-physical source bindings for one checked executable."""
+    size = io_result(io_result(page.stat())?.size())?
+    if not page.is_file() or size <= 0 or size > MAX_COMPILED_BODY_ROW_BYTES:
+        return Err("compiled project module inventory exceeds its bound")
+    modules = json_result(read_json(page)?.expect_object())?
+    mut sources: Dict[str, str] = {}
+    for module in modules.keys():
+        source = json_result(modules[module].expect_str())?
+        if module == "" or not project_relative_source(source):
+            return Err("compiled project module inventory contains an invalid source path")
+        sources[module] = source
+    return Ok(sources)
+
+
+def project_relative_source(source: str) -> bool:
+    """Only nonempty, normal path segments may address the project's captured sources."""
+    for segment in source.split("/"):
+        if segment in ["", ".", ".."]:
+            return false
+    return true
 
 
 pub def compiled_namespace_order(path: Path, origin: str, namespaces: Borrowed[list[CompiledNamespaceValue]]) -> Result[Dict[str, NamespaceOrder], str]:
@@ -68,7 +101,12 @@ pub def compiled_method_reads(path: Path) -> Result[MethodReads, str]:
 
 
 pub def read_compiled_body_outputs(path: Path) -> Result[CompiledBodyOutputs, str]:
-    """Read every bounded Crumb row the compilation wrote, one sidecar file at a time, keeping only decoded values."""
+    """Read the compiled owners of a publication whose caller does not need its source bindings."""
+    return Ok(read_compiled_body_rows(path)?.outputs)
+
+
+pub def read_compiled_body_rows(path: Path) -> Result[CompiledBodyRows, str]:
+    """Read every bounded compiler row and its selected project source bindings, one sidecar file at a time."""
     if not path.is_dir():
         return Err("compiled body output is not a row directory")
     layout_directory = path.joinpath(namespace_layout_output_directory()).0
@@ -81,9 +119,12 @@ pub def read_compiled_body_outputs(path: Path) -> Result[CompiledBodyOutputs, st
     )
     member_file = path.joinpath(LOOKUP_FILE).0
     has_members = path.0.endswith(method_lookup_suffix()) and member_file in entries
+    project_modules_file = path.joinpath(PROJECT_SOURCE_MODULES_FILE).0
+    has_project_modules = PROJECT_SOURCE_MODULES_MARKER in path.name()
     mut values: list[CompiledBodyValue] = []
     mut fallbacks: list[CompiledBodyFallback] = []
     mut namespaces: list[CompiledNamespaceValue] = []
+    mut project_sources: Dict[str, str] = {}
     mut previous_namespace = ""
     mut previous_value = ""
     mut previous_fallback = ""
@@ -91,6 +132,9 @@ pub def read_compiled_body_outputs(path: Path) -> Result[CompiledBodyOutputs, st
         if (has_order and entry == order_file) or (has_members and entry == member_file):
             continue
         row = Path(entry)
+        if has_project_modules and entry == project_modules_file:
+            project_sources = compiled_project_source_modules(row)?
+            continue
         if not row.is_file() or not row.name().endswith(".crumb"):
             return Err("compiled body output contains a non-row entry")
         size = io_result(io_result(row.stat())?.size())?
@@ -131,4 +175,7 @@ pub def read_compiled_body_outputs(path: Path) -> Result[CompiledBodyOutputs, st
                             return Err("compiled body fallback duplicates an eligible owner")
                 previous_fallback = order
                 fallbacks.append(fallback)
-    return Ok(CompiledBodyOutputs(namespaces=namespaces, values=values, fallbacks=fallbacks))
+    return Ok(CompiledBodyRows(
+        outputs=CompiledBodyOutputs(namespaces=namespaces, values=values, fallbacks=fallbacks),
+        project_sources=project_sources,
+    ))

@@ -1,0 +1,3 @@
+pub def from_source_root() -> str:
+    """Identify the module of the same name in the source root."""
+    return "source root"

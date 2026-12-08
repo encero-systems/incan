@@ -1,0 +1,7 @@
+import crate.report_again
+from report_again import from_source_root as local_choice
+
+def main() -> None:
+    """Call the adjacent and the source-root declarations in that order."""
+    println(local_choice())
+    println(report_again.from_source_root())
