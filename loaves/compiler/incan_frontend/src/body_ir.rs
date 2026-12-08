@@ -500,6 +500,8 @@ struct BodyBuilder<'type_info, 'source> {
     field_transfer_candidates: HashSet<(bir::LocalId, CanonicalSymbolId)>,
     /// Unguarded carrier bindings whose payload may transfer once the carrier is dead along the selected arm.
     pattern_transfer_candidates: HashSet<bir::LocalId>,
+    /// Checked derived Clone calls whose source tree contains only effect-free storage.
+    unobservable_clone_calls: HashSet<HirSourceSpan>,
     /// `mut` parameters of non-`Copy` type: the callee borrows the caller's value (#2022), so it never drops one.
     pub(super) borrowed_parameters: HashSet<bir::LocalId>,
     /// Rest packs and native collection value parameters own their storage, despite their builtin collection layout.
@@ -651,6 +653,7 @@ mod union_layouts;
 pub use union_layouts::reaches_union;
 
 mod bodies;
+mod derived_clone_copies;
 mod enum_types;
 mod opaque_returns;
 mod parameter_types;
