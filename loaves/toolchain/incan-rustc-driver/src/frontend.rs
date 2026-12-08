@@ -35,7 +35,7 @@ use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOr
 
 mod callable_crumb;
 mod callable_products;
-mod checked_program;
+pub(crate) mod checked_program;
 mod declaration_validation;
 pub(crate) mod decoded_pages;
 mod graph_body_output;
@@ -233,17 +233,10 @@ pub(crate) struct Dependencies {
 }
 
 impl Dependencies {
-    /// Read shipped ABI caches first, retaining bounded fallback results under the installed native generation.
-    pub(crate) fn rust_facts(&self, unit: &UnitDescription, sysroot: &Path) -> RustFactsSetup {
+    /// Select the frozen Rust record sets from this unit's authenticated native dependencies.
+    pub(crate) fn rust_facts(&self) -> RustFactsSetup {
         RustFactsSetup {
             caches: self.rust_abi.clone(),
-            source: Some(std::sync::Arc::new(crate::rust_facts::RustcFacts {
-                unit: unit.clone(),
-                sysroot: sysroot.to_path_buf(),
-                target: self.compilation_target(),
-                externs: self.externs.clone(),
-                search: self.directories.clone(),
-            })),
         }
     }
 
@@ -571,7 +564,7 @@ pub(crate) fn check_ranked_reader(arguments: &[String]) -> Result<(), Box<dyn st
     }
     let unit = UnitDescription::read(Path::new(unit)).map_err(|error| error.message)?;
     let deps = dependencies(&unit, options)?;
-    let rust = deps.rust_facts(&unit, Path::new(sysroot));
+    let rust = deps.rust_facts();
     let records = deps.graph_body_records();
     let output = PathBuf::from(output);
     let missing = summaries

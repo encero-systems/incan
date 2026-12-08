@@ -44,10 +44,7 @@ fn report(
     document: bool,
     retained: Option<&mut RetainedModuleChecks>,
 ) -> Result<Value, String> {
-    let rust = RustFactsSetup {
-        caches: Vec::new(),
-        source: None,
-    };
+    let rust = RustFactsSetup::default();
     let (output, _) = check_unit_with_retained_modules(unit, &rust, GraphBodyRecords::default(), retained, document)
         .map_err(|error| error.message)?;
     let json = output.json.ok_or("the check produced no report")?;

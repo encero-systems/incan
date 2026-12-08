@@ -20,10 +20,10 @@ pub fn incan(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if arguments.len() < 3 || arguments.len() > 4 {
         return Err("usage: --codegraph UNIT SYSROOT OUTPUT [INTERFACE]".into());
     }
-    let [unit_path, sysroot, output] = &arguments[..3] else {
+    let [unit_path, _sysroot, output] = &arguments[..3] else {
         return Err("missing codegraph arguments".into());
     };
-    if let Err(error) = export(unit_path, sysroot, output, arguments.get(3)) {
+    if let Err(error) = export(unit_path, output, arguments.get(3)) {
         let reason = error.to_string().replace('\n', " ");
         std::fs::write(format!("{output}.unchecked"), format!("1 compiler refusal\n- {reason}"))?;
     }
@@ -31,14 +31,9 @@ pub fn incan(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Export one unit's records, then write its interface, note and graph, the graph last so an existing graph is whole.
-fn export(
-    unit_path: &str,
-    sysroot: &str,
-    output: &str,
-    interface_path: Option<&String>,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn export(unit_path: &str, output: &str, interface_path: Option<&String>) -> Result<(), Box<dyn std::error::Error>> {
     let unit = UnitDescription::read(Path::new(unit_path)).map_err(|error| error.message)?;
-    let rust = crate::frontend::dependencies(&unit, &[])?.rust_facts(&unit, Path::new(sysroot));
+    let rust = crate::frontend::dependencies(&unit, &[])?.rust_facts();
     let (records, interface) =
         collect_codegraph_with_interface(&unit.source, std::slice::from_ref(&unit), true, Some(&rust))?;
     let note = unchecked_note(&records, &unit.project_root);

@@ -343,7 +343,7 @@ fn collect_attempt_modules(
     // footprint, whose directory census would otherwise be repeated before and after every source edit. Checked
     // metadata reads the source graph alone, so it opens no Rust facts.
     let mut session = if checked_metadata {
-        CompilationSession::for_checked_metadata(unit, rust.caches.clone())
+        CompilationSession::for_checked_metadata(unit, rust)
     } else {
         let session = if resident {
             CompilationSession::new(unit)

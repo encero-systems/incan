@@ -44,7 +44,6 @@ pub(crate) fn prepare(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
         .and_then(|session| {
             session.with_rust_facts(&RustFactsSetup {
                 caches: dependencies.rust_abi.clone(),
-                source: None,
             })
         })
         .map_err(|error| error.message)?;
@@ -57,7 +56,6 @@ pub(crate) fn prepare(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
         NativeFacts::new()
     } else {
         let reader = RustcFacts {
-            unit,
             sysroot: PathBuf::from(sysroot),
             target: dependencies.compilation_target(),
             externs: dependencies.externs,
@@ -75,7 +73,7 @@ pub(crate) fn prepare(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
-/// Read the same authored import demand for a library's complete source set or a program's reached modules.
+/// Read the import demand of the exact source collection the checker uses, including test overlays.
 fn rust_paths(unit: &UnitDescription, session: &CompilationSession) -> Result<BTreeSet<String>, String> {
     let modules = if unit.kind == UnitKind::Library {
         collect_library_modules_detailed_with_vocabulary_source(unit.source.clone(), &session, None)
@@ -83,7 +81,22 @@ fn rust_paths(unit: &UnitDescription, session: &CompilationSession) -> Result<BT
         collect_modules_detailed_with_session(unit.source.clone(), &session)
     }
     .map_err(|error| error.render_human())?;
-    Ok(incan_driver::session::imported_rust_paths(&modules))
+    let mut paths = incan_driver::session::imported_rust_paths(&modules);
+    if unit.kind == UnitKind::Test {
+        let entry = unit.source.canonicalize().map_err(|error| error.to_string())?;
+        let collected = crate::test_unit::collect(unit, session)?;
+        if collected.sources.iter().any(|(path, _)| path == &entry) {
+            let generated = crate::frontend::checked_program::collect_test_entries(
+                &entry,
+                collected.sources,
+                collected.frame.as_deref(),
+                session,
+            )
+            .map_err(|error| error.render_human())?;
+            paths.extend(incan_driver::session::imported_rust_paths(&generated));
+        }
+    }
+    Ok(paths)
 }
 
 /// Print the exact import demand used to select a library extraction without inspecting native metadata.

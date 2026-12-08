@@ -111,7 +111,7 @@ fn check_unit(
     if dependencies.compile_body_count_report.is_some() && kind != UnitKind::Library {
         return Err("the compilation count companion requires a library unit".into());
     }
-    let rust = dependencies.rust_facts(&unit, Path::new(&arguments[3]));
+    let rust = dependencies.rust_facts();
     let native_products = dependencies
         .plan_products()
         .map(|path| path.to_string_lossy().into_owned())

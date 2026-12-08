@@ -29,6 +29,7 @@ from error_text import intake_result
 from pub::incan_platform.error_text import io_result
 
 pub const UNIT_DESCRIPTION_SCHEMA: str = "incan.unit/1"
+pub const GRAPH_RUST_RECORDS: str = "graph_rust_records"
 
 
 pub model UnitLoaf:
@@ -208,7 +209,7 @@ pub model UnitDescription:
         if len(self.unadmitted_rust) > 0:
             fields["rust_admission_refusals"] = JsonValue.array([item.to_json() for item in self.unadmitted_rust])
         if self.graph_rust_cache != "":
-            fields["graph_rust_records"] = JsonValue.string(self.graph_rust_cache)
+            fields[GRAPH_RUST_RECORDS] = JsonValue.string(self.graph_rust_cache)
         if len(self.test_batch) > 0:
             fields["test_batch"] = texts(self.test_batch)
         if let Some(library) = self.project_library:

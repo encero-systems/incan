@@ -69,10 +69,10 @@ impl LoafIndex {
         Some(result)
     }
 
-    /// Native storage records admitted by this unit's bounded extractions, including the private types those
-    /// extractions followed. Publication copies them beside the public types they support.
+    /// Native storage records admitted by this unit's bounded set, including the private types extraction followed.
+    /// Publication copies them beside the public types they support.
     pub fn extracted_thread_safety_paths(&self) -> impl Iterator<Item = &str> {
-        self.rust_fact_caches
+        self.rust_fact_cache
             .iter()
             .flat_map(|cache| cache.thread_safety_paths())
     }

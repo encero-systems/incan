@@ -10,7 +10,7 @@ from std.fs import Path
 from std.json import JsonValue
 from bakery import find, library_directory
 from bakery_views import read_view
-from compiler_rust_records import GRAPH_RUST_RECORDS, supports_rust_records
+from compiler_rust_records import supports_rust_records
 from files import json_text, read, write
 from intake import library_source
 from loaf_local_graph import LocalFacet, root_purpose
@@ -26,7 +26,7 @@ from rust_library_identity import rust_library_producer_key
 from unadmitted_rust import RustInputKind, UnadmittedReason, UnadmittedRust, input_kind
 from json_fields import required_items, required_text, string_value
 from toolchain import NativeCrate, Toolchain
-from unit import UnitDescription
+from unit import GRAPH_RUST_RECORDS, UnitDescription
 from unit_compiler import crate_name, write_unit
 from unit_transport import read_unit_document
 from rust_build import selected_toolchain
@@ -222,16 +222,16 @@ def changed_inputs(directory: Path, parts: list[str]) -> Result[list[RustInputKi
 pub def write_metadata_unit(
     unit: UnitDescription, toolchain: Toolchain, directory: Path, reads_rust_facts: bool,
 ) -> Result[Path, str]:
-    """Keep the request's unit description and its Rust facts index together, where every source checker reads them."""
+    """Keep the request's unit description and the Rust facts admitted by a compatible build together."""
     name = crate_name(unit)
     mut ready = unit
-    if reads_rust_facts and supports_rust_records(toolchain):
+    graph_reader = supports_rust_records(toolchain)
+    if reads_rust_facts and graph_reader:
         if let Some(cache) = admitted_record_set(unit)?:
             ready.graph_rust_cache = cache
     description = write_unit(ready, name, Some(directory), typed=toolchain.typed_unit_descriptions())?
-    if reads_rust_facts:
-        if ready.graph_rust_cache == "":
-            place_admitted_facts(unit, description.parent().joinpath(f"{name}.rust-facts"))?
+    if reads_rust_facts and not graph_reader:
+        place_admitted_facts(unit, description.parent().joinpath(f"{name}.rust-facts"))?
     return Ok(description)
 
 
@@ -251,7 +251,7 @@ def admitted_record_set(unit: UnitDescription) -> Result[Option[str], str]:
             Err(_) => continue
         if let Ok(cache) = required_text(document, GRAPH_RUST_RECORDS):
             if required_text(document, "search_index").unwrap_or("") == selected.search_index:
-                if selected.extra_bindings(document)? is not None and Path(cache).is_file():
+                if selected.extra_bindings(document)? is not None:
                     return Ok(Some(cache))
     return Ok(None)
 

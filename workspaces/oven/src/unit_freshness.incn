@@ -702,7 +702,7 @@ pub def vocabulary_facts(path: Path) -> Result[str, str]:
     return fingerprint([json_text(facts)?])
 
 
-def loaf_identities(unit: UnitDescription) -> Result[list[str], str]:
+pub def loaf_identities(unit: UnitDescription) -> Result[list[str], str]:
     """
     Canonical Loaf bindings and the identities their consumer is keyed on; absent producer evidence refuses.
 

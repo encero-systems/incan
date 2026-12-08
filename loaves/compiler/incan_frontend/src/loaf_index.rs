@@ -415,7 +415,7 @@ pub struct LoafIndex {
     declared_rust_crates: BTreeSet<String>,
     /// Bounded Rust-fact extractions for paths no complete cache holds, retained in the same lazy encoded form as
     /// shipped ABI caches instead of expanding every trait implementation into the session heap.
-    rust_fact_caches: Vec<Arc<RustAbiCache>>,
+    rust_fact_cache: Option<Arc<RustAbiCache>>,
     /// Direct facts used by focused frontend tests that do not run the ABI encoder.
     #[cfg(test)]
     rust_facts: BTreeMap<String, RustItemMetadata>,
@@ -470,7 +470,7 @@ impl LoafIndex {
             native_links: BTreeSet::new(),
             rust_abi_caches: Vec::new(),
             declared_rust_crates: BTreeSet::new(),
-            rust_fact_caches: Vec::new(),
+            rust_fact_cache: None,
             #[cfg(test)]
             rust_facts: BTreeMap::new(),
             absent_rust_paths: BTreeSet::new(),
@@ -878,7 +878,7 @@ impl LoafIndex {
     pub fn add_rust_fact_cache(&mut self, requested: &BTreeSet<String>, facts: Arc<RustAbiCache>) {
         self.absent_rust_paths
             .extend(requested.iter().filter(|path| !facts.contains(path)).cloned());
-        self.rust_fact_caches.push(facts);
+        self.rust_fact_cache = Some(facts);
         self.forget_resolved_rust_items();
     }
 
@@ -1155,19 +1155,22 @@ impl LoafIndex {
         }
         for cache in &self.rust_abi_caches {
             if let Some(item) = self.cache_fact(read_cache(cache, canonical_path), || {
-                PathBuf::from("the toolchain Rust ABI cache")
+                cache
+                    .source_path()
+                    .map_or_else(|| PathBuf::from("toolchain Rust records"), Path::to_path_buf)
             }) {
                 return Some(item);
             }
         }
-        if !self.unadmitted_rust.contains_key(root) {
-            for cache in &self.rust_fact_caches {
-                if let Some(item) = self.cache_fact(read_cache(cache, canonical_path), || {
-                    PathBuf::from("the bounded Rust facts cache")
-                }) {
-                    return Some(item);
-                }
-            }
+        if !self.unadmitted_rust.contains_key(root)
+            && let Some(cache) = &self.rust_fact_cache
+            && let Some(item) = self.cache_fact(read_cache(cache, canonical_path), || {
+                cache
+                    .source_path()
+                    .map_or_else(|| PathBuf::from("selected Rust records"), Path::to_path_buf)
+            })
+        {
+            return Some(item);
         }
         #[cfg(test)]
         if let Some(item) = self.rust_facts.get(canonical_path) {
