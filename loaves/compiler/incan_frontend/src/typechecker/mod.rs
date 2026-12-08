@@ -1239,7 +1239,7 @@ mod appended_value_tests;
 #[cfg(test)]
 mod diagnostic_test_support;
 #[cfg(test)]
-mod diagnostic_types_tests;
+pub(crate) mod diagnostic_types_tests;
 #[cfg(test)]
 mod nominal_scope_tests;
 #[cfg(test)]

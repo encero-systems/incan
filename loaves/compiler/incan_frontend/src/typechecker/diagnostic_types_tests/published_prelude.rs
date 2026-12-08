@@ -3,7 +3,7 @@
 use super::{TypeChecker, parse};
 
 /// Publish a small standard Loaf with the same declaring-module and prelude-reexport paths as the installed SDK.
-fn published_prelude(
+pub(crate) fn published_prelude(
     source: &str,
     module: &str,
     directory: &std::path::Path,

@@ -1,13 +1,35 @@
 use super::{BodyIrContext, ProviderOperationCatalog, TypeCheckInfo, TypeChecker, bir};
 
+type CheckedSeed = (crate::ast::Program, TypeCheckInfo, bir::BodyIrModule);
+
 /// Prepare identical checked inputs for the old module pass and the independent native operations. This whole
 /// seed construction exists only in the verification harness and is never a record producer implementation.
-pub(super) fn checked_seed(
+pub(super) fn checked_seed(source: &str) -> Result<CheckedSeed, Box<dyn std::error::Error>> {
+    seed_with(source, TypeChecker::new())
+}
+
+/// Prepare the same seed against a standard Loaf that publishes `declarations` in the standard `module`, such as
+/// `derives.copying`, and through the prelude, as the installed SDK does.
+pub(super) fn checked_seed_with_standard(
     source: &str,
-) -> Result<(crate::ast::Program, TypeCheckInfo, bir::BodyIrModule), Box<dyn std::error::Error>> {
+    module: &str,
+    declarations: &str,
+) -> Result<CheckedSeed, Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let loaves = crate::typechecker::diagnostic_types_tests::published_prelude::published_prelude(
+        declarations,
+        module,
+        directory.path(),
+    )?;
+    let mut checker = TypeChecker::new();
+    checker.set_loaves(loaves);
+    seed_with(source, checker)
+}
+
+/// Check `source` with `checker` and build its Body IR seed.
+fn seed_with(source: &str, mut checker: TypeChecker) -> Result<CheckedSeed, Box<dyn std::error::Error>> {
     let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
-    let mut checker = TypeChecker::new();
     checker
         .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;

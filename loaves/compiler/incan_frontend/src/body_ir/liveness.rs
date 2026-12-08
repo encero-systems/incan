@@ -30,6 +30,8 @@ struct Liveness<'a> {
     fields: &'a HashSet<(bir::LocalId, CanonicalSymbolId)>,
     /// Unguarded carrier payloads that may transfer at the carrier's last use on the successful arm.
     patterns: &'a HashSet<bir::LocalId>,
+    /// Explicit derived Clone calls that may become moves when their owners are dead.
+    unobservable_clones: &'a HashSet<super::HirSourceSpan>,
     /// Evaluated indexed aliases retain their physical roots while their reference locals are in use.
     indexed_alias_sources: &'a HashMap<bir::LocalId, bir::Place>,
     /// Checked call inputs that may supply an independent value if a later phase settles an owning slot.
@@ -69,6 +71,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             owners: &owners,
             fields: &self.field_transfer_candidates,
             patterns: &self.pattern_transfer_candidates,
+            unobservable_clones: &self.unobservable_clone_calls,
             indexed_alias_sources: &self.indexed_alias_sources,
             facts: self.type_info,
             loops: Vec::new(),
@@ -117,6 +120,7 @@ impl Liveness<'_> {
             _ => {}
         }
         self.write(&statement.kind, live);
+        self.replace_last_clone(statement, live);
         self.nested(&mut statement.kind, live);
         self.reads(statement, live);
     }
@@ -204,11 +208,40 @@ impl Liveness<'_> {
             owners: self.owners,
             fields: self.fields,
             patterns: self.patterns,
+            unobservable_clones: self.unobservable_clones,
             indexed_alias_sources: self.indexed_alias_sources,
             facts: self.facts,
             loops: Vec::new(),
             exit,
             apply: self.apply,
+        }
+    }
+
+    /// Replace a proven effect-free Clone with a transfer only on paths that have finished using the original.
+    /// The fixed-point rounds see the same owner read before and after the rewrite.
+    fn replace_last_clone(&self, statement: &mut bir::Statement, live: &Live) {
+        if !self.apply || !self.unobservable_clones.contains(&statement.span) {
+            return;
+        }
+        let bir::StatementKind::Call {
+            args,
+            destination: Some(destination),
+            ..
+        } = &statement.kind
+        else {
+            return;
+        };
+        let [bir::ArgumentElement::One(bir::Operand::Place(read))] = args.as_slice() else {
+            return;
+        };
+        let Some(owner) = read.place.local_id() else {
+            return;
+        };
+        if !live.contains(&owner) && self.transfers_owner(owner, &read.place) {
+            statement.kind = bir::StatementKind::Assign {
+                place: destination.clone(),
+                rvalue: bir::Rvalue::Use(bir::Operand::place(read.place.clone(), bir::OwnershipFact::Move, true)),
+            };
         }
     }
 
