@@ -118,13 +118,28 @@ pub(super) fn ordered_key(previous: &mut String, before: &[String], remaining: u
     Ok(())
 }
 
-/// Each closure bound to a local, keyed by its expression: the local, its captures, retained loans and capture reads.
-fn closures(positions: &Positions, graph: &Graph, fields: &mut Vec<String>) -> Result<(), NodeBindingError> {
+/// Each closure's captures, retained loans and capture reads. The inline schema distinguishes a local destination
+/// from an invocation-bounded literal, whose captures are retained without a destination.
+fn closures(
+    positions: &Positions,
+    graph: &Graph,
+    inline_captures: bool,
+    fields: &mut Vec<String>,
+) -> Result<(), NodeBindingError> {
     let mut closures = Vec::new();
     for (span, closure) in &graph.closures {
         let mut row = vec![anchor(positions, *span)?];
         let key = canonical_key(&row);
-        row.push(positions.identity(&closure.local)?);
+        match &closure.local {
+            Some(local) => {
+                if inline_captures {
+                    row.push("some".into());
+                }
+                row.push(positions.identity(local)?);
+            }
+            None if inline_captures => row.push("none".into()),
+            None => return Err(NodeBindingError::Unsupported("inline closure capture record")),
+        }
         row.push(closure.captures.len().to_string());
         for capture in &closure.captures {
             row.push(positions.identity(capture)?);
@@ -147,6 +162,7 @@ pub(super) fn project(
     positions: &Positions,
     graph: &Graph,
     tuple_slots: bool,
+    inline_captures: bool,
     fields: &mut Vec<String>,
 ) -> Result<(), NodeBindingError> {
     fields.extend([positions.identity(&graph.owner)?, graph.entry.to_string()]);
@@ -240,7 +256,7 @@ pub(super) fn project(
         invocations.push((key, row));
     }
     ordered_fields(invocations, fields)?;
-    closures(positions, graph, fields)?;
+    closures(positions, graph, inline_captures, fields)?;
     fields.push(graph.nodes.len().to_string());
     node_fields(positions, &graph.nodes, tuple_slots, fields)?;
     Ok(())
@@ -473,9 +489,9 @@ impl<'a> Reader<'a> {
     /// Restore the full graph without consulting checked current-state payloads. The caller must run analysis.
     ///
     /// The record holds the graph's sections in this order, each a count-prefixed run its own reader decodes.
-    pub fn graph(&mut self, schema: usize) -> Result<Graph, NodeBindingError> {
+    pub fn graph(&mut self, schema: usize, inline_captures: bool) -> Result<Graph, NodeBindingError> {
         self.graph_schema = schema;
-        Ok(Graph {
+        let graph = Graph {
             owner: self.identity()?,
             entry: self.number()?,
             permissions: self.ordered_map(Self::root, Self::permission)?,
@@ -498,10 +514,16 @@ impl<'a> Reader<'a> {
             value_uses: BTreeMap::new(),
             operations: self.ordered_map(Self::semantic_span, Self::operation)?,
             invocations: self.ordered_map(Self::semantic_span, |reader| reader.invocation(schema))?,
-            closures: self.ordered_map(Self::semantic_span, Self::closure)?,
+            closures: self.ordered_map(Self::semantic_span, |reader| reader.closure(inline_captures))?,
             mutation: MutationBody::default(),
             nodes: self.list(Self::node)?,
-        })
+        };
+        if inline_captures && !graph.closures.values().any(|capture| capture.local.is_none()) {
+            return Err(NodeBindingError::InvalidField(
+                "inline closure capture record has no inline closure".into(),
+            ));
+        }
+        Ok(graph)
     }
     /// A count-prefixed map whose keys arrive in strictly increasing canonical order; a repeated key is refused.
     fn ordered_map<K: Ord, V>(
@@ -641,10 +663,14 @@ impl<'a> Reader<'a> {
             dependencies: Vec::new(),
         })
     }
-    /// A closure bound to a local: the local, its captures, retained loans and the nodes that read Copy captures.
-    fn closure(&mut self) -> Result<ClosureCaptures, NodeBindingError> {
+    /// Restore a closure's optional destination and exact capture links without reclassifying its access.
+    fn closure(&mut self, inline_captures: bool) -> Result<ClosureCaptures, NodeBindingError> {
         Ok(ClosureCaptures {
-            local: self.identity()?,
+            local: if inline_captures {
+                self.optional(Self::identity)?
+            } else {
+                Some(self.identity()?)
+            },
             captures: self.list(Self::identity)?,
             loans: self.list(Self::closure_loan)?,
             reads: self.list(Self::closure_read)?,
