@@ -34,6 +34,12 @@ fn predecessor_index(current: &[u8], version: u32) -> Result<Vec<u8>, RustAbiCac
         encode_library_blocks, encode_library_index, encode_library_symbols,
     };
 
+    if version == 15 {
+        // Layout 15 carries the same section shapes but a different declaration payload codec.
+        let mut bytes = current.to_vec();
+        bytes[..4].copy_from_slice(&version.to_le_bytes());
+        return Ok(bytes);
+    }
     let payload_start = HEADER_LENGTH
         + section_lengths(current)?
             .iter()
@@ -166,6 +172,7 @@ fn type_item(path: &str, alias_target: Option<&str>, implementations: usize) -> 
             alias_target: alias_target.map(str::to_owned),
             implemented_traits: (0..implementations)
                 .map(|index| RustImplementedTrait {
+                    predicate_evidence: None,
                     path: format!("demo::Trait{index}"),
                     mutable_reference: false,
                     self_type: format!("{path}<T>"),

@@ -38,8 +38,8 @@ use serde::{Deserialize, Serialize};
 
 use indexed::SchemaHashes;
 
-/// The current layout stores Crumb declaration records. Earlier layouts contribute only re-extraction indexes.
-pub const RUST_ABI_CACHE_VERSION: u32 = 15;
+/// Layout 16 adds trait classification and implementation predicate evidence to the declaration records.
+pub const RUST_ABI_CACHE_VERSION: u32 = 16;
 
 /// Earliest shipped layout whose index can identify requests for the current extractor.
 const SHIPPED_INDEX_VERSION: u32 = 10;
@@ -997,6 +997,7 @@ fn encoded_section_lengths(header: &[u8]) -> Result<[(usize, usize); 3], RustAbi
 
 /// Validate a previous cache's unchanged index sections and retain only the paths that need current extraction.
 fn shipped_index_paths(bytes: &[u8]) -> Result<BTreeSet<String>, RustAbiCacheError> {
+    let version = cache_version(bytes)?;
     let lengths = encoded_section_lengths(bytes)?;
     let mut decoded = Vec::with_capacity(lengths.len());
     let mut at = HEADER_LENGTH;
@@ -1005,10 +1006,10 @@ fn shipped_index_paths(bytes: &[u8]) -> Result<BTreeSet<String>, RustAbiCacheErr
         decoded.push(unpack(bytes.get(at..end).ok_or_else(malformed_cache)?, raw)?);
         at = end;
     }
-    let sections = if decoded.first().is_some_and(|index| index.starts_with(b"CRMB")) {
-        Sections::decode_v14(&decoded, at, bytes.len())?
-    } else {
-        Sections::decode_previous(&decoded, at, bytes.len())?
+    let sections = match version {
+        15 => Sections::decode(&decoded, at, bytes.len())?,
+        14 => Sections::decode_v14(&decoded, at, bytes.len())?,
+        _ => Sections::decode_previous(&decoded, at, bytes.len())?,
     };
     Ok(sections
         .index
