@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use incan_semantics_core::body_ir::{
-    Body, BodyIrModule, EnumDeclaration, LocalOrigin, NominalDeclaration, TraitImplementation, TraitTypeArgument,
+    Body, BodyIrModule, EnumDeclaration, NominalDeclaration, TraitImplementation, TraitTypeArgument,
 };
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin};
 
@@ -12,7 +12,7 @@ use crate::native_type_identity::{
     ConstructorIndex, argument_identities, named_positions, native_owner, representation_arguments,
 };
 use crate::nominal_frames::{
-    SelectedMember, authored_nominal_frames, called_members, closed_arguments, declaration_storage,
+    NominalFrame, SelectedMember, authored_nominal_frames, closed_arguments, declaration_storage,
     instantiated_nominal_frames,
 };
 use crate::signature_lifetimes::{
@@ -125,25 +125,32 @@ pub fn specialize_nominals_with_instances(
     let mut selected: Vec<SelectedMember> = Vec::new();
     collect_declared_instances(constructors, module, enum_layouts, &mut instances)?;
     let instantiated = instantiated_nominal_frames(constructors, module)?;
-    let mut borrowed_frames = 0;
-    for body in authored_nominal_frames(module).chain(&instantiated) {
-        borrowed_frames += 1;
+    let instantiated_count = instantiated.len();
+    let mut visited = 0;
+    for frame in authored_nominal_frames(module)
+        .map(NominalFrame::authored)
+        .chain(instantiated)
+    {
+        visited += 1;
         let closed_result;
-        let result = if body.return_type.contains_self_type()
-            && let Some(receiver) = body.declaring_receiver_type()
+        let receiver = frame.receiver();
+        let result = if frame.result().contains_self_type()
+            && let Some(receiver) = receiver.filter(|ty| **ty != IncanType::SelfType)
         {
-            let mut ty = body.return_type.clone();
+            let mut ty = frame.result().clone();
             ty.bind_self_type(receiver);
             closed_result = ty;
             &closed_result
         } else {
-            &body.return_type
+            frame.result()
         };
-        if owner_template(constructors, module, body)?.is_none() && closed_arguments(std::slice::from_ref(result)) {
-            retain_selected_members(body, &mut selected);
+        if receiver_template(constructors, module, receiver)?.is_none()
+            && closed_arguments(std::slice::from_ref(result))
+        {
+            retain_selected_members(&frame, &mut selected);
         }
-        for local in &body.locals {
-            collect_nominal_type(constructors, module, &local.ty, &mut instances, &[])?;
+        for ty in frame.local_types() {
+            collect_nominal_type(constructors, module, ty, &mut instances, &[])?;
         }
         collect_nominal_type(constructors, module, result, &mut instances, &[])?;
     }
@@ -243,8 +250,8 @@ pub fn specialize_nominals_with_instances(
     replace_template_bodies(module, inherited, replacements);
     if crate::trace_channel::tracing_products() {
         let row = serde_json::json!({
-            "borrowed_source_frames": borrowed_frames - instantiated.len(),
-            "instantiated_frames": instantiated.len(),
+            "borrowed_source_frames": visited - instantiated_count,
+            "instantiated_frames": instantiated_count,
             "retained_source_bodies": retained_bodies,
         });
         crate::trace_channel::emit("nominal_frame_ownership", "", &row.to_string());
@@ -477,7 +484,7 @@ fn collect_owner_body_types(
             continue;
         }
         let closed = close_owner_body(body, instance)?;
-        retain_selected_members(&closed, selected);
+        retain_selected_members(&NominalFrame::authored(&closed), selected);
         for local in &closed.locals {
             collect_nominal_type(constructors, module, &local.ty, instances, ancestors)?;
         }
@@ -519,8 +526,8 @@ fn selected_owner_body(
 }
 
 /// Keep invocation pairs distinct when the same protocol default is called on several owners.
-fn retain_selected_members(body: &Body, selected: &mut Vec<SelectedMember>) {
-    for member in called_members(body) {
+fn retain_selected_members(frame: &NominalFrame<'_>, selected: &mut Vec<SelectedMember>) {
+    for member in frame.called_members() {
         if !selected
             .iter()
             .any(|retained| retained.identity == member.identity && retained.receiver == member.receiver)
@@ -767,10 +774,16 @@ fn owner_template(
     module: &BodyIrModule,
     body: &Body,
 ) -> Result<Option<usize>, String> {
-    if body.locals.is_empty() || !matches!(body.locals[0].origin, LocalOrigin::Receiver { .. }) {
-        return Ok(None);
-    }
-    if let IncanType::Generic { base, .. } = &body.locals[0].ty {
+    receiver_template(constructors, module, NominalFrame::authored(body).receiver())
+}
+
+/// Resolve an authored or closed receiver against the same source declaration table.
+fn receiver_template(
+    constructors: &ConstructorIndex,
+    module: &BodyIrModule,
+    receiver: Option<&IncanType>,
+) -> Result<Option<usize>, String> {
+    if let Some(IncanType::Generic { base, .. }) = receiver {
         for index in named_declarations(constructors, module, base)? {
             let declaration = &module.nominal_declarations[index];
             if admitted_owner(declaration) && !declaration.type_parameters.is_empty() {

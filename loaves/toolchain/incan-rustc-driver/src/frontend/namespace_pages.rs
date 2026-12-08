@@ -17,7 +17,7 @@ use super::CheckedProgram;
 use super::graph_scope_access::GraphScopeAccess;
 use super::namespace_admission::{FrameAccess, ResidentInterfaces, admit_header};
 use super::namespace_crumb;
-use super::namespace_layout_pages::{LayoutPages, admit_layouts, reference_for};
+use super::namespace_layout_pages::{LayoutPages, admit_layouts, needs_layouts, reference_for};
 use crate::byte_lengths::recorded_length;
 
 const RETAINED_BODY_BYTES: usize = 128 * 1024 * 1024;
@@ -525,10 +525,9 @@ impl NamespacePages {
             .lock()
             .map_err(|_| "checked namespace selections are poisoned")?;
         let mut recorded = incan_lowering::RecordedLayouts::default();
-        for (ir, path) in program.modules[program.own..].iter().zip(&program.files[program.own..]) {
-            if ir.nominal_declarations.is_empty() && ir.enum_declarations.is_empty() {
-                continue;
-            }
+        let admitted = program.cacheable_bodies.iter().map(|(owner, _)| owner).collect();
+        let origins = program.files[program.own..].iter().zip(&program.sources[program.own..]);
+        for (ir, (path, text)) in program.modules[program.own..].iter().zip(origins) {
             let Ok(source) = Path::new(path).strip_prefix(&project) else {
                 continue;
             };
@@ -537,12 +536,23 @@ impl NamespacePages {
                 continue;
             };
             if current.digest.frame.is_none() {
-                layouts.publish(&source, ir, current.digest.value.clone(), output, &mut recorded)?;
+                layouts.publish(
+                    &source,
+                    (ir, text),
+                    &admitted,
+                    current.digest.value.clone(),
+                    output,
+                    &mut recorded,
+                )?;
             } else if let Some(namespace) = reference_for(&self.references, &source)
                 && current.digest.matches(namespace)
-                && let Some(layout) = layouts.read(&source, namespace)
+                && let Some(planning) = layouts.select(&source, namespace)?
             {
-                admit_layouts(ir, layout, &mut recorded);
+                if needs_layouts(ir) {
+                    admit_layouts(ir, planning.read()?, &mut recorded)?;
+                } else {
+                    recorded.select_plan_frames(ir.module_id.path(), Box::new(planning))?;
+                }
             }
         }
         Ok(Arc::new(recorded))

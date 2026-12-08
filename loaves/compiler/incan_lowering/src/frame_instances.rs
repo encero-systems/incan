@@ -17,7 +17,9 @@ use crate::decorator_caches::{CachedBinding, cached_binding_frames, frame_signat
 use crate::decorator_caches::{DecoratorFrame, validate_binding_policy};
 use crate::function_frames::lower_function;
 use crate::generators::append_generator_constructor;
-use crate::instance_products::{InstanceProducts, InstanceSource, retain_instance_product, reused_instance};
+use crate::instance_products::{
+    InstanceProducts, InstanceSource, instance_key, retain_instance_product, reused_instance,
+};
 use crate::layout_types::native_source_type;
 use crate::lowering::Inventories;
 use crate::native_type_identity::ConstructorIndex;
@@ -200,17 +202,13 @@ fn lower_instance_frame(
         source: frame.source,
         file: frame.file,
     };
-    if let Some(transport) = products {
+    let key = match products {
+        Some(transport) => instance_key(transport, context, program, frame.request, &source)?,
+        None => None,
+    };
+    if let (Some(transport), Some(key)) = (products, &key) {
         sync_carriers(nominals, intrinsics);
-        if let Some(product) = reused_instance(
-            transport,
-            context,
-            program,
-            frame.request,
-            frame.body,
-            &source,
-            nominals,
-        )? {
+        if let Some(product) = reused_instance(transport, context, program, key, nominals)? {
             retain_instance(&mut inventories.functions, names, product.function)?;
             append_synthesized(&mut inventories.functions, names, product.frames)?;
             append_generator_constructor(
@@ -272,7 +270,7 @@ fn lower_instance_frame(
             synthesized.as_slice(),
             pending.as_slice(),
         );
-        retain_instance_product(transport, context, program, frame.request, lowered, &source, nominals)?;
+        retain_instance_product(transport, context, program, key.as_ref(), lowered, nominals)?;
     }
     retain_instance(&mut inventories.functions, names, retained_function)?;
     append_synthesized(&mut inventories.functions, names, synthesized)?;

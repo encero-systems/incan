@@ -982,7 +982,8 @@ fn lower_authored_modules(
     let rebound =
         incan_driver::body_ir::lower_compilation_modules(modules, analysis, session, bodies).map_err(|error| {
             match error {
-                incan_driver::body_ir::BodyIrError::CallableInputs(failure) => receipt.diagnostic(*failure),
+                incan_driver::body_ir::BodyIrError::CallableInputs(failure)
+                | incan_driver::body_ir::BodyIrError::NamespaceBody(failure) => receipt.diagnostic(*failure),
                 error => error.to_string(),
             }
         })?;
