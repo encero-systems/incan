@@ -179,32 +179,9 @@ impl Builder<'_> {
             }
             Expr::Paren(inner) => self.place(inner),
             Expr::Field(base, _) => {
-                if self.prospective
-                    && let Some(slot) = super::call_results::stored_tuple_field(&self.checker.type_info, expression)
-                {
-                    let mut path = self.place(base)?;
-                    path.place.projection.push(Projection::TupleSlot(slot));
-                    return Ok(path);
-                }
-                if self
-                    .checker
-                    .type_info
-                    .computed_property_access(expression.span)
-                    .is_some()
-                {
-                    return Err(Unavailable {
-                        span: expression.span,
-                        reason: "computed property access".into(),
-                    });
-                }
-                let identity = super::call_results::stored_projection_identity(&self.checker.type_info, expression)
-                    .ok_or(Unavailable {
-                        span: expression.span,
-                        reason: "field lacks a checked stored identity".into(),
-                    })?
-                    .clone();
+                let projection = self.stored_field_projection(expression)?;
                 let mut place = self.place(base)?;
-                place.place.projection.push(Projection::Field(identity));
+                place.place.projection.push(projection);
                 Ok(place)
             }
             Expr::Index(base, index) => {
@@ -231,6 +208,21 @@ impl Builder<'_> {
                 reason: "expression is not a stored place".into(),
             }),
         }
+    }
+
+    /// Resolve a checked structural tuple slot or a nominal field for every storage-path consumer.
+    fn stored_field_projection(&self, expression: &Spanned<Expr>) -> Result<Projection, Unavailable> {
+        let facts = &self.checker.type_info;
+        if facts.computed_property_access(expression.span).is_some() {
+            return Err(Unavailable {
+                span: expression.span,
+                reason: "computed property access".into(),
+            });
+        }
+        super::call_results::stored_field_projection(facts, expression).ok_or(Unavailable {
+            span: expression.span,
+            reason: "field lacks a checked stored identity".into(),
+        })
     }
 
     /// Retain the receiver's immutable slot and, for tuples, its checked ordinal for disjointness.
@@ -324,24 +316,7 @@ impl Builder<'_> {
                 let Some((incoming, mut path)) = self.projected_view_place(base, incoming)? else {
                     return Ok(None);
                 };
-                if self
-                    .checker
-                    .type_info
-                    .computed_property_access(expression.span)
-                    .is_some()
-                {
-                    return Err(Unavailable {
-                        span: expression.span,
-                        reason: "computed property access".into(),
-                    });
-                }
-                let identity = super::call_results::stored_projection_identity(&self.checker.type_info, expression)
-                    .ok_or(Unavailable {
-                        span: expression.span,
-                        reason: "field lacks a checked stored identity".into(),
-                    })?
-                    .clone();
-                path.place.projection.push(Projection::Field(identity));
+                path.place.projection.push(self.stored_field_projection(expression)?);
                 Ok(Some((incoming, path)))
             }
             Expr::Index(base, index) => {

@@ -10,7 +10,7 @@ use crate::symbols::ResolvedType;
 use crate::typechecker::{TypeCheckInfo, TypeChecker};
 
 use super::flow::{Place, Projection, Root};
-use super::{InputCall, InputCallKind, source::call_results::stored_projection_identity};
+use super::{InputCall, InputCallKind, source::call_results::stored_field_projection};
 
 /// One checked input and conflicting access to the same storage, with implicit copy availability.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -477,7 +477,7 @@ fn direct_place(facts: &TypeCheckInfo, value: &Spanned<Expr>) -> Option<Place> {
                 projection: Vec::new(),
             })
         }
-        Expr::Field(base, name) => {
+        Expr::Field(base, _) => {
             if let Some(identity) = facts
                 .resolved_identity(value.span)
                 .filter(|identity| identity.kind == SemanticSourceTargetKind::Static)
@@ -487,13 +487,7 @@ fn direct_place(facts: &TypeCheckInfo, value: &Spanned<Expr>) -> Option<Place> {
                     projection: Vec::new(),
                 });
             }
-            let projection = if let Some(field) = stored_projection_identity(facts, value) {
-                Projection::Field(field.clone())
-            } else {
-                let slot = name.parse::<usize>().ok()?;
-                facts.expr_type(base.span)?.tuple_elements()?.get(slot)?;
-                Projection::TupleSlot(slot)
-            };
+            let projection = stored_field_projection(facts, value)?;
             let mut place = direct_place(facts, base)?;
             place.projection.push(projection);
             Some(place)
