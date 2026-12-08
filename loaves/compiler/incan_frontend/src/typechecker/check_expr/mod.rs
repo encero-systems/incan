@@ -29,7 +29,7 @@ use super::{IdentKind, TypeChecker, YieldContext, numeric_type_id_for_compat};
 mod access;
 mod basics;
 mod body_ir_closure_parameters;
-mod body_ir_empty_lists;
+mod body_ir_empty_collections;
 mod body_ir_nominals;
 mod body_ir_reexports;
 mod body_ir_values;
