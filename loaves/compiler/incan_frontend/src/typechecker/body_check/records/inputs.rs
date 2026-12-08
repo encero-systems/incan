@@ -106,11 +106,13 @@ pub(super) fn project(positions: &Positions, local: &BodyLocal, fields: &mut Fie
         fields.push(project_call_input_overlaps(positions, *span, overlaps)?);
     }
     for (owner, flow) in &local.protocols.explicit_input_flow {
+        let ordinary = matches!(flow, InputFlow::Checked { graph, .. } | InputFlow::Invalid { graph, .. }
+            if graph.ordinary_place_aliases);
         let mut row = vec![
             "input-flow".into(),
             positions.nodes.anchor(span_of(owner))?.path,
             "graph".into(),
-            "5".into(),
+            if ordinary { "9" } else { "5" }.into(),
         ];
         match flow {
             InputFlow::Checked { graph, analysis } => {
@@ -120,7 +122,10 @@ pub(super) fn project(positions: &Positions, local: &BodyLocal, fields: &mut Fie
                     ));
                 }
                 row.push("checked".into());
-                input_flow::project(positions, graph, false, &mut row)?;
+                input_flow::project(positions, graph, ordinary, &mut row)?;
+                if ordinary {
+                    project_place_accesses(positions, &graph.pending_alias_accesses, &mut row)?;
+                }
             }
             InputFlow::Unavailable(reason) => row.extend([
                 "unavailable".into(),
@@ -135,7 +140,10 @@ pub(super) fn project(positions: &Positions, local: &BodyLocal, fields: &mut Fie
                     ));
                 }
                 row.push("invalid".into());
-                input_flow::project(positions, graph, false, &mut row)?;
+                input_flow::project(positions, graph, ordinary, &mut row)?;
+                if ordinary {
+                    project_place_accesses(positions, &graph.pending_alias_accesses, &mut row)?;
+                }
                 row.push(fault.0.into());
             }
         }
@@ -143,6 +151,24 @@ pub(super) fn project(positions: &Positions, local: &BodyLocal, fields: &mut Fie
     }
     for pending in local.protocols.pending_place_checks.values() {
         fields.push(project_pending_place_checks(positions, pending)?);
+    }
+    Ok(())
+}
+
+/// Persist only the exact unresolved slots for a checked place graph already in the same record.
+fn project_place_accesses(
+    positions: &Positions,
+    accesses: &[PendingAccess],
+    row: &mut Vec<String>,
+) -> Result<(), NodeBindingError> {
+    row.push(accesses.len().to_string());
+    for access in accesses {
+        row.push(positions.identity(&access.target)?);
+        match access.slot {
+            PendingSlot::Parameter(slot) => row.extend(["parameter".into(), slot.to_string()]),
+            PendingSlot::Pattern(span) => row.extend(["pattern".into(), positions.nodes.anchor(span)?.path]),
+        }
+        row.push(access.event.to_string());
     }
     Ok(())
 }
@@ -248,6 +274,7 @@ pub(super) fn restore(positions: &Positions, local: &mut BodyLocal, row: &[Strin
         Some("6") => 6,
         Some("7") => 7,
         Some("8") if row[0] == "input-flow" && row[2] == "graph" => 8,
+        Some("9") if row[0] == "input-flow" && row[2] == "graph" => 9,
         _ => return Err(NodeBindingError::Unsupported("input record schema")),
     };
     let mut reader = Reader::new(positions, &row[4..]);
@@ -258,7 +285,9 @@ pub(super) fn restore(positions: &Positions, local: &mut BodyLocal, row: &[Strin
             restore_call_input_overlaps(&mut reader, local, anchor, schema)?;
         }
         ("input-local", "mode") => restore_input_local(&mut reader, local, anchor, schema)?,
-        ("input-flow", "graph") if schema >= 7 => restore_pending_place_checks(&mut reader, local, anchor, schema)?,
+        ("input-flow", "graph") if matches!(schema, 7 | 8) => {
+            restore_pending_place_checks(&mut reader, local, anchor, schema)?
+        }
         ("input-flow", "graph") => restore_input_flow(&mut reader, local, anchor, schema)?,
         _ => return Err(NodeBindingError::MissingNode),
     }
@@ -561,7 +590,7 @@ fn restore_input_flow(
     anchor: Span,
     schema: usize,
 ) -> Result<(), NodeBindingError> {
-    if !matches!(schema, 5 | 6) {
+    if !matches!(schema, 5 | 6 | 9) {
         return Err(NodeBindingError::Unsupported("input-flow record schema"));
     }
     let (owner, flow) = match reader.token()? {
@@ -576,7 +605,10 @@ fn restore_input_flow(
         }
         state @ ("checked" | "invalid") => {
             let checked = state == "checked";
-            let graph = reader.graph(schema)?;
+            let mut graph = reader.graph(schema)?;
+            if schema == 9 {
+                restore_place_accesses(reader, &mut graph)?;
+            }
             let owner = graph.owner.clone();
             let analysis = flow::analyze(&graph);
             let flow = if checked {
@@ -597,6 +629,47 @@ fn restore_input_flow(
     };
     if span_of(&owner) != anchor || local.protocols.explicit_input_flow.insert(owner, flow).is_some() {
         return Err(NodeBindingError::WrongOwner);
+    }
+    Ok(())
+}
+
+/// Rebind unresolved slots to actual selected calls and checked pattern reads in the restored place graph.
+fn restore_place_accesses(reader: &mut Reader<'_>, graph: &mut flow::Graph) -> Result<(), NodeBindingError> {
+    for _ in 0..reader.count()? {
+        let target = reader.identity()?;
+        let slot = match reader.token()? {
+            "parameter" => PendingSlot::Parameter(reader.number()?),
+            "pattern" => PendingSlot::Pattern(reader.semantic_span()?),
+            _ => return Err(NodeBindingError::MissingNode),
+        };
+        let event = reader.number()?;
+        let Some(node) = graph.nodes.get(event) else {
+            return Err(NodeBindingError::MissingNode);
+        };
+        if !matches!(
+            node.event,
+            flow::Event::Access {
+                access: flow::Access::Read,
+                ..
+            }
+        ) {
+            return Err(NodeBindingError::MissingNode);
+        }
+        let selected = match slot {
+            PendingSlot::Parameter(slot) => graph.invocations.values().any(|invocation| {
+                invocation.callee == target
+                    && invocation.arguments.iter().any(|argument| {
+                        argument.slot + usize::from(invocation.receiver_evaluation.is_some()) == slot
+                            && argument.evaluation.source_node == Some(event)
+                            && argument.access == incan_semantics_core::IncanInputAccess::Inferred
+                    })
+            }),
+            PendingSlot::Pattern(binding) => target == graph.owner && node.span == binding,
+        };
+        if !selected {
+            return Err(NodeBindingError::MissingNode);
+        }
+        graph.pending_alias_accesses.push(PendingAccess { target, slot, event });
     }
     Ok(())
 }

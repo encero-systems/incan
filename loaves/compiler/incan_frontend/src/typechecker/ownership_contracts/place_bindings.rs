@@ -14,6 +14,7 @@ use super::{
 
 mod call_inputs;
 pub use call_inputs::PendingPlaceChecks;
+pub(super) use call_inputs::required_alias_accesses;
 pub(in crate::typechecker) use call_inputs::{PendingAccess, PendingSlot};
 
 impl TypeCheckInfo {
@@ -95,7 +96,10 @@ impl TypeChecker {
     ) {
         let places = candidates(warnings);
         let identity = self.current_body_identity().cloned();
-        if !places.is_empty() {
+        let has_aliases = identity
+            .as_ref()
+            .is_some_and(|identity| self.type_info.place_mode_span(identity).is_some());
+        if !places.is_empty() || has_aliases {
             if let Some(identity) = &identity {
                 let body = body.first().zip(body.last()).map(|(first, last)| Span {
                     end: last.span.end,
@@ -110,13 +114,17 @@ impl TypeChecker {
                     );
                 }
             }
-            let pending = settle(
-                warnings,
-                span,
-                super::source::build_property(self, body, span, &places),
-                &[],
-                &self.type_info,
-            );
+            let graph = super::source::build_property(self, body, span, &places);
+            if let Some(identity) = identity.as_ref().filter(|_| has_aliases) {
+                let mut output = self.settled_input_flow(graph, false, false, span);
+                self.remove_prospective_call_headers(identity);
+                if !places.is_empty() {
+                    settle_input(warnings, span, &mut output, &self.type_info);
+                }
+                self.retain_local_input_flow(identity, output);
+                return;
+            }
+            let pending = settle(warnings, span, graph, &[], &self.type_info);
             self.retain_pending_place_checks(span, pending);
         }
         if let Some(identity) = &identity {
@@ -137,7 +145,7 @@ impl TypeChecker {
 
 /// Follow checked storage identities. A field selected as a property or an index selected as a value-producing
 /// operation does not name storage, even if the expression underneath it does.
-pub(super) fn checked_place(facts: &TypeCheckInfo, value: &Spanned<Expr>) -> bool {
+pub(in crate::typechecker) fn checked_place(facts: &TypeCheckInfo, value: &Spanned<Expr>) -> bool {
     use crate::symbols::ResolvedType;
     use incan_lang::lang::types::collections::{self, CollectionTypeId};
     match &value.node {

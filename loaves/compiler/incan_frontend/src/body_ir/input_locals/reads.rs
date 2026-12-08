@@ -1,9 +1,38 @@
 //! Alias reads preserve their checked source owner instead of reusing inferred last-use ownership selection.
 
-use incan_semantics_core::SemanticSourceTargetKind;
+use incan_semantics_core::CanonicalSymbolId;
 
 use super::super::{BodyBuilder, ast, bir, hir_span};
 use crate::typechecker::CheckedInputSource;
+
+/// Record one checked physical projection in the source proof's field and element representation.
+fn extend_alias_source(
+    projection: &bir::PlaceElem,
+    fields: &mut Vec<CanonicalSymbolId>,
+    elements: &mut Vec<(usize, Option<usize>)>,
+) -> Result<(), &'static str> {
+    let position = fields.len() + elements.len();
+    match projection {
+        bir::PlaceElem::Field {
+            canonical: Some(identity),
+            structural: false,
+            ..
+        } => fields.push(identity.clone()),
+        bir::PlaceElem::Index(_) => elements.push((position, None)),
+        bir::PlaceElem::Field {
+            name,
+            canonical: None,
+            structural: true,
+        } => {
+            let slot = name
+                .parse::<usize>()
+                .map_err(|_| "invalid structural tuple projection")?;
+            elements.push((position, Some(slot)));
+        }
+        _ => return Err("local alias source is not checked stored storage"),
+    }
+    Ok(())
+}
 
 impl BodyBuilder<'_, '_> {
     /// Retained operation dependencies cover direct borrowed parameters as well as local aliases. A parameter's
@@ -22,8 +51,8 @@ impl BodyBuilder<'_, '_> {
         self.input_alias_source(expression)
     }
 
-    /// Resolve a canonical alias through static stored fields. Each extra field must have its own checked identity;
-    /// a property, index or display-name match cannot extend a loan's authenticated physical place.
+    /// Resolve a canonical alias through stored fields and checked structural tuple slots. The selected layout
+    /// authenticates each extension of the loan's physical place.
     pub(in super::super) fn input_alias_source(
         &self,
         expression: &ast::Spanned<ast::Expr>,
@@ -33,27 +62,18 @@ impl BodyBuilder<'_, '_> {
                 let identity = self.type_info.resolved_identity(expression.span)?;
                 let alias = self.input_alias(identity)?;
                 Some((|| {
-                    let root = alias
-                        .place
+                    let place = self.indexed_alias_source(&alias.place);
+                    let root = place
                         .local_id()
                         .and_then(|id| self.locals.get(id.index()))
                         .and_then(|local| local.identity.as_deref())
                         .ok_or("local alias has no canonical physical owner")?;
                     let mut fields = Vec::new();
                     let mut elements = Vec::new();
-                    for (position, projection) in alias.place.projection.iter().enumerate() {
-                        match projection {
-                            bir::PlaceElem::Field {
-                                canonical: Some(identity),
-                                structural: false,
-                                ..
-                            } => fields.push(identity.clone()),
-                            bir::PlaceElem::Index(_) => elements.push(position),
-                            // RFC 164: an alias of what a whole native borrow local borrows starts with its
-                            // dereference.
-                            bir::PlaceElem::Deref if position == 0 => {}
-                            _ => return Err("local alias source is not checked stored storage"),
-                        }
+                    // A whole native borrow's dereference is checked separately from its stored projections.
+                    let dereference = usize::from(matches!(place.projection.first(), Some(bir::PlaceElem::Deref)));
+                    for projection in place.projection.iter().skip(dereference) {
+                        extend_alias_source(projection, &mut fields, &mut elements)?;
                     }
                     Ok(CheckedInputSource::Place {
                         root: root.clone(),
@@ -63,26 +83,23 @@ impl BodyBuilder<'_, '_> {
                 })())
             }
             ast::Expr::Paren(inner) => self.input_alias_source(inner),
-            ast::Expr::Field(base, _) => {
+            ast::Expr::Field(base, member) => {
                 let source = self.input_alias_source(base)?;
                 Some((|| {
                     if self.type_info.computed_property_access(expression.span).is_some() {
                         return Err("local alias property needs its selected callable access");
                     }
-                    let identity = self
-                        .type_info
-                        .resolved_identity(expression.span)
-                        .filter(|identity| identity.kind == SemanticSourceTargetKind::Field)
-                        .ok_or("local alias projection has no checked field identity")?;
                     let CheckedInputSource::Place {
                         root,
                         mut fields,
-                        elements,
+                        mut elements,
                     } = source?
                     else {
                         return Err("local alias cannot project an invocation temporary");
                     };
-                    fields.push(identity.clone());
+                    for projection in self.lower_checked_field_projections(base, member, expression.span) {
+                        extend_alias_source(&projection, &mut fields, &mut elements)?;
+                    }
                     Ok(CheckedInputSource::Place { root, fields, elements })
                 })())
             }

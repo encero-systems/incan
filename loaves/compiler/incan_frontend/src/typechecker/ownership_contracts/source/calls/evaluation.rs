@@ -246,11 +246,13 @@ impl Builder<'_> {
         mut incoming: Vec<usize>,
         invocation: &mut Invocation,
     ) -> Result<Vec<usize>, Unavailable> {
-        let source = self.optional_place(receiver)?.map(|path| path.place);
+        let receiver_path = self.optional_place(receiver)?;
+        let retained_alias = receiver_path.as_ref().and_then(|path| path.through);
+        let source = receiver_path.map(|path| path.place);
         if let Some(source) = &source {
             self.constrained.insert(source.root.clone());
         }
-        let dependencies = if self.prospective && source.is_none() {
+        let mut dependencies = if self.prospective && source.is_none() {
             let result = self.evaluate_input_value(receiver, incoming, true)?;
             incoming = result.incoming;
             result.loans
@@ -269,6 +271,16 @@ impl Builder<'_> {
             incoming = self.expression(receiver, incoming, true)?;
             dependencies
         };
+        if let Some(alias) = retained_alias
+            && !dependencies.contains(&alias)
+            && self
+                .checker
+                .type_info
+                .expr_type(receiver.span)
+                .is_some_and(|ty| self.checker.type_holds_native_signature_loan(ty))
+        {
+            dependencies.push(alias);
+        }
         let source_node = source.as_ref().map(|_| self.graph.nodes.len() - 1);
         let end_node = self.graph.nodes.len();
         incoming = self.event(incoming, Event::Nothing, receiver.span);

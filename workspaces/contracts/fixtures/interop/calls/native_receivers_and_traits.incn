@@ -223,8 +223,7 @@ def show_native_constructor() -> None:
         Err(_) =>
             assert false
     match Command.new("true").spawn():
-        Ok(child) =>
-            mut running = child
+        Ok(mut running) =>
             assert running.id() > 0
             match running.wait():
                 Ok(status) =>

@@ -15,6 +15,7 @@ use crate::diagnostics::{CliDiagnostic, CliDiagnosticFailure};
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CallableInputChecks {
     required: BTreeMap<usize, Vec<CallableInputCheck>>,
+    place_aliases: BTreeMap<usize, Arc<TypeCheckInfo>>,
     migration: BTreeMap<usize, Vec<Arc<PendingPlaceChecks>>>,
 }
 
@@ -23,6 +24,13 @@ impl CallableInputChecks {
     pub(crate) fn record(&mut self, module: usize, checks: Vec<CallableInputCheck>) {
         if !checks.is_empty() {
             self.required.insert(module, checks);
+        }
+    }
+
+    /// Keep a shared handle to each module with a place loan that needs a selected access fact.
+    pub(crate) fn record_place_aliases(&mut self, module: usize, info: &Arc<TypeCheckInfo>) {
+        if info.required_place_alias_targets().next().is_some() {
+            self.place_aliases.insert(module, Arc::clone(info));
         }
     }
 
@@ -36,12 +44,12 @@ impl CallableInputChecks {
 
     /// Diagnostic-only requests can skip source Body IR when no use requires further input checking.
     pub(crate) fn is_empty(&self) -> bool {
-        self.required.is_empty() && self.migration.is_empty()
+        !self.has_required_checks() && self.migration.is_empty()
     }
 
     /// Only existing language requirements can turn a check request into a refusal.
     pub(super) fn has_required_checks(&self) -> bool {
-        !self.required.is_empty()
+        !self.required.is_empty() || !self.place_aliases.is_empty()
     }
 
     /// The exact declarations needed even when they are only implicitly called, as with equality.
@@ -50,6 +58,11 @@ impl CallableInputChecks {
             .values()
             .flatten()
             .map(CallableInputCheck::target)
+            .chain(
+                self.place_aliases
+                    .values()
+                    .flat_map(|info| info.required_place_alias_targets()),
+            )
             .chain(self.migration.values().flatten().flat_map(|pending| pending.targets()))
     }
 
@@ -84,6 +97,19 @@ impl CallableInputChecks {
                     error,
                 })
             }));
+        }
+        for (&index, info) in &self.place_aliases {
+            let source = &sources[index];
+            failure.diagnostics.extend(
+                info.place_alias_refusals(|target| frames.get(target).copied().flatten())
+                    .into_iter()
+                    .map(|error| CliDiagnostic {
+                        file_path: source.file_path.to_string_lossy().into_owned(),
+                        source: source.source.clone(),
+                        phase: DiagnosticPhase::Typecheck,
+                        error,
+                    }),
+            );
         }
         if failure.diagnostics.is_empty() {
             Ok(())

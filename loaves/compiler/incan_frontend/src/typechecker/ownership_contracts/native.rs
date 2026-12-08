@@ -279,7 +279,9 @@ impl crate::typechecker::TypeChecker {
         let first_argument = usize::from(call.has_receiver);
         let mut sources = Vec::new();
         for (index, loans) in call.signature_loans[..call.parameters.len()].iter().enumerate() {
-            if !loans.iter().any(|loan| is_evidence(loan) && result.contains(loan)) {
+            if !self.type_holds_native_signature_loan(&call.parameters[index].ty)
+                || !loans.iter().any(|loan| is_evidence(loan) && result.contains(loan))
+            {
                 continue;
             }
             let source = if call.has_receiver && index == 0 {

@@ -506,8 +506,10 @@ struct BodyBuilder<'type_info, 'source> {
     /// write; [`Self::bindings`] remains only as a lexical bookkeeping projection for lowering constructs that
     /// introduce and restore source names.
     identity_bindings: HashMap<CanonicalSymbolId, bir::LocalId>,
-    /// Explicit local loans select existing places; they do not allocate reference-valued owners or drops.
+    /// Local loans select existing storage, directly or through a retained indexed reference.
     input_aliases: HashMap<CanonicalSymbolId, input_locals::LocalInputAlias>,
+    /// Checked storage path behind each physical reference emitted for an indexed local loan.
+    indexed_alias_sources: HashMap<bir::LocalId, bir::Place>,
     /// Canonical storage currently selected by a direct local static binding; reads retain a global place rather than
     /// a snapshot.
     static_aliases: HashMap<bir::LocalId, bir::GlobalPlace>,
@@ -581,10 +583,8 @@ struct BodyBuilder<'type_info, 'source> {
     contextual_type_identities: std::collections::BTreeMap<String, CanonicalSymbolId>,
     /// Only a checker-planned shared method chain may rewrite its callable receiver signature positions.
     shared_method_chain: bool,
-    /// Whether the pattern being lowered matches its scrutinee in place: an arm changes a part of a writable place
-    /// through a name the pattern binds (#1561), so each such name borrows that part mutably instead of reading a
-    /// copy.
-    in_place_pattern: bool,
+    /// The current pattern's access to the scrutinee and its payloads.
+    pattern_access: match_::PatternAccess,
     /// Source-span types of `Ok(...)` and `Err(...)` values whose open `Result` side the checker settled where the
     /// value flows, on the call parameter, closure or comprehension it flows into rather than on the value's own span
     /// (see [`Self::settle_open_result_value`]). Canonical set conversions also retain the exact element their

@@ -1,8 +1,8 @@
 //! Match lowering, scrutinee temporaries, owned payload moves and statement pattern arms.
 
 use super::{
-    BodyBuilder, DeriveId, HashMap, HashSet, HirSourceSpan, IncanType, PatternReadScope, ast, bir, derives, hir_span,
-    intersect_local_states, match_pattern_is_supported, parameter_types, storage_names_reference,
+    BodyBuilder, DeriveId, HashMap, HashSet, HirSourceSpan, IncanType, PatternAccess, PatternReadScope, ast, bir,
+    derives, hir_span, intersect_local_states, match_pattern_is_supported, parameter_types, storage_names_reference,
     without_payload_binding,
 };
 
@@ -57,8 +57,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             scrutinee_place.projection.push(bir::PlaceElem::Deref);
             scrutinee_ty = *inner;
         }
-        let in_place = self.matches_in_place(subject.span, &scrutinee_ty);
-        self.end_scrutinee_temporaries(subject.span, &scrutinee_place, in_place, first_temporary, scope, out);
+        let access = self.match_access(subject, &scrutinee_ty);
+        self.end_scrutinee_temporaries(subject.span, &scrutinee_place, access, first_temporary, scope, out);
         // Always read as `Borrow` -- see `bir::Rvalue::Match::scrutinee`'s own docs for why the overall scrutinee
         // read must not risk an unconditional move while individual pattern bindings below compute their own,
         // more precise facts against projected places rooted at this same scrutinee.
@@ -90,7 +90,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             let unbound_pattern = arm_view.as_ref().map(|_| without_payload_binding(&arm.node.pattern));
             let mut seen: HashMap<String, bir::LocalId> = HashMap::new();
             let mut saved_bindings: Vec<(String, Option<bir::LocalId>)> = Vec::new();
-            let enclosing_in_place = std::mem::replace(&mut self.in_place_pattern, in_place);
+            let enclosing = std::mem::replace(&mut self.pattern_access, access);
             let mut pattern = self.lower_match_pattern(
                 unbound_pattern.as_ref().unwrap_or(&arm.node.pattern),
                 &scrutinee_ty,
@@ -100,8 +100,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 &mut seen,
                 &mut saved_bindings,
             );
-            self.in_place_pattern = enclosing_in_place;
-            if arm.node.guard.is_none() {
+            self.pattern_access = enclosing;
+            if access == PatternAccess::Ordinary && arm.node.guard.is_none() {
                 self.retain_owned_carrier_payload_move(&scrutinee_place, &mut pattern);
             }
 
@@ -204,12 +204,15 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         &mut self,
         subject: ast::Span,
         scrutinee: &bir::Place,
-        in_place: bool,
+        access: PatternAccess,
         first_temporary: usize,
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
     ) {
-        if in_place || !scrutinee.projection.is_empty() || !self.type_info.scrutinee_holds_no_loan(subject) {
+        if access != PatternAccess::Ordinary
+            || !scrutinee.projection.is_empty()
+            || !self.type_info.scrutinee_holds_no_loan(subject)
+        {
             return;
         }
         let Some(kept) = scrutinee.local_id() else {
@@ -318,13 +321,20 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         })
     }
 
-    /// Return whether the `match`, `if let` or `while let` over the scrutinee at `span` matches it in place.
-    ///
-    /// The checker records a scrutinee when an arm changes a part of a writable place through a name the pattern
-    /// binds (#1561); legacy then matches through `&mut` so the change lands in the place. A union-typed scrutinee
-    /// keeps the ordinary match, because its arms bind narrowed members rather than parts of the place.
-    pub(in crate::body_ir) fn matches_in_place(&self, span: ast::Span, scrutinee_ty: &IncanType) -> bool {
-        scrutinee_ty.union_members().is_none() && self.type_info.match_scrutinee_is_changed_in_place(span)
+    /// Select how a pattern accesses its checked subject. A checked change reaches the writable place through
+    /// the binding. Unions select narrowed members and do not use that in-place pattern path.
+    pub(in crate::body_ir) fn match_access(
+        &self,
+        subject: &ast::Spanned<ast::Expr>,
+        scrutinee_ty: &IncanType,
+    ) -> PatternAccess {
+        if scrutinee_ty.union_members().is_none() && self.type_info.match_scrutinee_is_changed_in_place(subject.span) {
+            PatternAccess::InPlace
+        } else if matches!(self.input_alias_source(subject), Some(Ok(_))) {
+            PatternAccess::SharedAlias
+        } else {
+            PatternAccess::Ordinary
+        }
     }
 
     /// Lower one pattern arm whose body is a statement block, restoring the enclosing bindings afterwards.
@@ -335,18 +345,17 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// it may carry a guard, both of which change what the arm produces.
     ///
     /// Restoring is what makes `if let`'s scoping honest: the pattern's names belong to the `then` branch only, and
-    /// an `else` branch lowered afterwards must not see them. `in_place` is [`Self::matches_in_place`] for the
-    /// construct's scrutinee; it applies to the pattern only, never to patterns nested in the body.
+    /// an `else` branch lowered afterwards must not see them. The subject's access applies only to its pattern.
     /// Unguarded statement arms use the same checked native payload transfer as expression matches; a fresh owned
     /// Option/Result temporary must not require cloning its payload merely because the source spells `if let`.
     /// Source reads in the conditional body retain enclosing owners for the other path and its scope-exit drops.
-    #[allow(clippy::too_many_arguments)] // The scrutinee's type, place and in-place fact travel together into one arm.
+    #[allow(clippy::too_many_arguments)] // The scrutinee's type, place and access travel together into one arm.
     pub(in crate::body_ir) fn lower_statement_pattern_arm(
         &mut self,
         pattern: &ast::Spanned<ast::Pattern>,
         scrutinee_ty: &IncanType,
         scrutinee_place: &bir::Place,
-        in_place: bool,
+        access: PatternAccess,
         scope: bir::ScopeId,
         body: &[ast::Spanned<ast::Statement>],
         span: HirSourceSpan,
@@ -354,7 +363,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         let arm_scope = self.new_scope(Some(scope), span);
         let mut seen: HashMap<String, bir::LocalId> = HashMap::new();
         let mut saved_bindings: Vec<(String, Option<bir::LocalId>)> = Vec::new();
-        let enclosing_in_place = std::mem::replace(&mut self.in_place_pattern, in_place);
+        let enclosing = std::mem::replace(&mut self.pattern_access, access);
         let mut lowered_pattern = self.lower_match_pattern(
             pattern,
             scrutinee_ty,
@@ -364,8 +373,10 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             &mut seen,
             &mut saved_bindings,
         );
-        self.in_place_pattern = enclosing_in_place;
-        self.retain_owned_carrier_payload_move(scrutinee_place, &mut lowered_pattern);
+        self.pattern_access = enclosing;
+        if access == PatternAccess::Ordinary {
+            self.retain_owned_carrier_payload_move(scrutinee_place, &mut lowered_pattern);
+        }
 
         let mut body_stmts = Vec::new();
         self.conditional_scopes.push(arm_scope);

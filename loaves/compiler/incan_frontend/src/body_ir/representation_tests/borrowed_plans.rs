@@ -209,9 +209,17 @@ async def observe(mut cart: Cart) -> int:
     Ok(())
 }
 
-/// A chained assignment writes through the checked field projection of an explicit local alias.
+/// A chained assignment writes through the checked field projection for all writable local alias spellings.
 #[test]
 fn chained_assignment_uses_the_alias_field_place() -> Result<(), Box<dyn std::error::Error>> {
+    for annotation in ["", ": list[str]", ": BorrowedMut[list[str]]"] {
+        assert_chain_writes_alias_field(annotation)?;
+    }
+    Ok(())
+}
+
+/// Check the writable alias against the parameter's exact projected field in Body IR.
+fn assert_chain_writes_alias_field(annotation: &str) -> Result<(), Box<dyn std::error::Error>> {
     let source = r#"
 class Cart:
     pub items: list[str]
@@ -220,11 +228,11 @@ def fresh() -> list[str]:
     return ["pear"]
 
 def replace(mut cart: Cart) -> None:
-    mut items: BorrowedMut[list[str]] = cart.items
+    mut items@annotation@ = cart.items
     mut saved: Option[list[str]] = None
     items = saved = fresh()
 "#;
-    let module = body_ir_module(source)?;
+    let module = body_ir_module(&source.replace("@annotation@", annotation))?;
     let body = module
         .bodies
         .iter()
