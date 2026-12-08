@@ -782,3 +782,4 @@ behavior/ownership_values_and_fields/shared_reads_through_value_construction
 behavior/ownership_values_and_fields/read_only_matches_lend_their_inputs
 graph/rust/mixed_receipt
 interop/calls/consumer_rust_reexport
+behavior/ownership_values_and_fields/singleton_tuple_projection
