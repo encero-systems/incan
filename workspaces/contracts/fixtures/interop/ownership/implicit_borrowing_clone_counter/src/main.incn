@@ -42,6 +42,10 @@ from rust::std::sync import Mutex
 from rust::borrow_fixture import Item, clones, document
 
 
+model Cursor[T]:
+    item: T
+
+
 model Envelope:
     item: Item
     values: list[int]
@@ -62,19 +66,13 @@ def read_envelope(envelope: Envelope) -> bool:
     return envelope.item.is_table()
 
 
-def traverse(item: Item, keys: list[str]) -> bool:
-    return traverse_at(item, keys, 0)
-
-
-def traverse_at(item: Borrowed[Item], keys: list[str], depth: int) -> bool:
-    if depth == len(keys):
-        return item.is_integer()
-    for index, key in enumerate(keys):
-        if index == depth:
-            match item.get(key):
-                Some(child) => return traverse_at(child, keys, depth + 1)
-                None => return false
-    return false
+def traverse(item: Borrowed[Item], keys: list[str]) -> bool:
+    mut current = Cursor[Borrowed[Item]](item=item)
+    for key in keys:
+        match current.item.get(key):
+            Some(child) => current = Cursor[Borrowed[Item]](item=child)
+            None => return false
+    return current.item.is_integer()
 
 
 pub def observe(item: Item) -> bool:
@@ -197,14 +195,20 @@ pub class Maker with Factory:
 
 
 pub def traverse_ref(item: Borrowed[Item], keys: list[str]) -> bool:
-    return traverse_at(item, keys, 0)
+    mut current = Cursor[Borrowed[Item]](item=item)
+    for key in keys:
+        match current.item.get(key):
+            Some(child) => current = Cursor[Borrowed[Item]](item=child)
+            None => return false
+    return current.item.is_integer()
 
 
-def take_child(mut item: Item, key: str) -> bool:
-    match item.child(key):
-        Some(child) => item = child
+def take_child(item: Item, key: str) -> bool:
+    mut current: Owned[Item] = item
+    match current.child(key):
+        Some(child) => current = child
         None => return false
-    return item.is_table()
+    return current.is_table()
 
 
 def classify_pair(item: Item, other: Item) -> bool:
@@ -216,33 +220,29 @@ pub def observe_pair(item: Item) -> bool:
 
 
 def select_owned(item: Item) -> Item:
-    match item:
-        Item.Table(children) => return Item.Table(children)
-        _ => return Item.Integer(0)
+    mut current: Owned[Item] = item
+    if current.is_table():
+        return current
+    current = Item.Integer(0)
+    return current
 
 
-def clear(mut item: Item) -> str:
-    mut current = item
+def clear(item: Item) -> str:
+    mut current: Owned[Item] = item
     current.clear()
     return f"{current.child_count()}"
 
 
-def clone_selected_leaf(item: Borrowed[Item], keys: list[str], depth: int) -> Item:
-    if depth == len(keys):
-        return item.clone()
-    if let Some(span) = item.span():
-        assert span >= 0
-    for index, key in enumerate(keys):
-        if index == depth:
-            match item.get(key):
-                Some(child) => return clone_selected_leaf(child, keys, depth + 1)
-                None => return Item.Integer(0)
-    return Item.Integer(0)
-
-
 pub class Reader:
-    def select(self, item: Item, keys: list[str]) -> Item:
-        return clone_selected_leaf(item, keys, 0)
+    def select(self, item: Borrowed[Item], keys: list[str]) -> Item:
+        mut current = Cursor[Borrowed[Item]](item=item)
+        for key in keys:
+            if let Some(span) = current.item.span():
+                assert span >= 0
+            match current.item.get(key):
+                Some(child) => current = Cursor[Borrowed[Item]](item=child)
+                None => return Item.Integer(0)
+        return current.item.clone()
 
     pub def read(self, item: Item) -> Item:
         return self.select(item, ["project", "count"])
@@ -263,7 +263,7 @@ pub class Holder:
         return current.is_table()
 
     pub def walk(self, keys: list[str]) -> bool:
-        return traverse_at(self.item, keys, 0)
+        return traverse(self.item, keys)
 
     pub def snapshot(mut self) -> bool:
         current = self.item
