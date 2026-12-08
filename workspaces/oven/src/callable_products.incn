@@ -15,6 +15,7 @@ from loaf_local_graph import unique
 from manifest_vocabulary import manifest_vocabulary
 from observation import Ledger, load_ledger, trace
 from retained_readings import file_reading
+from rust_library_item_paths import linked_record_path
 from toolchain import NativeCrate, Toolchain
 from unit import UnitDescription, UnitLoaf
 from unit_sources import SourceGraph
@@ -154,6 +155,11 @@ def semantic_description(
     fields["checked_products"] = JsonValue.null()
     if "graph_rust_records" in fields:
         fields["graph_rust_records"] = JsonValue.null()
+    if own_signature:
+        own_records = [linked_record_path(native).0 for native in unit.externs if native.name == unit.own_rust_facade]
+        fields["rust_abi"] = JsonValue.array(
+            [JsonValue.string(path) for path in unit.rust_abi if path not in own_records],
+        )
     mut loaves: list[JsonValue] = []
     for loaf in unit.loaves:
         mut item = json_result(loaf.to_json().expect_object())?
@@ -172,14 +178,14 @@ def semantic_description(
 def semantic_search(
     unit: UnitDescription, locations: LoafLocations, anchors: NativeAnchors, own_signature: bool = false,
 ) -> Result[list[str], str]:
-    """Retain native search order while collapsing aliases of the same authenticated semantic directory."""
+    """Retain search order after excluding the own facet when its selected signature supplies the checked input."""
     mut seen: set[str] = set()
     mut paths: list[str] = []
     for path in unit.search:
         physical = locations.physical(Path(path))?
-        mut selected = search_identity(physical, locations, anchors)?
         if own_signature and own_facet_search(unit, locations, physical)?:
-            selected = "own-rust-facet"
+            continue
+        selected = search_identity(physical, locations, anchors)?
         if selected not in seen:
             seen.add(selected)
             paths.append(selected)
@@ -503,7 +509,7 @@ def native_search_inputs(
 def own_facet_archive(unit: UnitDescription, locations: LoafLocations, path: Path) -> Result[bool, str]:
     """Identify the exact own archive named by the prepared unit."""
     for native in unit.externs:
-        if native.name == unit.own_rust_facade and locations.physical(Path(native.path))? == path:
+        if native.name == unit.own_rust_facade and locations.physical(Path(native.path))? == locations.physical(path)?:
             return Ok(true)
     return Ok(false)
 
@@ -511,7 +517,7 @@ def own_facet_archive(unit: UnitDescription, locations: LoafLocations, path: Pat
 def own_facet_search(unit: UnitDescription, locations: LoafLocations, path: Path) -> Result[bool, str]:
     """Normalize only the search directory that belongs to the unit's own admitted artifact."""
     for native in unit.externs:
-        if native.name == unit.own_rust_facade and locations.physical(Path(native.path))?.parent() == path:
+        if native.name == unit.own_rust_facade and locations.physical(Path(native.path).parent())? == path:
             return Ok(true)
     return Ok(false)
 

@@ -11,7 +11,9 @@ from freshness_fixtures import fixture, write
 from manifest_vocabulary import manifest_vocabulary
 from scratch import scratch_directory, wait_past_tick
 from trace_adapter import count_work, finish_counting
+from toolchain import NativeCrate
 from unit import UnitLoaf
+from unit_publication import record_payload
 
 
 pub def test_a_checked_source_selection_resolves_each_native_path_once() -> Result[None, str]:
@@ -148,4 +150,42 @@ pub def test_a_changed_loaf_rust_facet_changes_the_lowering_context() -> Result[
     assert removed.lowering_context != resigned.lowering_context, "a removed Rust-facet function kept the lowering context"
     assert resigned.rust_facts_context != initial.rust_facts_context, "the checker kept a changed Rust ABI"
     assert removed.rust_facts_context != resigned.rust_facts_context, "the checker kept a removed Rust function"
+    return Ok(None)
+
+
+pub def test_own_rust_facet_reuses_the_checked_context_across_archive_publications() -> Result[None, str]:
+    """A stable own signature keeps checking reusable when content-addressed search order changes (#3461)."""
+    scratch = scratch_directory()?
+    setup = fixture(scratch.path())?
+    mut unit = setup.unit.clone()
+    unit.kind = "library"
+    unit.loaves = []
+    unit.rust_crates = ["provider_native"]
+    unit.own_rust_facade = "provider_native"
+    unit.own_rust_signature = "selected own function signature"
+    shared = scratch.path().joinpath("baseline")
+    shared.mkdir(true, true).map_err((error) => error.message())?
+    mut selections: list[tuple[Option[str], Option[str]]] = []
+    for generation in ["before", "after"]:
+        path = scratch.path().joinpath(generation).joinpath("payload")
+        write(path, generation)?
+        record_payload(path, generation)?
+        view = scratch.path().joinpath(generation).joinpath("search")
+        view.mkdir(true, true).map_err((error) => error.message())?
+        alias = view.joinpath("libprovider_native.rlib")
+        alias.symlink_to(path).map_err((error) => error.message())?
+        record_payload(alias, generation)?
+        unit.externs = [NativeCrate(name="provider_native", path=alias.0)]
+        unit.search = sorted([view.0, shared.0])
+        selected = retain_callable_products(unit, setup.toolchain)?
+        selections.append((selected.checked_context, selected.lowering_context))
+    before_checked, before_lowering = selections[0]
+    after_checked, after_lowering = selections[1]
+    assert before_checked is not None
+    assert before_checked == after_checked
+    assert before_lowering != after_lowering
+    unit.own_rust_signature = ""
+    ordinary = retain_callable_products(unit, setup.toolchain)?
+    assert ordinary.checked_context == ordinary.lowering_context
+    assert ordinary.checked_context != before_checked
     return Ok(None)
