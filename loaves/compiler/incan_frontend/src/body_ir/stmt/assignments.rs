@@ -4,7 +4,7 @@ use super::{
     BodyBuilder, HirSourceSpan, IncanPrimitiveType, IncanType, ReadCountdown, ResolvedOperatorKind, ast, bir,
     count_reads_in_expr, hir_span,
 };
-use crate::body_ir::{CompoundIndexRead, CompoundIndexTarget};
+use crate::body_ir::{CompoundPlaceRead, CompoundPlaceTarget};
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Lower an assignment statement while preserving its checked lexical binding decision.
@@ -326,12 +326,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         }
     }
 
-    /// Lower `obj.field = value` (including the compound `obj.field <op>= value` form). The parser already
-    /// desugars a compound `FieldAssignmentStmt` so `value` is the full `obj.field <op> rhs` expression
-    /// (`loaves/kernel/incan_syntax/src/parser/stmts.rs`'s `assignment_or_expr_stmt`) -- `fa.compound_op` is purely a
-    /// formatter hint for round-tripping `+=` spelling and carries no separate lowering semantics here, so this
-    /// only needs to build the write-side place and lower `value` normally.
-    /// Field alias writes remain named refusals because legacy still emits their alias spelling as a Rust field.
+    /// Evaluate a field target before its value. A compound field read projects the same receiver so an effectful
+    /// receiver, including a mutable Rust loan, is evaluated once.
     pub(in crate::body_ir) fn lower_field_assignment(
         &mut self,
         field_assignment: &ast::FieldAssignmentStmt,
@@ -364,7 +360,16 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             self.push_unsupported_stmt(format!("assignment target `{target}` is not writable"), span, out);
             return;
         }
+        let pending_start = self.pending_argument_reads.len();
+        if field_assignment.compound_op.is_some() {
+            if let Some(local) = place.local_id() {
+                self.pending_argument_reads.push(local);
+            }
+            self.retain_compound_projection(&field_assignment.value, &place);
+        }
         let value = self.lower_boundary_value(&field_assignment.value, None, scope, out);
+        self.compound_place_target = None;
+        self.pending_argument_reads.truncate(pending_start);
         out.push(bir::Statement {
             kind: bir::StatementKind::Assign {
                 place,
@@ -374,12 +379,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         });
     }
 
-    /// Lower `obj[index] = value` (including the compound `obj[index] <op>= value` form, pre-desugared into
-    /// `value` by the parser -- see [`Self::lower_field_assignment`]'s docs for the same note on
-    /// `IndexAssignmentStmt::compound_op`). Evaluation follows the written order: object, index, then assigned value,
-    /// static storage included (#3886). A write checking resolved to a user-defined `__setitem__` is that method's
-    /// call, in the same order. The compound form's value repeats the element read: that read reuses the element
-    /// already evaluated for the write, so the object and the index are evaluated once.
+    /// Evaluate the indexed object, index, and supplied value in written order, including for a checked setter.
+    /// A compound update reads the element already evaluated for the write.
     /// A deferred index read reserves its owner until the value has been evaluated, as an earlier call argument does.
     pub(in crate::body_ir) fn lower_index_assignment(
         &mut self,
@@ -411,18 +412,10 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             return;
         }
         if index_assignment.compound_op.is_some() {
-            let mut read_place = place.clone();
-            if let Some(bir::PlaceElem::Index(index)) = read_place.projection.last_mut() {
-                retain_index_for_write(index);
-            }
-            self.retain_compound_index_read(
-                index_assignment,
-                CompoundIndexRead::Projection(read_place),
-                place.local_id(),
-            );
+            self.retain_compound_projection(&index_assignment.value, &place);
         }
         let value = self.lower_boundary_value(&index_assignment.value, None, scope, out);
-        self.compound_index_target = None;
+        self.compound_place_target = None;
         self.pending_argument_reads.truncate(pending_start);
         out.push(bir::Statement {
             kind: bir::StatementKind::Assign {
@@ -458,9 +451,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         self.retain_pending_operand_read(&index);
         let mut read_index = index.clone();
         retain_index_for_write(&mut read_index);
-        self.retain_compound_index_read(assignment, CompoundIndexRead::Hook(receiver.clone(), read_index), None);
+        self.retain_compound_place_read(
+            &assignment.value,
+            CompoundPlaceRead::Hook(receiver.clone(), read_index),
+            None,
+        );
         let value = self.lower_operator_argument(&assignment.value, span, 1, scope, out);
-        self.compound_index_target = None;
+        self.compound_place_target = None;
         self.pending_argument_reads.truncate(pending_start);
         let elements = [receiver, index, value]
             .into_iter()
@@ -493,25 +490,33 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         self.push_assign_temp(bir::Rvalue::Use(index), ty, scope, hir_span(expression.span), out)
     }
 
-    /// Retain the inputs the repeated element read reuses, and account for the source reads it will not evaluate.
-    fn retain_compound_index_read(
+    /// Capture the read's projection and keep any index operands available for the eventual write.
+    fn retain_compound_projection(&mut self, expanded: &ast::Spanned<ast::Expr>, place: &bir::Place) {
+        let mut read_place = place.clone();
+        for projection in &mut read_place.projection {
+            if let bir::PlaceElem::Index(index) = projection {
+                retain_index_for_write(index);
+            }
+        }
+        self.retain_compound_place_read(expanded, CompoundPlaceRead::Projection(read_place), place.local_id());
+    }
+
+    /// Store the inputs reused by the expanded read and count source reads it skips.
+    fn retain_compound_place_read(
         &mut self,
-        index_assignment: &ast::IndexAssignmentStmt,
-        target: CompoundIndexRead,
+        expanded: &ast::Spanned<ast::Expr>,
+        target: CompoundPlaceRead,
         projected_root: Option<bir::LocalId>,
     ) {
-        let ast::Expr::Binary(read, _, _) = &index_assignment.value.node else {
+        let ast::Expr::Binary(read, _, _) = &expanded.node else {
             return;
         };
-        let ast::Expr::Index(object, index) = &read.node else {
-            return;
-        };
-        // A projected element consumes its root's read when it takes the place.
+        // A projected read consumes its root once when it takes the place.
         let unlowered_reads = self
             .bindings
             .iter()
             .filter_map(|(name, local)| {
-                let reads = count_reads_in_expr(name, &object.node) + count_reads_in_expr(name, &index.node);
+                let reads = count_reads_in_expr(name, &read.node);
                 let reads = if Some(*local) == projected_root {
                     reads.saturating_sub(1)
                 } else {
@@ -520,19 +525,19 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 (reads > 0).then_some((*local, reads))
             })
             .collect();
-        self.compound_index_target = Some(CompoundIndexTarget {
+        self.compound_place_target = Some(CompoundPlaceTarget {
             read: read.span,
             target,
             unlowered_reads,
         });
     }
 
-    /// The element an augmented index assignment already evaluated, when `span` is the element read its value repeats.
-    pub(in crate::body_ir) fn take_compound_index_read(&mut self, span: ast::Span) -> Option<CompoundIndexRead> {
-        if self.compound_index_target.as_ref()?.read != span {
+    /// Take the evaluated target when `span` identifies the expanded read of the compound assignment.
+    pub(in crate::body_ir) fn take_compound_place_read(&mut self, span: ast::Span) -> Option<CompoundPlaceRead> {
+        if self.compound_place_target.as_ref()?.read != span {
             return None;
         }
-        let target = self.compound_index_target.take()?;
+        let target = self.compound_place_target.take()?;
         for (local, reads) in target.unlowered_reads {
             for _ in 0..reads {
                 self.consume_place_read(&bir::Place::from_local(local));
