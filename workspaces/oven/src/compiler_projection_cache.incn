@@ -125,11 +125,18 @@ pub def cached_project_signature_record(
 
 
 pub def project_dependency_module(unit: UnitDescription, module: str) -> Result[str, str]:
-    """Resolve a checked project module identity to the captured source path used by source projection."""
+    """Resolve a checked module to its project-relative source path, including an entry outside the source root."""
+    source = Path(unit.source)
+    mut candidates: list[Path] = []
+    # Outside the source root, the compiler names the selected entry relative to its own directory.
+    if not source.0.startswith(unit.source_root + "/") and source.stem() == module:
+        candidates.append(source)
     base = Path(unit.source_root).joinpath(module)
-    mut candidates = [Path(base.0 + ".incn"), base.joinpath("mod.incn"), base.joinpath("__init__.incn")]
+    candidates.extend([Path(base.0 + ".incn"), base.joinpath("mod.incn"), base.joinpath("__init__.incn")])
     if "/" in module:
         candidates.append(base.joinpath("prelude.incn"))
+    if module == "lib":
+        candidates.append(source)
     # Candidates resolve through symlinks (macOS `/var` is `/private/var`), so the root they're compared with must too.
     root = Path(unit.project_root).resolve().map_err((error) => f"cannot {error.message()}")?
     prefix = root.0 + "/"
@@ -137,14 +144,6 @@ pub def project_dependency_module(unit: UnitDescription, module: str) -> Result[
         match candidate.resolve():
             Ok(resolved) =>
                 if resolved.0.startswith(prefix) and candidate.is_file():
-                    return Ok(resolved.0[len(prefix):])
-            Err(_) => pass
-    # A standalone program's checked root module is `lib` even when its described source has another file name.
-    if module == "lib":
-        source = Path(unit.source)
-        match source.resolve():
-            Ok(resolved) =>
-                if resolved.0.startswith(prefix) and source.is_file():
                     return Ok(resolved.0[len(prefix):])
             Err(_) => pass
     return Err("compiled body output dependency module is absent: project:" + module)
