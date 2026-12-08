@@ -1,0 +1,15 @@
+# behavior: Reading an owned tuple slot leaves both the stored slot and the native owner available (#4164)
+# expect-stdout:
+#   7
+#   11
+
+from rust::std::sync import Mutex
+
+
+def inspect(owner: Owned[tuple[Mutex[int], int]]) -> None:
+    println(owner.1)
+
+
+def main() -> None:
+    inspect((Mutex.new(4), 7))
+    inspect((Mutex.new(8), 11))
