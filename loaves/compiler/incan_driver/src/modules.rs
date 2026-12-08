@@ -20,7 +20,7 @@ use incan_frontend::ast::{Declaration, ImportKind, ImportPath, Program};
 use incan_frontend::module::{
     MissingSourceModule, SourceModuleImportResolution, SourceModuleRef, canonicalize_source_module_segments,
     logical_module_segments_from_file, logical_source_import_candidates, resolve_program_source_imports,
-    resolve_source_module_import_from_source_file, resolve_source_module_path, self_import_diagnostic_message,
+    resolve_source_module_import_from_source_file, resolve_standard_source_module, self_import_diagnostic_message,
 };
 use incan_frontend::parsed_module::ParsedModule;
 use incan_frontend::{diagnostics, typechecker};
@@ -398,8 +398,13 @@ fn collect_file(
     let mut missing_modules = Vec::new();
     let import_reads =
         tracing::trace_span!(target: "incan::invocation", "incan_driver::collect_file_imports").entered();
-    for resolved in resolve_program_source_imports(&ast, current_base, Some(&session.source_root)) {
+    for mut resolved in resolve_program_source_imports(&ast, current_base, Some(&session.source_root)) {
         let span = resolved.span;
+        if let SourceModuleImportResolution::Stdlib { module_path } = &resolved.resolution
+            && let Some(module_ref) = own_standard_module(session, module_path, &mut resolved.probed)
+        {
+            resolved.resolution = SourceModuleImportResolution::Local(module_ref);
+        }
         for absent in resolved.probed {
             if !reads.absent.contains(&absent) {
                 reads.absent.push(absent.clone());
@@ -407,12 +412,6 @@ fn collect_file(
             surface.absent.push(absent);
         }
         let module_ref = match resolved.resolution {
-            SourceModuleImportResolution::Stdlib { module_path } => {
-                let Some(module_ref) = own_standard_module(session, &module_path) else {
-                    continue;
-                };
-                module_ref
-            }
             SourceModuleImportResolution::Local(module_ref) => module_ref,
             SourceModuleImportResolution::SelfImport {
                 module_ref,
@@ -437,7 +436,7 @@ fn collect_file(
                 missing_modules.push(diagnostics::errors::source_module_outside_root(&spelling, span));
                 continue;
             }
-            SourceModuleImportResolution::External => continue,
+            SourceModuleImportResolution::Stdlib { .. } | SourceModuleImportResolution::External => continue,
         };
         let dep_path_str = module_ref.file_path.to_string_lossy().to_string();
         let dep_segments = if module_ref.in_source_root {
@@ -536,13 +535,17 @@ fn respell_project_library_imports(ast: &mut Program, base_dir: &Path, session: 
 
 /// The physical source module a standard package's own `std.<root>.…` import names, when the session is that
 /// package and the root is one of its own.
-fn own_standard_module(session: &CompilationSession, module_path: &[String]) -> Option<SourceModuleRef> {
+fn own_standard_module(
+    session: &CompilationSession,
+    module_path: &[String],
+    probes: &mut Vec<PathBuf>,
+) -> Option<SourceModuleRef> {
     let policy = session.own_standard_package()?;
     let root = module_path.get(1)?;
     if !policy.namespace_roots.contains(&root.as_str()) {
         return None;
     }
-    resolve_source_module_path(&session.source_root, &module_path[1..])
+    resolve_standard_source_module(&session.source_root, &module_path[1..], probes)
 }
 
 /// Refuse an import of a source module that no file defines, naming each file that would define it relative to the
