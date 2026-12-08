@@ -8,7 +8,6 @@ use incan_frontend::checker_records::{
     ExecutableScopeWitness, GraphNamespaceHeader, GraphNamespaceRecord, RecordAdapterFault,
 };
 use incan_frontend::typechecker::executable_frames::restore_graph_executable_namespace;
-use incan_semantics_core::SymbolOrigin;
 use incan_semantics_core::body_ir::BodyIrModule;
 use internal_models::{GraphNamespaceView, NamespaceReference};
 use internal_models_native::{MappedView, PreparedWireReader, decode_prepared_checked_projection};
@@ -56,7 +55,7 @@ impl NamespaceDigest {
 #[derive(Debug)]
 struct SelectedBody {
     digest: NamespaceDigest,
-    header: Arc<GraphNamespaceHeader>,
+    header: Option<Arc<GraphNamespaceHeader>>,
     interface_digest: Option<namespace_crumb::InterfaceDigest>,
     wire_bytes: usize,
     executable_scopes: Vec<ExecutableScopeWitness>,
@@ -91,10 +90,12 @@ pub(super) struct NamespacePages {
     references: Vec<NamespaceReference>,
     /// The header beside each offered frame, sorted like `references`; empty when Oven offers none.
     headers: Vec<NamespaceReference>,
+    interfaces: Vec<NamespaceReference>,
     layouts: Option<LayoutPages>,
     access: Option<FrameAccess>,
     scope: Option<ProgramScope>,
     installed_interfaces: Option<Arc<ResidentInterfaces>>,
+    admissions: Mutex<HashMap<String, Arc<GraphNamespaceHeader>>>,
     checked: Mutex<HashMap<String, SelectedBody>>,
     pub(super) scope_access: GraphScopeAccess,
 }
@@ -112,8 +113,9 @@ impl NamespacePages {
         retain_bodies: bool,
     ) -> Result<Self, String> {
         use internal_models_native::{
-            namespace_header_key, namespace_header_reference_filename, namespace_key,
-            namespace_layout_candidate_filename, namespace_layout_key, namespace_layout_reference_filename,
+            namespace_header_key, namespace_header_reference_filename, namespace_interface_key,
+            namespace_interface_reference_filename, namespace_key, namespace_layout_candidate_filename,
+            namespace_layout_key, namespace_layout_reference_filename,
         };
         GraphScopeAccess::validate_format(directory)?;
         let scope_access = GraphScopeAccess::new(directory, bakery);
@@ -147,6 +149,12 @@ impl NamespacePages {
         );
         selection.headers = read_references(directory, &namespace_header_reference_filename(), namespace_header_key)?
             .unwrap_or_default();
+        selection.interfaces = read_references(
+            directory,
+            &namespace_interface_reference_filename(),
+            namespace_interface_key,
+        )?
+        .unwrap_or_default();
         if let Some(layouts) = layouts {
             let previous =
                 read_references(directory, &namespace_layout_candidate_filename(), namespace_key)?.unwrap_or_default();
@@ -200,10 +208,12 @@ impl NamespacePages {
         Self {
             references,
             headers: Vec::new(),
+            interfaces: Vec::new(),
             layouts: None,
             access,
             scope,
             installed_interfaces,
+            admissions: Mutex::default(),
             checked: Mutex::default(),
             scope_access,
         }
@@ -222,6 +232,7 @@ impl NamespacePages {
             return read_legacy_namespace(self, directory, source);
         };
         let reference = &self.references[index];
+        let admitted = self.read_header(source)?;
         if let Some(mut retained) = self.take(source, reference) {
             if retained.selected.digest.frame.is_none() {
                 retained.selected.digest.frame = Some(reference.frame_digest.clone());
@@ -254,7 +265,9 @@ impl NamespacePages {
                 }
             };
             let record = GraphNamespaceRecord {
-                header: Arc::clone(&retained.selected.header),
+                header: admitted.or_else(|| retained.selected.header.clone()).ok_or_else(|| {
+                    RecordAdapterFault::InvalidField("retained namespace body has no selected header".into())
+                })?,
                 body_ir,
             };
             self.note(source, retained.selected);
@@ -303,6 +316,9 @@ impl NamespacePages {
             internal_models::decode_graph_namespace_view(&view).map_err(namespace_codec_error)?
         };
         let mut executable_scopes = Vec::new();
+        if let Some(header) = admitted {
+            return self.read_with_header(source, reference, record, header);
+        }
         let Some((record, interface_digest, wire_bytes)) = admit_namespace(source, record, |body| {
             self.decode_body_view(body, source, &mut executable_scopes)
         })?
@@ -313,7 +329,7 @@ impl NamespacePages {
             source,
             SelectedBody {
                 digest: NamespaceDigest::from_reference(reference),
-                header: Arc::clone(&record.header),
+                header: Some(Arc::clone(&record.header)),
                 interface_digest: Some(interface_digest),
                 wire_bytes,
                 executable_scopes,
@@ -321,6 +337,58 @@ impl NamespacePages {
             },
         );
         Ok(Some(record))
+    }
+
+    /// Decode the executable payload once when its header already supplies the checked inputs.
+    fn read_with_header(
+        &self,
+        source: &str,
+        reference: &NamespaceReference,
+        record: GraphNamespaceView,
+        header: Arc<GraphNamespaceHeader>,
+    ) -> Result<Option<GraphNamespaceRecord>, RecordAdapterFault> {
+        if record.module != source || !record.call_reads_known {
+            return Err(RecordAdapterFault::InvalidField(
+                "selected namespace body disagrees with its admission header".into(),
+            ));
+        }
+        let mut executable_scopes = Vec::new();
+        let wire_bytes = record.body_ir.0.as_bytes().len();
+        let body_ir = tracing::trace_span!(
+            target: "incan::invocation", "incan_rustc_driver::decode_namespace_body_ir",
+            module = source, bytes = wire_bytes,
+        )
+        .in_scope(|| self.decode_body_view(&record.body_ir, source, &mut executable_scopes))?;
+        if !header.lowering_inputs.is_empty() {
+            let mut owners = HashMap::with_capacity(body_ir.bodies.len());
+            for body in &body_ir.bodies {
+                owners
+                    .entry(&body.direct_call_id)
+                    .and_modify(|unique| *unique = false)
+                    .or_insert(true);
+            }
+            if header
+                .lowering_inputs
+                .iter()
+                .any(|(owner, _)| owners.get(owner) != Some(&true))
+            {
+                return Err(RecordAdapterFault::InvalidField(
+                    "graph namespace lowering witness does not select exactly one Body IR owner".into(),
+                ));
+            }
+        }
+        self.note(
+            source,
+            SelectedBody {
+                digest: NamespaceDigest::from_reference(reference),
+                header: None,
+                interface_digest: None,
+                wire_bytes,
+                executable_scopes,
+                authored: None,
+            },
+        );
+        Ok(Some(GraphNamespaceRecord { header, body_ir }))
     }
 
     /// Decode the selected typed module without copying its immutable input range.
@@ -355,12 +423,18 @@ impl NamespacePages {
         .map_err(RecordAdapterFault::InvalidField)
     }
 
-    /// Admit an unchanged namespace by the header Oven offers beside its frame, without opening the frame. `None` when
-    /// the request offers no header for `source`, or no frame beside it; the caller then reads the namespace whole.
+    /// Admit the header and positioned interface of one namespace from the same selection as its Body IR.
     pub(super) fn read_header(
         &self,
         source: &str,
     ) -> Result<Option<incan_frontend::checker_records::GraphNamespaceAdmission>, RecordAdapterFault> {
+        let mut admissions = self
+            .admissions
+            .lock()
+            .map_err(|_| RecordAdapterFault::InvalidField("Bakery namespace admissions are poisoned".into()))?;
+        if let Some(header) = admissions.get(source) {
+            return Ok(Some(Arc::clone(header)));
+        }
         let by_source = |reference: &NamespaceReference| reference.key.identity.as_str().cmp(source);
         let (Ok(header), Ok(frame), Some(access)) = (
             self.headers.binary_search_by(by_source),
@@ -369,14 +443,25 @@ impl NamespacePages {
         ) else {
             return Ok(None);
         };
-        admit_header(
+        let interface = reference_for(&self.interfaces, source).ok_or_else(|| {
+            RecordAdapterFault::InvalidField("selected namespace header has no checked interface".into())
+        })?;
+        if self.headers[header].key.origin != self.references[frame].key.origin
+            || interface.key.origin != self.references[frame].key.origin
+        {
+            return Err(RecordAdapterFault::InvalidField(
+                "selected namespace records belong to different project origins".into(),
+            ));
+        }
+        let selected = admit_header(
             access,
             source,
             &self.headers[header],
-            &self.references[frame],
+            interface,
             self.installed_interfaces.clone(),
-        )
-        .map(Some)
+        )?;
+        admissions.insert(source.to_owned(), Arc::clone(&selected));
+        Ok(Some(selected))
     }
 
     /// Take the one decoded owner. The cache never keeps a second copy alongside an active compiler.
@@ -412,7 +497,7 @@ impl NamespacePages {
             &source,
             SelectedBody {
                 digest: NamespaceDigest { frame: None, value },
-                header,
+                header: Some(header),
                 interface_digest: None,
                 wire_bytes: body_ir.len(),
                 executable_scopes,
@@ -481,7 +566,9 @@ impl NamespacePages {
             else {
                 return;
             };
-            Arc::make_mut(&mut selected.header).interface = interface;
+            if let Some(header) = &mut selected.header {
+                Arc::make_mut(header).interface = interface;
+            }
         }
         selected.authored = None;
         self.keep(source.to_owned(), selected, || {
@@ -649,19 +736,6 @@ fn admit_namespace(
         };
         lowering_inputs.push((id.clone(), witness));
     }
-    let mut package_roots = Vec::with_capacity(record.package_roots.len());
-    for encoded in record.package_roots {
-        let identity = incan_semantics_core::decode_incan_symbol_identity(&encoded)
-            .ok()
-            .flatten()
-            .filter(|identity| matches!(identity.origin, SymbolOrigin::Package { .. }))
-            .ok_or_else(|| {
-                incan_frontend::checker_records::RecordAdapterFault::InvalidField(
-                    "graph namespace has an invalid package declaration root".into(),
-                )
-            })?;
-        package_roots.push(identity);
-    }
     let call_reads = record
         .call_reads
         .into_iter()
@@ -681,7 +755,7 @@ fn admit_namespace(
             record.warnings.as_ref().map_or(&[][..], |bytes| bytes.0.as_bytes()),
         )?,
         interface: checked,
-        package_roots: package_roots.into(),
+        package_roots: super::namespace_admission::checked_package_roots(record.package_roots)?,
         lowering_inputs: lowering_inputs.into(),
     });
     Ok(Some((
