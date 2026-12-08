@@ -249,6 +249,7 @@ type RestoredProduct = (Function, Vec<ExternalFunction>, Vec<Function>);
 
 /// The link and pending-runtime decisions consumed while admitting an ordinary Plan slot.
 // E2-current-whole-plan-applicability: the authored Plan boundary cannot read these exact restore facts.
+#[derive(Default)]
 pub struct RestoreApplicability {
     crates: Vec<String>,
     pending_runtime: Option<Arc<BTreeSet<String>>>,
@@ -440,6 +441,24 @@ pub struct RestoredSlot {
 }
 
 impl PlacedRecord {
+    /// Keep a final slot in place of its stored body when no unit-specific binding can affect it.
+    pub fn independent_slot(&self) -> Option<FunctionSlot> {
+        if !self.stored.nominals.is_empty()
+            || !self.stored.runtime.is_empty()
+            || !self.stored.frames.is_empty()
+            || self
+                .stored
+                .function
+                .blocks
+                .iter()
+                .any(|block| matches!(block.exit, StoredExit::Call(..)))
+        {
+            return None;
+        }
+        let restored = self.restore_slot(&[], &BTreeSet::new(), None).ok()?;
+        restored.slot.keeps_placement().then_some(restored.slot)
+    }
+
     /// Authenticate a placed product's declaration and helper frames against its unit positions. The unit interface
     /// uses the assembled plan, so this check does not serialize the placed product again.
     pub fn verify_function(&self, references: &[NominalReference], function: &Function) -> Result<Vec<String>, String> {
