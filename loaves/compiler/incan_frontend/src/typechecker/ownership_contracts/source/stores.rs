@@ -217,8 +217,8 @@ impl Builder<'_> {
         self.expression(value, incoming, false)
     }
 
-    /// Require exact destination provenance before using a value that carries a loan. Clone and Copy establish
-    /// value access permission but cannot, by themselves, remove a retained loan from the stored result.
+    /// Require exact destination provenance for a retained value. Reading a copyable field into an independent
+    /// destination uses its owner's loans during evaluation without storing the owner in the destination.
     fn store_source_place(&mut self, value: &Spanned<Expr>, can_copy: bool) -> Result<Option<Path>, Unavailable> {
         if self.owned_relation(value)?.is_some() || self.generic_result_slot(value).is_some() {
             return Err(missing_dependencies(value.span));
@@ -230,10 +230,9 @@ impl Builder<'_> {
             return Ok(None);
         }
         let place = self.optional_place(value)?;
-        if place
-            .as_ref()
-            .is_some_and(|path| !self.graph.stored_dependencies(&path.place).is_empty())
-        {
+        if place.as_ref().is_some_and(|path| {
+            (!can_copy || path.place.projection.is_empty()) && !self.graph.stored_dependencies(&path.place).is_empty()
+        }) {
             return Err(missing_dependencies(value.span));
         }
         Ok(place)

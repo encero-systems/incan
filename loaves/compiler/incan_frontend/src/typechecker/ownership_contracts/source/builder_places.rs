@@ -155,13 +155,19 @@ impl Builder<'_> {
                 if self.taken_carriers.contains(&identity) {
                     return Err(taken_carrier(expression.span));
                 }
-                if self.closures.contains_key(&identity) {
-                    return Err(Unavailable {
+                if let Some(captures) = self.closures.get(&identity) {
+                    let stop = Unavailable {
                         span: expression.span,
                         reason: "a closure local that is returned, stored or \
                                  passed"
                             .into(),
-                    });
+                    };
+                    if !captures.is_empty() {
+                        return Err(stop);
+                    }
+                    if !self.prospective {
+                        self.project_after_executable_stop(stop)?;
+                    }
                 }
                 match self.aliases.get(&identity) {
                     Some(path) => Ok(path.clone()),

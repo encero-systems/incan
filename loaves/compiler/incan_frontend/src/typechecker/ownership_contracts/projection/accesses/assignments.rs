@@ -29,8 +29,7 @@ impl SourceAccesses<'_, '_> {
         if mode.is_none() && self.local_element_reference(assignment, &root)? {
             return Ok(());
         }
-        // A new unannotated local whose loan is its initializer call's result aliases a returned view: the call is
-        // evaluated, and the binding takes a borrow rather than a value. `?` takes a carried view out of its call.
+        // A dependent local owns the stored carrier while its initializer supplies its source loans.
         if mode.is_none()
             && root.declaration_span == assignment.name_span
             && let Some(loans) = self.proof.graph.dependent_locals.get(&root)
@@ -59,6 +58,7 @@ impl SourceAccesses<'_, '_> {
             }) {
                 return Err("dependent local differs from its initializer call");
             }
+            self.known.insert(flow::Root::Binding(root));
             return self.expression(&assignment.value, false);
         }
         if mode.is_none()
@@ -110,6 +110,19 @@ impl SourceAccesses<'_, '_> {
     /// Unpacking a call that carries a view in one tuple element evaluates the call; the view's name takes a borrow
     /// keyed to it, as a view local does, and the other names are new owners of their elements.
     pub(super) fn tuple_unpack(&mut self, unpack: &TupleUnpackStmt) -> Result<(), &'static str> {
+        if !self.proof.graph.dependent_locals.is_empty()
+            && let Some((source, through)) = self.place(&unpack.value)?
+            && !self.proof.graph.stored_dependencies(&source).is_empty()
+            && unpack.names.len() == unpack.name_spans.len()
+            && unpack.names.iter().zip(&unpack.name_spans).all(|(name, &span)| {
+                self.proof
+                    .facts
+                    .resolved_write_identity(span, name)
+                    .is_some_and(|identity| identity.declaration_span == span)
+            })
+        {
+            return self.unpack_stored_slots(unpack, &source, through);
+        }
         let carried = unpack.name_spans.iter().zip(&unpack.names).any(|(&span, name)| {
             self.proof
                 .facts
@@ -148,6 +161,22 @@ impl SourceAccesses<'_, '_> {
             }
         }
         Ok(())
+    }
+
+    /// Replay one observation of a dependent tuple, followed by its per-slot reads and the checked name writes.
+    fn unpack_stored_slots(
+        &mut self,
+        unpack: &TupleUnpackStmt,
+        source: &flow::Place,
+        through: Option<flow::LoanId>,
+    ) -> Result<(), &'static str> {
+        self.expression(&unpack.value, false)?;
+        for (index, &span) in unpack.name_spans.iter().enumerate() {
+            let mut slot = source.clone();
+            slot.projection.push(flow::Projection::TupleSlot(index));
+            self.access(span, &slot, through, flow::Access::Read)?;
+        }
+        self.name_writes(&unpack.names, &unpack.name_spans, unpack.binding)
     }
 
     /// Require the retained access to the exact place named by a destination.
@@ -192,6 +221,16 @@ impl SourceAccesses<'_, '_> {
         binding: BindingKind,
     ) -> Result<(), &'static str> {
         self.expression(value, true)?;
+        self.name_writes(names, spans, binding)
+    }
+
+    /// Validate destination writes after the assignment's selected value access has completed.
+    fn name_writes(
+        &mut self,
+        names: &[String],
+        spans: &[HirSourceSpan],
+        binding: BindingKind,
+    ) -> Result<(), &'static str> {
         for (name, &span) in names.iter().zip(spans) {
             let root = self
                 .proof

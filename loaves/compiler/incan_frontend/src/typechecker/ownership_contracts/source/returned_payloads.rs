@@ -125,7 +125,7 @@ impl Builder<'_> {
                     reason,
                 })?;
             if let Some(relation) = relation
-                && relation.carried == Some(payload)
+                && relation.carried_payload() == Some(payload)
                 && !relation.sources.is_empty()
             {
                 let (_, loans) = self.evaluate_native_result(value, &relation, incoming)?;

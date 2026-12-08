@@ -119,8 +119,6 @@ impl Builder<'_> {
             let loans = self.graph.stored_dependencies(&place.place).to_vec();
             let incoming = self.access_place_expression(value, place.clone(), incoming, Access::Read)?;
             RetainedResult { incoming, loans }
-        } else if let Some(value) = self.retained_carrier(value, incoming.clone(), false)? {
-            value
         } else {
             self.evaluate_input_value(value, incoming, false)?
         };
@@ -501,7 +499,7 @@ impl Builder<'_> {
             return Err(super::taken_carrier(scrutinee.span));
         }
         if let Some(relation) = self.native_result_relation(scrutinee)?
-            && let Some(payload) = relation.carried
+            && let Some(payload) = relation.carried_payload()
         {
             let (evaluated, loans) = self.evaluate_native_result(scrutinee, &relation, incoming)?;
             return Ok((evaluated, MatchSource::Native(loans, payload)));

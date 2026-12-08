@@ -127,12 +127,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         name: &str,
         span: ast::Span,
     ) -> bir::PlaceElem {
-        if name == NEWTYPE_TUPLE_FIELD
-            && let Some(identity) = self.type_info.resolved_identity(span).filter(|identity| {
-                identity.namespace == SymbolNamespace::OrdinaryLexical
-                    && identity.kind == SemanticSourceTargetKind::Newtype
-            })
-        {
+        if let Some(identity) = self.type_info.checked_newtype_slot_owner(name, span) {
             return bir::PlaceElem::field(name, Some(identity.clone()));
         }
         let ty = self
