@@ -1,12 +1,14 @@
 //! Authenticate the source body's ownership proof before any native projection consumes it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use incan_lang::lang::magic_methods::{self, ComparisonDunderId};
 use incan_lang::lang::stdlib;
 use incan_lang::lang::traits::TraitId;
 use incan_lang::lang::types::ownership::OwnershipMode;
-use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess, SemanticSourceTargetKind, SymbolOrigin};
+use incan_semantics_core::{
+    CanonicalSymbolId, HirSourceSpan, IncanInputAccess, SemanticSourceTargetKind, SymbolOrigin,
+};
 
 use super::{InputCall, InputCallKind, InputFlow, flow};
 use crate::typechecker::TypeCheckInfo;
@@ -25,12 +27,20 @@ pub(crate) struct CheckedInputBody<'a> {
     owner: CanonicalSymbolId,
     pub(super) facts: &'a TypeCheckInfo,
     pub(super) graph: &'a flow::Graph,
+    snapshot_captures: &'a BTreeSet<flow::LoanId>,
+    /// Reads whose owner remains visible through a local alias after the read.
+    aliased_reads: BTreeSet<HirSourceSpan>,
 }
 
 impl CheckedInputBody<'_> {
     /// Retain the source proof's exact owner for the frame profile it publishes.
     pub(crate) fn canonical_owner(&self) -> &CanonicalSymbolId {
         &self.owner
+    }
+
+    /// Whether a checked source read must leave its storage available to a later use of a local alias.
+    pub(crate) fn preserves_aliased_place(&self, span: HirSourceSpan) -> bool {
+        self.aliased_reads.contains(&span)
     }
 
     /// Authenticate one inline capture-free callback against the exact selected outer call and classified receiver.
@@ -90,6 +100,33 @@ impl CheckedInputBody<'_> {
             .filter(|mode| mode.owner == self.owner)
             .map(|mode| mode.mode)
     }
+}
+
+/// Project the validated local loans onto the reads that must preserve their storage. Body IR can then select
+/// copies before recording a move, even when later source uses spell an alias rather than the physical owner.
+fn aliased_reads(graph: &flow::Graph, analysis: &flow::Analysis) -> BTreeSet<HirSourceSpan> {
+    let locals = graph.local_loans.values().copied().collect::<BTreeSet<_>>();
+    if locals.is_empty() {
+        return BTreeSet::new();
+    }
+    graph
+        .nodes
+        .iter()
+        .zip(&analysis.live_after)
+        .filter_map(|(node, live)| {
+            let flow::Event::Access {
+                place,
+                access: flow::Access::Read,
+                ..
+            } = &node.event
+            else {
+                return None;
+            };
+            live.iter()
+                .any(|loan| locals.contains(loan) && graph.loans[loan.0].source.overlaps(place))
+                .then_some(node.span)
+        })
+        .collect()
 }
 
 /// Resolve one spelling against the exact nominal scope selected by the caller's checking phase.
@@ -652,6 +689,8 @@ impl TypeCheckInfo {
             owner: owner.clone(),
             facts: self,
             graph,
+            snapshot_captures: &analysis.snapshot_captures,
+            aliased_reads: aliased_reads(graph, analysis),
         }))
     }
 

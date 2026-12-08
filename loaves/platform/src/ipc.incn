@@ -275,7 +275,7 @@ pub class Listener:
     pub def accept(mut self) -> Result[Connection, str]:
         """Take the next client."""
         match self.socket.lock().map_err((_) => "the listener lock is poisoned")?.accept():
-            Ok(accepted) =>
+            Ok(mut accepted) =>
                 stream, peer = accepted
                 return Ok(connection(stream))
             Err(error) => return Err(f"cannot accept: {error}")
@@ -296,7 +296,7 @@ pub class Listener:
             return Ok(None)
         check_accept_capacity()?
         match socket.accept():
-            Ok(accepted) =>
+            Ok(mut accepted) =>
                 stream, peer = accepted
                 match stream.set_nonblocking(false):
                     Ok(_) => return Ok(Some(connection(stream)))

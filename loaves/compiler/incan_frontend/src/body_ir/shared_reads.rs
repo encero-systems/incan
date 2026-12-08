@@ -164,6 +164,8 @@ struct SignatureParameter {
     ty: IncanType,
     access: incan_semantics_core::IncanInputAccess,
     candidate: Option<Candidate>,
+    /// An ordinary ABI may already lend a collection even without an inferred-shared tag.
+    transfers: bool,
     callback_does_not_escape: bool,
     /// Whether the callable's result may hold a loan of this input: a declared returned view or result dependency
     /// names it, the callable is deferred, or no checked frame says otherwise.
@@ -575,6 +577,8 @@ fn loaf_signature(callable: &bir::LoafCallable) -> Signature {
                     ty: callable.parameters[index].clone(),
                     access: parameter.input_access,
                     candidate: None,
+                    transfers: crate::typechecker::settled_call_access(frame, index)
+                        == Some(incan_semantics_core::IncanInputAccess::Owned),
                     callback_does_not_escape: only_called_parameter(frame, parameter),
                     result_holds_loan: result_holds_loan(frame, index),
                 })
@@ -588,6 +592,7 @@ fn loaf_signature(callable: &bir::LoafCallable) -> Signature {
                     ty: ty.clone(),
                     access: incan_semantics_core::IncanInputAccess::Inferred,
                     candidate: None,
+                    transfers: !matches!(ty, IncanType::Ref(_) | IncanType::RefMut(_)),
                     callback_does_not_escape: false,
                     result_holds_loan: true,
                 })
@@ -626,6 +631,8 @@ fn body_signature(body: &bir::Body, owner: Option<(usize, usize)>) -> Option<Sig
                 },
                 access: parameter.input_access,
                 candidate: owner.map(|(module, body)| (module, body, parameter_index)),
+                transfers: crate::typechecker::settled_call_access(body, parameter_index)
+                    == Some(incan_semantics_core::IncanInputAccess::Owned),
                 callback_does_not_escape: only_called_parameter(body, parameter),
                 result_holds_loan: result_holds_loan(body, parameter_index),
             })

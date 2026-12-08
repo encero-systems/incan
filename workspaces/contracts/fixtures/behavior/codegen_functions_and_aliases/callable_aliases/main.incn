@@ -1,4 +1,4 @@
-# behavior: 13 former codegen functions and aliases cases run in order, each program from its own module: callable_aliases, closure_shapes_call_local_functions, eq_magic_method, explicit_type_arguments, function_item_lends_with_a_defaulted_input, local_partials_of_methods_of_values, overloaded_functions, partial_function_presets, partial_methods, partial_model_constructor, result_map_err_closures, trait_method_alias_adopts_required_method, unused_declarations_run
+# behavior: Callable aliases, defaults, partials, and read-only capture snapshots (#2831).
 # expect-stdout:
 #  10
 #  5
@@ -56,6 +56,8 @@
 #  3
 #  inner
 #  done
+#  31
+#  47
 
 """Run the program of each former case in order."""
 
@@ -72,6 +74,7 @@ import partial_model_constructor
 import result_map_err_closures
 import trait_method_alias_adopts_required_method
 import unused_declarations_run
+import stored_capture_snapshot
 
 
 def main() -> None:
@@ -89,3 +92,4 @@ def main() -> None:
     result_map_err_closures.main()
     trait_method_alias_adopts_required_method.main()
     unused_declarations_run.main()
+    stored_capture_snapshot.main()

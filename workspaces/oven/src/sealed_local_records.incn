@@ -126,7 +126,7 @@ def member(item: Entry) -> Value:
 
 pub def local_receipt(root: str, supplied: VerifiedSet) -> Result[bytes, str]:
     """Retain the complete verified membership and object inventory independently of the transport serialization."""
-    spec = supplied.spec
+    spec = supplied.spec.clone()
     return encode_graph_row(RECEIPT, receipt_description(), [
         required_value(b"deps__", strings(spec.dependencies)),
         required_value(b"entrie", Value.List([member(item) for item in supplied.entries])),

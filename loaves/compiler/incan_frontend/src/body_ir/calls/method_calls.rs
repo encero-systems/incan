@@ -579,6 +579,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         }) {
             return value;
         }
+        if let Some(place) = self.checked_callable_alias(expression) {
+            return self.lower_alias_callable_call(expression, place, call, out);
+        }
         if type_args.is_empty() {
             if let ast::Expr::Ident(name) = &expression.node
                 && let Some(&local) = self.bindings.get(name)

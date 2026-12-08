@@ -57,7 +57,7 @@ impl Builder<'_> {
                     });
                 }
                 if !self.prospective {
-                    self.project_after_executable_stop(Unavailable {
+                    self.require_source_profile(Unavailable {
                         span: expression.span,
                         reason: "dictionary cursor needs executable retained access facts".into(),
                     })?;
@@ -168,7 +168,7 @@ impl Builder<'_> {
                         && matches!(members.as_slice(), [ResolvedType::Ref(_)]))
         {
             if !self.prospective {
-                self.project_after_executable_stop(Unavailable {
+                self.require_source_profile(Unavailable {
                     span: expression.span,
                     reason: "a stored reference payload needs checked executable access facts".into(),
                 })?;
