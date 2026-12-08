@@ -7,7 +7,7 @@ use super::{BodyLocal, Fields, NodeBindingError, Positions, Span, span_of};
 use crate::ast::Receiver;
 use crate::ownership_metadata::SourceSlot;
 use crate::typechecker::ownership_contracts::place_bindings::{PendingAccess, PendingPlaceChecks, PendingSlot};
-use crate::typechecker::ownership_contracts::{CallInputOverlap, CallInputOverlaps};
+use crate::typechecker::ownership_contracts::{CallInputOverlap, CallInputOverlaps, OverlapRepair};
 use crate::typechecker::ownership_contracts::{InputCall, InputCallKind, InputFlow, LocalMode, Unavailable, flow};
 use incan_lang::lang::types::ownership;
 use std::collections::HashMap;
@@ -157,7 +157,16 @@ fn project_call_input_overlaps(
         "input-call".into(),
         positions.nodes.anchor(span)?.path,
         "overlap".into(),
-        "1".into(),
+        if overlaps
+            .pairs
+            .iter()
+            .any(|pair| matches!(pair.repair, OverlapRepair::Alias(_) | OverlapRepair::Exclusive))
+        {
+            "2"
+        } else {
+            "1"
+        }
+        .into(),
         positions.identity(&overlaps.target)?,
         overlaps.pairs.len().to_string(),
     ];
@@ -168,10 +177,11 @@ fn project_call_input_overlaps(
             positions.nodes.anchor(pair.projected_span)?.path,
             positions.nodes.anchor(pair.owner_span)?.path,
         ]);
-        if let Some(ty) = &pair.uncloneable {
-            row.extend(["some".into(), ty.clone()]);
-        } else {
-            row.push("none".into());
+        match &pair.repair {
+            OverlapRepair::Alias(alias) => row.extend(["alias".into(), positions.identity(alias)?]),
+            OverlapRepair::Uncloneable(ty) => row.extend(["some".into(), ty.clone()]),
+            OverlapRepair::Exclusive => row.push("exclusive".into()),
+            OverlapRepair::Copy => row.push("none".into()),
         }
     }
     Ok(row)
@@ -244,7 +254,9 @@ pub(super) fn restore(positions: &Positions, local: &mut BodyLocal, row: &[Strin
     match (row[0].as_str(), row[2].as_str()) {
         ("input-copy", "types") => restore_input_copy(&mut reader, local, anchor, schema)?,
         ("input-call", "contract") => restore_input_call(&mut reader, local, anchor, schema)?,
-        ("input-call", "overlap") if schema == 1 => restore_call_input_overlaps(&mut reader, local, anchor)?,
+        ("input-call", "overlap") if matches!(schema, 1 | 2) => {
+            restore_call_input_overlaps(&mut reader, local, anchor, schema)?;
+        }
         ("input-local", "mode") => restore_input_local(&mut reader, local, anchor, schema)?,
         ("input-flow", "graph") if schema >= 7 => restore_pending_place_checks(&mut reader, local, anchor, schema)?,
         ("input-flow", "graph") => restore_input_flow(&mut reader, local, anchor, schema)?,
@@ -258,6 +270,7 @@ fn restore_call_input_overlaps(
     reader: &mut Reader<'_>,
     local: &mut BodyLocal,
     anchor: Span,
+    schema: usize,
 ) -> Result<(), NodeBindingError> {
     let target = reader.identity()?;
     let mut pairs = Vec::new();
@@ -273,9 +286,11 @@ fn restore_call_input_overlaps(
         {
             return Err(NodeBindingError::MissingNode);
         }
-        let uncloneable = match reader.token()? {
-            "some" => Some(reader.token()?.to_owned()),
-            "none" => None,
+        let repair = match reader.token()? {
+            "some" => OverlapRepair::Uncloneable(reader.token()?.to_owned()),
+            "none" => OverlapRepair::Copy,
+            "alias" if schema == 2 => OverlapRepair::Alias(reader.identity()?),
+            "exclusive" if schema == 2 => OverlapRepair::Exclusive,
             _ => return Err(NodeBindingError::MissingNode),
         };
         pairs.push(CallInputOverlap {
@@ -283,7 +298,7 @@ fn restore_call_input_overlaps(
             owner_slot,
             projected_span,
             owner_span,
-            uncloneable,
+            repair,
         });
     }
     if pairs.is_empty()

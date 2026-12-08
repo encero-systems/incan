@@ -182,6 +182,7 @@ struct Builder<'a> {
     view_errors: Vec<crate::diagnostics::CompileError>,
     /// The current executable proof stops at this store. The prospective place graph can continue past it.
     executable_stop: Option<(Unavailable, usize)>,
+    call_alias_overlaps: Vec<(Span, Vec<super::CallInputOverlap>)>,
 }
 
 /// Diagnostics and the current proof's boundary produced while building a source graph.
@@ -189,6 +190,7 @@ struct Builder<'a> {
 pub(super) struct GraphReports {
     pub(super) view_errors: Vec<crate::diagnostics::CompileError>,
     pub(super) executable_stop: Option<(Unavailable, usize)>,
+    pub(super) call_alias_overlaps: Vec<(Span, Vec<super::CallInputOverlap>)>,
 }
 
 /// Project a checked callable body against its declaration and local contracts. Calls without selected access
@@ -356,6 +358,7 @@ fn build_graph(
     let result = builder.block(body, vec![0]);
     reports.view_errors = builder.view_errors;
     reports.executable_stop = builder.executable_stop;
+    reports.call_alias_overlaps = builder.call_alias_overlaps;
     result?;
     Ok(builder.graph)
 }
@@ -459,6 +462,7 @@ impl<'a> Builder<'a> {
             returned_payload_type: None,
             view_errors: Vec::new(),
             executable_stop: None,
+            call_alias_overlaps: Vec::new(),
         }
     }
 

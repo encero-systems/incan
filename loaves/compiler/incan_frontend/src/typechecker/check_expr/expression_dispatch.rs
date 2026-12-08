@@ -132,9 +132,7 @@ impl TypeChecker {
 
         // Record for downstream stages (lowering/codegen).
         self.record_expr_type(expr.span, ty.clone());
-        if let Expr::Call(_, _, arguments) | Expr::MethodCall(_, _, _, arguments) = &expr.node {
-            self.record_call_input_overlaps(arguments, expr.span);
-        }
+        self.record_call_input_overlaps(expr);
         self.retain_body_ir_result_value(expr, &ty);
         self.refuse_capturing_callables_held_in(expr);
         ty
@@ -330,9 +328,7 @@ impl TypeChecker {
             self.refuse_collection_literal_without_one_member(&ty, expected, expr.span);
         }
         self.record_expr_type(expr.span, ty.clone());
-        if let Expr::Call(_, _, arguments) | Expr::MethodCall(_, _, _, arguments) = &expr.node {
-            self.record_call_input_overlaps(arguments, expr.span);
-        }
+        self.record_call_input_overlaps(expr);
         self.retain_body_ir_result_value(expr, &ty);
         self.retain_body_ir_value_destination(expr, &ty, expected);
         self.refuse_capturing_callables_held_in(expr);

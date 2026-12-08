@@ -1,0 +1,28 @@
+# behavior: a cloneable direct element passed beside its mutable owner supplies independent storage (#4276)
+# expect-stdout:
+#   root root 3
+#   root 4
+
+model Item:
+    name: str
+
+model Link:
+    item: Item
+
+def append_links(item: Item, mut items: list[Item], mut links: list[Link]) -> None:
+    for name in ["first", "second"]:
+        links.append(Link(item=item))
+        items.append(Item(name=name))
+
+def keep_item(mut items: list[Item], item: Item, mut saved: list[Item]) -> None:
+    items.append(Item(name="third"))
+    saved.append(item)
+
+def main() -> None:
+    mut items = [Item(name="root")]
+    mut links: list[Link] = []
+    append_links(items[0], items, links)
+    println(links[0].item.name, links[1].item.name, len(items))
+    mut saved: list[Item] = []
+    keep_item(items, items[0], saved)
+    println(saved[0].name, len(items))
