@@ -10,11 +10,11 @@ use incan_semantics_core::body_ir::{Place as SourcePlace, PlaceElem};
 use crate::collections::{collection_arguments, is_collection};
 use crate::frame::Builder;
 use crate::frozen_plan::frozen_read_type;
-use crate::lists::{is_list, list_element, list_shape};
+use crate::lists::{is_list, list_element, list_shape, list_type_for_element};
 use crate::model_lists::structural_prefix;
 use crate::models::field_step_type;
 use crate::plan_indices::table_position;
-use crate::slice_inputs::{slice_element, slice_list_type};
+use crate::slice_inputs::slice_element;
 
 /// Whether a local place selects a collection element or text slice rather than storage a native place can name.
 ///
@@ -153,7 +153,7 @@ pub(crate) fn projected_type(builder: &Builder, ty: PlanType, projection: &Place
                 return Ok(PlanType::List(ListLeaf::U8, 1));
             }
             if let Some(element) = slice_element(&source) {
-                return slice_list_type(&element);
+                return list_type_for_element(&element);
             }
             return match list_shape(&source) {
                 Some((leaf, depth)) => Ok(PlanType::List(leaf, depth)),
