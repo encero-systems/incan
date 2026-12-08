@@ -1,0 +1,33 @@
+"""The process inputs a pinned compiler cannot select within an activation."""
+
+from apple_sdk import selected_sdk
+from codegen import DARWIN_UUID_SALT
+from compiler_environment_inputs import RUSTC_INPUTS
+from core_process import service_inputs
+from home_paths import home
+from request_environment import environment_value
+from rust::std::env::consts import OS
+from rust_target import DEPLOYMENT_INPUTS
+from toolchain import Toolchain
+
+pub def compiler_launch_environment(toolchain: Toolchain) -> Result[dict[str, str], str]:
+    """Select exactly the immutable external settings and the native reader's once-initialized record pin."""
+    mut selected = service_inputs(compiler=true)?
+    selected["INCAN_HOME"] = home()?.0
+    if OS == "macos":
+        selected["RC_UUID_SALT"] = DARWIN_UUID_SALT
+    for names in [RUSTC_INPUTS, DEPLOYMENT_INPUTS]:
+        for name in names:
+            if let Some(value) = environment_value(name)?:
+                selected[name] = value
+    if "SDKROOT" not in selected:
+        sdk = selected_sdk(toolchain.sysroot)?
+        if sdk != "":
+            selected["SDKROOT"] = sdk
+    # compiler_record_set.rs caches the selection on the first read for the entire executable lifetime.
+    if let Some(pin) = toolchain.compiler_records:
+        selected["INCAN_COMPILER_RECORD_ROOT"] = pin.root
+        selected["INCAN_COMPILER_RECORD_DIGEST"] = pin.digest
+        if pin.directory != "":
+            selected["INCAN_COMPILER_RECORD_DIRECTORY"] = pin.directory
+    return Ok(selected)

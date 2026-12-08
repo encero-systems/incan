@@ -16,7 +16,7 @@ from rust::std::process import Child, Command, Stdio, id
 from rust::std::rc import Rc
 from rust::std::thread import sleep
 from rust::std::time import Duration
-from std.environ import get_or
+from request_environment import get_or
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from view_lock import read_view_lock
@@ -43,6 +43,7 @@ from rust_freshness import (
     graph_arguments,
     inputs_unchanged,
     relocate_dependencies,
+    session_environment_arguments,
 )
 from rust_library_identity import installed_symbols, recorded_symbols, rust_library_producer_key
 pub from rust_library_identity import rust_library_graph_key
@@ -1127,7 +1128,10 @@ def compile_rust_producer(
     pending = directory.joinpath(f"{declared.crate_name}.incngraph.{id()}.pending")
     scratch = incremental_directory(request, facet, "library")
     incremental = rust_incremental_arguments(scratch, arguments)
-    graph_arguments = ["--rust-compile-codegraph", pending.0, facet.project, "--sysroot", toolchain.sysroot] + incremental + materialized_arguments(
+    session = session_environment_arguments(dependencies)?
+    graph_arguments = ["--rust-compile-codegraph", pending.0, facet.project] + session + [
+        "--sysroot", toolchain.sysroot,
+    ] + incremental + materialized_arguments(
         arguments,
         identified,
     )

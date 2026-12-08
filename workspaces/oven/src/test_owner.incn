@@ -13,7 +13,6 @@ from pub::incan_platform.ipc import Connection, Listener, listen
 from pub::incan_platform.resident_processes import SNAPSHOT_WORKER_DIRECTORY
 from files import remove, write
 from resident_endpoints import Endpoint, bindable, record_socket, socket_prefix, worker_record
-from compiler_worker import slot_endpoint
 from engine_client import service_generation, service_identity
 from engine_endpoint import connect_with, endpoint
 from engine_state import Identity
@@ -105,9 +104,7 @@ pub def test_a_deep_home_still_has_a_bindable_endpoint() -> Result[None, str]:
     io_result(alias.symlink_to(deep))?
     assert socket_prefix(alias.0)? == prefix
     assert socket_prefix(scratch.path().0)? != prefix
-    worker = slot_endpoint(deep, "0123456789abcdef", 0)?
-    bindable(worker.socket)?
-    bindable(worker.ready)?
+    bindable(f"{prefix}r-0123456789abcdef.ready")?
     resident = Endpoint(
         generation="g",
         directory=deep.0,

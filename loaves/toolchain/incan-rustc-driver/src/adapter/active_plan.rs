@@ -371,7 +371,7 @@ impl PlanReader {
 
     /// Emit deterministic test evidence only when explicitly requested by the caller.
     pub(super) fn write_fingerprint_report(&self) -> Result<(), DriverError> {
-        let Some(path) = std::env::var_os("INCAN_NATIVE_FINGERPRINT_REPORT") else {
+        let Some(path) = incan_driver::invocation_inputs::setting("INCAN_NATIVE_FINGERPRINT_REPORT") else {
             return Ok(());
         };
         let mut rows = self
