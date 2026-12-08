@@ -409,10 +409,11 @@ pub struct LoafIndex {
     native_links: BTreeSet<String>,
     /// The ABI caches of the Rust crates the compilation links: the toolchain's standard crates and each compiled
     /// unit's.
-    rust_abi_caches: Vec<Arc<RustAbiCache>>,
+    rust_abi_caches: Vec<rust_facts::BoundRustAbi>,
     /// The Rust crates the unit declares itself, read in the unit's session rather than from a standard Loaf's
     /// closure.
     declared_rust_crates: BTreeSet<String>,
+    bound_rust_crates: BTreeSet<String>,
     /// Bounded Rust-fact extractions for paths no complete cache holds, retained in the same lazy encoded form as
     /// shipped ABI caches instead of expanding every trait implementation into the session heap.
     rust_fact_cache: Option<Arc<RustAbiCache>>,
@@ -470,6 +471,7 @@ impl LoafIndex {
             native_links: BTreeSet::new(),
             rust_abi_caches: Vec::new(),
             declared_rust_crates: BTreeSet::new(),
+            bound_rust_crates: BTreeSet::new(),
             rust_fact_cache: None,
             #[cfg(test)]
             rust_facts: BTreeMap::new(),
@@ -854,7 +856,12 @@ impl LoafIndex {
 
     /// Add the ABI cache of linked Rust crates; it answers after the Loaves' own shipped ABI.
     pub fn add_rust_abi_cache(&mut self, cache: Arc<RustAbiCache>) {
-        self.rust_abi_caches.push(cache);
+        self.rust_abi_caches.push(rust_facts::BoundRustAbi {
+            cache,
+            library: None,
+            receipt: None,
+            aliases: Vec::new(),
+        });
         self.forget_resolved_rust_items();
     }
 
@@ -1084,11 +1091,9 @@ impl LoafIndex {
         if let Some(resolved) = self.resolved_rust_items.lock().ok()?.get(canonical_path) {
             return Some(RustTypeAliasLookup::from_item(&resolved.item));
         }
-        self.resolve_rust_fact(
-            canonical_path,
-            RustTypeAliasLookup::from_item,
-            RustAbiCache::get_type_alias,
-        )
+        self.resolve_rust_fact(canonical_path, RustTypeAliasLookup::from_item, |cache, path| {
+            cache.get_type_alias_with_type_projection(path, |path, id| self.select_rust_type(path, id))
+        })
     }
 
     /// Resolve one projection through the common Rust-fact lookup order, without adding a parallel memo or provider
@@ -1153,7 +1158,11 @@ impl LoafIndex {
                 return Some(item);
             }
         }
-        for cache in &self.rust_abi_caches {
+        for binding in &self.rust_abi_caches {
+            if declared && binding.library.as_deref().is_some_and(|library| library != root) {
+                continue;
+            }
+            let cache = &binding.cache;
             if let Some(item) = self.cache_fact(read_cache(cache, canonical_path), || {
                 cache
                     .source_path()

@@ -77,6 +77,7 @@ pub(super) fn describe_paths(
     depth: usize,
     definitions: &mut BTreeMap<String, DefId>,
     layouts: &mut HashMap<DefId, Vec<super::thread_safety::StoredField>>,
+    name_type: impl Fn(DefId) -> String,
 ) -> BTreeMap<String, RustItemMetadata> {
     let mut facts = BTreeMap::new();
     let mut pending = Vec::new();
@@ -111,7 +112,7 @@ pub(super) fn describe_paths(
                 layout_dependencies(tcx, def)
                     .into_iter()
                     .filter(|dependency| has_selected_native_crate(tcx, *dependency))
-                    .map(|dependency| (visible_path(tcx, dependency), dependency)),
+                    .map(|dependency| (name_type(dependency), dependency)),
             );
             pending.extend(public_associated_constants(tcx, def, &path));
             let metadata = describe(tcx, def, &path, &mut named);
@@ -131,7 +132,7 @@ pub(super) fn describe_paths(
         pending = named
             .into_iter()
             .filter(|def| has_selected_native_crate(tcx, *def))
-            .map(|def| (visible_path(tcx, def), def))
+            .map(|def| (name_type(def), def))
             .filter(|(path, _)| !api_item_is_described(&facts, path))
             .collect();
     }

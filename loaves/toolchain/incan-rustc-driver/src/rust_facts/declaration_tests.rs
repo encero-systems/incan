@@ -139,6 +139,9 @@ fn rust_graph_declarations_share_published_signatures() -> TestResult {
     };
     assert_eq!(foreign.return_type, "value_owner::Value");
     assert_eq!(foreign.params[0].type_display, "value_owner::Value");
+    let path = "provider_native::foreign";
+    let raw = cache.get_with_origin(path)?.ok_or("missing foreign declaration")?;
+    check_bound_signatures(directory, &sysroot, &owner, &output, &raw)?;
     let selected = cache.get_with_origin(PATH)?.ok_or("missing published Rust item")?;
     let declaration = selected.declaration.ok_or("missing published declaration origin")?;
     let row = rust_signature_row(&declaration, &selected.item)?;
@@ -165,6 +168,75 @@ fn rust_graph_declarations_share_published_signatures() -> TestResult {
     );
     assert_eq!(record["semantic_digest"], digest);
     check_published_derive_macro(directory, &sysroot)
+}
+
+/// A separately bound crate may witness the type even though the provider never loaded it.
+fn check_bound_signatures(
+    directory: &Path,
+    sysroot: &Path,
+    owner: &Path,
+    provider: &Path,
+    raw: &incan_frontend::rust_abi_cache::NativeLookup,
+) -> TestResult {
+    let rustc = sysroot.join("bin/rustc");
+    let value = owner.join("libvalue_owner.rlib");
+    let mut externs = vec![("value_owner".into(), value.clone())];
+    for name in ["z_bridge", "a_bridge"] {
+        let artifact = compile(
+            &rustc,
+            &directory.join(name),
+            name,
+            "pub use value_owner::Value as Reached; pub use value_owner::Value as Other;",
+            &[("value_owner".into(), value.clone())],
+        )?;
+        externs.push((name.into(), artifact));
+    }
+    let mut index = LoafIndex::new([])?;
+    index.admit_rust_abi_cache(&provider.with_extension("incngraph.rustabi"))?;
+    let path = "provider_native::foreign";
+    for (bindings, expected) in [
+        (vec!["value_owner", "z_bridge"], "value_owner::Value"),
+        (vec!["z_bridge", "a_bridge"], "a_bridge::Other"),
+        (vec![], "value_owner::Value"),
+    ] {
+        let binding_names = bindings.into_iter().map(str::to_owned).collect::<BTreeSet<_>>();
+        let mut reader = super::RustcFacts {
+            sysroot: sysroot.to_owned(),
+            target: None,
+            externs: externs.clone(),
+            search: vec![owner.to_owned()],
+        };
+        reader.externs.retain(|(name, _)| binding_names.contains(name));
+        index.bind_rust_crates(
+            reader
+                .externs
+                .iter()
+                .map(|(name, root)| (name.as_str(), root.as_path())),
+        );
+        let facts = reader.extract_paths(
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            super::TypeRouteDemand {
+                index: &index,
+                missing: binding_names,
+                types: BTreeSet::new(),
+            },
+        )?;
+        let encoded = encode_native_facts(&facts)?;
+        index.add_rust_fact_cache(&BTreeSet::new(), Arc::new(RustAbiCache::decode_owned(encoded)?));
+        let selected = index.rust_abi_record(path).ok_or("missing selected Rust record")?;
+        assert_eq!(selected.declaration, raw.declaration);
+        assert_eq!(
+            selected.signature_row()?.ok_or("missing selected signature")?.signature,
+            raw.signature_row()?.ok_or("missing defining signature")?.signature,
+        );
+        let incan_lang::interop::RustItemKind::Function(function) = selected.item.kind else {
+            return Err("bound carrier is not a Rust function".into());
+        };
+        assert_eq!(function.return_type, expected);
+        assert_eq!(function.params[0].type_display, expected);
+    }
+    Ok(())
 }
 
 /// A derive appears in the source analysis under its exported macro name and form.
@@ -224,6 +296,18 @@ fn extracted_declarations_preserve_the_winning_rust_crate() -> TestResult {
     let own_bytes = extract_provider(&sysroot, own, None)?;
     let indexed_bytes = extract_provider(&sysroot, facade.clone(), Some(other.clone()))?;
     assert_eq!(indexed_bytes, extract_provider(&sysroot, facade, Some(other))?);
+
+    let names = ["provider_native".to_owned()];
+    let mut scoped = LoafIndex::new([])?;
+    let incidental = root.path().join("another_library.incngraph.rustabi");
+    fs::write(&incidental, &own_bytes)?;
+    scoped.admit_rust_abi_cache(&incidental)?;
+    scoped.declare_rust_crates(names);
+    assert!(scoped.rust_abi_item(PATH).is_none());
+    let published = root.path().join("provider_native.incngraph.rustabi");
+    fs::write(&published, &own_bytes)?;
+    scoped.admit_rust_abi_cache(&published)?;
+    assert!(scoped.rust_abi_item(PATH).is_some());
 
     let own = RustAbiCache::decode_owned(own_bytes)?;
     let selected = own.get_with_origin(PATH)?.ok_or("own item missing")?;

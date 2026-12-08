@@ -365,10 +365,9 @@ impl TypeChecker {
         })
     }
 
-    /// Complete native owner defaults from the admitted item before retaining each structural argument. Standard
-    /// collections use the existing carrier only after metadata proves every hidden argument equals its default;
-    /// other crates and nondefault allocators or hashers retain exact native storage. Rust aliases recursively freeze
-    /// their retained targets so value storage and method parameters cannot invent separate native owners.
+    /// Retain one structural arity for ordinary uses of the same native owner by filling defaults the unit can
+    /// link. A default that would add an unbound root and the arguments after it stay implicit for rustc to instantiate
+    /// from that declaration. Alias and standard collection projection resolve defaults to prove their storage.
     fn rust_storage_constructor(
         &self,
         base: &str,
@@ -408,8 +407,7 @@ impl TypeChecker {
                 ..
             }) = self.lookup_rust_item_metadata_for_path(&base).as_deref()
         {
-            self.complete_rust_owner_arguments(info, &mut arguments);
-            if info.alias_target.is_some() {
+            if info.alias_target.is_some() && self.complete_rust_owner_arguments(info, &mut arguments) {
                 let displays = arguments
                     .iter()
                     .map(super::helpers::render_resolved_type_as_rust_arg)
@@ -421,12 +419,15 @@ impl TypeChecker {
                 }
             }
             if base.starts_with("std::") || base.starts_with("alloc::") {
+                self.complete_rust_owner_arguments(info, &mut arguments);
                 let projected = self.rust_inference_constructor(&base, &arguments, parameters);
                 if matches!(&projected, ResolvedType::Generic(name, _)
                     if matches!(collections::from_str(name), Some(CollectionTypeId::List | CollectionTypeId::Dict | CollectionTypeId::Set)))
                 {
                     return self.rust_storage_resolved(&projected, parameters);
                 }
+            } else {
+                self.complete_bound_storage_defaults(info, &mut arguments, &base);
             }
         }
         let arguments = arguments
@@ -437,6 +438,24 @@ impl TypeChecker {
             ResolvedType::Named(base)
         } else {
             ResolvedType::Generic(base, arguments)
+        }
+    }
+
+    /// Add the contiguous, linkable prefix of omitted defaults using the checker's ordinary default conversion.
+    fn complete_bound_storage_defaults(
+        &self,
+        owner: &incan_lang::interop::RustTypeInfo,
+        arguments: &mut Vec<ResolvedType>,
+        anchor: &str,
+    ) {
+        while arguments.len() < owner.type_params.len()
+            && let Some(Some(display)) = owner.type_param_defaults.get(arguments.len())
+            && self.loaves.rust_default_roots_bound(display)
+        {
+            let Some(default) = self.owner_default(owner, arguments.len(), arguments, anchor) else {
+                break;
+            };
+            arguments.push(default);
         }
     }
 
@@ -771,8 +790,15 @@ fn has_native_storage(ty: &IncanType) -> bool {
 
 #[cfg(test)]
 mod storage_demand_tests {
-    use super::{Program, ResolvedType, TypeChecker, semantic_type_from_resolved};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
 
+    use incan_lang::interop::{RustItemKind, RustItemMetadata, RustTypeInfo, RustVisibility};
+
+    use super::{Program, ResolvedType, TypeChecker, semantic_type_from_resolved};
+    use crate::loaf_index::LoafIndex;
+
+    /// Freeze only the reachable native applications and leave a private trailing default to the bound owner.
     #[test]
     fn generic_defaults_enter_storage_only_through_selected_native_types() {
         let mut checker = TypeChecker::new();
@@ -794,5 +820,43 @@ mod storage_demand_tests {
         checker.publish_rust_storage_types(&Program::default());
         let structural = semantic_type_from_resolved(&selected);
         assert_eq!(checker.type_info.rust.storage_types.get(&structural), Some(&structural));
+
+        let mut loaves = LoafIndex::default();
+        let defaults = [
+            ("example::Wrapper", "hidden::private::Marker"),
+            ("example::PublishedDefault", "std::fs::File"),
+        ];
+        let items: BTreeMap<_, _> = defaults
+            .into_iter()
+            .map(|(owner, default)| {
+                let item = RustItemMetadata {
+                    canonical_path: owner.into(),
+                    definition_path: None,
+                    visibility: RustVisibility::Public,
+                    kind: RustItemKind::Type(RustTypeInfo {
+                        type_params: vec!["T".into(), "Marker".into()],
+                        type_param_defaults: vec![None, Some(default.into())],
+                        ..RustTypeInfo::default()
+                    }),
+                };
+                (owner.into(), item)
+            })
+            .collect();
+        loaves.add_rust_facts(&BTreeSet::new(), items);
+        checker.set_loaves(Arc::new(loaves));
+        let implicit = ResolvedType::Generic("example::Wrapper".into(), vec![ResolvedType::Int]);
+        let explicit = ResolvedType::Generic("example::Wrapper".into(), vec![ResolvedType::Int, ResolvedType::Bool]);
+        assert_eq!(checker.rust_storage_resolved(&implicit, &[]), implicit);
+        assert_eq!(checker.rust_storage_resolved(&explicit, &[]), explicit);
+
+        let implicit = ResolvedType::Generic("example::PublishedDefault".into(), vec![ResolvedType::Int]);
+        let explicit = ResolvedType::Generic(
+            "example::PublishedDefault".into(),
+            vec![ResolvedType::Int, ResolvedType::RustPath("std::fs::File".into())],
+        );
+        assert_eq!(
+            checker.rust_storage_resolved(&implicit, &[]),
+            checker.rust_storage_resolved(&explicit, &[]),
+        );
     }
 }
