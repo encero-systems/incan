@@ -79,7 +79,7 @@ pub fn publish_plan_records(
     products: &str,
     report: &str,
     admissions: &PlanAdmissions,
-) -> Result<Option<CompactAdmissionPin>, String> {
+) -> Result<PublishedPlanAdmissions, String> {
     let report_path = Path::new(report);
     let scalar = scalar_events(report_path)?;
     let publication = append_admitted_events(scalar, products, report_path, plan.functions.len(), admissions)?;
@@ -128,6 +128,14 @@ pub fn publish_plan_records(
         }
     }
     Ok(publication.compact)
+}
+
+/// Compact notes and native definition inputs published from the same authenticated module admissions.
+pub struct PublishedPlanAdmissions {
+    /// The note set a separate rustc process must authenticate against its independent selection.
+    pub pin: Option<CompactAdmissionPin>,
+    /// The already authenticated inputs for rustc running in the lowering process.
+    pub definitions: Vec<AdmittedDefinition>,
 }
 
 /// Write the unit's ordinary entry record and its lowering event, reusing a record already placed under the same
@@ -559,7 +567,7 @@ struct AdmittedPublication<'a> {
     scalar: Vec<LoweringEvent>,
     settled: Vec<SettledEvent<'a>>,
     page_events: Vec<LoweringEvent>,
-    compact: Option<CompactAdmissionPin>,
+    compact: PublishedPlanAdmissions,
 }
 
 /// Borrowed publication membership. A duplicate name is present but has no unique witness.
@@ -618,6 +626,7 @@ fn append_admitted_events<'a>(
     let mut restored = Vec::new();
     let mut page_events = Vec::new();
     let mut compact_notes = Vec::new();
+    let mut compact_definitions = Vec::new();
     let modules = admissions.modules();
     let candidates = modules
         .values()
@@ -672,13 +681,11 @@ fn append_admitted_events<'a>(
             } else {
                 None
             };
-            if compact.is_none() {
-                definitions.push(AdmittedDefinition {
-                    function: function.function.clone(),
-                    identity: function.identity.clone(),
-                    key: product.key.clone(),
-                    digest: product.digest.clone(),
-                });
+            let definition = product.definition(function);
+            if compact.is_some() {
+                compact_definitions.push(definition);
+            } else {
+                definitions.push(definition);
             }
             reported.insert(function.function.clone());
             restored.push(SettledEvent {
@@ -706,10 +713,13 @@ fn append_admitted_events<'a>(
         scalar,
         settled: restored,
         page_events,
-        compact: admissions
-            .selection()
-            .map(|_| compact_admission_pin(compact_notes))
-            .transpose()?,
+        compact: PublishedPlanAdmissions {
+            pin: admissions
+                .selection()
+                .map(|_| compact_admission_pin(compact_notes))
+                .transpose()?,
+            definitions: compact_definitions,
+        },
     })
 }
 
