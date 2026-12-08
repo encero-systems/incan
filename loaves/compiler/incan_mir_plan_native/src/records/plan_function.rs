@@ -159,6 +159,11 @@ fn validate_digest(digest: &str) -> Result<(), String> {
 
 /// Read the declared fingerprint of an authenticated positioned product without materializing its body or requests.
 pub(crate) fn projected_product_digest(view: &MappedView) -> Result<String, String> {
+    open_projected_product(view).map(|(digest, _)| digest)
+}
+
+/// Lend the native payload and its declared fingerprint from one authenticated positioned product.
+pub(crate) fn open_projected_product(view: &MappedView) -> Result<(String, MappedView), String> {
     let mut product = admit_root_view(
         view,
         PLAN_FUNCTION_ROOT,
@@ -166,8 +171,9 @@ pub(crate) fn projected_product_digest(view: &MappedView) -> Result<String, Stri
         "positioned Plan function",
     )?;
     let empty_inputs = items(&product.row.read_field(b"inputs")?)?.is_empty();
-    let function_len = view_len(&product.binary_view(b"funct_")?);
-    validate_product_header(&mut product, empty_inputs, function_len)
+    let function = product.binary_view(b"funct_")?;
+    let digest = validate_product_header(&mut product, empty_inputs, view_len(&function))?;
+    Ok((digest, function))
 }
 
 /// Validate the product header in both its native fingerprint and ordinary restore projections.

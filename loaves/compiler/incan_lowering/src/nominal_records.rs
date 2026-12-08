@@ -10,7 +10,9 @@ use incan_semantics_core::body_ir::{
 };
 use incan_semantics_core::semantic_digest::{enum_layout_witness, model_layout_witness, semantic_digest};
 use incan_semantics_core::stable_identity::StableDeclarationId;
-use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, SymbolOrigin};
+use incan_semantics_core::{
+    CanonicalSymbolId, CompilerNodeId, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin,
+};
 use internal_models_native::namespace_layout_records::PlanFrameWitness;
 use internal_models_native::namespace_nominal_records::NominalFrameFacts;
 use std::collections::{BTreeMap, HashMap};
@@ -247,7 +249,11 @@ impl RecordedLayouts {
         }
     }
 
-    /// Identify the exact selected placement and the call locators rebound by this invocation.
+    /// Identify the exact selected placement and any rebound call authority that can change the lowered Plan.
+    ///
+    /// The checked witness covers the caller's dependency signatures. A top-level source function's native name
+    /// uses that signature and its declaration identity, so moving only the callee's source anchor does not change
+    /// the already lowered caller. A body opened by this request still receives the current canonical locators.
     pub(crate) fn positioned_revision(
         &self,
         module: &str,
@@ -258,7 +264,10 @@ impl RecordedLayouts {
                 source, rebound_calls, ..
             } => Some((
                 source.positioned_revision()?,
-                (!rebound_calls.is_empty()).then_some(rebound_calls.as_ref()),
+                rebound_calls
+                    .iter()
+                    .any(|(previous, current)| !relocates_named_source_function(previous, current))
+                    .then_some(rebound_calls.as_ref()),
             )),
         }
     }
@@ -310,6 +319,19 @@ impl RecordedLayouts {
         }
         self.enums.get(&declaration.canonical).cloned()
     }
+}
+
+/// Recognize a canonical relocation whose only changed field is the position of a declared native call target.
+fn relocates_named_source_function(previous: &CanonicalSymbolId, current: &CanonicalSymbolId) -> bool {
+    matches!(previous.origin, SymbolOrigin::Module(_))
+        && previous.origin == current.origin
+        && previous.namespace == SymbolNamespace::OrdinaryLexical
+        && previous.namespace == current.namespace
+        && previous.kind == SemanticSourceTargetKind::Function
+        && previous.kind == current.kind
+        && previous.scope_discriminant.is_none()
+        && current.scope_discriminant.is_none()
+        && previous.declaration_name == current.declaration_name
 }
 
 /// Find the exact positioned frame in one authenticated, owner-ordered roster.

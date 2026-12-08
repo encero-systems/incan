@@ -133,6 +133,7 @@ pub fn lower_ordinary_bodies(
     let mut layout = (kind == "program" && directory.is_some() && record_report.is_some())
         .then(|| ModuleContext::new(inventories, context, &keyed, program.overflow_checks))
         .flatten();
+    let mut ordinary_routes = (kind == "program" && std::env::var_os("INCAN_NATIVE_TIMING").is_some()).then(Vec::new);
     let (mut members, mut recorded, mut resident) = (0, 0, 0);
     for (index, owner) in owners.iter().enumerate() {
         let positions = module_bodies.get(owner).map(Vec::as_slice).unwrap_or_default();
@@ -160,15 +161,30 @@ pub fn lower_ordinary_bodies(
             admitted_records,
         )?;
         match reused {
-            ModuleReuse::Members => members += 1,
+            ModuleReuse::Members(reason) => {
+                members += 1;
+                if let Some(routes) = &mut ordinary_routes {
+                    routes.push((owner.as_str(), reason));
+                }
+            }
             ModuleReuse::Recorded => recorded += 1,
             ModuleReuse::Resident => resident += 1,
         }
     }
-    if std::env::var_os("INCAN_NATIVE_TIMING").is_some()
-        && kind == "program"
+    if let Some(ordinary_routes) = ordinary_routes
         && let Ok(timestamp) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
     {
+        if let Ok(routes) = serde_json::to_string(&ordinary_routes) {
+            emit(
+                "native_timing",
+                "OVEN_TRACE",
+                &format!(
+                    "ordinary-modules\t{}\t{}\t{routes}",
+                    std::process::id(),
+                    timestamp.as_nanos()
+                ),
+            );
+        }
         emit(
             "native_timing",
             "OVEN_TRACE",

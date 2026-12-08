@@ -253,9 +253,9 @@ fn keyed_plan_naming_a_model_publishes_its_interface() -> Result<(), String> {
     Ok(())
 }
 
-/// A helper frame is part of the interface but has no independent graph body witness.
+/// A helper frame is witnessed by the caller's product and contributes to the complete interface.
 #[test]
-fn keyed_plan_carrying_a_frame_reports_the_plan_without_an_entry_event() -> Result<(), String> {
+fn keyed_plan_carrying_a_frame_publishes_the_interface_and_entry() -> Result<(), String> {
     let request = Request::new("frame")?;
     let caller = unit_function("main", 1);
     let frame = unit_function("__incan_closure_main_0", 2);
@@ -268,14 +268,8 @@ fn keyed_plan_carrying_a_frame_reports_the_plan_without_an_entry_event() -> Resu
     )?;
     publish_plan_records(&unit, &request.products, &request.report, &request.admissions)?;
     assert_eq!(request.interface_plan()?, unit);
-    assert!(request.entry_event()?.is_none());
-    assert!(
-        request
-            .refusals()?
-            .iter()
-            .any(|refusal| refusal.refusal.contains("helper frame carried")),
-        "a missing graph witness carried no lowering refusal"
-    );
+    assert!(request.entry_event()?.is_some());
+    assert!(request.refusals()?.is_empty());
     Ok(())
 }
 
@@ -563,7 +557,7 @@ fn verify_incomplete_compact_publication() -> Result<(), String> {
     assert_eq!(ordinary_events(&request)?, ["main"]);
     assert_eq!(file_access::read_file(&changed_path)?, changed_bytes);
     assert_eq!(request.interface_plan()?, unit);
-    assert!(request.entry_event()?.is_none());
+    assert!(request.entry_event()?.is_some());
     assert!(!request.report(ADMITTED_DEFINITIONS).is_file());
     require_exact_helper_definitions(&request, &unit, &evidence)?;
 
@@ -611,24 +605,7 @@ fn require_exact_helper_definitions(request: &Request, unit: &Plan, evidence: &A
     let encoded = file_access::read_file(&request.report(NATIVE_DEFINITIONS))?;
     assert!(decode_admitted_definitions(&encoded)? == definitions);
     assert_eq!(encoded, encode_admitted_definitions(&definitions)?);
-    let mut refused = request
-        .refusals()?
-        .into_iter()
-        .map(|refusal| (refusal.function, refusal.refusal))
-        .collect::<Vec<_>>();
-    refused.sort();
-    assert_eq!(
-        refused,
-        ["helper_a", "helper_z"]
-            .into_iter()
-            .map(|name| {
-                (
-                    name.to_owned(),
-                    "native-interface refuses a helper frame carried inside its caller's product".to_owned(),
-                )
-            })
-            .collect::<Vec<_>>()
-    );
+    assert!(request.refusals()?.is_empty());
     Ok(())
 }
 
@@ -1004,7 +981,7 @@ fn positioned_module_reopens_without_consulting_its_frames() -> Result<(), Strin
         encode_plan_module_with_reuse,
     };
     use incan_semantics_core::body_ir::BodyIrModule;
-    use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, SemanticSourceTargetKind};
+    use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, HirSourceSpan, SemanticSourceTargetKind};
     use sha2::{Digest, Sha256};
 
     use crate::plan_product_inputs::namespace_plan_frames;
@@ -1062,7 +1039,19 @@ fn positioned_module_reopens_without_consulting_its_frames() -> Result<(), Strin
     file_access::write_file(products.join(format!("{basename}.digest")), &digest)?;
     reopened.admissions = PlanAdmissions::with_selection(Some(positioned_selection(&digest, &output, [0x67; 32])));
     let mut selected = crate::RecordedLayouts::default();
-    selected.select_plan_frames("m", Arc::new(SealedRoster(revision)), Arc::default())?;
+    let imported = CanonicalSymbolId::module_declaration(
+        vec!["peer".into()],
+        "helper",
+        SemanticSourceTargetKind::Function,
+        HirSourceSpan::new(0, 10),
+    );
+    let mut displaced = imported.clone();
+    displaced.declaration_span = HirSourceSpan::new(11, 21);
+    selected.select_plan_frames(
+        "m",
+        Arc::new(SealedRoster(revision.clone())),
+        Arc::new(BTreeMap::from([(imported.clone(), displaced.clone())])),
+    )?;
     program.recorded = Arc::new(selected);
 
     let restored = lower_test_module(&mut reopened, &module, &mut program, SOURCE, &witnesses)?;
@@ -1075,15 +1064,22 @@ fn positioned_module_reopens_without_consulting_its_frames() -> Result<(), Strin
     );
     assert!(ordinary_events(&reopened)?.is_empty());
 
-    let mut changed = crate::RecordedLayouts::default();
-    changed.select_plan_frames("m", Arc::new(SealedRoster("2b".repeat(32))), Arc::default())?;
-    program.recorded = Arc::new(changed);
-    match lower_test_module(&mut reopened, &module, &mut program, SOURCE, &witnesses) {
-        Err(reason) => assert!(
-            reason.contains("whole module tried to read scalar position witnesses"),
-            "{reason}"
-        ),
-        Ok(_) => return Err("a different positioned companion reused the whole module".into()),
+    displaced.declaration_name = "different_helper".into();
+    let changed_inputs = [
+        ("2b".repeat(32), BTreeMap::new()),
+        (revision, BTreeMap::from([(imported, displaced)])),
+    ];
+    for (revision, rebindings) in changed_inputs {
+        let mut changed = crate::RecordedLayouts::default();
+        changed.select_plan_frames("m", Arc::new(SealedRoster(revision)), Arc::new(rebindings))?;
+        program.recorded = Arc::new(changed);
+        match lower_test_module(&mut reopened, &module, &mut program, SOURCE, &witnesses) {
+            Err(reason) => assert!(
+                reason.contains("whole module tried to read scalar position witnesses"),
+                "{reason}"
+            ),
+            Ok(_) => return Err("a different positioned companion or call target reused the whole module".into()),
+        }
     }
     Ok(())
 }

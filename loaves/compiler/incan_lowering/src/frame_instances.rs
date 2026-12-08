@@ -247,10 +247,10 @@ fn lower_instance_frame(
         file: frame.file,
     };
     let key = match products {
-        Some(transport) => instance_key(transport, context, program, frame.request, &source)?,
+        Some(transport) => Some(instance_key(transport, context, program, frame.request, &source)?),
         None => None,
     };
-    if let (Some(transport), Some(key)) = (products, &key) {
+    if let (Some(transport), Some(Ok(key))) = (products, &key) {
         sync_carriers(nominals, intrinsics);
         if let Some(product) = reused_instance(transport, context, program, key, nominals)? {
             retain_instance(&mut inventories.functions, names, product.function)?;
@@ -310,7 +310,7 @@ fn lower_instance_frame(
         runtime_unions,
         intrinsics,
     )?);
-    if let Some(transport) = products {
+    if let (Some(transport), Some(key)) = (products, &key) {
         sync_carriers(nominals, intrinsics);
         let lowered = (
             &retained_function,
@@ -318,7 +318,14 @@ fn lower_instance_frame(
             synthesized.as_slice(),
             pending.as_slice(),
         );
-        retain_instance_product(transport, context, program, key.as_ref(), lowered, nominals)?;
+        retain_instance_product(
+            transport,
+            context,
+            program,
+            key.as_ref().map_err(String::as_str),
+            lowered,
+            nominals,
+        )?;
     }
     retain_instance(&mut inventories.functions, names, retained_function)?;
     append_synthesized(&mut inventories.functions, names, synthesized)?;

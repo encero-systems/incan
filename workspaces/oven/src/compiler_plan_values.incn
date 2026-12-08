@@ -1,6 +1,6 @@
 """Select Bakery-admitted lowering products for one graph-record compiler activation."""
 
-from pub::incan_platform.store import Snapshot, Transaction, locate_value, stage_put
+from pub::incan_platform.store import Snapshot, Transaction, stage_put
 from std.fs import Path
 from pub::internal_models.records import ReadReceipt, ReadWitness, RecordKey, encode_record_key
 from compiler_source_projection import positioned_source_key
@@ -9,7 +9,10 @@ from compiler_body_keys import IDENTITY_PROFILE, body_key
 from compiler_plan_reads import PlanAuthority, PlanReads
 pub from compiler_plan_reads import LOWERING_PROFILE
 from compiler_body_values import CoveredBodyOwners, SelectedBodyPage
-from compiler_graph_records import EditCutoff, InputReaders, OutputSlot, OutputSlots, PlanImportReach, decode_record_key, evaluation_revision, family_slots, reusable_evaluation, reusable_family_records, select_slot_record, slot_output
+from compiler_graph_records import (
+    EditCutoff, InputReaders, OutputSlot, OutputSlots, PlanImportReach, decode_record_key, evaluation_record_key,
+    family_slots, reusable_evaluation, reusable_family_records, select_slot_record, slot_output,
+)
 from std.primitives.crumb.descriptions import Description
 from std.primitives.crumb.values import Value
 from pub::internal_models.crumb_rows import ModelField, model_description, required_value as crumb_field
@@ -20,7 +23,6 @@ from pub::incan_mir_plan import (
 )
 from std.encoding.hex import hexlify
 from std.primitives.hash import sha256
-from pub::incan_platform.error_text import store_result
 from record_pages import PageLane, encode_pages
 
 # Where each part of a kept slot sits in its tuple of a recorded plan-module selection.
@@ -350,16 +352,36 @@ def kept_entry(row: Value, origin: str) -> Result[SelectedPlanModule, str]:
     ))
 
 
-def kept_slot(selected: Snapshot, slot: OutputSlot, recorded: Dict[str, SelectedPlanModule], cutoff: EditCutoff) -> Result[Option[SelectedPlanModule], str]:
+def kept_slot(
+    selected: Snapshot, slot: OutputSlot, recorded: Dict[str, SelectedPlanModule], cutoff: EditCutoff, reads: PlanReads,
+) -> Result[Option[SelectedPlanModule], str]:
     """A recorded slot still valid: its entry and evaluation are as recorded and the edit's cutoff leaves it valid."""
     if slot.indexed not in recorded:
         return Ok(None)
     entry = recorded[slot.indexed]
     if entry.slot != slot.revision or cutoff.revalidates(entry.output):
         return Ok(None)
-    if evaluation_revision(selected, LOWERING_PROFILE, entry.output)? != entry.evaluation:
+    evaluation = reads.revision(selected, evaluation_record_key(LOWERING_PROFILE, entry.output))?
+    if evaluation == "" or evaluation != entry.evaluation:
         return Ok(None)
     return Ok(Some(entry))
+
+
+def select_kept_addresses(
+    graph: Snapshot, slots: Borrowed[list[OutputSlot]], recorded: Borrowed[Dict[str, SelectedPlanModule]],
+    cutoff: Borrowed[EditCutoff], reads: PlanReads,
+) -> Result[None, str]:
+    """Share one index walk for the current evaluation and mapped product of each still eligible slot."""
+    mut keys: list[str] = []
+    for slot in slots:
+        if slot.indexed in recorded:
+            let entry: Borrowed[SelectedPlanModule] = recorded[slot.indexed]
+            if entry.slot == slot.revision and not cutoff.revalidates(entry.output):
+                keys.append(evaluation_record_key(LOWERING_PROFILE, entry.output))
+                keys.append(entry.output)
+    if len(keys) == 0:
+        return Ok(None)
+    return reads.select_locations(graph, keys)
 
 
 def selected_slot(
@@ -384,8 +406,11 @@ def selected_slot(
                 witnessed.append(written)
                 if prior.request == prepared_product_request(prior.request.key) and prior.semantic_digest == prior.revision and chosen == prior.semantic_digest:
                     proofs[written] = prior.semantic_digest
+    evaluation = plan_reads.revision(selected, evaluation_record_key(LOWERING_PROFILE, output))?
+    if evaluation == "":
+        return Err("a selected plan module lost its evaluation revision")
     entry = SelectedPlanModule(
-        indexed=slot.indexed, slot=slot.revision, output=output, evaluation=evaluation_revision(selected, LOWERING_PROFILE, output)?,
+        indexed=slot.indexed, slot=slot.revision, output=output, evaluation=evaluation,
         module=value.module, value_digest=record.value_digest, namespace=record.namespace,
         certificate=record.receipt.preparation.rank_certificate, bound=bound,
         functions=[SelectedPlanFunction(identity=function.identity, symbol=function.symbol, function=function.function, key=function.key) for function in value.functions],
@@ -417,15 +442,14 @@ pub model ValueFrame:
     pub length: int
 
 
-pub def value_frame(selected: Snapshot, key: RecordKey) -> Result[Option[ValueFrame], str]:
+pub def value_frame(selected: Snapshot, value_key: str, reads: PlanReads) -> Result[Option[ValueFrame], str]:
     """
     The segment range holding a selected value: the value's frame past its key prefix (the key's length and the key).
     None for a store with no files, such as an in-memory one, or a value that is not a live frame.
     """
     if selected.root.placement.startswith("memory:"):
         return Ok(None)
-    value_key = encode_record_key(key)?
-    match store_result(locate_value(selected, value_key))?:
+    match reads.location(selected, value_key)?:
         None => return Ok(None)
         Some(location) =>
             if location.tombstone:
@@ -514,12 +538,14 @@ pub def select_plan_modules(
     if cutoff.active:
         recorded = recorded_plan_selection(selected, origin, plan_reads)?
     mut all_kept = len(recorded) != 0
-    for slot in family_slots(selected, PLAN_MODULE_FAMILY, LOWERING_PROFILE, slots)?:
+    indexed = family_slots(selected, PLAN_MODULE_FAMILY, LOWERING_PROFILE, slots)?
+    select_kept_addresses(selected, indexed, recorded, cutoff, plan_reads)?
+    for slot in indexed:
         mut entry = SelectedPlanModule(indexed="", slot="", output="", evaluation="", module="", value_digest="", namespace=0, certificate="", bound=false)
         no_functions: list[PlanModuleFunction] = []
         mut plan = PlanModuleValue(module="", functions=no_functions)
         mut events = false
-        match kept_slot(selected, slot, recorded, cutoff)?:
+        match kept_slot(selected, slot, recorded, cutoff, plan_reads)?:
             Some(found) =>
                 plan = PlanModuleValue(module=found.module, functions=[
                     PlanModuleFunction(identity=item.identity, symbol=item.symbol, function=item.function, key=item.key, event=b"")
@@ -549,7 +575,7 @@ pub def select_plan_modules(
         # store is offered by the frame that holds it, which the request's lease keeps in place; a page of a store
         # with no files travels as a copy.
         mut page = SelectedBodyPage(key=hexlify(entry.module.encode("utf-8")) + suffix, value=b"", digest=entry.value_digest)
-        match value_frame(selected, key)?:
+        match value_frame(selected, entry.output, plan_reads)?:
             Some(frame) =>
                 page.segment = frame.segment
                 page.offset = frame.offset

@@ -791,6 +791,9 @@ pub def family_slots(selected: Snapshot, family: str, profile: str, slots: Outpu
         return Err(f"invalid compiler output range for family {family} origin {slots.origin}")
     prefix = family_range(family, profile)? + slots.identity_profile + "\t" + slots.origin + "\t"
     excluded = set(slots.excluded)
+    let included: Option[set[str]] = match slots.included:
+        Some(names) => Some(set(names))
+        None => None
     mut listed: list[OutputSlot] = []
     for entry in entries_with_prefix(selected.root, selected.index, prefix).map_err((error) => f"{error.object}: {error.detail}")?:
         if let Some(location) = entry.location:
@@ -802,7 +805,7 @@ pub def family_slots(selected: Snapshot, family: str, profile: str, slots: Outpu
                 or fields[OUTPUT_IDENTITY_FIELD] in excluded
             ):
                 continue
-            if let Some(names) = slots.included:
+            if let Some(names) = included:
                 if fields[OUTPUT_IDENTITY_FIELD] not in names:
                     continue
             listed.append(OutputSlot(indexed=entry.key, revision=hexlify(location.digest)))

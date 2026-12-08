@@ -6,13 +6,14 @@ use std::path::Path;
 
 use internal_models_bindings::{MappedView, complete_view, take_mapped_bytes};
 
-use crate::records::plan_function::projected_product_digest;
+use crate::records::plan_function::{open_projected_product, projected_product_digest};
 use crate::records::plan_module::{
     WHOLE_ADMISSION, WHOLE_ADMISSION_SELECTOR, WholeModuleAdmission, whole_admission_fields,
 };
 use crate::wire::{
-    MAX_RECORD_BYTES, Schema, Shape, ShapeBody, ShapeField, Wire, WireField, admit_root_view, admit_row, boolean_value,
-    borrowed_text, decode_graph_row, encode_graph_row, items, number, required, text, tuple_items,
+    MAX_RECORD_BYTES, MappedAdmittedRow, Schema, Shape, ShapeBody, ShapeField, Wire, WireField, admit_root_view,
+    admit_row, boolean_value, borrowed_text, decode_graph_row, encode_graph_row, items, number, required, text,
+    tuple_items,
 };
 
 const EVENT: &[u8] = b"lowevt\x00";
@@ -413,6 +414,64 @@ pub(crate) fn projected_definition(
     symbol: &str,
     key: &str,
 ) -> Result<AdmittedDefinition, String> {
+    let mut event = positioned_event_row(view, module, function, symbol, key)?;
+    let digest = projected_product_digest(&event.binary_view(b"produc")?)?;
+    Ok(AdmittedDefinition {
+        function: function.to_owned(),
+        identity: symbol.to_owned(),
+        key: key.to_owned(),
+        digest,
+    })
+}
+
+/// The executable projection of one event from an authenticated positioned page.
+pub struct PositionedEvent {
+    /// The selected product's native fingerprint.
+    pub digest: String,
+    /// Native function and carried frame bytes borrowed from the page.
+    pub function: MappedView,
+    /// The page's independently recorded source positions for this executable.
+    pub positions: Vec<(i64, i64)>,
+    /// The positions of this finalized product's own nominal ordinals, in product order.
+    pub references: Vec<EventReference>,
+}
+
+/// Open the exact selected member using its recorded native bindings. The enclosing module already carries the
+/// generic requests and checked context, so their scalar encodings do not enter this executable projection.
+pub fn open_positioned_event(
+    view: &MappedView,
+    module: &str,
+    function: &str,
+    symbol: &str,
+    key: &str,
+) -> Result<PositionedEvent, String> {
+    let mut event = positioned_event_row(view, module, function, symbol, key)?;
+    let encoded = event.row.read_field(b"refere")?;
+    let references = items(&encoded)?
+        .iter()
+        .map(|field| read_reference(field, "invalid positioned Plan member nominal kind"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let positions = read_positions(&event.row.read_field(b"positi")?)?
+        .into_iter()
+        .map(|position| (position.line, position.column))
+        .collect();
+    let (digest, function) = open_projected_product(&event.binary_view(b"produc")?)?;
+    Ok(PositionedEvent {
+        digest,
+        function,
+        positions,
+        references,
+    })
+}
+
+/// Admit the event header and bind it to the independently selected module directory.
+fn positioned_event_row<'a>(
+    view: &'a MappedView,
+    module: &str,
+    function: &str,
+    symbol: &str,
+    key: &str,
+) -> Result<MappedAdmittedRow<'a>, String> {
     let mut event = admit_root_view(view, EVENT, &EVENT_SCHEMA, "positioned lowering event")?;
     if borrowed_text(&event.row.read_field(b"module")?)? != module
         || borrowed_text(&event.row.read_field(b"funct_")?)? != function
@@ -425,13 +484,7 @@ pub(crate) fn projected_definition(
     let role = borrowed_text(&role_field)?;
     let demand_field = event.row.read_field(b"demand")?;
     validate_event_role(role, borrowed_text(&demand_field)?)?;
-    let digest = projected_product_digest(&event.binary_view(b"produc")?)?;
-    Ok(AdmittedDefinition {
-        function: function.to_owned(),
-        identity: symbol.to_owned(),
-        key: key.to_owned(),
-        digest,
-    })
+    Ok(event)
 }
 
 /// Encode one explicit skipped producer.

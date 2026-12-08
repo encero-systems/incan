@@ -28,6 +28,7 @@ model PlanFrame:
     """Keep the original authenticated mapping and hash its opaque payload only when requested."""
 
     value: MappedView
+    address: Location
     digest: Option[str] = None
 
 
@@ -46,6 +47,12 @@ pub model PlanReads:
         """Return this request's exact indexed frame address without opening the value."""
         mut held = self.state.as_ref().borrow_mut()
         return held.deref_mut().location(selected, key)
+
+    pub def revision(self, selected: Snapshot, key: str) -> Result[str, str]:
+        """Return the revision at the address this request already authenticated, or empty for a missing frame."""
+        match self.location(selected, key)?:
+            Some(location) if not location.tombstone => return Ok(hexlify(location.digest))
+            _ => return Ok("")
 
     pub def handles(self, key: Borrowed[RecordKey]) -> bool:
         """Recognize the opaque values published by the lowering settlement."""
@@ -113,6 +120,9 @@ class PlanReadState:
     pub def location(mut self, selected: Snapshot, key: str) -> Result[Option[Location], str]:
         """Resolve an exact key against the same pinned graph, without reading its payload."""
         self.bind(selected)?
+        if key in self.frames:
+            let frame: Borrowed[PlanFrame] = self.frames[key]
+            return Ok(Some(frame.address))
         match self.locations.get(key):
             Some(found) => return Ok(found)
             None => return find(selected.root, selected.index, key).map_err((error) => index_failure(error).message())
@@ -180,7 +190,7 @@ class PlanReadState:
                 return Ok(false)
         match store_result(read_frame_cached(selected.root, key, selected_location, self.mappings))?:
             Lookup.Found(value) =>
-                self.frames[key] = PlanFrame(value=value)
+                self.frames[key] = PlanFrame(value=value, address=selected_location)
                 return Ok(true)
             Lookup.Absent | Lookup.Deleted =>
                 self.absent.add(key)
