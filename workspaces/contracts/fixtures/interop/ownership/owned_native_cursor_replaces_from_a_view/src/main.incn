@@ -1,0 +1,20 @@
+# behavior: A native cursor owns its explicit clone and can replace it from a borrowed child at each iteration
+# expect-stdout:
+#   true
+#   true
+#   6
+
+from rust::borrow_fixture import clones, document
+
+
+def main() -> None:
+    """Replace the owned cursor without updating the original tree."""
+    item = document()
+    mut current = item.clone()
+    for key in ["project", "count"]:
+        match current.get(key):
+            Some(child) => current = child
+            None => return
+    println(current.is_integer())
+    println(item.is_table())
+    println(clones())
