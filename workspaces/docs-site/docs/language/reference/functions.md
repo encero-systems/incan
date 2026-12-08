@@ -46,7 +46,7 @@ def main() -> None:
 
 ### Expressions that never return
 
-A call to `rust::std::process::exit` has the inferred type `Never` because control never returns to its caller. An expression that must evaluate a `Never` operand before performing its operation also has type `Never`. For a call, arguments are evaluated in written order until evaluation reaches a diverging argument. The remaining arguments and the call body are unreachable.
+A call to `rust::std::process::exit` has the inferred type `Never`, and control does not return from it to its caller. An expression that must evaluate a `Never` operand before performing its operation also has type `Never`. For a call, arguments are evaluated in written order until evaluation reaches a diverging argument. The remaining arguments and the call body are unreachable.
 
 An inferred slot of type `Never` can appear in a callable signature, binding or aggregate layout. Such a slot holds no value. An empty collection can still exist and be used when its inferred element or value type is `Never`.
 

@@ -169,6 +169,7 @@ jobs:
             ${{ runner.temp }}/release/**/*.sha256
             ${{ runner.temp }}/release/**/*.tsv
             ${{ runner.temp }}/release/**/*.txt
+            !${{ runner.temp }}/release/**/bakery/**
           if-no-files-found: warn
 
   # DD-0016: every release asset is signed keylessly from this workflow's own identity, in the one job that holds the
@@ -353,6 +354,7 @@ jobs:
             ${{ runner.temp }}/release/**/*.sha256
             ${{ runner.temp }}/release/**/*.tsv
             ${{ runner.temp }}/release/**/*.txt
+            !${{ runner.temp }}/release/**/bakery/**
           if-no-files-found: warn
 
   docs:
