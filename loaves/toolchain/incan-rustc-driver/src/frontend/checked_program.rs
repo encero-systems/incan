@@ -404,7 +404,7 @@ fn retained_namespace_bodies(
     modules: &[ParsedModule],
     authored: &[BodyIrModule],
     restored: &BTreeSet<String>,
-    rebound: &BTreeSet<PathBuf>,
+    rebound: &incan_driver::body_ir::NamespaceRebindings,
     records: &incan_frontend::checker_records::GraphBodyRecords,
     project: &Path,
     entry: usize,
@@ -420,7 +420,7 @@ fn retained_namespace_bodies(
             let callables = start..callable_end;
             let relative = source.file_path.strip_prefix(project).ok()?.to_str()?;
             if !records.retains_namespace(relative)
-                || (restored.contains(relative) && rebound.contains(&source.file_path))
+                || (restored.contains(relative) && rebound.contains_key(&source.file_path))
             {
                 return None;
             }
@@ -778,6 +778,7 @@ mod tests {
         modules[4].loaf_callables = callables;
         let mut program = CheckedProgram {
             body_evaluations: 0,
+            rebound_calls: Default::default(),
             retained_namespaces: vec![
                 RetainedNamespaceBody {
                     source: "src/empty.incn".into(),

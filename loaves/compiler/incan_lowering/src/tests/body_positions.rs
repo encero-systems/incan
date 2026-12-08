@@ -4,7 +4,8 @@ use incan_mir_plan_native::source_span;
 use incan_semantics_core::body_ir::{Block, ScopeId, Statement, StatementKind};
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind};
 use internal_models_native::namespace_layout_records::PlanFrameWitness;
-use std::sync::Mutex;
+use internal_models_native::namespace_nominal_records::NominalFrameFacts;
+use std::sync::{Arc, Mutex};
 
 use super::bodies::empty_body;
 use crate::body_positions::body_position_map;
@@ -17,12 +18,18 @@ struct SingleRead(Mutex<Option<Vec<PlanFrameWitness>>>);
 
 impl PlanFrameSource for SingleRead {
     /// Move the fixture's rows into the request, refusing a second attempted read.
-    fn read_plan_frames(&self) -> Result<Vec<PlanFrameWitness>, String> {
+    fn read_plan_frames(&self) -> Result<Arc<[PlanFrameWitness]>, String> {
         self.0
             .lock()
             .map_err(|_| "test reader lock poisoned")?
             .take()
+            .map(Arc::from)
             .ok_or_else(|| "namespace companion was read twice".to_owned())
+    }
+
+    /// This fixture exercises frame keys without any separately admitted layout facts.
+    fn read_nominal_frames(&self) -> Result<Arc<[NominalFrameFacts]>, String> {
+        Ok(Arc::default())
     }
 }
 
@@ -59,11 +66,12 @@ fn native_body_positions_keep_nested_order_and_utf8_offsets() -> Result<(), Stri
     producer.bodies.push(body.clone());
     recorded.select_plan_frames(
         &crate::classes::body_module_identity(&body)?,
-        Box::new(SingleRead(Mutex::new(Some(namespace_plan_frames(
+        Arc::new(SingleRead(Mutex::new(Some(namespace_plan_frames(
             &producer,
             text,
             &[&body.direct_call_id].into(),
         ))))),
+        Default::default(),
     )?;
     let required = |records| {
         ordinary_product_inputs(

@@ -363,7 +363,13 @@ const IMPORTED_OWNER_CASES: &[SourceMutRow<CanonicalSymbolId, String>] = &[
             assert_eq!(held[0].type_parameter_count, 2);
             module.nominal_declarations.extend(held);
             let templates = constructor_index(&module.nominal_declarations);
-            let retained = specialize_nominals_with_instances(&templates, &mut module, &[], &mut BTreeMap::new())?;
+            let retained = specialize_nominals_with_instances(
+                &templates,
+                &mut module,
+                &[],
+                &mut BTreeMap::new(),
+                &RecordedLayouts::default(),
+            )?;
             assert_eq!(
                 retained
                     .iter()

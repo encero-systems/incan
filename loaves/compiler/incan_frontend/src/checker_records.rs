@@ -58,6 +58,12 @@ impl GraphNamespaceInterface for crate::typechecker::CheckedNamespaceInterface {
     }
 }
 
+/// Independently authenticated namespace facts used before opening executable statements.
+pub trait NamespaceCallTargets: std::fmt::Debug + Send + Sync {
+    /// Return the exact positioned targets of this namespace that may need canonical rebinding.
+    fn read_targets(&self) -> Result<std::sync::Arc<[incan_semantics_core::CanonicalSymbolId]>, String>;
+}
+
 /// Immutable metadata shared by checking and a resident compiler's verified namespace body.
 #[derive(Debug, Clone)]
 pub struct GraphNamespaceHeader {
@@ -73,6 +79,8 @@ pub struct GraphNamespaceHeader {
     pub package_roots: Arc<[incan_semantics_core::CanonicalSymbolId]>,
     /// Stable Body IR owner ids paired with the lowering witnesses authenticated by this namespace's cold check.
     pub lowering_inputs: Arc<[(incan_semantics_core::CompilerNodeId, String)]>,
+    /// Independently authenticated input for replaying the source namespace's imported calls.
+    pub call_targets: Option<Arc<dyn NamespaceCallTargets>>,
 }
 
 /// An unchanged namespace admitted by its header. Its interface is materialized when a consumer needs it.
