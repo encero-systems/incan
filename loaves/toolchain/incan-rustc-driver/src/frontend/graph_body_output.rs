@@ -94,6 +94,26 @@ struct PendingNamespaceValue {
     lowering_inputs: Vec<Vec<String>>,
 }
 
+/// Checked facts accompanying the immutable published row, without a second copy of the executable bytes.
+struct PublishedNamespace {
+    header: Arc<GraphNamespaceHeader>,
+    scopes: Vec<ExecutableScopeWitness>,
+    preparation: Option<internal_models_native::namespace_layout_records::NamespacePlanningProjection>,
+}
+
+impl PublishedNamespace {
+    /// Keep a bounded mapped body from the same atomic output Oven will admit.
+    fn retain(self, output: &Path, index: usize, selected: &GraphBodyRecords) -> Result<(), String> {
+        let path = compiled_row_path(output, index);
+        let view = internal_models_native::compiled_body_rows::published_namespace_view(&path)?;
+        let digest = hex::encode(Sha256::digest(view.0.as_bytes()));
+        let body = internal_models_native::checker_records::published_namespace_body(&view)
+            .map_err(|error| format!("cannot open published namespace body {}: {error:?}", self.header.source))?;
+        selected.publish_namespace(self.header, digest, body, self.scopes, self.preparation);
+        Ok(())
+    }
+}
+
 /// One checked owner excluded from record reuse while retaining the reason for the full-source path.
 struct PendingBodyFallback {
     module: String,
@@ -693,8 +713,9 @@ impl GraphBodyOutput {
         let namespaces = self
             .namespaces
             .into_iter()
-            .map(|value| value.encode(selected))
+            .map(PendingNamespaceValue::encode)
             .collect::<Result<Vec<_>, _>>()?;
+        let (namespaces, retained): (Vec<_>, Vec<_>) = namespaces.into_iter().unzip();
         let body_count = values.len();
         let outputs = internal_models::CompiledBodyOutputs {
             namespaces,
@@ -732,13 +753,18 @@ impl GraphBodyOutput {
             self.scope_values,
             self.project_source_modules,
         )?;
+        for (index, namespace) in retained.into_iter().enumerate() {
+            if let Some(namespace) = namespace {
+                namespace.retain(&path, index, selected)?;
+            }
+        }
         publish(&checker_report_path(&path), vec![report])
     }
 }
 
 impl PendingNamespaceValue {
-    /// Prepare the one durable namespace value and register its exact decoded counterpart before Oven commits it.
-    fn encode(mut self, selected: &GraphBodyRecords) -> Result<internal_models::CompiledNamespaceValue, String> {
+    /// Prepare the one durable namespace value and return the metadata that will bind to its published row.
+    fn encode(mut self) -> Result<(internal_models::CompiledNamespaceValue, Option<PublishedNamespace>), String> {
         let mut package_roots = self
             .package_roots
             .iter()
@@ -746,6 +772,7 @@ impl PendingNamespaceValue {
             .collect::<Vec<_>>();
         package_roots.sort_unstable();
         let mut published_record = Vec::new();
+        let mut retained = None;
         if self.call_contracts.is_some() {
             let value = internal_models::GraphNamespaceValue {
                 module: self.module.clone(),
@@ -785,30 +812,30 @@ impl PendingNamespaceValue {
             });
             let owners = &header.lowering_inputs;
             if !owners.windows(2).any(|pair| pair[0].0.path() == pair[1].0.path()) {
-                let value_digest = hex::encode(Sha256::digest(&published_record));
-                selected.publish_namespace(
+                retained = Some(PublishedNamespace {
                     header,
-                    value_digest,
-                    value.body_ir,
-                    self.executable_scopes,
-                    self.preparation,
-                );
+                    scopes: self.executable_scopes,
+                    preparation: self.preparation,
+                });
             }
         }
-        Ok(internal_models::CompiledNamespaceValue {
-            module: self.module,
-            interface: self.interface,
-            identity_proof: self.identity_proof,
-            semantic_interface: self.semantic_interface,
-            member_witnesses: self.member_witnesses,
-            call_contracts: self.call_contracts,
-            call_reads: self.call_reads,
-            package_roots,
-            body_ir: self.body_ir,
-            dependencies: self.dependencies,
-            lowering_inputs: self.lowering_inputs,
-            published_record,
-        })
+        Ok((
+            internal_models::CompiledNamespaceValue {
+                module: self.module,
+                interface: self.interface,
+                identity_proof: self.identity_proof,
+                semantic_interface: self.semantic_interface,
+                member_witnesses: self.member_witnesses,
+                call_contracts: self.call_contracts,
+                call_reads: self.call_reads,
+                package_roots,
+                body_ir: self.body_ir,
+                dependencies: self.dependencies,
+                lowering_inputs: self.lowering_inputs,
+                published_record,
+            },
+            retained,
+        ))
     }
 }
 
@@ -1054,12 +1081,17 @@ fn publish_rows(
         }
     }
     for (index, row) in rows.into_iter().enumerate() {
-        let page = temporary.join(format!("{index:08}.crumb"));
+        let page = compiled_row_path(&temporary, index);
         std::fs::write(&page, row)
             .map_err(|error| format!("cannot write compiled graph output {}: {error}", page.display()))?;
     }
     std::fs::rename(&temporary, path)
         .map_err(|error| format!("cannot publish compiled graph output {}: {error}", path.display()))
+}
+
+/// Address one independently written compiler output in canonical publication order.
+fn compiled_row_path(output: &Path, index: usize) -> PathBuf {
+    output.join(format!("{index:08}.crumb"))
 }
 
 #[cfg(all(test, unix))]

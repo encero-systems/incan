@@ -7,10 +7,14 @@ use crate::checker_record_models::{
 };
 use crate::checker_records::{CHECKER_PROFILE, decode_owned_record, validate_package_roots};
 use crate::crumb_rows::{ModelField, decode_rows, encode_rows, model_description, required_value};
+use crate::graph_crumb_fields::{GraphRowInput, admit_graph_input, graph_read_budget};
 use crate::record_lengths::record_length;
 use crate::settled_call_reads::{call_read_values, decoded_call_reads};
 use CodecFault::{Limit, LimitExceeded, Malformed};
-use internal_models_bindings::{Description, RowRecord, Value, ValueField};
+use internal_models_bindings::{
+    Description, MappedView, RowRecord, Value, ValueField, binary_field_at, complete_view, map_immutable_file,
+    row_field_count, row_key,
+};
 use std::collections::HashSet;
 
 const MAX_ROW_BYTES: i64 = 67_108_864;
@@ -124,6 +128,25 @@ pub fn decode_compiled_body_row(encoded: &[u8]) -> Result<CompiledBodyOutput, Co
         READING_FALLBACK_SELECTOR => CompiledBodyOutput::Fallback(decode_compiled_body_fallback(value, true)?),
         _ => return Err(Malformed),
     })
+}
+
+/// Lend the durable namespace from its just-published transport row without copying independent outputs.
+pub fn published_namespace_view(path: &std::path::Path) -> Result<MappedView, String> {
+    let path = path.to_str().ok_or("compiled namespace report path is not UTF-8")?;
+    let mapping = map_immutable_file(&path.to_owned())?;
+    let view = complete_view(&mapping).ok_or("compiled namespace has no mapped output")?;
+    let mut budget = graph_read_budget()?;
+    let rows = admit_graph_input(
+        GraphRowInput::Mapped(&view),
+        &published_namespace_description(),
+        &mut budget,
+        MAX_ROW_BYTES,
+    )?;
+    if row_key(&rows, 0) != PUBLISHED_NAMESPACE_SELECTOR || row_field_count(&rows, 0) != 7 {
+        return Err("published compiler output does not hold a namespace row".into());
+    }
+    binary_field_at(&rows, 0, &b"record".to_vec(), &mut budget)
+        .map_err(|error| format!("cannot open published namespace row: {error:?}"))
 }
 
 /// Sum the raw field bytes of one namespace, refusing an oversized contract list first.
