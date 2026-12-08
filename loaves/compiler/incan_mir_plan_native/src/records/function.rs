@@ -1053,6 +1053,10 @@ fn store_target(target: &CalleeKind, remap: &mut NominalRemap) -> Result<StoredT
         }
         // The formatted carrier names its model or enum by product-local ordinal, like any stored type.
         CalleeKind::FormatValue(ty, debug) => StoredTarget::FormatValue(store_type(ty, remap)?, *debug),
+        CalleeKind::FieldMetadata(owner, carrier) => StoredTarget::FieldMetadata(
+            remap.slot(NominalKind::Model, *owner, "")?.index,
+            remap.slot(NominalKind::Model, *carrier, "")?.index,
+        ),
         // A static cell is named by its declaration, through a product-local ordinal like a model or enum.
         CalleeKind::StaticLoad(slot) => StoredTarget::StaticLoad(remap.slot(NominalKind::Static, *slot, "")?.index),
         CalleeKind::StaticStore(slot) => StoredTarget::StaticStore(remap.slot(NominalKind::Static, *slot, "")?.index),
@@ -1100,6 +1104,10 @@ fn restore_target(target: &StoredTarget, remap: &mut NominalRemap) -> Result<Cal
         StoredTarget::Instantiated(identity, arguments) => CalleeKind::Instantiated(
             restore_runtime_binding(identity, remap)?,
             restore_types(arguments, remap)?,
+        ),
+        StoredTarget::FieldMetadata(owner, carrier) => CalleeKind::FieldMetadata(
+            remap.slot(NominalKind::Model, *owner, "")?.index,
+            remap.slot(NominalKind::Model, *carrier, "")?.index,
         ),
         StoredTarget::CloneModel(ordinal) => {
             let slot = remap.slot(NominalKind::Model, *ordinal, "")?;
