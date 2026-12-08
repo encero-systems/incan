@@ -1,5 +1,7 @@
 //! Source-backed declarations, native bridges and statics, and library layout, enum and argument verification.
 
+use std::collections::BTreeSet;
+
 use super::{
     CalleeKind, Carrier, Plan, PlanError, PlanType, Sources, TerminatorKind, TyCtxt, ast, callees, declarations, types,
     union_debug, validation, value_enum_serde,
@@ -89,14 +91,25 @@ pub(super) fn native_static_items(plan: &Plan, sources: &Sources<'_>) -> Result<
 }
 
 /// Reject synthesized nominal clones without a native Clone implementation before rustc constructs their MIR.
-pub(super) fn verify_planned_clone_bounds(tcx: TyCtxt<'_>, plan: &Plan) -> Result<(), PlanError> {
+pub(super) fn verify_planned_clone_bounds(
+    tcx: TyCtxt<'_>,
+    plan: &Plan,
+    verification: &mut super::VerifiedExternals,
+) -> Result<(), PlanError> {
+    let mut verified = BTreeSet::new();
     for block in plan.functions.iter().flat_map(|function| &function.blocks) {
         let TerminatorKind::Call(callee, ..) = &block.terminator.kind else {
             continue;
         };
-        if matches!(callee.kind, CalleeKind::CloneEnum(..) | CalleeKind::CloneModel(..)) {
+        let owner = match &callee.kind {
+            CalleeKind::CloneEnum(_, name) => (true, name.as_str()),
+            CalleeKind::CloneModel(_, name) => (false, name.as_str()),
+            _ => continue,
+        };
+        // A synthesized clone name selects one native owner in the active Plan. Keep its first refusal.
+        if verified.insert(owner) {
             let (definition, arguments) = crate::terminators::call_instance(tcx, callee)?;
-            callees::verify_bounds(tcx, definition, arguments)?;
+            verification.verify_bounds(tcx, definition, arguments)?;
         }
     }
     Ok(())
@@ -119,11 +132,19 @@ pub(super) fn has_opaque_return_abi(tcx: TyCtxt<'_>, output: rustc_middle::ty::T
 /// Check every retained native layout against metadata. A field whose planned type is not its native type becomes
 /// opaque in a refined plan, which is validated again: any read, write or construction relying on that field is then
 /// refused, while the layout's other fields stay usable. No refinement is needed when every planned type matches.
-pub(super) fn verify_library_layouts(tcx: TyCtxt<'_>, plan: &Plan) -> Result<Option<Plan>, PlanError> {
+pub(super) fn verify_library_layouts(
+    tcx: TyCtxt<'_>,
+    plan: &Plan,
+    verification: &mut super::VerifiedExternals,
+) -> Result<Option<Plan>, PlanError> {
     let mut opaque = Vec::new();
     for (owner, model) in plan.models.iter().enumerate() {
         if !model.library_item.is_empty() {
-            opaque.extend(verify_library_layout(tcx, model)?.into_iter().map(|slot| (owner, slot)));
+            opaque.extend(
+                verify_library_layout(tcx, model, verification)?
+                    .into_iter()
+                    .map(|slot| (owner, slot)),
+            );
         }
     }
     if opaque.is_empty() {
@@ -148,9 +169,10 @@ pub(super) fn verify_library_layouts(tcx: TyCtxt<'_>, plan: &Plan) -> Result<Opt
 /// bounds. Fields keep their names in order, and a field marked public must be public in metadata. Return the slots
 /// whose planned type is not the field's instantiated native type, for the caller to make opaque. An opaque carrier
 /// grants no projection; a field-bearing layout requires a native struct after alias instantiation.
-pub(super) fn verify_library_layout(
+fn verify_library_layout(
     tcx: TyCtxt<'_>,
     model: &crate::plan::ModelDeclaration,
+    verification: &mut super::VerifiedExternals,
 ) -> Result<Vec<usize>, PlanError> {
     let invalid = |reason: &str| PlanError::Unsupported {
         function: model.library_item.clone(),
@@ -171,7 +193,7 @@ pub(super) fn verify_library_layout(
         ));
     }
     let arguments = callees::arguments(tcx, def, &model.library_type_arguments)?;
-    callees::verify_bounds(tcx, def, arguments)?;
+    verification.verify_bounds(tcx, def, arguments)?;
     let copy = derives::as_str(DeriveId::Copy);
     if model.derives.iter().any(|derive| derive == copy) {
         let native = tcx.type_of(def).instantiate(tcx, arguments).skip_normalization();
@@ -229,7 +251,11 @@ pub(super) fn verify_library_layout(
 /// Check the concrete SDK enum's argument count, bounds, ordered variants and instantiated payload types against
 /// native metadata. Variant indices select rustc's own constructors and discriminants, including explicit tags.
 /// Generic templates never authorize storage; retained Copy and Clone capabilities must hold for the concrete type.
-pub(super) fn verify_library_enum(tcx: TyCtxt<'_>, value: &crate::plan::EnumDeclaration) -> Result<(), PlanError> {
+pub(super) fn verify_library_enum(
+    tcx: TyCtxt<'_>,
+    value: &crate::plan::EnumDeclaration,
+    verification: &mut super::VerifiedExternals,
+) -> Result<(), PlanError> {
     let invalid = |reason: &str| PlanError::Invalid {
         function: value.library_item.clone(),
         reason: reason.into(),
@@ -246,7 +272,7 @@ pub(super) fn verify_library_enum(tcx: TyCtxt<'_>, value: &crate::plan::EnumDecl
         return Err(invalid("unsupported stdlib enum variant count differs from metadata"));
     }
     let arguments = callees::arguments(tcx, def, &value.library_type_arguments)?;
-    callees::verify_bounds(tcx, def, arguments)?;
+    verification.verify_bounds(tcx, def, arguments)?;
     if value
         .derives
         .iter()
@@ -263,7 +289,7 @@ pub(super) fn verify_library_enum(tcx: TyCtxt<'_>, value: &crate::plan::EnumDecl
         .any(|derive| derives::from_str(derive) == Some(DeriveId::Clone))
     {
         let owner = rustc_middle::ty::Ty::new_adt(tcx, tcx.adt_def(def), arguments);
-        callees::verify_bounds(tcx, callees::clone_method(tcx)?, tcx.mk_args(&[owner.into()]))?;
+        verification.verify_bounds(tcx, callees::clone_method(tcx)?, tcx.mk_args(&[owner.into()]))?;
     }
     for (variant, planned) in declared.iter().zip(&value.variants) {
         if variant.name.as_str() != planned.name || variant.fields.len() != planned.fields.len() {
@@ -374,7 +400,11 @@ pub(super) fn instantiate_generic_externals(tcx: TyCtxt<'_>, plan: &Plan) -> Res
 
 /// Check every foreign alias's arity and parameter kinds before any native type query can expand an alias.
 /// Bounds follow argument dependency order, so an invalid child cannot surface as a Rust alias diagnostic first.
-pub(super) fn verify_library_argument_profiles(tcx: TyCtxt<'_>, plan: &Plan) -> Result<(), PlanError> {
+pub(super) fn verify_library_argument_profiles(
+    tcx: TyCtxt<'_>,
+    plan: &Plan,
+    verification: &mut super::VerifiedExternals,
+) -> Result<(), PlanError> {
     for model in plan.models.iter().filter(|model| !model.library_item.is_empty()) {
         let def = callees::native_type_item(tcx, &model.library_item)?;
         if tcx.def_kind(def) == rustc_hir::def::DefKind::Trait {
@@ -406,7 +436,7 @@ pub(super) fn verify_library_argument_profiles(tcx: TyCtxt<'_>, plan: &Plan) -> 
             continue;
         }
         let arguments = callees::arguments(tcx, def, &model.library_type_arguments)?;
-        callees::verify_bounds(tcx, def, arguments)?;
+        verification.verify_bounds(tcx, def, arguments)?;
     }
     Ok(())
 }
