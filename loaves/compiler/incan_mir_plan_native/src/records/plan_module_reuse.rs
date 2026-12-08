@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{EventReference, ExternalFunction};
+use crate::{EnumDeclaration, EventReference, ExternalFunction};
 
 /// Compiler-authored attachment to a Plan module. The selected page digest authenticates this attachment together
 /// with the executable products; the context binds it to the checked program and native layout used to produce it.
@@ -19,6 +19,9 @@ pub struct PlanModuleReuse {
     pub externals: Vec<ExternalFunction>,
     /// Checked generic requests in first demand order, in their existing producer encoding.
     pub requests: Vec<Vec<u8>>,
+    /// Intrinsic carriers introduced in lowering order after the context's exact carrier prefix.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub carriers: Vec<EnumDeclaration>,
 }
 
 /// A checked function's contribution beside its independently stored positioned product.
@@ -76,6 +79,9 @@ impl PlanModuleReuse {
         let mut names = BTreeSet::new();
         if self.members.is_empty() || self.members.len() > 65_536 {
             return Err("invalid Plan module member count".into());
+        }
+        if self.carriers.len() > 65_536 {
+            return Err("invalid Plan module carrier count".into());
         }
         for member in &self.members {
             if member.line < 1 {
