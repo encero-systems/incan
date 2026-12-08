@@ -321,7 +321,7 @@ def registered_snapshot(root: Path, view: str, manifest: Option[Snapshot]) -> Re
             return Ok(selected)
 
 
-def admit_manifest(
+pub def admit_manifest(
     root: Path, generation: int, digest: str, view: str, manifest: Option[Snapshot],
 ) -> Result[Snapshot, StoreError]:
     """Select from this request's immutable inventory only when CURRENT proves it is still the selected manifest."""
