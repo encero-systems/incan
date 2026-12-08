@@ -3,7 +3,7 @@
 from std.fs import Path
 from std.json import JsonValue
 from files import json_text, read_json
-from home import StandardPackage, configured_stdlib, standard_packages
+from home import StandardPackage, configured_stdlib, standard_library_dir, standard_packages
 from intake import ManifestReader
 from json_fields import required_text
 from loaf_local_graph import LocalFacet
@@ -28,13 +28,13 @@ pub model LibrarySources:
 pub def toolchain_sources(toolchain: Toolchain, mut reads: SourceReads) -> Result[LibrarySources, str]:
     """Use source-selected providers when INCAN_STDLIB points into a checkout, otherwise use installed evidence."""
     packages = standard_packages()?
-    if let Some(stdlib) = configured_stdlib():
-        repository = match enclosing_checkout(Path(stdlib))?:
+    if configured_stdlib() is not None:
+        source = standard_library_dir()?
+        repository = match enclosing_checkout(source)?:
             Some(root) => root
             None => return Err("INCAN_STDLIB must name a checkout's standard Loaves")
         facets = support_facets(repository, rust_compiler(toolchain), packages)?
         mut registry = read_registry_units(Path(toolchain.registry_units))?
-        source = Path(stdlib).resolve().map_err((error) => error.message())?
         bind_standard_registry_facets(registry, source, facets, toolchain.native_closures)?
         selected = resolve_registry(registry, facets, "release")?
         records = production_source_records(repository, facets, selected, packages, reads)?

@@ -16,7 +16,7 @@ from features import FeatureRequest
 from files import make_directory, read, read_json, write
 from json_fields import required_items, required_text, string_value
 from git_store import GitStore
-from intake import ManifestReader, admission_lines, admitted_digest
+from intake import ManifestReader, admission_lines, admitted_digest, library_source
 from local_admission import loaf_entries
 from loaf_sources import rust_source_tree, unit_source_files
 from clove_units import expanded
@@ -45,6 +45,9 @@ pub def test_project_source_identity_follows_the_selected_loaves(mut env: TestEn
         consumer(root.joinpath("app"), "../leaf")?
     write(first.joinpath("loaf.toml"), "[workspace]\nmembers = [\"app\", \"leaf\"]\n")?
     before = project_digest(first)?
+    alias = scratch.path().joinpath("project-alias")
+    io_result(alias.symlink_to(first))?
+    assert project_digest(alias)? == before, "the project alias produced another source identity"
     assert project_digest(second)? == before, "the admitted copy and the live member name different sources"
     write(first.joinpath("leaf/src/lib.incn"), library("42"))?
     dependency = project_digest(first)?
@@ -57,6 +60,21 @@ pub def test_project_source_identity_follows_the_selected_loaves(mut env: TestEn
     write(manifest, read(manifest)?.replace("leaf = ", "other = "))?
     assert project_digest(first)? != entry, "a dependency declaration edit kept the same identity"
     assert not lock_path(first.joinpath("app")).is_file(), "the source question published a lock"
+    return Ok(None)
+
+
+pub def test_a_source_root_alias_names_the_same_library() -> Result[None, str]:
+    """Resolving the project and source directory aliases gives the library's physical name before discovery."""
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("leaf")
+    leaf(root, "41")?
+    expected = io_result(root.joinpath("src/lib.incn").resolve())?
+    alias = scratch.path().joinpath("leaf-alias")
+    io_result(alias.symlink_to(root))?
+    io_result(root.joinpath("source-alias").symlink_to(root.joinpath("src")))?
+    manifest = root.joinpath("loaf.toml")
+    write(manifest, read(manifest)? + "\n[build]\nsource-root = \"source-alias\"\n")?
+    assert library_source(alias)? == expected
     return Ok(None)
 
 
