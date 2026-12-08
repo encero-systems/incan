@@ -89,14 +89,18 @@ pub(super) fn native_static_items(plan: &Plan, sources: &Sources<'_>) -> Result<
 }
 
 /// Reject synthesized nominal clones without a native Clone implementation before rustc constructs their MIR.
-pub(super) fn verify_planned_clone_bounds(tcx: TyCtxt<'_>, plan: &Plan) -> Result<(), PlanError> {
+pub(super) fn verify_planned_clone_bounds(
+    tcx: TyCtxt<'_>,
+    plan: &Plan,
+    verification: &mut super::VerifiedExternals,
+) -> Result<(), PlanError> {
     for block in plan.functions.iter().flat_map(|function| &function.blocks) {
         let TerminatorKind::Call(callee, ..) = &block.terminator.kind else {
             continue;
         };
         if matches!(callee.kind, CalleeKind::CloneEnum(..) | CalleeKind::CloneModel(..)) {
             let (definition, arguments) = crate::terminators::call_instance(tcx, callee)?;
-            callees::verify_bounds(tcx, definition, arguments)?;
+            verification.verify_bounds(tcx, definition, arguments)?;
         }
     }
     Ok(())
@@ -229,7 +233,11 @@ pub(super) fn verify_library_layout(
 /// Check the concrete SDK enum's argument count, bounds, ordered variants and instantiated payload types against
 /// native metadata. Variant indices select rustc's own constructors and discriminants, including explicit tags.
 /// Generic templates never authorize storage; retained Copy and Clone capabilities must hold for the concrete type.
-pub(super) fn verify_library_enum(tcx: TyCtxt<'_>, value: &crate::plan::EnumDeclaration) -> Result<(), PlanError> {
+pub(super) fn verify_library_enum(
+    tcx: TyCtxt<'_>,
+    value: &crate::plan::EnumDeclaration,
+    verification: &mut super::VerifiedExternals,
+) -> Result<(), PlanError> {
     let invalid = |reason: &str| PlanError::Invalid {
         function: value.library_item.clone(),
         reason: reason.into(),
@@ -246,7 +254,7 @@ pub(super) fn verify_library_enum(tcx: TyCtxt<'_>, value: &crate::plan::EnumDecl
         return Err(invalid("unsupported stdlib enum variant count differs from metadata"));
     }
     let arguments = callees::arguments(tcx, def, &value.library_type_arguments)?;
-    callees::verify_bounds(tcx, def, arguments)?;
+    verification.verify_bounds(tcx, def, arguments)?;
     if value
         .derives
         .iter()
@@ -263,7 +271,7 @@ pub(super) fn verify_library_enum(tcx: TyCtxt<'_>, value: &crate::plan::EnumDecl
         .any(|derive| derives::from_str(derive) == Some(DeriveId::Clone))
     {
         let owner = rustc_middle::ty::Ty::new_adt(tcx, tcx.adt_def(def), arguments);
-        callees::verify_bounds(tcx, callees::clone_method(tcx)?, tcx.mk_args(&[owner.into()]))?;
+        verification.verify_bounds(tcx, callees::clone_method(tcx)?, tcx.mk_args(&[owner.into()]))?;
     }
     for (variant, planned) in declared.iter().zip(&value.variants) {
         if variant.name.as_str() != planned.name || variant.fields.len() != planned.fields.len() {
