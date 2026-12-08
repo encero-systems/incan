@@ -7,6 +7,7 @@ use super::{
     RustTypeMetadataCompleteness, RustTypeShape, RustVariantInfo, RustVisibility, Ty, TyCtxt, TypeFoldable, TypeFolder,
     display, macro_forms, resolve, sym, ty, visible_path,
 };
+use incan_lang::interop::RustImplPredicateEvidence;
 
 /// Fold signature constants under their declaring item's environment without normalizing aliases or opaque types.
 /// Concrete array lengths must cross the metadata boundary as values; unresolved generic constants stay explicit.
@@ -560,8 +561,51 @@ pub(super) fn recorded_impl_template(
             .collect(),
         type_arguments: reference.args.types().skip(1).map(|ty| display(tcx, ty)).collect(),
         bounds: trait_bounds(tcx, implementation, named),
+        predicate_evidence: Some(impl_predicate_evidence(tcx, implementation)),
         associated_type_bindings,
     })
+}
+
+/// Record static outlives obligations and flag clause forms whose identities the declaration row cannot express.
+/// Coverage applies only to the predicates of this template, not to the universe of its possible implementations.
+fn impl_predicate_evidence(tcx: TyCtxt<'_>, implementation: DefId) -> RustImplPredicateEvidence {
+    let reference = tcx
+        .impl_trait_ref(implementation)
+        .instantiate_identity()
+        .skip_normalization();
+    let mut complete = reference.args.iter().skip(1).all(|arg| arg.as_type().is_some());
+    let mut static_types = Vec::new();
+    for (clause, _) in tcx.predicates_of(implementation).predicates {
+        let clause = clause.kind();
+        if !clause.bound_vars().is_empty() {
+            complete = false;
+            continue;
+        }
+        match clause.skip_binder() {
+            ty::ClauseKind::Trait(predicate)
+                if predicate.polarity == ty::PredicatePolarity::Positive
+                    && predicate
+                        .trait_ref
+                        .args
+                        .iter()
+                        .skip(1)
+                        .all(|arg| arg.as_type().is_some()) => {}
+            ty::ClauseKind::Projection(predicate)
+                if predicate.term.as_type().is_some()
+                    && predicate
+                        .projection_term
+                        .args
+                        .iter()
+                        .skip(1)
+                        .all(|arg| arg.as_type().is_some()) => {}
+            ty::ClauseKind::TypeOutlives(predicate) if predicate.1 == tcx.lifetimes.re_static => {
+                static_types.push(display(tcx, predicate.0));
+            }
+            ty::ClauseKind::RegionOutlives(predicate) if predicate.0 == tcx.lifetimes.re_static => {}
+            _ => complete = false,
+        }
+    }
+    RustImplPredicateEvidence { static_types, complete }
 }
 
 /// Include positive trait templates from both blanket and concrete self-type buckets, independently of any cached
@@ -668,6 +712,7 @@ pub(super) fn trait_info(tcx: TyCtxt<'_>, def: DefId, named: &mut HashSet<DefId>
     RustTraitInfo {
         bounds: trait_bounds(tcx, def, named),
         implementations: trait_implementations(tcx, def, &mut HashSet::new()),
+        is_auto_trait: Some(tcx.trait_is_auto(def)),
         is_in_prelude: resolve(tcx, "std::prelude::rust_2024", false).is_some_and(|prelude| {
             tcx.module_children(prelude)
                 .iter()

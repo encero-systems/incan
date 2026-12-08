@@ -538,6 +538,7 @@ mod tests {
         let path = "core::clone::Clone";
         let implementations = vec![
             RustImplementedTrait {
+                predicate_evidence: None,
                 path: path.into(),
                 mutable_reference: false,
                 self_type: "[T; N]".into(),
@@ -553,6 +554,7 @@ mod tests {
                 associated_type_bindings: Vec::new(),
             },
             RustImplementedTrait {
+                predicate_evidence: None,
                 path: path.into(),
                 mutable_reference: false,
                 self_type: "u8".into(),
@@ -568,6 +570,7 @@ mod tests {
             definition_path: None,
             visibility: RustVisibility::Public,
             kind: RustItemKind::Trait(RustTraitInfo {
+                is_auto_trait: None,
                 is_in_prelude: true,
                 type_params: Vec::new(),
                 bounds: Vec::new(),
