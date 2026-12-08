@@ -65,7 +65,7 @@ pub def standard_library_dir() -> Result[Path, str]:
     toolchain ships in its `stdlib` directory (a target's support ships its own, so its page names them).
     """
     if let Some(configured) = configured_stdlib():
-        return Ok(Path(configured))
+        return Path(configured).resolve().map_err((error) => f"cannot resolve INCAN_STDLIB: {error.message()}")
     shipped = toolchain_directory()?.joinpath("stdlib")
     if shipped.is_dir():
         return Ok(shipped)
@@ -80,14 +80,14 @@ pub def standard_packages(reader: ManifestReader = ManifestReader()) -> Result[l
         page = installation(directory)?
         return Ok([StandardPackage(name=manifest.intent.name, root=manifest.root) for manifest in page.manifests])
     directory = standard_library_dir()?
-    root = directory.0
     mut packages: list[StandardPackage] = []
     match directory.iterdir():
         Err(error) => return Err(f"the standard library: cannot {error.message()}")
         Ok(entries) =>
             for entry in entries:
                 if entry.joinpath("loaf.toml").is_file():
-                    match load_project(entry, reader):
+                    canonical = entry.resolve().map_err((error) => f"cannot resolve standard Loaf: {error.message()}")?
+                    match load_project(canonical, reader):
                         Err(error) => return Err(error.message())
                         Ok(project) => packages.append(StandardPackage(name=project.intent.name, root=project.root))
     mut by_name: Dict[str, StandardPackage] = {}

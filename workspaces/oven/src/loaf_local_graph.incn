@@ -126,6 +126,13 @@ pub model LocalDemand:
             purpose=self.purpose,
         )
 
+    pub def at_physical_root(self) -> Result[LocalDemand, str]:
+        """Resolve externally supplied selectors before the demand table or manifests can name their owner."""
+        root = Path(self.project).resolve().map_err((error) => f"{self.project}: {error.message()}")?
+        mut demand = self.clone()
+        demand.project = root.0
+        return Ok(demand)
+
     def activated(
         self,
         configuration: TargetConfiguration,
@@ -507,9 +514,9 @@ pub class LocalFacetSession:
         """
         # 1. The cache shares activation facts, never another root's demand inventory.
         mut demands: Dict[str, LocalDemand] = {}
-        demands = add(demands, root)
+        demands = add(demands, root.at_physical_root()?)
         for demand in additional_roots:
-            demands = add(demands, demand)
+            demands = add(demands, demand.at_physical_root()?)
         mut previous: Dict[str, LocalDemand] = {}
         mut selected: Dict[str, int] = {}
         # 2. An unchanged choice has already contributed all its children to this monotonic closure.
