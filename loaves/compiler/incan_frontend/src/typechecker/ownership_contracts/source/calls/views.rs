@@ -288,7 +288,7 @@ impl Builder<'_> {
             expression,
             relation,
             incoming,
-            self.prospective && relation.carried.is_none(),
+            self.prospective && relation.holds_direct_loan(),
         )
     }
 

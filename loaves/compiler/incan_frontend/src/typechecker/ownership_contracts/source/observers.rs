@@ -37,24 +37,7 @@ impl Builder<'_> {
                 if self.checker.type_info.selected_length_input_call(span).is_some() {
                     return self.apply_call(Some(value), &[], span, incoming);
                 }
-                if self
-                    .checker
-                    .type_info
-                    .rust
-                    .checked_calls
-                    .get(&span)
-                    .is_some_and(|call| {
-                        matches!(
-                            call.parameters.first().map(|parameter| &parameter.ty),
-                            Some(ResolvedType::Ref(_))
-                        )
-                    })
-                {
-                    let (incoming, receiver) =
-                        self.prepare_hook_receiver(value, span, Receiver::Immutable, incoming)?;
-                    return Ok(self.invoke_hook(receiver, span, incoming));
-                }
-                if !self.observer_type(value).is_some_and(builtin_length) {
+                if !self.observer_type(value).is_some_and(builtin_length) && !self.shared_native_length(span) {
                     return Err(Unavailable {
                         span: value.span,
                         reason: "observer may invoke an unprojected display or length operation".into(),
@@ -65,7 +48,7 @@ impl Builder<'_> {
                 incoming = outgoing;
                 display.push((value.span, receiver));
                 continue;
-            } else if !self.observer_type(value).is_some_and(observable_display) {
+            } else if !self.observes_display(value) {
                 return Err(Unavailable {
                     span: value.span,
                     reason: "observer may invoke an unprojected display or length operation".into(),
@@ -78,6 +61,13 @@ impl Builder<'_> {
         }
         let incoming = self.finish_operation(span, operands, incoming)?;
         Ok(self.finish_value_inputs(span, dependencies, incoming))
+    }
+
+    /// A native length call with one shared input observes that value through the same read as builtin length.
+    fn shared_native_length(&self, span: Span) -> bool {
+        self.checker.type_info.rust.checked_calls.get(&span).is_some_and(
+            |call| matches!(call.parameters.as_slice(), [parameter] if matches!(parameter.ty, ResolvedType::Ref(_))),
+        )
     }
 
     /// Execute each checked display hook at its interpolation and keep structural reads live through formatting.
@@ -115,11 +105,17 @@ impl Builder<'_> {
         Ok(self.finish_value_inputs(span, dependencies, incoming))
     }
 
-    /// Builtin structural formatting and native Rust formatting observe the value through shared access.
-    /// Authored hooks are selected separately before entering this route.
+    /// Structural, native and bound generic formatting observe the value through shared access.
+    /// An authored hook is selected separately.
     fn observes_display(&self, value: &Spanned<Expr>) -> bool {
-        self.observer_type(value)
-            .is_some_and(|ty| observable_display(ty) || self.checker.rust_identity_for_type(ty).is_some())
+        self.observer_type(value).is_some_and(|ty| {
+            observable_display(ty)
+                || self.checker.rust_identity_for_type(ty).is_some()
+                || self
+                    .checker
+                    .active_type_param_name(ty)
+                    .is_some_and(|name| self.checker.type_parameter_has_display(name))
+        })
     }
 
     /// Use the selected source display declaration and the receiver slot its method resolution already retained.
@@ -203,10 +199,12 @@ fn builtin_length(ty: &ResolvedType) -> bool {
     }
 }
 
-/// Structural display can recursively reach only builtin formatting if all its components can.
+/// Structural display reaches only builtin formatting if all its components can. A checked decimal uses
+/// builtin formatting for its digits regardless of precision and scale.
 fn observable_display(ty: &ResolvedType) -> bool {
     match ty {
         ResolvedType::Numeric(_) => true,
+        ResolvedType::Generic(..) if crate::typechecker::helpers::decimal_shape(ty).is_some() => true,
         ResolvedType::Ref(inner)
         | ResolvedType::RefMut(inner)
         | ResolvedType::FrozenList(inner)

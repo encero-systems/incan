@@ -181,6 +181,19 @@ impl TypeCheckInfo {
         self.references.resolved_identities.insert(span, identity);
     }
 
+    /// Select a newtype's physical slot by the declaration identity retained at the member access.
+    /// This identity is shared by every checked instantiation of that declaration.
+    pub(crate) fn checked_newtype_slot_owner(&self, member: &str, span: Span) -> Option<&CanonicalSymbolId> {
+        use incan_semantics_core::{SemanticSourceTargetKind, SymbolNamespace};
+
+        if member != incan_lang::lang::conventions::NEWTYPE_TUPLE_FIELD {
+            return None;
+        }
+        self.resolved_identity(span).filter(|identity| {
+            identity.namespace == SymbolNamespace::OrdinaryLexical && identity.kind == SemanticSourceTargetKind::Newtype
+        })
+    }
+
     /// Retain the checked member and its enclosing source declaration together for stable dependency reads.
     pub(in crate::typechecker) fn record_resolved_member_identity(
         &mut self,
