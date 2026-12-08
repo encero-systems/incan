@@ -1,10 +1,25 @@
 //! Pattern lowering for constructor, Rust enum, union, nominal, fieldless enum, result, option and generic patterns.
 
+use incan_semantics_core::IncanPrimitiveType;
+
 use super::{
     BodyBuilder, CollectionTypeId, ConstructorId, HashMap, IncanType, PatternReadScope, SemanticSourceTargetKind, ast,
     bir, canonical_pattern_field, constructors, hir_span, is_optional_union, lower_checked_literal, result_type_parts,
     result_variant_kind, tuple_element_types,
 };
+
+/// A checked unit has one inhabitant, so its `None` pattern accepts the whole carrier without an enum test.
+fn lower_literal_pattern(literal: &ast::Literal, mut carrier: &IncanType, storage: &IncanType) -> bir::Pattern {
+    if matches!(literal, ast::Literal::None) {
+        while let IncanType::Ref(inner) | IncanType::RefMut(inner) = carrier {
+            carrier = inner;
+        }
+        if matches!(carrier, IncanType::Primitive(IncanPrimitiveType::Unit)) {
+            return bir::Pattern::Wildcard;
+        }
+    }
+    bir::Pattern::Literal(lower_checked_literal(literal, storage))
+}
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Recursively lower one source `ast::Pattern` node into a [`bir::Pattern`], declaring a fresh local in
@@ -100,7 +115,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             // `match_pattern_is_supported` has already ruled out byte-string patterns before
             // `Self::lower_match` calls this method. Literal expression lowering is total; this is a separate
             // pattern-vocabulary boundary, retained until Body IR models byte-pattern matching semantics.
-            ast::Pattern::Literal(lit) => bir::Pattern::Literal(lower_checked_literal(lit, literal_storage_type)),
+            ast::Pattern::Literal(lit) => lower_literal_pattern(lit, expected_ty, literal_storage_type),
             ast::Pattern::Tuple(items) => {
                 let element_types = tuple_element_types(expected_ty, items.len());
                 let fields = items

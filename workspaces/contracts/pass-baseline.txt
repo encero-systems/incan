@@ -466,6 +466,8 @@ check/refused/std_async_missing_import
 check/refused/std_reflection_missing_import
 check/refused/try_on_non_result
 check/refused/type_mismatch
+check/refused/unit_pattern_spelled_as_empty_tuple
+check/refused/unit_value_spelled_as_empty_tuple
 check/refused/unknown_symbol
 format/comments/top_level_sections
 format/declarations/top_level
