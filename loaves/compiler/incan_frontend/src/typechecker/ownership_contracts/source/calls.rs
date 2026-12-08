@@ -839,15 +839,17 @@ impl Builder<'_> {
             })
     }
 
-    /// A fresh scalar or owned byte-string expression, or a list literal of Copy scalars, may be borrowed for this
-    /// call. Existing places keep their original permissions even through parentheses; evaluating a temporary
-    /// preserves nested moves and loans.
+    /// Lend a checked place with its original permissions or use short-lived storage for an independent value.
+    /// Immutable values need no source evaluation. Other temporaries retain nested moves and loans.
     fn borrowed_input_source(
         &mut self,
         expression: &Spanned<Expr>,
         invocation: Span,
         incoming: Vec<usize>,
     ) -> Result<(Path, Vec<usize>), Unavailable> {
+        if self.checker.type_info.immutable_ownership_value(expression) {
+            return Ok((self.call_temporary(expression.span, invocation), incoming));
+        }
         if let Some(view) = self.view_source(expression)? {
             let (outgoing, source) = self.evaluate_view_source(expression, view, incoming)?;
             return Ok((source, outgoing));
