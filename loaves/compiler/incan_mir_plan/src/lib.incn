@@ -153,6 +153,7 @@ pub from rust::incan_mir_plan_native import (
     PARTIAL_MODULE_NOTE,
     PLAN_MODULE_FAMILY,
     PLAN_MODULE_PAGE,
+    PLAN_MODULE_REUSE_REPORT,
     PLAN_MODULE_SELECTION_PAGE,
     POSITIONED_MODULE_PAGE,
     REPOSITION_MODULE_PAGE,
@@ -167,6 +168,7 @@ pub from rust::incan_mir_plan_native import (
     decode_plan_module_selection,
     decode_whole_module_admission,
     encode_plan_module,
+    encode_plan_module_with_reuse,
     encode_whole_module_admission,
 )
 from std.fs import Path
