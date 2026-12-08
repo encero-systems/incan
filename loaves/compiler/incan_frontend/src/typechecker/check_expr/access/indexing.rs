@@ -146,6 +146,7 @@ impl TypeChecker {
         while let ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) = base_ty {
             base_ty = *inner;
         }
+        base_ty = self.empty_collection_index_receiver(base, base_ty);
         let index_ty = self.check_expr(index);
         if let Some(never) = Self::never_after_operands([&base_ty, &index_ty]) {
             return never;
@@ -191,6 +192,17 @@ impl TypeChecker {
             };
         }
 
+        self.checked_index_result(base_ty, index, index_ty, span)
+    }
+
+    /// Check the selected language index hook against the receiver's settled key and element types.
+    fn checked_index_result(
+        &mut self,
+        base_ty: ResolvedType,
+        index: &Spanned<Expr>,
+        index_ty: ResolvedType,
+        span: Span,
+    ) -> ResolvedType {
         match base_ty {
             ResolvedType::Generic(name, args) => match collection_type_id(name.as_str()) {
                 Some(CollectionTypeId::List) if !args.is_empty() => {
