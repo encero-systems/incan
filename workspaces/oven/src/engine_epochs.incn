@@ -6,6 +6,7 @@ from rust::std::mem import take
 from std.fs import Path
 from std.encoding.hex import hexlify
 from std.hash import sha256
+from codegen import RUST_INCREMENTAL_SETTING
 from engine_epoch_records import encode_epoch, encode_head, read_epoch, read_head
 from engine_capture import (
     BuildEpoch,
@@ -30,7 +31,7 @@ from store_path_conversion import snapshot, store_path
 from features import FeatureRequest
 from observation import SourceReading, children, observe, trace
 from request_environment import environment_value
-from rust_freshness import refresh_environment
+from rust_freshness import environment_observation, refresh_environment
 from unit import describe, discovered_project
 from unit_freshness import collect_program_reach, fingerprint
 from unit_sources import SourceGraph, recorded_reach
@@ -178,9 +179,16 @@ pub model ObservedSubmit:
         return Ok(Some(captured))
 
     def read_environment(self) -> Result[Option[list[tuple[str, str]]], str]:
-        """Hash only names in the previous capture, after the caller's values have arrived."""
+        """Refresh remembered names, including the native code-generation setting for older Rust captures."""
         if let Some(environment) = self.captured.epoch.compiler_environment:
-            return Ok(Some(refresh_environment(environment)?))
+            mut refreshed = refresh_environment(environment)?
+            if not self.captured.rust_reach:
+                return Ok(Some(refreshed))
+            for name, _ in refreshed:
+                if name == RUST_INCREMENTAL_SETTING:
+                    return Ok(Some(refreshed))
+            refreshed.append((RUST_INCREMENTAL_SETTING, environment_observation(RUST_INCREMENTAL_SETTING)?))
+            return Ok(Some(refreshed))
         return Ok(None)
 
 
@@ -359,7 +367,7 @@ pub def initial_program_epoch(
 
 
 pub def admit_compiler_inputs(
-    mut captured: BorrowedMut[CapturedRequest], observed: CompilerObservations,
+    mut captured: BorrowedMut[CapturedRequest], mut observed: CompilerObservations,
 ) -> Result[None, str]:
     """Extend the graph capture with exactly the additional reads proved by the selected native producers."""
     inputs = take(captured.epoch.inputs)
@@ -382,6 +390,8 @@ pub def admit_compiler_inputs(
             settled=file.settled,
         )
     captured.epoch.inputs = [by_path[path] for path in sorted([path for path in by_path.keys()])]
+    if captured.rust_reach:
+        observed.environment[RUST_INCREMENTAL_SETTING] = environment_observation(RUST_INCREMENTAL_SETTING)?
     if captured.rust_reach or len(observed.environment) > 0 or len(observed.files) > 0:
         captured.epoch.compiler_environment = Some([
             (name, observed.environment[name]) for name in sorted([name for name in observed.environment.keys()])
