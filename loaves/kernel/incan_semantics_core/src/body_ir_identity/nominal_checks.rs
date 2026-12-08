@@ -3,7 +3,7 @@
 use super::{
     BTreeSet, BodyIrModule, CanonicalSymbolId, CollectionTypeId, CompilerNodeId, FieldlessEnumDeclaration,
     IncanPrimitiveType, IncanType, NominalDeclaration, SemanticSourceTargetKind, SymbolNamespace, ValueEnumDeclaration,
-    declares_member, nominal_receiver_type,
+    declares_member, native_layout_bindings_match, nominal_receiver_type,
 };
 use crate::body_ir::{Body, ClassMethodImplementation, LocalOrigin};
 
@@ -323,8 +323,8 @@ impl BodyIrModule {
     }
 
     /// Validate a retained native struct layout, including inaccessible private storage slots. Ordered fields, their
-    /// checked visibility, native binders and Copy capability extend the opaque declaration; rustc verifies these
-    /// facts.
+    /// checked visibility, projected field bindings, native binders and Copy capability extend the opaque
+    /// declaration. Rustc verifies the instantiated storage.
     pub(super) fn is_well_formed_native_struct_layout(&self, declaration: &NominalDeclaration) -> bool {
         if !matches!(declaration.canonical.origin, crate::SymbolOrigin::RustCrate(_))
             || (declaration.fields.is_empty() && declaration.derives != ["Copy"])
@@ -348,6 +348,9 @@ impl BodyIrModule {
                 return false;
             }
         }
+        if !native_layout_bindings_match(&declaration.field_types, &declaration.named_type_identities) {
+            return false;
+        }
         let Some(mut opaque) =
             crate::body_ir::native_opaque_nominal(&declaration.canonical, declaration.type_parameter_count)
         else {
@@ -358,6 +361,7 @@ impl BodyIrModule {
         opaque.field_identities = declaration.field_identities.clone();
         opaque.field_public = declaration.field_public.clone();
         opaque.type_parameters = declaration.type_parameters.clone();
+        opaque.named_type_identities = declaration.named_type_identities.clone();
         if declaration.derives == ["Copy"] {
             opaque.derives = declaration.derives.clone();
         }
