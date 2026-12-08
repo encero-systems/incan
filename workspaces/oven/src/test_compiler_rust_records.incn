@@ -5,11 +5,41 @@ from std.fs import Path
 from std.json import JsonValue
 from std.testing import fixture
 from compiler_rust_records import own_rust_slot
-from files import make_directory, parse_json, write
+from features import FeatureRequest
+from files import make_directory, parse_json, read, write
 from lowering_record_fixtures import lowering_example_run, proof_count, stop_example_engine
 from rust_library_item_paths import linked_record_path
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from toolchain_types import NativeCrate
+from unit_rust import describe_native
+
+
+pub def test_a_program_description_selects_shipped_rust_imports_from_sibling_modules() -> Result[None, str]:
+    """Describe a script that reaches shipped Rust support through an Incan module and reuse its selected records."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    source = root.joinpath("src")
+    make_directory(source)?
+    write(
+        root.joinpath("loaf.toml"),
+        '[project]\nname = "described_f32"\nversion = "0.1.0"\n[project.scripts]\nmain = "src/main.incn"\n',
+    )?
+    entry = source.joinpath("main.incn")
+    write(entry, "from reading import narrow\n\ndef main() -> None:\n    println(narrow())\n")?
+    write(
+        source.joinpath("reading.incn"),
+        "from rust::incan_std_primitives::num import require_finite_f32\n\n"
+        + "pub def narrow() -> f32:\n    return require_finite_f32(17.25f32)\n",
+    )?
+    first = describe_native(entry, "release", FeatureRequest())?
+    assert first.rust_crates == []
+    assert first.graph_rust_cache != "", "the descriptor has no selected Rust facts"
+    slots = read(Path(first.graph_rust_slots))?
+    assert "incan_std_primitives::num::require_finite_f32" in slots, slots
+    repeated = describe_native(entry, "release", FeatureRequest())?
+    assert repeated.graph_rust_cache == first.graph_rust_cache
+    assert repeated.graph_rust_slots == first.graph_rust_slots
+    return Ok(None)
 
 
 pub def test_rust_edits_reach_only_the_owners_that_read_the_items() -> Result[None, str]:

@@ -83,12 +83,13 @@ pub def bind_request_rust_records(
     if unit.kind == "program":
         graph = collect_program_reach(unit, toolchain)?
         if let Some(reach) = graph:
-            if reach.imports is None:
-                # The checker reports the failed collection with its original diagnostics.
-                return Ok(unit)
-            return bind_program_rust_records(
-                bakery()?, select_graph_rust_facts(unit, graph)?, toolchain, graph, produce=produce,
-            )
+            if let Some(imports) = reach.imports:
+                ready = select_graph_rust_facts(unit, graph)?
+                if len(imports) == 0 and len(unit.rust_crates) == 0 and not unit.rust_public_records:
+                    return Ok(ready)
+                return bind_program_rust_records(bakery()?, ready, toolchain, graph, produce=produce)
+            # The checker reports the failed collection with its original diagnostics.
+            return Ok(unit)
     paths = rust_record_demand(unit, toolchain)?
     requested = [path for path in paths if path.split("::")[0] not in ["std", "core", "alloc"]]
     if len(requested) == 0 and not unit.rust_public_records:
