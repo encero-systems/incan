@@ -205,22 +205,30 @@ pub class PreparedBodyRecordSource with RecordSource:
                 absence = AbsentFact(scope=scope.clone(), request=request.clone(), exclusion_digest=digest)
                 return RecordRead.Absent(absence)
             return RecordRead.Failed(ReadFault.UnfinishedSupplier)
-        physical = self.values[key]
+        let physical: Borrowed[bytes] = self.values[key]
         if request.key.family == OVERLOAD_MEMBERS:
             return read_method_members(scope, request, physical)
+        if request.key.identity_profile != SOURCE_PROFILE:
+            return self.select_value(scope, request, physical, None)
         value = match source_value(request.key, physical):
             Ok(logical) => logical
             Err(_) => return RecordRead.Failed(ReadFault.DamagedRecord)
+        return self.select_value(scope, request, value, Some(hexlify(sha256.digest(physical))))
 
+    def select_value(
+        self, scope: Borrowed[ReadScope], request: Borrowed[RecordRequest], value: Borrowed[bytes],
+        revision: Option[str],
+    ) -> RecordRead:
+        """Hash the complete logical value in place and own only the selected bytes returned to the caller."""
         selected = match selected_record_bytes(value, request):
             Some(result) => result
             None => return RecordRead.Failed(ReadFault.InvalidEvidence)
 
         semantic = hexlify(sha256.digest(value))
-        mut revision = semantic.clone()
-        if request.key.identity_profile == SOURCE_PROFILE:
-            revision = hexlify(sha256.digest(physical))
-        evidence = RevisionEvidence(scope=scope.clone(), request=request.clone(), revision=revision, semantic_digest=semantic)
+        physical = revision.unwrap_or(semantic.clone())
+        evidence = RevisionEvidence(
+            scope=scope.clone(), request=request.clone(), revision=physical, semantic_digest=semantic,
+        )
         return RecordRead.Found(SelectedFact(evidence=evidence, value=selected, selection_digest=semantic))
 
     pub def prepare_namespace_products(

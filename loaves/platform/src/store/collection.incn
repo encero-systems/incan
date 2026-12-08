@@ -24,6 +24,7 @@ from crate.store.files import publication_boundary, remove_tree, sync_directory
 from crate.store.index import PageWriter, install_pack, installed_reference, pack_path, pack_usage, page_directory
 from crate.store.index import page_file, read_page, repacked
 from crate.store.path import StorePath as Path
+from crate.store.segment_reads import begin_segment_reads, end_segment_reads
 
 # Where each part sits in a lease token `GENERATION-MANIFEST-VIEW`, as `lease_token` names a live snapshot.
 const LEASE_GENERATION_PART: int = 0
@@ -80,6 +81,16 @@ pub def collect_records(
     before unlinking. `payloads=false` is layout-only maintenance and does not authorize removing opaque content.
     The collector never waits on a producer's payload lock while holding publication, which that producer needs.
     """
+    begin_segment_reads()
+    result = collect_scoped(root, references, payloads)
+    end_segment_reads()
+    return result
+
+
+def collect_scoped(
+    root: Path, references: (str, bytes) -> Result[list[str], StoreError], payloads: bool,
+) -> Result[Reclaimed, StoreError]:
+    """Trace and sweep within one scope shared by all marking passes."""
     # 1. Writers keep computing; canonical publication waits for this explicit maintenance operation.
     ensure_directory(root.joinpath("locks"))?
     writer = root.joinpath("locks/publication").store_lock_exclusive().map_err((error) => io_failure(root, error))?

@@ -1,9 +1,9 @@
 """Request-local authentication and independent measurement of immutable store frames."""
 
 from std.primitives.hex import hexlify
-from std.primitives.views import MappedView
 from crate.store.index import Location
 from crate.store.path import StorePath as Path
+from crate.store.segment_reads import SegmentValue, begin_segment_reads, end_segment_reads
 
 pub type FrameAddress = str
 
@@ -51,18 +51,20 @@ pub def retain_frame(address: Option[FrameAddress], selected: Lookup) -> None:
 
 pub def begin_request_reads() -> None:
     """Open the current request's reader for the snapshots it independently selects."""
+    begin_segment_reads()
     request_frames.start()
 
 
 pub def end_request_reads() -> None:
     """Release the active request's authenticated frame views."""
     request_frames.finish()
+    end_segment_reads()
 
 
 pub enum Lookup:
     """What a snapshot holds under one full key; a found value is a view inside its segment, not a copy."""
 
-    Found(MappedView)
+    Found(SegmentValue)
     Deleted
     Absent
 
