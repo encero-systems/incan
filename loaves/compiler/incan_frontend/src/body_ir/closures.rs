@@ -1,7 +1,6 @@
 //! Lowering for closures and partial applications, including how each computes and represents its captures.
 
 use super::free_vars::free_vars_in_closure_body;
-use super::reads::count_reads_in_expr;
 use super::{BodyBuilder, CanonicalSymbolId, IncanType, SemanticSourceTargetKind, ast, bir, hir_span, parameter_types};
 use incan_lang::lang::builtins::BuiltinFnId;
 use incan_semantics_core::IncanInputAccess;
@@ -162,9 +161,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             };
             captured_operands.push(bir::Operand::place(outer_place, fact, last_use));
 
-            let total_reads = count_reads_in_expr(name, &body_expr.node);
-            let capture_local =
-                self.declare_new_local_with_reads(name.clone(), outer_ty, closure_scope, hir_span_value, total_reads);
+            let capture_local = self.declare_new_local(name.clone(), outer_ty, closure_scope, hir_span_value);
             self.locals[capture_local.index()].origin = bir::LocalOrigin::Captured;
             if let Some(identity) = identity {
                 self.locals[capture_local.index()].identity = Some(Box::new(identity.clone()));
@@ -179,14 +176,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         let mut closure_inputs = Vec::with_capacity(params.len());
         for (param, (ty, access)) in params.iter().zip(inputs) {
             let previous = self.bindings.get(&param.node.name).copied();
-            let total_reads = count_reads_in_expr(&param.node.name, &body_expr.node);
-            let local = self.declare_new_local_with_reads(
-                param.node.name.clone(),
-                ty,
-                closure_scope,
-                hir_span(param.span),
-                total_reads,
-            );
+            let local = self.declare_new_local(param.node.name.clone(), ty, closure_scope, hir_span(param.span));
             self.locals[local.index()].origin = bir::LocalOrigin::Parameter;
             closure_inputs.push((local, access));
             saved_bindings.push((param.node.name.clone(), previous));
@@ -271,7 +261,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         });
         let (fact, last_use) = if checked_loan {
             // The checked capture borrows the binding even on its final read, so its lexical drop remains due.
-            let _ = self.consume_place_read(&place);
             (bir::OwnershipFact::Borrow, false)
         } else {
             self.ownership_fact_for_place(&place, &ty)

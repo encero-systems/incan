@@ -124,7 +124,6 @@ impl BodyBuilder<'_, '_> {
             (Some(CheckedInputSource::Place { root, fields, elements }), false) => {
                 let place = self.lower_expr_to_place(receiver, scope, out);
                 self.authenticate_input_place(&place, &root, &fields, &elements)?;
-                self.consume_input_source_read(receiver, &place);
                 let place = self.through_borrow_local(place, access);
                 let fact = if checked.exclusive {
                     bir::OwnershipFact::MutBorrow
@@ -448,7 +447,6 @@ impl BodyBuilder<'_, '_> {
                 return Err("ordinary non-Copy input requires its inferred access proof".into());
             }
         };
-        self.consume_input_source_read(expression, &place);
         Ok(bir::Operand::place(place, fact, last_use))
     }
 

@@ -1,9 +1,9 @@
 //! Compound, multi-target, tuple-unpacking and chained assignments.
 
 use super::{
-    BodyBuilder, HashMap, HirSourceSpan, IncanPrimitiveType, IncanType, ReadCountdown, ResolvedOperatorKind,
-    SemanticSourceTargetKind, ast, bir, chained_integer_literal_types, hir_span, same_container_kind,
-    tuple_element_types, tuple_type_elements, unsupported_tuple_destructure,
+    BodyBuilder, HashMap, HirSourceSpan, IncanPrimitiveType, IncanType, ResolvedOperatorKind, SemanticSourceTargetKind,
+    ast, bir, chained_integer_literal_types, hir_span, same_container_kind, tuple_element_types, tuple_type_elements,
+    unsupported_tuple_destructure,
 };
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
@@ -152,7 +152,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         binding: ast::BindingKind,
         scope: bir::ScopeId,
         target_span: ast::Span,
-        remaining: &[ast::Spanned<ast::Statement>],
     ) -> Result<bir::Place, String> {
         let declaration_span = hir_span(target_span);
         if matches!(binding, ast::BindingKind::Inferred | ast::BindingKind::Reassign) {
@@ -174,7 +173,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             ty,
             scope,
             declaration_span,
-            remaining,
         )))
     }
 
@@ -224,7 +222,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     pub(in crate::body_ir) fn lower_tuple_unpack(
         &mut self,
         tuple_unpack: &ast::TupleUnpackStmt,
-        remaining: &[ast::Spanned<ast::Statement>],
         scope: bir::ScopeId,
         span: HirSourceSpan,
         out: &mut Vec<bir::Statement>,
@@ -241,7 +238,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         if let Some((_, payload)) = self.carried_view_call(&tuple_unpack.value)
             && tuple_type_elements(&value_ty).is_some()
         {
-            if let Err(reason) = self.lower_carried_unpack(tuple_unpack, payload, remaining, scope, span, out) {
+            if let Err(reason) = self.lower_carried_unpack(tuple_unpack, payload, scope, span, out) {
                 self.push_unsupported_stmt(reason, span, out);
             }
             return;
@@ -292,7 +289,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 tuple_unpack.binding,
                 scope,
                 *target_span,
-                remaining,
             ) {
                 Ok(place) => place,
                 Err(reason) => {
@@ -321,7 +317,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     pub(in crate::body_ir) fn lower_tuple_assign(
         &mut self,
         tuple_assign: &ast::TupleAssignStmt,
-        remaining: &[ast::Spanned<ast::Statement>],
         scope: bir::ScopeId,
         span: HirSourceSpan,
         out: &mut Vec<bir::Statement>,
@@ -358,14 +353,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
 
         for ((target, value), element_ty) in tuple_assign.targets.iter().zip(element_operands).zip(element_types) {
             let place = if let ast::Expr::Ident(name) = &target.node {
-                match self.bind_multi_target_name(
-                    name,
-                    element_ty,
-                    ast::BindingKind::Inferred,
-                    scope,
-                    target.span,
-                    remaining,
-                ) {
+                match self.bind_multi_target_name(name, element_ty, ast::BindingKind::Inferred, scope, target.span) {
                     Ok(place) => place,
                     Err(reason) => {
                         self.push_unsupported_stmt(reason, span, out);
@@ -400,7 +388,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     pub(in crate::body_ir) fn lower_chained_assignment(
         &mut self,
         chained_assignment: &ast::ChainedAssignmentStmt,
-        remaining: &[ast::Spanned<ast::Statement>],
         scope: bir::ScopeId,
         span: HirSourceSpan,
         out: &mut Vec<bir::Statement>,
@@ -417,7 +404,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             .type_info
             .chained_value_is_written_per_target(chained_assignment.value.span)
         {
-            self.lower_chained_per_target(chained_assignment, remaining, scope, span, out);
+            self.lower_chained_per_target(chained_assignment, scope, span, out);
             return;
         }
         if chained_assignment.targets.is_empty() {
@@ -436,8 +423,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             span,
         });
         // The synthetic value is read once per destination; the last read moves its owner and earlier reads clone it.
-        self.remaining_reads
-            .insert(value_local, ReadCountdown::new(chained_assignment.targets.len()));
         for (name, target_span) in chained_assignment.targets.iter().zip(&chained_assignment.target_spans) {
             let (fact, last_use) = self.ownership_fact_for_place(&value_place, &value_ty);
             let operand = bir::Operand::place(value_place.clone(), fact, last_use);
@@ -447,7 +432,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 chained_assignment.binding,
                 scope,
                 *target_span,
-                remaining,
             ) {
                 Ok(place) => place,
                 Err(reason) => {
@@ -477,7 +461,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     pub(super) fn lower_chained_per_target(
         &mut self,
         chained_assignment: &ast::ChainedAssignmentStmt,
-        remaining: &[ast::Spanned<ast::Statement>],
         scope: bir::ScopeId,
         span: HirSourceSpan,
         out: &mut Vec<bir::Statement>,
@@ -502,20 +485,14 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             let value_ty = self.resolve_ty(value.span);
             let operand = self.lower_expr_to_operand(value, scope, out);
             self.type_overrides.clear();
-            let place = match self.bind_multi_target_name(
-                name,
-                value_ty,
-                chained_assignment.binding,
-                scope,
-                *target_span,
-                remaining,
-            ) {
-                Ok(place) => place,
-                Err(reason) => {
-                    self.push_unsupported_stmt(reason, span, out);
-                    return;
-                }
-            };
+            let place =
+                match self.bind_multi_target_name(name, value_ty, chained_assignment.binding, scope, *target_span) {
+                    Ok(place) => place,
+                    Err(reason) => {
+                        self.push_unsupported_stmt(reason, span, out);
+                        return;
+                    }
+                };
             out.push(bir::Statement {
                 kind: bir::StatementKind::Assign {
                     place,
