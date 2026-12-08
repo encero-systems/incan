@@ -7,23 +7,22 @@ use std::sync::{Arc, Mutex, OnceLock};
 use incan_frontend::body_ir::retained_dependency_call_targets;
 use incan_frontend::checker_records::{NamespaceDeclarationUse, NamespacePlanningSource};
 use incan_frontend::typechecker::executable_frames::nominal_planning::{decode_nominal_frames, encode_nominal_frames};
-use incan_frontend::typechecker::executable_frames::restore_graph_namespace_declarations;
+use incan_frontend::typechecker::executable_frames::{NamespaceDefaultRows, open_namespace_plan_roster};
 use incan_lowering::{PlanFrameSource, RecordedLayouts, namespace_nominal_frames, namespace_plan_frames};
-use incan_semantics_core::body_ir::BodyIrModule;
+use incan_semantics_core::body_ir::{Body, BodyIrModule, DefaultComputation};
 use incan_semantics_core::semantic_digest::{DigestError, enum_layout_witness, model_layout_witness};
 use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, encode_incan_symbol_identity};
 use internal_models::NamespaceReference;
-use internal_models_native::namespace_layout_output_directory;
 use internal_models_native::namespace_layout_records::{
     LayoutWitness, NamespaceLayoutRecord, NamespacePlanningProjection, NamespacePreparationRecord, PlanFrameWitness,
     encode_namespace_layouts,
 };
 use internal_models_native::namespace_nominal_records::NominalFrameFacts;
+use internal_models_native::{MappedView, namespace_layout_output_directory};
 use sha2::{Digest, Sha256};
 
 use super::graph_scope_access::GraphScopeAccess;
 use super::namespace_admission::FrameAccess;
-use super::namespace_pages::EXECUTABLE_NAMESPACE;
 
 #[derive(Debug)]
 pub(super) struct LayoutPages {
@@ -44,6 +43,7 @@ pub(super) struct SelectedPlanning {
     opened: OnceLock<Result<NamespaceLayoutRecord, String>>,
     layouts: OnceLock<Result<Vec<LayoutWitness>, String>>,
     preparation: OnceLock<Result<NamespacePreparationRecord, String>>,
+    defaults: OnceLock<Result<(MappedView, NamespaceDefaultRows), String>>,
 }
 
 impl std::fmt::Debug for SelectedPlanning {
@@ -58,6 +58,25 @@ impl std::fmt::Debug for SelectedPlanning {
 }
 
 impl SelectedPlanning {
+    /// Decode the compact roster, with graph binding reads attributed to each exact consumer.
+    fn plan_roster(&self, demand: Option<&str>) -> Result<BodyIrModule, String> {
+        let declarations = self.read()?.declarations()?;
+        let source = &self.reference.key.identity;
+        let reason = demand.unwrap_or("native Plan roster");
+        let _span = tracing::trace_span!(
+            target: "incan::invocation", "incan_rustc_driver::decode_namespace_plan_roster",
+            module = source.as_str(), reason, bytes = declarations.0.len(),
+        )
+        .entered();
+        open_namespace_plan_roster(declarations.0.as_bytes(), source, demand, |digest, reason, owner| {
+            tracing::trace_span!(
+                target: "incan::invocation", "incan_rustc_driver::demand_declaration_bindings",
+                module = source.as_str(), reason, owner,
+            )
+            .in_scope(|| self.scopes.resolve(source, digest, reason))
+        })
+    }
+
     /// Borrow the companion's admitted backing for a consumer that needs one of its fields.
     fn read(&self) -> Result<&NamespaceLayoutRecord, String> {
         self.opened.get_or_init(|| self.open()).as_ref().map_err(Clone::clone)
@@ -70,6 +89,31 @@ impl SelectedPlanning {
             .as_ref()
             .map(Vec::as_slice)
             .map_err(Clone::clone)
+    }
+
+    /// Read the indexed default from the same authorized companion as the frame roster.
+    pub(super) fn read_default(
+        &self,
+        frame: &Body,
+        slot: usize,
+        rebindings: &incan_frontend::body_ir::CallRebindings,
+    ) -> Result<&DefaultComputation, String> {
+        let (mapped, rows) = self
+            .defaults
+            .get_or_init(|| {
+                let mapped = self.read()?.declarations()?;
+                let rows = NamespaceDefaultRows::open(mapped.0.as_bytes())?;
+                Ok((mapped, rows))
+            })
+            .as_ref()
+            .map_err(Clone::clone)?;
+        rows.read(
+            mapped.0.as_bytes(),
+            frame,
+            slot,
+            &self.reference.key.identity,
+            rebindings,
+        )
     }
 
     /// Open the exact selected address and validate its binding to the same executable namespace.
@@ -94,11 +138,21 @@ impl SelectedPlanning {
 impl PlanFrameSource for SelectedPlanning {
     /// Share the same authenticated companion with a Plan key that needs checked meaning and positions.
     fn read_plan_frames(&self) -> Result<Arc<[PlanFrameWitness]>, String> {
+        let _span = tracing::trace_span!(
+            target: "incan::invocation", "incan_rustc_driver::decode_namespace_plan_positions",
+            module = self.reference.key.identity.as_str(),
+        )
+        .entered();
         self.read()?.frames()
     }
 
     /// Restore the selected source's layout inputs without decoding a checked executable frame.
     fn read_nominal_frames(&self) -> Result<Arc<[NominalFrameFacts]>, String> {
+        let _span = tracing::trace_span!(
+            target: "incan::invocation", "incan_rustc_driver::decode_namespace_nominal_facts",
+            module = self.reference.key.identity.as_str(),
+        )
+        .entered();
         let payload = self.read()?.nominal_frames()?;
         if payload.0.as_bytes().is_empty() {
             return Ok(Arc::default());
@@ -110,29 +164,39 @@ impl PlanFrameSource for SelectedPlanning {
 impl NamespacePlanningSource for SelectedPlanning {
     /// Lend the positioned targets from the same authenticated companion the Plan can consume.
     fn read_targets(&self) -> Result<Arc<[CanonicalSymbolId]>, String> {
+        let _span = tracing::trace_span!(
+            target: "incan::invocation", "incan_rustc_driver::decode_namespace_call_targets",
+            module = self.reference.key.identity.as_str(),
+        )
+        .entered();
         self.read()?.call_targets()
     }
 
-    /// Recover only preparation data and scope bindings, leaving executable statements unopened.
+    /// Recover the checked declarations on the source or receiver path.
     fn read_declarations(&self, demand: NamespaceDeclarationUse) -> Result<BodyIrModule, String> {
-        let declarations = self.read()?.declarations()?;
-        let _span = tracing::trace_span!(
-            target: "incan::invocation", "incan_rustc_driver::decode_namespace_declarations",
-            module = self.reference.key.identity.as_str(), reason = ?demand, bytes = declarations.0.len(),
-        )
-        .entered();
-        let source = &self.reference.key.identity;
-        let reader = EXECUTABLE_NAMESPACE.as_ref().map_err(Clone::clone)?;
-        let value = internal_models_native::decode_checked_projection_view(reader, &declarations)?;
-        restore_graph_namespace_declarations(value, source, |digest| {
-            self.scopes.resolve(source, digest, "declaration type bindings")
-        })
+        let reason = match demand {
+            NamespaceDeclarationUse::ReceiverInheritance => "receiver inheritance",
+            NamespaceDeclarationUse::SourceImports => "checked source imports",
+        };
+        self.plan_roster(Some(reason))
+    }
+
+    /// Inventory independently placed frames and required layout declarations.
+    fn read_plan_roster(&self) -> Result<BodyIrModule, String> {
+        self.plan_roster(None)
     }
 
     /// Borrow the call and construction facts from the same verified companion.
     fn read_preparation(&self) -> Result<&NamespacePreparationRecord, String> {
         self.preparation
-            .get_or_init(|| self.read()?.preparation())
+            .get_or_init(|| {
+                let _span = tracing::trace_span!(
+                    target: "incan::invocation", "incan_rustc_driver::decode_namespace_preparation",
+                    module = self.reference.key.identity.as_str(),
+                )
+                .entered();
+                self.read()?.preparation()
+            })
             .as_ref()
             .map_err(Clone::clone)
     }
@@ -166,6 +230,7 @@ impl LayoutPages {
                     opened: OnceLock::new(),
                     layouts: OnceLock::new(),
                     preparation: OnceLock::new(),
+                    defaults: OnceLock::new(),
                 })
             });
         Ok(Some(Arc::clone(selected)))
@@ -302,6 +367,11 @@ pub(super) fn admit_layouts(
     record: &SelectedPlanning,
     recorded: &mut RecordedLayouts,
 ) -> Result<(), String> {
+    let _span = tracing::trace_span!(
+        target: "incan::invocation", "incan_rustc_driver::admit_namespace_layout_witnesses",
+        module = record.reference.key.identity.as_str(),
+    )
+    .entered();
     let mut witnesses: BTreeMap<_, _> = record
         .read_layouts()?
         .iter()
