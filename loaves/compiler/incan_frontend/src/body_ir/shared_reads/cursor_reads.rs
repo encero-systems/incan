@@ -86,7 +86,12 @@ pub(super) fn retain_cursors(
             cursor: true,
             derived: false,
         };
-        if !readonly(&body.block.stmts, &context) || source_changes(&body.block.stmts, source, local) {
+        if !readonly(&body.block.stmts, &context)
+            || field_types
+                .places
+                .alias_has_live_write(&body.locals[index])
+                .unwrap_or_else(|| writes_cursor_backing(&body.block.stmts, source, &context))
+        {
             continue;
         }
         body.locals[index].ty = reference;
@@ -104,17 +109,22 @@ pub(super) fn retain_cursors(
     }
 }
 
-/// Refuse a view when the frame replaces or exclusively lends its original owner. Initializing the cursor itself
-/// is exempt; the checker already admitted that original value read.
-fn source_changes(statements: &[bir::Statement], source: &bir::Place, cursor: bir::LocalId) -> bool {
+/// An optimizer-created cursor has no authored loan. Its original backing place must survive the frame even if the
+/// cursor retargets. Check writes and exclusive reads with the same place overlap relation used by source loans.
+fn writes_cursor_backing(statements: &[bir::Statement], source: &bir::Place, context: &ReadContext<'_>) -> bool {
+    let overlaps = |place: &bir::Place| context.field_types.places.overlaps(source, place, context.locals);
     let mut changed = false;
     walk(statements, &mut |statement| match &statement.kind {
-        bir::StatementKind::Assign { place, .. } if place.root == source.root && place.local_id() != Some(cursor) => {
+        bir::StatementKind::Assign { place, .. }
+            if place.root != bir::PlaceRoot::Local(context.local) && overlaps(place) =>
+        {
             changed = true
         }
         bir::StatementKind::Call { args, .. } => {
-            changed |= args.iter().filter_map(bir::ArgumentElement::as_one).any(|argument| matches!(argument,
-                bir::Operand::Place(read) if read.place.root == source.root && read.fact == bir::OwnershipFact::MutBorrow));
+            changed |= args.iter().filter_map(bir::ArgumentElement::as_one).any(|argument| {
+                matches!(argument,
+                bir::Operand::Place(read) if read.fact == bir::OwnershipFact::MutBorrow && overlaps(&read.place))
+            });
         }
         _ => {}
     });
