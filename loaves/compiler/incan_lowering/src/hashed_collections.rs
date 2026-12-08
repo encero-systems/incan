@@ -8,7 +8,8 @@ use incan_mir_plan_native::{
     Carrier, Constant, Operand, Place, PlanType, Projection, RvalueKind, SourceSpan, UnaryOp, assign as plan_assign,
 };
 use incan_semantics_core::body_ir::{
-    AggregateKind, ArgumentElement, DictEntry, OwnershipFact, Place as SourcePlace, PlaceElem, PlaceOperand, Rvalue,
+    AggregateKind, ArgumentElement, DictEntry, Operand as SourceOperand, OwnershipFact, Place as SourcePlace,
+    PlaceElem, PlaceOperand, Rvalue,
 };
 
 use crate::builtins::list_call;
@@ -101,7 +102,7 @@ pub fn cloned_collection(builder: &mut Builder, place: Place, span: &SourceSpan)
     Ok(read_place(output, true, span))
 }
 
-/// Read checked literal operands before the collection module constructs their exact layout.
+/// Read checked literal operands and materialize an owned copy when the checker selected Clone.
 pub fn collection_assignment(
     builder: &mut Builder,
     destination: Place,
@@ -117,7 +118,7 @@ pub fn collection_assignment(
     }
     match value {
         Rvalue::Use(value) => {
-            let argument = value_operand(builder, value, span)?;
+            let argument = assigned_collection_value(builder, &destination, value, span)?;
             transfer_collection(builder, &destination, argument, span)
         }
         Rvalue::Aggregate(kind, elements) => {
@@ -165,6 +166,28 @@ pub fn collection_assignment(
         }
         _ => Err("unsupported Body IR collection assignment rvalue".into()),
     }
+}
+
+/// Read the referent for a checked Clone into an owning slot, preserving reference copies in other contexts.
+fn assigned_collection_value(
+    builder: &mut Builder,
+    destination: &Place,
+    value: &SourceOperand,
+    span: &SourceSpan,
+) -> Result<Operand, String> {
+    if let SourceOperand::Place(read) = value
+        && read.fact == OwnershipFact::Clone
+        && read.place.projection.is_empty()
+        && read.place.local_id().is_some()
+    {
+        let source = list_base_place(builder, &read.place, span)?;
+        let source_type = place_type(&builder.locals, &source);
+        let destination_type = place_type(&builder.locals, destination);
+        if source_type != destination_type && collection_owned(&source_type) == destination_type {
+            return collection_place_value(builder, source, read.fact, span);
+        }
+    }
+    value_operand(builder, value, span)
 }
 
 /// Lower canonical len without transferring container ownership.

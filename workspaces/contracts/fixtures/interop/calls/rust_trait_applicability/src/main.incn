@@ -1,0 +1,44 @@
+# behavior: Rc and defaulted HashMap copy through Clone, and a downstream crate can clone its Box (#4159).
+# expect-stdout:
+#   2
+#   1
+#   9
+#   9
+
+from rust::std::boxed import Box
+from rust::std::clone import Clone as RustClone
+from rust::std::collections import HashMap
+from rust::std::rc import Rc
+from rust::foreign_payload import Payload, new_payload, read_payload
+
+
+def copy_rc(value: Borrowed[Rc[int]]) -> Rc[int]:
+    """Take an owned snapshot of the shared allocation."""
+    return value
+
+
+def copy_map(value: Borrowed[HashMap[str, int]]) -> HashMap[str, int]:
+    """Copy the entries and the map's defaulted hasher and allocator."""
+    return value
+
+
+def requires_clone[T with RustClone](value: Borrowed[T]) -> int:
+    """Keep the bound on a type whose implementation comes from its downstream payload crate."""
+    return 9
+
+
+def main() -> None:
+    """Exercise implicit copies and explicit calls using the same Rust implementations."""
+    rc = Rc.new(4)
+    copied_rc = copy_rc(rc)
+    println(Rc.strong_count(copied_rc))
+    assert Rc.strong_count(copied_rc.clone()) == 3
+    mut table = HashMap.new[str, int]()
+    table.insert("key", 4)
+    copied_table = copy_map(table)
+    println(copied_table.len())
+    assert copied_table.clone().len() == 1
+    payload: Box[Payload] = new_payload()
+    copied_payload = payload.clone()
+    println(read_payload(copied_payload))
+    println(requires_clone(payload))
