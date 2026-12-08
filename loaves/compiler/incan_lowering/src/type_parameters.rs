@@ -142,8 +142,17 @@ pub fn indexed_static_type_arguments(
     constructors: &ConstructorIndex,
     target: &NamedCallableTarget,
 ) -> Result<Vec<IncanType>, String> {
+    indexed_associated_type_arguments(constructors, target.receiver_type.as_ref(), &target.type_args)
+}
+
+/// Validate the checked receiver and place its arguments before the call's own arguments.
+pub fn indexed_associated_type_arguments(
+    constructors: &ConstructorIndex,
+    receiver: Option<&IncanType>,
+    type_args: &[IncanType],
+) -> Result<Vec<IncanType>, String> {
     let mut arguments = Vec::new();
-    if let Some(IncanType::Generic { base, args }) = &target.receiver_type {
+    if let Some(IncanType::Generic { base, args }) = receiver {
         match constructors.generic_arities.get(base) {
             Some(arity) => {
                 if *arity != args.len() {
@@ -156,7 +165,7 @@ pub fn indexed_static_type_arguments(
         }
         arguments.extend(args.iter().cloned());
     }
-    arguments.extend(target.type_args.iter().cloned());
+    arguments.extend(type_args.iter().cloned());
     Ok(arguments)
 }
 

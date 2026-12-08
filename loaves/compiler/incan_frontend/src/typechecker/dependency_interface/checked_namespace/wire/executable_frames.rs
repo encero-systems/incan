@@ -12,6 +12,8 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+pub mod nominal_planning;
+
 /// Borrowed graph provenance captured from the same activation that built this checked owner.
 pub struct ExecutableOwnerInputs<'a> {
     /// Canonical module reached by the checked backend.
