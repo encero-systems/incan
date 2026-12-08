@@ -11,8 +11,6 @@ from crate.store import (
     ViewRoot,
     admit_manifest,
     current,
-    get,
-    keys_with_prefix,
     lease_token,
     manifest_path,
     owned,
@@ -26,9 +24,10 @@ from crate.store.files import StoreError, ensure_directory, failure, index_failu
 from crate.store.files import publication_boundary, remove_tree, sync_directory, unreadable_failure
 from crate.store.failure_kind import StoreFailure
 from crate.store.index import PageWriter, install_pack, installed_reference, pack_path, pack_usage, page_directory
-from crate.store.index import page_file, read_page, repacked
+from crate.store.index import entries_with_prefix, page_file, read_page, repacked
 from crate.store.path import StorePath as Path
 from crate.store.segment_reads import begin_segment_reads, end_segment_reads
+from crate.store.view_layers import layer_parent
 
 # Where each part sits in a lease token `GENERATION-MANIFEST-VIEW`, as `lease_token` names a live snapshot.
 const LEASE_GENERATION_PART: int = 0
@@ -243,12 +242,16 @@ def mark_snapshot(
     view: Snapshot,
     references: (str, bytes) -> Result[list[str], StoreError],
 ) -> Result[None, StoreError]:
-    """Trace authenticated pages and exact frame locations, ignoring historical inventory and parent provenance."""
+    """Trace the view's own frames and the exact parent root promised to a live layered reader."""
     token = lease_token(view)
     if token in marked.roots:
         return Ok(None)
     marked.roots.add(token)
     marked.files.add(manifest_path(view.root, view.generation, view.digest).value)
+    parent = layer_parent(view)
+    if parent != "":
+        base = admit_manifest(view.root, view.generation, view.digest, parent, Some(view))?
+        mark_snapshot(marked, base, references)?
     mut pending: list[str] = [view.index]
     mut index = 0
     while index < len(pending):
@@ -338,7 +341,23 @@ pub def inspect_payloads(
         read_payload_references(retained, selected, prefixes, expiring_home_keys, references, false)?
     for selected in live_snapshots(root, seen)?:
         read_payload_references(retained, selected, prefixes, expiring_home_keys, references, true)?
+        read_historical_parent(retained, selected, prefixes, expiring_home_keys, references)?
     return physical_payloads(root, retained)
+
+
+def read_historical_parent(
+    mut retained: dict[str, str],
+    selected: Snapshot,
+    prefixes: list[str],
+    expiring_home_keys: set[str],
+    references: (str, bytes) -> Result[list[str], StoreError],
+) -> Result[None, StoreError]:
+    """Keep the original witness when a historical editor inherits an older parent unit."""
+    parent = layer_parent(selected)
+    if parent == "":
+        return Ok(None)
+    base = admit_manifest(selected.root, selected.generation, selected.digest, parent, Some(selected))?
+    return read_payload_references(retained, base, prefixes, expiring_home_keys, references, true)
 
 
 def read_payload_references(
@@ -351,16 +370,17 @@ def read_payload_references(
 ) -> Result[None, StoreError]:
     """Decode only payload-owning families and retain a witness for each digest."""
     for prefix in prefixes:
-        for key in keys_with_prefix(view, prefix)?:
-            if not historical and view.view == HOME_VIEW and key in expiring_home_keys:
+        for entry in entries_with_prefix(view.root, view.index, prefix).map_err(index_failure)?:
+            if not historical and view.view == HOME_VIEW and entry.key in expiring_home_keys:
                 continue
-            match get(view, key)?:
-                None => pass
-                Some(value) =>
-                    mut reference = f"{view.view}: {key}"
+            if let Some(location) = entry.location:
+                if location.tombstone:
+                    continue
+                if let Lookup.Found(value) = read_frame(view.root, entry.key, location)?:
+                    mut reference = f"{view.view}: {entry.key}"
                     if historical:
                         reference = f"snapshot {view.generation} {reference}"
-                    for digest in references(key, value)?:
+                    for digest in references(entry.key, owned(value))?:
                         if digest not in retained:
                             retained[digest] = reference.clone()
     return Ok(None)

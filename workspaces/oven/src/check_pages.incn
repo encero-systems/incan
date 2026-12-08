@@ -19,6 +19,7 @@ from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_gra
 from std.primitives.hash import sha256
 from rust::std::fs import remove_dir_all
 from pub::incan_platform.store import Snapshot
+from pub::incan_platform.store.view_layers import revision
 from pub::internal_models.checker_records import CHECKER_PROFILE
 from compiler_body_keys import IDENTITY_PROFILE
 from compiler_body_values import encode_body_inventory, select_checking_pairs
@@ -97,7 +98,8 @@ pub def keep_check_pages(
     mut updated = false
     parked = parked_directory(directory)
     directories_ready = directory.is_dir() and parked.is_dir()
-    if state.index != graph.index or state.context != context or not directories_ready:
+    selected_revision = revision(graph)
+    if state.index != selected_revision or state.context != context or not directories_ready:
         source = selection_source(graph, context, origin)?
         updated = true
         # 2. A different view root may contain unrelated publications. Compare only the families a check consumes.
@@ -110,7 +112,7 @@ pub def keep_check_pages(
                 trace(f"check pages {directory.0}: selected again; recorded source '{state.source}', current '{source}'")
                 state = select_pages(graph, origin, unit, directory, source)?
                 written = len(state.pages)
-        state.index = graph.index
+        state.index = selected_revision
     # 3. Only owners entering or leaving invalidation need a rename. Unchanged offered pages stay in place.
     resting = set([owner for owner in invalid if owner in state.pages])
     previously_parked = set(state.parked)
