@@ -50,7 +50,7 @@ use export_rules::{
 use identity_graph::{validate_alias_callable_metadata, validate_identity_graph};
 pub(crate) use provider_metadata::sha256_digest;
 use provider_metadata::{validate_contract_metadata, validate_field_visibilities, validate_rust_abi};
-pub(super) use vocab_payload::validate_vocabulary;
+pub(super) use vocab_payload::{validate_vocabulary, validate_vocabulary_descriptors};
 
 /// Validate one raw manifest payload before it is written or decoded into the semantic model.
 pub(super) fn validate_raw_manifest(raw: &RawLibraryManifest) -> Result<(), LibraryManifestError> {
