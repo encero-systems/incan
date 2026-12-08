@@ -71,6 +71,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             moved_out: HashSet::new(),
             field_transfer_candidates: HashSet::new(),
             pattern_transfer_candidates: HashSet::new(),
+            unobservable_clone_calls: HashSet::new(),
             borrowed_parameters: HashSet::new(),
             owned_parameters: HashSet::new(),
             materialized_range_locals: HashSet::new(),
