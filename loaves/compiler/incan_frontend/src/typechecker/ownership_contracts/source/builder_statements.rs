@@ -574,8 +574,8 @@ impl Builder<'_> {
     }
 
     /// Evaluate a stored field destination before its replacement value. Only canonical stored fields participate;
-    /// computed setters remain unavailable. A primitive compound update already contains its checked read/operator
-    /// expression; only static stored projections can reuse it without repeating an effectful destination.
+    /// computed setters remain unavailable. A builtin scalar or text compound update already contains its checked
+    /// read/operator expression. A static stored projection can reuse it without repeating an effectful destination.
     pub(super) fn field_assignment(
         &mut self,
         assignment: &FieldAssignmentStmt,
@@ -593,21 +593,28 @@ impl Builder<'_> {
             .clone();
         let mut path = self.place(&assignment.object)?;
         path.place.projection.push(Projection::Field(identity));
-        if assignment.compound_op.is_some()
-            && (path
-                .place
-                .projection
-                .iter()
-                .any(|projection| matches!(projection, Projection::Element(_)))
-                || !matches!(
-                    self.checker.type_info.expr_type(assignment.target_span),
-                    Some(ResolvedType::Int | ResolvedType::Float | ResolvedType::Numeric(_) | ResolvedType::Bool)
-                ))
-        {
-            return Err(Unavailable {
-                span: assignment.target_span,
-                reason: "compound field destination needs checked scalar single-evaluation facts".into(),
-            });
+        if let Some(operation) = assignment.compound_op {
+            let info = &self.checker.type_info;
+            let target = info.expr_type(assignment.target_span);
+            let scalar = matches!(
+                target,
+                Some(ResolvedType::Int | ResolvedType::Float | ResolvedType::Numeric(_) | ResolvedType::Bool)
+            );
+            let text = operation == crate::ast::CompoundOp::Add
+                && target == Some(&ResolvedType::Str)
+                && info.resolved_operator_call(assignment.value.span).is_none();
+            if (!scalar && !text)
+                || path
+                    .place
+                    .projection
+                    .iter()
+                    .any(|projection| matches!(projection, Projection::Element(_)))
+            {
+                return Err(Unavailable {
+                    span: assignment.target_span,
+                    reason: "compound field destination needs checked scalar single-evaluation facts".into(),
+                });
+            }
         }
         let incoming = self.evaluate_place(&assignment.object, incoming)?;
         let incoming = self.expression(&assignment.value, incoming, true)?;

@@ -348,20 +348,24 @@ fn place_migration_warns_when_source_observes_write() -> Result<(), Box<dyn std:
 /// Keep the overlapping operation and a reachable dependent use for each live place-loan conflict.
 #[test]
 fn place_migration_reports_live_conflict_sites() -> Result<(), Box<dyn std::error::Error>> {
-    let checker = checked(
+    let checker = checked(concat!(
         "model Page:\n    count: int\ndef replace() -> int:\n    mut page = Page(count=1)\n    let value = page.count\n    page = Page(count=2)\n    return value\ndef change() -> int:\n    mut values = [1]\n    value = values[0]\n    values[0] = 2\n    return value\ndef read() -> int:\n    mut page = Page(count=1)\n    mut value = page.count\n    before = page.count + 1\n    return before + value\n",
-    )?;
+        "model Title:\n    text: str\ndef append() -> str:\n    mut title = Title(text=\"ink\")\n    saved = title.text\n    title.text += \"well\"\n    return saved\n",
+    ))?;
     assert!(checker.errors.is_empty(), "{:?}", checker.errors);
     let warnings: Vec<_> = checker
         .warnings
         .iter()
         .filter(|w| w.stable_code() == Some("INCAN-T0125"))
         .collect();
-    assert_eq!(warnings.len(), 3, "{warnings:?}");
-    for (warning, reason) in warnings
-        .iter()
-        .zip(["is replaced or moved", "is changed", "is separately accessed"])
-    {
+    let reasons = [
+        "is replaced or moved",
+        "is changed",
+        "is separately accessed",
+        "is changed",
+    ];
+    assert_eq!(warnings.len(), reasons.len(), "{warnings:?}");
+    for (warning, reason) in warnings.iter().zip(reasons) {
         assert!(warning.message.contains(reason), "{warning:?}");
         assert_eq!(warning.related_spans().len(), 2, "{warning:?}");
     }
