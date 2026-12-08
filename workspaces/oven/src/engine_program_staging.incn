@@ -63,6 +63,7 @@ pub model RecordProgramRequest:
     pub record_writer: str
     pub listing_refusals: bool
     pub report_lowering: bool
+    pub for_execution: bool
 
 
 pub model SelectedProgramRecords:
