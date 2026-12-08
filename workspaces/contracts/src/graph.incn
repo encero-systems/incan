@@ -29,14 +29,15 @@ from run import Outcome, invoke, invoke_side_by_side
 from graph_context_contract import check_context
 from graph_relocation_contract import check_relocation
 from graph_mcp_contract import check_mcp
-from graph_lsp_contract import check_lsp, check_untrusted_vocabulary
+from graph_lsp_contract import check_lsp, check_mixed_lsp, check_untrusted_vocabulary
 from graph_process_contract import CoverageFixture, check_process
 from graph_document import GraphDocument, check_reader, document
 from graph_preparation_contract import check_registry_preparation, check_source_preparation
 from graph_page_contract import check_warm_pages
+from graph_mixed_contract import build_mixed_fixture, check_mixed_receipt
 
 
-pub def compare_graph(incan: str, selected: Path, header: Header) -> Result[list[str], str]:
+pub def compare_graph(incan: str, selected: Path, header: Header, mixed_receipt: bool = false) -> Result[list[str], str]:
     """
     Run the declared inspections twice, compare warm answers, and compare their observable output.
 
@@ -46,6 +47,8 @@ pub def compare_graph(incan: str, selected: Path, header: Header) -> Result[list
     """
     # Resolve once so graph file records, git history and editor URIs share the same project identity.
     project = io_result(selected.resolve())?
+    if mixed_receipt:
+        build_mixed_fixture(incan, project)?
     mut stdout = ""
     mut stderr = ""
     mut code: Option[int] = Some(0)
@@ -75,6 +78,10 @@ pub def compare_graph(incan: str, selected: Path, header: Header) -> Result[list
         failures.append(stderr)
     # 3. Successful inspections have documents. For the untrusted vocabulary case, the editor reports the stop.
     if code == Some(0):
+        if mixed_receipt:
+            check_mixed_receipt(incan, project)?
+            check_mixed_lsp(incan, project)?
+            return Ok(failures)
         check_registry_preparation(incan, project)?
         check_source_preparation(incan, project)?
         check_warm_pages(incan, project)?

@@ -16,7 +16,7 @@ pub def rust_library_graph_key(native: Key, driver: str) -> Result[Key, str]:
         return Ok(native)
     producer = fingerprint(cache_identities([driver])?)?
     return Ok(Key(
-        digest=fingerprint(["incan.oven.rust-graph/1", native.digest, producer])?,
+        digest=fingerprint(["incan.oven.rust-graph/2", native.digest, producer])?,
         parts=[f"native {native.digest}", f"graph-producer {producer}"],
         provenance=native.provenance,
     ))

@@ -26,8 +26,9 @@ from engine_overlay import (
 )
 from files import json_text, parse_json
 from graph_inspection import GraphOptions, prepare_inspection
+from json_fields import array_value
 from home_views import selected_home_view
-from overlay_graph import GraphAsk, OVERLAY_GRAPH_SCHEMA, graph_hits
+from overlay_graph import GraphAsk, OVERLAY_GRAPH_SCHEMA, graph_hits, rust_definition_query
 from overlay_loaves import loaf_index
 from overlay_hover import overlay_hover
 from checked_metadata import select_model
@@ -203,7 +204,10 @@ def graph_answer(
     request: OverlayRequest,
 ) -> Result[str, str]:
     """Answer a navigation ask from the export of the overlay's document: the records `incan graph` answers from."""
-    selected = GraphOptions(path=root.0, profile=request.profile, format="jsonl", allow_errors=true)
+    mut selected = GraphOptions(path=root.0, profile=request.profile, format="jsonl", allow_errors=true)
+    native_definition = rust_definition_query(ask)?
+    if let Some(term) = native_definition:
+        selected = GraphOptions(path=program.0, profile=request.profile, format="json", query="defs", term=term)
     prepared = prepare_inspection(selected)?
     # A cached-only ask never starts an export: without a page that answers it, it is pending.
     if ask.cached_only and prepared.page.is_none():
@@ -214,9 +218,12 @@ def graph_answer(
         return json_text(JsonValue.object(pending))
     exported = prepared.respond()?
     mut records: list[JsonValue] = []
-    for line in exported.split("\n"):
-        if line.strip() != "":
-            records.append(parse_json(line)?)
+    if native_definition is not None:
+        records = array_value(parse_json(exported)?)?
+    else:
+        for line in exported.split("\n"):
+            if line.strip() != "":
+                records.append(parse_json(line)?)
     hits = graph_hits(ask, records, overlay.0, program.0)?
     answer = {"schema": JsonValue.string(OVERLAY_GRAPH_SCHEMA), "version": JsonValue.int(request.version), "editor_view": JsonValue.string(
         editor,
