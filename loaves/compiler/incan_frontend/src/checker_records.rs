@@ -60,13 +60,25 @@ impl GraphNamespaceInterface for crate::typechecker::CheckedNamespaceInterface {
 
 pub use internal_models_native::namespace_layout_records::{NamespacePreparationRecord, NamespaceReceiverCall};
 
+/// The request boundary that consumes a retained declaration projection.
+#[derive(Clone, Copy, Debug)]
+pub enum NamespaceDeclarationUse {
+    /// Validate the calling contract of an inherited receiver.
+    ReceiverInheritance,
+    /// Assemble the project declarations and frame inventory used by native planning.
+    NativePlanContext,
+}
+
 /// Independently authenticated namespace facts used before opening executable statements.
 pub trait NamespacePlanningSource: std::fmt::Debug + Send + Sync {
     /// Return the exact positioned targets of this namespace that may need canonical rebinding.
     fn read_targets(&self) -> Result<std::sync::Arc<[incan_semantics_core::CanonicalSymbolId]>, String>;
 
     /// Decode the compact declaration inventory against the same snapshot's nominal scope references.
-    fn read_declarations(&self) -> Result<incan_semantics_core::body_ir::BodyIrModule, String>;
+    fn read_declarations(
+        &self,
+        demand: NamespaceDeclarationUse,
+    ) -> Result<incan_semantics_core::body_ir::BodyIrModule, String>;
 
     /// Lend the positioned calls and exact constructions proved by this namespace.
     fn read_preparation(&self) -> Result<&NamespacePreparationRecord, String>;
@@ -154,7 +166,7 @@ pub trait GraphBodyRecordSource: std::fmt::Debug + Send + Sync {
         _value: String,
         _body_ir: Vec<u8>,
         _executable_scopes: Vec<ExecutableScopeWitness>,
-        _preparation: Option<internal_models_native::namespace_layout_records::NamespacePreparationRecord>,
+        _preparation: Option<internal_models_native::namespace_layout_records::NamespacePlanningProjection>,
     ) {
     }
 
@@ -582,7 +594,7 @@ impl GraphBodyRecords {
         value: String,
         body_ir: Vec<u8>,
         executable_scopes: Vec<ExecutableScopeWitness>,
-        preparation: Option<internal_models_native::namespace_layout_records::NamespacePreparationRecord>,
+        preparation: Option<internal_models_native::namespace_layout_records::NamespacePlanningProjection>,
     ) {
         if let Some(reader) = &self.source {
             reader.publish_namespace(header, value, body_ir, executable_scopes, preparation);

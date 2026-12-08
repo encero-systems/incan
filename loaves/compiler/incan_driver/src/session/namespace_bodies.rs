@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use incan_frontend::checker_records::{GraphBodyRecords, NamespacePlanningSource};
+use incan_frontend::checker_records::{GraphBodyRecords, NamespaceDeclarationUse, NamespacePlanningSource};
 use incan_frontend::parsed_module::ParsedModule;
 use incan_semantics_core::CanonicalSymbolId;
 use incan_semantics_core::body_ir::BodyIrModule;
@@ -78,7 +78,7 @@ impl NamespaceBody {
             return Ok(None);
         };
         declarations
-            .get_or_init(|| read_declarations(planning.as_ref(), source))
+            .get_or_init(|| read_declarations(planning.as_ref(), source, NamespaceDeclarationUse::ReceiverInheritance))
             .as_ref()
             .map(Some)
             .map_err(Clone::clone)
@@ -96,11 +96,13 @@ impl NamespaceBody {
             return self.for_lowering(records);
         };
         let body = match Arc::try_unwrap(declarations) {
-            Ok(declarations) => declarations
-                .into_inner()
-                .unwrap_or_else(|| read_declarations(planning.as_ref(), &source)),
+            Ok(declarations) => declarations.into_inner().unwrap_or_else(|| {
+                read_declarations(planning.as_ref(), &source, NamespaceDeclarationUse::NativePlanContext)
+            }),
             Err(declarations) => declarations
-                .get_or_init(|| read_declarations(planning.as_ref(), &source))
+                .get_or_init(|| {
+                    read_declarations(planning.as_ref(), &source, NamespaceDeclarationUse::NativePlanContext)
+                })
                 .clone(),
         }?;
         let call_targets = planning
@@ -122,9 +124,10 @@ impl NamespaceBody {
 fn read_declarations(
     planning: &dyn NamespacePlanningSource,
     source: &str,
+    demand: NamespaceDeclarationUse,
 ) -> Result<BodyIrModule, CliDiagnosticFailure> {
     planning
-        .read_declarations()
+        .read_declarations(demand)
         .map_err(|why| preparation_refusal(source, &why))
 }
 
@@ -264,7 +267,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use incan_frontend::checker_records::{
-        GraphBodyRecord, GraphBodyRecordSource, GraphNamespaceRecord, NamespacePlanningSource,
+        GraphBodyRecord, GraphBodyRecordSource, GraphNamespaceRecord, NamespaceDeclarationUse, NamespacePlanningSource,
         NamespacePreparationRecord, RecordAdapterFault,
     };
     use incan_semantics_core::{CanonicalSymbolId, body_ir::BodyIrModule};
@@ -286,7 +289,7 @@ mod tests {
         }
 
         /// Count the declaration reads independently of executable address lookups.
-        fn read_declarations(&self) -> Result<BodyIrModule, String> {
+        fn read_declarations(&self, _demand: NamespaceDeclarationUse) -> Result<BodyIrModule, String> {
             self.0.fetch_add(1, Ordering::Relaxed);
             Ok(BodyIrModule::declarations_only("main".into()))
         }
