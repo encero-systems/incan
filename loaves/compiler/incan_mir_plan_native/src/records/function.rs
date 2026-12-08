@@ -17,7 +17,7 @@ use crate::body::{
 };
 use crate::nominal::{
     NominalKind, NominalReference, NominalRemap, ProductNominal, UnitNominals, binding_remap, capture_remap,
-    preserving_remap, remap_leaf, resolve_nominals,
+    is_carrier_index, preserving_remap, remap_leaf, resolve_nominals,
 };
 use crate::plan::{ExternalFunction, Function, FunctionSlot, GenericLoan};
 use crate::positions::{PositionChange, WirePositions};
@@ -517,17 +517,11 @@ impl PlacedRecord {
             restore_for_unit(&self.stored, references, linked, can_request_runtime)?;
         applicability.runtime_paths = runtime_candidates(&self.stored).map(str::to_owned).collect();
         let mut slot = FunctionSlot::from(function);
-        // Every carrier position in a stored product is recorded in its nominal inventory. Avoid keeping a body whose
-        // call target or runtime mode may still change in the current request.
-        if applicability.crates.is_empty()
-            && self.stored.nominals.is_empty()
-            && runtime.is_empty()
-            && frames.is_empty()
-            && slot.future_callee.is_none()
-            && !slot
-                .blocks
-                .iter()
-                .any(|block| matches!(&block.terminator.kind, TerminatorKind::Call(..)))
+        // The carrier fold only changes carrier enum positions. The product binds all of its positions through
+        // this inventory, so ordinary model, enum and static positions can keep the restored function in place.
+        if !references
+            .iter()
+            .any(|reference| reference.kind == NominalKind::Enum && is_carrier_index(reference.index))
         {
             slot.keep_placement();
         }

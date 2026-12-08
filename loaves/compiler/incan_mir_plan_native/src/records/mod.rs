@@ -8,6 +8,7 @@ pub mod layout;
 pub mod lowering_events;
 pub mod plan_function;
 pub mod plan_module;
+pub(super) mod plan_module_reuse;
 mod schema_body_records;
 mod schema_function_records;
 mod schema_layout_records;

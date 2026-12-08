@@ -2,7 +2,11 @@
 
 use std::sync::Arc;
 
-use incan_mir_plan_native::{EnumDeclaration, ExternalFunction, FunctionSlot, UnitNominals};
+use incan_mir_plan_native::{
+    AdmittedFunction, AdmittedModule, EnumDeclaration, EventReference, ExternalFunction, Function, FunctionSlot,
+    PLAN_MODULE_REUSE_REPORT, PlanModuleReuse, PlanModuleReuseMember, PositionChange, UnitNominals, WirePositions,
+    open_lowering_event, open_plan_function_record, place_mapped_product_record,
+};
 use incan_semantics_core::IncanType;
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::semantic_digest::semantic_digest;
@@ -12,9 +16,12 @@ use crate::frame_instances::{ExternalIndex, FunctionNames, merge_indexed, named_
 use crate::instance_products::restore_requests;
 use crate::lowering::Inventories;
 use crate::nominal_records::sync_carriers;
-use crate::plan_modules::{ModulePage, PlanAdmissions, SettledMembers, admitted_page, report_admitted, settle_members};
+use crate::plan_modules::{
+    AdmittedProduct, ModulePage, PlanAdmissions, SettledMembers, admitted_page, report_admitted, settle_members,
+};
 use crate::program_context::ProgramContext;
 use crate::resident_products::FinalizedSlots;
+use crate::scalar_store::{AdmittedPlanFunction, admitted_function, event_positions, event_references};
 use crate::trace_channel::frame_product;
 use crate::type_parameters::merge_instance_requests;
 
@@ -84,7 +91,7 @@ impl ModuleContext {
 
 /// The positioned source, namespaces and layout against which an ordinary module was admitted.
 pub(crate) struct ModuleInput {
-    key: String,
+    context: String,
     pub positions: Vec<usize>,
 }
 
@@ -92,7 +99,6 @@ impl ModuleInput {
     /// Bind the whole module to its exact selected page, positioned companion and current ordinary frame census.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn resolve(
-        page: &ModulePage,
         owner: &str,
         file: &str,
         positions: &[usize],
@@ -102,7 +108,6 @@ impl ModuleInput {
         keyed: &KeyedProducts<'_>,
         layout: (&str, &str),
     ) -> Option<Self> {
-        let content = page.positioned_content()?;
         let revision = program.recorded.positioned_revision(owner)?;
         let mut ordinary = Vec::new();
         let mut checked = Vec::new();
@@ -120,12 +125,12 @@ impl ModuleInput {
             checked.push((identity, body.direct_call_id.path(), witness));
             ordinary.push(position);
         }
-        if ordinary.is_empty() || ordinary.len() != page.events.len() {
+        if ordinary.is_empty() {
             return None;
         }
-        let key = semantic_digest(&(content, owner, file, revision, layout, checked)).ok()?;
+        let context = semantic_digest(&(owner, file, revision, layout, checked)).ok()?;
         Some(Self {
-            key,
+            context,
             positions: ordinary,
         })
     }
@@ -146,6 +151,7 @@ pub(super) struct ModuleEffects {
     externals: Vec<ExternalFunction>,
     signatures: ExternalIndex,
     requests: Vec<Vec<u8>>,
+    members: Vec<PlanModuleReuseMember>,
     helpers: usize,
 }
 
@@ -165,9 +171,32 @@ impl ModuleEffects {
         }
     }
 
+    /// Keep a producer's complete ordinary function, including helper and nominal names.
+    pub(super) fn note_member(&mut self, function: &Function, frames: &[Function], references: &[EventReference]) {
+        self.members.push(PlanModuleReuseMember {
+            function: function.name.clone(),
+            line: function.span.line,
+            helpers: frames.iter().map(|frame| frame.name.clone()).collect(),
+            references: references.iter().map(Into::into).collect(),
+        });
+    }
+
     /// Generated entry and constructor frames have their own producers and keep their current route.
     fn covers(&self, functions: &[FunctionSlot], ordinary: usize) -> bool {
-        functions.len() == ordinary + self.helpers
+        self.members.len() == ordinary && functions.len() == ordinary + self.helpers
+    }
+
+    /// Write reuse facts only for a complete module with a single selected layout and placement context.
+    fn publish(self, report: &str, owner: &str, input: &ModuleInput) -> Result<(), String> {
+        let record = PlanModuleReuse {
+            context: input.context.clone(),
+            members: self.members,
+            externals: self.externals,
+            requests: self.requests,
+        };
+        let file = format!("{}{PLAN_MODULE_REUSE_REPORT}", hex::encode(owner));
+        crate::file_access::write_file(std::path::Path::new(report).join(file), record.encode()?)
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -180,12 +209,72 @@ impl PositionedModule {
         members: Arc<SettledMembers>,
     ) -> Self {
         Self {
-            key: input.key,
+            key: input.context,
             functions: functions.to_vec(),
             externals: effects.externals,
             requests: effects.requests,
             members,
         }
+    }
+
+    /// Materialize only native functions from a module whose exact selected page and checked context already agree.
+    fn reopen(
+        input: &ModuleInput,
+        page: &ModulePage,
+        owner: &str,
+        file: &str,
+        context: &BodyIrModule,
+        keyed: &KeyedProducts<'_>,
+    ) -> Result<Option<Self>, String> {
+        let Some(reuse) = &page.reuse else {
+            return Ok(None);
+        };
+        if reuse.context != input.context
+            || reuse.members.len() != input.positions.len()
+            || reuse.members.len() != page.events.len()
+        {
+            return Ok(None);
+        }
+        if !page.current_positioned_bytes() {
+            return Err(format!(
+                "positioned Plan page for {owner} differs from its selected content"
+            ));
+        }
+        let mut functions = Vec::with_capacity(reuse.members.len());
+        let mut admitted = Vec::with_capacity(reuse.members.len());
+        let mut products = Vec::with_capacity(reuse.members.len());
+        for (&position, member) in input.positions.iter().zip(&reuse.members) {
+            let body = &context.bodies[position];
+            if crate::async_::evaluator_name(context, body) != member.function {
+                return Err("positioned Plan reuse changes the ordered function set".into());
+            }
+            reopen_member(
+                member,
+                page,
+                owner,
+                file,
+                context,
+                keyed,
+                &mut functions,
+                &mut admitted,
+                &mut products,
+            )?;
+        }
+        Ok(Some(Self {
+            key: input.context.clone(),
+            functions,
+            externals: reuse.externals.clone(),
+            requests: reuse.requests.clone(),
+            members: Arc::new(SettledMembers {
+                note: AdmittedModule {
+                    module: owner.to_owned(),
+                    complete: true,
+                    functions: admitted,
+                    inspected: false,
+                },
+                products,
+            }),
+        }))
     }
 
     /// Replay the same ordered slots and externals after checking the whole-module key and the current page backing.
@@ -203,7 +292,10 @@ impl PositionedModule {
         admissions: &mut PlanAdmissions,
         (directory, report): (&str, &str),
     ) -> Result<bool, String> {
-        if input.key != self.key || input.positions.len() != self.members.note.functions.len() {
+        if input.context != self.key
+            || input.positions.len() != self.members.note.functions.len()
+            || input.positions.len() != page.events.len()
+        {
             return Ok(false);
         }
         if self
@@ -234,6 +326,72 @@ impl PositionedModule {
     }
 }
 
+/// Place executable member bytes from the verified page, borrowing the module's proved binding positions.
+#[allow(clippy::too_many_arguments)]
+fn reopen_member(
+    member: &PlanModuleReuseMember,
+    page: &ModulePage,
+    owner: &str,
+    file: &str,
+    context: &BodyIrModule,
+    keyed: &KeyedProducts<'_>,
+    functions: &mut Vec<FunctionSlot>,
+    admitted: &mut Vec<AdmittedFunction>,
+    products: &mut Vec<AdmittedProduct>,
+) -> Result<(), String> {
+    let selected = page
+        .event(&member.function)
+        .ok_or("positioned module reuse names another function")?;
+    let view = page
+        .event_view(&member.function)
+        .ok_or("positioned module reuse has no function backing")?;
+    let (event, stored) = open_lowering_event(&view)?;
+    let references: Vec<_> = member.references.iter().map(EventReference::from).collect();
+    if event.module != owner
+        || event.identity != selected.symbol
+        || event.key != selected.key
+        || event.function != member.function
+        || event.references != references
+    {
+        return Err("positioned Plan module reuse disagrees with its event".into());
+    }
+    let (product, function) = open_plan_function_record(&stored)?;
+    let positions = WirePositions::new(PositionChange::PlaceAt(
+        event_positions(&event),
+        String::new(),
+        0,
+        file.to_owned(),
+        member.line,
+    ));
+    let placed = place_mapped_product_record(&function, &positions)?;
+    let resolved = event_references(&event)?;
+    let restored = admitted_function(&AdmittedPlanFunction::Bound(placed), &resolved, &keyed.linked, context)
+        .ok_or("positioned Plan module function cannot restore")?;
+    if restored.slot.name != member.function
+        || restored
+            .frames
+            .iter()
+            .map(|frame| &frame.name)
+            .ne(member.helpers.iter())
+    {
+        return Err("positioned Plan module differs from its recorded function or helpers".into());
+    }
+    admitted.push(AdmittedFunction {
+        function: member.function.clone(),
+        identity: event.identity,
+        references,
+        placement: None,
+    });
+    products.push(AdmittedProduct {
+        key: event.key,
+        digest: product.digest,
+        helpers: member.helpers.clone(),
+    });
+    functions.push(restored.slot);
+    functions.extend(restored.frames.into_iter().map(FunctionSlot::from));
+    Ok(())
+}
+
 /// A contiguous source module's ordinary contribution to one Plan.
 pub(super) struct OrdinaryModule<'a> {
     pub(super) owner: &'a str,
@@ -242,6 +400,13 @@ pub(super) struct OrdinaryModule<'a> {
     pub(super) positions: &'a [usize],
     pub(super) kind: &'a str,
     pub(super) is_entry: bool,
+}
+
+/// How ordinary lowering obtained one module's Plan contribution.
+pub(super) enum ModuleReuse {
+    Members,
+    Recorded,
+    Resident,
 }
 
 impl OrdinaryModule<'_> {
@@ -262,12 +427,11 @@ impl OrdinaryModule<'_> {
         names: &mut FunctionNames,
         signatures: &mut ExternalIndex,
         admissions: &mut PlanAdmissions,
-    ) -> Result<(), crate::LoweringError> {
+    ) -> Result<ModuleReuse, crate::LoweringError> {
         let page = admitted_page(keyed.directory, self.owner, keyed.generation.as_deref());
         let positioned = self.kind == "program" && selected_positioned_page(admissions, self.owner, &page);
-        let input = layout.filter(|_| positioned).and_then(|layout| {
+        let input = layout.filter(|_| self.kind == "program").and_then(|layout| {
             ModuleInput::resolve(
-                &page,
                 self.owner,
                 self.file,
                 self.positions,
@@ -278,9 +442,9 @@ impl OrdinaryModule<'_> {
                 layout.witness(intrinsics)?,
             )
         });
-        if let (Some(input), Some(cached), Some(directory), Some(report)) =
-            (input.as_ref(), page.positioned_module(), keyed.directory, keyed.report)
-            && cached.splice(
+        if positioned
+            && let Some(input) = input.as_ref()
+            && let Some(reuse) = self.try_reuse(
                 input,
                 &page,
                 context,
@@ -290,11 +454,10 @@ impl OrdinaryModule<'_> {
                 names,
                 signatures,
                 admissions,
-                (directory, report),
+                keyed,
             )?
         {
-            frame_product("direct", "module", self.owner);
-            return Ok(());
+            return Ok(reuse);
         }
         let lines = self.placement_lines(&page);
         let frame = FrameSource {
@@ -342,6 +505,33 @@ impl OrdinaryModule<'_> {
             names,
             signatures,
         )?;
+        self.finish(
+            admission,
+            input,
+            &inventories.functions[start..],
+            ordinary,
+            positioned,
+            carriers == intrinsics.len(),
+            keyed,
+            admissions,
+        )?;
+        Ok(ModuleReuse::Members)
+    }
+
+    /// Publish this activation's admission and keep its settled effects only when they cover the whole module.
+    #[allow(clippy::too_many_arguments)]
+    fn finish(
+        &self,
+        mut admission: ModuleAdmission<'_>,
+        input: Option<ModuleInput>,
+        functions: &[FunctionSlot],
+        ordinary: usize,
+        positioned: bool,
+        same_carriers: bool,
+        keyed: &KeyedProducts<'_>,
+        admissions: &mut PlanAdmissions,
+    ) -> Result<(), crate::LoweringError> {
+        let page = admission.page;
         let content = admission.authenticated_positioned_content(self.owner, ordinary, positioned)?;
         let members = report_admitted(
             admissions,
@@ -354,10 +544,16 @@ impl OrdinaryModule<'_> {
             keyed.directory,
             content,
         )?;
-        let functions = &inventories.functions[start..];
+        if !positioned
+            && same_carriers
+            && let (Some(input), Some(effects), Some(report)) = (&input, admission.module_effects.take(), keyed.report)
+            && effects.covers(functions, ordinary)
+        {
+            effects.publish(report, self.owner, input)?;
+        }
         let module = match (input, content, members, admission.module_effects) {
             (Some(input), Some(_), Some(members), Some(effects))
-                if carriers == intrinsics.len() && effects.covers(functions, ordinary) =>
+                if same_carriers && effects.covers(functions, ordinary) =>
             {
                 Some(PositionedModule::retain(input, functions, effects, members))
             }
@@ -366,6 +562,55 @@ impl OrdinaryModule<'_> {
         let complete = ordinary != 0 && ordinary == admission.finalized.len() && ordinary == page.events.len();
         page.keep_finalized(complete.then_some(admission.finalized), module);
         Ok(())
+    }
+
+    /// Lend the settled module, reopening its verified durable contribution on the first request of a worker.
+    #[allow(clippy::too_many_arguments)]
+    fn try_reuse(
+        &self,
+        input: &ModuleInput,
+        page: &ModulePage,
+        context: &BodyIrModule,
+        program: &ProgramContext,
+        emitted: &mut EmittedFrames,
+        inventories: &mut Inventories,
+        names: &mut FunctionNames,
+        signatures: &mut ExternalIndex,
+        admissions: &mut PlanAdmissions,
+        keyed: &KeyedProducts<'_>,
+    ) -> Result<Option<ModuleReuse>, String> {
+        let (Some(directory), Some(report)) = (keyed.directory, keyed.report) else {
+            return Ok(None);
+        };
+        let cached = page.positioned_module().filter(|module| module.key == input.context);
+        let reopened = if cached.is_none() {
+            PositionedModule::reopen(input, page, self.owner, self.file, context, keyed)?
+        } else {
+            None
+        };
+        let Some(module) = cached.as_deref().or(reopened.as_ref()) else {
+            return Ok(None);
+        };
+        if module.splice(
+            input,
+            page,
+            context,
+            program,
+            emitted,
+            inventories,
+            names,
+            signatures,
+            admissions,
+            (directory, report),
+        )? {
+            frame_product("direct", "module", self.owner);
+            if let Some(reopened) = reopened {
+                page.keep_finalized(None, Some(reopened));
+                return Ok(Some(ModuleReuse::Recorded));
+            }
+            return Ok(Some(ModuleReuse::Resident));
+        }
+        Ok(None)
     }
 
     /// Only repositioned products need to translate source coordinates through a line index.
