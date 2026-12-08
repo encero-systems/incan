@@ -4,8 +4,8 @@ use incan_lang::lang::builtins::BuiltinMethodId;
 use incan_lang::lang::surface::dict_methods::DictMethodId;
 use incan_semantics_core::CanonicalSymbolId;
 
-use super::{Builder, Event, Expr, LoanId, Path, Spanned, Unavailable};
-use crate::ast::{CallArg, MatchArm, MatchBody, Pattern, PatternArg};
+use super::{Builder, Event, Expr, LoanId, Path, Spanned, Unavailable, matches::MatchUse};
+use crate::ast::{CallArg, MatchArm, Pattern, PatternArg};
 use crate::typechecker::ownership_contracts::flow::{DictionaryLookup, Projection};
 
 impl Builder<'_> {
@@ -49,6 +49,7 @@ impl Builder<'_> {
         &mut self,
         lookup: &Spanned<Expr>,
         arms: &[Spanned<MatchArm>],
+        usage: MatchUse<'_>,
         incoming: Vec<usize>,
     ) -> Result<Option<Vec<usize>>, Unavailable> {
         let Some((receiver, key)) = self.dictionary_lookup(lookup) else {
@@ -81,10 +82,11 @@ impl Builder<'_> {
             } else {
                 remaining.clone()
             };
-            let continuing = match &arm.node.body {
-                MatchBody::Expr(value) => self.expression(value, arm_input, false)?,
-                MatchBody::Block(body) => self.block(body, arm_input)?,
+            let arm_usage = match usage {
+                MatchUse::Store(_) => usage,
+                _ => MatchUse::Statement,
             };
+            let continuing = self.match_arm_body(arm, arm_usage, arm_input)?;
             for (identity, _) in arm_loans {
                 self.aliases.remove(&identity);
             }

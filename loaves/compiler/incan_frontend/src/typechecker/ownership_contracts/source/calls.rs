@@ -104,6 +104,14 @@ impl Builder<'_> {
         if self.checker.type_info.resolved_collection_constructor(span).is_some() {
             return self.collection_construction(arguments, incoming);
         }
+        if self.selected_callable_bound_input(span) {
+            let mut operands = Vec::new();
+            let mut dependencies = Vec::new();
+            let incoming = self.builtin_read_operand(callee, incoming, &mut operands, &mut dependencies)?;
+            let incoming = self.apply_call(None, arguments, span, incoming)?;
+            let incoming = self.finish_operation(span, operands, incoming)?;
+            return Ok(self.finish_value_inputs(span, dependencies, incoming));
+        }
         if self.checker.type_info.held_function_call_target(span).is_some() {
             let incoming = match &callee.node {
                 Expr::Ident(_) => incoming,
@@ -128,6 +136,23 @@ impl Builder<'_> {
             return self.ordinary_iteration_call(None, arguments, incoming);
         }
         self.apply_call(None, arguments, span, incoming)
+    }
+
+    /// Recognize a callable-trait invocation only when the checker selected its indirect input header.
+    pub(super) fn selected_callable_bound_input(&self, span: Span) -> bool {
+        self.prospective
+            && self
+                .checker
+                .type_info
+                .resolved_operator_call(span)
+                .is_some_and(|call| call.kind == crate::typechecker::ResolvedOperatorKind::Call)
+            && self
+                .checker
+                .type_info
+                .protocols
+                .explicit_input_calls
+                .get(&span)
+                .is_some_and(|call| call.kind == super::super::InputCallKind::Indirect)
     }
 
     /// Evaluate a checker-selected builtin collection constructor as fresh independent storage. The constructor

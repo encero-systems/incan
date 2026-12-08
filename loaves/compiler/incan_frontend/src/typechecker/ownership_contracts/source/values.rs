@@ -560,6 +560,11 @@ impl Builder<'_> {
         mut incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
         let facts = &self.checker.type_info;
+        if self.prospective
+            && let Some(owner) = facts.body_ir_native_constructor_identity(span)
+        {
+            return self.native_construction(owner, arguments, span, incoming);
+        }
         let owner = if self.prospective {
             facts
                 .resolved_identity(span)
@@ -644,6 +649,67 @@ impl Builder<'_> {
         Ok(incoming)
     }
 
+    /// Project a foreign constructor from the checked layout and the same slots used for lowering. Native defaults
+    /// admitted by the checker are declaration calls without caller inputs.
+    fn native_construction(
+        &mut self,
+        owner: &incan_semantics_core::CanonicalSymbolId,
+        arguments: &[CallArg],
+        span: Span,
+        mut incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        self.require_complete_field_binding(Some(owner), arguments.len(), span)?;
+        let fields = self.native_constructor_argument_types(owner, span).ok_or(Unavailable {
+            span,
+            reason: "native construction needs checked field types".into(),
+        })?;
+        for (argument, field) in arguments.iter().zip(&fields) {
+            let value = match argument {
+                CallArg::Positional(value) | CallArg::Named(_, value) => value,
+                _ => {
+                    return Err(Unavailable {
+                        span,
+                        reason: "construction expansion lacks checked field access".into(),
+                    });
+                }
+            };
+            incoming = self.stored_value(value, field, incoming)?;
+        }
+        Ok(incoming)
+    }
+
+    /// Instantiate the selected native layout's field types in written argument order.
+    fn native_constructor_argument_types(
+        &self,
+        owner: &incan_semantics_core::CanonicalSymbolId,
+        span: Span,
+    ) -> Option<Vec<ResolvedType>> {
+        let path = incan_semantics_core::body_ir::native_nominal_item(owner)?;
+        let facts = &self.checker.type_info;
+        let layout = facts.rust.checked_layouts.get(&path)?;
+        let binding = self.selected_constructor_fields(span)?;
+        if layout.fields.len() != binding.field_count {
+            return None;
+        }
+        let arguments = if layout.type_parameters.is_empty() {
+            &[][..]
+        } else {
+            let ResolvedType::Generic(_, arguments) = facts.calls.body_ir_constructor_types.get(&span)? else {
+                return None;
+            };
+            if arguments.len() != layout.type_parameters.len() {
+                return None;
+            }
+            arguments.as_slice()
+        };
+        let substitution = type_param_subst_map(&layout.type_parameters, arguments);
+        binding
+            .argument_slots
+            .iter()
+            .map(|&slot| Some(substitute_resolved_type(&layout.fields.get(slot)?.ty, &substitution)))
+            .collect()
+    }
+
     /// Require the construction at `span` to bind every field once, from its supplied arguments and from omitted
     /// fields whose checked default slots evaluate in the declaration. Current admission additionally requires
     /// its existing proof of closed defaults.
@@ -673,9 +739,11 @@ impl Builder<'_> {
         }
         if !binding.defaulted_slots.is_empty()
             && !owner.is_some_and(|owner| {
-                self.checker
-                    .constructor_defaults
-                    .proves(owner, binding.field_count, &binding.defaulted_slots)
+                self.checker.type_info.body_ir_native_constructor_identity(span) == Some(owner)
+                    || self
+                        .checker
+                        .constructor_defaults
+                        .proves(owner, binding.field_count, &binding.defaulted_slots)
             })
         {
             self.project_after_executable_stop(Unavailable {

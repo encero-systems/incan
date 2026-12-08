@@ -274,6 +274,33 @@ impl Builder<'_> {
         relation: &native::NativeResultDependencies,
         incoming: Vec<usize>,
     ) -> Result<(Vec<usize>, Vec<LoanId>), Unavailable> {
+        self.evaluate_native_result_loans(expression, relation, incoming, false)
+    }
+
+    /// Keep a direct native receiver loan while its value is used as another input in the same statement.
+    pub(super) fn evaluate_native_input(
+        &mut self,
+        expression: &Spanned<Expr>,
+        relation: &native::NativeResultDependencies,
+        incoming: Vec<usize>,
+    ) -> Result<(Vec<usize>, Vec<LoanId>), Unavailable> {
+        self.evaluate_native_result_loans(
+            expression,
+            relation,
+            incoming,
+            self.prospective && relation.carried.is_none(),
+        )
+    }
+
+    /// Retain the checked native source loans. Only an enclosing input evaluation can keep a direct temporary
+    /// receiver live. A binding or returned value requires storage that survives that evaluation.
+    fn evaluate_native_result_loans(
+        &mut self,
+        expression: &Spanned<Expr>,
+        relation: &native::NativeResultDependencies,
+        incoming: Vec<usize>,
+        temporary_receiver: bool,
+    ) -> Result<(Vec<usize>, Vec<LoanId>), Unavailable> {
         let expression = builtins::view_call(expression);
         let span = expression.span;
         let incoming =
@@ -310,7 +337,9 @@ impl Builder<'_> {
                     span,
                     reason: "native borrowed result source is not an admitted borrowed input".into(),
                 })?;
-                if !matches!(base.source.root, Root::Binding(_)) {
+                if matches!(base.source.root, Root::Temporary { .. })
+                    && !(temporary_receiver && *source == SourceSlot::Receiver)
+                {
                     return Err(Unavailable {
                         span,
                         reason: format!("native call `{}` returns a borrow of temporary storage", relation.call),
