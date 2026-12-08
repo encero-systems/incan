@@ -142,19 +142,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         if let Some(dispatch) = self.type_info.resolved_operator_call(span)
             && dispatch.kind == ResolvedOperatorKind::Contains
         {
-            let method = dispatch.method.clone();
-            let value = self.lower_operator_dispatch(&method, rhs, &[lhs], result_ty.clone(), span, scope, out);
-            return if op == ast::BinaryOp::NotIn {
-                self.push_assign_temp(
-                    bir::Rvalue::UnaryOp(bir::UnOp::Not, value),
-                    result_ty,
-                    scope,
-                    hir_span_value,
-                    out,
-                )
-            } else {
-                value
-            };
+            return self.lower_resolved_membership(&dispatch.method, lhs, op, rhs, result_ty, span, scope, out);
         }
 
         // A user-defined operator is a method call, not a primitive operation. The typechecker already resolved
@@ -251,6 +239,32 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         )
     }
 
+    /// Call the checked membership method on the right operand, then invert its result for `not in`.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_resolved_membership(
+        &mut self,
+        method: &str,
+        probe: &ast::Spanned<ast::Expr>,
+        op: ast::BinaryOp,
+        collection: &ast::Spanned<ast::Expr>,
+        result: IncanType,
+        span: ast::Span,
+        scope: bir::ScopeId,
+        out: &mut Vec<bir::Statement>,
+    ) -> bir::Operand {
+        let value = self.lower_operator_dispatch(method, collection, &[probe], result.clone(), span, scope, out);
+        if op == ast::BinaryOp::NotIn {
+            return self.push_assign_temp(
+                bir::Rvalue::UnaryOp(bir::UnOp::Not, value),
+                result,
+                scope,
+                hir_span(span),
+                out,
+            );
+        }
+        value
+    }
+
     /// Borrow local text and a static read with no later effect between the read and comparison. Other projected
     /// values keep their evaluation-point snapshot. The comparison never transfers the compared owner.
     fn lower_text_comparison_operand(
@@ -286,7 +300,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
         let place = self.lower_expr_to_place(expr, scope, out);
-        let _ = self.consume_place_read(&place);
         bir::Operand::place(place, bir::OwnershipFact::Borrow, false)
     }
 

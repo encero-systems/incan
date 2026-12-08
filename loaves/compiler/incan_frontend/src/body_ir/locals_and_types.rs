@@ -2,8 +2,7 @@
 
 use super::{
     BodyBuilder, BodyIrLoweringFacts, CanonicalSymbolId, CollectionTypeId, HashMap, HashSet, HirSourceSpan, IncanType,
-    ReadCountdown, ResolvedType, RetainedTypeLeaf, ast, bir, checked_bridge, count_reads_in_stmts, named_leaf_paths,
-    parameter_types,
+    ResolvedType, RetainedTypeLeaf, ast, bir, checked_bridge, named_leaf_paths, parameter_types,
 };
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
@@ -64,17 +63,14 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             static_aliases: HashMap::new(),
             static_binding_locals: HashSet::new(),
             external_locals: HashMap::new(),
-            remaining_reads: HashMap::new(),
-            pending_argument_reads: Vec::new(),
             compound_place_target: None,
             loop_scopes: Vec::new(),
             conditional_scopes: Vec::new(),
-            terminal_paths: Vec::new(),
-            replacing_local: None,
             function_pointer_locals: Vec::new(),
             closure_holding_locals: Vec::new(),
             moved_out: HashSet::new(),
             field_transfer_candidates: HashSet::new(),
+            pattern_transfer_candidates: HashSet::new(),
             borrowed_parameters: HashSet::new(),
             owned_parameters: HashSet::new(),
             materialized_range_locals: HashSet::new(),
@@ -410,35 +406,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         }
     }
 
-    /// Declare a new user-facing local (parameter or source binding), seeding its last-use countdown from the
-    /// number of `Ident` reads of `name` found in `remaining` (the declaring block's statement suffix, or a loop
-    /// body for per-iteration bindings). Defaults to [`bir::LocalOrigin::UserBinding`]; callers that declare a
-    /// parameter overwrite the origin afterward.
+    /// Declare one canonical source binding. Callers change the origin for parameters or captures after binding.
     pub(super) fn declare_new_local(
         &mut self,
         name: String,
         ty: IncanType,
         scope: bir::ScopeId,
         span: HirSourceSpan,
-        remaining: &[ast::Spanned<ast::Statement>],
-    ) -> bir::LocalId {
-        let total_reads = count_reads_in_stmts(&name, remaining);
-        self.declare_new_local_with_reads(name, ty, scope, span, total_reads)
-    }
-
-    /// Declare a new user-facing local with an already-computed last-use countdown, for declaration sites whose
-    /// "remaining reads" context is not a plain statement suffix -- currently only comprehension/generator `for`
-    /// clause bindings (see `Self::lower_comprehension_clauses`), whose remaining context is a tail of
-    /// [`ast::ComprehensionClause`]s plus a terminal element/key/value expression, not [`ast::Statement`]s.
-    /// [`Self::declare_new_local`] is a thin wrapper over this that seeds `total_reads` from a statement suffix via
-    /// [`count_reads_in_stmts`].
-    pub(super) fn declare_new_local_with_reads(
-        &mut self,
-        name: String,
-        ty: IncanType,
-        scope: bir::ScopeId,
-        span: HirSourceSpan,
-        total_reads: usize,
     ) -> bir::LocalId {
         let source_span = span;
         let identity = self.type_info.resolved_write_identity(source_span, &name).cloned();
@@ -457,19 +431,12 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         if let Some(identity) = identity {
             self.identity_bindings.insert(identity, id);
         }
-        self.remaining_reads.insert(id, ReadCountdown::new(total_reads));
         id
     }
 
     /// Declare a method's `self`/`mut self` receiver as a [`bir::LocalOrigin::Receiver`] local, bound under the
     /// name `"self"` in [`Self::bindings`] exactly like an ordinary local so [`Self::place_for_name`] resolves
     /// `self` reads without a separate lookup path.
-    ///
-    /// Unlike [`Self::declare_new_local`], no last-use countdown is seeded: a receiver is always a Rust-level
-    /// reference (`&self`/`&mut self`), so nothing about it can be "used up" the way an owned local's remaining
-    /// reads can — see the receiver carve-out in [`Self::ownership_fact_for_place`], which decides the ownership
-    /// fact for every `self` read before that countdown would ever be consulted. Computed getters use their separate
-    /// Body IR-only receiver provenance when the legacy write table has no implicit receiver entry.
     pub(super) fn declare_receiver_local(
         &mut self,
         ty: IncanType,

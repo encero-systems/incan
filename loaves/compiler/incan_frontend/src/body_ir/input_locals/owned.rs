@@ -10,7 +10,6 @@ impl BodyBuilder<'_, '_> {
     pub(super) fn lower_owned_input_binding(
         &mut self,
         assignment: &ast::AssignmentStmt,
-        remaining: &[ast::Spanned<ast::Statement>],
         scope: bir::ScopeId,
         span: HirSourceSpan,
         out: &mut Vec<bir::Statement>,
@@ -65,7 +64,7 @@ impl BodyBuilder<'_, '_> {
             }
         };
         let place = self
-            .assignment_target_place(assignment, ty, remaining, scope, span, out)
+            .assignment_target_place(assignment, ty, scope, span, out)
             .ok_or("owned destination has no checked storage")?;
         let transferred = matches!(&value, bir::Operand::Place(read)
     if read.fact == bir::OwnershipFact::Move && read.place.projection.is_empty());

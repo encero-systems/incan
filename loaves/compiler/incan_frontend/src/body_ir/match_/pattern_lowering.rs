@@ -1,9 +1,9 @@
 //! Pattern lowering for constructor, Rust enum, union, nominal, fieldless enum, result, option and generic patterns.
 
 use super::{
-    BodyBuilder, CollectionTypeId, ConstructorId, HashMap, IncanType, PatternAccess, PatternReadScope,
-    SemanticSourceTargetKind, ast, bir, canonical_pattern_field, constructors, hir_span, is_optional_union,
-    lower_checked_literal, result_type_parts, result_variant_kind, tuple_element_types,
+    BodyBuilder, CollectionTypeId, ConstructorId, HashMap, IncanType, PatternAccess, SemanticSourceTargetKind, ast,
+    bir, canonical_pattern_field, constructors, hir_span, is_optional_union, lower_checked_literal, result_type_parts,
+    result_variant_kind, tuple_element_types,
 };
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
@@ -17,11 +17,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     ///
     /// `match` arms, `if let`/`while let` (through [`Self::lower_statement_pattern_arm`]) and `assert value is P`
     /// (RFC 018) all lower their patterns here, so "arm" below means whichever construct owns this pattern. They
-    /// differ in binding lifetime, and `arm_scope`/`reads` are the two knobs that express the difference: an arm
-    /// binds into its own fresh scope and is read only within that arm, while an assertion binds into the enclosing
-    /// block's scope and is read by the statements that follow it (see [`PatternReadScope`]). An assertion also
-    /// keeps its bindings afterwards rather than restoring `saved_bindings`, which is [`Self::lower_assert`]'s
-    /// decision to make, not this method's.
+    /// select the binding lifetime through `arm_scope`. An arm binds into its own scope. An assertion binds into
+    /// the enclosing block and keeps its bindings for later statements.
     ///
     /// `place` is the (possibly already-projected) scrutinee place this pattern node corresponds to; each
     /// recursive call into a `Tuple`/`Struct`/`Enum` sub-pattern extends it with one more
@@ -48,7 +45,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         expected_ty: &IncanType,
         place: &bir::Place,
         arm_scope: bir::ScopeId,
-        reads: &PatternReadScope<'_>,
         seen: &mut HashMap<String, bir::LocalId>,
         saved_bindings: &mut Vec<(String, Option<bir::LocalId>)>,
     ) -> bir::Pattern {
@@ -70,7 +66,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 let local = match seen.get(name) {
                     Some(&local) => local,
                     None => {
-                        let total_reads = reads.count_reads(name);
                         let previous = self.bindings.get(name).copied();
                         let storage_ty = super::parameter_types::physical_type_argument(expected_ty.clone());
                         let storage_ty = if self.pattern_access == PatternAccess::SharedAlias
@@ -81,8 +76,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                         } else {
                             storage_ty
                         };
-                        let local =
-                            self.declare_new_local_with_reads(name.clone(), storage_ty, arm_scope, span, total_reads);
+                        let local = self.declare_new_local(name.clone(), storage_ty, arm_scope, span);
                         seen.insert(name.clone(), local);
                         saved_bindings.push((name.clone(), previous));
                         local
@@ -131,31 +125,21 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                         field_place
                             .projection
                             .push(bir::PlaceElem::structural_field(index.to_string()));
-                        self.lower_match_pattern(item, element_ty, &field_place, arm_scope, reads, seen, saved_bindings)
+                        self.lower_match_pattern(item, element_ty, &field_place, arm_scope, seen, saved_bindings)
                     })
                     .collect();
                 bir::Pattern::Tuple(fields)
             }
-            ast::Pattern::Constructor(name, args) => self.lower_constructor_pattern(
-                pattern,
-                name,
-                args,
-                expected_ty,
-                place,
-                arm_scope,
-                reads,
-                seen,
-                saved_bindings,
-            ),
+            ast::Pattern::Constructor(name, args) => {
+                self.lower_constructor_pattern(pattern, name, args, expected_ty, place, arm_scope, seen, saved_bindings)
+            }
             ast::Pattern::Group(inner) => {
-                self.lower_match_pattern(inner, expected_ty, place, arm_scope, reads, seen, saved_bindings)
+                self.lower_match_pattern(inner, expected_ty, place, arm_scope, seen, saved_bindings)
             }
             ast::Pattern::Or(items) => {
                 let alternatives = items
                     .iter()
-                    .map(|item| {
-                        self.lower_match_pattern(item, expected_ty, place, arm_scope, reads, seen, saved_bindings)
-                    })
+                    .map(|item| self.lower_match_pattern(item, expected_ty, place, arm_scope, seen, saved_bindings))
                     .collect();
                 bir::Pattern::Or(alternatives)
             }
@@ -195,7 +179,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         expected_ty: &IncanType,
         place: &bir::Place,
         arm_scope: bir::ScopeId,
-        reads: &PatternReadScope<'_>,
         seen: &mut HashMap<String, bir::LocalId>,
         saved_bindings: &mut Vec<(String, Option<bir::LocalId>)>,
     ) -> bir::Pattern {
@@ -203,31 +186,29 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         while let IncanType::Ref(inner) | IncanType::RefMut(inner) = expected_ty {
             expected_ty = inner;
         }
-        if let Some(value) = self.lower_rust_enum_pattern(name, args, place, arm_scope, reads, seen, saved_bindings) {
+        if let Some(value) = self.lower_rust_enum_pattern(name, args, place, arm_scope, seen, saved_bindings) {
             return value;
         }
-        if let Some(value) =
-            self.lower_union_pattern(pattern, name, args, place, arm_scope, reads, seen, saved_bindings)
-        {
+        if let Some(value) = self.lower_union_pattern(pattern, name, args, place, arm_scope, seen, saved_bindings) {
             return value;
         }
-        if let Some(value) = self.lower_nominal_pattern(name, args, place, arm_scope, reads, seen, saved_bindings) {
+        if let Some(value) = self.lower_nominal_pattern(name, args, place, arm_scope, seen, saved_bindings) {
             return value;
         }
         if let Some(value) = self.lower_fieldless_enum_pattern(name, args) {
             return value;
         }
         if let Some(value) =
-            self.lower_intrinsic_result_pattern(name, args, expected_ty, place, arm_scope, reads, seen, saved_bindings)
+            self.lower_intrinsic_result_pattern(name, args, expected_ty, place, arm_scope, seen, saved_bindings)
         {
             return value;
         }
         if let Some(value) =
-            self.lower_intrinsic_option_pattern(name, args, expected_ty, place, arm_scope, reads, seen, saved_bindings)
+            self.lower_intrinsic_option_pattern(name, args, expected_ty, place, arm_scope, seen, saved_bindings)
         {
             return value;
         }
-        self.lower_generic_constructor_pattern(name, args, expected_ty, place, arm_scope, reads, seen, saved_bindings)
+        self.lower_generic_constructor_pattern(name, args, expected_ty, place, arm_scope, seen, saved_bindings)
     }
 
     /// Order native payload patterns by the checker's selected metadata fields, filling unnamed storage with wildcards.
@@ -239,7 +220,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         args: &[ast::PatternArg],
         place: &bir::Place,
         arm_scope: bir::ScopeId,
-        reads: &PatternReadScope<'_>,
         seen: &mut HashMap<String, bir::LocalId>,
         saved_bindings: &mut Vec<(String, Option<bir::LocalId>)>,
     ) -> Option<bir::Pattern> {
@@ -258,15 +238,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             // The checker retained each payload sub-pattern's instantiated payload type at its span; a literal's
             // storage takes that type, not a guess.
             let payload_ty = self.resolve_ty(pattern.span);
-            let lowered = self.lower_match_pattern(
-                pattern,
-                &payload_ty,
-                &field_place,
-                arm_scope,
-                reads,
-                seen,
-                saved_bindings,
-            );
+            let lowered = self.lower_match_pattern(pattern, &payload_ty, &field_place, arm_scope, seen, saved_bindings);
             *fields.get_mut(slot)? = lowered;
         }
         Some(bir::Pattern::Enum {
@@ -286,7 +258,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         args: &[ast::PatternArg],
         place: &bir::Place,
         arm_scope: bir::ScopeId,
-        reads: &PatternReadScope<'_>,
         seen: &mut HashMap<String, bir::LocalId>,
         saved_bindings: &mut Vec<(String, Option<bir::LocalId>)>,
     ) -> Option<bir::Pattern> {
@@ -322,7 +293,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                         &target_ty,
                         &payload_place,
                         arm_scope,
-                        reads,
                         seen,
                         saved_bindings,
                     ));
@@ -352,7 +322,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         args: &[ast::PatternArg],
         place: &bir::Place,
         arm_scope: bir::ScopeId,
-        reads: &PatternReadScope<'_>,
         seen: &mut HashMap<String, bir::LocalId>,
         saved_bindings: &mut Vec<(String, Option<bir::LocalId>)>,
     ) -> Option<bir::Pattern> {
@@ -390,7 +359,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                                 &IncanType::Unknown,
                                 &field_place,
                                 arm_scope,
-                                reads,
                                 seen,
                                 saved_bindings,
                             ),
@@ -451,7 +419,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         expected_ty: &IncanType,
         place: &bir::Place,
         arm_scope: bir::ScopeId,
-        reads: &PatternReadScope<'_>,
         seen: &mut HashMap<String, bir::LocalId>,
         saved_bindings: &mut Vec<(String, Option<bir::LocalId>)>,
     ) -> Option<bir::Pattern> {
@@ -471,15 +438,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             payload_place
                 .projection
                 .push(bir::PlaceElem::structural_field("0".to_string()));
-            let lowered_payload = self.lower_match_pattern(
-                payload,
-                payload_type,
-                &payload_place,
-                arm_scope,
-                reads,
-                seen,
-                saved_bindings,
-            );
+            let lowered_payload =
+                self.lower_match_pattern(payload, payload_type, &payload_place, arm_scope, seen, saved_bindings);
             return Some(bir::Pattern::Result {
                 variant,
                 fields: vec![lowered_payload],
@@ -497,7 +457,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         expected_ty: &IncanType,
         place: &bir::Place,
         arm_scope: bir::ScopeId,
-        reads: &PatternReadScope<'_>,
         seen: &mut HashMap<String, bir::LocalId>,
         saved_bindings: &mut Vec<(String, Option<bir::LocalId>)>,
     ) -> bir::Pattern {
@@ -531,7 +490,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                         &IncanType::Unknown,
                         &field_place,
                         arm_scope,
-                        reads,
                         seen,
                         saved_bindings,
                     );
@@ -551,7 +509,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                         &IncanType::Unknown,
                         &field_place,
                         arm_scope,
-                        reads,
                         seen,
                         saved_bindings,
                     );
@@ -600,7 +557,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         expected_ty: &IncanType,
         place: &bir::Place,
         arm_scope: bir::ScopeId,
-        reads: &PatternReadScope<'_>,
         seen: &mut HashMap<String, bir::LocalId>,
         saved_bindings: &mut Vec<(String, Option<bir::LocalId>)>,
     ) -> Option<bir::Pattern> {
@@ -624,15 +580,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 payload_place
                     .projection
                     .push(bir::PlaceElem::structural_field("0".to_string()));
-                vec![self.lower_match_pattern(
-                    payload,
-                    payload_type,
-                    &payload_place,
-                    arm_scope,
-                    reads,
-                    seen,
-                    saved_bindings,
-                )]
+                vec![self.lower_match_pattern(payload, payload_type, &payload_place, arm_scope, seen, saved_bindings)]
             }
             _ => return None,
         };
