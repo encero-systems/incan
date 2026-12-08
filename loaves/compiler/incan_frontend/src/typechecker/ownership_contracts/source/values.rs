@@ -144,7 +144,11 @@ impl Builder<'_> {
                 reason: "tuple construction needs checked component types".into(),
             })?;
         for (item, expected) in items.iter().zip(components) {
-            if self.fresh_or_copy_field(item) {
+            if self.fresh_or_copy_field(item)
+                || self
+                    .checker
+                    .native_result_is_independent(super::super::builtins::view_call(item).span)
+            {
                 incoming = self.expression(item, incoming, false)?;
             } else if let Some(plan) =
                 self.classify_value_use(item, super::value_uses::ValueUseContext::AggregateElement(expected))?
