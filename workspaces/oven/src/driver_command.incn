@@ -2,24 +2,27 @@
 
 from rust::std::process import Command
 from rust::std::env::consts import OS
-from std.environ import get_or
 from apple_sdk import configure_sdk
-from core_process import executable
+from core_process import issuing_oven, service_inputs
 from c_interop_target import selected_abi_clang
 from codegen import DARWIN_UUID_SALT
 from request_directory import compiler_command
-from request_environment import rust_environment
+from request_environment import get_or, rust_environment
 from toolchain import Toolchain
 
 
 pub def driver_command(toolchain: Toolchain, rust_request: bool = false) -> Result[Command, str]:
     """Bind the selected driver and SDK, removing shell-owned Rust bootstrap permissions."""
     mut command = compiler_command(toolchain.driver)?
-    if rust_request:
-        rust_environment(command)
-    configure_sdk(command, toolchain.sysroot)?
-    command.env("INCAN_GRAPH_PEER_READER", executable()?)
+    rust_environment(command)
     command.env_remove("RUSTC_BOOTSTRAP")
+    if rust_request:
+        return Ok(command)
+    configure_sdk(command, toolchain.sysroot)?
+    command.env("INCAN_GRAPH_PEER_READER", issuing_oven()?)
+    settings = service_inputs()?
+    for name in settings.keys():
+        command.env(name, settings[name])
     command.env_remove("INCAN_COMPILER_RECORD_ROOT")
     command.env_remove("INCAN_COMPILER_RECORD_DIGEST")
     command.env_remove("INCAN_COMPILER_RECORD_DIRECTORY")

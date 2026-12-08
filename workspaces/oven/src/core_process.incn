@@ -1,10 +1,11 @@
 """Thin OS process facilities with an opaque retained child handle for disposable service startup."""
 
-from rust::std::env import current_exe
+from rust::std::env import VarError, current_exe, var as launch_variable
 from rust::std::os::unix::process import CommandExt
 from rust::std::process import Child, Command, Stdio
 from std.fs import Path
 from home_paths import home, release_directory
+from request_environment import issuing_executable
 from pub::incan_platform.children import ChildTerminal, OwnedChild
 from pub::incan_platform.toolchain_location import OVEN_MEMBER, executable_generation
 
@@ -64,20 +65,68 @@ pub def executable() -> Result[str, str]:
     return Ok(running)
 
 
+pub def issuing_oven() -> Result[str, str]:
+    """The executable that issued the current request, or the foreground executable."""
+    selected = issuing_executable()
+    if selected != "":
+        return Ok(selected)
+    return executable()
+
+
 pub def spawn_detached(executable: str, arguments: list[str], environment: dict[str, str] = {}) -> Result[Process, str]:
     """
-    Start an internal service with scoped environment overrides, its own group and no command console streams, in the
+    Start an internal service with its explicit environment, its own group and no command console streams, in the
     resident directory: a service outlives its starter, whose working directory may be deleted before its next request.
     """
     mut command = Command.new(executable)
     for argument in arguments:
         command.arg(argument)
-    for name in sorted([key for key in environment.keys()]):
-        command.env(name, environment[name])
+    set_environment(command, environment)
+    if "INCAN_HOME" not in environment:
+        command.env("INCAN_HOME", home()?.0)
     command.current_dir(resident_directory()?.0)
     command.stdin(Stdio.null()).stdout(Stdio.null()).stderr(Stdio.null()).process_group(0)
     child = command.spawn().map_err((error) => f"cannot start service: {error}")?
     return Ok(Process.from_child(child))
+
+
+pub def set_environment(mut command: BorrowedMut[Command], environment: dict[str, str]) -> None:
+    """Apply the complete launch configuration without carrying the process's own environment into the child."""
+    command.env_clear()
+    for name in sorted([key for key in environment.keys()]):
+        command.env(name, environment[name])
+
+
+pub def service_inputs(compiler: bool = false) -> Result[dict[str, str], str]:
+    """Read settings fixed at engine, settlement or compiler process startup."""
+    mut selected: dict[str, str] = {}
+    mut names = [
+        # Oven's trace adapter and the native tracing subscriber open their sinks at process startup.
+        "INCAN_ENGINE_TRACE", "INCAN_ENGINE_RUN", "INCAN_ENGINE_REQUEST", "INCAN_TRACE_DIR", "INCAN_TRACE_PARENT",
+        "INCAN_JEC_TRACE", "OVEN_TRACE", "RUST_LOG", "INCAN_NATIVE_TIMING",
+        # Driver admission and idle policy are set before readiness.
+        "INCAN_WORKER_RETENTION_BYTES", "INCAN_WORKER_FOOTPRINT_BOUND", "INCAN_WORKER_RELEASE_BOUND_MILLIS",
+    ]
+    if not compiler:
+        # The coordinator reserves its working budget at launch. The crash matrix arms the internal roles before work.
+        names.extend(["INCAN_WORKING_MEMORY_BYTES", "INCAN_ENGINE_INTERNAL_FAULT"])
+    for name in names:
+        match launch_variable(name):
+            Ok(value) => selected[name] = launch_value(name, str(value))?
+            Err(VarError.NotPresent) => pass
+            Err(_) => return Err(f"resident launch setting {name} is not Unicode")
+    return Ok(selected)
+
+
+def launch_value(name: str, value: str) -> Result[str, str]:
+    """Resolve launch-owned destinations before the child leaves the issuing directory."""
+    if name == "OVEN_TRACE" and value == "-":
+        return Ok(value)
+    if value != "" and name in [
+        "INCAN_ENGINE_TRACE", "INCAN_TRACE_DIR", "INCAN_JEC_TRACE", "OVEN_TRACE", "INCAN_ENGINE_INTERNAL_FAULT",
+    ]:
+        return Path(value).absolute().map((path) => path.0).map_err((error) => error.message())
+    return Ok(value)
 
 
 pub def resident_directory() -> Result[Path, str]:
