@@ -122,10 +122,10 @@ impl Builder<'_> {
         // A held function type has no result-source clause. Its owned result can enter the graph directly when
         // the checked type holds neither a source nor a native loan.
         let independent_callable_result = self.checker.held_function_result_has_no_loan(span, result)
-            || (self.prospective
+            || (self.projecting_ordinary_inputs()
                 && call.kind == InputCallKind::Indirect
                 && !self.checker.type_holds_borrow(result)
-                && !self.checker.type_holds_native_loan(result));
+                && !self.checker.type_holds_source_storage_loan(result));
         let path_join_independent_result =
             self.checked_standard_path_join_result(receiver, arguments, span, call, result);
         let selected_result_map_err = call.callee
@@ -153,7 +153,7 @@ impl Builder<'_> {
         let closed_source_result = matches!(call.kind, InputCallKind::Ordinary | InputCallKind::Explicit)
             && contract.is_none_or(|contract| contract.result_source.is_none())
             && !self.checker.type_holds_borrow(result)
-            && !self.checker.type_holds_native_loan(result);
+            && !self.checker.type_holds_source_storage_loan(result);
         if !has_view
             && native_dependencies.is_none()
             && !native_independent_result
@@ -180,20 +180,49 @@ impl Builder<'_> {
             result_requirement,
             selected_result_map_err,
             path_join_independent_result,
+            check_retained_sources: !has_view
+                && !owned_dependent_result
+                && !owned_independent_result
+                && !native_independent_result
+                && native_dependencies.is_none()
+                && call.generic_result_source.is_none(),
         })
     }
 
-    /// Classify the receiver of a compiler-selected `Result.map_err` as the call receiver it feeds.
+    /// Opaque values can carry their input's stored dependencies. Invocation-only loans do not carry into
+    /// the result, but loans held by the values themselves need a selected result relation.
+    pub(super) fn invocation_has_stored_dependencies(&self, invocation: &Invocation) -> bool {
+        let stores_loans = |place: &super::super::Place| !self.graph.stored_dependencies(place).is_empty();
+        !invocation.receiver_dependencies.is_empty()
+            || invocation.receiver_source.as_ref().is_some_and(stores_loans)
+            || invocation
+                .receiver
+                .is_some_and(|loan| stores_loans(&self.graph.loans[loan.0].source))
+            || invocation
+                .arguments
+                .iter()
+                .any(|argument| !argument.dependencies.is_empty() || argument.source.as_ref().is_some_and(stores_loans))
+    }
+
+    /// Classify the executable proof of the selected `Result.map_err` receiver and callback. A capture requires
+    /// its own ownership proof and cannot use the capture-free executable route.
     pub(super) fn map_err_receiver_use(
         &mut self,
-        receiver: Option<&Spanned<Expr>>,
+        receiver: &Spanned<Expr>,
         arguments: &[CallArg],
         span: Span,
     ) -> Result<super::super::value_uses::ValueUsePlan, Unavailable> {
-        let receiver = receiver.ok_or(Unavailable {
-            span,
-            reason: "selected Result.map_err has no receiver to evaluate".into(),
-        })?;
+        if let [CallArg::Positional(callback) | CallArg::Named(_, callback)] = arguments
+            && self
+                .checker
+                .closure_captures(callback.span)
+                .is_some_and(|captures| !captures.is_empty())
+        {
+            return Err(Unavailable {
+                span,
+                reason: "selected Result.map_err callback needs checked capture dependencies".into(),
+            });
+        }
         self.classify_value_use(
             receiver,
             super::super::value_uses::ValueUseContext::CallReceiver {
@@ -474,11 +503,7 @@ impl Builder<'_> {
             (checked_access, false)
         };
         let ordinary = projecting && Self::ordinary_source_input(access, call, slot) || mutable_copy;
-        let held = projecting
-            && call.kind == InputCallKind::Indirect
-            && access == IncanInputAccess::Inferred
-            && !call.parameters[slot].is_mut
-            && !call.indirect_text_slot(slot);
+        let held = projecting && Self::ordinary_held_input(access, call, slot);
         let read = mutable_copy || ((ordinary || held) && self.argument_supplies_copy(expression));
         if held
             && !read
@@ -573,7 +598,8 @@ impl Builder<'_> {
             span: expression.span,
             reason: "ordinary argument requires inferred access or mutable binding facts".into(),
         };
-        if resolved == access && !copied && !Self::ordinary_source_input(resolved, site.call, slot) {
+        let held = Self::ordinary_held_input(resolved, site.call, slot);
+        if resolved == access && !copied && !held && !Self::ordinary_source_input(resolved, site.call, slot) {
             return Err(stop);
         }
         self.project_after_executable_stop(stop)?;
@@ -589,10 +615,16 @@ impl Builder<'_> {
         }
         let access = if copied || self.argument_supplies_copy(expression) {
             IncanInputAccess::InferredShared
+        } else if held {
+            IncanInputAccess::Owned
         } else {
             resolved
         };
-        let result = self.read_ordinary_argument(expression, source, incoming, false)?;
+        let consume = held && access == IncanInputAccess::Owned;
+        if consume && let Some(place) = source {
+            self.constrained.insert(place.root.clone());
+        }
+        let result = self.read_ordinary_argument(expression, source, incoming, consume)?;
         Ok(MaterializedArgument {
             access,
             loan: None,
@@ -703,6 +735,11 @@ impl Builder<'_> {
             )
     }
 
+    /// An ordinary slot of a held callable has a fixed value ABI at the checked call site.
+    fn ordinary_held_input(access: IncanInputAccess, call: &InputCall, slot: usize) -> bool {
+        call.kind == InputCallKind::Indirect && access == IncanInputAccess::Inferred && !call.parameters[slot].is_mut
+    }
+
     /// Once the existing executable proof has stopped, its projected remainder can use ordinary input settlement
     /// without publishing that access as part of the executable record.
     fn projecting_ordinary_inputs(&self) -> bool {
@@ -759,6 +796,8 @@ pub(super) struct CallResultShape {
     pub(super) selected_result_map_err: bool,
     /// Whether the canonical `Path.joinpath` returns an independent result at this call.
     pub(super) path_join_independent_result: bool,
+    /// An opaque result must account for loans carried by its evaluated inputs.
+    pub(super) check_retained_sources: bool,
 }
 
 /// One call's selected facts, shared by the evaluation of each of its written arguments.

@@ -56,7 +56,7 @@ impl TypeChecker {
             .protocols
             .explicit_input_calls
             .values()
-            .filter(|call| call.owner.as_ref() == Some(owner))
+            .filter(|call| !call.prospective_only && call.owner.as_ref() == Some(owner))
             .flat_map(|call| {
                 call.parameters.iter().map(|parameter| {
                     if call.kind == super::InputCallKind::Indirect {

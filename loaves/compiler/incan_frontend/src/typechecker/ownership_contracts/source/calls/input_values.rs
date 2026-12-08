@@ -98,7 +98,16 @@ impl Builder<'_> {
             let loans = self.closures[&closure].iter().filter_map(|path| path.through).collect();
             return Ok(value(self.expression(expression, incoming, false)?, loans));
         }
-        if (self.checker.type_holds_borrow(ty) || self.checker.type_holds_native_loan(ty))
+        if !self.graph.dependent_locals.is_empty()
+            && let Some(place) = self.optional_place(expression)?
+        {
+            let loans = self.graph.stored_dependencies(&place.place);
+            if !loans.is_empty() {
+                let loans = loans.to_vec();
+                return Ok(value(self.expression(expression, incoming, consume)?, loans));
+            }
+        }
+        if (self.checker.type_holds_borrow(ty) || self.checker.type_holds_source_storage_loan(ty))
             && !self
                 .checker
                 .native_result_is_independent(super::super::super::builtins::view_call(expression).span)

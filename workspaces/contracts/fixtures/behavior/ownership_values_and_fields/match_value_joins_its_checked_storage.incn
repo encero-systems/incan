@@ -1,0 +1,19 @@
+# behavior: A match result joins selected arm storage and allows a different arm to return from the function (#3531).
+# expect-stdout:
+#   row:2
+#   missing
+
+
+def describe(name: str, choice: Option[int]) -> str:
+    label = name
+    selected = match choice:
+        Some(value) => Some(value)
+        None => return "missing"
+    match selected:
+        Some(value) => return f"{label}:{value}"
+        None => return name
+
+
+def main() -> None:
+    println(describe("row", Some(2)))
+    println(describe("row", None))

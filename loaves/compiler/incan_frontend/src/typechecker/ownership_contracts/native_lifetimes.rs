@@ -63,6 +63,30 @@ impl TypeChecker {
         holds_loan.into_inner()
     }
 
+    /// Check the storage shape of an Incan value whose sources the graph evaluates. A function's arguments and
+    /// return type describe invocations, while the stored value's loans are its checked captures. An authored type
+    /// parameter receives dependencies through checked substitutions, not from its placeholder alone.
+    pub(super) fn type_holds_source_storage_loan(&self, ty: &ResolvedType) -> bool {
+        match ty {
+            ResolvedType::Ref(_)
+            | ResolvedType::RefMut(_)
+            | ResolvedType::SelfType
+            | ResolvedType::CallSiteInfer
+            | ResolvedType::Unknown => true,
+            ResolvedType::Generic(_, members) | ResolvedType::Tuple(members) => {
+                self.rust_type_path_with_lifetimes(ty).is_some()
+                    || members.iter().any(|member| self.type_holds_source_storage_loan(member))
+            }
+            ResolvedType::FrozenList(value) | ResolvedType::FrozenSet(value) | ResolvedType::TypeToken(value) => {
+                self.type_holds_source_storage_loan(value)
+            }
+            ResolvedType::FrozenDict(key, value) => {
+                self.type_holds_source_storage_loan(key) || self.type_holds_source_storage_loan(value)
+            }
+            _ => self.rust_type_path_with_lifetimes(ty).is_some(),
+        }
+    }
+
     /// Whether a native result structurally retains a Rust loan. Unlike the conservative scrutinee check, open source
     /// types are not loans by themselves: only references and native owners with lifetime parameters establish one.
     pub(in crate::typechecker) fn type_holds_native_signature_loan(&self, ty: &ResolvedType) -> bool {

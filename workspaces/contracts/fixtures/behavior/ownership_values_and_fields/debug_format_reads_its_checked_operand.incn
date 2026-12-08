@@ -1,0 +1,24 @@
+# behavior: Debug and native display formatting observe their checked operand without taking its place (#3531).
+# expect-stdout:
+#   Missing:row
+
+from rust::std::io import Error as NativeError
+
+
+enum Fault:
+    Missing
+
+
+def describe(name: str, fault: Fault) -> str:
+    alias = name
+    return f"{fault:?}:{alias}"
+
+
+def describe_native(name: str, fault: NativeError) -> str:
+    alias = name
+    return f"{fault}:{alias}"
+
+
+def main() -> None:
+    println(describe("row", Fault.Missing))
+    assert describe_native("row", NativeError.from_raw_os_error(2)).endswith(":row")

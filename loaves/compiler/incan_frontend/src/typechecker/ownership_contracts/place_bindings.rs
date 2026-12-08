@@ -152,9 +152,12 @@ pub(super) fn checked_place(facts: &TypeCheckInfo, value: &Spanned<Expr>) -> boo
         }),
         Expr::Paren(inner) => checked_place(facts, inner),
         Expr::Field(base, _) => {
-            (super::source::call_results::stored_projection_identity(facts, value).is_some()
-                || super::source::call_results::stored_tuple_field(facts, value).is_some())
-                && checked_place(facts, base)
+            facts
+                .resolved_identity(value.span)
+                .is_some_and(|identity| identity.kind == SemanticSourceTargetKind::Static)
+                || ((super::source::call_results::stored_projection_identity(facts, value).is_some()
+                    || super::source::call_results::stored_tuple_field(facts, value).is_some())
+                    && checked_place(facts, base))
         }
         Expr::Index(base, _) => {
             let mut ty = facts.expr_type(base.span);

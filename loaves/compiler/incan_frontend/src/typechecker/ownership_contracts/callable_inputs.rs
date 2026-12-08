@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 
+use incan_lang::lang::callables;
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_lang::lang::types::ownership::{self, OwnershipMode};
 use incan_semantics_core::{
@@ -158,24 +159,36 @@ impl TypeChecker {
     pub(in crate::typechecker) fn retain_callable_bound_input_call(&mut self, callee: &Spanned<Expr>, span: Span) {
         let Some(crate::typechecker::ResolvedMethodDispatch::Trait {
             trait_name,
-            module_path: Some(module),
+            module_path,
             type_args,
+            receiver_is_mutable: false,
             ..
         }) = self.type_info.resolved_method_call(span).map(|call| &call.dispatch)
         else {
             return;
         };
-        let Some(callable) = self.callable_trait_for_identity(module, trait_name) else {
+        let Some(values) = self.type_info.body_ir_call_site_callable_params(span) else {
             return;
         };
-        let arity = incan_lang::lang::callables::info_for(callable).arity;
-        let Some(values) = self
-            .type_info
-            .call_site_callable_params(span)
-            .filter(|values| values.len() == arity && type_args.len() == arity + 1)
-        else {
+        let callable = module_path
+            .as_deref()
+            .and_then(|module| self.callable_trait_for_identity(module, trait_name))
+            .or_else(|| {
+                let selected = self.type_info.resolved_identity(span)?;
+                let path = self.standard_declaring_module(selected)?;
+                (selected.kind == SemanticSourceTargetKind::Method
+                    && callables::METHOD_NAMES.contains(&selected.declaration_name.as_str())
+                    && callables::module_path_matches(&path))
+                .then(|| callables::for_arity(values.len()))
+                .flatten()
+            });
+        let Some(callable) = callable else {
             return;
         };
+        let arity = callables::info_for(callable).arity;
+        if values.len() != arity || type_args.len() != arity + 1 {
+            return;
+        }
         let mut parameters = values.to_vec();
         for (parameter, written) in parameters.iter_mut().zip(type_args) {
             parameter.ty = written.clone();

@@ -100,8 +100,9 @@ impl Builder<'_> {
                 incoming = self.invoke_hook(receiver, expr.span, outgoing);
                 continue;
             }
-            if matches!(format, FStringFormat::Unsupported(_))
-                || !self.observer_type(expr).is_some_and(observable_display)
+            // Debug formatting takes a shared reference even when its checked type uses a native formatter.
+            if !matches!(format, FStringFormat::Debug)
+                && (matches!(format, FStringFormat::Unsupported(_)) || !self.observes_display(expr))
             {
                 return Err(Unavailable {
                     span: expr.span,
@@ -112,6 +113,13 @@ impl Builder<'_> {
         }
         let incoming = self.finish_operation(span, operands, incoming)?;
         Ok(self.finish_value_inputs(span, dependencies, incoming))
+    }
+
+    /// Builtin structural formatting and native Rust formatting observe the value through shared access.
+    /// Authored hooks are selected separately before entering this route.
+    fn observes_display(&self, value: &Spanned<Expr>) -> bool {
+        self.observer_type(value)
+            .is_some_and(|ty| observable_display(ty) || self.checker.rust_identity_for_type(ty).is_some())
     }
 
     /// Use the selected source display declaration and the receiver slot its method resolution already retained.
