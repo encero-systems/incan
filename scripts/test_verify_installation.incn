@@ -205,9 +205,10 @@ def test_the_oven_step_runs_twice_the_release_jobs_and_reserves_a_project_share_
     reservations = [plan.reservation for plan in verification_phase_plans(2)]
     assert verification_phase_names(2)[1] == "oven"
     assert reservations[1] == 4 * PROJECT_RESERVATION_BYTES
-    arguments = oven_test_arguments(Path("/oven"), Path("/checkout"), Path("/run"), 2)
+    arguments = oven_test_arguments(Path("/oven"), Path("/checkout"), Path("/run"), 2, 7)
     assert arguments[5] == "--jobs"
     assert arguments[6] == "4"
+    assert arguments[7:] == ["--timeout", "7", "--keep-going"]
     return Ok(None)
 
 
