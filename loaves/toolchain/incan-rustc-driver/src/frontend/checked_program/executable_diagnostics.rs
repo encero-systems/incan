@@ -11,8 +11,10 @@ use incan_frontend::diagnostics::{CompileError, SourceExcerpt, format_error_with
 use incan_frontend::executable_resolution::ExecutableResolutionError;
 use incan_frontend::parsed_module::ParsedModule;
 use incan_lowering::{LoafDiagnosticSite, LoafProducerSite, LoweringError, RuntimeRequirement};
-use incan_semantics_core::body_ir::{BodyIrModule, CallableTarget, Callee, Rvalue, Statement, StatementKind};
-use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, SymbolOrigin};
+use incan_semantics_core::body_ir::{BodyIrModule, CallableTarget, Callee};
+use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin};
+
+use super::super::namespace_preparation::{call_site, find_checked_call};
 
 const REQUIREMENT_HINT: &str = "Use a Loaf that publishes this declaration for this compiler, or change this use.";
 
@@ -32,14 +34,15 @@ pub(super) fn checked_requirement(
     };
     let mut reference = None;
     for (index, module) in modules.iter().enumerate() {
-        let body = match authored.get(index) {
-            Some(body) => Some(body),
-            None => match analysis.namespace_body_for_path(&module.file_path) {
-                Ok(body) => body,
-                Err(failure) => return failure.render_human(),
-            },
+        let call = if let Some(record) = analysis.namespace_planning(&module.file_path) {
+            match record.read_preparation() {
+                Ok(facts) => call_site(&facts.calls, root),
+                Err(failure) => return failure,
+            }
+        } else {
+            authored.get(index).and_then(|body| call_in_module(body, root))
         };
-        if let Some(span) = body.and_then(|body| call_in_module(body, root)) {
+        if let Some(span) = call {
             return render_requirement(&error, &module.file_path.to_string_lossy(), &module.source, span);
         }
         let Some(info) = analysis.type_info_for_path(&module.file_path) else {
@@ -92,7 +95,16 @@ pub(super) fn retained_requirement(error: BodyIrError, program: &super::CheckedP
 fn retained_executable_requirement(error: &ExecutableResolutionError, program: &super::CheckedProgram) -> String {
     if let ExecutableResolutionError::Required { root, .. } = error {
         for index in program.own..program.modules.len() {
-            if let Some(span) = call_in_module(&program.modules[index], root) {
+            let file = &program.files[index];
+            let call = if let Some(record) = program.namespace_planning.get(Path::new(file)) {
+                match record.read_preparation() {
+                    Ok(facts) => call_site(&facts.calls, root),
+                    Err(failure) => return failure,
+                }
+            } else {
+                call_in_module(&program.modules[index], root)
+            };
+            if let Some(span) = call {
                 return render_requirement(error, &program.files[index], &program.sources[index], span);
             }
         }
@@ -272,39 +284,6 @@ fn call_in_module(module: &BodyIrModule, target: &CanonicalSymbolId) -> Option<S
             };
             (identity == Some(target)).then_some(span)
         })
-    })
-}
-
-/// Visit checked call edges in source order. A match ends the walk without materializing the other edges.
-pub(super) fn find_checked_call<T>(
-    statements: &[Statement],
-    visit: &mut impl FnMut(&Callee, HirSourceSpan) -> Option<T>,
-) -> Option<T> {
-    statements.iter().find_map(|statement| match &statement.kind {
-        StatementKind::Call { callee, .. } => visit(callee, statement.span),
-        StatementKind::If {
-            then_block, else_block, ..
-        } => find_checked_call(&then_block.stmts, visit)
-            .or_else(|| find_checked_call(&else_block.as_ref()?.stmts, visit)),
-        StatementKind::Loop { body } | StatementKind::UnsafeRegion { body, .. } => {
-            find_checked_call(&body.stmts, visit)
-        }
-        StatementKind::Race { arms, .. } => arms.iter().find_map(|arm| find_checked_call(&arm.body.stmts, visit)),
-        StatementKind::Assign {
-            rvalue: Rvalue::Match { arms, .. },
-            ..
-        } => arms.iter().find_map(|arm| {
-            find_checked_call(&arm.guard_stmts, visit).or_else(|| find_checked_call(&arm.body_stmts, visit))
-        }),
-        StatementKind::Assign {
-            rvalue: Rvalue::Closure { body, .. },
-            ..
-        } => find_checked_call(&body.stmts, visit),
-        StatementKind::Assign {
-            rvalue: Rvalue::Generator { body, .. },
-            ..
-        } => find_checked_call(&body.stmts, visit),
-        _ => None,
     })
 }
 

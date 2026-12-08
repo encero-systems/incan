@@ -457,18 +457,32 @@ pub fn constructed_rust_field_items(
 ) -> Vec<NominalDeclaration> {
     let mut constructed = std::collections::BTreeSet::<String>::new();
     for module in modules {
-        for body in &module.bodies {
-            note_constructed_rust_items(&body.block.stmts, &mut constructed);
-        }
-        for storage in &module.static_declarations {
-            if let StaticInitializer::Computed(body) = &storage.initial {
-                note_constructed_rust_items(&body.block.stmts, &mut constructed);
-            }
+        constructed_rust_items(module, &mut constructed);
+    }
+    resolve_constructed_rust_fields(|path| constructed.contains(path), layouts, held)
+}
+
+/// Record the exact Rust layouts constructed by the module's callables or computed static initializers.
+pub fn constructed_rust_items(module: &BodyIrModule, constructed: &mut std::collections::BTreeSet<String>) {
+    for body in &module.bodies {
+        note_constructed_rust_items(&body.block.stmts, constructed);
+    }
+    for storage in &module.static_declarations {
+        if let StaticInitializer::Computed(body) = &storage.initial {
+            note_constructed_rust_items(&body.block.stmts, constructed);
         }
     }
+}
+
+/// Select field storage from exact constructed-layout membership and the current checked layout inventory.
+pub fn resolve_constructed_rust_fields(
+    constructed: impl Fn(&str) -> bool,
+    layouts: &[NominalDeclaration],
+    held: &[NominalDeclaration],
+) -> Vec<NominalDeclaration> {
     let mut arities = std::collections::BTreeMap::<String, usize>::new();
     for layout in layouts {
-        if native_opaque_name(&layout.canonical).is_some_and(|path| constructed.contains(&path)) {
+        if native_opaque_name(&layout.canonical).is_some_and(|path| constructed(&path)) {
             for ty in &layout.field_types {
                 record_held_rust_items(ty, &mut arities);
             }
