@@ -616,9 +616,15 @@ pub def prepare_program(
     mut reach: Option[SourceGraph] = None
     if whole == "":
         selecting_rust = begin_work()
+        keying = begin_work()
         keyed, graph = unit_key_and_reach(ready, toolchain)?
+        record_work(Operation.EngineGraphStaging, "program-source-key", keying)
+        selecting_facts = begin_work()
         ready = select_graph_rust_facts(ready, graph)?
+        record_work(Operation.EngineGraphStaging, "program-select-rust-facts", selecting_facts)
+        registering_facts = begin_work()
         ready = bind_program_rust_records(selected_bakery()?, ready, toolchain, graph)?
+        record_work(Operation.EngineGraphStaging, "program-register-rust-extraction", registering_facts)
         key = Some(keyed)
         reach = graph
         record_work(Operation.EngineGraphStaging, "program-rust-reach", selecting_rust)
