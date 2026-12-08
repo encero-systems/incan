@@ -217,8 +217,8 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
                     .modules()
                     .get(module)
                     .ok_or("request did not retain its admission")?;
-                assert_eq!(stored.note.functions, whole);
-                assert_eq!(stored.products, carried);
+                assert_eq!(stored.members.note.functions, whole);
+                assert_eq!(stored.members.products, carried);
             }
             assert!(
                 report_admitted(

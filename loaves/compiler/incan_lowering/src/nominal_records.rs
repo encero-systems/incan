@@ -82,6 +82,11 @@ pub struct RecordedLayouts {
 
 /// Read the positioned Plan inputs from one independently authenticated namespace companion.
 pub trait PlanFrameSource: std::fmt::Debug + Send + Sync {
+    /// Identify the positioned companion selected by the request's graph lease, when available.
+    fn positioned_revision(&self) -> Option<&str> {
+        None
+    }
+
     /// Decode the companion after its exact selected namespace address and value digest agree.
     fn read_plan_frames(&self) -> Result<Arc<[PlanFrameWitness]>, String>;
 
@@ -226,6 +231,20 @@ impl RecordedLayouts {
             Some(frames) => frames.frames(),
             None => Ok(&[]),
         }
+    }
+
+    /// Identify the exact selected placement and the call locators rebound by this invocation.
+    pub(crate) fn positioned_revision(
+        &self,
+        module: &str,
+    ) -> Option<(&str, &BTreeMap<CanonicalSymbolId, CanonicalSymbolId>)> {
+        let RecordedPlanFrames::Selected {
+            source, rebound_calls, ..
+        } = self.frames.get(module)?.as_ref()
+        else {
+            return None;
+        };
+        Some((source.positioned_revision()?, rebound_calls))
     }
 
     /// Find a source frame's statement-derived facts even after closing its receiver or generic bindings.

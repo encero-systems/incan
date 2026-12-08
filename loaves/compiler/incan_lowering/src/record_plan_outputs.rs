@@ -20,7 +20,7 @@ use incan_semantics_core::semantic_digest::semantic_digest;
 use crate::file_access;
 use crate::plan_indices::plan_index;
 use crate::plan_modules::{
-    AdmittedProduct, PlanAdmissions, SettledModule, admitted_plan_page, module_page, publish_settled_module_note,
+    AdmittedProduct, PlanAdmissions, SettledMembers, admitted_plan_page, module_page, publish_settled_module_note,
 };
 use crate::producer_trace::{enter_producer, finish_producer};
 use crate::record_positions::placed_record;
@@ -630,15 +630,14 @@ fn append_admitted_events<'a>(
     let modules = admissions.modules();
     let candidates = modules
         .values()
-        .map(|module| module.note.functions.len())
+        .map(|module| module.members.note.functions.len())
         .sum::<usize>();
     let needs_products = functions_in_plan <= scalar.len() + candidates;
     for module in modules.values() {
-        let SettledModule {
+        let SettledMembers {
             note,
             products: settled,
-            ..
-        } = module;
+        } = module.members.as_ref();
         let path = module_page(products, &note.module);
         if path.to_string_lossy().ends_with(REPOSITION_MODULE_PAGE) && !note.inspected {
             return Err("inspected module lacks its placement report".into());
