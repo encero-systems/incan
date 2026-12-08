@@ -92,16 +92,17 @@ fn generic_instance_requests_select_the_exact_overload() -> Result<(), String> {
     verify_frozen_member()
 }
 
-/// A checked dependency retains its generic method even when the nominal receiver itself has no type parameters.
+/// A checked dependency retains a method closed over its own parameters or over its receiver's parameters.
 fn verify_frozen_member() -> Result<(), String> {
     use std::sync::Arc;
 
-    use incan_semantics_core::SymbolOrigin;
-    use incan_semantics_core::body_ir::{LocalDecl, LocalOrigin, ScopeId};
+    use incan_semantics_core::body_ir::{LocalDecl, LocalOrigin, ScopeId, TraitTypeArgument};
+    use incan_semantics_core::{IncanPrimitiveType, IncanType, SymbolOrigin};
 
     use crate::body_index::body_index;
     use crate::instance_products::encode_requests;
     use crate::program_context::synthetic_program_context;
+    use crate::type_parameters::{enqueue_instances, instance_queue};
 
     let mut nominal = function_identity("Table", 0, 40);
     nominal.origin = SymbolOrigin::Package {
@@ -130,5 +131,26 @@ fn verify_frozen_member() -> Result<(), String> {
     module.bodies.push(module.bodies[0].clone());
     program.body_indices = body_index(&module);
     assert!(restore_requests(&encoded, &module, Some(&program)).is_none());
+
+    let mut member = module.bodies[0].clone();
+    member.type_parameters.clear();
+    member.nominal_instantiation.push(TraitTypeArgument {
+        parameter: "T".into(),
+        argument: IncanType::Primitive(IncanPrimitiveType::Int),
+    });
+    let mut another = member.clone();
+    another.nominal_instantiation[0].argument = IncanType::Primitive(IncanPrimitiveType::Str);
+    module.bodies = vec![another.clone(), member.clone()];
+    program.body_indices = body_index(&module);
+    let requests = vec![instance(member), instance(another)];
+    let encoded = encode_requests(&requests, &module, &program)?;
+    assert_ne!(encoded[0], encoded[1]);
+    let restored =
+        restore_requests(&encoded, &module, Some(&program)).ok_or("closed receiver requests did not restore")?;
+    assert_eq!(restored, requests);
+    let mut queue = instance_queue();
+    let mut restored = restored;
+    enqueue_instances(&mut queue, &mut restored);
+    assert!(queue.pending.into_iter().eq(requests));
     Ok(())
 }

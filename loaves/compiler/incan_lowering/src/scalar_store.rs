@@ -313,8 +313,12 @@ pub fn event_reference(reference: &NominalReference) -> EventReference {
 
 /// Read the positions a reported product's ordinals resolved to in this request.
 pub fn event_references(event: &LoweringEvent) -> Result<Vec<NominalReference>, String> {
-    event
-        .references
+    nominal_references(&event.references)
+}
+
+/// Bind the ordinal positions already selected by an authenticated event or module note.
+pub(crate) fn nominal_references(references: &[EventReference]) -> Result<Vec<NominalReference>, String> {
+    references
         .iter()
         .map(|reference| {
             Ok(NominalReference {
@@ -485,7 +489,7 @@ pub fn finalized_plan_product(
     let record = decode_plan_function_record(&encoded)?;
     let file = function.span.file.to_string();
     let mapping = WirePositions::new(PositionChange::PlaceAt(
-        positions.to_vec(),
+        positions.into(),
         String::new(),
         0,
         file.clone(),
@@ -608,10 +612,13 @@ pub fn admitted_payload(
     if positions.len() != decoded.positions.len() {
         return Err("its node positions differ in number from the page event's");
     }
-    let change = PositionChange::PlaceAt(positions.to_vec(), String::new(), 0, span.file.to_string(), span.line);
+    let recorded = positions.iter().copied().eq(decoded
+        .positions
+        .iter()
+        .map(|position| (position.line, position.column)));
+    let change = PositionChange::PlaceAt(positions.into(), String::new(), 0, span.file.to_string(), span.line);
     let placed = place_mapped_product_record(&function, &WirePositions::new(change))
         .map_err(|_| "its page product does not place at the body's nodes")?;
-    let recorded = event_nodes(&positions) == decoded.positions;
     decoded.positions = Vec::new();
     Ok(AdmittedPayload {
         function: AdmittedPlanFunction::retain(placed),
