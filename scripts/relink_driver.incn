@@ -259,7 +259,7 @@ pub def run(relink: Relink) -> Result[DriverBuild, str]:
     if relink.standard:
         helper = Some(build_support_tool(tools, Path(relink.helper_home))?)
     compiler_home = relink.compiler_home()
-    prepared = prepare_relink_build(relink, context, tools, toolchain, seed_version, helper, rebuild_native)?
+    prepared = prepare_relink_build(relink, context, toolchain, seed_version, helper, rebuild_native)?
     outcome = compile_relink(relink, prepared, sysroot, source, started)
     if rebuild_native:
         remove_resident_scratch(Path(builder), prepared.home)?
@@ -297,13 +297,13 @@ pub def run(relink: Relink) -> Result[DriverBuild, str]:
 
 
 def prepare_relink_build(
-    relink: Relink, context: NativeContext, tools: NativeContext, toolchain: Path, seed_version: str,
+    relink: Relink, context: NativeContext, toolchain: Path, seed_version: str,
     helper: Option[Path], rebuild_native: bool,
 ) -> Result[NativeContext, str]:
-    """Refresh the compiler home or publish a private source-matched native generation."""
+    """Prepare the current source tree with the refreshed compiler home or its private native generation."""
     if not rebuild_native:
         refresh_compiler_home(context.builder, relink.toolchain_home, relink.compiler_home(), relink.seed_driver_home)?
-        return Ok(tools)
+        return Ok(context)
     match helper:
         None => return Err("rebuilding the native generation requires the native support builder")
         Some(support) =>
