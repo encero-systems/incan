@@ -5,7 +5,7 @@ from target_link import cross_link
 from target_selection import build_host, cross_target, targets_apple
 from std.fs import Path
 from request_directory import working_directory
-from request_environment import environment_value, get_or
+from request_environment import environment_value
 
 pub const SOURCE_PREFIX: str = "source"
 pub const TOOLCHAIN_PREFIX: str = "toolchain"
@@ -74,6 +74,14 @@ pub def rust_iteration_enabled(profile: str, setting: str) -> bool:
     return (profile in ["debug", "release"] and setting == "1") or (profile == "debug" and setting == "")
 
 
+pub def rust_iteration(profile: str) -> bool:
+    """Select the caller's effective Rust policy, including when a resident prepares its native units."""
+    setting = environment_value(RUST_INCREMENTAL_SETTING)
+    match setting:
+        Ok(value) => return rust_iteration_enabled(profile, value.unwrap_or(""))
+        Err(_) => return rust_iteration_enabled(profile, "")
+
+
 pub def rust_metadata(profile: str, context: str) -> str:
     """
     Keep a Rust iteration unit's symbol namespace stable across edits and distinct from qualified artifacts.
@@ -81,8 +89,7 @@ pub def rust_metadata(profile: str, context: str) -> str:
     The stable context identifies the crate, domain, features and artifact role. Freshness still covers every source
     and linked input. Qualification keeps the conservative identity-derived namespace unchanged.
     """
-    setting = environment_value(RUST_INCREMENTAL_SETTING).unwrap_or(None).unwrap_or("")
-    if rust_iteration_enabled(profile, setting):
+    if rust_iteration(profile):
         return f"metadata=incan-iteration-{context}"
     return "metadata=incan-unit"
 
