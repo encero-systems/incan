@@ -28,6 +28,9 @@ mod views;
 use evaluation::{CallResultShape, CallSite, empty_invocation};
 use two_phase::{Reservation, ReservedSlot};
 
+/// A checked argument's written position, expression, and declaration slot.
+type WrittenInput<'a> = (usize, (&'a Spanned<Expr>, Option<usize>));
+
 impl<'a> Builder<'a> {
     /// Use the same selected call header when admitting its inputs and querying its result dependencies.
     pub(super) fn selected_call_contract(
@@ -588,6 +591,24 @@ impl Builder<'_> {
                 span,
                 reason: "call has no selected explicit input access facts".into(),
             })?;
+        if call.owner.as_ref() != Some(&self.owner) {
+            return Err(Unavailable {
+                span,
+                reason: "call facts belong to a different callable".into(),
+            });
+        }
+        // A static or native associated function is written on its type, but its selected callable contract has no
+        // receiver value. The checked call fact, rather than the surface qualifier's spelling, owns that distinction.
+        let receiver = call.receiver.and(receiver);
+        if call.receiver.is_some() != receiver.is_some() {
+            return Err(Unavailable {
+                span,
+                reason: "selected receiver contract does not match call syntax".into(),
+            });
+        }
+        let declaration_order = receiver.is_none() && call.kind != super::super::InputCallKind::Indirect;
+        let paired = Self::ordered_call_inputs(call, arguments, right_operand, declaration_order)?;
+        self.retain_alias_call_overlaps(call, receiver, &paired);
         if call.prospective_only && !self.prospective {
             self.project_after_executable_stop(Unavailable {
                 span,
@@ -598,21 +619,6 @@ impl Builder<'_> {
             span,
             reason: reason.into(),
         })?;
-        if call.owner.as_ref() != Some(&self.owner) {
-            return Err(Unavailable {
-                span,
-                reason: "call facts belong to a different callable".into(),
-            });
-        }
-        // A static or native associated function is written on its type, but its selected callable contract has no
-        // receiver value. The checked call fact, rather than the surface qualifier's spelling, owns that distinction.
-        let receiver = if call.receiver.is_none() { None } else { receiver };
-        if call.receiver.is_some() != receiver.is_some() {
-            return Err(Unavailable {
-                span,
-                reason: "selected receiver contract does not match call syntax".into(),
-            });
-        }
         // A direct returned view is resolved by `view_relation`; aggregate dependencies refuse here.
         let view = crate::ownership_metadata::returned_view(contract).map_err(|reason| Unavailable {
             span,
@@ -625,8 +631,6 @@ impl Builder<'_> {
             path_join_independent_result,
             check_retained_sources,
         } = self.call_result_shape(call, contract, view.is_some(), receiver, arguments, span)?;
-        let declaration_order = receiver.is_none() && call.kind != super::super::InputCallKind::Indirect;
-        let paired = Self::ordered_call_inputs(call, arguments, right_operand, declaration_order)?;
         let mut reservations: Vec<Reservation> = Vec::new();
         let mut invocation = empty_invocation(call.callee.clone(), result_requirement, paired.len());
         let receiver_value_use = match (selected_result_map_err, receiver) {
@@ -688,6 +692,33 @@ impl Builder<'_> {
         Ok(incoming)
     }
 
+    /// Retain the checked place identity before attempting executable call admission, which needs the settled ABI.
+    fn retain_alias_call_overlaps(
+        &mut self,
+        call: &super::super::InputCall,
+        receiver: Option<&Spanned<Expr>>,
+        paired: &[WrittenInput<'_>],
+    ) {
+        let offset = usize::from(receiver.is_some());
+        if self.graph.local_loans.is_empty() || paired.len() + offset < 2 {
+            return;
+        }
+        let inputs = receiver.into_iter().map(|value| (0, value)).chain(
+            paired
+                .iter()
+                .filter_map(|(_, (value, slot))| Some((slot.as_ref()? + offset, *value))),
+        );
+        let overlaps = self.checker.alias_call_overlaps(call, inputs, |binding| {
+            self.aliases
+                .get(binding)
+                .filter(|_| self.graph.local_loans.contains_key(binding))
+                .map(|path| &path.place)
+        });
+        if !overlaps.is_empty() {
+            self.call_alias_overlaps.push((call.site, overlaps));
+        }
+    }
+
     /// Keep each written argument's provenance when a fixed free call evaluates in declaration order.
     /// Method and indirect calls evaluate in written order.
     fn ordered_call_inputs<'e>(
@@ -695,7 +726,7 @@ impl Builder<'_> {
         arguments: &'e [CallArg],
         right_operand: Option<&'e Spanned<Expr>>,
         declaration_order: bool,
-    ) -> Result<Vec<(usize, (&'e Spanned<Expr>, Option<usize>))>, Unavailable> {
+    ) -> Result<Vec<WrittenInput<'e>>, Unavailable> {
         let paired = match right_operand {
             Some(right) => vec![(right, Some(0))],
             None => TypeChecker::arguments_with_parameter_slots(&call.parameters, arguments),
