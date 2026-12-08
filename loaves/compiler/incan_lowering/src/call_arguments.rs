@@ -326,6 +326,10 @@ pub fn call_argument_operand(
                 span,
             );
         }
+        PlanType::NativeArrayRef(..) => return inferred_shared_argument(builder, value, ty, span),
+        PlanType::NativeArrayMutRef(..) => {
+            return explicit_argument_operand(builder, value, ty, span, IncanInputAccess::Exclusive);
+        }
         PlanType::FrozenCollectionRef(..) => return frozen_reference_argument(builder, value, ty, span),
         _ => {}
     }
