@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use incan_mir_plan_native::{
     AdmittedFunction, AdmittedPlacement, EventPosition, EventReference, Function, Local, LoweringEvent,
-    MAX_PLAN_MODULE_SELECTION_BYTES, PLAN_MODULE_SELECTION_PAGE, PlanModuleFunction, PlanModuleValue, PlanType,
-    TerminatorKind, block, encode_plan_module, encode_product, source_span,
+    MAX_PLAN_MODULE_SELECTION_BYTES, PLAN_MODULE_SELECTION_PAGE, POSITIONED_MODULE_PAGE, PlanModuleFunction,
+    PlanModuleValue, PlanType, TerminatorKind, block, encode_plan_module, encode_product, source_span,
 };
 
 use super::{
@@ -556,7 +556,7 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
                 stored.extend_from_slice(encoded);
                 stored.extend_from_slice(b"the next frame");
                 file_access::write_file(&segment, &stored)?;
-                let path = root.join(format!("{}.incnmodule.reposition", hex::encode(module)));
+                let path = root.join(format!("{}{}", hex::encode(module), POSITIONED_MODULE_PAGE));
                 list_frame(&path, &segment, offset, encoded.len(), &Sha256::digest(named))?;
                 Ok(path)
             };
@@ -576,6 +576,14 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
             let admitted = admitted_page(Some(&products), "framed_eta", Some("profile"));
             assert!(admitted.event("a").is_some());
             assert_eq!(admitted.event_bytes("a"), Some(&[5u8][..]));
+            for _ in 0..2 {
+                let current = admitted_page(Some(&products), "framed_eta", Some("profile"));
+                assert!(current.current_positioned_bytes());
+            }
+            // An unchanged selection cannot lend a resident product if its current segment was replaced.
+            offer("framed_eta", &vec![0; encoded.len()], &encoded)?;
+            let replaced = admitted_page(Some(&products), "framed_eta", Some("profile"));
+            assert!(!replaced.current_positioned_bytes());
             // A frame whose bytes are not the content the page is named by admits nothing.
             let other = encode_plan_module(&page("framed_theta"))?;
             offer("framed_theta", &other, b"another page")?;
