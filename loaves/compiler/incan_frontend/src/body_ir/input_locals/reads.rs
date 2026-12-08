@@ -63,11 +63,15 @@ impl BodyBuilder<'_, '_> {
                 let alias = self.input_alias(identity)?;
                 Some((|| {
                     let place = self.indexed_alias_source(&alias.place);
-                    let root = place
-                        .local_id()
-                        .and_then(|id| self.locals.get(id.index()))
-                        .and_then(|local| local.identity.as_deref())
-                        .ok_or("local alias has no canonical physical owner")?;
+                    let root = if let Some(global) = place.global() {
+                        &global.identity
+                    } else {
+                        place
+                            .local_id()
+                            .and_then(|id| self.locals.get(id.index()))
+                            .and_then(|local| local.identity.as_deref())
+                            .ok_or("local alias has no canonical physical owner")?
+                    };
                     let mut fields = Vec::new();
                     let mut elements = Vec::new();
                     // A whole native borrow's dereference is checked separately from its stored projections.

@@ -555,7 +555,7 @@ pub def intake(
     mut links: list[IntakeLink] = []
     mut index = 0
     while index < len(owners):
-        owner = owners[index]
+        owner = owners[index].clone()
         if owner.root not in positions:
             positions[owner.root] = len(projects)
             projects.append(load_project(Path(owner.root), reader)?)

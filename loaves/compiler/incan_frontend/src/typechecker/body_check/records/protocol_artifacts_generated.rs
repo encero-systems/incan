@@ -30,10 +30,6 @@ const PROTOCOL_ARTIFACT_SCHEMA: &[ArtifactFieldSchema] = &[
         codec: "legacy",
     },
     ArtifactFieldSchema {
-        name: "pending_place_checks",
-        codec: "legacy",
-    },
-    ArtifactFieldSchema {
         name: "mutation_flows",
         codec: "derived",
     },
@@ -71,7 +67,7 @@ const PROTOCOL_ARTIFACT_SCHEMA: &[ArtifactFieldSchema] = &[
     },
 ];
 
-const GENERATOR_SHA256: &str = "d7b5e75ec8cdab60750c9e570c13450fa12c5485c79a321030fc4d96c38af102";
+const GENERATOR_SHA256: &str = "10ea39507062d742f05a8c6fadca81c35a1a1aa77a9e7c84831f2807861a136c";
 
 /// Project the span-keyed protocol-artifact collections into their `artifact-protocol` rows; legacy, derived and
 /// refused fields are not part of this codec.
@@ -178,7 +174,7 @@ mod generated_tests {
         use sha2::{Digest, Sha256};
         let source = include_bytes!("../../../../../../../scripts/generate_checker_artifact_codecs.incn");
         assert_eq!(format!("{:x}", Sha256::digest(source)), GENERATOR_SHA256);
-        assert_eq!(PROTOCOL_ARTIFACT_SCHEMA.len(), 13);
+        assert_eq!(PROTOCOL_ARTIFACT_SCHEMA.len(), 14);
         let source = "def owner(value: int) -> bool:
     return bool(value)
 ";

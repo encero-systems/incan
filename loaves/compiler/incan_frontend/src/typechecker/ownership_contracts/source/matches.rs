@@ -82,7 +82,7 @@ impl Builder<'_> {
         }
         let (unmatched, source) = self.match_source(value, incoming, true)?;
         if !self.prospective && matches!(&source, MatchSource::Ordinary(source) if source.loans.is_empty()) {
-            self.project_after_executable_stop(Unavailable {
+            self.require_source_profile(Unavailable {
                 span: pattern.span,
                 reason: "pattern condition dependency".into(),
             })?;
@@ -936,14 +936,13 @@ impl Builder<'_> {
             {
                 return self.unpack_stored_slots(unpack, source, incoming);
             }
-            let incoming = self.write_multiple_names(
+            return self.write_multiple_names(
                 &unpack.value,
                 &unpack.names,
                 &unpack.name_spans,
                 unpack.binding,
                 incoming,
-            )?;
-            return Ok(self.retain_unpacked_place_bindings(unpack, incoming));
+            );
         };
         if !self.tuple_carrier(&unpack.value) {
             return Err(unavailable("tuple unpacking needs checked aggregate dependency facts"));
@@ -1003,8 +1002,7 @@ impl Builder<'_> {
                 reason: "unpacking lacks checked tuple slots".into(),
             })?;
         let loans = self.graph.stored_dependencies(&source.place).to_vec();
-        let incoming = self.access_place_expression(&unpack.value, source.clone(), incoming, Access::Read)?;
-        let mut incoming = self.retain_unpacked_place_bindings(unpack, incoming);
+        let mut incoming = self.access_place_expression(&unpack.value, source.clone(), incoming, Access::Read)?;
         for (index, ((name, &span), ty)) in unpack.names.iter().zip(&unpack.name_spans).zip(components).enumerate() {
             let mut slot = source.place.clone();
             slot.projection.push(Projection::TupleSlot(index));
@@ -1027,47 +1025,6 @@ impl Builder<'_> {
             }
         }
         self.write_names(&unpack.names, &unpack.name_spans, unpack.binding, incoming)
-    }
-
-    /// Reserve component loan origins on the existing CFG. A split of an assignment into both owned replacements
-    /// and new loans still needs checked per-slot evaluation, so it leaves the prospective graph incomplete.
-    fn retain_unpacked_place_bindings(&mut self, unpack: &TupleUnpackStmt, mut incoming: Vec<usize>) -> Vec<usize> {
-        let candidates = self.place_binding_candidates;
-        if candidates.is_empty() || !unpack.name_spans.iter().any(|span| candidates.contains(span)) {
-            return incoming;
-        }
-        let source = if let &[node] = incoming.as_slice()
-            && unpack.name_spans.iter().all(|span| candidates.contains(span))
-            && let Event::Access { place, through, .. } = &self.graph.nodes[node].event
-        {
-            Some((node, place.clone(), *through))
-        } else {
-            None
-        };
-        for (index, (name, &span)) in unpack.names.iter().zip(&unpack.name_spans).enumerate() {
-            if !candidates.contains(&span) {
-                continue;
-            }
-            let Some(destination) = self.checker.type_info.resolved_write_identity(span, name).cloned() else {
-                continue;
-            };
-            let slot = source.as_ref().map(|(_, place, parent)| {
-                let mut place = place.clone();
-                place.projection.push(Projection::TupleSlot(index));
-                incoming = self.event(std::mem::take(&mut incoming), Event::Nothing, span);
-                (incoming[0], place, *parent)
-            });
-            self.graph
-                .place_bindings
-                .push(super::super::place_bindings::Binding::tuple_slot(
-                    destination,
-                    span,
-                    unpack.binding,
-                    slot,
-                    source.as_ref().map(|(node, ..)| *node),
-                ));
-        }
-        incoming
     }
 
     /// Whether a call's checked result is a tuple, so the payload carrying its view is one of its elements.

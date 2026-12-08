@@ -150,7 +150,7 @@ impl Builder<'_> {
             {
                 incoming = self.apply_value_use(item, plan, incoming)?;
             } else {
-                self.project_after_executable_stop(Unavailable {
+                self.require_source_profile(Unavailable {
                     span: item.span,
                     reason: "tuple element needs checked retained-owner projection".into(),
                 })?;
@@ -294,7 +294,7 @@ impl Builder<'_> {
             };
             if !self.fresh_or_copy_field(value) {
                 let Some(place) = self.optional_place(value)? else {
-                    self.project_after_executable_stop(Unavailable {
+                    self.require_source_profile(Unavailable {
                         span: value.span,
                         reason: "non-Copy variant payload needs checked ownership transfer materialization".into(),
                     })?;
@@ -507,7 +507,7 @@ impl Builder<'_> {
                 continue;
             }
             if !copy_scalar && !fresh_or_copy_field && !self.allow_fresh_aggregate_elements {
-                self.project_after_executable_stop(Unavailable {
+                self.require_source_profile(Unavailable {
                     span: value.span,
                     reason: "list element needs checked retained-owner projection".into(),
                 })?;
@@ -557,7 +557,7 @@ impl Builder<'_> {
         let facts = &self.checker.type_info;
         let projected = facts.constructor_field_binding(span).is_none();
         if projected && !self.prospective {
-            self.project_after_executable_stop(Unavailable {
+            self.require_source_profile(Unavailable {
                 span,
                 reason: "call has no selected explicit input access facts".into(),
             })?;
@@ -629,7 +629,7 @@ impl Builder<'_> {
                 let borrowed = self
                     .optional_place(value)?
                     .is_some_and(|path| path.through.is_some() || self.borrowed_inputs.contains(&path.place.root));
-                self.project_after_executable_stop(Unavailable {
+                self.require_source_profile(Unavailable {
                     span: value.span,
                     reason: if borrowed {
                         super::BORROWED_VALUE_IN_OWNED_FIELD.into()
@@ -746,7 +746,7 @@ impl Builder<'_> {
                         .proves(owner, binding.field_count, &binding.defaulted_slots)
             })
         {
-            self.project_after_executable_stop(Unavailable {
+            self.require_source_profile(Unavailable {
                 span,
                 reason: "construction needs declaration-owned fresh defaults for all omitted fields".into(),
             })?;

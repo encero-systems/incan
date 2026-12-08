@@ -126,7 +126,7 @@ pub def test_importer_rename_checks_its_nominal_reader_without_rebuilding_the_im
     write(input, '{"record":"header","schema_version":1,"mode":"strict","degraded":false}\n{"record":"file","degraded":false}\n')?
     store = root.joinpath("store")
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
-    cold = report_fixture_build(binary, project, store, allow_place_binding_warning=true)?
+    cold = report_fixture_build(binary, project, store)?
     assert proof_count(cold, "native_bakes")? == 1
     executable = project.joinpath("target/incan/release/bin/codegraph_importer_experiment")
     expected = importer_summary(executable, input)?
@@ -140,13 +140,13 @@ pub def test_importer_rename_checks_its_nominal_reader_without_rebuilding_the_im
     )
     assert edited != seed
     write(importer, edited)?
-    warm = report_fixture_build(binary, project, store, allow_place_binding_warning=true)?
+    warm = report_fixture_build(binary, project, store)?
     after = importer_checked_values(store, 12)?
     assert importer_summary(executable, input)? == expected
     stop_example_engine(binary, store)?
     io_result(project.joinpath("target").remove_tree())?
     control = root.joinpath("cold")
-    _ = report_fixture_build(binary, project, control, allow_place_binding_warning=true)?
+    _ = report_fixture_build(binary, project, control)?
     fresh = importer_checked_values(control, 12)?
     stop_example_engine(binary, control)?
     assert importer_summary(executable, input)? == expected

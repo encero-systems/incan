@@ -4,7 +4,7 @@ use super::{
     Candidate, FieldTypes, HashMap, HashSet, Signatures, bir, call_argument_slot, call_parameter, overlapping,
     place_type,
 };
-use crate::typechecker::CallInputOverlaps;
+use crate::typechecker::{CallInputOverlaps, OverlapRepair};
 use incan_semantics_core::{HirSourceSpan, IncanInputAccess, IncanType};
 
 /// One fresh owned value and its last-use point, both part of the call's existing execution scope.
@@ -30,7 +30,7 @@ pub(super) fn prepare(
     };
     let mut copies = Vec::new();
     for pair in &inputs.pairs {
-        if !pair.allows_copy() {
+        if pair.requires_refusal_check() {
             continue;
         }
         let index = |slot| {
@@ -42,6 +42,16 @@ pub(super) fn prepare(
         let Some((projected, owner)) = index(pair.projected_slot).zip(index(pair.owner_slot)) else {
             continue;
         };
+        if pair.repair == OverlapRepair::CopyOwner {
+            if takes_argument(callee, owner, signatures, candidates)
+                && let bir::ArgumentElement::One(bir::Operand::Place(read)) = &mut args[owner]
+                && matches!(read.fact, bir::OwnershipFact::Move | bir::OwnershipFact::Clone)
+            {
+                read.fact = bir::OwnershipFact::Clone;
+                read.last_use = false;
+            }
+            continue;
+        }
         let Some(parameter) = call_parameter(callee, projected, signatures, candidates) else {
             continue;
         };
@@ -127,10 +137,11 @@ pub(super) fn takes_argument(
     candidates: &HashSet<Candidate>,
 ) -> bool {
     call_parameter(callee, argument, signatures, candidates).is_some_and(|parameter| {
-        matches!(
-            parameter.access(candidates),
-            IncanInputAccess::Owned | IncanInputAccess::Inferred
-        )
+        parameter.transfers
+            && matches!(
+                parameter.access(candidates),
+                IncanInputAccess::Owned | IncanInputAccess::Inferred
+            )
     })
 }
 

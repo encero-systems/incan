@@ -1,0 +1,29 @@
+# behavior: bare place bindings keep their loan when an inferred shared input overlaps a mutable call input (RFC 129, #4276)
+# expect-diagnostic: INCAN-T0126
+
+model Item:
+    name: str
+
+model Link:
+    item: Item
+
+def append_links(item: Item, mut items: list[Item], mut links: list[Link]) -> None:
+    for name in ["first", "second"]:
+        links.append(Link(item=item))
+        items.append(Item(name=name))
+
+def main() -> None:
+    mut items = [Item(name="root")]
+    mut links: list[Link] = []
+    item = items[0]
+    append_links(item, items, links)
+
+model Review:
+    label: str
+
+    property count -> int:
+        mut items = [Item(name=self.label)]
+        mut links: list[Link] = []
+        item_view = items[0]
+        append_links(item_view, items, links)
+        return len(links)

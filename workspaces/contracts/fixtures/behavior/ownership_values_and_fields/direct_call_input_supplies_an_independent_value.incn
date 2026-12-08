@@ -1,13 +1,28 @@
-# behavior: a cloneable direct element passed beside its mutable owner supplies independent storage (#4276)
+# behavior: a cloneable direct input supplies independent storage when its original remains in use (#4276)
 # expect-stdout:
 #   root root 3
 #   root 4
+#   root true
+#   true 7
+#   true 8
 
 model Item:
     name: str
 
 model Link:
     item: Item
+
+model Shelf:
+    first: Item
+
+model RowFactory:
+    @staticmethod
+    pub def keep_row(row: tuple[str, int]) -> Option[tuple[str, int]]:
+        return Some(row)
+
+    @staticmethod
+    pub def keep_indexed_row(row: tuple[str, list[int]]) -> Option[tuple[str, list[int]]]:
+        return Some(row)
 
 def append_links(item: Item, mut items: list[Item], mut links: list[Link]) -> None:
     for name in ["first", "second"]:
@@ -18,6 +33,22 @@ def keep_item(mut items: list[Item], item: Item, mut saved: list[Item]) -> None:
     items.append(Item(name="third"))
     saved.append(item)
 
+pub def keep_shelf(item: Item, shelf: Shelf) -> None:
+    saved = Some(shelf)
+    println(item.name, saved.is_some())
+
+def read_after_factory(backing: Option[int]) -> Result[tuple[Option[tuple[str, int]], int], str]:
+    row = ("root", 7)
+    count = row.1
+    match backing:
+        None => return Err("missing")
+        Some(_) => return Ok((RowFactory.keep_row(row), count))
+
+def read_index_after_factory() -> tuple[Option[tuple[str, list[int]]], int]:
+    row = ("root", [8])
+    count = row.1[0]
+    return (RowFactory.keep_indexed_row(row), count)
+
 def main() -> None:
     mut items = [Item(name="root")]
     mut links: list[Link] = []
@@ -26,3 +57,10 @@ def main() -> None:
     mut saved: list[Item] = []
     keep_item(items, items[0], saved)
     println(saved[0].name, len(items))
+    shelf = Shelf(first=Item(name="root"))
+    let item: Borrowed[Item] = shelf.first
+    keep_shelf(item, shelf)
+    if let Ok((kept, count)) = read_after_factory(Some(0)):
+        println(kept.is_some(), count)
+    indexed, index_count = read_index_after_factory()
+    println(indexed.is_some(), index_count)

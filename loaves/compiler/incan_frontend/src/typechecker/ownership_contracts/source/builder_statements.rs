@@ -9,8 +9,8 @@ use super::{
 };
 
 impl Builder<'_> {
-    /// Bind an explicit local loan to its exact source, or transfer an owned value. Unannotated declarations keep
-    /// their existing behavior; reassignment through an already borrowed local writes through without retargeting.
+    /// Bind a checked local loan to its exact source or transfer an owned value. Reassignment through a borrowed
+    /// local writes through without retargeting it.
     pub(super) fn assignment(
         &mut self,
         assignment: &AssignmentStmt,
@@ -107,16 +107,6 @@ impl Builder<'_> {
         };
         if mode.is_some_and(|mode| mode.mode == OwnershipMode::Owned) {
             self.retain_owned_initializer(assignment, &root, source.as_ref(), &incoming)?;
-        }
-        if self.place_binding_candidates.contains(&assignment.value.span) {
-            let binding = super::super::place_bindings::Binding::new(
-                &self.graph,
-                assignment,
-                root.clone(),
-                source.as_ref().map(|path| (&path.place, path.through)),
-                &incoming,
-            );
-            self.graph.place_bindings.push(binding);
         }
         if root.declaration_span == assignment.name_span
             && let Some(place) = &source
@@ -1097,7 +1087,7 @@ impl Builder<'_> {
             (Some(value), None, None) => {
                 if matches!(value.node, Expr::Closure(..)) {
                     if !self.prospective {
-                        self.project_after_executable_stop(Unavailable {
+                        self.require_source_profile(Unavailable {
                             span: value.span,
                             reason: "a closure needs a local binding before it is called".into(),
                         })?;
