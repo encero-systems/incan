@@ -36,7 +36,7 @@ use crate::statements::{is_nominal_type, lower_statement};
 use crate::static_matches::StaticMatch;
 use crate::static_observations::StaticObservation;
 use crate::text_plan::clone_text;
-use crate::tuples::{is_tuple_type, owned_carrier, tuple_fields, tuple_has_owners};
+use crate::tuples::{element_has_owner, is_tuple_type, owned_carrier, tuple_fields, tuple_has_owners};
 
 /// Close each `if` branch or match arm reaching the join, keeping live only the owners every such branch left live.
 ///
@@ -808,23 +808,18 @@ pub fn bind_structural_pattern(
             }
             // A component with owned storage is read through the payload policy, which clones or moves it; any other is
             // copied. Either way the binding owns exactly what its read produced.
-            let value =
-                if ty == PlanType::String || tuple_has_owners(&ty) || owned_carrier(&ty) || is_owned_collection(&ty) {
-                    enum_payload_read(builder, source.clone(), binding.fact, span)?
-                } else {
-                    read_place(source.clone(), false, span)
-                };
+            let value = if binding.fact == OwnershipFact::Move {
+                read_place(source.clone(), true, span)
+            } else if ty == PlanType::String || tuple_has_owners(&ty) || owned_carrier(&ty) || is_owned_collection(&ty)
+            {
+                enum_payload_read(builder, source.clone(), binding.fact, span)?
+            } else {
+                read_place(source.clone(), false, span)
+            };
             bind_read_value(builder, local, value, span);
         }
         Pattern::Tuple(items) => {
-            let ty = place_type(&builder.locals, source);
-            let fields = tuple_fields(source, &ty, span)?;
-            if fields.len() != items.len() {
-                return Err("invalid Body IR tuple pattern binding layout".into());
-            }
-            for (field, item) in fields.iter().zip(items) {
-                bind_structural_pattern(builder, field, item, span)?;
-            }
+            bind_matched_tuple(builder, source, items, span)?;
         }
         Pattern::Nominal { target, fields } => {
             for (name, field_pattern) in fields {
@@ -857,6 +852,60 @@ pub fn bind_structural_pattern(
         }
     }
     Ok(())
+}
+
+/// Bind an already matched tuple left to right. When a binding consumes a field, keep each remaining owner in
+/// arm-local storage so even an ignored field has a whole initialized place for cleanup.
+fn bind_matched_tuple(
+    builder: &mut Builder,
+    source: &Place,
+    items: &[Pattern],
+    span: &SourceSpan,
+) -> Result<(), String> {
+    let ty = place_type(&builder.locals, source);
+    let fields = tuple_fields(source, &ty, span)?;
+    if fields.len() != items.len() {
+        return Err("invalid Body IR tuple pattern binding layout".into());
+    }
+    let owned_fields = match &ty {
+        PlanType::Tuple(elements) if source.projection == Projection::Whole && items.iter().any(pattern_moves) => {
+            Some(elements)
+        }
+        _ => None,
+    };
+    for (slot, (field, item)) in fields.iter().zip(items).enumerate() {
+        let directly_moved = matches!(item, Pattern::Var(binding) if binding.fact == OwnershipFact::Move);
+        if !directly_moved && owned_fields.is_some_and(|elements| element_has_owner(&elements[slot])) {
+            let held = move_pattern_place(builder, field, span);
+            bind_structural_pattern(builder, &held, item, span)?;
+        } else {
+            bind_structural_pattern(builder, field, item, span)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether destructuring this tuple transfers one of its fields, including a field of a nested tuple.
+pub(crate) fn pattern_tuple_moves(pattern: &Pattern) -> bool {
+    let Pattern::Tuple(items) = pattern else {
+        return false;
+    };
+    items.iter().any(pattern_moves)
+}
+
+/// Whether one pattern field transfers its stored value by itself or through its tuple elements.
+fn pattern_moves(item: &Pattern) -> bool {
+    match item {
+        Pattern::Var(binding) => binding.fact == OwnershipFact::Move,
+        nested => pattern_tuple_moves(nested),
+    }
+}
+
+/// Transfer a matched place into its own arm-local drop entry.
+pub(crate) fn move_pattern_place(builder: &mut Builder, source: &Place, span: &SourceSpan) -> Place {
+    let local = temporary(builder, place_type(&builder.locals, source), span);
+    bind_read_value(builder, local.local, read_place(source.clone(), true, span), span);
+    local
 }
 
 /// The shared-reference carrier a binding takes to a matched scalar, text or model component; Unit when none.

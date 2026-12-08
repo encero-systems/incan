@@ -245,6 +245,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         }
         let value_operand = self.lower_expr_to_operand(&tuple_unpack.value, scope, out);
         let value_ty = self.retained_operand_type(&value_operand).unwrap_or(value_ty);
+        let value_operand = self.stage_matched_tuple_unpack(value_operand, &value_ty, scope, span, out);
         let consumes_tuple = matches!(&value_operand, bir::Operand::Place(read)
             if read.fact == bir::OwnershipFact::Move && read.last_use && read.place.projection.is_empty());
         let value_place = self.materialize_operand_to_place(value_operand, value_ty.clone(), scope, span, out);
@@ -304,6 +305,26 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 span,
             });
         }
+    }
+
+    /// Stage the whole tuple bound by an owned carrier before unpacking its fields. A last use transfers that
+    /// owner, so taking the first field keeps the remaining fields initialized and requires no foreign Clone.
+    fn stage_matched_tuple_unpack(
+        &mut self,
+        value: bir::Operand,
+        ty: &IncanType,
+        scope: bir::ScopeId,
+        span: HirSourceSpan,
+        out: &mut Vec<bir::Statement>,
+    ) -> bir::Operand {
+        let matched_owner = matches!(&value, bir::Operand::Place(read)
+            if read.fact == bir::OwnershipFact::Clone
+                && read.place.projection.is_empty()
+                && read.place.local_id().is_some_and(|local| self.native_enum_payload_bindings.contains(&local)));
+        if matched_owner && tuple_type_elements(ty).is_some() && self.payload_needs_owned_transfer(ty) {
+            return self.push_assign_temp(bir::Rvalue::Use(value), ty.clone(), scope, span, out);
+        }
+        value
     }
 
     /// Lower `t1, t2 = value` where the targets are lvalue expressions (`arr[i], arr[j] = ...`), not new bindings

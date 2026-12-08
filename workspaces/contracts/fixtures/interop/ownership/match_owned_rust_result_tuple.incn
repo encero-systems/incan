@@ -1,0 +1,41 @@
+# behavior: Destructuring an owned socket pair transfers the selected native socket (#4289)
+# hosts: linux, macos
+# expect-stdout:
+#   connected
+#   unpacked
+#   ignored scalar
+
+from rust::std::os::unix::net import UnixStream
+from rust::std::sync import Arc, Mutex
+
+class Connection:
+    stream: Arc[Mutex[Option[UnixStream]]]
+
+    @staticmethod
+    pub def from_stream(stream: UnixStream) -> Connection:
+        return Connection(stream=Arc.new(Mutex.new(Some(stream))))
+
+
+def socket_with_number() -> Option[tuple[UnixStream, int]]:
+    match UnixStream.pair():
+        Ok((first, _)) => return Some((first, 7))
+        Err(_) => return None
+
+
+def main() -> None:
+    match UnixStream.pair():
+        Ok((first, second)) =>
+            connection = Connection.from_stream(first)
+            println("connected")
+        Err(_) => println("error")
+    match UnixStream.pair():
+        Ok(mut pair) =>
+            first, second = pair
+            connection = Connection.from_stream(first)
+            println("unpacked")
+        Err(_) => println("error")
+    match socket_with_number():
+        Some((stream, _)) =>
+            connection = Connection.from_stream(stream)
+            println("ignored scalar")
+        None => println("error")
