@@ -104,6 +104,8 @@ pub def service_inputs(compiler: bool = false) -> Result[dict[str, str], str]:
         # Oven's trace adapter and the native tracing subscriber open their sinks at process startup.
         "INCAN_ENGINE_TRACE", "INCAN_ENGINE_RUN", "INCAN_ENGINE_REQUEST", "INCAN_TRACE_DIR", "INCAN_TRACE_PARENT",
         "INCAN_JEC_TRACE", "OVEN_TRACE", "RUST_LOG", "INCAN_NATIVE_TIMING",
+        "INCAN_TRACE_PRODUCERS", "INCAN_TRACE_RUST_FACTS", "INCAN_TRACE_TYPECHECK_MEMORY", "INCAN_TRACE_LOWERING",
+        "INCAN_TRACE_LOWERING_FOOTPRINT", "INCAN_TRACE_GRAPH", "INCAN_BODY_IR_FREE_BASELINE",
         # Driver admission and idle policy are set before readiness.
         "INCAN_WORKER_RETENTION_BYTES", "INCAN_WORKER_FOOTPRINT_BOUND", "INCAN_WORKER_RELEASE_BOUND_MILLIS",
     ]
@@ -124,6 +126,7 @@ def launch_value(name: str, value: str) -> Result[str, str]:
         return Ok(value)
     if value != "" and name in [
         "INCAN_ENGINE_TRACE", "INCAN_TRACE_DIR", "INCAN_JEC_TRACE", "OVEN_TRACE", "INCAN_ENGINE_INTERNAL_FAULT",
+        "INCAN_BODY_IR_FREE_BASELINE",
     ]:
         return Path(value).absolute().map((path) => path.0).map_err((error) => error.message())
     return Ok(value)

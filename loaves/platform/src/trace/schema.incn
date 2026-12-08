@@ -25,6 +25,8 @@ pub enum Operation(str):
     RegistryCompletion = "registry_completion"
     WorkerReady = "worker_ready"
     WorkerConnect = "worker_connect"
+    WorkerSocketIo = "worker_socket_io"
+    WorkerBudgetAdmission = "worker_budget_admission"
     DriverRequest = "driver_request"
     DriverSpawn = "driver_spawn"
     OwnerRequest = "owner_request"
