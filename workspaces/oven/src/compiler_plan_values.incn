@@ -405,6 +405,8 @@ pub model PlanModuleSelection:
     pub covered: CoveredBodyOwners = CoveredBodyOwners()
     # Every admitted slot as this selection keeps it, recorded with the request for the next one.
     pub kept: list[SelectedPlanModule] = []
+    # Every kept slot already came from the recorded selection, and that selection lost no slots.
+    pub kept_unchanged: bool = false
 
 
 pub model ValueFrame:
@@ -511,6 +513,7 @@ pub def select_plan_modules(
     mut recorded: Dict[str, SelectedPlanModule] = {}
     if cutoff.active:
         recorded = recorded_plan_selection(selected, origin, plan_reads)?
+    mut all_kept = len(recorded) != 0
     for slot in family_slots(selected, PLAN_MODULE_FAMILY, LOWERING_PROFILE, slots)?:
         mut entry = SelectedPlanModule(indexed="", slot="", output="", evaluation="", module="", value_digest="", namespace=0, certificate="", bound=false)
         no_functions: list[PlanModuleFunction] = []
@@ -526,6 +529,7 @@ pub def select_plan_modules(
             None =>
                 match selected_slot(selected, origin, slot, cutoff, plan_reads)?:
                     Some(fresh) =>
+                        all_kept = false
                         entry = fresh.entry
                         plan = fresh.plan
                         events = true
@@ -574,4 +578,5 @@ pub def select_plan_modules(
 
     if compact_authority and len(selection.records) > 0:
         selection.authority = Some(plan_module_authority(selected, origin, selection.records)?)
+    selection.kept_unchanged = all_kept and len(selection.kept) == len(recorded)
     return Ok(selection)
