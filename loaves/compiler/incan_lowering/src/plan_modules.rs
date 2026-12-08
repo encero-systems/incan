@@ -255,10 +255,22 @@ impl ModulePage {
         self.module == module
     }
 
-    /// The bytes of the final event of the body lowered to `function`, read from this request's page.
+    /// The bytes of the final event of the body lowered to `function`, for page verification tests.
+    #[cfg(test)]
     pub fn event_bytes(&self, function: &str) -> Option<&[u8]> {
         let member = self.resident.event(function)?;
         self.view()?.0.as_bytes().get(member.event.clone())
+    }
+
+    /// Lend the event as a bounded range of the same authenticated page that supplied its directory.
+    pub(crate) fn event_view(&self, function: &str) -> Option<MappedView> {
+        let member = self.resident.event(function)?;
+        let mut view = self.view()?.clone();
+        view.0 = view.0.slice(
+            i64::try_from(member.event.start).ok()?,
+            i64::try_from(member.event.len()).ok()?,
+        )?;
+        Some(view)
     }
 
     /// This request's page bytes, when they match the page's content digest.
@@ -492,14 +504,18 @@ impl PlanAdmissions {
 
 /// A module's exact admission note and the native inputs established for its functions, in the same order.
 pub(crate) struct SettledModule {
-    pub note: AdmittedModule,
-    pub products: Vec<AdmittedProduct>,
+    pub members: Arc<SettledMembers>,
     compact: Option<WholeModuleAdmission>,
 }
 
+/// Module evidence independent of the activation's current whole-module note.
+pub(crate) struct SettledMembers {
+    pub note: AdmittedModule,
+    pub products: Vec<AdmittedProduct>,
+}
+
 /// The exact product identity and helper inventory established while admitting one native function.
-#[cfg_attr(test, derive(Clone))]
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AdmittedProduct {
     pub key: String,
     pub digest: String,
@@ -530,18 +546,39 @@ pub(crate) fn report_admitted(
     inspected: bool,
     products: Option<&str>,
     positioned: Option<[u8; 32]>,
-) -> Result<(), String> {
+) -> Result<Option<Arc<SettledMembers>>, String> {
     let (Some(report), Some(directory)) = (report, products) else {
-        return Ok(());
+        return Ok(None);
     };
     validate_admitted_products(module, &functions, &evidence)?;
-    let basename = hex::encode(module.as_bytes());
-    let complete = functions.len() == ordinary;
-    let selected = note_suffix(complete);
+    let members = Arc::new(SettledMembers {
+        note: AdmittedModule {
+            module: module.to_owned(),
+            complete: functions.len() == ordinary,
+            functions,
+            inspected,
+        },
+        products: evidence,
+    });
+    settle_members(admissions, report, directory, &members, positioned)?;
+    Ok(Some(members))
+}
+
+/// Bind retained module-member evidence to this request's independently accepted page and publication scope.
+pub(crate) fn settle_members(
+    admissions: &mut PlanAdmissions,
+    report: &str,
+    directory: &str,
+    members: &Arc<SettledMembers>,
+    positioned: Option<[u8; 32]>,
+) -> Result<(), String> {
+    let note = &members.note;
+    let basename = hex::encode(note.module.as_bytes());
+    let selected = note_suffix(note.complete);
     let private = Path::new(directory).join("admissions");
     let root = Path::new(report);
     for suffix in [ADMITTED_MODULE_NOTE, PARTIAL_MODULE_NOTE] {
-        if suffix != selected || functions.is_empty() {
+        if suffix != selected || note.functions.is_empty() {
             let path = private.join(format!("{basename}{suffix}"));
             for stale in [placement_path(&path), path, root.join(format!("{basename}{suffix}"))] {
                 if stale.is_file() {
@@ -550,26 +587,19 @@ pub(crate) fn report_admitted(
             }
         }
     }
-    if functions.is_empty() {
-        admissions.modules.remove(module);
+    if note.functions.is_empty() {
+        admissions.modules.remove(&note.module);
         return Ok(());
     }
     let name = format!("{basename}{selected}");
-    let note = AdmittedModule {
-        module: module.to_owned(),
-        complete,
-        functions,
-        inspected,
-    };
-    let compact = whole_module_candidate(admissions.selection(), &note, positioned);
+    let compact = whole_module_candidate(admissions.selection(), note, positioned);
     if compact.is_none() {
-        write_admitted_note(&private.join(&name), &root.join(&name), &note)?;
+        write_admitted_note(&private.join(&name), &root.join(&name), note)?;
     }
     admissions.modules.insert(
-        module.to_owned(),
+        note.module.clone(),
         SettledModule {
-            note,
-            products: evidence,
+            members: Arc::clone(members),
             compact,
         },
     );
@@ -618,12 +648,13 @@ pub(crate) fn publish_settled_module_note(
     let private = Path::new(directory).join("admissions").join(&basename);
     let diagnostic = report.join(&basename);
     if settled
+        .members
         .note
         .functions
         .iter()
         .any(|function| reported.contains(&function.function))
     {
-        write_admitted_note(&private, &diagnostic, &settled.note)?;
+        write_admitted_note(&private, &diagnostic, &settled.members.note)?;
         return Ok(None);
     }
     let encoded = encode_whole_module_admission(compact)?;

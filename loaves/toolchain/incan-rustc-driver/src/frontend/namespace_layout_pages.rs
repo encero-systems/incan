@@ -136,6 +136,11 @@ impl SelectedPlanning {
 }
 
 impl PlanFrameSource for SelectedPlanning {
+    /// The graph lease selects the entire positioned companion by its exact value digest.
+    fn positioned_revision(&self) -> Option<&str> {
+        Some(&self.reference.value_digest)
+    }
+
     /// Share the same authenticated companion with a Plan key that needs checked meaning and positions.
     fn read_plan_frames(&self) -> Result<Arc<[PlanFrameWitness]>, String> {
         let _span = tracing::trace_span!(

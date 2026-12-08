@@ -198,7 +198,7 @@ pub fn restore_requests(
             let (owner, frame) = member.rsplit_once('|')?;
             member_position(context, program?, owner, frame)?
         } else {
-            template_position(context, &declaration)?
+            template_position(context, program, &declaration)?
         };
         let mut arguments = Vec::with_capacity(authored.len());
         for ty in &authored {
@@ -371,8 +371,21 @@ fn runtime_generic(origin: &SymbolOrigin) -> bool {
 }
 
 /// Restore one uniquely matching overload. Older unsigned requests require a unique declaration.
-fn template_position(context: &BodyIrModule, declaration: &str) -> Option<usize> {
+fn template_position(context: &BodyIrModule, program: Option<&ProgramContext>, declaration: &str) -> Option<usize> {
     let name = declaration.split('|').next().unwrap_or_default();
+    if let Some(program) = program.filter(|program| program.body_indices.count == context.bodies.len()) {
+        let mut positions = program
+            .body_indices
+            .templates(name)
+            .iter()
+            .copied()
+            .filter(|&position| {
+                name == declaration
+                    || signed_template(&context.bodies[position]).is_some_and(|id| id.render_compact() == declaration)
+            });
+        let selected = positions.next()?;
+        return positions.next().is_none().then_some(selected);
+    }
     let mut selected = None;
     for (position, body) in context.bodies.iter().enumerate() {
         let Some(canonical) = &body.canonical else {
