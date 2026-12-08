@@ -9,7 +9,8 @@ from std.encoding.hex import hexlify
 from std.hash import file_digest, sha256
 from std.io import BytesIO
 from pub::incan_platform.store.index import (
-    REFERENCE_LENGTH_PART, REFERENCE_OFFSET_PART, Entry, Location, entries_for_keys, pack_path, page_file, read_page,
+    REFERENCE_LENGTH_PART, REFERENCE_OFFSET_PART, Entry, Location, entries_for_keys, entries_with_prefixes,
+    pack_path, page_file, read_page,
 )
 from pub::incan_platform.store.index import write_index, entries as index_entries, pages_written, copied_index_bytes
 from store_path_conversion import collect_layouts, store_path
@@ -247,6 +248,9 @@ pub def test_damage_is_an_error_never_absence_or_an_older_value() -> Result[None
     older = store_result(write_one(root, "a", "old"))?
     assert older.generation > 0
     newer = store_result(write_one(root, "a", "newer"))?
+    before_identical = read_counts()
+    identical = store_result(write_one(root, "a", "newer"))?
+    assert identical.digest == newer.digest and read_counts().records == before_identical.records
     damage_last_byte(root.joinpath("segments").joinpath(f"{added_segment(older, newer)?}.seg"))?
     damaged = store_result(snapshot(root))?
     assert text(lookup(damaged, "a")) == "<integrity>"
@@ -387,6 +391,11 @@ pub def test_a_commit_reads_each_index_page_it_changes_once_however_many_keys_it
     store_result(commit(transaction))?
     latest = store_result(snapshot(root))?
     assert store_result(keys(latest))? == sorted(expected)
+    prefixes = ["k-15", "k-10", "k-1500-11", "k-15", "k-missing"]
+    indexed = entries_with_prefixes(latest.root, latest.index, prefixes).map_err((error) => error.detail)?
+    names = [entry.key for entry in indexed]
+    selected = sorted([key for key in expected if key.startswith("k-10") or key.startswith("k-15")])
+    assert names == selected
     assert text(lookup(latest, "k-1007")) == "replaced"
     assert text(lookup(latest, "k-1500-73")) == "concentrated"
     assert text(lookup(latest, "k-1994-spread")) == "spread"

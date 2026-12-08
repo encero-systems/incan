@@ -916,10 +916,13 @@ model Capture:
                         hashing = begin_work()
                         digest = hexlify(sha256.digest(content))
                         record_work(Operation.FileHash, path, hashing, len(content))
+                        settled = proved and (before == after or self.clock.proves(Path(path), after))
                         if path.endswith(".incn"):
                             if let Ok(source) = content.decode("utf-8", "strict"):
-                                self.readings[path] = source_reading(source, digest, retain_comments=true)
-                        settled = proved and (before == after or self.clock.proves(Path(path), after))
+                                mut selected = source_reading(source, digest, retain_comments=true)
+                                if settled:
+                                    selected.stamp = after.stamp()
+                                self.readings[path] = selected
                         self.found[path] = CapturedInput(
                             path=path,
                             role=role,
