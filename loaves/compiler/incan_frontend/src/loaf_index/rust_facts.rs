@@ -4,7 +4,7 @@ use super::{LoafIndex, LoafIndexError, LoafNamespace};
 use crate::rust_abi_cache::{
     NativeDeclaration, NativeLookup, RustAbiCache, RustPublicRoot, RustTypeIdentity, select_rust_type, type_paths,
 };
-use incan_lang::interop::RustItemMetadata;
+use incan_lang::interop::{RustItemKind, RustItemMetadata, rust_thread_safety_key};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
@@ -92,6 +92,17 @@ impl LoafIndex {
     /// Rust metadata for one path, in the ordinary shipped, linked and extracted resolution order.
     pub fn rust_abi_item(&self, path: &str) -> Option<Arc<RustItemMetadata>> {
         self.rust_abi_fact(path, |fact| Arc::clone(&fact.item))
+    }
+
+    /// Check whether an admitted set indexes this storage selector without decoding its payload until checking reads
+    /// it.
+    pub fn has_rust_thread_safety(&self, owner: &str) -> bool {
+        self.resolve_rust_fact(
+            &rust_thread_safety_key(owner),
+            |item| matches!(item.kind, RustItemKind::ThreadSafety(_)),
+            |cache, path| Ok(cache.contains(path).then_some(true)),
+        )
+        .unwrap_or(false)
     }
 
     /// Return the defining origin of the same selected lookup, including on an already resolved path.

@@ -1,0 +1,24 @@
+# behavior: An admitted Rust guard carries Send and Sync through a rusttype and a callback capture (#4235).
+# expect-stdout:
+#   1
+
+from rust::incan_std_primitives::locking import LockGuard
+from rust::std::marker import Send, Sync
+from rust::std::thread import spawn
+
+
+type ThreadSafeGuard = rusttype LockGuard with Send, Sync
+
+
+def reference_count(guard: ThreadSafeGuard) -> int:
+    """Observe the guard carried into the worker."""
+    return guard.reference_count()
+
+
+def main() -> None:
+    """Move a guard proved thread-safe by its retained Rust facts."""
+    guard = LockGuard.memory()
+    worker = spawn(() => reference_count(guard))
+    match worker.join():
+        Ok(_) => println(1)
+        Err(_) => assert false

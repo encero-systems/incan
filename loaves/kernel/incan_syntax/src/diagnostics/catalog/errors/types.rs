@@ -57,9 +57,10 @@ pub use fields_and_aliases::{
     private_method, private_property, property_called_as_method, renamed_from_not_supported_on_class,
     rust_associated_item_metadata_unavailable, rust_borrow_without_lifetime_contract, rust_callee_not_selected,
     rust_constructor_metadata_unavailable, rust_item_shape_not_supported, rust_owner_type_args_not_inferred,
-    rust_receiver_const_generics_not_supported, rust_trait_method_not_declared, rust_trait_receiver_mode_unavailable,
-    rust_unsafe_call_not_supported, rusttype_foreign_trait_impl_orphan, rusttype_forwarding_generic_trait_blocked,
-    rusttype_forwarding_requires_metadata, rusttype_forwarding_trait_not_implemented, rusttype_requires_rust_backing,
+    rust_receiver_const_generics_not_supported, rust_thread_safety_evidence_missing, rust_trait_method_not_declared,
+    rust_trait_receiver_mode_unavailable, rust_unsafe_call_not_supported, rusttype_foreign_trait_impl_orphan,
+    rusttype_forwarding_generic_trait_blocked, rusttype_forwarding_requires_metadata,
+    rusttype_forwarding_trait_not_implemented, rusttype_requires_rust_backing,
 };
 pub use mismatches_and_functions::module_used_as_value;
 pub use mismatches_and_functions::{

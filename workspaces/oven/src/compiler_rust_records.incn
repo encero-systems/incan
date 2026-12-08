@@ -56,6 +56,7 @@ pub def rust_record_digest(cache: str) -> str:
 
 pub def bind_program_rust_records(
     store: Path, unit: UnitDescription, toolchain: Toolchain, graph: Option[SourceGraph],
+    produce: bool = true,
 ) -> Result[UnitDescription, str]:
     """Bind the extraction to the same module and Rust import surface observed by native keying."""
     reach = match graph:
@@ -65,7 +66,7 @@ pub def bind_program_rust_records(
     mutable_roots = [root for root in roots + unit.rust_crates if root not in ["std", "core", "alloc"]]
     if len(mutable_roots) > 0 or unit.rust_public_records:
         demand = sorted([surface for surface in reach.surfaces.values()])
-        if let Some(records) = prepare_rust_records(store, unit, toolchain, demand)?:
+        if let Some(records) = prepare_rust_records(store, unit, toolchain, demand, produce=produce)?:
             mut selected = unit.clone()
             selected.graph_rust_cache = records.cache
             selected.graph_rust_slots = records.slots
@@ -73,7 +74,9 @@ pub def bind_program_rust_records(
     return Ok(unit)
 
 
-pub def bind_request_rust_records(unit: UnitDescription, toolchain: Toolchain) -> Result[UnitDescription, str]:
+pub def bind_request_rust_records(
+    unit: UnitDescription, toolchain: Toolchain, produce: bool = true,
+) -> Result[UnitDescription, str]:
     """Select Rust facts from the request's imports, including imports of installed native libraries."""
     if unit.graph_rust_cache != "" or unit.trust_stop != "" or not supports_rust_records(toolchain):
         return Ok(unit)
@@ -83,13 +86,17 @@ pub def bind_request_rust_records(unit: UnitDescription, toolchain: Toolchain) -
             if reach.imports is None:
                 # The checker reports the failed collection with its original diagnostics.
                 return Ok(unit)
-            return bind_program_rust_records(bakery()?, select_graph_rust_facts(unit, graph)?, toolchain, graph)
+            return bind_program_rust_records(
+                bakery()?, select_graph_rust_facts(unit, graph)?, toolchain, graph, produce=produce,
+            )
     paths = rust_record_demand(unit, toolchain)?
     requested = [path for path in paths if path.split("::")[0] not in ["std", "core", "alloc"]]
     if len(requested) == 0 and not unit.rust_public_records:
         return Ok(unit)
     mut ready = select_graph_rust_facts(unit, None)?
-    if let Some(records) = prepare_rust_records(bakery()?, ready, toolchain, requested, exact=true)?:
+    if let Some(records) = prepare_rust_records(
+        bakery()?, ready, toolchain, requested, exact=true, produce=produce,
+    )?:
         ready.graph_rust_cache = records.cache
         ready.graph_rust_slots = records.slots
     return Ok(ready)
@@ -97,8 +104,9 @@ pub def bind_request_rust_records(unit: UnitDescription, toolchain: Toolchain) -
 
 pub def prepare_rust_records(
     store: Path, unit: UnitDescription, toolchain: Toolchain, demand: list[str], exact: bool = false,
+    produce: bool = true,
 ) -> Result[Option[SelectedRustRecords], str]:
-    """Select one bounded extraction by the native bindings and the authored Rust import surface."""
+    """Select one bounded extraction by its native bindings and import surface. Checks read admitted sets."""
     if not supports_rust_records(toolchain) or (len(demand) == 0 and not unit.rust_public_records):
         return Ok(None)
     target = cross_target()
@@ -116,14 +124,29 @@ pub def prepare_rust_records(
         + scope + demand + native_options,
     )?
     mark = f"selected-rust-records\t{unit.kind}\t{unit.source}"
+    selected = match produce:
+        true => Some(obtain_rust_records(store, identity, mark, unit, toolchain, native_options)?)
+        false => find(store, identity)?
+    fact = match selected:
+        Some(ready) => ready
+        None => return Ok(None)
+    if not produce:
+        register_root(store, unit.project_root, mark, [identity])?
+    cache = required_member(store, fact, FACTS)?
+    slots = required_member(store, fact, SLOTS)?
+    return Ok(Some(SelectedRustRecords(cache=cache, slots=slots)))
+
+
+def obtain_rust_records(
+    store: Path, identity: str, mark: str, unit: UnitDescription, toolchain: Toolchain, native_options: list[str],
+) -> Result[Fact, str]:
+    """Keep the extractor's claim until the selected set is registered for this unit."""
     held = claim(store, identity)?
     fact = match find(store, identity)?:
         Some(ready) => ready
         None => extract_records(store, identity, unit, toolchain, native_options)?
     register_root(store, unit.project_root, mark, [identity])?
-    cache = required_member(store, fact, FACTS)?
-    slots = required_member(store, fact, SLOTS)?
-    return Ok(Some(SelectedRustRecords(cache=cache, slots=slots)))
+    return Ok(fact)
 
 
 pub def bind_provider_rust_records(

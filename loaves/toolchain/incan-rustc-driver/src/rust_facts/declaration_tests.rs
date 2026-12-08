@@ -6,11 +6,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+use incan_driver::check::{CheckOutput, check_unit};
+use incan_driver::session::RustFactsSetup;
+use incan_driver::unit::UnitDescription;
+use incan_frontend::checker_records::GraphBodyRecords;
 use incan_frontend::library_manifest::{LibraryManifest, LibraryRustAbi};
 use incan_frontend::loaf_index::LoafIndex;
 use incan_frontend::rust_abi_cache::rust_signature_row;
 use incan_frontend::rust_abi_cache::{LibraryDeclarationKind, NativeFacts, RustAbiCache, encode_native_facts};
 use incan_frontend::typechecker::TypeChecker;
+use incan_lang::interop::{RustItemKind, rust_thread_safety_key};
 use internal_models_native::library_declaration_rows::library_declaration_semantic_digest;
 use sha2::{Digest, Sha256};
 
@@ -81,6 +86,105 @@ fn rustc_paths() -> TestResult<(PathBuf, PathBuf)> {
         return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
     }
     Ok((rustc, PathBuf::from(String::from_utf8(output.stdout)?.trim())))
+}
+
+/// Complete an admitted public Rust signature's missing storage from the selected archive, then check the same source.
+#[test]
+fn sparse_public_rust_facts_demand_only_missing_storage() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (rustc, sysroot) = rustc_paths()?;
+    let path = "storage_provider::Carrier";
+    let artifact = compile(
+        &rustc,
+        root.path(),
+        "storage_provider",
+        "mod private { pub struct Carrier(i64); } pub use private::Carrier;",
+        &[],
+    )?;
+    let reader = super::RustcFacts {
+        sysroot,
+        target: None,
+        externs: vec![("storage_provider".into(), artifact)],
+        search: Vec::new(),
+    };
+    let authored = BTreeSet::from([path.to_owned(), "std::marker::Send".into(), "std::marker::Sync".into()]);
+    let mut index = LoafIndex::new([])?;
+    let mut complete = reader.extract_paths(&authored, &authored, routes_without_names(&index))?;
+    let owner = complete.items.get(path).ok_or("missing public item")?;
+    let key = rust_thread_safety_key(owner.definition_path.as_deref().unwrap_or(path));
+    assert!(matches!(
+        complete.items.remove(&key).map(|item| item.kind),
+        Some(RustItemKind::ThreadSafety(_))
+    ));
+    complete.declarations.remove(&key);
+    let sparse = root.path().join("sparse.rustabi");
+    fs::write(&sparse, encode_native_facts(&complete)?)?;
+    index.admit_rust_abi_cache(&sparse)?;
+
+    let missing =
+        crate::rust_record_export::uncovered_storage_paths(&index, &authored, &BTreeSet::new(), &reader.externs);
+    assert_eq!(missing, BTreeSet::from([rust_thread_safety_key(path)]));
+    let extracted = reader.extract_paths(&missing, &authored, routes_without_names(&index))?;
+    assert!(matches!(
+        extracted.items.get(&key).map(|item| &item.kind),
+        Some(RustItemKind::ThreadSafety(_))
+    ));
+    assert!(
+        !extracted.items.contains_key(path),
+        "already admitted public item was extracted again"
+    );
+    let admitted = root.path().join("admitted.rustabi");
+    fs::write(&admitted, encode_native_facts(&extracted)?)?;
+    index.admit_rust_abi_cache(&admitted)?;
+    assert!(
+        crate::rust_record_export::uncovered_storage_paths(&index, &authored, &BTreeSet::new(), &reader.externs)
+            .is_empty()
+    );
+
+    let refused = check_storage(root.path(), &sparse, None)?;
+    assert_eq!(refused.exit_code, 1);
+    let json = refused.json.ok_or("no structured missing storage diagnostic")?;
+    assert!(json.contains("INCAN-T0138"), "{json}");
+    let message = refused.human_message.ok_or("no missing storage diagnostic")?;
+    assert!(
+        message.contains("evidence for `storage_provider::Carrier` is missing"),
+        "{message}"
+    );
+    assert!(!message.contains("does not implement"), "{message}");
+    assert_eq!(check_storage(root.path(), &sparse, Some(&admitted))?.exit_code, 0);
+    Ok(())
+}
+
+/// Keep fixture extraction bounded to the requested paths without expanding type name indexes.
+fn routes_without_names(index: &LoafIndex) -> super::TypeRouteDemand<'_> {
+    super::TypeRouteDemand {
+        index,
+        types: BTreeSet::new(),
+        missing: BTreeSet::new(),
+    }
+}
+
+/// Use the normal source check to distinguish a sparse public record from an admitted storage extraction.
+fn check_storage(root: &Path, sparse: &Path, selected: Option<&Path>) -> TestResult<CheckOutput> {
+    let source = root.join("main.incn");
+    fs::write(
+        &source,
+        "from rust::std::marker import Send, Sync\nfrom rust::storage_provider import Carrier\n\ntype Shared = rusttype Carrier with Send, Sync\n\ndef main() -> None:\n    println(9)\n",
+    )?;
+    let described = serde_json::json!({
+        "schema": "incan.unit/1", "source": source, "project_root": root, "source_root": root,
+        "package": "storage_consumer", "version": "0.1.0", "profile": "release",
+        "declared_features": [], "active_features": [], "loaves": [], "rust_crates": ["storage_provider"],
+        "contract_models": [], "c_headers": [], "externs": [], "search": [], "rust_abi": [sparse],
+        "graph_rust_records": selected,
+    });
+    let unit = UnitDescription::parse(described.to_string().as_bytes(), &root.join("main.unit.json"))
+        .map_err(|error| error.message)?;
+    let rust = RustFactsSetup {
+        caches: vec![sparse.to_path_buf()],
+    };
+    let (report, _) = check_unit(&unit, &rust, GraphBodyRecords::default()).map_err(|error| error.message)?;
+    Ok(report)
 }
 
 /// A checked graph and its published lookup share signature meaning and never require a producer-only re-export.
