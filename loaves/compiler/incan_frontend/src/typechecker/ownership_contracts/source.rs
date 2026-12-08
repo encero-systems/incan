@@ -681,8 +681,9 @@ impl<'a> Builder<'a> {
             .filter(|ty| !self.checker.type_holds_borrow(ty) && !self.checker.type_holds_native_loan(ty))
     }
 
-    /// Require checked callable access before projecting the source effects of an overloaded operator.
-    fn require_operator_call_access(&self, expression: &Spanned<Expr>) -> Result<(), Unavailable> {
+    /// Require checked callable access before projecting an overloaded operator. New comparison shapes extend the
+    /// place-binding diagnostics using the selected call, independently of admission to the executable proof.
+    fn require_operator_call_access(&mut self, expression: &Spanned<Expr>) -> Result<(), Unavailable> {
         if self
             .checker
             .type_info
@@ -706,10 +707,23 @@ impl<'a> Builder<'a> {
                 .selected_length_input_call(expression.span)
                 .is_none()
         {
-            return Err(Unavailable {
+            let stop = Unavailable {
                 span: expression.span,
                 reason: "operator needs selected callable access facts".into(),
-            });
+            };
+            if matches!(expression.node, Expr::Binary(..))
+                && self
+                    .checker
+                    .type_info
+                    .selected_comparison_input_call(expression.span)
+                    .is_some()
+            {
+                if self.prospective {
+                    return Ok(());
+                }
+                return self.project_after_executable_stop(stop);
+            }
+            return Err(stop);
         }
         Ok(())
     }
@@ -952,7 +966,7 @@ impl<'a> Builder<'a> {
         if self
             .checker
             .type_info
-            .selected_equality_input_call(expression.span)
+            .selected_comparison_input_call(expression.span)
             .is_some()
         {
             return self.apply_selected_call(Some(left), &[], Some(right), expression.span, incoming);
