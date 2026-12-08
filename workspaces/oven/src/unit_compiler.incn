@@ -39,7 +39,7 @@ from c_interop import archive_arguments
 from darwin_executable import normalize_release_executable
 from bakery import bakery
 from compiler_refusals import PreparedWarnings, check_for_warnings, compile_or_replay, replay_checked_warnings
-from compiler_rust_records import bind_request_rust_records, supports_rust_records
+from compiler_rust_records import bind_request_rust_records, rust_record_digest, supports_rust_records
 from compiler_worker import compile_resident, served_resident
 from engine_lowering_evidence import EvaluatedLoweringRefusal, PlanRefusalReport
 from files import discard_file, json_text, open_stream, read, read_bytes
@@ -164,7 +164,7 @@ pub def compile_prepared_unit_completion(
             key = unit_key(unit, toolchain)?
     compiled = crate_name(unit)
     trace_boundary("unit_write_begin")
-    path = write_unit(
+    path, selected_rust = write_selected_unit(
         unit, compiled, None, described_by(key), Some(toolchain), typed=toolchain.typed_unit_descriptions(),
     )?
     trace_boundary("unit_written")
@@ -220,7 +220,9 @@ pub def compile_prepared_unit_completion(
     invocation = ["--unit", path.0, compiled, output.0, toolchain.sysroot]
     # 3. Refusal replay preserves the owner's request-local console routing.
     trace_boundary("compiler_request")
-    code = compile_or_replay(unit, toolchain, invocation, native, bakery()?, key, reason, checked_warnings)?
+    code = compile_or_replay(
+        unit, toolchain, invocation, native, bakery()?, key, reason, checked_warnings, selected_rust,
+    )?
     if code != 0:
         return Ok(PreparedUnitCompletion(code=code))
     if executable:
@@ -607,6 +609,15 @@ pub def write_unit(
     rust_reader: Option[Toolchain] = None,
     typed: bool = false,
 ) -> Result[Path, str]:
+    """Publish the complete description at its physical path."""
+    path, _ = write_selected_unit(unit, compiled, owner, described, rust_reader, typed)?
+    return Ok(path)
+
+
+def write_selected_unit(
+    unit: UnitDescription, compiled: str, owner: Option[Path], described: str,
+    rust_reader: Option[Toolchain], typed: bool,
+) -> Result[tuple[Path, str], str]:
     """
     Publish a description, retaining its generation only while the exact description witness remains valid.
 
@@ -632,20 +643,21 @@ pub def write_unit(
     if let Some(toolchain) = rust_reader:
         if supports_rust_records(toolchain):
             ready = bind_request_rust_records(ready, toolchain)?
-            if described != "" and ready.graph_rust_cache != "":
-                generation = fingerprint([described, ready.graph_rust_cache])?
         else:
             facts = directory.joinpath(f"{name}.rust-facts")
             facts.mkdir(true, true).map_err((error) => f"{facts.0}: {error.message()}")?
             refresh_rust_facts(bakery()?, facts, ready.project_root)?
+    if described != "" and ready.graph_rust_cache != "":
+        generation = fingerprint([described, ready.graph_rust_cache])?
+    selected_rust = rust_record_digest(ready.graph_rust_cache)
     # 3. This witness grants descriptor reuse, never source acceptance or artifact reuse.
     if generation != "" and description_current(path, witness, generation):
-        return Ok(path)
+        return Ok((path, selected_rust))
     # 4. Missing, changed and unwitnessed descriptions are published again.
     publish_unit_document(path, ready, typed)?
     if generation != "":
         publish(witness, description_witness(generation, artifact_identity(path)?))?
-    return Ok(path)
+    return Ok((path, selected_rust))
 
 
 pub def described_by(key: Key) -> str:
