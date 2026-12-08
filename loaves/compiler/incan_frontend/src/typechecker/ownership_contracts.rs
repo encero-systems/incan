@@ -20,6 +20,7 @@ pub(super) mod defaults;
 mod dictionary;
 pub(super) mod flow;
 mod iteration;
+pub(super) mod lending;
 mod local_sources;
 pub(in crate::typechecker) mod loop_items;
 pub(in crate::typechecker) mod mutation;

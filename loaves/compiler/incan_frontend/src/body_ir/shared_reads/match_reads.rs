@@ -57,14 +57,13 @@ pub(super) fn match_bindings_are_read_only(arms: &[bir::MatchArm], context: &Rea
 
 /// Whether one arm's guard, body and result only read `context.local`.
 fn arm_only_reads(arm: &bir::MatchArm, context: &ReadContext<'_>) -> bool {
-    let local = context.local;
     readonly(&arm.guard_stmts, context)
         && readonly(&arm.body_stmts, context)
         && arm
             .guard
             .as_ref()
-            .is_none_or(|guard| !uses(guard, local) || borrowed(guard, local) || scalar_projection(guard, local))
-        && (!uses(&arm.result, local) || scalar_projection(&arm.result, local))
+            .is_none_or(|guard| !uses(guard, context) || borrowed(guard, context) || scalar_projection(guard, context))
+        && (!uses(&arm.result, context) || scalar_projection(&arm.result, context))
 }
 
 /// Collect the locals whose pattern facts borrow payloads from the scrutinee. Copy bindings own independent scalar
@@ -272,7 +271,7 @@ pub(super) fn formats_reference(statements: &[bir::Statement], local: bir::Local
         } = &statement.kind
         {
             found |= parts.iter().any(|part| {
-                matches!(part, bir::FormatPart::Expr { operand, style } if uses(operand, local)
+                matches!(part, bir::FormatPart::Expr { operand, style } if matches!(operand.as_ref(), bir::Operand::Place(read) if read.place.root == bir::PlaceRoot::Local(local))
                     && !(text && *style == bir::FormatStyle::Display
                         && matches!(operand.as_ref(), bir::Operand::Place(read) if read.place.projection.is_empty())))
             });

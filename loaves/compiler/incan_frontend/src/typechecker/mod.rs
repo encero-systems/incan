@@ -91,6 +91,7 @@ mod nominal_type_param_bounds;
 mod open_native_owners;
 mod ownership_contracts;
 pub use ownership_contracts::CallableInputCheck;
+pub(crate) use ownership_contracts::lending::LendingPlaces;
 pub(crate) use ownership_contracts::{CallInputOverlaps, OverlapRepair, settled_call_access};
 mod program_check;
 mod rust_metadata;
