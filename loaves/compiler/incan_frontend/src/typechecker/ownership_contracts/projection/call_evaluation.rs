@@ -280,7 +280,7 @@ impl CheckedInputBody<'_> {
         Ok(())
     }
 
-    /// Resolve ordinary owners and explicit aliases through existing checked binding and field identities.
+    /// Resolve ordinary owners and explicit aliases through checked bindings, nominal fields, and tuple slots.
     pub(super) fn call_place(
         &self,
         expression: &Spanned<Expr>,
@@ -328,9 +328,9 @@ impl CheckedInputBody<'_> {
             }
             Expr::Field(base, _) => {
                 let (mut place, through) = self.call_place(base)?.ok_or("input field has no stored owner")?;
-                let field = super::super::source::call_results::stored_projection_identity(self.facts, expression)
+                let field = super::super::source::call_results::stored_field_projection(self.facts, expression)
                     .ok_or("input field has no canonical declaration")?;
-                place.projection.push(flow::Projection::Field(field.clone()));
+                place.projection.push(field);
                 Ok(Some((place, through)))
             }
             Expr::Index(base, index) => {
