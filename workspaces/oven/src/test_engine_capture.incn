@@ -212,7 +212,7 @@ pub def test_frozen_inputs_get_zero_stats() -> Result[None, str]:
         Path(admitted.standard_library).joinpath("core/src/absent.incn"),
     ]
     witnesses = [LookupWitness(path=path.0, resolved=true) for path in frozen]
-    result = capture(run_request(app.joinpath("src/main.incn"), witnesses), None, admitted)?
+    mut result = capture(run_request(app.joinpath("src/main.incn"), witnesses), None, admitted)?
     epoch = epoch_of(result)?
     assert result.counters.frozen.inputs == len(frozen)
     assert result.counters.frozen.stats == 0 and result.counters.frozen.reads == 0
@@ -698,7 +698,7 @@ pub def test_unsettled_metadata_are_read_again_and_the_epoch_encodes_determinist
     assert epoch_of(again)?.identity()? == epoch.identity()?
     encoded = encode_epoch(epoch)?
     assert encoded[:4] == b"CRMB"
-    decoded = read_epoch(encoded)?
+    mut decoded = read_epoch(encoded)?
     assert decoded == epoch
     assert encode_epoch(decoded)? == encoded
     mut scripted = decoded.clone()

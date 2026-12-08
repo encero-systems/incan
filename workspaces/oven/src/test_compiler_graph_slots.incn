@@ -120,10 +120,9 @@ pub def test_scope_name_leaves_only_after_its_last_reader_is_retired() -> Result
     binding = scope_member(projection.census, scope_members(projection.census.text), "str")
     key = encode_record_key(binding.key)?
     encoded = binding.encoded()?
-    initial = store_result(commit(put(begin(empty), key, encoded)))?
+    mut graph = store_result(commit(put(begin(empty), key, encoded)))?
     rank = ProducerRank(namespace=0, stage=ProducerStage.CheckBody, dependency=0)
     owners = [body_key("local", "app", name, "checked", "current") for name in ["first", "second", "third"]]
-    mut graph = initial
     for owner in owners[:2]:
         scope = ReadScope(snapshot=graph.digest, profile=CHECKER_PROFILE)
         mut source = PreparedBodyRecordSource.open(scope)

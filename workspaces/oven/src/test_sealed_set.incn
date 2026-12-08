@@ -236,7 +236,7 @@ def prove_refusals(
 
 def prove_dependencies(base: Path, view: Snapshot, spec: SetSpec, original: Path, root: str) -> Result[None, str]:
     """A dependency is an exact admitted set root, never an unresolved or recursively embedded closure."""
-    mut dependent = spec
+    mut dependent = spec.clone()
     dependent.origin = "consumer"
     dependent.dependencies = [root]
     directory = base.joinpath("dependent")
@@ -257,11 +257,11 @@ def prove_dependencies(base: Path, view: Snapshot, spec: SetSpec, original: Path
 def prove_overlap(base: Path, source: Path, spec: SetSpec, original: Path, root: str) -> Result[None, str]:
     """A partially overlapping import writes only the missing envelope, its content and the new membership receipt."""
     view = write_value(source, "extra", b"new contents")?
-    mut expanded = spec
+    mut expanded = spec.clone()
     expanded.records.append(Record(key="extra", revision="one", payloads=[], references=["entry"]))
     directory = base.joinpath("expanded")
     digest = store_result(export_set(view, expanded, directory))?
-    mut reordered = expanded
+    mut reordered = expanded.clone()
     reordered.records = [expanded.records[1], expanded.records[0]]
     reordered_directory = base.joinpath("reordered")
     assert store_result(export_set(view, reordered, reordered_directory))? == digest
@@ -301,21 +301,21 @@ def prove_manifest_length(directory: Path, root: str, profile: Profile, payload:
 
 def prove_invalid_selections(base: Path, view: Snapshot, spec: SetSpec) -> Result[None, str]:
     """Duplicate identities, path-bearing payload names and missing record closure members cannot be exported."""
-    mut duplicate = spec
+    mut duplicate = spec.clone()
     duplicate.records.append(spec.records[0])
     match export_set(view, duplicate, base.joinpath("duplicate")):
         Ok(_) =>
             assert false, "a duplicate record key was exported"
         Err(error) =>
             assert error.kind == "integrity", error.message()
-    mut escaped = spec
+    mut escaped = spec.clone()
     escaped.records = [Record(key="entry", revision="one", payloads=["../outside"], references=[])]
     match export_set(view, escaped, base.joinpath("escaped")):
         Ok(_) =>
             assert false, "a path-bearing payload name was exported"
         Err(error) =>
             assert error.kind == "integrity", error.message()
-    mut incomplete = spec
+    mut incomplete = spec.clone()
     incomplete.records = [Record(key="entry", revision="one", payloads=[], references=["missing"])]
     match export_set(view, incomplete, base.joinpath("incomplete")):
         Ok(_) =>
@@ -417,12 +417,12 @@ def prove_external_membership(
     assert store_result(admit(home, directory, selected, profile))?.digest == admitted.digest
     assert inventory(home)? == before
     # The same target supplied by another receipt keeps its logical identity and immutable envelope.
-    mut alternate = dependency
+    mut alternate = dependency.clone()
     alternate.receipt = "other receipt"
     alternate_directory = base.joinpath("alternate-dependency")
     alternate_root = store_result(export_set(view, alternate, alternate_directory))?
     alternate_admitted = store_result(admit(home, alternate_directory, alternate_root, profile))?
-    mut transported = consumer
+    mut transported = consumer.clone()
     transported.dependencies = [alternate_root]
     transported.records[0].external = [
         ExternalReference(set_root=alternate_root, key=target, revision="revision-one", value=external.value),
@@ -432,7 +432,7 @@ def prove_external_membership(
     overlap = store_result(admit(home, transport_directory, transport_root, profile))?
     assert segment_count(overlap, added_segment(alternate_admitted, overlap)?)? == 1
     # An unrelated set cannot vouch for an available record, even with the same key spelling and value.
-    mut unrelated = dependency
+    mut unrelated = dependency.clone()
     unrelated.origin = "unrelated-owner"
     unrelated_directory = base.joinpath("unrelated-dependency")
     unrelated_root = store_result(export_set(view, unrelated, unrelated_directory))?
