@@ -30,7 +30,9 @@ from incan_units import ProgramLaunch
 from json_fields import required_text
 from observation import file_metadata, trace
 from pub::incan_platform.store import HOME_VIEW, Snapshot, SnapshotAdmission, begin, commit, fork, get, put, view_snapshot
-from store_path_conversion import ClientStoreAdmission, claim, snapshot, store_path
+from store_path_conversion import ClientStoreAdmission, claim, payload_path, snapshot, store_path
+from view_directory import clone as clone_view
+from view_lock import write_view_lock
 from toolchain import load_toolchain, toolchain_directory
 from installation_page import admitted_identity_at
 from unit_freshness import compiler_fingerprint, fingerprint
@@ -294,14 +296,14 @@ def execute_in(
     binary = Path(unit.binary)
     # 3. Transfer protection before closing the build channel. The engine has no child to cancel on disconnect.
     if command == "run":
-        mut launch = ProgramLaunch.prepare(binary, unit.identity)?
+        mut launch = ProgramLaunch.prepare(store, binary, unit.identity, unit.payload)?
         _ = channel.transport.close()
         return run_selected(launch, source, arguments, argv0)
     # A build's output copy remains inside the reader scope.
     delivering = begin_work()
     mut code: Result[i32, str] = Ok(0)
     if output != "":
-        match deliver_program(output, binary):
+        match deliver_program(output, binary.name(), payload_path(store, unit.payload)):
             Ok(_) => pass
             Err(reason) => code = Err(reason)
     record_work(Operation.EngineChild, source.0, delivering)
@@ -310,18 +312,18 @@ def execute_in(
     return code
 
 
-pub def deliver_program(output: str, binary: Path) -> Result[None, str]:
+pub def deliver_program(output: str, name: str, payload: Path) -> Result[None, str]:
     """
     Place a fresh copy of a built program in OUTPUT_DIR, as 0.5.1's build did: a new file rather than one rewritten in
     place, so a program that ran from it is never replaced under itself.
     """
     directory = Path(output)
     directory.mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
-    destination = directory.joinpath(binary.name())
+    destination = directory.joinpath(name)
+    held = write_view_lock(destination)?
     if destination.exists():
         destination.unlink().map_err((error) => f"cannot {error.message()}")?
-    _ = binary.copy(destination, true, true).map_err((error) => f"cannot {error.message()}")?
-    return Ok(None)
+    return clone_view(payload, destination, true)
 
 
 pub def fork_project_view(store: Path, home_view: str, view: str) -> Result[None, str]:
@@ -376,7 +378,7 @@ def prepare_local(
             record_work(Operation.EngineLease, view, pinning)
             restoring = begin_work()
             # A unit whose shared carrier is gone is linked again by the engine.
-            if not restore_program(store, unit)?:
+            if not restore_program(store, unit, for_execution=command == "run")?:
                 return Ok(LocalExecution.Miss)
             record_work(Operation.EngineUnit, unit.identity, restoring)
             record_work(Operation.EngineSelect, view, selecting)
@@ -384,7 +386,7 @@ def prepare_local(
                 f"engine local: encodings={captured.encodings} publications={captured.commits} reads={captured.counters.in_reach.reads} hashes={captured.counters.in_reach.hashes}",
             )
             if command == "run":
-                launch = ProgramLaunch.prepare(Path(unit.binary), unit.identity)?
+                launch = ProgramLaunch.prepare(store, Path(unit.binary), unit.identity, unit.payload)?
                 return Ok(LocalExecution.Run(launch))
             return Ok(LocalExecution.Built)
 

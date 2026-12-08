@@ -34,8 +34,7 @@ from engine_program_records import (
 from home import StandardPackage, configured_stdlib, dependency_artifact_dir
 from resident_endpoints import prepare_directory
 from incan_units import (
-    Made, check_prepared, executable_view, obtain_executable, prepare_project_library,
-    program_binary, view_executable,
+    Made, check_prepared, executable_view, obtain_executable, place_executable, prepare_project_library, program_binary,
 )
 from project_library import planned_program
 from provider_body_work import ProviderBodyTotal, ProviderBodyWork
@@ -222,6 +221,7 @@ pub def obtain(
     source_readings: Option[Rc[Dict[str, SourceReading]]] = None,
     prepared: Option[PreparedProgram] = None,
     report_lowering: bool = false,
+    for_execution: bool = false,
 ) -> Result[ProgramOutcome, str]:
     """
     Ask for a unit record, using the existing RFC 124 producer on a miss.
@@ -246,7 +246,7 @@ pub def obtain(
             Some(unit) =>
                 standalone = manifest_free_capture(captured)
                 current = not standalone and selected_program_handle(selected)? == Some(handle)
-                if (standalone or current) and restore_program(store, unit, console, prepared is None)?:
+                if (standalone or current) and restore_program(store, unit, console, prepared is None, for_execution)?:
                     mut restored: Option[RestoredProgramSelection] = None
                     if current:
                         restored = Some(RestoredProgramSelection(snapshot=selected, handle=handle, unit=unit))
@@ -272,7 +272,10 @@ pub def obtain(
     if not listing_refusals:
         if let Some(unit) = indexed_program(epoch, selector, admission)?:
             # A miss in the held request view cannot be replaced by another variant of that same Unit.
-            if len(epoch.declarations) == 0 and view_retry is None and restore_program(store, unit, console)?:
+            if (
+                len(epoch.declarations) == 0 and view_retry is None
+                and restore_program(store, unit, console, for_execution=for_execution)?
+            ):
                 register_indexed_program(store, epoch, unit)?
                 return Ok(ProgramOutcome(code=0, unit=Some(unit), console=console, epoch_reads=epoch_reads))
             indexed_retry = Some(unit)
@@ -287,7 +290,7 @@ pub def obtain(
     if preparation.whole != "":
         mut outcome = whole_unit_program(
             store, selector, ready, toolchain, console, preparation.whole, epoch_reads, view_retry, indexed_retry,
-            report_lowering,
+            report_lowering, for_execution,
         )?
         return Ok(finish_prepared_program(outcome, preparation.provider_bodies, preparation.diagnostics))
     compiled_key = match preparation.key:
@@ -296,7 +299,7 @@ pub def obtain(
     request = RecordProgramRequest(
         store=store, view=request_view, epoch=epoch, unit=ready, toolchain=toolchain, compiled_key=compiled_key,
         selector=selector, console=console, epoch_reads=epoch_reads, record_writer=record_writer,
-        listing_refusals=listing_refusals, report_lowering=report_lowering,
+        listing_refusals=listing_refusals, report_lowering=report_lowering, for_execution=for_execution,
     )
     mut outcome = retried_record_program(request, admission, previous_view, view_retry, indexed_retry, receipts)?
     return Ok(finish_prepared_program(outcome, preparation.provider_bodies, preparation.diagnostics))
@@ -416,6 +419,7 @@ def obtain_record_program(
         recheck_provider_callers=recheck_provider_callers,
         recompile=projected.changes_plan_inputs()?,
         plan_reads=selected.plan_reads,
+        for_execution=request.for_execution,
     )?
     plan_counts, completed_plan_events = read_completed_plan_report(produced, plan_report, request.report_lowering)?
     if produced.code != 0:
@@ -711,6 +715,7 @@ def whole_unit_program(
     view_retry: Option[NativeUnit],
     indexed_retry: Option[NativeUnit],
     report_lowering: bool,
+    for_execution: bool,
 ) -> Result[ProgramOutcome, str]:
     """
     Compile a unit the records producer cannot give per-declaration records whole, through the unit compiler the first
@@ -748,6 +753,7 @@ def whole_unit_program(
         ready, toolchain, binary, compiled_key, true, Some(store), true,
         report_directory=report_directory,
         retry=program_retry(view_retry, indexed_retry, key.digest),
+        for_execution=for_execution,
     )?
     if produced.code != 0:
         return Ok(
@@ -790,7 +796,7 @@ def whole_unit_program(
     return Ok(outcome)
 
 
-pub def view_sealed(store: Path, sealed: Option[SealedProgram]) -> Result[None, str]:
+pub def view_sealed(store: Path, sealed: Option[SealedProgram], for_execution: bool = false) -> Result[None, str]:
     """
     Make the executable view of a unit its request baked. The caller has committed the request: that commit's full
     flush is the seal of the unit's payloads, which were only ordered on storage before it, so no view of them may
@@ -798,7 +804,9 @@ pub def view_sealed(store: Path, sealed: Option[SealedProgram]) -> Result[None, 
     """
     match sealed:
         None => return Ok(None)
-        Some(program) => return view_executable(store, program.fact, Path(program.binary), "program", program.shared)
+        Some(program) =>
+            _ = place_executable(store, program.fact, Path(program.binary), "program", program.shared, for_execution)?
+            return Ok(None)
 
 
 def program_home(selected: Option[SelectedHome]) -> Result[ProgramHome, str]:

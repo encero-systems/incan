@@ -580,7 +580,7 @@ def unit_outputs(
     mut programs: list[str] = []
     if facet.project == root.0 and facet.domain == DependencyDomain.Target:
         for binary in declared.binaries:
-            programs.append(compile_binary(binary, facet, declared, output, request, local_built, search)?)
+            programs.append(compile_binary(binary, facet, declared, output, request, local_built, search)?.view)
     return Ok((library, programs))
 
 
