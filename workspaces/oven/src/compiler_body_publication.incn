@@ -73,7 +73,7 @@ from compiler_body_projection import (
     source_projection,
 )
 from compiler_body_keys import body_key, eligibility_key, namespace_header_key, namespace_key, project_declaration_slot
-from compiler_rust_records import RUST_SLOT, SelectedRustRecords, checked_rust_slots, selected_rust_values
+from compiler_rust_records import RUST_SLOT, SelectedRustRecords, checked_rust_slots
 from compiler_plan_values import LOWERING_PROFILE
 from compiler_body_values import CoveredBodyOwners, SelectedBodyRecord
 from compiler_selected_body_roots import BodyRootSelection
@@ -215,10 +215,12 @@ pub def prepare_compiled_bodies(
     owner_evaluations = authenticated.owner_evaluations
     owner_reuses = authenticated.owner_reuses
 
-    # 2. The prepared source authenticates only values carried by this exact request transaction.
+    # 2. The prepared source authenticates pending values and the request's selected Rust evidence.
     staging = begin_work()
     staging_sources = begin_work()
-    mut staged = stage_compiled_body_sources(transaction, unit, origin, authenticated.outputs, authenticated.methods, compiler, captured_sources)?
+    mut staged = stage_compiled_body_sources(
+        transaction, unit, origin, authenticated.outputs, authenticated.methods, compiler, captured_sources, selected,
+    )?
     for slot in provider_shapes.values.keys():
         staged.source.add(slot, provider_shapes.values[slot].digest)
     for positioned in captured_positions.keys():
@@ -474,12 +476,10 @@ def bound_rust_inputs(
     """Validate absent slots against this request's selected facts and keep the exact checked keys."""
     mut keys: list[RecordKey] = []
     for key, absent in checked_rust_slots(fields, identity, origin)?:
-        present = source.holds(encode_record_key(key)?)
         if absent:
-            if present:
-                return Err(f"checked Rust slot disappeared from the checker: {key.identity}")
             source.add_absence(key)?
-        if present or absent:
+            keys.append(key)
+        elif source.holds_rust(key)?:
             keys.append(key)
     return Ok(keys)
 
@@ -696,6 +696,7 @@ def stage_compiled_body_sources(
     methods: Borrowed[MethodReads],
     compiler: str,
     mut captured_sources: Dict[str, SourceProjection],
+    selected: Option[Snapshot],
 ) -> Result[StagedCompiledBodySources, str]:
     """
     Stage source, dependency, declaration and eligibility records that authenticate compiler output rows, and the
@@ -708,11 +709,8 @@ def stage_compiled_body_sources(
     stage_source_record(prepared, source, generation)?
     source.bind_compiler(generation.key)
     if unit.graph_rust_slots != "":
-        source.rust_records = true
         selection = SelectedRustRecords(cache=unit.graph_rust_cache, slots=unit.graph_rust_slots)
-        rust_values = selected_rust_values(origin, selection)?
-        for slot in rust_values.keys():
-            source.add(slot, rust_values[slot])
+        source.bind_rust_selection(selected, origin, selection)?
     mut lookup_modules: set[str] = set()
     for groups in methods.groups.values():
         for group in groups:
