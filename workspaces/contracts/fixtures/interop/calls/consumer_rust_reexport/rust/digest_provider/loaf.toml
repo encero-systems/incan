@@ -1,0 +1,9 @@
+[project]
+name = "digest_provider"
+version = "0.1.0"
+
+[dependencies]
+blake2 = { loaf = "crates-io/blake2", version = "0.10" }
+
+[[rust.lib]]
+path = "src/lib.rs"
