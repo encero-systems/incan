@@ -1,5 +1,6 @@
 """Typed COMIC value reading through document-owned descriptions."""
 
+from std.derives.copying import Clone
 from rust::incan_std_primitives::crumb import (
     parse_decimal as native_parse_decimal,
     parse_float as native_parse_float,
@@ -84,7 +85,7 @@ pub class ValueReader:
                 return Err(TextError(kind=TextFailure.UnexpectedEnd, position=self.tokens.peek()?.position))
             key_token = self.tokens.peek()?
             key_text = self.tokens.text(key_token)?
-            mut selected = positional
+            mut selected = positional.clone()
             next = self.tokens.peek_at(1)?
             if self.tokens.text(next)? == "=":
                 saw_key = true
@@ -495,7 +496,7 @@ def insert_ordered(mut items: list[Value], candidate: Value) -> None:
     items.append(candidate)
     mut current = len(items) - 1
     while current > index:
-        previous = items[current - 1]
+        previous = items[current - 1].clone()
         items[current - 1] = items[current]
         items[current] = previous
         current -= 1
@@ -509,7 +510,7 @@ def insert_entry(mut entries: list[MapEntry], candidate: MapEntry) -> None:
     entries.append(candidate)
     mut current = len(entries) - 1
     while current > index:
-        previous = entries[current - 1]
+        previous = entries[current - 1].clone()
         entries[current - 1] = entries[current]
         entries[current] = previous
         current -= 1

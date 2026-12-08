@@ -75,7 +75,7 @@ def measure_tombstones(degree: int, shuffled: bool) -> Result[None, GraphError]:
         graph.add_edge(hub, node)?
     started = Instant.now()
     for deletion in range(degree * 9 // 10):
-        mut index = deletion
+        mut index = deletion.clone()
         if shuffled:
             index = (deletion * 104729) % degree
         graph.remove_edge(hub, targets[index])?

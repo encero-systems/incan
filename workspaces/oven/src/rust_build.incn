@@ -76,7 +76,7 @@ pub def facet_slot(facet: LocalFacet, profile: str) -> str:
     sufficient to distinguish real build units without leaking a checkout path into linker input names. Synthetic
     facets without a declaration retain the project path as a compatibility fallback. This slot is never an identity.
     """
-    mut owner = facet.project
+    mut owner = facet.project.clone()
     if facet.package != "" and facet.version != "":
         owner = f"{facet.package}\n{facet.version}"
     mut text = f"{owner}\n{facet.domain.value()}\n{",".join(sorted(facet.features))}\n{profile}"
@@ -183,7 +183,7 @@ pub def prepared_build(request: RustBuild) -> Result[RustBuild, str]:
     """
     # 1. The selected generation is shared by native facets and Incan providers.
     selected = selected_toolchain(request)?
-    mut prepared = request
+    mut prepared = request.clone()
     prepared.toolchain = Some(selected)
     # 2. Legacy installed producers permit a local bake, but cannot authorize a portable unit identity.
     if prepared.compiler == "":
@@ -264,7 +264,7 @@ pub def select_executable_link(
     """
     compiler = io_result(Path(request.rustc).resolve())?
     mut sysroot = compiler.parent().parent()
-    mut native = request.native_compiler
+    mut native = request.native_compiler.clone()
     mut observed: Dict[str, str] = {}
     if let Some(selected) = libraries:
         sysroot = Path(selected.sysroot)
@@ -487,9 +487,9 @@ def local_bindings(facet: LocalFacet, built: Dict[str, BuiltUnit]) -> Result[lis
     for edge in facet.local:
         if edge.key() not in built:
             return Err(f"{facet.project} links {edge.alias}, which has no compiled library")
-        unit = built[edge.key()]
+        unit = built[edge.key()].clone()
         alias = edge.alias.replace("-", "_")
-        mut path = unit.artifact
+        mut path = unit.artifact.clone()
         if unit.native_artifact != "" and alias == unit.native_crate:
             path = unit.native_artifact
         bindings.append(NativeCrate(name=alias, path=path))

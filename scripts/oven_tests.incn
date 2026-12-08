@@ -678,7 +678,7 @@ def run_pool(
     (`LoafBuilds`).
     """
     reservations = [item.reservation for item in planned]
-    mut waiting = order
+    mut waiting = order.clone()
     if len(waiting) == 0:
         waiting = [index for index in range(len(planned))]
     mut builds = LoafBuilds.of(planned, waiting)
@@ -716,7 +716,7 @@ def run_pool(
 
 def settle_active(active: list[Running], ignored_prefix: int, trace: Option[ReleaseTrace]) -> ActiveSettlement:
     """Poll to a stable pass before admission, draining every owned tree after a failure or custody error."""
-    mut running = active
+    mut running = active.clone()
     mut failed: list[int] = []
     while len(running) > 0:
         polled = poll_active_once(running, ignored_prefix, trace)
@@ -777,7 +777,7 @@ def poll_active_once(active: list[Running], ignored_prefix: int, trace: Option[R
                     elapsed_ms = int(item.started.elapsed().as_millis())
                     probe = custody_due(item.probed_ms, elapsed_ms)
                     custody = running_custody(item, probe)
-                    mut probed_ms = item.probed_ms
+                    mut probed_ms = item.probed_ms.clone()
                     if probe:
                         probed_ms = Some(elapsed_ms)
                     running.append(
@@ -815,7 +815,7 @@ def start_waiting(
     pool_started: Borrowed[Instant],
 ) -> Admission:
     """Admit work only after settlement; one start error drains every child already owned by this scheduler."""
-    mut running = active
+    mut running = active.clone()
     chosen = admitted(reservations, waiting, [item.reservation for item in running], jobs, memory)
     mut busy = [item.worker for item in running]
     mut started: list[int] = []

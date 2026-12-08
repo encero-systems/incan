@@ -362,7 +362,7 @@ pub def project_roots(store: Path) -> Result[list[ProjectRoots], str]:
         owner = directory.joinpath("project")
         if not directory.is_dir():
             continue
-        mut project = directory.0
+        mut project = directory.0.clone()
         mut orphaned = false
         if owner.is_file():
             project = read(owner)?
@@ -514,7 +514,7 @@ def staging_owners(store: Path) -> Result[list[StagingOwner], str]:
         parts = entry.name().split(".")
         if len(parts) != 2:
             continue
-        mut digest = parts[0]
+        mut digest = parts[0].clone()
         if digest.startswith("sha256:"):
             digest = digest[7:]
         if canonical_digest(digest):

@@ -48,7 +48,7 @@ pub class Channel:
         encoded = encode_header(header)?
         self.transport.write_part(encoded, "engine header").map_err(transport_refusal)?
         self.transport.write_part(raw, "engine body").map_err(transport_refusal)?
-        sequence = self.sent
+        sequence = self.sent.clone()
         self.sent += 1
         if not control:
             self.pending.spend(sequence).map_err(credit_refusal)?

@@ -443,7 +443,7 @@ model Discovery:
         2. Each prepared group contributes one build, and each isolated case one own command.
         3. Each build's entries follow it, gated on its success.
         """
-        mut pending = groups
+        mut pending = groups.clone()
         if not self.sharing:
             pending = dissolved(pending)
         mut isolated: list[Fixture] = []
@@ -482,8 +482,7 @@ model Discovery:
                 # A case that cannot be prepared here gets no outcome, so it runs on its own later, which reports why.
                 Err(_) => pass
                 Ok(None) => pass
-                Ok(Some(request)) =>
-                    mut own = request
+                Ok(Some(mut own)) =>
                     own.capture = "-own"
                     self.own[base + len(requests)] = fixture.case_name()
                     requests.append(own)
@@ -728,7 +727,7 @@ def materialize_group(project: Path, entries: list[Entry]) -> Result[None, str]:
         candidate = entries[index]
         module = f"case_{index}"
         mut path = f"src/{module}.incn"
-        mut import_path = module
+        mut import_path = module.clone()
         if candidate.fixture.shape == "module":
             original = fixture_files(candidate.fixture)?
             for relative in sorted([relative for relative in original.keys()]):

@@ -336,7 +336,7 @@ pub def staging(store: Path, identity: str, estimate: int = 0, claimed: str = ""
     directory = staging_root(store).joinpath(name)
     if directory.is_dir():
         directory.remove_tree().map_err((error) => f"{directory.0}: {error.message()}")?
-    mut owner = claimed
+    mut owner = claimed.clone()
     if owner == "":
         owner = identity
     mut basis = "unknown"
@@ -376,7 +376,7 @@ def prior_fact(store: Path, identity: str) -> Result[Option[Fact], str]:
         None => return Ok(None)
         Some(value) =>
             variants = checked_rows(identity, value)?
-            mut largest = variants[0].fact
+            mut largest = variants[0].fact.clone()
             for variant in variants[1:]:
                 if fact_bytes(variant.fact) > fact_bytes(largest):
                     largest = variant.fact

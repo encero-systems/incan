@@ -134,14 +134,14 @@ def changed_owner(graph: Snapshot, prior: RecordKey, captured: Borrowed[Dict[str
     mut inputs = {basis_key: pointer, receipt_key: encoded, certificate_key: certificate}
     mut name = ""
     mut prior_declaration_root = ""
-    mut prior_declaration = prior
-    mut signature_input = prior
+    mut prior_declaration = prior.clone()
+    mut signature_input = prior.clone()
     mut families: set[str] = set()
     mut scope_names: set[str] = set()
     for witness in basis.witnesses:
         match witness:
             ReadWitness.Found(previous, _) =>
-                mut key = previous.request.key
+                mut key = previous.request.key.clone()
                 family = key.family
                 if family == "scope-name":
                     if key.facet == "" or key.facet in scope_names:
@@ -220,7 +220,7 @@ pub def contextual_ranked_pages(inputs: Borrowed[RankedBuildInputs], prior: Reco
     for changed in inputs.changes:
         if changed != source and (changed.origin != prior.origin or changed.identity != module or changed.family not in ["source-positioned", "owner-placement"]):
             return Ok([])
-    mut demand = prior
+    mut demand = prior.clone()
     demand.family = "ranked-source-edit"
     demand.facet = module
     demand.context = certificate
@@ -232,7 +232,7 @@ pub def contextual_ranked_pages(inputs: Borrowed[RankedBuildInputs], prior: Reco
 
 def submit(store: Path, view: str, toolchain: Toolchain, owner: Borrowed[BuildOwner], family: str) -> Result[Submitted, str]:
     """Publish only this owner's inputs in one pinned staging revision before asking the compiler to certify rank."""
-    mut output = owner.prior
+    mut output = owner.prior.clone()
     output.family = family
     output.facet = owner.name
     output.context = "current"
@@ -281,7 +281,7 @@ def page(graph: Snapshot, kind: str, root: str) -> Result[bytes, str]:
 
 def evaluate(store: Path, view: str, toolchain: Toolchain, pending: BuildOwner, job: Borrowed[Submitted]) -> Result[BuildOwner, str]:
     """Settle one reserved contribution, retaining only the typed record and verified predecessor evidence."""
-    mut owner = pending
+    mut owner = pending.clone()
     output = job.activation.ready.output
     request = RecordMessage.Evaluate(Evaluate(work_root=job.work_root, snapshot=job.selected.digest,
         prepared_root=job.prepared_root, reservation=job.prepared_root, cancellation_generation=0))
@@ -328,7 +328,7 @@ def evaluate(store: Path, view: str, toolchain: Toolchain, pending: BuildOwner, 
         or (output.family == "local" and checked.family == CheckedFamily.Local)
         or (output.family == "final" and checked.family == CheckedFamily.Final)):
         return Err("ranked compiler returned a different checking stage")
-    mut completed = output
+    mut completed = output.clone()
     completed.context = checked.root
     completed_key = encode_record_key(completed)?
     owner.inputs[completed_key] = value
@@ -337,7 +337,7 @@ def evaluate(store: Path, view: str, toolchain: Toolchain, pending: BuildOwner, 
     if output.family == "declaration":
         owner.equal_declaration = produced.staged_root == owner.prior_declaration_root
         if not owner.equal_declaration:
-            mut previous = owner.prior_declaration
+            mut previous = owner.prior_declaration.clone()
             previous.family = "prior-declaration"
             prior = decode_owned_record(owner.inputs[encode_record_key(previous)?].clone(), CHECKER_PROFILE, output.identity).map_err((_) => "invalid prior ranked declaration")?
             owner.label_edit = parameter_label_edit(prior, checked)
@@ -434,7 +434,7 @@ def settle_readers(
     """Supply only demanded summaries from admitted namespaces and carry fresh products to native publication."""
     graph = inputs.graph
     origin = inputs.origin
-    mut readers = work
+    mut readers = work.clone()
     mut keyed_readers: list[str] = []
     mut refreshed = encode_body_inventory(initial)?
     mut methods: Dict[str, list[MethodLookup]] = {}

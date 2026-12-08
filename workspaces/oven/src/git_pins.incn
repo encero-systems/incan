@@ -322,7 +322,7 @@ pub const EVERY_LOCAL: str = "*"
 pub def lexical(root: Path, path: str) -> str:
     """`path` under `root` with `.` and `..` resolved by name, as a lock's relative path spells a directory."""
     mut parts: list[str] = []
-    mut joined = path
+    mut joined = path.clone()
     if not path.startswith("/"):
         joined = root.0 + "/" + path
     for part in joined.split("/"):
@@ -468,7 +468,7 @@ def manifest_loaf(root: Path, document: TomlValue, manifest: Path) -> Result[Git
         Some(name) =>
             version = toml_result(document.get_optional[str]("project.version"))?.unwrap_or("")
             # The Incan library sits under the source root intake selects for the Loaf.
-            mut sources = root
+            mut sources = root.clone()
             match toml_result(document.get_optional[str]("build.source-root"))?:
                 Some(declared) => sources = root.joinpath(declared)
                 None =>

@@ -362,7 +362,7 @@ def stage_compiled_body_values(
         mut position = NamespaceOrder()
         if order.contains_key(value.module):
             position = order[value.module]
-        projection = projections[value.module]
+        projection = projections[value.module].clone()
         owner = compiled_owner_source(projection, value.module, value.name, value.identity)?
         declaration_key = declarations[value.identity]
         local_key = body_key("local", origin, value.identity, "checked", root(value.local)?)
@@ -698,7 +698,7 @@ def stage_compiled_body_sources(
     """
     scope = ReadScope(snapshot=transaction.id, profile=CHECKER_PROFILE)
     mut source = PreparedBodyRecordSource.open(scope)
-    mut prepared = transaction
+    mut prepared, _ = transaction, 0
     generation = compiler_generation_record(origin, compiler)
     stage_source_record(prepared, source, generation)?
     source.bind_compiler(generation.key)
@@ -1099,8 +1099,8 @@ def prepare_lowering_records(
         prepared, source, orders, scope, selected, cutoff, unit, origin, events, bodies, rechecked, fallbacks,
         namespaces, plan_reads,
     )?
-    mut plan_keys = scalar.keys
-    mut interface_namespace = scalar.namespace
+    mut plan_keys = scalar.keys.clone()
+    mut interface_namespace = scalar.namespace.clone()
     mut entry_reported = false
     work = LoweringDemandWork(evaluations=scalar.evaluations, reuses=scalar.reuses)
     for event in events:
@@ -1121,7 +1121,7 @@ def prepare_lowering_records(
         request = prepared_product_request(supplier)
         # The entry consumes the selected scalar plan's key. A placement-only change can move Body IR while this exact
         # normalized product and the entry binding remain valid.
-        mut position = body.order
+        mut position = body.order.clone()
         mut witnessed: Dict[str, str] = {}
         written = encode_record_key(supplier)?
         if not source.holds(written):

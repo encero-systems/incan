@@ -187,7 +187,7 @@ pub def compile_prepared_unit_completion(
         native.append("--no-codegraph")
     if let Some(digest) = plan_selection_digest:
         native += ["--plan-module-selection-digest", digest]
-    mut plan_report = report_directory
+    mut plan_report = report_directory.clone()
     if let Some(records) = graph_body_records:
         records_path = records_directory.unwrap_or(Path(f"{path.0}.graph-body-records"))
         mut observed_reference: Option[str] = None
@@ -456,7 +456,7 @@ pub def checked_body_counts(report: Path) -> Result[CheckedBodyCounts, str]:
     checked = required_int(value, "checked")?
     reused = required_int(value, "reused")?
     # A compiler that reports no decode count decoded every page it restored.
-    mut decoded = reused
+    mut decoded = reused.clone()
     if let Some(field) = value.get("decoded"):
         decoded = json_result(field.expect_int())?
     discard_file(report)
@@ -581,7 +581,7 @@ pub def take_completed_plan_events(
     completed: CompletedPlanEvents, report: Path,
 ) -> Result[tuple[list[LoweringEvent], Option[PlanRefusalReport]], str]:
     """Move the validated event vector into publication for the same request-owned report."""
-    mut selected = completed
+    mut selected = completed.clone()
     return selected.take_for_report(report)
 
 
@@ -621,14 +621,14 @@ pub def write_unit(
         root = selected
     directory = root.joinpath("target").joinpath("incan").joinpath("units")
     directory.mkdir(true, true).map_err((error) => f"{directory.0}: {error.message()}")?
-    mut name = compiled
+    mut name = compiled.clone()
     if described != "":
         name = described
     path = descriptor_path(directory, name, typed)
     witness = Path(f"{path.0}.oven-description")
     # 2. The seed finds its index beside the description. Newer compilers read the selected set the unit names.
-    mut ready = unit
-    mut generation = described
+    mut ready = unit.clone()
+    mut generation = described.clone()
     if let Some(toolchain) = rust_reader:
         if supports_rust_records(toolchain):
             ready = bind_request_rust_records(ready, toolchain)?

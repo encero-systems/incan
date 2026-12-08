@@ -45,8 +45,7 @@ def append_work(text: str) -> None:
     match Path(directory).joinpath(f"engine-contracts-{id()}.jsonl").open("a"):
         # Observation storage that cannot be opened changes no result, as `work` promises.
         Err(_) => pass
-        Ok(opened) =>
-            mut sink = opened
+        Ok(mut sink) =>
             _ = sink.write(text + "\n")
 
 

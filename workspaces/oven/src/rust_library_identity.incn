@@ -66,7 +66,7 @@ pub def rust_library_producer_key(
     Iteration keeps the stable namespace from `codegen.rust_metadata` so rustc can reuse incremental work.
     An installed seed's proof is reconciled with its recorded policy so an exact match keeps its original artifact.
     """
-    mut compiler = request.native_compiler
+    mut compiler = request.native_compiler.clone()
     if compiler == "":
         compiler = native_compiler_fingerprint(request.rustc)?
     compiler = native_library_compiler_fingerprint(library_kind(arguments)?, request.rustc, compiler)?

@@ -143,13 +143,13 @@ pub class PreparedBodyRecordSource with RecordSource:
         )
         mut bounded: list[RecordRequest] = []
         mut positions: Dict[str, list[int]] = {}
-        mut with_generation = requests
+        mut with_generation = requests.clone()
         if let Some(generation) = self.compiler:
             if reads_compiler_generation(output.family):
                 with_generation.append(prepared_product_request(generation))
         for request in with_generation:
             encoded_key = encode_record_key(request.key)?
-            mut item = request
+            mut item = request.clone()
             if request.byte_limit == MAX_CHECKER_ROW_BYTES and checked_row_family(request.key.family) and request.selection == RecordSelection.Field("value"):
                 if encoded_key in self.values:
                     item = checked_row_request(request.key, len(self.values[encoded_key]))?
@@ -217,7 +217,7 @@ pub class PreparedBodyRecordSource with RecordSource:
             None => return RecordRead.Failed(ReadFault.InvalidEvidence)
 
         semantic = hexlify(sha256.digest(value))
-        mut revision = semantic
+        mut revision = semantic.clone()
         if request.key.identity_profile == SOURCE_PROFILE:
             revision = hexlify(sha256.digest(physical))
         evidence = RevisionEvidence(scope=scope.clone(), request=request.clone(), revision=revision, semantic_digest=semantic)
