@@ -1,0 +1,17 @@
+# behavior: A native Clone implementation with satisfied bounds supports implicit and explicit copies (#4159)
+# expect-stdout:
+#   copied
+
+from rust::std::sync import Arc, Mutex
+
+def snapshot(value: Borrowed[Arc[Mutex[int]]]) -> Arc[Mutex[int]]:
+    return value
+
+def explicit_snapshot(value: Borrowed[Arc[Mutex[int]]]) -> Arc[Mutex[int]]:
+    return value.clone()
+
+def main() -> None:
+    value: Arc[Mutex[int]] = Arc.new(Mutex.new(4))
+    copied = snapshot(value)
+    again = explicit_snapshot(copied)
+    println("copied")
