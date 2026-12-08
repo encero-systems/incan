@@ -266,6 +266,19 @@ fn field_end(field: &CanonicalField) -> Result<usize, CodecFault> {
             "empty" if !node && values == ["true"] => Ok(1),
             _ => unsupported("native-call"),
         },
+        "native-read" if !node && !selector.is_empty() => match values {
+            [outcome] if matches!(outcome.as_str(), "absent" | "projection") => Ok(1),
+            [outcome, kind, identity, _]
+                if outcome == "declaration"
+                    && crate::library_declaration_rows::LIBRARY_DECLARATION_KINDS
+                        .iter()
+                        .any(|known| known.name() == kind)
+                    && !identity.is_empty() =>
+            {
+                Ok(4)
+            }
+            _ => Err(Malformed),
+        },
         "native-value" => {
             if !node || selector != "type" || values.len() < 2 || values[0].is_empty() {
                 return Err(Malformed);

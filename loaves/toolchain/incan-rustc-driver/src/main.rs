@@ -75,6 +75,7 @@ mod rust_facts;
 mod rust_graph_bodies;
 mod rust_graph_records;
 mod rust_imports;
+mod rust_record_export;
 mod rustc_process;
 mod shared_callables;
 mod signature_lifetimes;
@@ -199,6 +200,8 @@ fn command() -> Result<(), Box<dyn std::error::Error>> {
         Some("--rust-compile-codegraph") => rust_codegraph::compile(&args[1..]),
         Some("--rust-abi") => rust_abi(&args[1..]),
         Some("--rust-imports") => rust_imports::export(&args[1..]),
+        Some("--prepare-rust-records") => rust_record_export::prepare(&args[1..]),
+        Some("--rust-record-demand") => rust_record_export::demand(&args[1..]),
         Some("--emit-model") => model_emit::emit(&args[1..]),
         Some("--editor-loaves") => editor_loaves(&args[1..]),
         Some("--identity") => verify_sysroot(&args[1..]),
@@ -308,7 +311,7 @@ mod identity_reply_tests {
                 "incan.driver-capabilities/2\naarch64-apple-darwin\n",
                 "incan.plan-module-selection-sha256/1\n",
                 "incan.library-local-compiled-body-rows/1\n",
-                "incan.checker-free-functions/23\n"
+                "incan.checker-free-functions/24\n"
             )
         );
         let [sysroot, capability, _] = arguments;
@@ -325,7 +328,7 @@ mod identity_reply_tests {
                 "incan.driver-capabilities/3\naarch64-apple-darwin\n",
                 "incan.plan-module-selection-sha256/1\n",
                 "incan.library-local-compiled-body-rows/1\n",
-                "incan.checker-free-functions/23\n",
+                "incan.checker-free-functions/24\n",
                 "incan.checked-body-counts/2\n"
             )
         );

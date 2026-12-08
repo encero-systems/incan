@@ -94,6 +94,7 @@ pub(crate) use ownership_contracts::CallInputOverlaps;
 pub use ownership_contracts::{CallableInputCheck, PendingPlaceChecks};
 mod program_check;
 mod rust_metadata;
+mod rust_record_reads;
 mod rust_signatures;
 mod signature_bounds;
 mod static_dependencies;
@@ -1109,18 +1110,22 @@ struct NativeQueryState {
     nested_type_compatibility_depth: Cell<usize>,
     /// Successful canonical Rust ABI lookups made by this checker, including inferred receiver and return types.
     rust_metadata_queries: RefCell<BTreeSet<String>>,
+    /// Selected Rust lookup slots read by the currently active lexical owner.
+    rust_record_reads: RefCell<rust_record_reads::RustRecordReads>,
     /// Native signature types already resolved by this checker, keyed by metadata display and owner path.
     ///
     /// Resolution depends only on the Rust facts and path normalization, which are fixed for a checker's lifetime,
     /// except for a display naming a nominal carrier key: that one resolves through the active module's bindings, so
     /// it is never cached. Without this cache, an owner's type arguments are re-derived from their displays at every
     /// level of generic nesting, which doubles the work per level.
-    native_signature_types: RefCell<HashMap<(String, String), ResolvedType>>,
+    native_signature_types: RefCell<HashMap<(String, String), rust_record_reads::RustReadMemo<ResolvedType>>>,
     /// Completed closed Send and Sync obligations for the selected Rust facts.
     thread_safety: RefCell<native_thread_safety::ThreadSafetyAnswers>,
     /// Native iteration protocol calls already selected by this checker, keyed by owner, trait, method and the
     /// source type parameters in scope. Selection scans every implementation of the protocol trait.
-    native_iteration_calls: RefCell<HashMap<(String, String, String, String), Option<type_info::RustCheckedCall>>>,
+    native_iteration_calls: RefCell<
+        HashMap<(String, String, String, String), rust_record_reads::RustReadMemo<Option<type_info::RustCheckedCall>>>,
+    >,
     /// Actual complete-type lookup requests observed by this isolated checker in demand regression tests.
     #[cfg(test)]
     rust_complete_type_lookup_requests: Cell<usize>,

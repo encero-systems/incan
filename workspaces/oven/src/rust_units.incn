@@ -36,7 +36,7 @@ from rust_activation import DependencyDomain
 from rust_target import target_configuration
 from toml_fields import read_manifest, required_string
 from toolchain import NativeCrate, Toolchain
-from unit_freshness import Key, artifact_identity, cache_identities, fingerprint, record, reusable, staleness
+from unit_freshness import Key, artifact_identity, fingerprint, record, reusable, staleness
 from rust_freshness import (
     compilation_observations,
     dependency_arguments,
@@ -45,6 +45,7 @@ from rust_freshness import (
     relocate_dependencies,
 )
 from rust_library_identity import installed_symbols, recorded_symbols, rust_library_producer_key
+pub from rust_library_identity import rust_library_graph_key
 from rust_portable import portable_reusable, record_portable
 from rust_publisher_inputs import observed_publisher_externs, publisher_arguments, publisher_paths
 from rust_bakery import baked_rust, claim_rust, rust_store, rust_unit_name, seal_rust, view_prior_evidence
@@ -838,24 +839,6 @@ def selected_producer_profile(requested: str, producer: str) -> str:
     return requested
 
 
-pub def rust_library_graph_key(native: Key, driver: str) -> Result[Key, str]:
-    """
-    Bind a checked graph to its unchanged native inputs and exact graph-generating driver.
-
-    The driver identity includes its graph observer and encoded schema; changing either refreshes only the graph.
-    """
-    if native.refusal != "":
-        return Ok(native)
-    producer = fingerprint(cache_identities([driver])?)?
-    return Ok(
-        Key(
-            digest=fingerprint(["incan.oven.rust-graph/1", native.digest, producer])?,
-            parts=[f"native {native.digest}", f"graph-producer {producer}"],
-            provenance=native.provenance,
-        ),
-    )
-
-
 def retain_rust_library_graph(
     facet: LocalFacet,
     declared: RustFacet,
@@ -984,6 +967,8 @@ def compile_local_rust_library(
         return Ok(publisher_proof(refreshed, request, observed))
     # 3. Compile with rustc's dependency evidence; nothing is baked unless every input held still.
     artifact = compile_rust_producer(facet, declared, directory, arguments, environment, request, toolchain)?
+    if let Some(work) = request.provider_body_work:
+        work.record_rust_unit()
     key = rust_library_producer_key(facet, directory, arguments, environment, request, toolchain)?
     if key.refusal == "":
         identity = rust_library_graph_key(key, toolchain.driver)?.digest

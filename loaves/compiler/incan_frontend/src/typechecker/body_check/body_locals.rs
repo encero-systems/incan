@@ -43,6 +43,7 @@ impl BodyLocal {
             calls: std::mem::take(calls),
             protocols: std::mem::take(protocols),
             rust: std::mem::take(rust),
+            rust_record_reads: std::mem::take(checker.native_queries.rust_record_reads.get_mut()),
             traits: std::mem::take(traits),
             c_abi: std::mem::take(c_abi),
             mutation: checker.mutation.take_body_local(),
@@ -60,6 +61,7 @@ impl BodyLocal {
         checker.type_info.calls = self.calls;
         checker.type_info.protocols = self.protocols;
         checker.type_info.rust = self.rust;
+        *checker.native_queries.rust_record_reads.get_mut() = self.rust_record_reads;
         checker.type_info.traits = self.traits;
         checker.type_info.c_abi = self.c_abi;
         checker.mutation.install_body_local(self.mutation);

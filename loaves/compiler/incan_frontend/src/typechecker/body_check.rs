@@ -43,6 +43,7 @@ pub(super) struct BodyLocal {
     calls: CallArtifacts,
     protocols: ProtocolArtifacts,
     rust: RustInteropArtifacts,
+    rust_record_reads: super::rust_record_reads::RustRecordReads,
     traits: TraitArtifacts,
     c_abi: CAbiInteropArtifacts,
     mutation: MutationLocal,

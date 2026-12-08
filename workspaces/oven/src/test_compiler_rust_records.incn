@@ -1,0 +1,92 @@
+"""Records invalidation follows the Rust items a checked Incan owner reads."""
+
+from std.environ import get_or
+from std.fs import Path
+from std.json import JsonValue
+from std.testing import fixture
+from compiler_rust_records import own_rust_slot
+from files import make_directory, parse_json, write
+from lowering_record_fixtures import lowering_example_run, proof_count, stop_example_engine
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+
+
+pub def test_rust_edits_reach_only_the_owners_that_read_the_items() -> Result[None, str]:
+    """Build fresh hybrid source and measure three Rust edits and one Incan body edit through the engine report."""
+    scratch = scratch_directory()?
+    project = scratch.path().joinpath("item-readers")
+    store = scratch.path().joinpath("bakery")
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    source = hybrid_source(project)?
+    native = project.joinpath("rust/src/lib.rs")
+    borrowed = "pub fn selected(text: &str) -> i64 { text.len() as i64 + 270 }\n"
+    other = "pub fn independent() -> i64 { 97 }\n"
+    write(native, borrowed + other)?
+    _ = lowering_example_run(binary, source, store, "273\n97")?
+    edited = borrowed.replace("+ 270", "+ 279")
+    write(native, edited + other)?
+    body = lowering_example_run(binary, source, store, "282\n97")?
+    assert proof_count(body, "body_evaluations")? == 0, f"{body:?}"
+    assert proof_count(body, "body_ir_evaluations")? == 0, f"{body:?}"
+    assert proof_count(body, "rust_unit_builds")? == 1, f"{body:?}"
+    assert proof_count(body, "native_bakes")? == 1, f"{body:?}"
+    changed = edited.replace("-> i64", "-> i32").replace("as i64", "as i32")
+    write(native, changed + other)?
+    signature = lowering_example_run(binary, source, store, "282\n97")?
+    assert proof_count(signature, "body_evaluations")? == 1, f"{signature:?}"
+    write(native, changed.replace("&str", "String") + other)?
+    borrow_shape = lowering_example_run(binary, source, store, "282\n97")?
+    assert proof_count(borrow_shape, "body_evaluations")? == 1, f"{borrow_shape:?}"
+    write(source, project_source().replace("println(independent())", "println(independent() + 11)"))?
+    incan_edit = lowering_example_run(binary, source, store, "282\n108")?
+    assert proof_count(incan_edit, "rust_unit_builds")? == 0, f"{incan_edit:?}"
+    return stop_example_engine(binary, store)
+
+
+pub def test_only_the_winning_own_rust_definition_authorizes_facet_reuse() -> Result[None, str]:
+    """Verify Oven's origin decision for an own definition, a foreign alias, and a winning indexed re-export."""
+    own = slot("provider_native", "")
+    alias = slot("other_native", "provider_native::native_len")
+    indexed = slot("indexed_native", "provider_native::native_len")
+    assert own_rust_slot(own, "provider_native")
+    assert not own_rust_slot(alias, "provider_native")
+    assert not own_rust_slot(indexed, "provider_native")
+    assert not own_rust_slot(parse_json('{"path":"provider_native::native_len"}')?, "provider_native")
+    return Ok(None)
+
+
+def slot(defining: str, alias: str) -> JsonValue:
+    """Keep the requested path and signature constant while choosing a different defining crate."""
+    return JsonValue.object(
+        {"path": JsonValue.string("provider_native::native_len"),
+         "identity": JsonValue.string(f"{defining}::native_len|fn(&str)"),
+         "defining_library": JsonValue.string(defining), "alias": JsonValue.string(alias)},
+    )
+
+
+def hybrid_source(root: Path) -> Result[Path, str]:
+    """Create one hybrid program with two independent native readers in the same Incan module."""
+    make_directory(root.joinpath("src"))?
+    make_directory(root.joinpath("rust/src"))?
+    manifest = "[project]\nname = 'item_readers'\nversion = '0.1.0'\n"
+    scripts = "[project.scripts]\nmain = 'src/main.incn'\n"
+    facet = "[rust]\nname = 'item_readers_native'\ntype = 'lib'\nbuild-script = false\n[rust.source]\nroot = 'rust'\n"
+    write(root.joinpath("loaf.toml"), manifest + scripts + facet)?
+    source = root.joinpath("src/main.incn")
+    write(source, project_source())?
+    return Ok(source)
+
+
+def project_source() -> str:
+    """Only the first callable reads the native item whose signature the fixture changes."""
+    imports = "from rust::item_readers_native import selected, independent\n\n"
+    first = "def first() -> None:\n    println(selected(\"ink\"))\n\n"
+    second = "def second() -> None:\n    println(independent())\n\n"
+    return imports + first + second + "def main() -> None:\n    first()\n    second()\n"
+
+
+@fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting the private scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

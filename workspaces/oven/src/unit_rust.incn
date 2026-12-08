@@ -51,6 +51,7 @@ from native_references import closure_reference, native_anchors
 from unit_compiler import PreparedUnitCompletion, compile_prepared_unit_completion
 from provider_body_work import ProviderBodyWork
 from callable_products import retain_callable_products
+from compiler_rust_records import bind_provider_rust_records
 from provider_call_shapes import (
     LIBRARY_CALL_SHAPES_PROFILE,
     PROVIDER_CALL_SHAPES,
@@ -127,6 +128,7 @@ pub def compile_incan_library(
         native = NativeCrate(name=alias, path=artifact)
         if own.kind != "" and alias == own.crate_name:
             unit = add_rust_root(unit, native)?
+            unit.own_rust_facade = alias
             if toolchain.supports_library_checked_local:
                 unit.library_publication = LIBRARY_CALL_SHAPES_PROFILE
         else:
@@ -256,8 +258,11 @@ def select_library(
         "" => None
         _ => Some(warning_file)
 
+    mut checked = bind_provider_rust_records(store, library, toolchain)?
+    if checked.own_rust_signature != "":
+        checked = retain_callable_products(checked, toolchain)?
     mut compiled = compile_prepared_unit_completion(
-        library,
+        checked,
         toolchain,
         staged.joinpath(output.name()),
         Some(key),

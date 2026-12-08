@@ -165,6 +165,10 @@ pub struct UnitDescription {
     pub search_index: Option<PathBuf>,
     /// Rust ABI caches supplied by the toolchain for this unit.
     pub rust_abi: Vec<PathBuf>,
+    /// The selected graph's bounded Rust declaration set. When present it supplies the extraction for this
+    /// activation, including the absent import slots, with the same lookup precedence as a direct extraction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph_rust_records: Option<PathBuf>,
     /// The directory of Oven's bakery-owned Rust ABI extractions for this description, beside it as
     /// `<name>.rust-facts` for `<name>.unit.json`. Its `index` names the extractions the unit used last time, one
     /// `identity<TAB>path` line each, the path a read-only bakery payload; a run writes each extraction the index

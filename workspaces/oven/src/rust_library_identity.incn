@@ -7,7 +7,19 @@ from rust_build import RustBuild, extern_artifacts, native_compiler_fingerprint,
 from rust_freshness import library_key, producer_arguments
 from rust_publisher_inputs import publisher_paths
 from toolchain import Toolchain
-from unit_freshness import Key, fingerprint
+from unit_freshness import Key, cache_identities, fingerprint
+
+
+pub def rust_library_graph_key(native: Key, driver: str) -> Result[Key, str]:
+    """Bind the checked graph to its producer while preserving the original native library identity."""
+    if native.refusal != "":
+        return Ok(native)
+    producer = fingerprint(cache_identities([driver])?)?
+    return Ok(Key(
+        digest=fingerprint(["incan.oven.rust-graph/1", native.digest, producer])?,
+        parts=[f"native {native.digest}", f"graph-producer {producer}"],
+        provenance=native.provenance,
+    ))
 
 pub enum RustLibrarySymbols(str):
     """The namespace policy named in a Rust library's producer proof."""

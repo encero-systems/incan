@@ -93,16 +93,24 @@ pub def retain_callable_products(unit: UnitDescription, toolchain: Toolchain) ->
     mut selected = unit
     producer = fingerprint(parts)?
     selected.rust_facts_context = fingerprint(rust_inputs)?
+    selected.rust_public_records = len(interfaces.editable_public) > 0
     if len(imported_abi) > 0:
         selected.rust_fact_imported_abi = fingerprint(imported_abi)?
     selected.rust_fact_facades = facades
     selected.lowering_context = Some(producer)
     mut context = producer
+    if unit.own_rust_signature != "":
+        checked_description = semantic_description(unit, identities, locations, anchors, own_signature=true)?
+        checked_search = native_search_inputs(unit, installed, identities, locations, own_signature=true)?
+        context = fingerprint(
+            [CHECKED_DOMAIN, compiler_fingerprint(toolchain)?, fingerprint([checked_description])?,
+             fingerprint(interfaces.complete)?, fingerprint(caches)?, fingerprint(checked_search)?],
+        )?
     if len(unit.declared_features) > 0 or len(unit.active_features) > 0:
         context = fingerprint(
             [
                 "incan.oven.checked-features/1",
-                producer,
+                context,
                 fingerprint(unit.declared_features)?,
                 fingerprint(unit.active_features)?,
             ],
@@ -133,6 +141,7 @@ def semantic_description(
     identities: ArtifactIdentities,
     locations: LoafLocations,
     anchors: NativeAnchors,
+    own_signature: bool = false,
 ) -> Result[str, str]:
     """Normalize native profile policy, authenticated Loaf locations and anchored native paths, keeping other fields."""
     mut fields = json_result(unit.to_json().expect_object())?
@@ -142,6 +151,8 @@ def semantic_description(
     fields["active_features"] = JsonValue.array([])
     fields["checked_context"] = JsonValue.null()
     fields["checked_products"] = JsonValue.null()
+    if "graph_rust_records" in fields:
+        fields["graph_rust_records"] = JsonValue.null()
     mut loaves: list[JsonValue] = []
     for loaf in unit.loaves:
         mut item = json_result(loaf.to_json().expect_object())?
@@ -149,18 +160,25 @@ def semantic_description(
         loaves.append(JsonValue.object(item))
     fields["loaves"] = JsonValue.array(loaves)
     fields["externs"] = JsonValue.array(
-        [JsonValue.string(binding_identity(item, unit, identities, locations, anchors)?) for item in unit.externs],
+        [JsonValue.string(binding_identity(item, unit, identities, locations, anchors, own_signature)?)
+         for item in unit.externs],
     )
-    fields["search"] = JsonValue.array([JsonValue.string(path) for path in semantic_search(unit, locations, anchors)?])
+    search = semantic_search(unit, locations, anchors, own_signature)?
+    fields["search"] = JsonValue.array([JsonValue.string(path) for path in search])
     return json_text(JsonValue.object(fields))
 
 
-def semantic_search(unit: UnitDescription, locations: LoafLocations, anchors: NativeAnchors) -> Result[list[str], str]:
+def semantic_search(
+    unit: UnitDescription, locations: LoafLocations, anchors: NativeAnchors, own_signature: bool = false,
+) -> Result[list[str], str]:
     """Retain native search order while collapsing aliases of the same authenticated semantic directory."""
     mut seen: set[str] = set()
     mut paths: list[str] = []
     for path in unit.search:
-        selected = search_identity(Path(path), locations, anchors)?
+        physical = locations.physical(Path(path))?
+        mut selected = search_identity(physical, locations, anchors)?
+        if own_signature and own_facet_search(unit, locations, physical)?:
+            selected = "own-rust-facet"
         if selected not in seen:
             seen.add(selected)
             paths.append(selected)
@@ -420,9 +438,12 @@ def binding_identity(
     identities: ArtifactIdentities,
     locations: LoafLocations,
     anchors: NativeAnchors,
+    own_signature: bool = false,
 ) -> Result[str, str]:
     """Use semantic Loaf identity only for its exact admitted rlib; Rust imports retain anchored native identity."""
     path = locations.physical(Path(native.path))?
+    if own_signature and native.name == unit.own_rust_facade:
+        return Ok(f"own-rust-facet:{native.name}:{unit.own_rust_signature}")
     if native.name not in unit.rust_crates and path.0 in locations.rlibs:
         return Ok(f"loaf:{native.name}:{locations.rlibs[path.0]}")
     return fingerprint([native.name, anchored_reference(path.0, anchors), identities.identity(path)?])
@@ -447,6 +468,7 @@ def native_search_inputs(
     installed: Path,
     identities: ArtifactIdentities,
     locations: LoafLocations,
+    own_signature: bool = false,
 ) -> Result[list[str], str]:
     """Witness project-selected native search artifacts outside the already-admitted frozen toolchain generation."""
     mut ledger = load_ledger(unit_ledger(unit.project_root, "checked-native"), "")
@@ -458,11 +480,28 @@ def native_search_inputs(
         if directory.0 not in providers and not within(directory, installed):
             for file in ledger.sources(directory, false)?:
                 if native_artifact(file):
+                    if own_signature and own_facet_archive(unit, locations, Path(file))?:
+                        continue
                     inputs.append(file)
                     inputs.append(identities.identity(Path(file))?)
     ledger.save()?
     return Ok(inputs)
 
+
+def own_facet_archive(unit: UnitDescription, locations: LoafLocations, path: Path) -> Result[bool, str]:
+    """Identify the exact own archive named by the prepared unit."""
+    for native in unit.externs:
+        if native.name == unit.own_rust_facade and locations.physical(Path(native.path))? == path:
+            return Ok(true)
+    return Ok(false)
+
+
+def own_facet_search(unit: UnitDescription, locations: LoafLocations, path: Path) -> Result[bool, str]:
+    """Normalize only the search directory that belongs to the unit's own admitted artifact."""
+    for native in unit.externs:
+        if native.name == unit.own_rust_facade and locations.physical(Path(native.path))?.parent() == path:
+            return Ok(true)
+    return Ok(false)
 
 def installed_toolchain_root(toolchain: Toolchain) -> Result[Path, str]:
     """Locate the admitted installation from its driver, accepting synthetic fixtures that keep the driver at root."""

@@ -82,8 +82,8 @@ pub def test_a_checked_record_is_withdrawn_once_under_another_compiler() -> Resu
         inputs,
         "compiler-a",
     )?
-    assert generation in edited.keys, "a changed Rust generation reported no checking input change"
-    assert body_owners_reading(published.snapshot, edited.keys, CHECKER_PROFILE)? == [identity]
+    assert generation not in edited.keys, "a changed Rust archive changed the compiler's generation"
+    assert body_owners_reading(published.snapshot, edited.keys, CHECKER_PROFILE)? == []
     return Ok(None)
 
 

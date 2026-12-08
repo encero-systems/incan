@@ -102,7 +102,7 @@ impl incan_driver::session::RustFactsSource for RustcFacts {
 impl RustcFacts {
     /// Read uncovered paths from exactly the unit's declared native artifacts, retaining the existing depth bound
     /// and missing-artifact refusals. Persistent storage must never broaden this extraction's scope.
-    fn extract_paths(&self, paths: &BTreeSet<String>) -> Result<NativeFacts, String> {
+    pub(crate) fn extract_paths(&self, paths: &BTreeSet<String>) -> Result<NativeFacts, String> {
         let started = std::time::Instant::now();
 
         // ---- Linked native paths ----

@@ -622,7 +622,7 @@ pub def write_unit(
     witness = Path(f"{path.0}.oven-description")
     # 2. The compiler finds the directory by the description's location, so the description itself is unchanged and
     #    a compiler that predates it reads the same description.
-    if rust_facts:
+    if rust_facts and unit.graph_rust_cache == "":
         facts = directory.joinpath(f"{name}.rust-facts")
         facts.mkdir(true, true).map_err((error) => f"{facts.0}: {error.message()}")?
         refresh_rust_facts(bakery()?, facts, unit.project_root)?
