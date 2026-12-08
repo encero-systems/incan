@@ -46,6 +46,10 @@ pub use records::function::{
     product_frame_names, product_identities, product_nominals, restore_named_product, transform_product_positions,
     valid_ordinal_product,
 };
+pub use records::interface_parts::{
+    INTERFACE_PART_SUFFIX, INTERFACE_PARTS, InterfaceParts, decode_interface_module, encode_interface_module,
+    interface_module_id, interface_modules, valid_interface_digest,
+};
 pub use records::layout::{
     decode_enums, decode_instance_request, decode_models, decode_zip_carriers, encode_checked_layout, encode_enums,
     encode_instance_request, encode_models, encode_zip_carriers,
@@ -75,6 +79,7 @@ pub use records::plan_module::{
     read_positioned_plan_members,
 };
 pub use records::plan_module_reuse::{PlanModuleReference, PlanModuleReuse, PlanModuleReuseMember};
+pub use records::unit_interface::UnitTable;
 pub use span_file::SpanFile;
 pub use types::{
     ListLeaf, PlanType, SizedNumeric, SourceSpan, TupleElement, list_leaf_type, range_field_types, sized_plan_type,

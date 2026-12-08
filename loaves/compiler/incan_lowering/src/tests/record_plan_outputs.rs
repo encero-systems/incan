@@ -6,17 +6,16 @@ use incan_mir_plan_native::{
     ADMITTED_DEFINITIONS, AdmittedFunction, AdmittedPlacement, EventPosition, ExternalFunction, Function,
     INTERFACE_REPORT, Local, LoweringRefusal, ModelDeclaration, NATIVE_DEFINITIONS, NominalKind, Parameter, Plan,
     PlanType, ProductNominal, SourceSpan, TerminatorKind, block, decode_admitted_definitions, decode_lowering_event,
-    decode_lowering_refusal, decode_native_interface, decode_plan_function_record, decode_record_plan,
-    encode_lowering_refusal, product_nominals, read_module_admission, source_span,
+    decode_lowering_refusal, decode_plan_function_record, encode_lowering_refusal, product_nominals,
+    read_module_admission, source_span,
 };
 
 use crate::file_access;
+use crate::native_interface::{publish_whole_plan_record, read_report_plan};
 use crate::plan_modules::{
     AdmittedProduct, PlanAdmissions, PlanModuleSelection, admitted_page, report_admitted, staged_page_reads,
 };
-use crate::record_plan_outputs::{
-    materialized_settled_events, publication_member_visits, publish_plan_records, publish_whole_plan_record,
-};
+use crate::record_plan_outputs::{materialized_settled_events, publication_member_visits, publish_plan_records};
 use crate::scalar_store::{ProductEvent, record_scalar_inputs, report_scalar, retain_scalar};
 
 /// One request's product store and report directory, with its producer generation, under a fresh root.
@@ -60,7 +59,10 @@ impl Request {
 
     /// The encoded plan of the published native-interface record.
     fn interface_plan(&self) -> Result<Plan, String> {
-        decode_record_plan(&decode_native_interface(&file_access::read_file(&self.report(INTERFACE_REPORT))?)?.plan)
+        read_report_plan(
+            Path::new(&self.report),
+            &file_access::read_file(self.report(INTERFACE_REPORT))?,
+        )
     }
 
     /// Locate the explicit entry producer event independently of the unit interface.
@@ -167,6 +169,69 @@ fn fresh_keyed_plan_retains_the_whole_program_function() -> Result<(), String> {
     let retained = file_access::read_file(&Path::new(&request.products).join(format!("{key}.incnfunction")))?;
     assert_eq!(reported.product, retained);
     assert_eq!(decode_plan_function_record(&reported.product)?.inputs, inputs(&whole));
+    Ok(())
+}
+
+/// A warm publication writes one changed source module and one changed unit table, with a fresh-equivalent root.
+#[test]
+fn interface_writes_only_changed_parts() -> Result<(), String> {
+    use incan_mir_plan_native::{INTERFACE_PART_SUFFIX, INTERFACE_PARTS, interface_module_id};
+
+    let original = Request::new("interface-original")?;
+    let edit = Request::new("interface-edit")?;
+    let fresh = Request::new("interface-fresh")?;
+    let main = unit_function("main", 1);
+    let mut helper = unit_function("helper", 2);
+    helper.span = source_span("helper.incn", 1, 1);
+    let plan = plan(vec![main, helper], &[]);
+    publish_whole_plan_record(&plan, Path::new(&original.report))?;
+    for part in file_access::read_dir(Path::new(&original.report))? {
+        let name = part
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("invalid part name")?;
+        if name == INTERFACE_PARTS || name.ends_with(INTERFACE_PART_SUFFIX) {
+            file_access::copy_file(&part, Path::new(&edit.products).join(name))?;
+        }
+    }
+
+    let mut changed = plan;
+    let main = unit_function("main", 3);
+    let changed_part = format!(
+        "{}{INTERFACE_PART_SUFFIX}",
+        interface_module_id(main.span.file.as_str())
+    );
+    changed.functions[0] = main.into();
+    changed.tests.push("helper".into());
+    let edit_report = Path::new(&edit.report);
+    assert!(crate::native_interface::publish_interface_record(
+        &changed,
+        edit_report,
+        Some(Path::new(&edit.products)),
+    )?);
+    publish_whole_plan_record(&changed, Path::new(&fresh.report))?;
+
+    let mut written = Vec::new();
+    for path in file_access::read_dir(edit_report)? {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("invalid part name")?;
+        if name.ends_with(INTERFACE_PART_SUFFIX) {
+            assert_eq!(
+                file_access::read_file(&path)?,
+                file_access::read_file(fresh.report(name))?
+            );
+            written.push(name.to_owned());
+        }
+    }
+    written.sort();
+    assert_eq!(written, [changed_part, format!("unit-tests{INTERFACE_PART_SUFFIX}")]);
+    assert_eq!(
+        file_access::read_file(edit.report(INTERFACE_REPORT))?,
+        file_access::read_file(fresh.report(INTERFACE_REPORT))?,
+    );
+    assert_eq!(fresh.interface_plan()?, changed);
     Ok(())
 }
 
@@ -521,19 +586,8 @@ fn verify_incomplete_compact_publication() -> Result<(), String> {
         return_type: PlanType::Int,
         span: keyed_span(),
     });
-    let publish = |request: &mut Request, owner: AdmittedFunction| -> Result<_, String> {
-        report_admitted(
-            &mut request.admissions,
-            Some(&request.report),
-            "m",
-            vec![owner],
-            vec![evidence.clone()],
-            1,
-            false,
-            Some(&request.products),
-            Some(digest),
-        )?;
-        publish_plan_records(&unit, &request.products, &request.report, &request.admissions)
+    let publish = |request: &mut Request, owner: AdmittedFunction| {
+        publish_incomplete_admission(request, owner, &evidence, digest, &unit)
     };
     let page = Path::new(&request.products).join(format!("6d{POSITIONED_MODULE_PAGE}"));
     let before = staged_page_reads(&page);
@@ -581,6 +635,28 @@ fn verify_incomplete_compact_publication() -> Result<(), String> {
         "publication materialized settled events or revisited member names"
     );
     Ok(())
+}
+
+/// Settle a complete selected module beside the unit's other, scalar members.
+fn publish_incomplete_admission(
+    request: &mut Request,
+    owner: AdmittedFunction,
+    evidence: &AdmittedProduct,
+    digest: [u8; 32],
+    unit: &Plan,
+) -> Result<crate::PublishedPlanAdmissions, String> {
+    report_admitted(
+        &mut request.admissions,
+        Some(&request.report),
+        "m",
+        vec![owner],
+        vec![evidence.clone()],
+        1,
+        false,
+        Some(&request.products),
+        Some(digest),
+    )?;
+    publish_plan_records(unit, &request.products, &request.report, &request.admissions)
 }
 
 /// Decode the actual native inputs and require the helper order, keys and exact ABI-bound payload bytes.
@@ -921,13 +997,6 @@ fn settled_positioned_module_emits_one_compact_note() -> Result<(), String> {
     let scalar = read_module_admission(&note_path.to_string_lossy())?;
     assert!(scalar.complete && scalar.functions.len() == 1);
     assert_eq!(file_access::read_file(&request.report(INTERFACE_REPORT))?, interface);
-    println!(
-        "compact fixture notes={} set={} private_note={} interface={} full_page_reads=1",
-        verified.count,
-        hex::encode(verified.digest),
-        hex::encode(&encoded),
-        hex::encode(Sha256::digest(&interface)),
-    );
     assert_interface_plan_matches(&request, &unit)
 }
 

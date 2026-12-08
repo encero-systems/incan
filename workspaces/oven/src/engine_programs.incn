@@ -466,16 +466,8 @@ def settle_record_program(
     in the same transaction; a unit validated in full for the first time is marked, so the cutoff may trust it after.
     """
     let cutoff: Borrowed[EditCutoff] = reached.cutoff
-    let epoch: Borrowed[BuildEpoch] = request.epoch
     origin = selected.origin
-    # 4. Source edits cannot certify a native unit for a different captured epoch.
-    verifying_inputs = begin_work()
-    installed = toolchain_directory()?.0
-    for input in epoch.inputs:
-        if frozen_path(input.path, installed, request.toolchain.sysroot):
-            continue
-        require_captured_file(Path(input.path), input.metadata)?
-    record_work(Operation.EngineInputVerification, epoch.roots[0], verifying_inputs)
+    verify_captured_program(request)?
     shared_graph = graph.view == HOME_VIEW
     mut request_transaction = projected.transaction.clone()
     mut native = produced.transaction.clone()
@@ -509,6 +501,7 @@ def settle_record_program(
         body_ir_evaluations = bodies.body_ir_evaluations
     # The plan-module selection is recorded with the request: the next one selects again only the slots that changed.
     selected.stage_next_plan_selection(request_transaction)?
+    selected.interface.publish(request_transaction, graph, plan_report)?
     # Each slot keeps one indexed output: the request's new evaluations retire the outputs they replace.
     retire_compiler_versions(graph, request_transaction, origin, CHECKER_PROFILE)?
     retire_executable_predecessors(graph, request_transaction, origin, CHECKER_PROFILE)?
@@ -534,19 +527,9 @@ def settle_record_program(
     unit = NativeUnit(
         identity=key.digest, payload=executable_payload(fact, binary.name())?, binary=binary.0, warnings=produced.warnings,
     )
-    # A fact this request baked is still unsealed, so its view waits for the request's commit.
-    mut sealed: Option[SealedProgram] = None
-    if produced.transaction is not None:
-        sealed = Some(SealedProgram(fact=fact, binary=binary.0, shared=development_link(request.unit, true)))
-    # Content-addressed native results and the finalized-unit index stay where every build finds them.
-    mut shared = Some(request_transaction)
-    mut view_records: Option[Transaction] = None
-    if not shared_graph:
-        shared = native
-        view_records = Some(request_transaction)
-    indexing = begin_work()
-    indexed = index_program(request.store, request.selector, unit, shared)?
-    record_work(Operation.EngineProgramIndex, key.digest, indexing)
+    indexed, view_records, sealed = index_baked_program(
+        request, produced, key, unit, fact, binary, request_transaction, native, shared_graph,
+    )?
     return Ok(
         ProgramOutcome(
             code=0,
@@ -562,6 +545,9 @@ def settle_record_program(
             lowering_demand_evaluations=demand_work.evaluations,
             lowering_demand_reuses=demand_work.reuses,
             native_interface_evaluations=plan_counts.native_interface_evaluations,
+            native_interface_bytes=plan_counts.native_interface_bytes,
+            native_interface_write_ns=plan_counts.native_interface_write_ns,
+            native_interface_parts_written=plan_counts.native_interface_parts_written,
             plan_module_reuses=plan_module_reuses,
             reusable_declarations=checker_counts.reusable_declarations,
             all_declarations=checker_counts.all_declarations,
@@ -582,6 +568,40 @@ def settle_record_program(
             sealed=sealed,
         ),
     )
+
+
+def verify_captured_program(request: Borrowed[RecordProgramRequest]) -> Result[None, str]:
+    """Require the same captured source epoch before staging a native unit."""
+    let epoch: Borrowed[BuildEpoch] = request.epoch
+    verifying_inputs = begin_work()
+    installed = toolchain_directory()?.0
+    for input in epoch.inputs:
+        if frozen_path(input.path, installed, request.toolchain.sysroot):
+            continue
+        require_captured_file(Path(input.path), input.metadata)?
+    record_work(Operation.EngineInputVerification, epoch.roots[0], verifying_inputs)
+    return Ok(None)
+
+
+def index_baked_program(
+    request: Borrowed[RecordProgramRequest], produced: Borrowed[Made], key: Key, unit: NativeUnit,
+    fact: Fact, binary: Path, request_transaction: Transaction, native: Option[Transaction], shared_graph: bool,
+) -> Result[tuple[Option[Transaction], Option[Transaction], Option[SealedProgram]], str]:
+    """Stage the native descriptor and the compiler records under the views that own them."""
+    # A fact this request baked is still unsealed, so its view waits for the request's commit.
+    mut sealed: Option[SealedProgram] = None
+    if produced.transaction is not None:
+        sealed = Some(SealedProgram(fact=fact, binary=binary.0, shared=development_link(request.unit, true)))
+    # Content-addressed native results and the finalized-unit index stay where every build finds them.
+    mut shared = Some(request_transaction)
+    mut view_records: Option[Transaction] = None
+    if not shared_graph:
+        shared = native
+        view_records = Some(request_transaction)
+    indexing = begin_work()
+    indexed = index_program(request.store, request.selector, unit, shared)?
+    record_work(Operation.EngineProgramIndex, key.digest, indexing)
+    return Ok((indexed, view_records, sealed))
 
 
 pub def prepare_program(
