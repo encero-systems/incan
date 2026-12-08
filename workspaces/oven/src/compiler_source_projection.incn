@@ -65,6 +65,8 @@ pub enum SourceFamily(str):
     DeclarationSignature = "declaration-signature"
     OwnerSpan = "owner-span"
     ProviderCallShape = "provider-call-shape"
+    DeclarationLookup = "declaration-lookup"
+    LibraryDeclaration = "library-declaration"
     Positioned = "source-positioned"
     OwnerPlacement = "owner-placement"
     Raw = "source-raw"
@@ -86,6 +88,8 @@ pub enum SourceFamily(str):
             SourceFamily.DeclarationSignature => return PlanReading.Read
             SourceFamily.OwnerSpan => return PlanReading.Read
             SourceFamily.ProviderCallShape => return PlanReading.RecheckedOnHit
+            SourceFamily.DeclarationLookup => return PlanReading.Read
+            SourceFamily.LibraryDeclaration => return PlanReading.Read
             SourceFamily.Positioned => return PlanReading.Positions
             SourceFamily.OwnerPlacement => return PlanReading.Positions
             SourceFamily.Raw => return PlanReading.Unread
@@ -403,13 +407,10 @@ pub def owner_span_key(origin: str, path: str, name: str) -> RecordKey:
     return source_key(SourceFamily.OwnerSpan, origin, path, name)
 
 
-pub def compiler_generation_record(origin: str, compiler: str, rust_facts: str = "") -> SourceProjectionRecord:
-    """
-    The checking generation for this origin: its compiler and the admitted Rust facts context. The same key lets
-    the first request with Rust evidence reach and retire receipts that witnessed only the compiler.
-    """
+pub def compiler_generation_record(origin: str, compiler: str) -> SourceProjectionRecord:
+    """The compiler generation used across checked owners in this origin."""
     key = source_key(SourceFamily.CompilerGeneration, origin, "toolchain", "compiler")
-    return SourceProjectionRecord(key=key, text=f"{compiler}\nrust-facts {rust_facts}", start=0, end=0)
+    return SourceProjectionRecord(key=key, text=compiler, start=0, end=0)
 
 
 pub def project_source(

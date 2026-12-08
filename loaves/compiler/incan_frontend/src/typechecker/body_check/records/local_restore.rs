@@ -19,6 +19,9 @@ pub(super) fn restore_local(
     record_identities: &mut BTreeMap<String, CanonicalSymbolId>,
     row: &[String],
 ) -> Result<(), NodeBindingError> {
+    if row[0] == "native-read" {
+        return local.rust_record_reads.restore(row);
+    }
     if restore_delegated_row(positions, local, row)? {
         return Ok(());
     }

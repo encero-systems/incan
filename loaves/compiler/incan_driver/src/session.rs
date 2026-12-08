@@ -377,6 +377,13 @@ impl CompilationSession {
             "incan_driver::resolve_rust_facts"
         )
         .entered();
+        if let Some(selected) = &self.unit.graph_rust_records {
+            let uncovered = self.uncovered_rust_paths(paths)?;
+            let decoded =
+                LoafIndex::read_rust_abi_cache(selected).map_err(|error| CliError::failure(error.to_string()))?;
+            Arc::make_mut(&mut self.loaves).add_rust_fact_cache(&uncovered, decoded);
+            return Ok(());
+        }
         if self.checked_metadata && self.unit.rust_facts.is_some() {
             return self.resolve_admitted_rust_facts(paths);
         }
@@ -393,7 +400,7 @@ impl CompilationSession {
     }
 
     /// The paths of `paths`, and of stale shipped caches, that no Loaf or ABI cache holds, once every cache read held.
-    fn uncovered_rust_paths(&self, paths: &BTreeSet<String>) -> CliResult<BTreeSet<String>> {
+    pub fn uncovered_rust_paths(&self, paths: &BTreeSet<String>) -> CliResult<BTreeSet<String>> {
         let uncovered = paths
             .iter()
             .cloned()
@@ -878,7 +885,7 @@ impl CompilationSession {
 }
 
 /// The Rust paths a unit imports directly or names through `@rust.derive`.
-pub(crate) fn imported_rust_paths(modules: &[ParsedModule]) -> BTreeSet<String> {
+pub fn imported_rust_paths(modules: &[ParsedModule]) -> BTreeSet<String> {
     use incan_frontend::ast::{Declaration, DecoratorArg, Expr, ImportKind, Literal};
     let mut paths = BTreeSet::new();
     for module in modules {

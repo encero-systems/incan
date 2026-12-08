@@ -6,14 +6,14 @@ use incan_lang::interop::{RustItemKind, RustThreadSafety, RustTraitBound, rust_a
 use incan_lang::lang::traits::{self, TraitId};
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 
-use super::{ResolvedType, SymbolKind, TypeChecker, TypeInfo};
+use super::{ResolvedType, SymbolKind, TypeChecker, TypeInfo, rust_record_reads::RustReadMemo};
 use crate::resolved_type_subst::{substitute_resolved_type, type_param_subst_map};
 use quote::ToTokens;
 
 type Query = (ResolvedType, &'static str);
 
 /// Completed native queries contain no assumptions about an in-progress recursive proof.
-pub(super) type ThreadSafetyAnswers = HashMap<Query, Option<bool>>;
+pub(super) type ThreadSafetyAnswers = HashMap<Query, RustReadMemo<Option<bool>>>;
 
 impl TypeChecker {
     /// Resolve a source bound to a native marker without conflating a user-defined Send or Sync with Rust's trait.
@@ -94,21 +94,25 @@ impl ThreadSafety<'_> {
         }
         let query = (ty.clone(), marker);
         if let Some(proven) = self.checker.native_queries.thread_safety.borrow().get(&query) {
-            return *proven;
+            return proven.read(self.checker);
         }
         if !self.visiting.insert(query.clone()) {
             self.back_edges += 1;
             return Some(true);
         }
         let previous = self.back_edges;
-        let result = self.prove_type(ty, marker);
-        self.visiting.remove(&query);
-        if (previous == self.back_edges || self.visiting.is_empty()) && self.is_native_closed(ty) {
+        let ((result, reusable), memo) = RustReadMemo::capture(self.checker, || {
+            let result = self.prove_type(ty, marker);
+            self.visiting.remove(&query);
+            let reusable = (previous == self.back_edges || self.visiting.is_empty()) && self.is_native_closed(ty);
+            (result, reusable)
+        });
+        if reusable {
             self.checker
                 .native_queries
                 .thread_safety
                 .borrow_mut()
-                .insert(query, result);
+                .insert(query, memo.map(|(result, _)| result));
         }
         result
     }
@@ -335,7 +339,7 @@ impl ThreadSafety<'_> {
             _ => &recovered,
         };
         let key = rust_thread_safety_key(definition.as_deref().unwrap_or(&base));
-        let metadata = self.checker.loaves.rust_abi_item(&key)?;
+        let metadata = self.checker.lookup_rust_item_metadata_for_path(&key)?;
         let RustItemKind::ThreadSafety(evidence) = &metadata.kind else {
             return None;
         };

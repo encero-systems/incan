@@ -603,13 +603,15 @@ impl TypeChecker {
         }
         let key = (display.to_owned(), owner.to_owned());
         if let Some(resolved) = self.native_queries.native_signature_types.borrow().get(&key) {
-            return resolved.clone();
+            return resolved.read(self);
         }
-        let resolved = self.resolve_native_rust_signature_type(display, owner);
+        let (resolved, memo) = crate::typechecker::rust_record_reads::RustReadMemo::capture(self, || {
+            self.resolve_native_rust_signature_type(display, owner)
+        });
         self.native_queries
             .native_signature_types
             .borrow_mut()
-            .insert(key, resolved.clone());
+            .insert(key, memo);
         resolved
     }
 

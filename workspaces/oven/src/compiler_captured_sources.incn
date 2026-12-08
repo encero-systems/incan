@@ -29,6 +29,7 @@ from compiler_source_projection import (
     source_comments_key,
     source_family,
 )
+from compiler_rust_records import SelectedRustRecords, stage_selected_rust_records
 from core_process import executable
 from observation import FileMetadata, Ledger, observe, source_reading
 from jec import begin as begin_work, record as record_work
@@ -149,6 +150,7 @@ pub def prepare_captured_source_inputs(
         validated=validated,
     )
     staging.generation(compiler)?
+    staging.rust_records()?
     for input in inputs:
         if input.path.endswith(".incn") and input.role in [
             InputRole.Root, InputRole.Member, InputRole.ProjectMember, InputRole.Resolved,
@@ -180,11 +182,18 @@ model SourceStaging:
     moved: list[Tuple[str, str]] = []
 
     def generation(mut self, compiler: str) -> Result[None, str]:
-        """Stage the compiler and Rust inputs for the generation every checked record reads."""
-        generation = compiler_generation_record(self.origin, compiler, self.unit.rust_facts_context)
+        """Stage the compiler generation every checked record reads."""
+        generation = compiler_generation_record(self.origin, compiler)
         slot = encode_record_key(generation.key)?
         if stage_changed_projection(self.selected, self.prepared, slot, generation, self.positioned)?:
             self.changed.append(generation.key)
+        return Ok(None)
+
+    def rust_records(mut self) -> Result[None, str]:
+        """Stage changed Rust declarations before any checking recipient is selected."""
+        if self.unit.graph_rust_slots != "":
+            selected = SelectedRustRecords(cache=self.unit.graph_rust_cache, slots=self.unit.graph_rust_slots)
+            self.changed.extend(stage_selected_rust_records(self.selected, self.prepared, self.origin, selected)?)
         return Ok(None)
 
     def identity(mut self, path: str, project_member: bool) -> Result[Option[Tuple[str, str]], str]:
