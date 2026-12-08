@@ -1,0 +1,50 @@
+# behavior: appending, popping, removing, clearing, or inserting keys refuses a live alias of the collection's storage (RFC 129).
+# expect-diagnostic: INCAN-T0126
+
+def append_while_selected() -> int:
+    mut numbers = [1, 2]
+    mut selected = numbers[0]
+    numbers.append(3)
+    return selected
+
+
+def pop_while_selected() -> int:
+    mut numbers = [1, 2]
+    mut selected = numbers[0]
+    _ = numbers.pop()
+    return selected
+
+
+def remove_while_selected() -> int:
+    mut numbers = [1, 2]
+    mut selected = numbers[0]
+    numbers.remove(2)
+    return selected
+
+
+def clear_while_selected() -> int:
+    mut numbers = [1, 2]
+    mut selected = numbers[0]
+    numbers.clear()
+    return selected
+
+
+def insert_key_while_selected() -> int:
+    mut table: dict[str, int] = {"a": 1}
+    mut selected = table["a"]
+    table.insert("b", 2)
+    return selected
+
+
+def assign_key_while_selected() -> int:
+    mut table: dict[str, int] = {"a": 1}
+    mut selected = table["a"]
+    table["b"] = 2
+    return selected
+
+
+def clear_keys_while_selected() -> int:
+    mut table: dict[str, int] = {"a": 1}
+    mut selected = table["a"]
+    table.clear()
+    return selected
