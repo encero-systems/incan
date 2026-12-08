@@ -1,0 +1,10 @@
+# behavior: Checking one file resolves methods re-exported by its Loaf's own standard namespace prelude (#4248).
+# cli-commands:
+#   check src/main.incn --profile release --format json
+# expect-stderr:
+
+from std.interop import Answer
+
+
+def main() -> None:
+    println(Answer.value())
