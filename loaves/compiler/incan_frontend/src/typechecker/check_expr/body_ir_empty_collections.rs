@@ -114,25 +114,23 @@ impl TypeChecker {
         }
     }
 
-    /// Use the checked storage type of a previously settled receiver at an indexed read or write. The final lexical
-    /// audit authorizes publication at the initializer and every exactly identified receiver.
-    pub(in crate::typechecker) fn empty_collection_index_receiver(
+    /// Authorize an exact collection use and supply its type after a checked write fixed its element or entries.
+    /// The final lexical audit publishes that type at the initializer and every permitted receiver.
+    pub(in crate::typechecker) fn settled_empty_collection_receiver(
         &mut self,
         receiver: &Spanned<Expr>,
-        original: ResolvedType,
-    ) -> ResolvedType {
+    ) -> Option<ResolvedType> {
         if self.closure_depth != 0 {
-            return original;
+            return None;
         }
-        let Some(candidate) = self.empty_collection_receiver(receiver) else {
-            return original;
-        };
+        let candidate = self.empty_collection_receiver(receiver)?;
         candidate.permitted_reads.insert(receiver.span);
         match &candidate.arguments {
-            Some(arguments) if !candidate.invalidated => {
-                ResolvedType::Generic(candidate.collection_name.clone(), arguments.clone())
-            }
-            _ => original,
+            Some(arguments) if !candidate.invalidated => Some(ResolvedType::Generic(
+                candidate.collection_name.clone(),
+                arguments.clone(),
+            )),
+            _ => None,
         }
     }
 
