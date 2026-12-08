@@ -183,6 +183,7 @@ pub fn lower_ordinary_bodies(
             &mut names,
             &mut signatures,
         )?;
+        let positioned_content = admission.authenticated_positioned_content(owner, ordinary, positioned)?;
         report_admitted(
             admitted_records,
             record_report,
@@ -192,7 +193,7 @@ pub fn lower_ordinary_bodies(
             ordinary,
             page.inspect_placement,
             keyed.directory,
-            page.positioned_content(),
+            positioned_content,
         )?;
         if positioned && ordinary != 0 && ordinary == admission.finalized.len() && ordinary == page.events.len() {
             page.keep_finalized(admission.finalized);
@@ -371,6 +372,28 @@ pub struct ModuleAdmission<'a> {
 }
 
 impl ModuleAdmission<'_> {
+    /// Authorize compact publication only with a complete unplaced roster and authenticated backing bytes.
+    fn authenticated_positioned_content(
+        &self,
+        owner: &str,
+        ordinary: usize,
+        positioned: bool,
+    ) -> Result<Option<[u8; 32]>, crate::LoweringError> {
+        if !positioned
+            || ordinary == 0
+            || self.restored.len() != ordinary
+            || self.restored.iter().any(|member| member.placement.is_some())
+        {
+            return Ok(None);
+        }
+        if !self.page.current_positioned_bytes() {
+            return Err(crate::LoweringError::Admission(format!(
+                "positioned Plan page for {owner} differs from its selected content"
+            )));
+        }
+        Ok(self.page.positioned_content())
+    }
+
     /// Record a received product and the helper names emitted with it.
     fn report_product(&mut self, payload: &AdmittedPayload, frames: &[Function]) {
         self.products.push(AdmittedProduct {
@@ -825,7 +848,11 @@ fn restore_admitted(
         Err(reason) => return Admission::Missed(reason),
     };
     let (placed, encoded, previous) = (&payload.function, &payload.requests, &payload.event);
-    if previous.key != selected.key || previous.function != selected.function || previous.identity != selected.symbol {
+    if previous.key != selected.key
+        || previous.function != selected.function
+        || previous.identity != selected.symbol
+        || !admission.page.owns_event(&previous.module)
+    {
         return Admission::Missed("its page entry names another event");
     }
     let Some(resolved) = resolve_nominals(placed.nominals(), &keyed.nominals) else {

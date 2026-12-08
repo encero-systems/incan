@@ -207,6 +207,7 @@ pub use nominal_frames::namespace_nominal_frames;
 pub use nominal_records::{PlanFrameSource, RecordedLayouts};
 pub use plan_modules::{AuthenticatedWholeAdmission, PlanAdmissions, PlanModuleSelection};
 pub use plan_product_inputs::namespace_plan_frames;
+pub use record_plan_outputs::PublishedPlanAdmissions;
 pub use runtime_requirements::{RefusalPlanning, RuntimeRequirement};
 pub use trace_channel::emit as emit_engine_trace;
 
@@ -394,7 +395,7 @@ pub fn publish_plan_records(
     products: &str,
     report: &str,
     admissions: &PlanAdmissions,
-) -> Result<Option<incan_mir_plan_native::CompactAdmissionPin>, LoweringError> {
+) -> Result<PublishedPlanAdmissions, LoweringError> {
     record_plan_outputs::publish_plan_records(plan, products, report, admissions).map_err(LoweringError::Publication)
 }
 
@@ -405,6 +406,15 @@ pub fn read_plan_module_admissions(
     selection: Option<&PlanModuleSelection>,
 ) -> Result<Vec<AuthenticatedWholeAdmission>, LoweringError> {
     plan_modules::read_plan_module_admissions(products, selection).map_err(LoweringError::Admission)
+}
+
+/// Authenticate the exact emitted notes against the accepted selection, using no backing page payloads.
+/// A caller selects this when it already holds the lowering process's authenticated definitions.
+pub fn read_plan_module_admission_notes(
+    products: &std::path::Path,
+    selection: Option<&PlanModuleSelection>,
+) -> Result<Vec<AuthenticatedWholeAdmission>, LoweringError> {
+    plan_modules::read_plan_module_admission_notes(products, selection).map_err(LoweringError::Admission)
 }
 
 /// Whether a plan type is an ordinary or sized numeric carrier, shared with native owned-result validation.
