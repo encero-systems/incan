@@ -19,6 +19,9 @@ from graph_cache import content_facts, interface_inputs, is_unchecked, publish_u
 from graph_exports import claim_export, exported, pending_export, publish_export as admit_export
 from publication import publish, publish_binary
 from rust_metadata_admission import RustMetadataInputs, write_metadata_unit
+from rust_library_items import append_linked_record_sets
+from rust_manifest import rust_facet
+from compiler_rust_records import supports_rust_records
 from unit_freshness import (
     published_artifact_files,
     compiler_fingerprint,
@@ -121,6 +124,10 @@ pub def inspect_incan_with_unit(
     )?
     if source.name() == "lib.incn":
         unit.kind = "library"
+    if len(built) > 0:
+        owned = rust_facet(unit.project_root, false, reader)?
+        if owned.kind != "" and owned.crate_name in built and owned.crate_name not in unit.rust_crates:
+            unit.rust_crates.append(owned.crate_name)
     metadata_only = metadata is not None
     mut checked_loaves = source_loaves.clone()
     mut reads_rust_facts = false
@@ -349,6 +356,8 @@ pub def prepared_unit(
         native = built[name]
         ready.externs = [item for item in ready.externs if item.name != name] + [native]
         ready.search.append(Path(native.path).parent().0)
+    if supports_rust_records(toolchain):
+        append_linked_record_sets(ready.externs, ready.rust_crates, ready.rust_abi)?
     return Ok(ready)
 
 
