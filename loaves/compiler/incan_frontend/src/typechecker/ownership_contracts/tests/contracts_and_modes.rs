@@ -305,43 +305,28 @@ fn place_migration_requires_writable_source() -> Result<(), Box<dyn std::error::
     let checker = checked(
         "model Page:\n    title: str\ndef main() -> None:\n    page = Page(title=\"old\")\n    mut title = page.title\n    title = \"new\"\n",
     )?;
-    let warning = checker
-        .warnings
+    let error = checker
+        .errors
         .iter()
-        .find(|warning| warning.stable_code() == Some("INCAN-T0125"))
-        .ok_or("missing INCAN-T0125")?;
-    assert!(checker.errors.is_empty(), "{:?}", checker.errors);
-    assert!(
-        warning.message.contains("a writable alias requires a writable source"),
-        "{warning:?}"
-    );
-    assert_eq!(warning.primary_label(), Some("this place is copied into 'title'"));
-    assert_eq!(warning.related_spans().len(), 1);
+        .find(|error| error.stable_code() == Some("INCAN-T0126"))
+        .ok_or("missing INCAN-T0126")?;
+    assert!(error.message.contains("requires access not granted"), "{error:?}");
+    assert_eq!(error.related_declarations().len(), 1, "{error:?}");
     Ok(())
 }
 
-/// Keep a warning only when a later reachable source read could observe a write through the loan.
+/// A later source read after the last alias use observes the write without a migration warning.
 #[test]
-fn place_migration_warns_when_source_observes_write() -> Result<(), Box<dyn std::error::Error>> {
+fn place_migration_allows_source_read_after_loan() -> Result<(), Box<dyn std::error::Error>> {
     let checker = checked(
         "model Page:\n    count: int\ndef changed() -> int:\n    mut page = Page(count=1)\n    mut value: int = page.count\n    value = 2\n    return page.count\ndef independent(flag: bool) -> int:\n    mut page = Page(count=1)\n    mut value = page.count\n    if flag:\n        value = 2\n        return value\n    return page.count\n",
     )?;
     assert!(checker.errors.is_empty(), "{:?}", checker.errors);
-    let warnings: Vec<_> = checker
-        .warnings
-        .iter()
-        .filter(|w| w.stable_code() == Some("INCAN-T0125"))
-        .collect();
-    let [warning] = warnings.as_slice() else {
-        return Err(format!("expected one observable write: {warnings:?}").into());
-    };
     assert!(
-        warning
-            .message
-            .contains("a later read of the source would see the write"),
-        "{warning:?}"
+        !checker.warnings.iter().any(|w| w.stable_code() == Some("INCAN-T0125")),
+        "{:?}",
+        checker.warnings
     );
-    assert_eq!(warning.related_spans().len(), 2);
     Ok(())
 }
 
@@ -352,18 +337,17 @@ fn place_migration_reports_live_conflict_sites() -> Result<(), Box<dyn std::erro
         "model Page:\n    count: int\ndef replace() -> int:\n    mut page = Page(count=1)\n    let value = page.count\n    page = Page(count=2)\n    return value\ndef change() -> int:\n    mut values = [1]\n    value = values[0]\n    values[0] = 2\n    return value\ndef read() -> int:\n    mut page = Page(count=1)\n    mut value = page.count\n    before = page.count + 1\n    return before + value\n",
         "model Title:\n    text: str\ndef append() -> str:\n    mut title = Title(text=\"ink\")\n    saved = title.text\n    title.text += \"well\"\n    return saved\n",
     ))?;
-    assert!(checker.errors.is_empty(), "{:?}", checker.errors);
+    let [error] = checker.errors.as_slice() else {
+        return Err(format!("expected one writable-loan error: {:?}", checker.errors).into());
+    };
+    assert_eq!(error.stable_code(), Some("INCAN-T0126"));
+    assert_eq!(error.related_spans().len(), 2, "{error:?}");
     let warnings: Vec<_> = checker
         .warnings
         .iter()
         .filter(|w| w.stable_code() == Some("INCAN-T0125"))
         .collect();
-    let reasons = [
-        "is replaced or moved",
-        "is changed",
-        "is separately accessed",
-        "is changed",
-    ];
+    let reasons = ["is replaced or moved", "is changed", "is changed"];
     assert_eq!(warnings.len(), reasons.len(), "{warnings:?}");
     for (warning, reason) in warnings.iter().zip(reasons) {
         assert!(warning.message.contains(reason), "{warning:?}");
@@ -402,28 +386,11 @@ fn place_migration_uses_checked_receiver_permissions() -> Result<(), Box<dyn std
     let checker = checked(
         "class Page:\n    count: int\n    property stored -> int:\n        mut value = self.count\n        return value\n    def change(mut self) -> None:\n        mut local = self.count\n        local = 2\n",
     )?;
-    assert!(checker.errors.is_empty(), "{:?}", checker.errors);
-    let warnings: Vec<_> = checker
-        .warnings
-        .iter()
-        .filter(|w| w.stable_code() == Some("INCAN-T0125"))
-        .collect();
-    assert_eq!(warnings.len(), 2, "{warnings:?}");
-    assert!(
-        warnings
-            .iter()
-            .any(|warning| warning.message.contains("requires a writable source"))
-    );
-    let method = warnings
-        .iter()
-        .find(|warning| warning.message.contains("a later read of the source"))
-        .ok_or("missing caller-observed write")?;
-    assert!(
-        method
-            .related_spans()
-            .iter()
-            .any(|site| site.label.contains("caller can read"))
-    );
+    let [error] = checker.errors.as_slice() else {
+        return Err(format!("expected only the getter to be refused: {:?}", checker.errors).into());
+    };
+    assert_eq!(error.stable_code(), Some("INCAN-T0126"));
+    assert!(error.message.contains("requires access not granted"), "{error:?}");
     Ok(())
 }
 
@@ -433,13 +400,16 @@ fn place_migration_preserves_tuple_slot_permissions() -> Result<(), Box<dyn std:
     let checker = checked(
         "def shared() -> int:\n    mut pair = (1, 2)\n    let left, right = pair\n    println(pair[-1])\n    return left + right\ndef writable() -> int:\n    mut pair = (1, 2)\n    mut left, right = pair\n    mut first = pair[0]\n    return left + right + first\n",
     )?;
-    assert!(checker.errors.is_empty(), "{:?}", checker.errors);
+    let [error] = checker.errors.as_slice() else {
+        return Err(format!("expected the scalar index to be refused: {:?}", checker.errors).into());
+    };
+    assert_eq!(error.stable_code(), Some("INCAN-T0126"));
     let warnings: Vec<_> = checker
         .warnings
         .iter()
         .filter(|w| w.stable_code() == Some("INCAN-T0125"))
         .collect();
-    assert_eq!(warnings.len(), 3, "{warnings:?}");
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
     for warning in warnings {
         assert!(warning.message.contains("requires a writable source"), "{warning:?}");
     }

@@ -484,6 +484,39 @@ fn native_value_types_roundtrip_by_local_identity() -> Result<(), Box<dyn std::e
     Ok(())
 }
 
+/// A writable alias in an ordinary body replays as the same source proof and retains its local destination.
+#[test]
+fn ordinary_place_alias_graph_replays_its_local_loan() -> Result<(), Box<dyn std::error::Error>> {
+    let source =
+        "def through() -> int:\n    mut source = 1\n    mut alias = source\n    alias = 2\n    return source\n";
+    let (program, checker, owner) = fixture(source, "through")?;
+    let positions = Positions::new(&checker, &program, owner, false)?;
+    let row = checker
+        .produced_final_record(owner)
+        .and_then(|fields| {
+            fields
+                .iter()
+                .find(|row| row.first().is_some_and(|family| family == "input-flow"))
+        })
+        .ok_or("missing ordinary place graph")?;
+    assert_eq!(row.get(3).map(String::as_str), Some("9"));
+    let mut local = BodyLocal {
+        owner,
+        ..BodyLocal::default()
+    };
+    restore(&positions, &mut local, row)?;
+    let restored = local.protocols.explicit_input_flow.values().collect::<Vec<_>>();
+    let [InputFlow::Checked { graph, analysis }] = restored.as_slice() else {
+        return Err("missing checked ordinary place graph".into());
+    };
+    assert!(
+        graph.ordinary_place_aliases && graph.local_loans.len() == 1,
+        "{graph:?}"
+    );
+    assert!(analysis.conflicts.is_empty(), "{analysis:?}");
+    Ok(())
+}
+
 /// A graph with an invalid entry restores only as its exact recomputed refusal, never as successful analysis.
 #[test]
 fn invalid_graph_restore_requires_the_exact_analysis_fault() -> Result<(), Box<dyn std::error::Error>> {

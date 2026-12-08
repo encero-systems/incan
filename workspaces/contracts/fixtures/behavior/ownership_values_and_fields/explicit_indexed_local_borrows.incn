@@ -1,6 +1,8 @@
-# behavior: Explicit indexed locals alias their elements and fields across reads and writes (#4119).
+# behavior: Indexed locals keep their original elements and fields through repeated reads and conditional writes (#4119, #3531).
 # expect-stdout:
 #  indexed local borrows passed
+
+from std.fs import Path
 
 model Item:
     name: str
@@ -10,6 +12,43 @@ model Catalog:
     items: list[Item]
     named: Dict[int, Item]
     names: Dict[int, str]
+
+
+model Entry:
+    kind: str
+    key: str
+    target: str
+    declaration: str
+
+
+class Index:
+    pub entries: Dict[str, Entry]
+
+    pub def join(mut self, names: Dict[str, str]) -> None:
+        """Join reference entries to their declarations."""
+        for identifier in [key for key in self.entries.keys()]:
+            mut entry = self.entries[identifier]
+            if entry.kind == "declaration":
+                continue
+            mut name = ""
+            for target in [entry.target, entry.declaration]:
+                if target in names:
+                    name = names[target]
+            if name != "":
+                entry.key = name
+                self.entries[identifier] = entry
+
+
+model ByteBuffers:
+    values: Dict[str, bytes]
+
+    def count(self, key: str, short: bool) -> int:
+        """Lend the same indexed byte buffer to readers on either branch."""
+        let selected: Borrowed[bytes] = self.values[key]
+        if short:
+            return read_bytes(key, selected)
+        return len(selected)
+
 
 def item_name(item: Borrowed[Item]) -> str:
     """Read the selected item through its loan."""
@@ -39,10 +78,16 @@ def borrow_dictionary_places(mut items: BorrowedMut[Dict[str, Item]]) -> None:
     key = "a"
     let item: Borrowed[Item] = items[key]
     assert item_name(item) == "one"
+    if let Some(found) = items.get("a"):
+        assert found.name == "one"
     let exclusive_item: BorrowedMut[Item] = items["a"]
     assert item_name(exclusive_item) == "one"
     let name: Borrowed[str] = items[key].name
     assert name == "one"
+    assert name[len("o"):] == "ne"
+    mut names: list[str] = []
+    names.append(name)
+    assert names == ["one"]
     let exclusive_name: BorrowedMut[str] = items["a"].name
     assert exclusive_name == "one"
     mut writable_name: BorrowedMut[str] = items["a"].name
@@ -78,6 +123,36 @@ def borrow_scalar_places() -> None:
     assert named[0] == 4
 
 
+def join_dictionary_entries() -> None:
+    """Keep the loop's key available across branches and a write through the entry alias."""
+    mut index = Index(entries={
+        "d": Entry(kind="declaration", key="old", target="", declaration=""),
+        "r": Entry(kind="reference", key="", target="d", declaration=""),
+    })
+    index.join({"d": "stable"})
+    assert index.entries["d"].key == "old"
+    assert index.entries["r"].key == "stable"
+
+
+def wrapped_path(owner: Path) -> str:
+    """Read the wrapped string through a checked local loan."""
+    let selected: Borrowed[Path] = owner
+    return selected.0
+
+
+def read_bytes(key: str, value: bytes) -> int:
+    """Observe both inputs borrowed by the caller."""
+    return len(key) + len(value)
+
+
+def measure_delta(changes: Dict[str, list[int]], key: str) -> int:
+    """Read both list positions through the selected dictionary element."""
+    let delta: Borrowed[list[int]] = changes[key]
+    if delta[0] < 0:
+        return delta[0]
+    return delta[0] + delta[1]
+
+
 def main() -> None:
     """Exercise native list, dictionary, and field borrows through explicit locals."""
     mut items = [Item(name="one"), Item(name="two")]
@@ -88,4 +163,11 @@ def main() -> None:
     borrow_catalog_places(catalog)
     assert catalog.names[0] == "one"
     borrow_scalar_places()
+    join_dictionary_entries()
+    assert wrapped_path(Path("tree")) == "tree"
+    buffers = ByteBuffers(values={"buffer": b"ink"})
+    assert buffers.count("buffer", true) == 9
+    assert buffers.count("buffer", false) == 3
+    assert measure_delta({"file": [2, 3]}, "file") == 5
+    assert measure_delta({"binary": [-1, 0]}, "binary") == -1
     println("indexed local borrows passed")

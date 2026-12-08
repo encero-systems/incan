@@ -463,7 +463,8 @@ fn slice_read(
     }
 }
 
-/// A checked projected read borrows its parent: materialize only the selected value, never the still-owned parent.
+/// Preserve shared nominal storage as a reference until a typed boundary requests ownership. For projected values
+/// that materialize here, copy only the selected value and keep its parent initialized.
 fn borrowed_target_read(
     builder: &mut Builder,
     target: Place,
@@ -490,13 +491,14 @@ fn borrowed_target_read(
             Projection::Field(..) | Projection::VariantField(..) | Projection::Fields(_) => {
                 return clone_nominal_operand(builder, target, span);
             }
-            Projection::DerefField(..) | Projection::DerefFields(_) => {
+            Projection::Whole | Projection::Deref(_) | Projection::DerefField(..) | Projection::DerefFields(_) => {
                 return shared_nominal_read(builder, target, span);
             }
             _ => {}
         },
         PlanType::Model(..) => match target.projection {
-            Projection::Whole | Projection::VariantField(..) => {}
+            Projection::Whole => return shared_nominal_read(builder, target, span),
+            Projection::VariantField(..) => {}
             _ => {
                 if reads_through_reference(&target) {
                     return shared_nominal_read(builder, target, span);
