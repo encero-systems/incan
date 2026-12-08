@@ -173,6 +173,8 @@ impl TraitEvidence<'_> {
     fn source_evidence(&self, ty: &ResolvedType, path: &str) -> Option<bool> {
         let derive = if self.checker.rust_trait_matches(path, TraitId::Clone) {
             DeriveId::Clone
+        } else if self.checker.rust_trait_matches(path, TraitId::Eq) {
+            DeriveId::Eq
         } else if derives::rust_ownership_trait_paths(DeriveId::Copy)
             .iter()
             .any(|candidate| self.checker.rust_trait_identity(candidate) == self.checker.rust_trait_identity(path))
