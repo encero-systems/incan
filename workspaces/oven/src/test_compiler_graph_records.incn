@@ -243,16 +243,15 @@ pub def test_certified_module_owner_overlap_and_partial_cycle() -> Result[None, 
     assert len(selection.covered.owners) == 1
     assert len(select_plan_modules(graph, origin, [], [owner], namespaces.complete, unchanged_positions)?.covered.owners) == 0
     assert len(select_plan_modules(graph, origin, [], [], incomplete.complete, unchanged_positions)?.covered.owners) == 0
-    event = LoweringEvent(identity="native-left-read", key=token, function="read", product=b"product", module="left", reused=true)
+    mut event = LoweringEvent(identity="native-left-read", key=token, function="read", product=b"product", module="left", reused=true)
     assert selection.covered.lowering_demands([event], set(), set(["left"])) == []
     assert selection.covered.lowering_demands([event], set(), set()) == [owner]
-    mut fresh_event = event.clone()
-    fresh_event.reused = false
-    assert selection.covered.lowering_demands([fresh_event], set(), set(["left"])) == [owner]
-    assert selection.covered.lowering_demands([fresh_event], set([owner]), set()) == []
-    mut entry = event.clone()
-    entry.role = "entry"
-    assert selection.covered.lowering_demands([entry], set(), set(["left"])) == [owner]
+    event.reused = false
+    assert selection.covered.lowering_demands([event], set(), set(["left"])) == [owner]
+    assert selection.covered.lowering_demands([event], set([owner]), set()) == []
+    event.reused = true
+    event.role = "entry"
+    assert selection.covered.lowering_demands([event], set(), set(["left"])) == [owner]
     checking = ReadScope(snapshot=graph.digest, profile=CHECKER_PROFILE)
     checked = PreparedBodyRecordSource.open(checking)
     for declaration in [owner, "function:other::read|signature"]:
