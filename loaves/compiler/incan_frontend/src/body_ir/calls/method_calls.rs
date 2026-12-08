@@ -373,6 +373,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             }
             ty = super::returned_views::reference_authored_component(ty, access, &component);
         }
+        self.retain_unobservable_clone(&target, &call_args, &ty, hir_span_value);
         let result = self.push_call_temp(
             bir::Callee::Method(target),
             call_args,

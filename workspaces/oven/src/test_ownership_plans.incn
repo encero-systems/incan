@@ -307,6 +307,79 @@ pub def test_a_value_read_once_on_each_path_is_transferred_at_that_read() -> Res
     return Ok(None)
 
 
+const MIGRATED_OWNED_INPUT: str = """@derive(Clone)
+enum Item:
+    Integer(int)
+    Table(list[Item])
+
+    pub def is_table(self) -> bool:
+        match self:
+            Item.Table(_) => return true
+            _ => return false
+
+    pub def child_count(self) -> int:
+        match self:
+            Item.Table(children) => return len(children)
+            _ => return 0
+
+    pub def child(self, key: int) -> Option[Item]:
+        match self:
+            Item.Table(children) =>
+                if key < 0 or key >= len(children):
+                    return None
+                return Some(children[key].clone())
+            _ => return None
+
+def select_owned(item: Item) -> Item:
+    mut current = item.clone()
+    if current.is_table():
+        return current
+    current = Item.Integer(0)
+    return current
+
+def clear(item: Item) -> int:
+    mut current = item.clone()
+    current = Item.Table([])
+    return current.child_count()
+
+def take_child(item: Item, key: int) -> bool:
+    mut current = item.clone()
+    match current.child(key):
+        Some(child) => current = child
+        None => return false
+    return current.is_table()
+
+class Holder:
+    pub item: Item
+
+def snapshot(mut holder: Holder) -> bool:
+    current = holder.item.clone()
+    holder.item = Item.Integer(0)
+    return current.is_table()
+
+def main() -> None:
+    println(select_owned(Item.Table([Item.Integer(4)])).is_table())
+    println(clear(Item.Table([Item.Integer(4)])))
+    println(take_child(Item.Table([Item.Table([])]), 0))
+    mut holder = Holder(item=Item.Table([Item.Integer(4)]))
+    println(snapshot(holder))
+    println(holder.item.is_table())
+"""
+
+
+pub def test_last_use_derived_clone_matches_an_owned_input() -> Result[None, str]:
+    """The migration's clone can transfer an unused owner, and an independent field snapshot remains a copy."""
+    explicit = MIGRATED_OWNED_INPUT.replace("mut current = item.clone()", "mut current: Owned[Item] = item")
+    expected = "true\n0\ntrue\ntrue\nfalse"
+    explicit_report = plan_report("explicit_owned_input", explicit, expected)?
+    migrated_report = plan_report("migrated_owned_input", MIGRATED_OWNED_INPUT, expected)?
+    for function in ["select_owned", "clear", "take_child"]:
+        planned = clones(migrated_report, function)?
+        assert planned == 0 and planned == clones(explicit_report, function)?, f"{function}: {planned} clones"
+    assert clones(migrated_report, "snapshot")? == 1
+    return Ok(None)
+
+
 const FIELD_PATHS: str = """pub enum Value:
     Empty
     Many(str, list[Value])
