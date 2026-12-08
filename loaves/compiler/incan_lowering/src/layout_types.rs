@@ -633,9 +633,6 @@ fn layout_tuple_type(
     elements: &[IncanType],
     intrinsics: &[EnumDeclaration],
 ) -> Result<PlanType, String> {
-    if elements.len() == 1 {
-        return Err("a one-element tuple cannot be represented as a scalar".into());
-    }
     let mut types: Vec<TupleElement> = Vec::with_capacity(elements.len());
     for element in elements {
         let resolved = native_source_type(constructors, nominals, enums, unions, element, intrinsics, "")?;
