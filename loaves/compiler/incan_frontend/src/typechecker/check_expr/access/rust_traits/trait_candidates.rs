@@ -5,7 +5,6 @@ use super::{
     RustPathMethodCall, RustTraitAssoc, RustTypeInfo, TraitCandidate, TypeChecker, contextual_integer_literal_fits,
     numerics, render_resolved_type_as_rust_arg,
 };
-use crate::diagnostics::errors::{self, GenericBoundTarget, TypeArgumentOrigin};
 use incan_lang::lang::traits::TraitId;
 
 impl TypeChecker {
@@ -744,17 +743,8 @@ impl TypeChecker {
         if call.method == "clone"
             && let Some((trait_path, _)) = selected.path.rsplit_once("::")
             && self.rust_trait_matches(trait_path, TraitId::Clone)
-            && self.native_trait_evidence(&selected.self_type, trait_path) == Some(false)
+            && self.refuse_disproved_native_trait(&selected.self_type, trait_path, &[], &selected.path, call.span)
         {
-            self.errors.push(errors::generic_bound_not_satisfied(
-                &selected.path,
-                "Self",
-                trait_path,
-                GenericBoundTarget::Trait,
-                &self.diagnostic_source_type(&selected.self_type),
-                TypeArgumentOrigin::Inferred,
-                call.span,
-            ));
             return Some(());
         }
         let has_receiver = Self::rust_signature_has_receiver(&selected.signature);

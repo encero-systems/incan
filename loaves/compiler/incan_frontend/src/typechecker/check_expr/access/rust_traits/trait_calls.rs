@@ -351,6 +351,10 @@ impl TypeChecker {
         {
             return None;
         }
+        let path = format!("{}::{}", call.rust_path, call.method);
+        if self.refuse_disproved_native_trait(&owner, call.rust_path, &trait_arguments, &path, call.span) {
+            return Some(ResolvedType::Unknown);
+        }
         let displays = bindings
             .iter()
             .map(|(name, value)| (name.as_str(), render_resolved_type_as_rust_arg(value)))
@@ -372,7 +376,7 @@ impl TypeChecker {
             self.validate_exclusive_rust_receiver(call.receiver_expr, call.span);
         }
         let selected = TraitCandidate {
-            path: format!("{}::{}", call.rust_path, call.method),
+            path,
             signature,
             arguments: native_arguments,
             self_type: owner,

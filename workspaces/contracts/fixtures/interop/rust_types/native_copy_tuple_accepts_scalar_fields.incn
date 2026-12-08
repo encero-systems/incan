@@ -1,0 +1,11 @@
+# behavior: A tuple with Copy scalar fields satisfies an imported Rust Copy bound (#4177)
+# expect-stdout:
+#   17
+
+from rust::std::marker import Copy as RustCopy
+
+def needs_copy[T with RustCopy](value: T) -> int:
+    return 17
+
+def main() -> None:
+    println(needs_copy((9, 8)))
