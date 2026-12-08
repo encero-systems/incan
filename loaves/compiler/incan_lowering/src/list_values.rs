@@ -33,7 +33,7 @@ use crate::hashed_collections::{cloned_collection, collection_place_value, colle
 use crate::list_iteration::{
     frozen_dictionary_element, frozen_list_snapshot, frozen_list_snapshot_type, list_root_place, own_frozen_read,
 };
-use crate::list_methods::materialized_receiver;
+use crate::list_methods::{materialized_receiver, take_ended_list_item};
 use crate::lists::{is_owned_list, list_element, list_shape, require_list_shape};
 use crate::model_lists::model_list_read;
 use crate::models::field_steps;
@@ -199,6 +199,16 @@ pub fn value_operand(builder: &mut Builder, value: &SourceOperand, span: &Source
     }
     if let Some(global) = read.place.global() {
         return read_static(builder, &read.place, global, read.fact, span);
+    }
+    if read.fact == OwnershipFact::Move
+        && read.last_use
+        && matches!(read.place.projection.as_slice(), [PlaceElem::Index(_)])
+    {
+        let storage = list_base_place(builder, &read.place, span)?;
+        if builder.owned.contains(&storage.local) && is_owned_list(&place_type(&builder.locals, &storage)) {
+            let index = list_index_operand(builder, &read.place, 0, span)?;
+            return take_ended_list_item(builder, storage, index, span);
+        }
     }
     if let Some(item) = element_read(builder, &read.place, span)? {
         return Ok(item);

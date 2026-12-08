@@ -335,6 +335,49 @@ fn list_method_signature(
     })
 }
 
+/// Move the selected child out of an owned list at its final read. The checked index keeps ordinary list bounds and
+/// negative-index behavior. No remaining observer can see the order of the unselected children.
+pub fn take_ended_list_item(
+    builder: &mut Builder,
+    storage: Place,
+    index: Operand,
+    span: &SourceSpan,
+) -> Result<Operand, String> {
+    let PlanType::List(leaf, depth) = place_type(&builder.locals, &storage) else {
+        return Err("invalid Body IR ownership of final list selection".into());
+    };
+    let element = list_element(&leaf, depth);
+    let reference = PlanType::ListMutRef(leaf.clone(), depth);
+    let (swap, _, unit, mut swap_types) = list_method_signature(ListMethodId::Swap, &leaf, depth, 3)?;
+    swap_types.insert(0, reference.clone());
+    let swapped = temporary(builder, unit.clone(), span);
+    let loan = list_borrow(builder, storage.clone(), true, span)?;
+    list_call(
+        builder,
+        swap,
+        element.clone(),
+        swap_types,
+        unit,
+        vec![loan, index, literal(Constant::Int(-1), span)],
+        swapped,
+        span,
+    );
+    let (pop, _, result, _) = list_method_signature(ListMethodId::Pop, &leaf, depth, 1)?;
+    let selected = temporary(builder, result.clone(), span);
+    let loan = list_borrow(builder, storage, true, span)?;
+    list_call(
+        builder,
+        pop,
+        element,
+        vec![reference],
+        result,
+        vec![loan],
+        selected.clone(),
+        span,
+    );
+    Ok(read_place(selected, true, span))
+}
+
 /// Lower one checker-selected list operation without interpreting its source or canonical spelling. A lent slice
 /// receiver reads through its slice route (`lower_slice_method`).
 pub fn lower_list_method(

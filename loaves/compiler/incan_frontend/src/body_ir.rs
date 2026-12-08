@@ -654,6 +654,7 @@ pub use union_layouts::reaches_union;
 
 mod bodies;
 mod derived_clone_copies;
+mod derived_cursors;
 mod enum_types;
 mod opaque_returns;
 mod parameter_types;
