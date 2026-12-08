@@ -11,12 +11,12 @@ use incan_frontend::typechecker::executable_frames::restore_graph_executable_nam
 use incan_semantics_core::body_ir::BodyIrModule;
 use internal_models::{GraphNamespaceView, NamespaceReference};
 use internal_models_native::namespace_layout_records::NamespacePlanningProjection;
-use internal_models_native::{MappedView, PreparedWireReader, decode_prepared_checked_projection};
+use internal_models_native::{MappedView, PreparedWireReader};
 use sha2::{Digest, Sha256};
 
 use super::CheckedProgram;
 use super::graph_scope_access::GraphScopeAccess;
-use super::namespace_admission::{FrameAccess, ResidentInterfaces, admit_header};
+use super::namespace_admission::{FrameAccess, PlanningFrames, ResidentInterfaces, admit_header};
 use super::namespace_crumb;
 use super::namespace_layout_pages::{LayoutPages, admit_layouts, needs_layouts, reference_for};
 use crate::byte_lengths::recorded_length;
@@ -61,7 +61,7 @@ struct SelectedBody {
     wire_bytes: usize,
     executable_scopes: Vec<ExecutableScopeWitness>,
     /// Exact authored bytes held only until the backend returns a reusable decoded body.
-    authored: Option<Vec<u8>>,
+    authored: Option<MappedView>,
     preparation: Option<NamespacePlanningProjection>,
 }
 
@@ -74,7 +74,7 @@ struct ResidentBody {
 /// parts of the decoded representation into an invocation-specific context.
 enum ResidentBodyIr {
     Decoded(BodyIrModule),
-    Authored(Vec<u8>),
+    Authored(MappedView),
 }
 
 struct ResidentBodies {
@@ -82,6 +82,7 @@ struct ResidentBodies {
     values: HashMap<String, ResidentBody>,
     wire_bytes: usize,
     installed_interfaces: Arc<ResidentInterfaces>,
+    planning: PlanningFrames,
 }
 
 static RESIDENT: Mutex<Option<ResidentBodies>> = Mutex::new(None);
@@ -135,7 +136,6 @@ impl NamespacePages {
         if frames.is_none() && layouts.is_none() {
             return Ok(Self::with_selection(
                 Vec::new(),
-                None,
                 bakery,
                 project,
                 retain_bodies,
@@ -145,15 +145,15 @@ impl NamespacePages {
         let bakery = bakery
             .and_then(Path::to_str)
             .ok_or("namespace frame references require a UTF-8 Bakery anchor")?;
-        let access = FrameAccess::new(incan_worker_host_native::namespace_frame_reader(bakery));
         let mut selection = Self::with_selection(
             frames.unwrap_or_default(),
-            Some(access.clone()),
             Some(Path::new(bakery)),
             project,
             retain_bodies,
             scope_access,
         );
+        let access = FrameAccess::new(bakery, selection.take_planning());
+        selection.access = Some(access.clone());
         selection.headers = read_references(directory, &namespace_header_reference_filename(), namespace_header_key)?
             .unwrap_or_default();
         selection.interfaces = read_references(
@@ -179,7 +179,6 @@ impl NamespacePages {
     /// Retain decoded Body IR only under the exact addresses selected for this request.
     fn with_selection(
         references: Vec<NamespaceReference>,
-        access: Option<FrameAccess>,
         bakery: Option<&Path>,
         project: &Path,
         retain_bodies: bool,
@@ -197,12 +196,14 @@ impl NamespacePages {
                 values: HashMap::new(),
                 wire_bytes: 0,
                 installed_interfaces: Arc::default(),
+                planning: PlanningFrames::default(),
             });
             if &contents.scope != scope {
                 contents.scope = scope.clone();
                 contents.values.clear();
                 contents.wire_bytes = 0;
                 contents.installed_interfaces = Arc::default();
+                contents.planning = PlanningFrames::default();
             }
             contents.values.retain(|source, cached| {
                 references
@@ -219,7 +220,7 @@ impl NamespacePages {
             headers: Vec::new(),
             interfaces: Vec::new(),
             layouts: None,
-            access,
+            access: None,
             scope,
             installed_interfaces,
             admissions: Mutex::default(),
@@ -260,15 +261,10 @@ impl NamespacePages {
                 ResidentBodyIr::Authored(bytes) => {
                     let _decode = tracing::trace_span!(
                         target: "incan::invocation", "incan_rustc_driver::decode_resident_namespace_body_ir",
-                        module = source, bytes = bytes.len(),
+                        module = source, bytes = bytes.0.len(),
                     )
                     .entered();
-                    let reader = EXECUTABLE_NAMESPACE
-                        .as_ref()
-                        .map_err(|error| RecordAdapterFault::InvalidField(error.clone()))?;
-                    let value =
-                        decode_prepared_checked_projection(reader, &bytes).map_err(RecordAdapterFault::InvalidField)?;
-                    let body = self.restore_typed_body(value, source, &mut retained.selected.executable_scopes)?;
+                    let body = self.decode_body_view(&bytes, source, &mut retained.selected.executable_scopes)?;
                     retained.selected.authored = Some(bytes);
                     body
                 }
@@ -513,7 +509,7 @@ impl NamespacePages {
         &self,
         header: Arc<GraphNamespaceHeader>,
         value: String,
-        body_ir: Vec<u8>,
+        body_ir: MappedView,
         executable_scopes: Vec<ExecutableScopeWitness>,
         preparation: Option<NamespacePlanningProjection>,
     ) {
@@ -524,7 +520,7 @@ impl NamespacePages {
                 digest: NamespaceDigest { frame: None, value },
                 header: Some(header),
                 interface_digest: None,
-                wire_bytes: body_ir.len(),
+                wire_bytes: body_ir.0.as_bytes().len(),
                 executable_scopes,
                 authored: Some(body_ir),
                 preparation,
@@ -636,6 +632,7 @@ impl NamespacePages {
 
     /// Preserve the available authored bytes under the same bound, after giving decoded bodies first admission.
     pub(super) fn settle(&self) {
+        self.keep_planning();
         let pending = self
             .checked
             .lock()
@@ -645,6 +642,24 @@ impl NamespacePages {
             if let Some(body) = selected.authored.take() {
                 self.keep(source, selected, || ResidentBodyIr::Authored(body));
             }
+        }
+    }
+
+    /// Move the previous planning views into the reader without retaining a second mapping directory.
+    fn take_planning(&self) -> Option<PlanningFrames> {
+        let scope = self.scope.as_ref()?;
+        let mut resident = RESIDENT.lock().ok()?;
+        let held = resident.as_mut().filter(|held| &held.scope == scope)?;
+        Some(std::mem::take(&mut held.planning))
+    }
+
+    /// Settle the verified views used this activation beside the namespace cache for the same program.
+    fn keep_planning(&self) {
+        if let (Some(scope), Some(planning)) = (&self.scope, self.access.as_ref().and_then(FrameAccess::take_planning))
+            && let Ok(mut resident) = RESIDENT.lock()
+            && let Some(held) = resident.as_mut().filter(|held| &held.scope == scope)
+        {
+            held.planning = planning;
         }
     }
 
@@ -658,11 +673,16 @@ impl NamespacePages {
         let Some(held) = resident.as_mut().filter(|held| &held.scope == scope) else {
             return;
         };
-        if held.values.len() >= RETAINED_NAMESPACES || held.wire_bytes + selected.wire_bytes > RETAINED_BODY_BYTES {
+        let previous = held.values.get(&source);
+        let replaced_bytes = previous.map_or(0, |held| held.selected.wire_bytes);
+        let next_bytes = held.wire_bytes - replaced_bytes;
+        if (previous.is_none() && held.values.len() >= RETAINED_NAMESPACES)
+            || selected.wire_bytes > RETAINED_BODY_BYTES.saturating_sub(next_bytes)
+        {
             return;
         }
         let body = body();
-        held.wire_bytes += selected.wire_bytes;
+        held.wire_bytes = next_bytes + selected.wire_bytes;
         match &body {
             ResidentBodyIr::Decoded(_) => tracing::trace!(target: "incan::invocation",
                 module = source.as_str(), wire_bytes = selected.wire_bytes, "kept decoded namespace Body IR"),
@@ -847,22 +867,34 @@ pub(super) fn frame_reference(
     }
 }
 
-/// Drop the namespace bodies this worker keeps, as an idle worker does; the next request reads them again.
-pub(crate) fn release_resident() {
-    if let Ok(mut guard) = RESIDENT.lock() {
-        *guard = None;
+/// Release executable bodies and decoded interfaces on the idle turn. Keep the bounded verified planning frame
+/// ranges for the same project so an edit can reopen its companions without reading their unchanged payloads.
+pub(crate) fn release_idle_scratch() {
+    if let Ok(mut guard) = RESIDENT.lock()
+        && let Some(held) = guard.as_mut()
+    {
+        held.values = HashMap::new();
+        held.wire_bytes = 0;
+        held.installed_interfaces = Arc::default();
     }
 }
 
-/// The namespace bodies this worker keeps for its program and the wire bytes they were read from.
-pub(crate) fn resident_inventory() -> (usize, u64) {
-    RESIDENT
+/// Count resident bodies with their wire sizes, and the mapped planning frames with their heap metadata sizes.
+pub(crate) fn resident_inventory() -> [(&'static str, usize, u64); 2] {
+    let ((bodies, body_bytes), (pages, page_bytes)) = RESIDENT
         .lock()
         .ok()
         .and_then(|guard| {
-            guard
-                .as_ref()
-                .map(|bodies| (bodies.values.len(), recorded_length(bodies.wire_bytes)))
+            guard.as_ref().map(|bodies| {
+                (
+                    (bodies.values.len(), recorded_length(bodies.wire_bytes)),
+                    bodies.planning.inventory(),
+                )
+            })
         })
-        .unwrap_or((0, 0))
+        .unwrap_or_default();
+    [
+        ("namespace bodies", bodies, body_bytes),
+        ("namespace planning frame metadata", pages, page_bytes),
+    ]
 }

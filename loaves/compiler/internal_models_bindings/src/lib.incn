@@ -71,6 +71,12 @@ pub def take_mapped_bytes(mut data: bytes) -> Result[MappedFile, str]:
     return Ok(MappedFile(owner))
 
 
+pub def map_immutable_file(path: str) -> Result[MappedFile, str]:
+    """Keep immutable output bytes disk-backed. A caller must preserve the opened inode while views exist."""
+    owner = NativeMapping.open(path)?
+    return Ok(MappedFile(owner))
+
+
 pub def complete_view(owner: MappedFile) -> Option[MappedView]:
     """Retain the complete mapped value without making a second byte buffer."""
     return owner.view(0, owner.len())

@@ -700,6 +700,27 @@ pub fn decode_owned_namespace_view(encoded: &[u8]) -> Result<GraphNamespaceView,
     decode_graph_namespace_view(&view)
 }
 
+/// Lend just the executable bytes of a current namespace record written by this compiler.
+pub fn published_namespace_body(view: &MappedView) -> Result<MappedView, CodecFault> {
+    let mut budget = operation_budget(MAX_CHECKER_ROW_BYTES * 4).map_err(|_| Malformed)?;
+    let descriptions = vec![
+        graph_namespace_description(5),
+        graph_namespace_description(4),
+        graph_namespace_description(3),
+    ];
+    let rows = admit_rows_view(view, &descriptions, MAX_CHECKER_ROW_BYTES, &mut budget).map_err(|_| Malformed)?;
+    let width = match row_key(&rows, 0).as_slice() {
+        GRAPH_NAMESPACE_SELECTOR => 8,
+        PROOF_GRAPH_NAMESPACE_SELECTOR => 7,
+        CALLS_GRAPH_NAMESPACE_SELECTOR => 6,
+        _ => return Err(Malformed),
+    };
+    if row_count(&rows) != 1 || row_field_count(&rows, 0) != width {
+        return Err(Malformed);
+    }
+    binary_field_at(&rows, 0, &b"bodyir".to_vec(), &mut budget).map_err(|_| Malformed)
+}
+
 /// Validate the envelope and materialize only the namespace's small logical metadata.
 pub fn decode_graph_namespace_view(view: &MappedView) -> Result<GraphNamespaceView, CodecFault> {
     let mut budget = operation_budget(MAX_CHECKER_ROW_BYTES * 4).map_err(|_| Malformed)?;

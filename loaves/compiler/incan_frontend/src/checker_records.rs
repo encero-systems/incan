@@ -167,7 +167,7 @@ pub trait GraphBodyRecordSource: std::fmt::Debug + Send + Sync {
         &self,
         _header: Arc<GraphNamespaceHeader>,
         _value: String,
-        _body_ir: Vec<u8>,
+        _body_ir: internal_models_native::MappedView,
         _executable_scopes: Vec<ExecutableScopeWitness>,
         _preparation: Option<internal_models_native::namespace_layout_records::NamespacePlanningProjection>,
     ) {
@@ -595,7 +595,7 @@ impl GraphBodyRecords {
         &self,
         header: Arc<GraphNamespaceHeader>,
         value: String,
-        body_ir: Vec<u8>,
+        body_ir: internal_models_native::MappedView,
         executable_scopes: Vec<ExecutableScopeWitness>,
         preparation: Option<internal_models_native::namespace_layout_records::NamespacePlanningProjection>,
     ) {
