@@ -14,12 +14,14 @@ pub(super) fn argument_uses(argument: &bir::ArgumentElement, context: &ReadConte
     }
 }
 
-/// Whether a dictionary construction entry consumes this local.
-pub(super) fn dict_entry_uses(entry: &bir::DictEntry, context: &ReadContext<'_>) -> bool {
-    match entry {
-        bir::DictEntry::Pair(key, value) => uses(key, context) || uses(value, context),
-        bir::DictEntry::Spread(spread) => uses(&spread.source, context),
-    }
+/// Admit independent values and copies of a projection without requiring ownership of its source.
+pub(super) fn independent_value(value: &bir::Operand, context: &ReadContext<'_>) -> bool {
+    independent_access(value, bir::OperandUse::Escape, context)
+}
+
+/// A checked observation or an independent projection copy keeps the selected owner's storage initialized.
+pub(super) fn independent_access(value: &bir::Operand, usage: bir::OperandUse, context: &ReadContext<'_>) -> bool {
+    !uses(value, context) || value.storage_access(usage) == bir::OperandAccess::CopyPart
 }
 
 /// Test the already checked access of an operand reaching the subject's storage.
