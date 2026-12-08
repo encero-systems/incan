@@ -403,11 +403,12 @@ pub(super) fn resolve_first_source_candidate(
             continue;
         }
         if let Some(file_path) = resolve_module_path_from_base(base, candidate, probes) {
-            let logical_segments = identity_root
-                .and_then(|root| logical_module_segments_from_file(root, &file_path))
+            let rooted_segments = identity_root.and_then(|root| logical_module_segments_from_file(root, &file_path));
+            let in_source_root = rooted_segments.is_some();
+            let logical_segments = rooted_segments
                 .or_else(|| logical_module_segments_from_file(base, &file_path))
                 .unwrap_or_else(|| candidate.clone());
-            return Some(SourceModuleRef::new(file_path, logical_segments));
+            return Some(SourceModuleRef::new(file_path, logical_segments, in_source_root));
         }
     }
     None
