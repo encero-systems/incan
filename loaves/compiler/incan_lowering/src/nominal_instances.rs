@@ -15,6 +15,7 @@ use crate::nominal_frames::{
     NominalFrame, SelectedMember, authored_nominal_frames, closed_arguments, declaration_storage,
     instantiated_nominal_frames,
 };
+use crate::nominal_records::RecordedLayouts;
 use crate::signature_lifetimes::{
     NominalSignature, NominalSignatureKey, NominalSignatures, SignatureLayouts, stored_signature_lifetimes,
 };
@@ -120,40 +121,13 @@ pub fn specialize_nominals_with_instances(
     module: &mut BodyIrModule,
     enum_layouts: &[EnumDeclaration],
     signatures: &mut NominalSignatures,
+    recorded: &RecordedLayouts,
 ) -> Result<Vec<NominalInstance>, String> {
     let mut instances: Vec<NominalInstance> = Vec::new();
     let mut selected: Vec<SelectedMember> = Vec::new();
     collect_declared_instances(constructors, module, enum_layouts, &mut instances)?;
-    let instantiated = instantiated_nominal_frames(constructors, module)?;
-    let instantiated_count = instantiated.len();
-    let mut visited = 0;
-    for frame in authored_nominal_frames(module)
-        .map(NominalFrame::authored)
-        .chain(instantiated)
-    {
-        visited += 1;
-        let closed_result;
-        let receiver = frame.receiver();
-        let result = if frame.result().contains_self_type()
-            && let Some(receiver) = receiver.filter(|ty| **ty != IncanType::SelfType)
-        {
-            let mut ty = frame.result().clone();
-            ty.bind_self_type(receiver);
-            closed_result = ty;
-            &closed_result
-        } else {
-            frame.result()
-        };
-        if receiver_template(constructors, module, receiver)?.is_none()
-            && closed_arguments(std::slice::from_ref(result))
-        {
-            retain_selected_members(&frame, &mut selected);
-        }
-        for ty in frame.local_types() {
-            collect_nominal_type(constructors, module, ty, &mut instances, &[])?;
-        }
-        collect_nominal_type(constructors, module, result, &mut instances, &[])?;
-    }
+    let (visited, instantiated_count) =
+        discover_frame_layouts(constructors, module, recorded, &mut instances, &mut selected)?;
     let mut declarations: Vec<NominalDeclaration> = Vec::new();
     let mut implementations = nongeneric_implementations(module);
     for declaration in &module.nominal_declarations {
@@ -259,6 +233,52 @@ pub fn specialize_nominals_with_instances(
     module.nominal_declarations = declarations;
     module.trait_implementations = implementations;
     Ok(instances)
+}
+
+/// Discover storage and member closures from the same checked frame inputs on a fresh and a retained request.
+fn discover_frame_layouts(
+    constructors: &ConstructorIndex,
+    module: &BodyIrModule,
+    recorded: &RecordedLayouts,
+    instances: &mut Vec<NominalInstance>,
+    selected: &mut Vec<SelectedMember>,
+) -> Result<(usize, usize), String> {
+    let instantiated = instantiated_nominal_frames(constructors, module, recorded)?;
+    let instantiated_count = instantiated.len();
+    let mut visited = 0;
+    let authored = authored_nominal_frames(module).map(|body| {
+        recorded.nominal_frame(body).map(|facts| {
+            facts.map_or(NominalFrame::Authored(body), |selection| {
+                NominalFrame::Recorded(selection.facts)
+            })
+        })
+    });
+    for frame in authored.chain(instantiated.into_iter().map(Ok)) {
+        let frame = frame?;
+        visited += 1;
+        let closed_result;
+        let receiver = frame.receiver();
+        let result = if frame.result().contains_self_type()
+            && let Some(receiver) = receiver.filter(|ty| **ty != IncanType::SelfType)
+        {
+            let mut ty = frame.result().clone();
+            ty.bind_self_type(receiver);
+            closed_result = ty;
+            &closed_result
+        } else {
+            frame.result()
+        };
+        if receiver_template(constructors, module, receiver)?.is_none()
+            && closed_arguments(std::slice::from_ref(result))
+        {
+            frame.retain_called_members(selected);
+        }
+        for ty in frame.local_types() {
+            collect_nominal_type(constructors, module, ty, instances, &[])?;
+        }
+        collect_nominal_type(constructors, module, result, instances, &[])?;
+    }
+    Ok((visited, instantiated_count))
 }
 
 /// Collect the instances the module's declared signatures, storage, enum payloads and statics name, before any frame
@@ -484,7 +504,7 @@ fn collect_owner_body_types(
             continue;
         }
         let closed = close_owner_body(body, instance)?;
-        retain_selected_members(&NominalFrame::authored(&closed), selected);
+        NominalFrame::Authored(&closed).retain_called_members(selected);
         for local in &closed.locals {
             collect_nominal_type(constructors, module, &local.ty, instances, ancestors)?;
         }
@@ -523,18 +543,6 @@ fn selected_owner_body(
         }
     }
     false
-}
-
-/// Keep invocation pairs distinct when the same protocol default is called on several owners.
-fn retain_selected_members(frame: &NominalFrame<'_>, selected: &mut Vec<SelectedMember>) {
-    for member in frame.called_members() {
-        if !selected
-            .iter()
-            .any(|retained| retained.identity == member.identity && retained.receiver == member.receiver)
-        {
-            selected.push(member);
-        }
-    }
 }
 
 /// Match the exact checked receiver against a borrowed owner, stripping only reference carriers.
@@ -799,7 +807,7 @@ fn owner_template(
     module: &BodyIrModule,
     body: &Body,
 ) -> Result<Option<usize>, String> {
-    receiver_template(constructors, module, NominalFrame::authored(body).receiver())
+    receiver_template(constructors, module, NominalFrame::Authored(body).receiver())
 }
 
 /// Resolve an authored or closed receiver against the same source declaration table.

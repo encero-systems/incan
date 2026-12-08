@@ -10,13 +10,16 @@ use incan_semantics_core::body_ir::{
 };
 use incan_semantics_core::semantic_digest::{enum_layout_witness, model_layout_witness, semantic_digest};
 use incan_semantics_core::stable_identity::StableDeclarationId;
-use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, CompilerNodeKind, SymbolOrigin};
+use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, SymbolOrigin};
 use internal_models_native::namespace_layout_records::PlanFrameWitness;
-use std::collections::HashMap;
+use internal_models_native::namespace_nominal_records::NominalFrameFacts;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, OnceLock};
 
 use sha2::{Digest, Sha256};
 
+use crate::classes::body_module_identity;
+use crate::nominal_frames::records_nominal_frame;
 use crate::program_context::ProgramContext;
 use crate::scalar_store::retain_scalar;
 use crate::symbols::model_symbol;
@@ -80,45 +83,73 @@ pub struct RecordedLayouts {
 /// Read the positioned Plan inputs from one independently authenticated namespace companion.
 pub trait PlanFrameSource: std::fmt::Debug + Send + Sync {
     /// Decode the companion after its exact selected namespace address and value digest agree.
-    fn read_plan_frames(&self) -> Result<Vec<PlanFrameWitness>, String>;
-}
+    fn read_plan_frames(&self) -> Result<Arc<[PlanFrameWitness]>, String>;
 
-type FrameIndex = HashMap<CompilerNodeId, PlanFrameWitness>;
+    /// Decode checked storage and member selections independently of executable statements.
+    fn read_nominal_frames(&self) -> Result<Arc<[NominalFrameFacts]>, String>;
+}
 
 /// One namespace's exact frame input roster, read at most once in the request that consumes it.
 #[derive(Debug)]
 enum RecordedPlanFrames {
-    Produced(FrameIndex),
-    Selected {
-        source: Box<dyn PlanFrameSource>,
-        opened: OnceLock<Result<FrameIndex, String>>,
+    Produced {
+        frames: Vec<PlanFrameWitness>,
+        nominals: Vec<NominalFrameFacts>,
     },
+    Selected {
+        source: Arc<dyn PlanFrameSource>,
+        opened: OnceLock<Result<Arc<[PlanFrameWitness]>, String>>,
+        nominals: OnceLock<Result<Arc<[NominalFrameFacts]>, String>>,
+        rebound_calls: BTreeMap<CanonicalSymbolId, CanonicalSymbolId>,
+    },
+}
+
+/// One selected nominal frame and the invocation's exact locator updates for its namespace.
+pub(crate) struct RecordedNominalFrame<'a> {
+    /// Checked storage, selections and generic demands from the original namespace producer.
+    pub(crate) facts: &'a NominalFrameFacts,
+    /// Current locators chosen in the same dependency context that would rebind the executable body.
+    pub(crate) rebound_calls: Option<&'a BTreeMap<CanonicalSymbolId, CanonicalSymbolId>>,
 }
 
 impl RecordedPlanFrames {
     /// Find a frame in produced or authenticated data, opening the selected record only on demand.
     fn frame(&self, id: &CompilerNodeId) -> Result<Option<&PlanFrameWitness>, String> {
-        let rows = match self {
-            Self::Produced(rows) => rows,
-            Self::Selected { source, opened } => opened
-                .get_or_init(|| index_plan_frames(source.read_plan_frames()?))
+        let rows: &[PlanFrameWitness] = match self {
+            Self::Produced { frames, .. } => frames,
+            Self::Selected { source, opened, .. } => opened
+                .get_or_init(|| source.read_plan_frames())
                 .as_ref()
                 .map_err(Clone::clone)?,
         };
-        Ok(rows.get(id))
+        let index = rows.binary_search_by(|row| row.owner.as_str().cmp(id.path()));
+        Ok(index.ok().map(|position| &rows[position]))
     }
-}
 
-/// Index the exact checked frame ids of one namespace revision.
-fn index_plan_frames(frames: Vec<PlanFrameWitness>) -> Result<FrameIndex, String> {
-    let mut index = FrameIndex::with_capacity(frames.len());
-    for frame in frames {
-        let id = CompilerNodeId::new(CompilerNodeKind::Declaration, frame.owner.clone());
-        if index.insert(id, frame).is_some() {
-            return Err("multiple namespace Plan witnesses for one selected frame".into());
-        }
+    /// Locate an exact authored frame's layout and member facts without loading its checked statements.
+    fn nominal(&self, body: &incan_semantics_core::body_ir::Body) -> Result<Option<RecordedNominalFrame<'_>>, String> {
+        let (rows, rebound_calls): (&[NominalFrameFacts], _) = match self {
+            Self::Produced { nominals, .. } => (nominals, None),
+            Self::Selected {
+                source,
+                nominals,
+                rebound_calls,
+                ..
+            } => (
+                nominals
+                    .get_or_init(|| source.read_nominal_frames())
+                    .as_ref()
+                    .map_err(Clone::clone)?,
+                Some(rebound_calls),
+            ),
+        };
+        let index = rows.binary_search_by(|row| row.owner.as_str().cmp(body.direct_call_id.path()));
+        let available = index
+            .ok()
+            .map(|position| &rows[position])
+            .filter(|row| body.canonical.as_ref() == Some(&row.canonical));
+        Ok(available.map(|facts| RecordedNominalFrame { facts, rebound_calls }))
     }
-    Ok(index)
 }
 
 impl RecordedLayouts {
@@ -133,17 +164,32 @@ impl RecordedLayouts {
     }
 
     /// Keep a position-bearing key witness for one exact source frame in the selected namespace.
-    pub fn record_plan_frames(&mut self, module: &str, frames: Vec<PlanFrameWitness>) -> Result<(), String> {
-        self.add_plan_frames(module, RecordedPlanFrames::Produced(index_plan_frames(frames)?))
+    pub fn record_plan_frames(
+        &mut self,
+        module: &str,
+        frames: Vec<PlanFrameWitness>,
+        nominals: Vec<NominalFrameFacts>,
+    ) -> Result<(), String> {
+        if frames.windows(2).any(|pair| pair[0].owner >= pair[1].owner) {
+            return Err("invalid or duplicate namespace Plan witness order".into());
+        }
+        self.add_plan_frames(module, RecordedPlanFrames::Produced { frames, nominals })
     }
 
     /// Select a namespace planner's input record without reading it until a keyed frame requests its facts.
-    pub fn select_plan_frames(&mut self, module: &str, source: Box<dyn PlanFrameSource>) -> Result<(), String> {
+    pub fn select_plan_frames(
+        &mut self,
+        module: &str,
+        source: Arc<dyn PlanFrameSource>,
+        rebound_calls: BTreeMap<CanonicalSymbolId, CanonicalSymbolId>,
+    ) -> Result<(), String> {
         self.add_plan_frames(
             module,
             RecordedPlanFrames::Selected {
                 source,
                 opened: OnceLock::new(),
+                nominals: OnceLock::new(),
+                rebound_calls,
             },
         )
     }
@@ -160,6 +206,20 @@ impl RecordedLayouts {
     pub(crate) fn plan_frame(&self, module: &str, id: &CompilerNodeId) -> Result<Option<&PlanFrameWitness>, String> {
         match self.frames.get(module) {
             Some(frames) => frames.frame(id),
+            None => Ok(None),
+        }
+    }
+
+    /// Borrow the published nominal facts of a frame that has not been specialized or adopted by this planner.
+    pub(crate) fn nominal_frame(
+        &self,
+        body: &incan_semantics_core::body_ir::Body,
+    ) -> Result<Option<RecordedNominalFrame<'_>>, String> {
+        if !records_nominal_frame(body) {
+            return Ok(None);
+        }
+        match self.frames.get(&body_module_identity(body)?) {
+            Some(frames) => frames.nominal(body),
             None => Ok(None),
         }
     }

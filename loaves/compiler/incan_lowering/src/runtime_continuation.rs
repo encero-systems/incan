@@ -200,6 +200,7 @@ fn extend_continuation_for_entry(
             package_versions,
             &c.context,
             &c.template_constructors,
+            &c.program.recorded,
         )?;
         Arc::make_mut(&mut c.program.nominal_signatures).extend(added.nominal_signatures);
         extend_continuation_context(

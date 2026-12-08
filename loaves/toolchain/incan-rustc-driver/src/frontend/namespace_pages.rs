@@ -162,6 +162,7 @@ impl NamespacePages {
                 layouts,
                 previous,
                 access,
+                selections: Mutex::default(),
             });
         }
         Ok(selection)
@@ -453,12 +454,20 @@ impl NamespacePages {
                 "selected namespace records belong to different project origins".into(),
             ));
         }
+        let planning = self
+            .layouts
+            .as_ref()
+            .map(|pages| pages.select(source, &self.references[frame]))
+            .transpose()
+            .map_err(RecordAdapterFault::InvalidField)?
+            .flatten();
         let selected = admit_header(
             access,
             source,
             &self.headers[header],
             interface,
             self.installed_interfaces.clone(),
+            planning.map(|source| source as Arc<dyn incan_frontend::checker_records::NamespaceCallTargets>),
         )?;
         admissions.insert(source.to_owned(), Arc::clone(&selected));
         Ok(Some(selected))
@@ -510,7 +519,7 @@ impl NamespacePages {
     /// may publish a new companion. Admitted modules use the exact value digest of their selected namespace frame.
     pub(super) fn prepare_layouts(
         &self,
-        program: &CheckedProgram,
+        program: &mut CheckedProgram,
         project: &Path,
         output: &Path,
     ) -> Result<Arc<incan_lowering::RecordedLayouts>, String> {
@@ -527,7 +536,7 @@ impl NamespacePages {
         let mut recorded = incan_lowering::RecordedLayouts::default();
         let admitted = program.cacheable_bodies.iter().map(|(owner, _)| owner).collect();
         let origins = program.files[program.own..].iter().zip(&program.sources[program.own..]);
-        for (ir, (path, text)) in program.modules[program.own..].iter().zip(origins) {
+        for (ir, (path, text)) in program.modules[program.own..].iter_mut().zip(origins) {
             let Ok(source) = Path::new(path).strip_prefix(&project) else {
                 continue;
             };
@@ -549,10 +558,10 @@ impl NamespacePages {
                 && let Some(planning) = layouts.select(&source, namespace)?
             {
                 if needs_layouts(ir) {
-                    admit_layouts(ir, planning.read()?, &mut recorded)?;
-                } else {
-                    recorded.select_plan_frames(ir.module_id.path(), Box::new(planning))?;
+                    admit_layouts(ir, planning.read()?, &mut recorded);
                 }
+                let rebound = program.rebound_calls.remove(Path::new(path)).unwrap_or_default();
+                recorded.select_plan_frames(ir.module_id.path(), planning, rebound)?;
             }
         }
         Ok(Arc::new(recorded))
@@ -767,6 +776,7 @@ fn admit_namespace(
         interface: checked,
         package_roots: super::namespace_admission::checked_package_roots(record.package_roots)?,
         lowering_inputs: lowering_inputs.into(),
+        call_targets: None,
     });
     Ok(Some((
         GraphNamespaceRecord { header, body_ir },

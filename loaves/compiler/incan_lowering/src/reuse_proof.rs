@@ -202,6 +202,7 @@ pub fn check_records_keys(
         &inputs.package_versions,
         retained,
         &empty_templates,
+        &inputs.recorded_layouts,
     )
     .map_err(refused)?;
     let admitted: BTreeMap<CompilerNodeId, String> = inputs.scalar_bodies.iter().cloned().collect();
