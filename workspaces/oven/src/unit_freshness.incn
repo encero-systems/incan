@@ -42,7 +42,7 @@ from compiler_facts import admit_fact, fact_identity
 from compiler_observations import CompilerObservations
 from rust_target import compiler_version, deployment_target, inherited_deployment_selection
 from apple_sdk import selected_sdk
-from std.environ import get_or
+from request_environment import get_or
 from error_text import json_result
 from target_link import platform_identity
 from target_selection import output_profile, targets_apple

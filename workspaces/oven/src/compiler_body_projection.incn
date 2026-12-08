@@ -2,7 +2,7 @@
 records selected from a recreated projection, and the dependency read, span and signature keys they expose."""
 
 from std.fs import Path
-from std.environ import get_or
+from request_environment import get_or
 from compiler_executable_metadata import typed_owner_metadata
 from pub::internal_models.executable_body_wire import prepare_executable_owner_reader
 from pub::incan_platform.store import Snapshot, get

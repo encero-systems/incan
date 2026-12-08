@@ -14,7 +14,7 @@ requesting project's root, so the same identity replays at any path exactly as a
 from rust::std::io import Write, stderr, stdout
 from rust::std::process import Command, Stdio, id
 from rust::std::string import String as RustString
-from std.environ import get_or
+from request_environment import get_or
 from std.fs import Path
 from std.io import BytesIO
 from std.json import JsonValue

@@ -3,7 +3,7 @@
 from rust::std::process import id
 from target_link import cross_link
 from target_selection import build_host, cross_target, targets_apple
-from std.environ import get_or
+from request_environment import get_or
 from std.fs import Path
 from request_directory import working_directory
 
