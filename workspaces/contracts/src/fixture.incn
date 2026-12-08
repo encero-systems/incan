@@ -4,8 +4,8 @@ Fixture discovery and materialization.
 A fixtures root holds one directory per family, a family one directory per area, and an area one entry per fixture.
 An entry is one of three shapes: `<name>.incn` (a single-file program), `<name>/main.incn` (a module fixture whose
 siblings are importable modules) or `<name>/loaf.toml` (a complete project whose program is `src/main.incn`). Hidden
-entries are skipped; anything else, and an area with nothing in it, is refused: something in the tree that proves
-nothing is what the families exist to prevent.
+entries and removed cases whose only visible child is a target directory are skipped. Unrecognized authored entries
+and empty areas are refused.
 """
 
 from std.fs import Path
@@ -89,18 +89,18 @@ pub def discover_family(root: Path, family: str) -> Result[list[Fixture], str]:
             if name == "README.md":
                 continue
             return Err(f"{area.0}: a family holds area directories and its README.md; this file is neither")
-        found = discover_area(area, family, name)?
-        if len(found) == 0:
-            return Err(f"{area.0}: the area holds no fixture")
-        for fixture in found:
+        for fixture in discover_area(area, family, name)?:
             fixtures.append(fixture)
     return Ok(fixtures)
 
 
 def discover_area(area: Path, family: str, area_name: str) -> Result[list[Fixture], str]:
-    """The fixtures of one area, refusing an entry of no known shape."""
+    """Discover authored cases, refusing an empty area or a malformed authored entry."""
+    entries = children(area)?
+    if len(entries) == 0:
+        return Err(f"{area.0}: the area holds no fixture")
     mut fixtures: list[Fixture] = []
-    for entry in children(area)?:
+    for entry in entries:
         file_name = entry.name()
         if entry.is_file():
             if not file_name.endswith(".incn"):
@@ -111,8 +111,8 @@ def discover_area(area: Path, family: str, area_name: str) -> Result[list[Fixtur
             check_name(entry, name)?
             fixtures.append(Fixture(family=family, area=area_name, name=name, shape="file", entry=entry, program=entry))
             continue
-        check_name(entry, file_name)?
         if entry.joinpath("loaf.toml").is_file():
+            check_name(entry, file_name)?
             program = entry.joinpath("src").joinpath("main.incn")
             if not program.is_file():
                 return Err(f"{entry.0}: a project fixture's program is `src/main.incn`, which it does not have")
@@ -122,9 +122,13 @@ def discover_area(area: Path, family: str, area_name: str) -> Result[list[Fixtur
             continue
         program = entry.joinpath("main.incn")
         if not program.is_file():
+            if entry.joinpath("target").is_dir() and len(children(entry)?) == 1:
+                continue
+            check_name(entry, file_name)?
             return Err(
                 f"{entry.0}: a fixture directory holds `main.incn` (a module fixture) or `loaf.toml` (a project fixture)",
             )
+        check_name(entry, file_name)?
         fixtures.append(
             Fixture(family=family, area=area_name, name=file_name, shape="module", entry=entry, program=program),
         )
