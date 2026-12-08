@@ -20,7 +20,8 @@ from unit_freshness import fingerprint
 from home_paths import BAKERY_OVERRIDE, home
 from files import discard_file
 from publication import publish
-from observation import trace
+from observation import reasoning_traced, trace
+from trace_adapter import flush as flush_observations
 
 # Bound only startup lock or socket contention that has no recorded process lifetime.
 const STARTUP_SECONDS: int = 15
@@ -271,6 +272,9 @@ def connect_locked(
                     return Ok(None)
                 return Err(locked_without_socket())
     started = Instant.now()
+    if reasoning_traced():
+        trace("engine dial pending")
+        _ = flush_observations()
     connected = redial_locked(selected, socket)
     trace(f"engine dial waited: {started.elapsed().as_millis()} ms")
     return connected
