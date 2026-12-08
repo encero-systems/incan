@@ -7,6 +7,24 @@ from files import io_result, make_directory, read, write
 from fixture import Fixture, discover_family, materialize
 
 
+def test_discovery_ignores_only_stale_fixture_output() -> Result[None, str]:
+    """A removed project leaves no case, and a visible authored file still makes the same directory invalid (#4182)."""
+    location = io_result(TemporaryDirectory.try_new())?
+    fixtures = location.path()
+    stale = fixtures.joinpath("interop/calls/stale_fixture")
+    selected = fixtures.joinpath("interop/ownership/selected.incn")
+    make_directory(stale.joinpath("target/incan"))?
+    make_directory(selected.parent())?
+    write(selected, "# behavior: retains the selected case\n# expect-stdout:\n")?
+    cases = discover_family(fixtures, "interop")?
+    assert [fixture.case_name() for fixture in cases] == ["interop/ownership/selected"]
+    write(stale.joinpath("misplaced.incn"), "# authored input\n")?
+    match discover_family(fixtures, "interop"):
+        Ok(_) => return Err("discovery silently discarded an authored file beside target")
+        Err(reason) => assert stale.0 in reason and "a fixture directory holds" in reason, reason
+    return Ok(None)
+
+
 def test_stages_declared_dependencies_beside_an_isolated_case() -> Result[None, str]:
     """Keep the original manifest, reuse the prepared target, and prune stale dependency inputs."""
     location = io_result(TemporaryDirectory.try_new())?
