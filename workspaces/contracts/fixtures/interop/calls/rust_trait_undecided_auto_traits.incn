@@ -1,0 +1,20 @@
+# behavior: Rust can require Send for a generic range directly and return the range from a thread (#4165).
+# expect-stdout:
+#   9
+#   9
+
+from rust::std::marker import Send as RustSend
+from rust::std::ops import Range
+from rust::std::thread import spawn
+
+def requires_send[T with RustSend](value: T) -> int:
+    """Exercise the imported Send bound on a closed Rust type."""
+    return 9
+
+def main() -> None:
+    value: Range[int] = Range(start=3, end=9)
+    println(requires_send(value))
+    worker = spawn(() => Range(start=3, end=9))
+    match worker.join():
+        Ok(returned) => println(requires_send(returned))
+        Err(_) => assert false
