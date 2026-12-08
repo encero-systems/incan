@@ -137,7 +137,12 @@ impl TypeChecker {
             return !matches!(self.derive_support(ty, derive), DeriveSupport::Missing(_));
         }
         if let Some((path, is_trait)) = self.imported_native_bound(&bound.name) {
-            return is_trait && (!bound.type_args.is_empty() || self.native_trait_evidence(ty, path) != Some(false));
+            let arguments = bound
+                .type_args
+                .iter()
+                .map(|arg| substitute_resolved_type(arg, bindings))
+                .collect::<Vec<_>>();
+            return is_trait && self.native_trait_reference_evidence(ty, path, &arguments) != Some(false);
         }
         if let Some(placeholder_name) = self.active_type_param_name(ty) {
             return self.active_type_param_satisfies_bound_info(placeholder_name, bound, bindings);
