@@ -179,8 +179,9 @@ fn dependency_member_frame(body: &Body) -> Option<String> {
     if canonical.namespace != SymbolNamespace::Member
         || canonical.kind != SemanticSourceTargetKind::Method
         || !matches!(canonical.origin, SymbolOrigin::Package { .. })
-        || (body.type_parameters.is_empty() && body.nominal_instantiation.is_empty())
-        || body.trait_default_instantiation.is_some()
+        || (body.type_parameters.is_empty()
+            && body.nominal_instantiation.is_empty()
+            && body.trait_default_instantiation.is_none())
         || !body
             .nominal_instantiation
             .iter()
@@ -188,7 +189,7 @@ fn dependency_member_frame(body: &Body) -> Option<String> {
     {
         return None;
     }
-    semantic_digest(&(
+    let inputs = (
         &body.type_parameters,
         &body.nominal_instantiation,
         body.declaring_receiver_type(),
@@ -197,7 +198,11 @@ fn dependency_member_frame(body: &Body) -> Option<String> {
         &body.implements,
         &body.callable_representation,
         &body.checked_input_profile,
-    ))
+    );
+    match &body.trait_default_instantiation {
+        Some(adoption) => semantic_digest(&(inputs, &adoption.receiver_type, &adoption.arguments)),
+        None => semantic_digest(&inputs),
+    }
     .ok()
 }
 
@@ -395,9 +400,8 @@ pub fn retain_instance_product(
 /// The inner refusal is a valid lowered instance without a reusable product. The outer error means a checked input
 /// could not be read and stops the compile.
 ///
-/// A generic of the toolchain's runtime Loaf has no checker witness: no consumer checks its published body. It keys by
-/// its own checked meaning under the installed producer instead, and its event names the generic as a runtime
-/// instance.
+/// A governed dependency body has already been checked by its producer. Its own checked meaning and the selected
+/// provider generation anchor its native product when the consumer has no authored witness for that body.
 pub fn instance_key<'a>(
     products: &InstanceProducts,
     context: &BodyIrModule,
@@ -408,12 +412,13 @@ pub fn instance_key<'a>(
     let Some(canonical) = &request.body.canonical else {
         return Ok(Err("generic instance template has no checked identity".into()));
     };
-    let mut identity = encode_incan_symbol_identity(canonical);
-    let mut unchecked = None;
-    if runtime_generic(&canonical.origin) {
-        identity = format!("{RUNTIME_INSTANCE_IDENTITY}{identity}");
-        unchecked = Some(RUNTIME_BODY);
-    }
+    let witness = dependency_witness(&request.body, program)?;
+    let symbol = encode_incan_symbol_identity(canonical);
+    let identity = if witness.is_some() {
+        format!("{RUNTIME_INSTANCE_IDENTITY}{symbol}")
+    } else {
+        symbol
+    };
     let selected = ordinary_product_inputs(
         context,
         &request.body,
@@ -424,7 +429,7 @@ pub fn instance_key<'a>(
         &products.admitted,
         products.report.is_some(),
         products.generation.as_deref(),
-        unchecked,
+        witness.as_deref(),
         &program.recorded,
     )?;
     let Some(mut inputs) = selected else {
@@ -444,9 +449,25 @@ pub fn instance_key<'a>(
     Ok(Ok(InstanceKey { inputs, identity }))
 }
 
-/// Whether a generic is published by the toolchain's runtime Loaf, whose bodies are fixed for an installation.
-fn runtime_generic(origin: &SymbolOrigin) -> bool {
-    matches!(origin, SymbolOrigin::Package { library, .. } if library == RUNTIME_LIBRARY)
+/// Select installed runtime authority or the exact dependency manifest already admitted by the frontend.
+fn dependency_witness(body: &Body, program: &ProgramContext) -> Result<Option<std::sync::Arc<str>>, String> {
+    let Some(CanonicalSymbolId {
+        origin: SymbolOrigin::Package { library, .. },
+        ..
+    }) = &body.canonical
+    else {
+        return Ok(None);
+    };
+    if library == RUNTIME_LIBRARY {
+        return Ok(Some(RUNTIME_BODY.into()));
+    }
+    if program
+        .recorded
+        .has_source_roster(&crate::classes::body_module_identity(body)?)
+    {
+        return Ok(None);
+    }
+    Ok(program.recorded.dependency_generation(library))
 }
 
 /// Restore one uniquely matching overload. Older unsigned requests require a unique declaration.

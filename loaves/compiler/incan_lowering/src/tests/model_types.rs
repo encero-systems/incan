@@ -23,9 +23,7 @@ use crate::library_model_arguments::library_model_arguments;
 use crate::models::model_type;
 use crate::native_type_identity::{argument_identities, constructor_index};
 use crate::nominal_instances::{NominalInstance, close_layout, specialize_nominals_with_instances};
-use crate::nominal_records::{
-    RecordedLayouts, RustDeclarationSource, computed_layout_witnesses, unit_product_nominals,
-};
+use crate::nominal_records::{PlanDependencySource, RecordedLayouts, computed_layout_witnesses, unit_product_nominals};
 use crate::options::retain_carrier;
 use crate::plan_indices::table_position;
 use crate::program_context::synthetic_program_context;
@@ -228,7 +226,7 @@ fn an_edit_that_changes_no_model_computes_no_layout_witness() -> Result<(), Stri
 #[derive(Debug)]
 struct NativeModelRecords;
 
-impl RustDeclarationSource for NativeModelRecords {
+impl PlanDependencySource for NativeModelRecords {
     /// Only the checked public spelling selects this definition.
     fn definition(&self, path: &str) -> Option<(String, LibraryDeclarationKey)> {
         (path == "facade::PublicShape").then(|| {
@@ -240,6 +238,11 @@ impl RustDeclarationSource for NativeModelRecords {
                 },
             )
         })
+    }
+
+    /// This fixture has no governed package bodies.
+    fn package_generation(&self, _library: &str) -> Option<Arc<str>> {
+        None
     }
 }
 
@@ -274,7 +277,7 @@ fn native_layout_identity_comes_from_its_record() -> Result<(), String> {
     assert!(describe_nominals(std::slice::from_ref(&reference), &unit).is_err());
 
     let mut ready = synthetic_program_context(&module, constructors);
-    Arc::make_mut(&mut ready.recorded).select_rust_declarations(Arc::new(NativeModelRecords));
+    Arc::make_mut(&mut ready.recorded).select_dependencies(Arc::new(NativeModelRecords));
     let admitted = unit_product_nominals(&mut ready, &[]);
     let nominal = describe_nominals(&[reference], &admitted)?;
     let identity =

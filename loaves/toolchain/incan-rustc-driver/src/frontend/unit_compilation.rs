@@ -169,8 +169,10 @@ impl CheckedUnit<'_> {
             _ => Arc::default(),
         };
         if self.native_products.is_some() {
-            Arc::make_mut(&mut recorded_layouts)
-                .select_rust_declarations(Arc::new(RustDeclarations(Arc::clone(&program.dependencies.loaves))));
+            Arc::make_mut(&mut recorded_layouts).select_dependencies(Arc::new(PlanDependencies {
+                loaves: Arc::clone(&program.dependencies.loaves),
+                generations: Default::default(),
+            }));
         }
         let release = tracing::trace_span!(
             target: "incan::invocation", "incan_rustc_driver::release_checked_context",
@@ -378,14 +380,33 @@ impl CheckedUnit<'_> {
     }
 }
 
-/// Borrow the same winning Rust facts from the dependency index after releasing the checker's projection.
+/// Borrow the same authenticated dependency index after releasing the checker's owned projections.
 #[derive(Debug)]
-struct RustDeclarations(Arc<incan_frontend::loaf_index::LoafIndex>);
+struct PlanDependencies {
+    loaves: Arc<incan_frontend::loaf_index::LoafIndex>,
+    generations: std::sync::Mutex<std::collections::BTreeMap<String, Option<Arc<str>>>>,
+}
 
-impl incan_lowering::RustDeclarationSource for RustDeclarations {
+impl incan_lowering::PlanDependencySource for PlanDependencies {
     /// Follow the admitted Rust path lookup to the defining declaration.
     fn definition(&self, path: &str) -> Option<(String, incan_frontend::rust_abi_cache::LibraryDeclarationKey)> {
-        self.0.rust_declaration_identity(path)
+        self.loaves.rust_declaration_identity(path)
+    }
+
+    /// Read each governed provider's manifest identity once, from the package catalog already checked for ambiguity.
+    fn package_generation(&self, library: &str) -> Option<Arc<str>> {
+        let mut generations = self.generations.lock().ok()?;
+        if let Some(generation) = generations.get(library) {
+            return generation.clone();
+        }
+        let generation = self
+            .loaves
+            .package_names()
+            .find_map(|(key, name)| (name == library).then_some(key))
+            .and_then(|key| self.loaves.package_identity(key).ok().flatten())
+            .map(|identity| Arc::from(identity.stable_key()));
+        generations.insert(library.to_owned(), generation.clone());
+        generation
     }
 }
 

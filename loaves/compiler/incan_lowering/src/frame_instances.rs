@@ -82,10 +82,7 @@ pub fn lower_instances(
         };
         retain_runtime_instances(context, frames, runtime, &mut redirects)?;
     }
-    let mut source_indexes: BTreeMap<String, usize> = BTreeMap::new();
-    for (index, owner) in owners.iter().enumerate() {
-        source_indexes.insert(owner.clone(), index);
-    }
+    let source_indexes = owners.iter().map(String::as_str).zip(0..).collect();
     enqueue_instances(&mut queue, instances);
     while let Some(request) = queue.pending.pop_front() {
         let body = instantiate(&request.body, &request.arguments, &request.owned_callable_slots)?;
@@ -192,7 +189,7 @@ fn prepare_instance_carriers(
     program: &mut ProgramContext,
     body: &Body,
     original_callable: bool,
-    source_indexes: &BTreeMap<String, usize>,
+    source_indexes: &BTreeMap<&str, usize>,
     files: &[String],
     nominal_instances: &mut Vec<NominalInstance>,
     runtime_unions: &mut Vec<IncanType>,
@@ -373,7 +370,7 @@ fn instance_loans(
 fn instance_frame_selection(
     body: &Body,
     original_callable: bool,
-    source_indexes: &BTreeMap<String, usize>,
+    source_indexes: &BTreeMap<&str, usize>,
 ) -> Result<(DecoratorFrame, usize), String> {
     let role = if original_callable {
         DecoratorFrame::Original
@@ -381,7 +378,7 @@ fn instance_frame_selection(
         DecoratorFrame::Normal
     };
     let owner = body_module_identity(body)?;
-    match source_indexes.get(&owner) {
+    match source_indexes.get(owner.as_str()) {
         Some(index) => Ok((role, *index)),
         None => Err("unsupported Body IR instance without source provenance".into()),
     }
