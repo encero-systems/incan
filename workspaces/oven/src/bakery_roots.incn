@@ -7,6 +7,7 @@ from std.fs import Path
 from bakery_records import Fact, claim_file, decode_unit_variants, record_key, staging_root, store_failure
 from bakery_selection_roots import native_selection_roots
 from bakery_views import layout_identity
+from editor_view_owners import retire_unowned_editors
 from files import make_directory, read
 from observation import trace
 from publication import publish
@@ -116,7 +117,7 @@ pub def collect(store: Path, keep_days: int, installed: list[Path] = []) -> Resu
 
     1. Expire the unit records only superseded or orphaned registrations used, retaining installed libraries and
        the units the engine's live selectors name.
-    2. Reclaim the layouts and payloads that no current record or live lease names.
+    2. Retire editor views whose owners ended, then reclaim storage without a current record or live lease.
     3. Clear abandoned staging, and count the unit records that remain.
 
     Current views and live snapshots retain their unit and sealed-set payloads. Preparation descriptors protect
@@ -129,6 +130,7 @@ pub def collect(store: Path, keep_days: int, installed: list[Path] = []) -> Resu
         f"bakery {store.0}: registration collection (keep-days {keep_days} unused), expired {expired.records}/{expired.roots}",
     )
     # 2. Live views, snapshots and preparations still protect what they name.
+    retire_unowned_editors(store)?
     collected = collect_records(store, payload_references).map_err(store_failure)?
     # 3. Staging is cleared only under its producer's free claim.
     current = snapshot(store).map_err(store_failure)?

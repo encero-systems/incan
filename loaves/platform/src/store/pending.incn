@@ -5,8 +5,9 @@ from crate.store import Lookup, Snapshot, lookup, read_frame
 from crate.store.codec import EXPECT_ABSENT_OR_DAMAGED, EXPECT_ANY, EXPECT_REPAIR, KIND_VALUE, Write, matches_value_frame
 from crate.store.files import StoreError, failure
 from crate.store.failure_kind import StoreFailure
-from crate.store.index import Location, entries_for_keys as index_entries_for_keys
+from crate.store.index import Location
 from crate.store.segment_reads import begin_segment_reads, end_segment_reads
+from crate.store.view_layers import visible_entries_for_keys
 
 
 pub def pending_writes(latest: Snapshot, writes: list[Rc[Write]]) -> Result[list[Rc[Write]], StoreError]:
@@ -25,7 +26,7 @@ pub def pending_writes(latest: Snapshot, writes: list[Rc[Write]]) -> Result[list
 def select_writes(latest: Snapshot, writes: list[Rc[Write]]) -> Result[list[Rc[Write]], StoreError]:
     """Compare every staged write while the batch shares the segment mappings it opens."""
     mut located: Dict[str, Location] = {}
-    match index_entries_for_keys(latest.root, latest.index, [write.as_ref().key for write in writes]):
+    match visible_entries_for_keys(latest, [write.as_ref().key for write in writes]):
         Err(_) => return pending_each(latest, writes)
         Ok(found) =>
             for entry in found:
