@@ -344,14 +344,15 @@ impl BodyBuilder<'_, '_> {
 
     /// Confirm `place` is the checked source place of an explicit input: a local whose identity is `root`, entered
     /// through a whole borrow local's dereference when there is one, then exactly the checked `fields`, with an index
-    /// at each of the `elements` positions. Any other storage is an error.
+    /// or the checked structural tuple field at each of the `elements` positions.
     pub(super) fn authenticate_input_place(
         &self,
         place: &bir::Place,
         root: &CanonicalSymbolId,
         fields: &[CanonicalSymbolId],
-        elements: &[usize],
+        elements: &[(usize, Option<usize>)],
     ) -> Result<(), String> {
+        let place = self.indexed_alias_source(place);
         let local = place
             .local_id()
             .and_then(|id| self.locals.get(id.index()))
@@ -368,8 +369,20 @@ impl BodyBuilder<'_, '_> {
         }
         let mut fields = fields.iter();
         for (position, projection) in place.projection.iter().enumerate().skip(through_borrow) {
-            if elements.contains(&position) {
-                if !matches!(projection, bir::PlaceElem::Index(_)) {
+            if let Some((_, tuple_slot)) = elements.iter().find(|(at, _)| *at == position) {
+                let expected = match (tuple_slot, projection) {
+                    (None, bir::PlaceElem::Index(_)) => true,
+                    (
+                        Some(slot),
+                        bir::PlaceElem::Field {
+                            name,
+                            canonical: None,
+                            structural: true,
+                        },
+                    ) => name.parse::<usize>() == Ok(*slot),
+                    _ => false,
+                };
+                if !expected {
                     return Err("explicit input storage differs from its checked element projection".into());
                 }
             } else {

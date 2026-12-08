@@ -346,22 +346,15 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             return;
         }
         let scrutinee_ty = self.resolve_ty(value.span);
-        let in_place = self.matches_in_place(value.span, &scrutinee_ty);
+        let access = self.match_access(value, &scrutinee_ty);
         let first_temporary = self.locals.len();
         let scrutinee_place = self.lower_expr_to_place(value, scope, out);
-        self.end_scrutinee_temporaries(value.span, &scrutinee_place, in_place, first_temporary, scope, out);
+        self.end_scrutinee_temporaries(value.span, &scrutinee_place, access, first_temporary, scope, out);
         let scrutinee = bir::Operand::place(scrutinee_place.clone(), bir::OwnershipFact::Borrow, false);
 
         let layouts_before = self.materialized_range_locals.clone();
-        let matched_arm = self.lower_statement_pattern_arm(
-            pattern,
-            &scrutinee_ty,
-            &scrutinee_place,
-            in_place,
-            scope,
-            then_body,
-            span,
-        );
+        let matched_arm =
+            self.lower_statement_pattern_arm(pattern, &scrutinee_ty, &scrutinee_place, access, scope, then_body, span);
         let layouts_after_match = self.materialized_range_locals.clone();
 
         // The unmatched path runs none of the body, so it leaves the entry facts untouched.
@@ -410,13 +403,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         let loop_scope = self.new_scope(Some(scope), span);
         self.push_loop(loop_scope, None, span, out, |builder, loop_scope, body_stmts| {
             let scrutinee_ty = builder.resolve_ty(value.span);
-            let in_place = builder.matches_in_place(value.span, &scrutinee_ty);
+            let access = builder.match_access(value, &scrutinee_ty);
             let first_temporary = builder.locals.len();
             let scrutinee_place = builder.lower_expr_to_place(value, loop_scope, body_stmts);
             builder.end_scrutinee_temporaries(
                 value.span,
                 &scrutinee_place,
-                in_place,
+                access,
                 first_temporary,
                 loop_scope,
                 body_stmts,
@@ -432,7 +425,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 pattern,
                 &scrutinee_ty,
                 &scrutinee_place,
-                in_place,
+                access,
                 loop_scope,
                 body,
                 span,

@@ -401,6 +401,8 @@ fn empty_graph(owner: &CanonicalSymbolId, span: Span) -> Graph {
         taking_moves: BTreeMap::new(),
         dictionary_lookups: BTreeMap::new(),
         local_loans: BTreeMap::new(),
+        ordinary_place_aliases: false,
+        pending_alias_accesses: Vec::new(),
         place_bindings: Vec::new(),
         place_binding_read_only_indices: BTreeMap::new(),
         prospective_store_reads: BTreeSet::new(),
@@ -522,6 +524,9 @@ impl<'a> Builder<'a> {
     /// Keep the first unsupported executable access. The same graph can continue for place diagnostics
     /// without publishing its new facts as part of the executable proof.
     pub(super) fn project_after_executable_stop(&mut self, stop: Unavailable) -> Result<(), Unavailable> {
+        if self.prospective {
+            return Ok(());
+        }
         if self.place_binding_candidates.is_empty() {
             return Err(stop);
         }
@@ -783,6 +788,7 @@ impl<'a> Builder<'a> {
 
     /// Access a stored place. A local that depends on retained loans reads each loan's source first; a consumed
     /// non-Copy value moves out only when it is reached through a loan or its root is ownership-constrained.
+    /// Ordinary source analysis observes a cloneable value as a read even when the executable plan can take it.
     fn place_expression(
         &mut self,
         expression: &Spanned<Expr>,
@@ -805,6 +811,7 @@ impl<'a> Builder<'a> {
         let access = if consume
             && (place.through.is_some() || self.constrained.contains(&place.place.root))
             && !self.copy_value(ty)
+            && !(self.prospective && self.source_can_copy(ty))
         {
             Access::Move
         } else {
