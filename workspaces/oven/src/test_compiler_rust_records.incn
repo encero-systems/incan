@@ -52,8 +52,79 @@ pub def test_only_the_winning_own_rust_definition_authorizes_facet_reuse() -> Re
     assert own_rust_slot(own, "provider_native")
     assert not own_rust_slot(alias, "provider_native")
     assert not own_rust_slot(indexed, "provider_native")
+    assert not own_rust_slot(slot("provider_native", "provider_native::native_len"), "provider_native")
     assert not own_rust_slot(parse_json('{"path":"provider_native::native_len"}')?, "provider_native")
     return Ok(None)
+
+
+pub def test_library_activation_reuses_own_rust_facts_until_the_definition_changes() -> Result[None, str]:
+    """Prove warm provider reuse and rechecking after an equal-signature foreign re-export."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("bakery")
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    result = activate_rust_provider(binary, root, store)
+    if store.is_dir():
+        stopped = stop_example_engine(binary, store)
+        if result.is_ok():
+            return stopped
+    return result
+
+
+def activate_rust_provider(binary: str, root: Path, store: Path) -> Result[None, str]:
+    """Exercise one warm build, one native-only edit and one change of defining crate."""
+    app, native = rust_provider_example(root)?
+    own = "#[inline(never)]\npub fn native_len(text: &str) -> i64 { text.len() as i64 + 307 }\n"
+    write(native, own)?
+    _ = lowering_example_run(binary, app, store, "310")?
+    warm = lowering_example_run(binary, app, store, "310")?
+    assert proof_count(warm, "body_evaluations")? == 0, f"{warm:?}"
+    assert proof_count(warm, "rust_unit_builds")? == 0, f"{warm:?}"
+    write(native, own.replace("+ 307", "+ 311"))?
+    body = lowering_example_run(binary, app, store, "314")?
+    assert proof_count(body, "body_evaluations")? == 0, f"{body:?}"
+    assert proof_count(body, "rust_unit_builds")? == 1, f"{body:?}"
+    write(native, "pub use foreign_provider::native_len;\n")?
+    origin = lowering_example_run(binary, app, store, "823")?
+    assert proof_count(origin, "body_evaluations")? >= 1, f"{origin:?}"
+    assert proof_count(origin, "rust_unit_builds")? == 1, f"{origin:?}"
+    return Ok(None)
+
+
+def rust_provider_example(root: Path) -> Result[tuple[Path, Path], str]:
+    """Write a consumer, its hybrid provider and an independent Rust crate with the same checked signature."""
+    app = root.joinpath("app")
+    provider = root.joinpath("provider")
+    foreign = root.joinpath("foreign_provider")
+    for path in [app.joinpath("src"), provider.joinpath("src"), provider.joinpath("rust/src"), foreign.joinpath("src")]:
+        make_directory(path)?
+    write(root.joinpath("loaf.toml"), '[workspace]\nmembers = ["app", "provider", "foreign_provider"]\n')?
+    write(
+        app.joinpath("loaf.toml"),
+        '[project]\nname = "provider_app"\nversion = "0.1.0"\n[project.scripts]\nmain = "src/main.incn"\n'
+        + '[dependencies]\nprovider = { path = "../provider" }\n',
+    )?
+    write(
+        provider.joinpath("loaf.toml"),
+        '[project]\nname = "provider"\nversion = "0.1.0"\n'
+        + '[dependencies]\nforeign_provider = { loaf = "foreign_provider", path = "../foreign_provider" }\n'
+        + '[rust]\nname = "provider_native"\ntype = "lib"\nbuild-script = false\n[rust.source]\nroot = "rust"\n',
+    )?
+    write(
+        foreign.joinpath("loaf.toml"),
+        '[project]\nname = "foreign_provider"\nversion = "0.1.0"\n[rust]\ntype = "lib"\nbuild-script = false\n',
+    )?
+    write(
+        foreign.joinpath("src/lib.rs"),
+        "#[inline(never)]\npub fn native_len(text: &str) -> i64 { 820 + text.len() as i64 }\n",
+    )?
+    write(
+        provider.joinpath("src/lib.incn"),
+        'from rust::provider_native import native_len\n\npub def value() -> int:\n    return native_len("ink")\n',
+    )?
+    main = app.joinpath("src/main.incn")
+    write(main, "from pub::provider import value\n\ndef main() -> None:\n    println(value())\n")?
+    return Ok((main, provider.joinpath("rust/src/lib.rs")))
 
 
 def slot(defining: str, alias: str) -> JsonValue:

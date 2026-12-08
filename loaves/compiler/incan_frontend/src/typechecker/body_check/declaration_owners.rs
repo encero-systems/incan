@@ -46,20 +46,24 @@ impl TypeChecker {
         span: Span,
     ) {
         let Some(binding) = self.declaration_view().function(span).cloned() else {
+            self.discard_callable_body(span);
             self.check_function(function, span);
             return;
         };
         if !matches!(self.reuse_declaration_record(program, span), Ok(true)) {
+            self.discard_callable_body(span);
             self.check_function(function, span);
             return;
         }
         if self.callable_body_matches_current_scope(span) {
-            let body_trace = self.owner_body_trace(span);
-            let _trace = body_trace.enter();
-            self.select_callable_final_record(span);
-            self.symbols.enter_scope(crate::symbols::ScopeKind::Function);
-            self.symbols.exit_scope();
-            return;
+            if self.select_callable_final_record(program, span).is_ok() {
+                let body_trace = self.owner_body_trace(span);
+                let _trace = body_trace.enter();
+                self.symbols.enter_scope(crate::symbols::ScopeKind::Function);
+                self.symbols.exit_scope();
+                return;
+            }
+            self.discard_callable_body(span);
         }
         let prepared = self.prepare_reused_function_body(function, span, &binding);
         self.check_prepared_function(function, span, prepared, Some(program));

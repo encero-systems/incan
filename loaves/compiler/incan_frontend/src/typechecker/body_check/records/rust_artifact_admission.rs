@@ -1,11 +1,14 @@
 //! Structural admission for Rust interop artifacts.
 
 use super::{
-    Fields, NodeBindingError, Positions, Span, native_types, next, parameter_fields, read_number, read_parameters,
-    read_type, type_fields,
+    Fields, NodeBindingError, Positions, Program, Span, TypeChecker, native_types, next, parameter_fields, read_number,
+    read_parameters, read_type, type_fields,
 };
 use crate::typechecker::type_info::{RustCheckedCall, RustCheckedSignature, RustIterationHooks};
 use std::collections::{BTreeMap, HashMap};
+
+const RUST_ARTIFACT: &str = "artifact-rust";
+const CHECKED_CALLS: &str = "checked_calls";
 
 /// Project checked Rust calls at their exact source call sites.
 pub(super) fn project_checked_calls(
@@ -15,13 +18,49 @@ pub(super) fn project_checked_calls(
 ) -> Result<(), NodeBindingError> {
     for (span, value) in values {
         let mut row = vec![
-            "artifact-rust".into(),
+            RUST_ARTIFACT.into(),
             positions.nodes.anchor(*span)?.path,
-            "checked_calls".into(),
+            CHECKED_CALLS.into(),
         ];
         rust_call_fields(positions, value, &mut row, 0)?;
         fields.push(row);
     }
+    Ok(())
+}
+
+/// Recover the native declarations a retained scalar body still needs from its authenticated final value.
+/// The stored body already represents the call expressions. Only the matching checked signatures cross into the
+/// current module, where ordinary Body IR construction declares their native targets.
+pub(super) fn restore_callable_rust_calls(
+    checker: &mut TypeChecker,
+    program: &Program,
+    owner: Span,
+    fields: &Fields,
+) -> Result<(), NodeBindingError> {
+    let mut rows = fields
+        .iter()
+        .filter_map(|row| match row.as_slice() {
+            [family, node, selector, values @ ..] if family == RUST_ARTIFACT && selector == CHECKED_CALLS => {
+                Some((node, values))
+            }
+            _ => None,
+        })
+        .peekable();
+    if rows.peek().is_none() {
+        return Ok(());
+    }
+    let positions = Positions::new(checker, program, owner, false)?;
+    let mut restored = HashMap::new();
+    for (node, values) in rows {
+        let mut values = values.iter();
+        restore_checked_calls(&positions, &mut restored, positions.span(node)?, &mut values)?;
+        if values.next().is_some() {
+            return Err(NodeBindingError::InvalidField(
+                "trailing callable Rust call fields".into(),
+            ));
+        }
+    }
+    checker.type_info.rust.checked_calls.extend(restored);
     Ok(())
 }
 
