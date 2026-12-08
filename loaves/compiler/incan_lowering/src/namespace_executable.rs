@@ -11,7 +11,10 @@ use crate::nominal_records::RecordedLayouts;
 #[derive(Clone, Copy)]
 pub enum NamespaceBodyDemand {
     /// Neither the selected module Plan nor its individual keyed function supplies this ordinary frame.
-    OrdinaryFrame,
+    OrdinaryFrame {
+        /// Why the selected whole-module Plan could not supply this member.
+        page_miss: &'static str,
+    },
     /// The selected template is closing an instance whose individual Plan product is unavailable.
     GenericInstance,
 }
@@ -20,7 +23,7 @@ impl NamespaceBodyDemand {
     /// Stable reason carried by compiler invocation evidence.
     pub fn reason(self) -> &'static str {
         match self {
-            Self::OrdinaryFrame => "ordinary Plan miss",
+            Self::OrdinaryFrame { page_miss } => page_miss,
             Self::GenericInstance => "new generic instance",
         }
     }

@@ -6,8 +6,44 @@
 //! for `lowering` and `lowering_footprint`, the file `OVEN_TRACE` names for `redo`.
 
 use std::io::Write;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const CHANNEL: &str = "INCAN_ENGINE_TRACE";
+
+/// One native planning stage in the existing timing trace. Ordinary compilation reads no clocks.
+pub(crate) struct PlanningStage {
+    name: &'static str,
+    started: Option<Instant>,
+}
+
+/// Record a planning stage under the same switch as native phase timing.
+pub(crate) fn planning_stage(name: &'static str) -> PlanningStage {
+    PlanningStage {
+        name,
+        started: std::env::var_os("INCAN_NATIVE_TIMING").map(|_| Instant::now()),
+    }
+}
+
+impl Drop for PlanningStage {
+    /// Record the duration and wall-clock endpoint alongside the driver's native timings.
+    fn drop(&mut self) {
+        if let Some(started) = self.started
+            && let Ok(ending) = SystemTime::now().duration_since(UNIX_EPOCH)
+        {
+            emit(
+                "native_timing",
+                "OVEN_TRACE",
+                &format!(
+                    "lowering-stage\t{}\t{}\t{}\t{}",
+                    self.name,
+                    std::process::id(),
+                    ending.as_nanos(),
+                    started.elapsed().as_nanos(),
+                ),
+            );
+        }
+    }
+}
 
 /// Whether a category is traced: the channel is on, or the category's former variable is set.
 pub fn traced(former: &str) -> bool {

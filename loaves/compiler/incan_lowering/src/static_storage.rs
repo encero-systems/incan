@@ -67,6 +67,7 @@ pub fn lower_computed_statics(
     inventories: &mut Inventories,
     start_slot: usize,
 ) -> Result<Vec<StaticCell>, String> {
+    let _stage = crate::trace_channel::planning_stage("lower_static_initializers");
     let sources = StaticSources { sources, files, owners };
     let mut cells = Vec::new();
     let mut keys: Vec<i64> = Vec::new();

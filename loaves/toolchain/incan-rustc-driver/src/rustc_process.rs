@@ -185,6 +185,10 @@ impl RustcHandoff {
     /// Write the handoff beside its output, encoded straight into the file without a whole-plan buffer, and return
     /// its path for the caller that runs it.
     pub(crate) fn hand_off(mut self, timing: &mut Timing) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let _span = tracing::trace_span!(
+            target: "incan::invocation", "incan_rustc_driver::write_rustc_handoff",
+        )
+        .entered();
         self.captured_texts.clear();
         self.checked_sources = crate::spans::checked_texts()?;
         let path = self.output.with_extension("rustc-handoff");
@@ -224,6 +228,10 @@ pub(crate) fn serve(arguments: &[String]) -> Result<(), Box<dyn std::error::Erro
     };
     let mut timing = Timing::requested();
     let path = Path::new(path);
+    let reading = tracing::trace_span!(
+        target: "incan::invocation", "incan_rustc_driver::read_rustc_handoff",
+    )
+    .entered();
     let encoded = std::fs::read(path)?;
     let handoff: RustcHandoff = postcard::from_bytes(&encoded)?;
     if timing.observes_handoff() {
@@ -233,6 +241,7 @@ pub(crate) fn serve(arguments: &[String]) -> Result<(), Box<dyn std::error::Erro
     std::fs::remove_file(path)?;
     timing.mark("rustc_handoff_read");
     crate::spans::retain_checked_sources(&handoff.checked_sources)?;
+    drop(reading);
     let identity = crate::identity::verify(&handoff.sysroot)?;
     timing.mark("rustc_identity_verified");
     handoff.compile(&identity)

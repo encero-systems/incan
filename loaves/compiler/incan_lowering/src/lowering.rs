@@ -55,7 +55,7 @@ use crate::static_link_exports::publish_static_accessors;
 use crate::static_storage::lower_computed_statics;
 use crate::string_conversion::lower_string_conversions;
 use crate::string_conversion_contracts::validate_conversion_placement;
-use crate::trace_channel::{emit, traced};
+use crate::trace_channel::{emit, planning_stage, traced};
 use crate::trait_links::{has_open_trait_arguments, validate_project_implementation};
 use crate::type_parameters::{Instance, merge_instance_requests};
 use crate::unions::{collect_unions, extend_unions, publish_unions, trace_union_selection, union_index};
@@ -297,6 +297,7 @@ fn lowered_plan(
         inputs.record_report.clone(),
         inputs.overflow_checks,
     );
+    let ordinary = planning_stage("settle_ordinary_plan_frames");
     lower_ordinary_bodies(
         &context,
         &source_context,
@@ -320,6 +321,7 @@ fn lowered_plan(
         inputs.record_report.as_deref(),
         admissions,
     )?;
+    drop(ordinary);
     let statics = lower_computed_statics(
         &context,
         &mut program,
@@ -391,6 +393,7 @@ fn prepared_lowering(
     inputs: &UnitInputs<'_>,
     trace: bool,
 ) -> Result<PreparedLowering, String> {
+    let _stage = planning_stage("prepare_joined_layouts");
     let source_files = source_file_index(modules, inputs.files)?;
     let entry = checked_entry(modules, inputs.entry)?;
     let empty_templates = index_constructors(&[], &source_files, inputs.package_versions);
