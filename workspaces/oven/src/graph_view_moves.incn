@@ -68,7 +68,7 @@ pub def settle_on_moved_view(
     written = set([write.as_ref().key for write in transaction.writes])
     fresh = fresh_evaluations(transaction)?
     sources = compare_sources(base, current, transaction)?
-    mut stale = sources.conflicts
+    mut stale = sources.conflicts.clone()
     for evaluation in fresh:
         if not holds(current, evaluation, written)?:
             stale.append(evaluation.value_key)
@@ -176,7 +176,7 @@ def fresh_evaluations(transaction: Borrowed[Transaction]) -> Result[list[FreshEv
         output = receipt.preparation.output
         value_key = encode_record_key(output)?
         # An owner's outputs follow from one check; any other evaluation stands alone.
-        mut owner = value_key
+        mut owner = value_key.clone()
         if output.family in OWNER_FAMILIES:
             owner = f"{output.origin}\t{output.identity}"
         keys = evaluation_keys(write.key, receipt)?

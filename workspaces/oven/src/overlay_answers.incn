@@ -263,7 +263,7 @@ def hover_answer(
     request: OverlayRequest,
 ) -> Result[str, str]:
     """Answer a hover from the editor view's records, or from the home view's before the editor view's first request."""
-    mut view = editor
+    mut view = editor.clone()
     if store_result(snapshot(store, editor))?.index == "":
         view = str(HOME_VIEW)
     mut hover = JsonValue.null()

@@ -265,7 +265,7 @@ pub model ObservationClock:
         match path.resolve():
             Err(_) => return
             Ok(resolved) =>
-                mut directory = resolved
+                mut directory = resolved.clone()
                 if not input.is_directory():
                     directory = resolved.parent()
                 while directory.0 not in self.attempted_directories:
@@ -363,7 +363,7 @@ pub model SourceReading:
 pub def source_reading(text: str, raw_digest: str, retain_comments: bool = false) -> SourceReading:
     """Keep the raw and positioned identities and collect comments for a durable request projection."""
     positioned, comments = positioned_source(text, retain_comments)
-    mut digest = raw_digest
+    mut digest = raw_digest.clone()
     if positioned != text:
         digest = hexlify(sha256.digest(positioned.encode("utf-8")))
     return SourceReading(text=text, raw_digest=raw_digest, positioned_digest=digest, comments=comments)
@@ -466,7 +466,7 @@ pub model Ledger:
         clock = begin()
         content = hexlify(sha256.digest(raw))
         record(Operation.FileHash, path.0, clock, len(raw))
-        mut code = content
+        mut code = content.clone()
         match raw.decode("utf-8", "strict"):
             Ok(text) => code = source_reading(text, content).positioned_digest
             # Bytes that are not text have no positioned reading; their content digest names them instead.
@@ -493,7 +493,7 @@ pub model Ledger:
         mut pending = [root]
         mut index = 0
         while index < len(pending):
-            directory = pending[index]
+            directory = pending[index].clone()
             index += 1
             if index > 1 and not entered(directory):
                 continue
@@ -847,7 +847,7 @@ pub def load_ledger(location: Path, extension: str = ".incn") -> Ledger:
     empty = Ledger(location=location, extension=extension)
     if not location.is_file():
         return empty
-    mut loaded = empty
+    mut loaded = empty.clone()
     match loaded.read():
         Ok(_) => return loaded
         Err(_) => return empty

@@ -256,7 +256,7 @@ model CollectedReasons:
     def taken(mut self) -> list[str]:
         """End the collection and hand over its reasons in order."""
         self.active = false
-        kept = self.lines
+        kept = self.lines.clone()
         self.lines = []
         return kept
 

@@ -51,8 +51,8 @@ pub def located(outcome: Outcome, project: Path) -> Outcome:
         spellings = [spellings[1], spellings[0]]
 
     # 2. Exact and substring expectations see the same substituted text.
-    mut stdout = outcome.stdout
-    mut stderr = outcome.stderr
+    mut stdout = outcome.stdout.clone()
+    mut stderr = outcome.stderr.clone()
     for spelling in spellings:
         stdout = stdout.replace(spelling, PROJECT)
         stderr = stderr.replace(spelling, PROJECT)

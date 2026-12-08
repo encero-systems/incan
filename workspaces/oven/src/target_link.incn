@@ -162,7 +162,7 @@ def shipped_unit(row: JsonValue, listing: Path) -> Result[ShippedHostUnit, str]:
     )?:
         features.append(feature.expect_str().map_err((error) => f"{listing.0}: {error.message()}")?)
     qualified = listed_text(row, "name", listing)?
-    mut crate_name = qualified
+    mut crate_name = qualified.clone()
     if "-" in qualified:
         crate_name = "-".join(qualified.split("-")[:-1])
     return Ok(ShippedHostUnit(

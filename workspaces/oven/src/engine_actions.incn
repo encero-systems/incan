@@ -97,7 +97,7 @@ pub def finish_request(
     begin_command()
     serve_from(pending.directory)
     collect_reasons()
-    mut action = pending
+    mut action = pending.clone()
     settled = settled_request(store, admission, action, channel, receipts)
     notes = "\n".join(collected_reasons())
     served()
@@ -131,7 +131,7 @@ def settled_request(
     # publication lock; when the other requests stop changing actual inputs there is no further retry.
     console = directory.joinpath(run).0
     while true:
-        mut counters = pending.capture.counters
+        mut counters = pending.capture.counters.clone()
         mut produced = measured_program(
             store, admission, pending, console, channel, receipts, counters, attempts.reruns == 0,
         )?
@@ -276,7 +276,7 @@ def reconcile_publication(
     mut attempts: BorrowedMut[GraphAttempts],
 ) -> Result[Option[Publication], str]:
     """Reconcile the staged record group and publish while the store's writer lock owns its revision."""
-    mut publishing = group
+    mut publishing = group.clone()
     if let Some(base) = produced.graph_base:
         if graph < 0:
             return Err(f"home graph publication for request {run} has no staged transaction. Report this error.")
@@ -422,7 +422,7 @@ def settled_library(
 ) -> Result[Ready, str]:
     """A built library selects no native descriptor: publish its capture and complete successfully without a lease."""
     captured = after_projection(pending.capture)?
-    mut snapshot = captured.snapshot.digest
+    mut snapshot = captured.snapshot.digest.clone()
     if let Some(transaction) = captured.transaction:
         snapshot = store_result(commit(transaction))?.digest
     mut observation = ""
@@ -490,7 +490,7 @@ def settled_check(store: Path, mut admission: SnapshotAdmission, pending: Pendin
             console=outcome.console,
         ))
     captured = after_projection(pending.capture)?
-    mut snapshot = captured.snapshot.digest
+    mut snapshot = captured.snapshot.digest.clone()
     if let Some(transaction) = captured.transaction:
         snapshot = store_result(commit(transaction))?.digest
     mut status = CompletionStatus.Success

@@ -200,7 +200,7 @@ pub def stage_program_bodies(
 ) -> Result[tuple[PreparedCompiledBodies, CheckerRecordCounts, int], str]:
     """Stage this activation's checked products and any Plan products in the request transaction."""
     let ready: Borrowed[UnitDescription] = request.unit
-    mut request_transaction = transaction
+    mut request_transaction, _ = transaction, 0
     mut plan_output: Option[Path] = None
     mut notes: Option[Path] = None
     mut admissions: Option[PlanModuleAdmissions] = None

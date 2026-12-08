@@ -110,7 +110,7 @@ pub model RegistryUnits:
     pub def artifact_for(self, selection: RegistrySelection, domain: str) -> Result[str, str]:
         """Bind a root only from the graph's recorded selection, selecting a singleton request when needed."""
         demand = RegistryDemand(selection=selection, domain=domain)
-        mut selected = self
+        mut selected = self.clone()
         if demand.key() not in selected.bindings:
             selected = self.select([demand])?
         entry = selected.bindings[demand.key()]
@@ -137,7 +137,7 @@ pub model RegistryUnits:
             entries[unit.identity()] = unit
         mut requests: Dict[str, RegistryDemand] = {}
         for demand in demands:
-            mut kept = demand
+            mut kept = demand.clone()
             # A requirement the root project declares stays its own when a dependency repeats it.
             if demand.key() in requests and requests[demand.key()].direct:
                 kept.direct = true
@@ -216,7 +216,7 @@ def resolve(
             match extend(unit, entries, chosen, demand.domain):
                 Err(reason) => refusals.append(reason)
                 Ok(next) =>
-                    mut linked = bindings
+                    mut linked = bindings.clone()
                     linked[demand.key()] = unit.identity()
                     match resolve(
                         roots,
@@ -248,8 +248,8 @@ def extend(
     domain: str,
 ) -> Result[Dict[str, str], str]:
     """Pin the producer and every transitive entry, refusing missing evidence and conflicting identities."""
-    mut chosen = selected
-    mut root_domain = domain
+    mut chosen = selected.clone()
+    mut root_domain = domain.clone()
     if root.kind == "proc-macro":
         root_domain = "host"
     mut pending = [(root.identity(), root_domain)]
@@ -269,7 +269,7 @@ def extend(
             return Err(f"registry producer {unit.loaf} {entry} has no recorded dependency identities")
         chosen[key] = entry
         for dependency in unit.dependencies:
-            mut child_role = role
+            mut child_role = role.clone()
             if dependency in entries and entries[dependency].kind == "proc-macro":
                 child_role = "host"
             pending.append((dependency, child_role))

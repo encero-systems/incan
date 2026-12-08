@@ -264,7 +264,7 @@ pub def staged_plan(
     generic instance names none and joins no module. The recorded event always says `reused`, so a module's record is
     the same bytes whether its functions were evaluated or reused by the request that folds it.
     """
-    mut retained = event
+    mut retained = event.clone()
     retained.reused = true
     return describe_staged_plan(file, retained, identity, symbol, function, key, plan, order)
 
@@ -487,7 +487,7 @@ pub def stage_plan_modules(
         if name in seen:
             return Err("two selected pages for one admitted module")
         seen.add(name)
-        mut complete = compact
+        mut complete = compact.clone()
         mut note: Option[AdmittedModule] = None
         if name in admissions.scalar:
             scalar = admissions.scalar[name]
@@ -537,7 +537,7 @@ pub def stage_plan_modules(
         key = plan_module_key(origin, file, value)
         # A folded module can publish independent order only when every function supplies the same proof.
         namespace = max([orders.fresh(file).rank] + [plan.order.rank for plan in plans])
-        mut certificate = plans[0].order.evidence
+        mut certificate = plans[0].order.evidence.clone()
         for plan in plans:
             if plan.order.evidence != certificate:
                 certificate = LoweringOrder().evidence

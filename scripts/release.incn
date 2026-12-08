@@ -613,7 +613,7 @@ def seed_tool_source(run: ReleaseRun) -> Result[Path, str]:
     and so every shipped artifact, builds the qualified sources alone.
     """
     _ = require_commit(run.root, run.options.seed_source, "--seed-source")?
-    mut selected_source = run.options.source_sha
+    mut selected_source = run.options.source_sha.clone()
     if run.options.seed_bridge != "":
         verify_bridge = ["-C", run.root.0, "rev-parse", "--verify", f"{run.options.seed_bridge}^{{commit}}"]
         if command_text("git", verify_bridge)?.strip() != run.options.seed_bridge:
@@ -681,8 +681,8 @@ pub def validate_seed_bridge(source: str, bridge: str, parents: list[str], paths
 
 def build_candidate_compiler(run: ReleaseRun, candidate: Candidate) -> Result[Candidate, str]:
     """Bootstrap through an authenticated bridge when needed, then build and select only the qualified compiler."""
-    mut seed_builder = run.seed_oven.0
-    mut seed_driver_home = run.seed_home.0
+    mut seed_builder = run.seed_oven.0.clone()
+    mut seed_driver_home = run.seed_home.0.clone()
     if run.options.seed_bridge != "":
         build_bridge_compiler(run, candidate)?
         seed_builder = ""

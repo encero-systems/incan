@@ -80,7 +80,7 @@ def checked_token_offset(rows: list[str], line: int, column: int, end_column: in
     end = end_column - 1
     if start < 0 or end <= start or end > len(row) or row[start:end] != name:
         return None
-    mut offset = start
+    mut offset = start.clone()
     for previous in rows[:line - 1]:
         offset += len(previous) + 1
     return Some(offset)
@@ -92,10 +92,10 @@ def identifier_at(row: str, column: int) -> str:
     at = column - 1
     if at < 0 or at >= len(characters) or not identifier_character(characters[at]):
         return ""
-    mut begin = at
+    mut begin = at.clone()
     while begin > 0 and identifier_character(characters[begin - 1]):
         begin -= 1
-    mut end = at
+    mut end = at.clone()
     while end < len(characters) and identifier_character(characters[end]):
         end += 1
     return "".join(characters[begin:end])
