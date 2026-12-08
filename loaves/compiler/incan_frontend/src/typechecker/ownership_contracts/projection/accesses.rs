@@ -6,7 +6,7 @@ use incan_lang::lang::surface::iterator_methods::{self, IteratorMethodId};
 use incan_semantics_core::{HirSourceSpan, IncanInputAccess, SemanticSourceTargetKind};
 
 use super::{CheckedInputBody, flow};
-use crate::ast::{AssertKind, CallArg, Condition, Expr, FStringPart, ForStmt, ListEntry, Literal, Spanned, Statement};
+use crate::ast::{CallArg, Condition, Expr, FStringPart, ForStmt, ListEntry, Literal, Spanned, Statement};
 use crate::typechecker::ownership_contracts::CallableSource;
 use crate::typechecker::type_info::CheckedCallTarget;
 
@@ -982,9 +982,8 @@ impl SourceAccesses<'_, '_> {
                     self.access(assignment.index.span, &place, through, flow::Access::Write)?;
                 }
                 Statement::Assert(assertion) => {
-                    let AssertKind::Condition(condition) = &assertion.kind else {
-                        return Err("source access requires ordinary assertions");
-                    };
+                    let condition = super::super::assertion_observation(&assertion.kind)
+                        .ok_or("source access requires an assertion without payload bindings")?;
                     self.expression(condition, false)?;
                     if let Some(message) = &assertion.message {
                         self.expression(message, false)?;
