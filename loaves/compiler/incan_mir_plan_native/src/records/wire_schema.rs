@@ -92,6 +92,18 @@ pub(crate) static NATIVE_INTERFACE_SCHEMA: Schema = Schema::new(&[
 .with_revisions(TYPE_REVISIONS)
 .with_scoped_revisions(OWNED_NEVER_REVISIONS);
 
+/// One independently selected unit inventory and the checked type descriptions it can use.
+pub(crate) static UNIT_TABLE_SCHEMA: Schema = Schema::new(&[
+    &super::unit_interface::UNIT_TABLE_SHAPE,
+    &super::interface_tables::GENERIC_TYPE,
+    &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_LIST_LEAF,
+    &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_PLAN_TYPE,
+    &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_SIZED_NUMERIC,
+    &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_TUPLE_ELEMENT,
+])
+.with_revisions(TYPE_REVISIONS)
+.with_scoped_revisions(OWNED_NEVER_REVISIONS);
+
 /// The descriptions a `StoredProduct` row carries, in profile-key order.
 pub(crate) static STORED_PRODUCT_SCHEMA: Schema = Schema::new(&[
     &SHAPE_BODY_RECORDS_STORED_CONSTANT,
