@@ -41,7 +41,7 @@ fn node_ordinals(positions: &[(i64, i64)]) -> HashMap<String, i64> {
 
 /// Place the stable node ordinals of an admitted product at this revision's coordinates.
 pub fn place_positions(encoded: &[u8], positions: &[(i64, i64)]) -> Result<Vec<u8>, String> {
-    let change = PositionChange::Place(positions.to_vec());
+    let change = PositionChange::Place(positions.into());
     transform_product_positions(encoded, &WirePositions::new(change), &mut Vec::new())
 }
 
@@ -53,13 +53,13 @@ pub fn positioned_product(
     line: i64,
     frame_names: &mut Vec<String>,
 ) -> Result<Vec<u8>, String> {
-    let change = PositionChange::PlaceAt(positions.to_vec(), String::new(), 0, file.to_owned(), line);
+    let change = PositionChange::PlaceAt(positions.into(), String::new(), 0, file.to_owned(), line);
     transform_product_positions(encoded, &WirePositions::new(change), frame_names)
 }
 
 /// Place a product as [`positioned_product`] does, keeping the typed record a restoring consumer reads, so the
 /// placed product is neither encoded nor decoded again.
 pub fn placed_record(encoded: &[u8], positions: &[(i64, i64)], file: &str, line: i64) -> Result<PlacedRecord, String> {
-    let change = PositionChange::PlaceAt(positions.to_vec(), String::new(), 0, file.to_owned(), line);
+    let change = PositionChange::PlaceAt(positions.into(), String::new(), 0, file.to_owned(), line);
     place_product_record(encoded, &WirePositions::new(change))
 }

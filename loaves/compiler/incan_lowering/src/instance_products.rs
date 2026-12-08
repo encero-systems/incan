@@ -172,13 +172,14 @@ fn encode_selected_request(
     encode_named_request(request, &format!("{MEMBER_REQUEST}{owner}|{frame}"))
 }
 
-/// Qualify a dependency template by its checked callable shape and the receiver instantiation it represents.
+/// Qualify a dependency template by its checked callable shape and closing bindings. A nongeneric method can
+/// still be a lazy instance when the method belongs to a generic receiver.
 fn dependency_member_frame(body: &Body) -> Option<String> {
     let canonical = body.canonical.as_ref()?;
     if canonical.namespace != SymbolNamespace::Member
         || canonical.kind != SemanticSourceTargetKind::Method
         || !matches!(canonical.origin, SymbolOrigin::Package { .. })
-        || body.type_parameters.is_empty()
+        || (body.type_parameters.is_empty() && body.nominal_instantiation.is_empty())
         || body.trait_default_instantiation.is_some()
         || !body
             .nominal_instantiation
@@ -348,18 +349,14 @@ pub fn retain_instance_product(
     products: &InstanceProducts,
     context: &BodyIrModule,
     program: &ProgramContext,
-    key: Option<&InstanceKey<'_>>,
+    key: Result<&InstanceKey<'_>, &str>,
     (function, runtime, frames, pending): LoweredInstance<'_>,
     nominals: &UnitNominals,
 ) -> Result<(), String> {
     let report = products.report.as_deref();
-    let Some(InstanceKey { inputs, identity }) = key else {
-        return report_scalar_refusal(
-            report,
-            "",
-            &function.name,
-            "generic instance has no checked body witness",
-        );
+    let InstanceKey { inputs, identity } = match key {
+        Ok(key) => key,
+        Err(reason) => return report_scalar_refusal(report, "", &function.name, reason),
     };
     frame_product("lowered", "instance", &function.name);
     let encoded = match encode_requests(pending, context, program) {
@@ -395,6 +392,8 @@ pub fn retain_instance_product(
 }
 
 /// Key one closed instance by its generic body's witness and request identity, with the generic's positions.
+/// The inner refusal is a valid lowered instance without a reusable product. The outer error means a checked input
+/// could not be read and stops the compile.
 ///
 /// A generic of the toolchain's runtime Loaf has no checker witness: no consumer checks its published body. It keys by
 /// its own checked meaning under the installed producer instead, and its event names the generic as a runtime
@@ -405,9 +404,9 @@ pub fn instance_key<'a>(
     program: &'a ProgramContext,
     request: &Instance,
     frame: &InstanceSource<'_>,
-) -> Result<Option<InstanceKey<'a>>, String> {
+) -> Result<Result<InstanceKey<'a>, String>, String> {
     let Some(canonical) = &request.body.canonical else {
-        return Ok(None);
+        return Ok(Err("generic instance template has no checked identity".into()));
     };
     let mut identity = encode_incan_symbol_identity(canonical);
     let mut unchecked = None;
@@ -429,10 +428,11 @@ pub fn instance_key<'a>(
         &program.recorded,
     )?;
     let Some(mut inputs) = selected else {
-        return Ok(None);
+        return Ok(Err("generic instance has no checked body witness".into()));
     };
-    let Ok(named) = encode_selected_request(request, context, program) else {
-        return Ok(None);
+    let named = match encode_selected_request(request, context, program) {
+        Ok(named) => named,
+        Err(reason) => return Ok(Err(reason)),
     };
     inputs.key.push(INSTANCE_FUNCTION.to_owned());
     inputs
@@ -441,7 +441,7 @@ pub fn instance_key<'a>(
     if let Some(owner) = program.member_owners.get(canonical) {
         inputs.key.push(format!("{CHECKED_MEMBER_INSTANCE}{owner}"));
     }
-    Ok(Some(InstanceKey { inputs, identity }))
+    Ok(Ok(InstanceKey { inputs, identity }))
 }
 
 /// Whether a generic is published by the toolchain's runtime Loaf, whose bodies are fixed for an installation.

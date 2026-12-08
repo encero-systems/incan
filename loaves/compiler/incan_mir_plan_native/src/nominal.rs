@@ -575,8 +575,26 @@ pub fn describe_nominals(references: &[NominalReference], unit: &UnitNominals) -
             nominals.push(described.clone());
         }
     }
-    if nominals.iter().any(|nominal| nominal.identity.is_empty()) {
-        return Err("plan product names a declaration without a stable identity".to_owned());
+    if let Some((reference, _)) = references
+        .iter()
+        .zip(&nominals)
+        .find(|(_, nominal)| nominal.identity.is_empty())
+    {
+        let name = match reference.kind {
+            NominalKind::Model => usize::try_from(reference.index)
+                .ok()
+                .and_then(|index| unit.model_names.get(index))
+                .map(String::as_str),
+            NominalKind::Enum => unit.enum_at(reference.index).map(|(_, name)| name),
+            NominalKind::Static => None,
+        }
+        .unwrap_or(&reference.name);
+        return Err(format!(
+            "plan product names a declaration without a stable identity: {} {:?} at {}",
+            reference.kind.value(),
+            name,
+            reference.index,
+        ));
     }
     Ok(nominals)
 }

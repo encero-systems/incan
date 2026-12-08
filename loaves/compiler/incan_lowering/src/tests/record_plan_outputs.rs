@@ -253,9 +253,9 @@ fn keyed_plan_naming_a_model_publishes_its_interface() -> Result<(), String> {
     Ok(())
 }
 
-/// A helper frame is part of the interface but has no independent graph body witness.
+/// A helper frame is witnessed by the caller's product and contributes to the complete interface.
 #[test]
-fn keyed_plan_carrying_a_frame_reports_the_plan_without_an_entry_event() -> Result<(), String> {
+fn keyed_plan_carrying_a_frame_publishes_the_interface_and_entry() -> Result<(), String> {
     let request = Request::new("frame")?;
     let caller = unit_function("main", 1);
     let frame = unit_function("__incan_closure_main_0", 2);
@@ -268,14 +268,8 @@ fn keyed_plan_carrying_a_frame_reports_the_plan_without_an_entry_event() -> Resu
     )?;
     publish_plan_records(&unit, &request.products, &request.report, &request.admissions)?;
     assert_eq!(request.interface_plan()?, unit);
-    assert!(request.entry_event()?.is_none());
-    assert!(
-        request
-            .refusals()?
-            .iter()
-            .any(|refusal| refusal.refusal.contains("helper frame carried")),
-        "a missing graph witness carried no lowering refusal"
-    );
+    assert!(request.entry_event()?.is_some());
+    assert!(request.refusals()?.is_empty());
     Ok(())
 }
 
@@ -563,7 +557,7 @@ fn verify_incomplete_compact_publication() -> Result<(), String> {
     assert_eq!(ordinary_events(&request)?, ["main"]);
     assert_eq!(file_access::read_file(&changed_path)?, changed_bytes);
     assert_eq!(request.interface_plan()?, unit);
-    assert!(request.entry_event()?.is_none());
+    assert!(request.entry_event()?.is_some());
     assert!(!request.report(ADMITTED_DEFINITIONS).is_file());
     require_exact_helper_definitions(&request, &unit, &evidence)?;
 
@@ -611,24 +605,7 @@ fn require_exact_helper_definitions(request: &Request, unit: &Plan, evidence: &A
     let encoded = file_access::read_file(&request.report(NATIVE_DEFINITIONS))?;
     assert!(decode_admitted_definitions(&encoded)? == definitions);
     assert_eq!(encoded, encode_admitted_definitions(&definitions)?);
-    let mut refused = request
-        .refusals()?
-        .into_iter()
-        .map(|refusal| (refusal.function, refusal.refusal))
-        .collect::<Vec<_>>();
-    refused.sort();
-    assert_eq!(
-        refused,
-        ["helper_a", "helper_z"]
-            .into_iter()
-            .map(|name| {
-                (
-                    name.to_owned(),
-                    "native-interface refuses a helper frame carried inside its caller's product".to_owned(),
-                )
-            })
-            .collect::<Vec<_>>()
-    );
+    assert!(request.refusals()?.is_empty());
     Ok(())
 }
 

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, VecDeque};
 use incan_lang::lang::types::collections::{CollectionTypeId, from_str as collection_type};
 use incan_semantics_core::body_ir::{
     Body, BodyIrModule, CallableParam, LocalDecl, LocalId, NOMINAL_CARRIER_KEY_PREFIX, NamedCallableTarget,
-    TraitDefaultInstantiation, nominal_carrier_key,
+    TraitDefaultInstantiation, TraitTypeArgument, nominal_carrier_key,
 };
 use incan_semantics_core::{
     CanonicalSymbolId, HirSourceSpan, IncanType, SemanticSourceTargetKind, SymbolOrigin, function_type, generic,
@@ -33,9 +33,13 @@ pub struct Instance {
     pub original_callable: bool,
 }
 
-/// A request's local declarations and, for a trait default, the adoption it was instantiated for: one default of one
-/// adopter at `Tag[int]` and at `Tag[str]` can declare the same locals and still be two frames.
-type InstanceShape = (Vec<LocalDecl>, Option<TraitDefaultInstantiation>);
+/// A request's locals and the independently checked receiver and adoption bindings. Two receiver instantiations
+/// can have the same locals while selecting different native frames.
+type InstanceShape = (
+    Vec<LocalDecl>,
+    Vec<TraitTypeArgument>,
+    Option<TraitDefaultInstantiation>,
+);
 
 /// Drain executable requests while retaining only their exact checked equivalence shapes after processing.
 #[derive(Default)]
@@ -55,6 +59,7 @@ impl InstanceQueue {
         );
         let shape = (
             request.body.locals.clone(),
+            request.body.nominal_instantiation.clone(),
             request.body.trait_default_instantiation.clone(),
         );
         if let Some(shapes) = self.seen.get(&key)
@@ -123,6 +128,7 @@ fn instance_matches(
     original_callable: bool,
 ) -> bool {
     retained.body.canonical == body.canonical
+        && retained.body.nominal_instantiation == body.nominal_instantiation
         && retained.body.trait_default_instantiation == body.trait_default_instantiation
         && retained.arguments == arguments
         && retained.body.locals == body.locals
