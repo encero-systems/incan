@@ -12,9 +12,8 @@ pub(crate) enum CheckedInputSource {
     Place {
         root: CanonicalSymbolId,
         fields: Vec<CanonicalSymbolId>,
-        /// Zero-based projection positions that select an element. The checked expression span owns evaluation;
-        /// Body IR authenticates that each position remains an index instead of a field.
-        elements: Vec<usize>,
+        /// Projection positions with a dynamic index or the checked ordinal of a structural tuple field.
+        elements: Vec<(usize, Option<usize>)>,
     },
     /// A stored aggregate owns its carrier while retaining a checked loan to one borrowed component.
     CarriedLocal,
@@ -270,8 +269,7 @@ impl TypeCheckInfo {
     }
 }
 
-/// Static stored fields can be authenticated against Body IR places. Indexed adaptation needs its own evaluated
-/// index identity and native no-copy proof; this first consumer deliberately keeps that shape refused.
+/// Project the checked shape of stored fields, tuple slots, and evaluated indices for Body IR authentication.
 pub(super) fn project_source(source: &flow::Place) -> Result<CheckedInputSource, &'static str> {
     match &source.root {
         flow::Root::Binding(root) => {
@@ -280,8 +278,8 @@ pub(super) fn project_source(source: &flow::Place) -> Result<CheckedInputSource,
             for (position, projection) in source.projection.iter().enumerate() {
                 match projection {
                     flow::Projection::Field(field) => fields.push(field.clone()),
-                    flow::Projection::Element(_) => elements.push(position),
-                    flow::Projection::TupleSlot(_) => return Err("tuple-slot input projection needs checked lowering"),
+                    flow::Projection::Element(_) => elements.push((position, None)),
+                    flow::Projection::TupleSlot(slot) => elements.push((position, Some(*slot))),
                 }
             }
             Ok(CheckedInputSource::Place {

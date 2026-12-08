@@ -435,7 +435,7 @@ def show_first_use_arguments() -> None:
     mut returned = collected()
     returned.push(9)
     println(returned.len())
-    placed = Vec.new()
+    mut placed = Vec.new()
     mut held: Vec[str] = placed
     held.push("x")
     println(held.len())

@@ -1,9 +1,9 @@
 //! Pattern lowering for constructor, Rust enum, union, nominal, fieldless enum, result, option and generic patterns.
 
 use super::{
-    BodyBuilder, CollectionTypeId, ConstructorId, HashMap, IncanType, PatternReadScope, SemanticSourceTargetKind, ast,
-    bir, canonical_pattern_field, constructors, hir_span, is_optional_union, lower_checked_literal, result_type_parts,
-    result_variant_kind, tuple_element_types,
+    BodyBuilder, CollectionTypeId, ConstructorId, HashMap, IncanType, PatternAccess, PatternReadScope,
+    SemanticSourceTargetKind, ast, bir, canonical_pattern_field, constructors, hir_span, is_optional_union,
+    lower_checked_literal, result_type_parts, result_variant_kind, tuple_element_types,
 };
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
@@ -73,6 +73,14 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                         let total_reads = reads.count_reads(name);
                         let previous = self.bindings.get(name).copied();
                         let storage_ty = super::parameter_types::physical_type_argument(expected_ty.clone());
+                        let storage_ty = if self.pattern_access == PatternAccess::SharedAlias
+                            && !self.reads_as_copy(&storage_ty)
+                            && storage_ty.has_shared_executable_form()
+                        {
+                            IncanType::Ref(Box::new(storage_ty))
+                        } else {
+                            storage_ty
+                        };
                         let local =
                             self.declare_new_local_with_reads(name.clone(), storage_ty, arm_scope, span, total_reads);
                         seen.insert(name.clone(), local);
@@ -80,15 +88,26 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                         local
                     }
                 };
-                let (mut fact, mut last_use) = self.ownership_fact_for_place(place, expected_ty);
-                if fact == bir::OwnershipFact::Borrow && self.temporary_native_payload(place, expected_ty) {
+                let (mut fact, mut last_use) = if self.pattern_access == PatternAccess::SharedAlias {
+                    if self.reads_as_copy(expected_ty) {
+                        (bir::OwnershipFact::Copy, false)
+                    } else {
+                        (bir::OwnershipFact::Borrow, false)
+                    }
+                } else {
+                    self.ownership_fact_for_place(place, expected_ty)
+                };
+                if fact == bir::OwnershipFact::Borrow
+                    && self.pattern_access != PatternAccess::SharedAlias
+                    && self.temporary_native_payload(place, expected_ty)
+                {
                     fact = bir::OwnershipFact::Move;
                     last_use = true;
                     self.native_enum_payload_bindings.insert(local);
                 }
                 // An arm changes this part of the scrutinee through the name, so the name borrows the part itself. A
                 // name written `mut` borrows a scalar part too: its assignments write through to the place (RFC 129).
-                if self.in_place_pattern
+                if self.pattern_access == PatternAccess::InPlace
                     && !place.projection.is_empty()
                     && (matches!(pattern.node, ast::Pattern::MutBinding(_))
                         || !expected_ty.abi_v0_facts().ownership.is_trivially_copy())

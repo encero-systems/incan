@@ -50,7 +50,7 @@ impl TypeChecker {
     // Bodies
     // ========================================================================
 
-    /// Enter the body of a function or method declared as `name` at `span`, returning the enclosing body's state.
+    /// Enter a callable declared as `name` at `span`, returning the enclosing body's state.
     ///
     /// `kind` selects the identity namespace the declaration was collected under. The body's ordinary caller-visible
     /// `mut` parameters become the places whose changes and rebinding this module tracks until
@@ -65,7 +65,9 @@ impl TypeChecker {
         resolved: &[ResolvedType],
     ) -> MutParamBodyState {
         let identity = match kind {
-            SemanticSourceTargetKind::Method => self.symbols.member_declaration_identity(name, kind, span),
+            SemanticSourceTargetKind::Method | SemanticSourceTargetKind::Property => {
+                self.symbols.member_declaration_identity(name, kind, span)
+            }
             _ => self.symbols.module_declaration_identity(name, kind, span),
         };
         let caller_visible = params
@@ -92,7 +94,7 @@ impl TypeChecker {
     }
 
     /// Recognize one checked stored field of a direct caller-visible parameter in its original statement owner.
-    pub(in crate::typechecker) fn current_mut_parameter_field(&self, value: &Spanned<Expr>) -> Option<String> {
+    pub(in crate::typechecker) fn current_mut_parameter_field(&self, value: &Spanned<Expr>) -> Option<()> {
         use super::super::flow::{Projection, Root};
 
         let mut field = value;
@@ -122,7 +124,7 @@ impl TypeChecker {
             && root.declaration_span == *parameter
             && self.type_info.resolved_write_identity(*parameter, name) == Some(root)
             && member.origin == frame.identity.origin)
-            .then(|| name.clone())
+            .then_some(())
     }
 
     /// Bind provisional fields to the actual statement writer before it can emit warnings or child outputs.
@@ -134,7 +136,6 @@ impl TypeChecker {
                 output_start: self.body_checks.len(),
                 locals: Vec::new(),
                 closure_bindings: Vec::new(),
-                capture_writes: Vec::new(),
                 last_suspension: None,
             });
         }
@@ -146,7 +147,6 @@ impl TypeChecker {
         assignment: &crate::ast::AssignmentStmt,
         statement: Span,
         warning_slot: usize,
-        parameter: String,
     ) {
         let Some(destination) = self
             .type_info
@@ -167,40 +167,8 @@ impl TypeChecker {
                 statement,
                 initializer: assignment.value.span,
                 warning_slot,
-                parameter,
-                writable: assignment.binding == crate::ast::BindingKind::Mutable,
             });
         }
-    }
-
-    /// Defer a captured-copy diagnostic for an actual write while a checked writable field is still provisional.
-    /// Settlement must admit this exact direct closure and field or restore the original diagnostic.
-    pub(in crate::typechecker) fn note_inferred_field_capture_write(
-        &mut self,
-        binding: &CanonicalSymbolId,
-        span: Span,
-    ) -> bool {
-        let Some(fields) = self
-            .mutation
-            .current
-            .as_mut()
-            .filter(|frame| frame.closure_depth == 1)
-            .and_then(|frame| frame.inferred_fields.as_mut())
-        else {
-            return false;
-        };
-        if !fields
-            .locals
-            .iter()
-            .any(|field| field.writable && &field.destination == binding)
-        {
-            return false;
-        }
-        let write = (binding.clone(), span);
-        if !fields.capture_writes.contains(&write) {
-            fields.capture_writes.push(write);
-        }
-        true
     }
 
     /// Remember the span of a fresh local's direct closure, the assignment form selected by the flow builder.
@@ -262,12 +230,6 @@ impl TypeChecker {
         };
         let owner = frame.identity.clone();
         self.publish_inferred_parameter_fields(&owner, &fields);
-        for (binding, span) in &fields.capture_writes {
-            if !self.settle_inferred_field_capture_write(&owner, &fields, binding, *span) {
-                self.errors
-                    .push(errors::change_through_closure_capture(&binding.declaration_name, *span));
-            }
-        }
     }
 
     /// Publish selected aliases only after the statement writer has retained their checked local bindings.
@@ -330,13 +292,9 @@ impl TypeChecker {
             first_allowed_slot = field.warning_slot + 1;
             let mode = LocalMode {
                 owner: owner.clone(),
-                mode: if field.writable {
-                    OwnershipMode::BorrowedMut
-                } else {
-                    OwnershipMode::Borrowed
-                },
+                mode: OwnershipMode::Borrowed,
                 value_type: value_type.clone(),
-                writable: field.writable,
+                writable: false,
                 annotation: field.destination.declaration_span,
             };
             checked.push((field.warning_slot, field.destination.clone(), mode));
@@ -351,50 +309,7 @@ impl TypeChecker {
         }
     }
 
-    /// Confirm a deferred write against the admitted local and the direct closure whose checked captures include it.
-    fn settle_inferred_field_capture_write(
-        &mut self,
-        owner: &CanonicalSymbolId,
-        fields: &InferredParameterFields,
-        binding: &CanonicalSymbolId,
-        span: Span,
-    ) -> bool {
-        let writable = self
-            .type_info
-            .protocols
-            .explicit_local_modes
-            .get(binding)
-            .is_some_and(|mode| &mode.owner == owner && mode.writable);
-        if !writable {
-            return false;
-        }
-        let Some(field) = fields.locals.iter().find(|field| &field.destination == binding) else {
-            return false;
-        };
-        for closure in &fields.closure_bindings {
-            if closure.start <= span.start
-                && span.end <= closure.end
-                && closure.expansion == span.expansion
-                && let Some(capture) = self.capturing_callables.captures.get_mut(closure).and_then(|captures| {
-                    captures
-                        .iter_mut()
-                        .find(|capture| capture.identity.as_ref() == Some(binding))
-                })
-            {
-                capture.writes = true;
-                self.mutation
-                    .source
-                    .changed
-                    .entry(owner.clone())
-                    .or_default()
-                    .insert(field.parameter.clone());
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Return the declaration identity of the function or method whose body is being checked, if any.
+    /// Return the declaration identity of the callable whose body is being checked, if any.
     pub(in crate::typechecker) fn current_body_identity(&self) -> Option<&CanonicalSymbolId> {
         self.mutation.current.as_ref().map(|body| &body.identity)
     }
