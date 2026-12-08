@@ -34,7 +34,7 @@ workspaces/contracts/
     <name>/loaf.toml         project case: a complete project; the header is in src/main.incn
 ```
 
-Every entry in an area is one of those shapes, and an empty area is refused. A family directory may hold a `README.md`; nothing else but areas. Hidden entries are skipped. Names are lowercase letters, digits and `_`, starting with a letter or `_`. A testing case is one file named `test_<subject>.incn`; it runs from the project's `tests/` directory. A library case is a project.
+Every authored entry in an area is one of those shapes, and an empty area is refused. A family directory may hold a `README.md` and area directories. Discovery skips hidden entries and removed case directories whose only visible child is `target/`. Names are lowercase letters, digits and `_`, starting with a letter or `_`. A testing case is one file named `test_<subject>.incn` and runs from the project's `tests/` directory. A library case is a project.
 
 The ownership project cases declare the shared Loaf at `fixtures/.shared/drop_probe` as a relative path dependency in `loaf.toml`. When a project declares a path dependency outside its own folder, the runner stages the project and the dependency together in the case's scratch directory, preserving their relative layout. The runner names and refuses a declared path that leaves the fixtures tree.
 
