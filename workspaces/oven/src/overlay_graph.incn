@@ -166,7 +166,7 @@ def named(name: str, records: list[JsonValue], overlay: str, program: str) -> Re
             continue
         module = joined(nested(origin, "path")).unwrap_or("").replace("::", ".")
         if let Some(found) = hit(record, overlay, program)?:
-            mut entry = found
+            mut entry = found.clone()
             json_result(entry.set("module", JsonValue.string(module)))?
             hits.append(entry)
     return Ok(sorted_by_place(hits))
@@ -240,7 +240,7 @@ def exported_identity_key(identity: JsonValue) -> str:
         return ""
     origin = nested(identity, "origin")
     tag = field(origin, "kind")
-    mut place = tag
+    mut place = tag.clone()
     if tag in ["module", "rust_crate"]:
         place = f"{tag}:" + joined(nested(origin, "path")).unwrap_or("")
     elif tag == "package":

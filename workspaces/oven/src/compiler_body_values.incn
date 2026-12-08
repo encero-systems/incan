@@ -390,7 +390,7 @@ def owner_positions(records: Borrowed[list[ReusableRecord]]) -> Result[Dict[str,
     """Index the first selection for each complete owner key using the local checker family for comparison."""
     mut positions: Dict[str, int] = {}
     for index in range(len(records)):
-        mut key = records[index].key
+        mut key = records[index].key.clone()
         if key.family == "body-ir":
             if key.identity_profile != EXECUTABLE_BODY_PROFILE:
                 return Err("selected executable owner has an obsolete identity profile")

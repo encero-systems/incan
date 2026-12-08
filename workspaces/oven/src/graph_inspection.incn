@@ -342,7 +342,7 @@ pub def validate_context_budget(budget: int) -> Result[int, str]:
 
 pub def inspect_codegraph(selected: GraphOptions) -> Result[i32, str]:
     """Check ordinary exports by default and leave an empty query answer silent."""
-    mut request = selected
+    mut request = selected.clone()
     if not request.risk and not request.allow_errors:
         if request.raw_export():
             request.strict = true
@@ -667,7 +667,7 @@ def presentation_inputs(
     author_root: Option[str],
 ) -> Result[Option[list[str]], str]:
     """Everything an answer depends on: the options, and each unit's graph with the identity of its file."""
-    mut key_root = root
+    mut key_root = root.clone()
     mut anchors = ""
     if portable:
         match author_root:
@@ -1030,7 +1030,7 @@ def provider_keys(paths: list[GraphUnit], toolchain: Toolchain) -> Result[list[J
     fields = json_text(JsonValue.object({"declaration": JsonValue.array(columns)}))?
     mut records: list[JsonValue] = []
     for unit in paths:
-        mut package = unit.package
+        mut package = unit.package.clone()
         for line in unit.read_graph(toolchain, "declaration", fields)?.split("\n"):
             if line == "":
                 continue
@@ -1195,7 +1195,7 @@ def read_records(
         started = Instant.now()
         # 1. Each unit's records are read for the group the query needs, one JSON document to a line.
         document = unit.read_graph(toolchain, group)?
-        mut package_name = unit.package
+        mut package_name = unit.package.clone()
         author = selected_author(unit, author_root)
         for line in document.split("\n"):
             if line.strip() == "":

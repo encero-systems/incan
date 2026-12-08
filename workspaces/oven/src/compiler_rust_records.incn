@@ -59,7 +59,7 @@ pub def bind_program_rust_records(
     if len(mutable_roots) > 0 or unit.rust_public_records:
         demand = sorted([surface for surface in reach.surfaces.values()])
         if let Some(records) = prepare_rust_records(store, unit, toolchain, demand)?:
-            mut selected = unit
+            mut selected = unit.clone()
             selected.graph_rust_cache = records.cache
             selected.graph_rust_slots = records.slots
             return Ok(selected)
@@ -128,7 +128,7 @@ pub def bind_provider_rust_records(
         Some(records) => records
         None => return Ok(unit)
     signature = own_facet_signature(selection, unit.own_rust_facade)?
-    mut prepared = unit
+    mut prepared = unit.clone()
     prepared.graph_rust_cache = selection.cache
     prepared.graph_rust_slots = selection.slots
     prepared.own_rust_signature = signature.unwrap_or("")

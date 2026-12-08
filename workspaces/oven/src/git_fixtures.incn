@@ -42,7 +42,7 @@ pub class GitFixture:
         Write a Loaf at `location` in the working tree: a `loaf.toml` naming `name` at version 0.1.0 with `extra`
         manifest text, and a library whose source is `body`.
         """
-        mut directory = location
+        mut directory = location.clone()
         if directory != "":
             directory += "/"
         self.write(f"{directory}loaf.toml", f"[project]\nname = \"{name}\"\nversion = \"0.1.0\"\n{extra}")?

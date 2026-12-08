@@ -64,7 +64,7 @@ def bake(store: Path, identity: str, content: str, reaches: list[str] = [], name
         return Ok(false)
     staged = staging(store, identity)?
     write(staged.joinpath("payload"), content)?
-    mut label = name
+    mut label = name.clone()
     if label == "":
         label = f"dep\t{identity}"
     baked = seal(store, identity, staged, "library", label, reaches, "test")?
@@ -742,7 +742,7 @@ def verify_moved_library_bindings(root: Path) -> Result[None, str]:
 
 def digest_of(prefix: str) -> str:
     """A 64-character identity that starts with `prefix`."""
-    mut text = prefix
+    mut text = prefix.clone()
     while len(text) < 64:
         text += "0"
     return text
@@ -863,7 +863,7 @@ def prove_superseded_payloads_are_collected(store: Path, root: Path) -> Result[N
     assert bake(store, first, "old live payload", [], "history")?
     old_path = stored_payload(store, first, "payload")?
     mut old = store_result(snapshot(store))?
-    mut previous = first
+    mut previous = first.clone()
     mut bytes = 0
     mut payload_bytes = 0
     mut payloads = 0

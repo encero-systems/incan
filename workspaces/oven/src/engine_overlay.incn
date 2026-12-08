@@ -164,7 +164,7 @@ def mirror_directory(
         name = entry.name()
         if name.startswith(".") or name == "target":
             continue
-        mut path = name
+        mut path = name.clone()
         if relative != "":
             path = f"{relative}/{name}"
         if path in buffers:
@@ -214,7 +214,7 @@ def remove_absent(
         name = entry.name()
         if name.startswith(".") or name == "target":
             continue
-        mut path = name
+        mut path = name.clone()
         if relative != "":
             path = f"{relative}/{name}"
         if path in buffers:
@@ -328,25 +328,25 @@ def authored_document(found: JsonValue, overlay: str, program: str, source_sha25
         return Err("the check answered an editor document of other bytes than the buffer")
     mut sources: list[JsonValue] = []
     for source in array_value(json_result(found.require("sources"))?)?:
-        mut named = source
+        mut named = source.clone()
         authored = document_path(text_field(source, "path"), overlay, program)?
         json_result(named.set("path", JsonValue.string(authored)))?
         sources.append(named)
-    mut document = found
+    mut document = found.clone()
     json_result(document.set("sources", JsonValue.array(sources)))?
     return Ok(document)
 
 
 def authored_diagnostic(entry: JsonValue, overlay: str, program: str) -> Result[JsonValue, str]:
     """Retain the stable compiler diagnostic while moving its source spans into authored coordinates."""
-    mut data = entry
+    mut data = entry.clone()
     if let Some(span) = data.get("primary_span"):
         json_result(data.set("primary_span", authored_span(span, overlay, program)?))?
     if let Some(related) = data.get("related_spans"):
         mut locations: list[JsonValue] = []
         for location in array_value(related)?:
             span = json_result(location.require("span"))?
-            mut authored = location
+            mut authored = location.clone()
             json_result(authored.set("span", authored_span(span, overlay, program)?))?
             locations.append(authored)
         json_result(data.set("related_spans", JsonValue.array(locations)))?
@@ -359,7 +359,7 @@ def authored_span(span: JsonValue, overlay: str, program: str) -> Result[JsonVal
     authored = document_path(path, overlay, program)?
     if path == authored:
         return Ok(span)
-    mut rewritten = span
+    mut rewritten = span.clone()
     json_result(rewritten.set("file", JsonValue.string(authored)))?
     return Ok(rewritten)
 

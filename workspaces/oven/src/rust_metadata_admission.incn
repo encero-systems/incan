@@ -40,7 +40,7 @@ pub model RustAdmissions:
 
     pub def for_unit(self, facet: LocalFacet, root: bool) -> Result[RustMetadataInputs, str]:
         """Bind the same native search closure and aliases as the corresponding program or library build."""
-        mut local = facet
+        mut local = facet.clone()
         local.local = [edge for edge in facet.local if edge.key() in self.built]
         mut search: list[str] = []
         mut own = ""
@@ -68,7 +68,7 @@ pub model RustAdmissions:
             refusals.append(own)
         for edge in facet.local:
             if let Some(refusal) = self.unadmitted.get(edge.key()):
-                mut selected = refusal
+                mut selected = refusal.clone()
                 selected.crate_name = edge.alias.replace("-", "_")
                 refusals.append(selected)
         return refusals
@@ -84,7 +84,7 @@ pub model RustMetadataInputs:
 
     pub def bind(self, unit: UnitDescription) -> UnitDescription:
         """Apply these facts before the toolchain adds its shared search paths and ABI caches."""
-        mut selected = unit
+        mut selected = unit.clone()
         selected.search.extend(self.search)
         selected.unadmitted_rust = self.refusals
         if self.own != "" and self.own not in selected.rust_crates:
@@ -224,7 +224,7 @@ pub def write_metadata_unit(
 ) -> Result[Path, str]:
     """Keep the request's unit description and the Rust facts admitted by a compatible build together."""
     name = crate_name(unit)
-    mut ready = unit
+    mut ready = unit.clone()
     graph_reader = supports_rust_records(toolchain)
     if reads_rust_facts and graph_reader:
         if let Some(cache) = admitted_record_set(unit)?:

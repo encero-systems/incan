@@ -45,7 +45,7 @@ def view_unit_directory(store: Path, fact: Fact, destination: Path, prefix: str 
     3. Swap in the complete directory, including its whole-unit selection when applicable.
     """
     # 1. An intact view keeps every member's file generation.
-    mut files = fact.files
+    mut files = fact.files.clone()
     if prefix != "":
         files = [file for file in fact.files if file.path.startswith(prefix + "/")]
     mut same_identity = prefix != ""

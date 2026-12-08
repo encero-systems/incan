@@ -388,7 +388,7 @@ def capture(
     installed.compiler_facts = [fact_identity(Path(toolchain.driver))?]
     installed.compiler_facts.extend([fact_identity(Path(path))? for path in toolchain.rust_abi])
     installed.driver_observation = observe(Path(toolchain.driver))?.stamp
-    mut documents = captured.documents
+    mut documents = captured.documents.clone()
     if driver_profiles(installed, documents)?.plan_selection:
         return Err(f"{toolchain.driver}: installed documents did not authenticate the driver capability")
     alias = Path(toolchain.sysroot)

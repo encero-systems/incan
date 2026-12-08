@@ -107,7 +107,7 @@ class PlanReadState:
             note_graph_witness_demand(selected, receipt, ordinal, key)
             if not self.read(selected, key)?:
                 return Ok(false)
-        mut frame = self.frames[key]
+        mut frame = self.frames[key].clone()
         if let Some(digest) = frame.digest:
             return Ok(digest == expected)
         digest = hexlify(view_digest(frame.value))

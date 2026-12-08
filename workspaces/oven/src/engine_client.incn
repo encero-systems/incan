@@ -189,11 +189,11 @@ pub def execute(
     """
     absolute = source.absolute().map_err((error) => f"cannot {error.message()}")?
     # A check is a view of its own, apart from the program's builds.
-    mut view_profile = profile
+    mut view_profile = profile.clone()
     if command == "check":
         view_profile = profile + "+check"
     # The directory route has checked the Loaf and its entry. Discard only self-directory components in its view key.
-    mut view_source = absolute.0
+    mut view_source = absolute.0.clone()
     if from_directory and "/./" in view_source:
         view_source = "/".join([part for part in view_source.split("/") if part != "."])
     bound = selected_home_view()?
@@ -268,7 +268,7 @@ def execute_in(
     )
     answered = delivery.answered(submit, first)?
     record_work(Operation.EngineRequest, source.0, submitted)
-    mut channel = answered.channel
+    mut channel = answered.channel.clone()
     request = answered.request
     complete = answered.complete
     interest = answered.interest
@@ -623,7 +623,7 @@ pub class RequestDelivery:
 
     def attempt(self, submit: Submit, connected: Channel) -> Result[Answered, Lost]:
         """Submit the request once through `connected` and await its completion."""
-        mut channel = connected
+        mut channel = connected.clone()
         request = session_id().map_err(answer)?
         # A native build may legitimately outlive a fixed read deadline; service ownership still bounds its lifetime.
         channel.transport.wait_at_most(0)

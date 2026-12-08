@@ -757,7 +757,7 @@ model Capture:
         mut pending = [source.root]
         mut index = 0
         while index < len(pending):
-            directory = pending[index]
+            directory = pending[index].clone()
             index += 1
             if self.is_frozen(directory):
                 self.counters.frozen.inputs += 1
@@ -896,7 +896,7 @@ model Capture:
         exactly those bytes. A file still changing after `READ_ATTEMPTS` reads is unstable.
         """
         read = self.reader
-        mut before = observed
+        mut before = observed.clone()
         for attempt in range(READ_ATTEMPTS):
             proved = self.clock.proves(Path(path), before)
             if attempt > 0:
