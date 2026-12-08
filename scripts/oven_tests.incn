@@ -49,6 +49,7 @@ from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.resident_processes import remove_resident_scratch
+from release_memory import await_release_headroom, guarded_release_memory
 from shared_residents import shared_places, spared_members
 from check_support import compile_pattern, io_result, make_directory, read, repository_root, write, write_stderr
 from repository_workspace import oven_copy_workspace
@@ -686,6 +687,7 @@ def run_pool(
     mut failed: list[int] = []
     mut started_count = 0
     pool_started = Instant.now()
+    guarded_memory = guarded_release_memory(host_memory())
     while len(waiting) > 0 or len(active) > 0:
         settled = settle_active(active, ignored_prefix, trace)
         for position in settled.failed:
@@ -700,6 +702,8 @@ def run_pool(
                 builds.finish(planned[item.position])
 
         ready = [index for index in waiting if builds.ready(planned[index], index)]
+        if guarded_memory > 0 and len(ready) > 0 and len(settled.running) == 0:
+            await_release_headroom(guarded_memory)?
         admission = start_waiting(
             oven, planned, reservations, ready, settled.running, jobs, memory, trace, started_count, pool_started,
         )

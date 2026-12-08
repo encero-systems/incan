@@ -129,7 +129,7 @@ def test_a_finished_gate_leaves_the_engine_another_gate_uses() -> Result[None, s
 def exercise_gate_settlement(installation: Installation) -> Result[None, str]:
     """Run two gate fixtures and admit a third only after the starter's slot has settled."""
     plans = verification_phase_plans(installation.jobs)[:3]
-    mut gates = verification_invocations(installation, plans)?
+    mut gates = verification_invocations(installation, plans, installation.jobs)?
     scripts = ["exec \"$OVEN_ENGINE_BINARY\" run hold.incn", USE_ENGINE, "touch starter-settled"]
     for index in range(len(scripts)):
         gates[index].arguments = ["-ec", scripts[index]]
