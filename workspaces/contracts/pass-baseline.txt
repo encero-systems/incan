@@ -795,3 +795,5 @@ library/vocabulary/helper_reference_not_callable
 library/vocabulary/helper_reference_private
 library/vocabulary/helper_reference_raw_token
 library/vocabulary/helper_reference_unknown
+project/native_interface/generic_enum
+project/native_interface/generic_model

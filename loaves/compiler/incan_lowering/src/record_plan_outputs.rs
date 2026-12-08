@@ -9,15 +9,15 @@ use std::path::Path;
 
 use incan_mir_plan_native::{
     ADMITTED_DEFINITIONS, AdmittedDefinition, AdmittedFunction, CompactAdmissionPin, EventReference, Function,
-    INTERFACE_REPORT, LoweringEvent, NATIVE_DEFINITIONS, NativeInterface, NominalKind, NominalReference, Plan,
-    PlanType, REPOSITION_MODULE_PAGE, carrier_position, compact_admission_pin, decode_lowering_event,
-    decode_lowering_refusal, decode_plan_function_record, decode_plan_module, encode_admitted_definitions,
-    encode_entry_record, encode_lowering_event, encode_native_interface, encode_record_plan, is_carrier_index,
-    place_admitted_event, product_frame_names, verify_entry_record,
+    LoweringEvent, NATIVE_DEFINITIONS, NominalKind, NominalReference, Plan, PlanType, REPOSITION_MODULE_PAGE,
+    carrier_position, compact_admission_pin, decode_lowering_event, decode_lowering_refusal,
+    decode_plan_function_record, decode_plan_module, encode_admitted_definitions, encode_entry_record,
+    encode_lowering_event, is_carrier_index, place_admitted_event, product_frame_names, verify_entry_record,
 };
 use incan_semantics_core::semantic_digest::semantic_digest;
 
 use crate::file_access;
+use crate::native_interface::{INTERFACE_IDENTITY, publish_interface_record};
 use crate::plan_indices::plan_index;
 use crate::plan_modules::{
     AdmittedProduct, PlanAdmissions, SettledMembers, admitted_plan_page, module_page, publish_settled_module_note,
@@ -27,33 +27,6 @@ use crate::record_positions::placed_record;
 use crate::scalar_store::{
     event_positions, event_reference_kind, event_references, finalized_plan_product, report_scalar_refusal,
 };
-
-/// The identity a refusal of the whole-unit native interface is reported under.
-const INTERFACE_IDENTITY: &str = "native-interface";
-
-/// Publish the same checked native interface for either compilation route. A codec refusal leaves the native compile
-/// intact and gives consumers an explicit reason that there is no interface.
-pub fn publish_whole_plan_record(plan: &Plan, report: &Path) -> Result<(), String> {
-    publish_interface_record(plan, report).map(|_| ())
-}
-
-/// Report whether the shared codec produced an interface. Keyed publication binds an entry only for an accepted plan.
-fn publish_interface_record(plan: &Plan, report: &Path) -> Result<bool, String> {
-    let report_text = report.to_string_lossy();
-    let attempt = enter_producer("compiler", INTERFACE_IDENTITY, &report_text, "encode");
-    let plan = match encode_record_plan(plan) {
-        Ok(encoded) => encoded,
-        Err(refusal) => {
-            finish_producer(attempt, "refused");
-            report_scalar_refusal(Some(&report_text), INTERFACE_IDENTITY, INTERFACE_IDENTITY, &refusal)?;
-            return Ok(false);
-        }
-    };
-    let encoded = encode_native_interface(&NativeInterface { plan })?;
-    file_access::write_file(report.join(INTERFACE_REPORT), encoded)?;
-    finish_producer(attempt, "produced");
-    Ok(true)
-}
 
 #[cfg(test)]
 thread_local! {
@@ -116,7 +89,7 @@ pub fn publish_plan_records(
         .iter()
         .filter(|function| !members.contains_key(function.name.as_str()) && !carried.contains(&function.name));
     let complete = report_unwitnessed_functions(report, unwitnessed.map(|function| function.name.as_str()))?;
-    if publish_interface_record(plan, report_path)? && complete {
+    if publish_interface_record(plan, report_path, Some(Path::new(products)))? && complete {
         match ordinary_entry(plan) {
             Ok(main) => {
                 let selected = members
@@ -281,7 +254,7 @@ fn report_unwitnessed_functions<'a>(
                 Some(report),
                 function,
                 function,
-                "native-interface refuses a generated function without a graph body witness",
+                "generated function has no graph body witness",
             )?;
         }
     }
