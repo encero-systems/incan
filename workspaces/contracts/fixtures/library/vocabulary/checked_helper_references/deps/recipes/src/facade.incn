@@ -1,0 +1,3 @@
+"""Publish an implementation through a local facade."""
+
+pub from crate.implementation import finish as projected

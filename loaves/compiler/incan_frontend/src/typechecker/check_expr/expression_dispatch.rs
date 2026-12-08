@@ -18,6 +18,15 @@ impl TypeChecker {
     /// resolved its callee, its arguments for `mut` parameters whose changes reach the caller are recorded for the
     /// module-level `INCAN-T0117` decision.
     pub fn check_expr(&mut self, expr: &Spanned<Expr>) -> ResolvedType {
+        if self
+            .type_info
+            .expressions
+            .vocabulary_helper_tokens
+            .contains_key(&expr.span)
+        {
+            self.record_expr_type(expr.span, ResolvedType::Bytes);
+            return ResolvedType::Bytes;
+        }
         self.refuse_mut_params_held_in(expr);
         let namespace_positions = self.enter_namespace_positions(expr);
         let ty = match &expr.node {
@@ -67,43 +76,7 @@ impl TypeChecker {
             Expr::Paren(inner) => self.check_expr(inner),
             Expr::Constructor(name, args) => self.check_constructor(name, args, expr.span),
             Expr::FString(parts) => self.check_fstring_parts(parts),
-            Expr::Yield(inner) => {
-                let context = self.current_yield_context.clone();
-                match context {
-                    super::YieldContext::Disallowed => {
-                        let yield_ty = inner
-                            .as_ref()
-                            .map(|inner| self.check_expr(inner))
-                            .unwrap_or(ResolvedType::Unit);
-                        self.errors.push(errors::yield_outside_generator(expr.span));
-                        yield_ty
-                    }
-                    super::YieldContext::Fixture => inner
-                        .as_ref()
-                        .map(|inner| self.check_expr(inner))
-                        .unwrap_or(ResolvedType::Unit),
-                    super::YieldContext::Generator { element_ty } => {
-                        if let Some(inner) = inner {
-                            let yield_ty = self.check_expr_with_expected(inner, Some(&element_ty));
-                            if self.types_compatible(&yield_ty, &element_ty) {
-                                // A yielded item is written to the generator's element type as a returned value is
-                                // to the return type: a narrower numeric is widened to it (RFC 009).
-                                self.record_value_destination_if_compatible(inner.span, &yield_ty, &element_ty);
-                            } else {
-                                self.errors.push(errors::type_mismatch(
-                                    &self.diagnostic_type(&element_ty),
-                                    &self.diagnostic_type(&yield_ty),
-                                    inner.span,
-                                ));
-                            }
-                            yield_ty
-                        } else {
-                            self.errors.push(errors::generator_yield_requires_value(expr.span));
-                            ResolvedType::Unknown
-                        }
-                    }
-                }
-            }
+            Expr::Yield(inner) => self.check_yield_value(inner.as_deref(), expr.span),
             Expr::Range {
                 start,
                 end,
@@ -138,6 +111,45 @@ impl TypeChecker {
         self.retain_body_ir_result_value(expr, &ty);
         self.refuse_capturing_callables_held_in(expr);
         ty
+    }
+
+    /// Check a yield against the enclosing callable's declared element type or fixture context.
+    fn check_yield_value(&mut self, inner: Option<&Spanned<Expr>>, span: Span) -> ResolvedType {
+        let context = self.current_yield_context.clone();
+        match context {
+            super::YieldContext::Disallowed => {
+                let yield_ty = inner
+                    .as_ref()
+                    .map(|inner| self.check_expr(inner))
+                    .unwrap_or(ResolvedType::Unit);
+                self.errors.push(errors::yield_outside_generator(span));
+                yield_ty
+            }
+            super::YieldContext::Fixture => inner
+                .as_ref()
+                .map(|inner| self.check_expr(inner))
+                .unwrap_or(ResolvedType::Unit),
+            super::YieldContext::Generator { element_ty } => {
+                if let Some(inner) = inner {
+                    let yield_ty = self.check_expr_with_expected(inner, Some(&element_ty));
+                    if self.types_compatible(&yield_ty, &element_ty) {
+                        // A yielded item is written to the generator's element type as a returned value is
+                        // to the return type: a narrower numeric is widened to it (RFC 009).
+                        self.record_value_destination_if_compatible(inner.span, &yield_ty, &element_ty);
+                    } else {
+                        self.errors.push(errors::type_mismatch(
+                            &self.diagnostic_type(&element_ty),
+                            &self.diagnostic_type(&yield_ty),
+                            inner.span,
+                        ));
+                    }
+                    yield_ty
+                } else {
+                    self.errors.push(errors::generator_yield_requires_value(span));
+                    ResolvedType::Unknown
+                }
+            }
+        }
     }
 
     /// Type-check an expression used as a type-owned receiver, such as `Type.method()` or `Enum.Variant`.

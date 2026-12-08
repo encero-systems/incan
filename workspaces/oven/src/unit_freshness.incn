@@ -460,6 +460,9 @@ pub def description_digest(unit: UnitDescription, producers: bool = true) -> Res
         record_identity.append(f"project-library={library}")
     if unit.program_checks:
         record_identity.append("program-checks")
+    if unit.vocabulary:
+        scope = entry_scope(Path(unit.source_root).joinpath("lib.incn"), Path(unit.project_root))
+        record_identity.append(f"vocabulary-source-root={scope}")
     mut vocabulary = unit.vocab_admissions.clone()
     if not producers:
         vocabulary = vocabulary_symbol_bindings(unit)?
@@ -648,7 +651,7 @@ def source_contents(
     created at one changes what collection reads. Any other unit reads every source under its roots.
     With `code`, an Incan source counts by its positioned code (`Ledger.code_digest`) instead of its bytes.
     """
-    root = Path(unit.source_root)
+    root = Path(unit_inventory_root(unit))
     declared = Path(unit.project_root)
     mut entry_digest = ""
     if code:
@@ -752,7 +755,14 @@ def assembled(
 def unit_files(unit: UnitDescription, mut project: Ledger) -> Result[list[str], str]:
     """The source files and metadata inputs a unit's compilation reads, as a Loaf's admission names them too."""
     declared = unit.contract_models + unit.c_headers
-    return unit_source_files(unit.source, unit.source_root, unit.project_root, declared, project)
+    return unit_source_files(unit.source, unit_inventory_root(unit), unit.project_root, declared, project)
+
+
+def unit_inventory_root(unit: UnitDescription) -> str:
+    """Include the vocabulary's authored entry and its siblings even when they lie outside the library source root."""
+    if unit.vocabulary:
+        return unit.project_root
+    return unit.source_root
 
 
 pub def reusable(outputs: list[Path], stamp: Path, key: Key) -> Result[bool, str]:

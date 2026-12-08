@@ -1,0 +1,26 @@
+"""Publish the ordinary callables available to the vocabulary."""
+
+pub from crate.facade import projected
+
+pub const marker: int = 0
+
+
+pub def ordinary() -> int:
+    """Return the ordinary helper result."""
+    return 40
+
+
+pub alternate = alias ordinary
+
+
+pub def stamp() -> int:
+    """Share a spelling with the vocabulary's stamp block."""
+    return 43
+
+
+pub def offset(value: int) -> int:
+    """Add the provider's offset."""
+    return value + 1
+
+
+pub prepared = partial offset(value=43)

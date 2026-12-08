@@ -383,6 +383,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         span: HirSourceSpan,
         out: &mut Vec<bir::Statement>,
     ) -> Option<bir::Operand> {
+        if let Some(token) = self.type_info.expressions.vocabulary_helper_tokens.get(&expr.span) {
+            return Some(bir::Operand::Constant(bir::Constant::Bytes(token.clone())));
+        }
         if let Some(value) = self.type_info.c_abi.enum_value_for_access(expr.span) {
             return Some(bir::Operand::Constant(bir::Constant::Int(value)));
         }

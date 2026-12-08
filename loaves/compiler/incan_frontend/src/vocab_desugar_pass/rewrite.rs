@@ -53,6 +53,7 @@ fn rewrite_vocab_blocks(
         loaves,
         runtime,
         errors: Vec::new(),
+        helper_imports: Vec::new(),
     };
     rewrite.declaration_list(&mut program.declarations);
     if rewrite
@@ -65,6 +66,7 @@ fn rewrite_vocab_blocks(
     if let Some(runtime) = rewrite.runtime.as_deref_mut() {
         runtime.flush_evidence();
     }
+    program.declarations.splice(..0, rewrite.helper_imports);
     if rewrite.errors.is_empty() {
         Ok(())
     } else {
@@ -82,6 +84,8 @@ struct Rewrite<'a> {
     runtime: Option<&'a mut NativeDesugarerRuntime>,
     /// Node-local diagnostics; the rest of the module is still rewritten.
     errors: Vec<CompileError>,
+    /// Hidden bindings for the validated helpers actually used in expansions.
+    helper_imports: Vec<ast::Spanned<ast::Declaration>>,
 }
 
 impl Rewrite<'_> {
@@ -177,9 +181,21 @@ impl Rewrite<'_> {
         let Some(runtime) = self.runtime.as_deref_mut() else {
             return Ok(None);
         };
-        runtime
+        let expanded = runtime
             .desugar_node(self.loaves, block, span, self.module_path)
-            .map_err(|error| error_from_pass_error(error, span))
+            .map_err(|error| error_from_pass_error(error, span))?;
+        let Some(expanded) = expanded else {
+            return Ok(None);
+        };
+        let provider = &block.keyword_binding.dependency_key;
+        let imports = expanded
+            .helpers
+            .into_iter()
+            .map(|helper| helper.import(self.loaves, provider))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| CompileError::syntax(format!("vocabulary provider `{provider}`: {error}"), span))?;
+        self.helper_imports.extend(imports);
+        Ok(Some(expanded.output))
     }
 
     /// Rewrite vocab blocks inside every expression-bearing surface of one declaration.

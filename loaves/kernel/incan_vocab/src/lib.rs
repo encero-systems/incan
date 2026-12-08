@@ -39,7 +39,7 @@ pub use manifest::{
     FieldExport, FunctionExport, LibraryManifest, ManifestFormatVersion, ModuleExport, TypeExport, TypeExportKind,
     TypeRef,
 };
-pub use version::{VOCAB_METADATA_VERSION, VOCAB_SYNTAX_VERSION};
+pub use version::{LEGACY_VOCAB_SYNTAX_VERSION, VOCAB_METADATA_VERSION, VOCAB_SYNTAX_VERSION, supports_vocab_syntax};
 
 /// The stable serializable output shape derived from a companion crate registration.
 ///

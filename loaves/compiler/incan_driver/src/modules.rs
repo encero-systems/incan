@@ -390,7 +390,8 @@ fn collect_file(
     let mut missing_modules = Vec::new();
     let import_reads =
         tracing::trace_span!(target: "incan::invocation", "incan_driver::collect_file_imports").entered();
-    for mut resolved in resolve_program_source_imports(&ast, current_base, Some(&session.source_root)) {
+    let import_root = source_import_root(session, file_path_obj);
+    for mut resolved in resolve_program_source_imports(&ast, current_base, Some(import_root)) {
         let span = resolved.span;
         if let SourceModuleImportResolution::Stdlib { module_path } = &resolved.resolution
             && let Some(module_ref) = own_standard_module(session, module_path, &mut resolved.probed)
@@ -461,6 +462,22 @@ fn collect_file(
         seeds,
         surface,
     })
+}
+
+/// Generated vocabulary adapters can import an entry outside the authored source root.
+/// The entry and its imports still use the same source root as the rest of the Loaf.
+fn source_import_root<'a>(session: &'a CompilationSession, source: &Path) -> &'a Path {
+    let unit = session.unit();
+    if unit.vocabulary
+        && source == unit.source
+        && unit
+            .vocab_entry
+            .as_ref()
+            .is_some_and(|entry| !unit.project_root.join(entry).starts_with(&session.source_root))
+    {
+        return &unit.project_root;
+    }
+    &session.source_root
 }
 
 /// Respell each project-local import of a module the project's shared library provides as an import of that

@@ -22,6 +22,7 @@ pub(super) fn append_local_expressions(target: &mut ExpressionArtifacts, mut loc
 /// Consume all expressions fields into the compatibility view; field additions require an explicit ownership choice.
 pub(super) fn append_expressions(target: &mut ExpressionArtifacts, local: ExpressionArtifacts) {
     let ExpressionArtifacts {
+        vocabulary_helper_tokens,
         body_ir_open_calls,
         body_ir_open_values,
         body_ir_open_bindings,
@@ -46,6 +47,7 @@ pub(super) fn append_expressions(target: &mut ExpressionArtifacts, local: Expres
         source_targets,
         local_partial_method_targets,
     } = local;
+    target.vocabulary_helper_tokens.extend(vocabulary_helper_tokens);
     target.body_ir_open_calls.extend(body_ir_open_calls);
     target.body_ir_open_values.extend(body_ir_open_values);
     target.body_ir_open_bindings.extend(body_ir_open_bindings);
