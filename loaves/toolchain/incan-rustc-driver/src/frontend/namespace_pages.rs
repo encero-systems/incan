@@ -10,7 +10,7 @@ use incan_frontend::checker_records::{
 use incan_frontend::typechecker::executable_frames::restore_graph_executable_namespace;
 use incan_semantics_core::body_ir::BodyIrModule;
 use internal_models::{GraphNamespaceView, NamespaceReference};
-use internal_models_native::namespace_layout_records::NamespacePreparationRecord;
+use internal_models_native::namespace_layout_records::NamespacePlanningProjection;
 use internal_models_native::{MappedView, PreparedWireReader, decode_prepared_checked_projection};
 use sha2::{Digest, Sha256};
 
@@ -62,7 +62,7 @@ struct SelectedBody {
     executable_scopes: Vec<ExecutableScopeWitness>,
     /// Exact authored bytes held only until the backend returns a reusable decoded body.
     authored: Option<Vec<u8>>,
-    preparation: Option<NamespacePreparationRecord>,
+    preparation: Option<NamespacePlanningProjection>,
 }
 
 struct ResidentBody {
@@ -515,7 +515,7 @@ impl NamespacePages {
         value: String,
         body_ir: Vec<u8>,
         executable_scopes: Vec<ExecutableScopeWitness>,
-        preparation: Option<NamespacePreparationRecord>,
+        preparation: Option<NamespacePlanningProjection>,
     ) {
         let source = header.source.clone();
         self.note(
@@ -584,7 +584,7 @@ impl NamespacePages {
                 && let Some(planning) = layouts.select(&source, namespace)?
             {
                 if needs_layouts(ir) {
-                    admit_layouts(ir, planning.read()?, &mut recorded);
+                    admit_layouts(ir, &planning, &mut recorded)?;
                 }
                 let rebound = Arc::new(program.rebound_calls.remove(Path::new(path)).unwrap_or_default());
                 recorded.select_plan_frames(ir.module_id.path(), planning, Arc::clone(&rebound))?;

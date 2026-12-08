@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use incan_frontend::body_ir::retained_dependency_call_targets;
-use incan_frontend::checker_records::NamespacePlanningSource;
+use incan_frontend::checker_records::{NamespaceDeclarationUse, NamespacePlanningSource};
 use incan_frontend::typechecker::executable_frames::nominal_planning::{decode_nominal_frames, encode_nominal_frames};
 use incan_frontend::typechecker::executable_frames::restore_graph_namespace_declarations;
 use incan_lowering::{PlanFrameSource, RecordedLayouts, namespace_nominal_frames, namespace_plan_frames};
@@ -15,7 +15,7 @@ use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, encode_incan_symbo
 use internal_models::NamespaceReference;
 use internal_models_native::namespace_layout_output_directory;
 use internal_models_native::namespace_layout_records::{
-    LayoutWitness, NamespaceLayoutRecord, NamespacePreparationRecord, PlanFrameWitness, decode_namespace_layouts,
+    LayoutWitness, NamespaceLayoutRecord, NamespacePlanningProjection, NamespacePreparationRecord, PlanFrameWitness,
     encode_namespace_layouts,
 };
 use internal_models_native::namespace_nominal_records::NominalFrameFacts;
@@ -36,19 +36,40 @@ pub(super) struct LayoutPages {
 }
 
 /// One selected planning companion bound to the exact namespace value in the leased graph.
-#[derive(Debug)]
 pub(super) struct SelectedPlanning {
     reference: NamespaceReference,
     namespace: String,
     access: FrameAccess,
     scopes: Arc<GraphScopeAccess>,
-    decoded: OnceLock<Result<NamespaceLayoutRecord, String>>,
+    opened: OnceLock<Result<NamespaceLayoutRecord, String>>,
+    layouts: OnceLock<Result<Vec<LayoutWitness>, String>>,
+    preparation: OnceLock<Result<NamespacePreparationRecord, String>>,
+}
+
+impl std::fmt::Debug for SelectedPlanning {
+    /// Identify the selected companion without traversing its mapped bytes or decoded tables.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SelectedPlanning")
+            .field("source", &self.reference.key.identity)
+            .field("namespace", &self.namespace)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SelectedPlanning {
-    /// Authenticate and decode this selected planning value without opening the namespace's executable frame.
-    pub(super) fn read(&self) -> Result<&NamespaceLayoutRecord, String> {
-        self.decoded.get_or_init(|| self.open()).as_ref().map_err(Clone::clone)
+    /// Borrow the companion's admitted backing for a consumer that needs one of its fields.
+    fn read(&self) -> Result<&NamespaceLayoutRecord, String> {
+        self.opened.get_or_init(|| self.open()).as_ref().map_err(Clone::clone)
+    }
+
+    /// Borrow layout witnesses after the first model or enum consumer has decoded the field.
+    fn read_layouts(&self) -> Result<&[LayoutWitness], String> {
+        self.layouts
+            .get_or_init(|| self.read()?.layouts())
+            .as_ref()
+            .map(Vec::as_slice)
+            .map_err(Clone::clone)
     }
 
     /// Open the exact selected address and validate its binding to the same executable namespace.
@@ -62,53 +83,58 @@ impl SelectedPlanning {
             .access
             .read(&self.reference)
             .map_err(|error| format!("{error:?}"))?;
-        let layout = decode_namespace_layouts(view.0.as_bytes())?;
-        if layout.namespace != self.namespace {
-            return Err("namespace planning companion disagrees with the selected namespace".into());
-        }
-        Ok(layout)
+        tracing::trace!(
+            target: "incan::invocation", module = self.reference.key.identity.as_str(),
+            value_bytes = view.0.len(), "namespace planning value",
+        );
+        NamespaceLayoutRecord::open(&view, &self.namespace)
     }
 }
 
 impl PlanFrameSource for SelectedPlanning {
     /// Share the same authenticated companion with a Plan key that needs checked meaning and positions.
     fn read_plan_frames(&self) -> Result<Arc<[PlanFrameWitness]>, String> {
-        Ok(Arc::clone(&self.read()?.frames))
+        self.read()?.frames()
     }
 
     /// Restore the selected source's layout inputs without decoding a checked executable frame.
     fn read_nominal_frames(&self) -> Result<Arc<[NominalFrameFacts]>, String> {
-        let payload = &self.read()?.nominal_frames;
-        if payload.is_empty() {
+        let payload = self.read()?.nominal_frames()?;
+        if payload.0.as_bytes().is_empty() {
             return Ok(Arc::default());
         }
-        Ok(decode_nominal_frames(payload)?.into())
+        Ok(decode_nominal_frames(payload.0.as_bytes())?.into())
     }
 }
 
 impl NamespacePlanningSource for SelectedPlanning {
     /// Lend the positioned targets from the same authenticated companion the Plan can consume.
     fn read_targets(&self) -> Result<Arc<[CanonicalSymbolId]>, String> {
-        Ok(Arc::clone(&self.read()?.call_targets))
+        self.read()?.call_targets()
     }
 
     /// Recover only preparation data and scope bindings, leaving executable statements unopened.
-    fn read_declarations(&self) -> Result<BodyIrModule, String> {
+    fn read_declarations(&self, demand: NamespaceDeclarationUse) -> Result<BodyIrModule, String> {
+        let declarations = self.read()?.declarations()?;
         let _span = tracing::trace_span!(
             target: "incan::invocation", "incan_rustc_driver::decode_namespace_declarations",
-            module = self.reference.key.identity.as_str(),
+            module = self.reference.key.identity.as_str(), reason = ?demand, bytes = declarations.0.len(),
         )
         .entered();
         let source = &self.reference.key.identity;
-        let preparation = self.read_preparation()?;
         let reader = EXECUTABLE_NAMESPACE.as_ref().map_err(Clone::clone)?;
-        let value = internal_models_native::decode_prepared_checked_projection(reader, &preparation.declarations)?;
-        restore_graph_namespace_declarations(value, source, |digest| self.scopes.resolve(source, digest))
+        let value = internal_models_native::decode_checked_projection_view(reader, &declarations)?;
+        restore_graph_namespace_declarations(value, source, |digest| {
+            self.scopes.resolve(source, digest, "declaration type bindings")
+        })
     }
 
     /// Borrow the call and construction facts from the same verified companion.
     fn read_preparation(&self) -> Result<&NamespacePreparationRecord, String> {
-        Ok(&self.read()?.preparation)
+        self.preparation
+            .get_or_init(|| self.read()?.preparation())
+            .as_ref()
+            .map_err(Clone::clone)
     }
 }
 
@@ -137,7 +163,9 @@ impl LayoutPages {
                     namespace: namespace.value_digest.clone(),
                     access: self.access.clone(),
                     scopes: Arc::clone(&self.scopes),
-                    decoded: OnceLock::new(),
+                    opened: OnceLock::new(),
+                    layouts: OnceLock::new(),
+                    preparation: OnceLock::new(),
                 })
             });
         Ok(Some(Arc::clone(selected)))
@@ -151,7 +179,7 @@ impl LayoutPages {
         (ir, text): (&mut BodyIrModule, &str),
         admitted: &BTreeSet<&CompilerNodeId>,
         digest: String,
-        preparation: NamespacePreparationRecord,
+        preparation: NamespacePlanningProjection,
         output: &Path,
         recorded: &mut RecordedLayouts,
     ) -> Result<(), String> {
@@ -162,10 +190,9 @@ impl LayoutPages {
         };
         let mut previous = candidate
             .as_deref()
-            .and_then(|plan| plan.read().ok())
-            .map(|record| {
-                record
-                    .layouts
+            .and_then(|plan| plan.read_layouts().ok())
+            .map(|layouts| {
+                layouts
                     .iter()
                     .map(|layout| (layout.identity.as_str(), layout))
                     .collect()
@@ -270,9 +297,13 @@ fn checked_layout(
 }
 
 /// Admit a record for the exact selected namespace and attach witnesses only to the project's checked declarations.
-pub(super) fn admit_layouts(ir: &BodyIrModule, record: &NamespaceLayoutRecord, recorded: &mut RecordedLayouts) {
+pub(super) fn admit_layouts(
+    ir: &BodyIrModule,
+    record: &SelectedPlanning,
+    recorded: &mut RecordedLayouts,
+) -> Result<(), String> {
     let mut witnesses: BTreeMap<_, _> = record
-        .layouts
+        .read_layouts()?
         .iter()
         .map(|row| (row.identity.as_str(), &row.witness))
         .collect();
@@ -290,4 +321,5 @@ pub(super) fn admit_layouts(ir: &BodyIrModule, record: &NamespaceLayoutRecord, r
             recorded.record_enum(enumeration.canonical.clone(), witness.clone());
         }
     }
+    Ok(())
 }
