@@ -55,7 +55,7 @@ use crate::static_link_exports::publish_static_accessors;
 use crate::static_storage::lower_computed_statics;
 use crate::string_conversion::lower_string_conversions;
 use crate::string_conversion_contracts::validate_conversion_placement;
-use crate::trace_channel::{emit, planning_stage, traced};
+use crate::trace_channel::{emit, planning_stage, trace_lowering_footprint, traced};
 use crate::trait_links::{has_open_trait_arguments, validate_project_implementation};
 use crate::type_parameters::{Instance, merge_instance_requests};
 use crate::unions::{collect_unions, extend_unions, publish_unions, trace_union_selection, union_index};
@@ -911,7 +911,8 @@ pub fn plan_contexts(
     retained_templates: &ConstructorIndex,
     recorded: &crate::RecordedLayouts,
 ) -> Result<PlanContexts, String> {
-    let footprint_trace = traced("INCAN_TRACE_LOWERING_FOOTPRINT");
+    let footprint_trace = traced("INCAN_TRACE_LOWERING_FOOTPRINT")
+        || std::env::var_os("INCAN_NATIVE_TIMING").is_some_and(|mode| mode == "heap");
     trace_lowering(trace, "validate modules");
     let entry = validate_plan_inputs(modules, sources, files, entry, validation_context)?;
     trace_lowering_footprint(footprint_trace, "validated modules");
@@ -953,7 +954,8 @@ fn plan_contexts_parallel(
     retained_templates: &ConstructorIndex,
     recorded: &crate::RecordedLayouts,
 ) -> Result<PlanContexts, String> {
-    let footprint_trace = traced("INCAN_TRACE_LOWERING_FOOTPRINT");
+    let footprint_trace = traced("INCAN_TRACE_LOWERING_FOOTPRINT")
+        || std::env::var_os("INCAN_NATIVE_TIMING").is_some_and(|mode| mode == "heap");
     trace_lowering(trace, "validate resumed modules");
     let entry = validate_plan_inputs(&modules, sources, files, entry, validation_context)?;
     trace_lowering_footprint(footprint_trace, "validated resumed modules");
@@ -1039,17 +1041,6 @@ pub fn source_file_index(modules: &[BodyIrModule], files: &[String]) -> Result<B
 fn trace_lowering(enabled: bool, stage: &str) {
     if enabled {
         emit("lowering", "INCAN_TRACE_LOWERING", &format!("lowering: {stage}"));
-    }
-}
-
-/// Footprint tracing reads the platform probes; this lowering reports the boundary only.
-fn trace_lowering_footprint(enabled: bool, boundary: &str) {
-    if enabled {
-        emit(
-            "lowering_footprint",
-            "INCAN_TRACE_LOWERING_FOOTPRINT",
-            &format!("lowering footprint: {boundary}: unavailable: not measured by the Rust lowering"),
-        );
     }
 }
 

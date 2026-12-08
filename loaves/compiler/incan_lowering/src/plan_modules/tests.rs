@@ -156,6 +156,7 @@ fn restored_payload() -> Result<AdmittedPayload, String> {
         event,
         coordinates_match: true,
         digest: evidence(&[]).digest,
+        wire_bytes: 0,
     })
 }
 
