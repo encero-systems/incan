@@ -3,7 +3,7 @@
 from pub::incan_platform.store import stage_put
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
-from std.environ import get_or
+from request_environment import get_or
 from rust::std::rc import Rc
 from rust::std::mem import drop, take
 from engine_body_selection import body_reading, select_bodies, trust_mark_key

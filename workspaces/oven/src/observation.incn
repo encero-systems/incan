@@ -16,7 +16,7 @@ again. Frozen inputs retain the identity of their admitted generation.
 (`engine_capture`) alike.
 """
 
-from rust::std::env import temp_dir
+from request_environment import temporary_root
 from rust::std::env::consts import OS
 from rust::std::rc import Rc
 from rust::std::sync import Arc
@@ -222,7 +222,8 @@ pub model ObservationClock:
         volume = input.filesystem()
         if volume not in self.times and not self.configured_sampled:
             self.configured_sampled = true
-            self.keep(sample(Path(str(temp_dir().display()))))
+            if let Ok(directory) = temporary_root():
+                self.keep(sample(Path(directory)))
         if volume not in self.times and not self.home_sampled:
             self.home_sampled = true
             if let Ok(root) = home():

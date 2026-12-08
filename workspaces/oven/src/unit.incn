@@ -3,7 +3,7 @@ The unit description (`incan.unit/1`, DD-0008): everything the compiler knows ab
 The compiler reads no manifest; it reads this. Its fields are the compiler's `incan_driver::unit::UnitDescription`.
 """
 
-from std.environ import get_or
+from request_environment import get_or
 from std.fs import Path
 from std.fs.locking import FileLock
 from std.json import JsonValue
