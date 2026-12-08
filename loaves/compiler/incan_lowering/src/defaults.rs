@@ -279,8 +279,9 @@ pub fn evaluate_default(
     if matches!(access, IncanInputAccess::Shared | IncanInputAccess::Exclusive) {
         return Err("unsupported Body IR borrowed default requires retained invocation owner".into());
     }
+    let recorded = builder.program.recorded.clone();
     let computation = match &body.params[index].default {
-        CallableParamDefault::Source(computation) => computation,
+        CallableParamDefault::Source(computation) => recorded.source_default(body, index, computation)?,
         CallableParamDefault::Unsupported { description, .. } => {
             return Err(format!("unsupported Body IR default: {description}"));
         }
