@@ -316,15 +316,17 @@ impl Builder<'_> {
         Ok((self.evaluate_place(source, incoming)?, place))
     }
 
-    /// Classify how a fresh unannotated local's initializer is used: a match assignment, or a local initialized from
-    /// a checked source place. Any other initializer has no value-use plan.
+    /// Classify a fresh local's checked source place or executable match extraction. Prospective matches use the
+    /// ordinary pattern and stored-value projection, which tracks copies and transfers from checked payload types.
     fn classify_local_initializer(
         &mut self,
         assignment: &AssignmentStmt,
         root: &CanonicalSymbolId,
         source: Option<&Path>,
     ) -> Result<Option<super::value_uses::ValueUsePlan>, Unavailable> {
-        if let Expr::Match(_, arms) = &assignment.value.node {
+        if !self.prospective
+            && let Expr::Match(_, arms) = &assignment.value.node
+        {
             self.classify_value_use(
                 &assignment.value,
                 super::value_uses::ValueUseContext::MatchAssignment(arms),

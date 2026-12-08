@@ -379,6 +379,7 @@ fn place_migration_quiet_for_safe_declarations() -> Result<(), Box<dyn std::erro
     let checker = checked(concat!(
         "model Page:\n    count: int\ndef main() -> None:\n    mut page = Page(count=1)\n    bare = page.count\n    let saved = page.count\n    println(bare + saved)\n    mut written: int = page.count\n    written = 2\n    println(written)\n    page.count = 3\n    println(page.count)\n",
         "type Label = newtype str\ndef text(input: Borrowed[Option[Label]]) -> str:\n    let held = input\n    return match held:\n        Some(label) => label.0\n        None => \"\"\n",
+        "@derive(Clone)\nenum Payload:\n    Binary(bytes)\n    Empty\ndef decode(size: int) -> int:\n    let limit = size\n    row = Payload.Binary(b\"test\")\n    value = match row:\n        Payload.Binary(data) => data\n        _ => return limit\n    return len(value) + limit\n",
     ))?;
     assert!(checker.errors.is_empty(), "{:?}", checker.errors);
     assert!(
