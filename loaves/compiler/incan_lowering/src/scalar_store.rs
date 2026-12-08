@@ -4,6 +4,7 @@
 //! its complete producer inputs. A records request also reports each product's event, or why a frame has none, in its
 //! report directory for Bakery admission; an ordinary keyed request reports nothing.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -543,11 +544,10 @@ pub struct AdmittedPayload {
 
 /// Read the product of a body from the final event of its module's admitted plan record.
 ///
-/// Bakery admitted the module because every witness of it still validates, so the product is not looked up by a key
-/// computed from the body: the body is neither serialized nor digested. Every input of the product but the checked
-/// meaning is compared with what the body has now: its producer, overflow policy, frame name, file, checker witness and
-/// node count. Only an unchanged physical source can use the recorded ordinal positions directly. A product that does
-/// not fit is a miss, returned with the reason it does not fit: the body takes the keyed route.
+/// The selected namespace supplies the current checker witness and, when available, the checked meaning and node
+/// placement. The product also has to match its current producer, overflow policy, frame name and file.
+/// An unchanged positioned source can retain the event's own ordinal positions. A mismatch returns its reason
+/// to the keyed route.
 #[allow(clippy::too_many_arguments)]
 pub fn admitted_payload(
     event: &[u8],
@@ -556,13 +556,16 @@ pub fn admitted_payload(
     overflow: bool,
     reads: &str,
     generation: &str,
-    current: Option<Vec<(i64, i64)>>,
+    checked_meaning: Option<&str>,
+    current: Option<&[(i64, i64)]>,
 ) -> Result<AdmittedPayload, &'static str> {
     let mut decoded = decode_lowering_event(event).map_err(|_| "its page event does not decode")?;
     let record = decode_plan_function_record(&std::mem::take(&mut decoded.product))
         .map_err(|_| "its page product does not decode")?;
-    let meaning = record.inputs.get(1).ok_or("its page product has no checked meaning")?;
-    let positions = current.unwrap_or_else(|| event_positions(&decoded));
+    let meaning = checked_meaning
+        .or_else(|| record.inputs.get(1).map(String::as_str))
+        .ok_or("its page product has no checked meaning")?;
+    let positions = current.map_or_else(|| Cow::Owned(event_positions(&decoded)), Cow::Borrowed);
     let mut expected = record_scalar_inputs(meaning, name, span, overflow, reads, positions.len());
     expected.push(generation.to_owned());
     if record.inputs != expected {

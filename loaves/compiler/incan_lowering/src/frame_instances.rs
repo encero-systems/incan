@@ -22,6 +22,7 @@ use crate::instance_products::{
 };
 use crate::layout_types::native_source_type;
 use crate::lowering::Inventories;
+use crate::namespace_executable::NamespaceBodyDemand;
 use crate::native_type_identity::ConstructorIndex;
 use crate::nominal_instances::NominalInstance;
 use crate::nominal_instances::retain_frame_nominals;
@@ -90,28 +91,20 @@ pub fn lower_instances(
         let body = instantiate(&request.body, &request.arguments, &request.owned_callable_slots)?;
         let storage_arguments =
             callable_storage_arguments(&request.body, &request.arguments, &request.owned_callable_slots)?;
-        let lifetimes = stored_signature_lifetimes(
-            &request.body,
-            &request.body.type_parameters,
-            &request.arguments,
-            templates,
+        let (lifetimes, linked_loans) = instance_signature(templates, template_constructors, &request)?;
+        let (role, source_index) = prepare_instance_carriers(
             template_constructors,
+            context,
+            templates,
+            program,
+            &body,
+            request.original_callable,
+            &source_indexes,
+            files,
+            nominal_instances,
+            &mut runtime_unions,
+            intrinsics,
         )?;
-        let linked_loans = SignatureLayouts {
-            module: templates,
-            constructors: template_constructors,
-        }
-        .linked_loans(&request.body, &request.body.type_parameters, &request.arguments);
-        let declarations = retain_frame_nominals(template_constructors, context, templates, &body, nominal_instances)?;
-        let added = !declarations.is_empty();
-        context.nominal_declarations.extend(declarations);
-        if added {
-            runtime_unions = collect_unions(context);
-        }
-        let (role, source_index) = instance_frame_selection(&body, request.original_callable, &source_indexes)?;
-        retain_nominal_tables(program, context)?;
-        let constructors = program.constructors.clone();
-        retain_body_carriers(&constructors, context, intrinsics, &body, &files[source_index])?;
         let decorated = DecoratedInstance {
             body: &body,
             arguments: &request.arguments,
@@ -172,6 +165,57 @@ pub fn lower_instances(
     Ok(RuntimeRetention::Complete)
 }
 
+/// Resolve the closed instance's stored argument loans and its template's linked nominal loans.
+fn instance_signature(
+    templates: &BodyIrModule,
+    constructors: &ConstructorIndex,
+    request: &Instance,
+) -> Result<(Vec<Vec<String>>, Vec<LinkedLoan>), String> {
+    let parameters = &request.body.type_parameters;
+    let lifetimes = stored_signature_lifetimes(&request.body, parameters, &request.arguments, templates, constructors)?;
+    let layouts = SignatureLayouts {
+        module: templates,
+        constructors,
+    };
+    Ok((
+        lifetimes,
+        layouts.linked_loans(&request.body, parameters, &request.arguments),
+    ))
+}
+
+/// Extend the shared nominal context for a closed frame before either its Plan lookup or its lowering.
+#[allow(clippy::too_many_arguments)]
+fn prepare_instance_carriers(
+    template_constructors: &ConstructorIndex,
+    context: &mut BodyIrModule,
+    templates: &BodyIrModule,
+    program: &mut ProgramContext,
+    body: &Body,
+    original_callable: bool,
+    source_indexes: &BTreeMap<String, usize>,
+    files: &[String],
+    nominal_instances: &mut Vec<NominalInstance>,
+    runtime_unions: &mut Vec<IncanType>,
+    intrinsics: &mut Vec<EnumDeclaration>,
+) -> Result<(DecoratorFrame, usize), crate::LoweringError> {
+    let declarations = retain_frame_nominals(template_constructors, context, templates, body, nominal_instances)?;
+    if !declarations.is_empty() {
+        context.nominal_declarations.extend(declarations);
+        *runtime_unions = collect_unions(context);
+    }
+    let selection = instance_frame_selection(body, original_callable, source_indexes)?;
+    retain_nominal_tables(program, context)?;
+    retain_body_carriers(
+        &program.constructors,
+        context,
+        intrinsics,
+        body,
+        &files[selection.1],
+        &program.recorded,
+    )?;
+    Ok(selection)
+}
+
 /// One closed instance and the source frame it lowers in.
 struct InstanceFrame<'a> {
     request: &'a Instance,
@@ -219,15 +263,19 @@ fn lower_instance_frame(
                 frame.source,
                 frame.file,
                 intrinsics,
+                program.recorded.is_generator(frame.body)?,
             )?;
             merge_externals(&mut inventories.externals, product.runtime)?;
             return Ok(product.requests);
         }
     }
+    let executable = program
+        .recorded
+        .executable(frame.body, NamespaceBodyDemand::GenericInstance)?;
     let (function, runtime, pending, synthesized) = lower_function(
         context,
         program,
-        frame.body,
+        &executable,
         unions,
         frame.source,
         frame.file,
@@ -282,6 +330,7 @@ fn lower_instance_frame(
         frame.source,
         frame.file,
         intrinsics,
+        program.recorded.is_generator(frame.body)?,
     )?;
     merge_externals(&mut inventories.externals, runtime)?;
     Ok(pending)

@@ -154,22 +154,20 @@ mod tests {
         let facts = NominalFrameFacts {
             owner: main.direct_call_id.path().to_owned(),
             canonical: caller,
-            locals: Vec::new(),
-            result: main.return_type.clone(),
-            has_receiver: false,
-            members: Vec::new(),
+            local_count: main.locals.len(),
             generic_calls: vec![GenericCallFacts {
                 target: Some(old.clone()),
                 receiver: None,
                 arguments: vec![integer.clone()],
                 rebindable: true,
             }],
+            demands: Default::default(),
         };
         let mut recorded = RecordedLayouts::default();
         recorded.select_plan_frames(
             &owner,
             Arc::new(NominalSource(vec![facts].into())),
-            BTreeMap::from([(old, current)]),
+            Arc::new(BTreeMap::from([(old, current)])),
         )?;
         let mut module = BodyIrModule::declarations_only(owner);
         module.bodies = vec![main, template];
