@@ -517,7 +517,7 @@ fn lower_ordinary_frame(
         frame_product("direct", "ordinary", &frame_label(body));
         return Ok((slot.clone(), runtime.clone(), Vec::new(), Vec::new()));
     }
-    match restore_admitted(context, program, body, frame, intrinsics, keyed, admission) {
+    let page_miss = match restore_admitted(context, program, body, frame, intrinsics, keyed, admission) {
         Admission::Restored(restored) => {
             frame_product("admitted", "ordinary", &frame_label(body));
             return Ok(restored);
@@ -526,12 +526,14 @@ fn lower_ordinary_frame(
         // edit's own bodies from bodies an unchanged module should have restored.
         Admission::Missed(reason) => {
             frame_product("unadmitted", "ordinary", &format!("{} {reason}", frame_label(body)));
+            reason
         }
         Admission::NoEvent if !admission.page.events.is_empty() => {
             frame_product("unpaged", "ordinary", &frame_label(body));
+            "selected Plan page has no event for this body"
         }
-        Admission::NoEvent => {}
-    }
+        Admission::NoEvent => "no selected Plan page for this body",
+    };
     let records = keyed.report.is_some();
     let inputs = ordinary_product_inputs(
         context,
@@ -600,6 +602,7 @@ fn lower_ordinary_frame(
         keyed,
         &owner,
         inputs.as_ref(),
+        NamespaceBodyDemand::OrdinaryFrame { page_miss },
     )
 }
 
@@ -615,8 +618,9 @@ fn lower_fresh_ordinary_frame(
     keyed: &mut KeyedProducts<'_>,
     owner: &RecordOwner,
     inputs: Option<&ProductInputs<'_>>,
+    demand: NamespaceBodyDemand,
 ) -> Result<OrdinaryFrame, FrameRefusal> {
-    let executable = program.recorded.executable(body, NamespaceBodyDemand::OrdinaryFrame)?;
+    let executable = program.recorded.executable(body, demand)?;
     let attempt = enter_producer(
         "compiler",
         "plan-function",
