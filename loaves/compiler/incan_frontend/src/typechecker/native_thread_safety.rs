@@ -570,6 +570,7 @@ mod tests {
             definition_path: None,
             visibility: RustVisibility::Public,
             kind: RustItemKind::Trait(RustTraitInfo {
+                implementation_templates_complete: false,
                 is_auto_trait: None,
                 is_in_prelude: true,
                 type_params: Vec::new(),
