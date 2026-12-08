@@ -101,7 +101,7 @@ impl Builder<'_> {
             let permission = match identity.kind {
                 SemanticSourceTargetKind::Static => {
                     if !self.prospective {
-                        self.project_after_executable_stop(Unavailable {
+                        self.require_source_profile(Unavailable {
                             span,
                             reason: "place is not a prepared parameter or checked local".into(),
                         })?;
@@ -166,7 +166,7 @@ impl Builder<'_> {
                         return Err(stop);
                     }
                     if !self.prospective {
-                        self.project_after_executable_stop(stop)?;
+                        self.require_source_profile(stop)?;
                     }
                 }
                 match self.aliases.get(&identity) {
@@ -209,7 +209,7 @@ impl Builder<'_> {
             }
             Expr::Index(base, index) => {
                 let mut place = self.place(base)?;
-                if !self.place_binding_candidates.is_empty()
+                if self.prospective
                     && let Some(slot) = self.checked_read_only_index(base, index)
                 {
                     self.graph.place_binding_read_only_indices.insert(index.span, slot);
@@ -565,7 +565,7 @@ impl Builder<'_> {
         if projected && !self.prospective {
             match self.place(expression) {
                 Ok(path) => return Ok(Some(path)),
-                Err(stop) => self.project_after_executable_stop(stop)?,
+                Err(stop) => self.require_source_profile(stop)?,
             }
         }
         Ok(None)

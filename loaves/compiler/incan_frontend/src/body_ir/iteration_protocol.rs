@@ -6,6 +6,7 @@ use super::{BodyBuilder, HirSourceSpan, IncanType, SemanticSourceTargetKind, ast
 use crate::symbols::canonical_builtin_constructor_identity;
 use crate::typechecker::BodyIrProtocolCallInfo;
 use incan_lang::lang::surface::constructors::{self, ConstructorId};
+use incan_lang::lang::traits::{self, TraitId};
 use incan_lang::lang::types::collections::CollectionTypeId;
 
 impl BodyBuilder<'_, '_> {
@@ -69,6 +70,12 @@ impl BodyBuilder<'_, '_> {
         let iterator_type = self.retained_expression_type(expression);
         let taking = self.type_info.for_loop_takes_items(protocol_span)
             || self.temporary_list_iterable(&iterable, &iterator_type);
+        let iterable = if !taking && self.alias_shares_cursor(&iterable, &iterator_type) {
+            self.own_cursor(iterable, iterator_type.clone(), scope, span, out)
+        } else {
+            iterable
+        };
+        let initializer = out.len();
         let iterator = self.new_temp(iterator_type, scope, span);
         out.push(bir::Statement {
             kind: bir::StatementKind::Assign {
@@ -86,6 +93,37 @@ impl BodyBuilder<'_, '_> {
             span,
         });
         Ok((iterator, initializer, taking))
+    }
+
+    /// Whether a local alias names this whole iterator or generator value too: one value read through two names
+    /// (RFC 129). Traversing it advances a cursor, which the other name must not observe.
+    fn alias_shares_cursor(&self, iterable: &bir::Place, ty: &IncanType) -> bool {
+        matches!(ty, IncanType::Generic { base, .. }
+            if base == traits::as_str(TraitId::Iterator) || base == "Generator")
+            && iterable.projection.is_empty()
+            && self.input_body.as_ref().is_ok_and(Option::is_some)
+            && self.input_aliases.values().any(|alias| &alias.place == iterable)
+    }
+
+    /// Traverse a copy of the shared value, so each name still reads all of it. Liveness moves the value into the
+    /// copy instead when no later read of it remains.
+    fn own_cursor(
+        &mut self,
+        iterable: bir::Place,
+        ty: IncanType,
+        scope: bir::ScopeId,
+        span: HirSourceSpan,
+        out: &mut Vec<bir::Statement>,
+    ) -> bir::Place {
+        let cursor = bir::Place::from_local(self.new_temp(ty, scope, span));
+        out.push(bir::Statement {
+            kind: bir::StatementKind::Assign {
+                place: cursor.clone(),
+                rvalue: bir::Rvalue::Use(bir::Operand::place(iterable, bir::OwnershipFact::Clone, false)),
+            },
+            span,
+        });
+        cursor
     }
 
     /// Emit a retained native hook against the owned iteration frame, preserving its exact receiver mode.

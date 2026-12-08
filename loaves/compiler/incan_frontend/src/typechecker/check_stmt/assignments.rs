@@ -31,7 +31,6 @@ impl TypeChecker {
             .is_some_and(|symbol| symbol.span == assign.name_span);
         if declares {
             self.note_capturing_binding(&assign.value, assign.name_span, span);
-            self.note_inferred_field_capture(assign);
         } else {
             self.refuse_capturing_reassignment(Some(&assign.name), &assign.value, assign.name_span);
         }
@@ -141,32 +140,12 @@ impl TypeChecker {
             return;
         }
 
-        // A local borrow takes a reference to the place rather than copying it, so it is not a place copy.
-        let local_borrow = matches!(annotated_ty, Some(ResolvedType::Ref(_) | ResolvedType::RefMut(_)));
         self.check_local_element_borrow(
             &assign.value,
             annotated_ty.as_ref(),
             place_mode.or_else(|| explicit_mode.as_ref().map(|mode| mode.mode)),
             &value_ty,
         );
-        let inferred_field = (explicit_mode.is_none()
-            && !local_borrow
-            && new_local
-            && place_mode.is_none()
-            && matches!(assign.binding, BindingKind::Inferred | BindingKind::Let)
-            && assign.name_span.expansion.is_none()
-            && annotated_ty.as_ref().is_none_or(|annotation| annotation == &value_ty)
-            && !matches!(
-                &value_ty,
-                ResolvedType::Unknown | ResolvedType::TypeVar(_) | ResolvedType::Ref(_) | ResolvedType::RefMut(_)
-            ))
-        .then(|| self.current_mut_parameter_field(&assign.value))
-        .flatten();
-        let warning_slot = self.place_binding_warnings.as_ref().map(Vec::len);
-        if new_local && explicit_mode.is_none() && place_mode.is_none() && !local_borrow {
-            self.warn_place_binding_migration(assign);
-        }
-
         // New binding
         let is_mutable = matches!(assign.binding, BindingKind::Mutable)
             && place_mode != Some(OwnershipMode::Borrowed)
@@ -190,11 +169,6 @@ impl TypeChecker {
         if let Some(mode) = place_mode {
             self.record_place_mode(assign, mode, &ty, is_mutable);
         }
-        if inferred_field.is_some()
-            && let Some(warning_slot) = warning_slot
-        {
-            self.stage_inferred_parameter_field(assign, span, warning_slot);
-        }
         if local_borrow_of_value {
             self.record_native_local_borrow(assign, ty, is_mutable);
         }
@@ -212,6 +186,7 @@ impl TypeChecker {
     }
 
     /// Assign a local place loan to the same checked storage used by an authored local ownership mode.
+    /// A lossless numeric conversion produces a value in the destination type instead of naming a place of that type.
     /// An annotated `Borrowed[T]` or `BorrowedMut[T]` local of an owned place borrows that place in its mode and keeps
     /// its declared type. A value that is already a borrow, an item a Rust iterator lends say, is no owned place: the
     /// local reborrows it on RFC 164's native reference route.
@@ -232,8 +207,15 @@ impl TypeChecker {
             }
             Some(ResolvedType::Ref(_)) => Some(OwnershipMode::Borrowed),
             Some(ResolvedType::RefMut(_)) => Some(OwnershipMode::BorrowedMut),
+            Some(target)
+                if target != value_ty
+                    && (self.numeric_values_compatible(value_ty, target)
+                        || super::super::helpers::decimal_types_compatible(value_ty, target) == Some(true)) =>
+            {
+                None
+            }
             _ if assignment.binding == BindingKind::Mutable => Some(OwnershipMode::BorrowedMut),
-            _ => None,
+            _ => Some(OwnershipMode::Borrowed),
         }
     }
 

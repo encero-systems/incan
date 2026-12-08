@@ -364,9 +364,7 @@ impl CheckContext<'_> {
                 input_checks.extend(info.call_overlap_checks());
                 products.callable_inputs.record(idx, input_checks);
                 products.callable_inputs.record_place_aliases(idx, &info);
-                if products.defer_warnings {
-                    products.callable_inputs.record_migration(idx, &info);
-                }
+                if products.defer_warnings {}
                 if info.c_abi.bindings.is_empty()
                     && let (Some(cache), Some(interface), Some(warnings)) =
                         (retained, products.dependency_interfaces[idx].as_ref(), warnings)
@@ -545,7 +543,6 @@ impl CheckProducts {
         self.callable_inputs
             .record(index, entry.type_info.call_overlap_checks().collect());
         self.callable_inputs.record_place_aliases(index, &entry.type_info);
-        self.callable_inputs.record_migration(index, &entry.type_info);
         self.namespace_bodies.push(None);
     }
 

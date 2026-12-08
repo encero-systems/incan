@@ -12,7 +12,7 @@ pub(in crate::typechecker) mod appended_values;
 mod builtins;
 mod call_overlap;
 mod callable_inputs;
-pub(crate) use call_overlap::{CallInputOverlap, CallInputOverlaps, OverlapRepair};
+pub(crate) use call_overlap::{CallInputOverlap, CallInputOverlaps, OverlapRepair, settled_call_access};
 pub use callable_inputs::CallableInputCheck;
 mod checked;
 mod copy;
@@ -26,7 +26,6 @@ pub(in crate::typechecker) mod mutation;
 pub(super) mod native;
 mod native_lifetimes;
 pub(super) mod place_bindings;
-pub use place_bindings::PendingPlaceChecks;
 pub(super) mod projection;
 mod report;
 mod source;
@@ -39,7 +38,7 @@ pub(crate) use builtins::carried_view_binding;
 pub(super) use source::{CallableSource, Unavailable};
 
 use super::{TypeCheckInfo, TypeChecker};
-use crate::ast::{AssignmentStmt, BindingKind, Expr, Span, Spanned, Statement, Type};
+use crate::ast::{Expr, Span, Spanned, Statement, Type};
 use crate::diagnostics::CompileError;
 use crate::symbols::ResolvedType;
 
@@ -315,12 +314,7 @@ impl TypeChecker {
 
     /// Capture explicit input flow while the checked lexical frame and body-owned expression facts are active.
     /// Statement output owns the result; it is never rediscovered by lowering or published as a valid empty graph.
-    pub(super) fn record_explicit_input_flow(
-        &mut self,
-        callable: CallableSource<'_>,
-        span: Span,
-        warnings: &mut Vec<CompileError>,
-    ) {
+    pub(super) fn record_explicit_input_flow(&mut self, callable: CallableSource<'_>, span: Span) {
         let Some(identity) = self.current_body_identity().cloned() else {
             return;
         };
@@ -357,16 +351,14 @@ impl TypeChecker {
         let may_take_loop_items = self.loop_item_bodies.remove(&identity);
         let may_conflict_through_borrows = self.native_borrow_bodies.remove(&identity);
         let retains_lazy_result = may_retain_lazy_result && body_retains_lazy_result(callable.body(), &self.type_info);
-        // A body with only migration candidates supplies prospective loans and produces no executable inputs.
         let needs_input_flow = requires_explicit_flow
             || may_replace_borrowed_iteration
             || may_classify_dictionary_lookup
             || may_take_loop_items
             || retains_lazy_result
             || may_conflict_through_borrows;
-        let place_bindings = place_bindings::candidates(warnings);
         let ordinary_places = self.type_info.ordinary_place_body(&identity);
-        if !needs_input_flow && place_bindings.is_empty() {
+        if !needs_input_flow {
             self.drop_ordinary_input_calls(&identity);
             return;
         }
@@ -378,45 +370,33 @@ impl TypeChecker {
             && !may_classify_dictionary_lookup
             && !may_take_loop_items
             && !retains_lazy_result;
-        if needs_input_flow {
-            self.retain_input_copy_values(&identity, span);
-        }
+        self.retain_input_copy_values(&identity, span);
         if body.is_some() {
             native::retain_native_input_calls(&mut self.type_info.protocols, &self.type_info.rust, &identity, body);
         }
         self.native_borrow_pass = borrow_conflicts_only;
-        let (mut graph, mut reports) = source::build_reporting_views(
+        let (graph, reports) = source::build_reporting_views(
             self,
             callable,
             span,
             &identity,
             may_replace_borrowed_iteration || may_take_loop_items,
-            Some((&place_bindings, !needs_input_flow || ordinary_places)),
+            ordinary_places,
         );
         self.native_borrow_pass = false;
-        for (site, pairs) in std::mem::take(&mut reports.call_alias_overlaps) {
-            self.retain_overlap_pairs(site, pairs);
-        }
-        if !needs_input_flow {
-            let pending = place_bindings::settle(warnings, span, graph, &reports.view_errors, &self.type_info);
-            self.retain_pending_place_checks(span, pending);
-            self.drop_ordinary_input_calls(&identity);
-            return;
-        }
-        let prospective_only = reports.executable_stop.is_some();
-        if let Some((stop, view_error_count)) = reports.executable_stop {
-            let pending = place_bindings::settle(warnings, span, graph, &reports.view_errors, &self.type_info);
-            self.retain_pending_place_checks(span, pending);
-            graph = Err(stop);
-            reports.view_errors.truncate(view_error_count);
-        }
         let view_refused = !reports.view_errors.is_empty();
         self.errors.extend(reports.view_errors);
-        let mut output = self.settled_input_flow(graph, view_refused, borrow_conflicts_only, span);
-        self.remove_prospective_call_headers(&identity);
-        if !place_bindings.is_empty() && !prospective_only {
-            place_bindings::settle_input(warnings, span, &mut output, &self.type_info);
+        let output = self.settled_input_flow(
+            graph,
+            &reports.call_alias_overlaps,
+            view_refused,
+            borrow_conflicts_only,
+            span,
+        );
+        for (site, pairs) in reports.call_alias_overlaps {
+            self.retain_overlap_pairs(site, pairs);
         }
+        self.remove_prospective_call_headers(&identity);
         // A conflict-only profile does not make an otherwise ordinary body require executable admission.
         if ((may_replace_borrowed_iteration || may_take_loop_items || borrow_conflicts_only) && !requires_declared_flow)
             || (may_classify_dictionary_lookup
@@ -521,6 +501,7 @@ impl TypeChecker {
     fn settled_input_flow(
         &mut self,
         graph: Result<flow::Graph, Unavailable>,
+        call_alias_overlaps: &[(Span, Vec<CallInputOverlap>)],
         view_refused: bool,
         borrow_conflicts_only: bool,
         span: Span,
@@ -546,16 +527,20 @@ impl TypeChecker {
                         for lookup in dictionary::read_only_lookups(&graph, &analysis) {
                             self.type_info.record_read_only_dict_lookup(lookup);
                         }
-                        if borrow_conflicts_only {
+                        let errors = if borrow_conflicts_only {
                             let mut loans = analysis.clone();
                             loans
                                 .conflicts
                                 .retain(|conflict| native_borrow_conflict(&graph, conflict));
-                            self.errors.extend(report::conflicts(&graph, &loans, &self.type_info));
+                            report::conflicts(&graph, &loans, &self.type_info)
                         } else {
-                            self.errors
-                                .extend(report::conflicts(&graph, &analysis, &self.type_info));
-                        }
+                            report::conflicts(&graph, &analysis, &self.type_info)
+                        };
+                        self.errors.extend(call_overlap::describe_proven_alias_conflicts(
+                            &self.type_info,
+                            call_alias_overlaps,
+                            errors,
+                        ));
                         InputFlow::Checked { graph, analysis }
                     }
                     Err(fault) => InputFlow::Invalid { graph, fault },

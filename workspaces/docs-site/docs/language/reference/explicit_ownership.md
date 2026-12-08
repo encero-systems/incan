@@ -446,9 +446,15 @@ def update(mut value: Owned[int]) -> int:
 
 `INCAN-T0123` reports an ownership boundary that the contract cannot express or prove: an ownership annotation used as a constructor, a borrow that would outlive its source, a callable annotation or native lifetime relationship that cannot represent a dependency, and suspension whose lifetime or thread-safety requirements cannot be proved. The program is refused; no copy, lease or weaker mode is substituted.
 
-## Place-binding migration warning
+## Local bindings from a place
 
-A mutable local initialized directly from a stored string field receives an independent value. Assigning to `title` in this example leaves `page.title` unchanged:
+A place names existing storage, such as a local, parameter, field, or stored element. A bare first declaration `title = page.title` and an explicit `let title = page.title` borrow that place read-only. A read-only local prevents writes through it, including writes to nested fields or elements. Multiple read-only aliases may borrow the same place.
+
+`mut title = page.title` borrows the place exclusively and requires a writable source. Assignment through the local replaces the value in that same place. A plain assignment to an already declared name uses the existing binding.
+
+An exclusive borrow conflicts with overlapping access through a separate path. A read-only borrow conflicts with overlapping mutation, exclusive borrowing, or invalidation. The borrow lasts through its last dependent use, and `INCAN-T0126` reports conflicts and missing write permission.
+
+An ordinary value-type annotation preserves these binding rules. Explicit ownership annotations specify their access. Constructors and explicit clones supply owned values. For example, an independent mutable local initialized from a field is:
 
 ```incan
 model Page:
@@ -457,13 +463,9 @@ model Page:
 
 def main() -> None:
     page = Page(title="old")
-    mut title = page.title
+    mut title = page.title.clone()
     title = "new"
 ```
-
-`INCAN-T0125` warns when borrowing the source of a bare, `let` or `mut` declaration would change an observable result or whether access is allowed. The diagnostic distinguishes a writable alias of a read-only place, a write that a later source read would observe, and overlapping access to storage while the loan is live. It identifies the source and the relevant operations. When the checker cannot finish the body's ownership graph, declarations retain the general migration warning and the diagnostic identifies where analysis stopped.
-
-Value-type annotations such as `int` participate in the same checks. Explicit ownership annotations state their own access contracts. Calls, constructor results, computed properties and explicit clones produce values outside this warning. An explicit clone requests an independent value.
 
 ## Related explanation
 

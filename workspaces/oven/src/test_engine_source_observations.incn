@@ -71,8 +71,7 @@ def check_warning_publication(binary: str, root: Path) -> Result[None, str]:
     make_directory(trace)?
     write(
         project.joinpath("hello.incn"),
-        "model Page:\n    title: str\n\ndef main() -> None:\n"
-        + "    page = Page(title=\"old\")\n    mut title = page.title\n    title = \"hello\"\n    println(title)\n",
+        "def main() -> None:\n    let title = \"old\"\n    let title = \"hello\"\n    println(title)\n",
     )?
     empty = store_result(snapshot(store))?
     previous = store_result(commit(put(begin(empty), "warning-test-anchor", b"anchor")))?
@@ -93,7 +92,7 @@ def check_warning_publication(binary: str, root: Path) -> Result[None, str]:
     assert cold.status.success() and warm.status.success()
     assert cold.stdout == b"hello\n" and warm.stdout == cold.stdout
     warning = from_utf8(cold.stderr).map_err((error) => str(error))?
-    assert "INCAN-T0125" in warning and warm.stderr == cold.stderr, "warm warning bytes differ from the fresh check"
+    assert "INCAN-T0145" in warning and warm.stderr == cold.stderr, "warm warning bytes differ from the fresh check"
     assert second.digest == first.digest, "warning replay published another generation"
     return Ok(None)
 

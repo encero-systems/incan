@@ -174,8 +174,25 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// A field that may leave its owner ([`Self::field_may_leave_owner`]) is recorded for the liveness pass when its
     /// read copies an enum value: that pass alone decides whether the read is the owner's last and transfers the
     /// field there. A model field's read borrows, and what its consumer builds from that depends on the transfer, so
-    /// it is still taken out here, at the owner's last textual read.
-    pub(super) fn source_place_operand(&mut self, place: bir::Place, ty: &IncanType) -> bir::Operand {
+    /// it is still taken out here, at the owner's last textual read. A checked later use of a local alias keeps the
+    /// original owner available even after its last direct occurrence.
+    pub(super) fn source_place_operand(
+        &mut self,
+        place: bir::Place,
+        ty: &IncanType,
+        span: HirSourceSpan,
+    ) -> bir::Operand {
+        if place.projection.is_empty()
+            && self
+                .input_body
+                .as_ref()
+                .is_ok_and(|proof| proof.as_ref().is_some_and(|body| body.preserves_aliased_place(span)))
+            && !matches!(ty, IncanType::Ref(_))
+            && !self.reads_as_copy(ty)
+        {
+            self.consume_place_read(&place);
+            return bir::Operand::place(place, bir::OwnershipFact::Clone, false);
+        }
         if !place.projection.is_empty() {
             let remaining = self.consume_place_read(&place);
             if self.field_may_leave_owner(&place, ty) {

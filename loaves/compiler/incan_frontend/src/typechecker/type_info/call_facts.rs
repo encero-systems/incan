@@ -243,9 +243,6 @@ pub struct ProtocolArtifacts {
     /// Explicit input flow is body-owned. The native executable gate remains closed until the complete projection
     /// and storage contract agree; record profiles without this payload must refuse rather than discard it.
     pub(in crate::typechecker) explicit_input_flow: BTreeMap<CanonicalSymbolId, super::ownership_contracts::InputFlow>,
-    /// Advisory place graphs waiting for the normal callable-input settlement.
-    pub(in crate::typechecker) pending_place_checks:
-        BTreeMap<Span, std::sync::Arc<super::ownership_contracts::PendingPlaceChecks>>,
     /// Canonical callable graphs activated only by caller-visible mutation rules. A callable whose explicit-flow
     /// graph is already present stores its mutation facts there instead, so there is one graph per callable.
     /// Checker records transport the mutation projection separately and restore this transient map empty.

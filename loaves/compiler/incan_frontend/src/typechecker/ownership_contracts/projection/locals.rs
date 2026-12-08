@@ -187,7 +187,7 @@ impl<'a> CheckedInputBody<'a> {
             .get(&span)?
             .loans
             .iter()
-            .find(|(identity, _)| identity == capture)?;
+            .find(|(identity, id)| identity == capture && !self.snapshot_captures.contains(id))?;
         Some(match self.graph.loans.get(loan.0)?.kind {
             super::flow::LoanKind::Shared => IncanInputAccess::Shared,
             super::flow::LoanKind::Exclusive => IncanInputAccess::Exclusive,

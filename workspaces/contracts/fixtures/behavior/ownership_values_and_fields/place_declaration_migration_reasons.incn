@@ -26,13 +26,13 @@ def write_observed() -> int:
 
 def changed_owner() -> int:
     mut page = Page(count=4)
-    let value = page.count
+    let value = page.count.clone()
     page.count = 5
     return value
 
 def replaced_owner() -> int:
     mut page = Page(count=6)
-    value = page.count
+    value = page.count.clone()
     page = Page(count=7)
     return value
 

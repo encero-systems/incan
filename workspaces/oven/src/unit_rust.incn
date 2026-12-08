@@ -441,7 +441,7 @@ pub def prepare_linked_inputs(
     indexed = members(toolchain.search)
     toolchain_crates = [native.name for native in toolchain.externs]
     mut directories = [directory for directory in unit.search if directory not in indexed]
-    loaves = unit.loaves
+    loaves = unit.loaves.clone()
     for loaf in loaves:
         # Checking-only exports supply a manifest, never a claim to an executable native artifact.
         if loaf.name in checking_interfaces and not available(loaf_library(loaf)):
@@ -605,7 +605,7 @@ def resolve_dependencies(
     #    The registry's directories are in the toolchain's search index.
     mut result = prepared.clone()
     for key in sorted([key for key in built.keys()]):
-        selected = built[key]
+        selected = built[key].clone()
         result.search = result.search + [selected.directory] + selected.search
         if let Some(member) = selected.provider_call_shapes:
             result.provider_call_shapes[selected.directory] = (selected.provider_project, member)

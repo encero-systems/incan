@@ -5,6 +5,7 @@ use super::{
     TypeChecker, flow, source,
 };
 
+mod alias_hand_over;
 mod body_projection;
 mod call_overlaps;
 mod call_result_dependencies;

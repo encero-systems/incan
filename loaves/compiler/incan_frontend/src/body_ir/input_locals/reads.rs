@@ -63,11 +63,15 @@ impl BodyBuilder<'_, '_> {
                 let alias = self.input_alias(identity)?;
                 Some((|| {
                     let place = self.indexed_alias_source(&alias.place);
-                    let root = place
-                        .local_id()
-                        .and_then(|id| self.locals.get(id.index()))
-                        .and_then(|local| local.identity.as_deref())
-                        .ok_or("local alias has no canonical physical owner")?;
+                    let root = if let Some(global) = place.global() {
+                        &global.identity
+                    } else {
+                        place
+                            .local_id()
+                            .and_then(|id| self.locals.get(id.index()))
+                            .and_then(|local| local.identity.as_deref())
+                            .ok_or("local alias has no canonical physical owner")?
+                    };
                     let mut fields = Vec::new();
                     let mut elements = Vec::new();
                     // A whole native borrow's dereference is checked separately from its stored projections.
@@ -109,7 +113,9 @@ impl BodyBuilder<'_, '_> {
 
     /// Keep alias reads independent of the original owner's source-name countdown, while direct parameter reads
     /// consume their own occurrence. Copy referents produce values; non-Copy reads retain the checked source borrow.
-    /// The source proof rejects consuming or escaping uses, so this cannot manufacture ownership from a loan.
+    /// The source proof rejects consuming or escaping uses, so this cannot manufacture ownership from a loan. The one
+    /// transfer it admits is a read-only local alias of a whole place consumed at its last use, which moves that place
+    /// under its own permission. A field read at such a use keeps its checked borrow.
     pub(in super::super) fn lower_checked_borrow_value(
         &mut self,
         expression: &ast::Spanned<ast::Expr>,
@@ -135,13 +141,14 @@ impl BodyBuilder<'_, '_> {
             };
             self.authenticate_input_place(&place, &root, &fields, &elements)?;
             let ty = self.resolve_ty(expression.span);
-            let fact = if ty.abi_v0_facts().ownership.is_trivially_copy() {
-                bir::OwnershipFact::Copy
-            } else {
-                bir::OwnershipFact::Borrow
-            };
             self.consume_input_source_read(expression, &place);
-            Ok(bir::Operand::place(place, fact, false))
+            if ty.abi_v0_facts().ownership.is_trivially_copy() {
+                return Ok(bir::Operand::place(place, bir::OwnershipFact::Copy, false));
+            }
+            if place.projection.is_empty() && self.hands_over_alias_source(expression.span) {
+                return Ok(bir::Operand::place(place, bir::OwnershipFact::Move, true));
+            }
+            Ok(bir::Operand::place(place, bir::OwnershipFact::Borrow, false))
         })();
         Some(match result {
             Ok(value) => value,
@@ -159,5 +166,14 @@ impl BodyBuilder<'_, '_> {
         if self.input_alias_source(expression).is_none() {
             self.consume_place_read(place);
         }
+    }
+
+    /// Whether this body's source proof hands an alias's source over at the use written at `span`.
+    fn hands_over_alias_source(&self, span: ast::Span) -> bool {
+        self.input_body.as_ref().is_ok_and(|proof| {
+            proof
+                .as_ref()
+                .is_some_and(|body| body.hands_over_source(hir_span(span)))
+        })
     }
 }

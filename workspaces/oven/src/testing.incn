@@ -588,7 +588,7 @@ def reaped(
     """
     mut running: list[Running] = []
     for index in range(len(active)):
-        item = active[index]
+        item = active[index].clone()
         mut ended: Option[bool] = None
         if index == 0 and full and unlimited(selected, active, runner):
             status = item.child.borrow_mut().wait().map_err((error) => str(error))?

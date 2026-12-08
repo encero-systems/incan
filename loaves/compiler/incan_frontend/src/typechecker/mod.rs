@@ -90,8 +90,8 @@ mod nominal_scope;
 mod nominal_type_param_bounds;
 mod open_native_owners;
 mod ownership_contracts;
-pub(crate) use ownership_contracts::CallInputOverlaps;
-pub use ownership_contracts::{CallableInputCheck, PendingPlaceChecks};
+pub use ownership_contracts::CallableInputCheck;
+pub(crate) use ownership_contracts::{CallInputOverlaps, OverlapRepair, settled_call_access};
 mod program_check;
 mod rust_metadata;
 mod rust_record_reads;
@@ -613,8 +613,6 @@ pub struct TypeChecker {
     native_local_borrows: std::collections::BTreeMap<CanonicalSymbolId, ownership_contracts::LocalMode>,
     /// Whether the ownership pass being built reports loan conflicts only; only then are native local borrows loans.
     native_borrow_pass: bool,
-    /// Pending RFC 129 diagnostics of the active body. A nested body owns a separate writer.
-    place_binding_warnings: Option<Vec<CompileError>>,
     /// While a native borrowed result's body is checked, what its returns must be reached from.
     native_result_reach: Option<borrowed_results::NativeResultReach>,
     /// Written annotations the checking pass has examined for a Rust reference spelling, by their root span.

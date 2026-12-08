@@ -11,6 +11,7 @@ use super::{
 use crate::typechecker::{CheckedBodyInputError, TypeCheckInfo, TypeChecker};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod alias_hand_over;
 mod appended_bindings;
 mod baselines;
 mod borrowed_plans;

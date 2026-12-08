@@ -11,7 +11,7 @@ model Source:
 
 def report(text: str) -> None:
     mut source = Source(count=1)
-    let count = source.count
+    let count = source.count.clone()
     mut items: set[str] = set()
     items.add(text)
     source.count = 2

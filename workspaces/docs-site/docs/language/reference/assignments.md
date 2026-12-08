@@ -21,14 +21,15 @@ This page specifies binding and assignment statements.
 ## Rules
 
 - A `let` or `mut` declaration introduces a binding in the current scope after its initializer resolves. An existing local or parameter of the same callable that the new declaration hides produces warning `INCAN-T0145`. The warning points to both declarations. A qualified field such as `self.items` is independent of the local name `items`.
+- `let name = place` and a first `name = place` declare a read-only alias. `mut name = place` declares a writable alias and requires a writable source. Explicit clones and constructed values initialize owned locals. See [Local bindings from a place](explicit_ownership.md#local-bindings-from-a-place).
 - A reassigned local binding is `mut`. A `static` of the module is reassigned without `mut` (see [Static storage](static_storage.md)).
 - In `a, b = value` and `a = b = value`, each name target follows `name = value`: an existing binding is reassigned, and any other name is declared.
-- An assignment to an existing writable local alias declared with `BorrowedMut[T]` writes to its borrowed place. The same place is used for plain assignment, compound assignment, chained assignment, and tuple unpacking.
+- An assignment to an existing writable local alias writes to its borrowed place. The same place is used for plain assignment, compound assignment, chained assignment, and tuple unpacking.
 - In `a, b = value`, when the first target is a name, every target is a name.
 - The right side of an assignment is evaluated once, before any target is written; a chained assignment of a literal value to targets of different types, below, is the exception.
 - In a chained assignment, each target receives the value in its own type. When the targets have different types, a value built only from literals and empty constructors (`None`, `[]`, `{}`, `list()`, a number) is evaluated once for each target, in that target's type.
 - A field or element write through `self` inside a method, compound forms included, requires a `mut self` receiver (`INCAN-T0102`).
-- A field write, a `list` element or `dict` entry write, and a call of a method that changes its receiver (a method declared `mut self`, or a `list`, `dict` or `set` method that changes the collection), through any other name, compound and tuple forms included, requires that name to be declared `mut`: a binding declared with `mut`, or a parameter marked `mut`. A local bound directly to a module `static` writes through to the static (see [Static storage](static_storage.md#aliases)).
+- A field write, a `list` element or `dict` entry write, and a call of a method that changes its receiver (a method declared `mut self`, or a `list`, `dict` or `set` method that changes the collection), through a local or parameter, compound and tuple forms included, requires that name to be declared `mut` and allow writable access. Statics have their own rules (see [Static storage](static_storage.md)).
 - A `for` loop, list or dict comprehension or pattern binding changes the item it binds in the place the item belongs to. A `for` loop reads its items in place when its body changes one through its variable and it iterates a place: a binding, a field or element of one, `enumerate` or `zip` over one, or `values()` of a dict. A list or dict comprehension reads its items in place when its element, key, value or filter changes an item a name of its `for` clause binds and it iterates such a place (see [Changes through bound names](match_patterns.md#changes-through-bound-names) for pattern bindings). A comprehension over any other iterable, such as a call's result or a literal, changes items of its own.
 - A generator expression holds copies of the items of a place it iterates.
 - A closure does not change an outer local it reads (see [Closure captures](functions.md#closure-captures)).
@@ -44,6 +45,7 @@ This page specifies binding and assignment statements.
 | Any | The value's type does not fit a target | `INCAN-T0001` |
 | Any | A target is an element of a tuple or a `str` | `INCAN-T0001` |
 | Any | A declared name is `print` or `println` | `INCAN-T0001` |
+| Any | The operation needs permission a source does not grant, or conflicts with a live local borrow | `INCAN-T0126` |
 | `target.field = value` | `target`'s type declares no field `field`, or `target` is a tuple | `INCAN-T0001` |
 | `target = value`, `target.field = value`, `target[index] = value` | Inside a `for` loop that iterates a `list` held at a place, the target is that place or its parent | `INCAN-T0121` |
 | `target.field = value`, `target[index] = value` | The name the write goes through (`p` in `p.x` and in `p.rows[0]`) is a local declared without `mut`, by `let` or a first plain assignment, or a parameter not marked `mut`; an element write only when it writes a `list` element or a `dict` entry | `INCAN-T0001` |
@@ -69,7 +71,7 @@ def examples(items: list[int], maybe: Option[int]) -> int:
     mut b = 1
     a, b = (b, a + b)                  # accepted
     a, b = b, a                        # accepted
-    mut result = items
+    mut result = items.clone()
     result[0], result[1] = (result[1], result[0])   # accepted
     result[0] = 5                      # accepted
     result[1] += 1                     # accepted
@@ -82,7 +84,7 @@ def examples(items: list[int], maybe: Option[int]) -> int:
     rows = [[1]]
     for row in rows:
         row.append(2)                  # refused: rows is not mut
-    mut limit: Option[int] = maybe
+    mut limit: Option[int] = maybe.clone()
     a = limit = 5                      # accepted
     let fixed = 10
     fixed = 11                         # refused: fixed is not mut
