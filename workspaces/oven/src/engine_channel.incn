@@ -74,7 +74,7 @@ pub class Channel:
             if self.session != zero_id() or header.tag != 2 or header.session == zero_id():
                 return Err(Refusal(kind=RefusalKind.Identity, detail="engine session mismatch"))
             self.session = header.session
-        body = self.transport.read_part(header.length, MAX_PAYLOAD).map_err(short_read)?
+        body = self.transport.read_body(header.length, MAX_PAYLOAD).map_err(short_read)?
         message = Message.decode(header.tag, body)?
         mut expected_flags = 0
         if is_control(message):

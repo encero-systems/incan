@@ -46,9 +46,6 @@ from pub::incan_platform.trace import Operation
 from files import parse_json
 from pub::incan_platform.error_text import store_result
 
-# How long a client whose write failed waits for the answer its engine may already have sent.
-const ANSWER_AFTER_WRITE_SECONDS: u64 = 5
-
 # While an overlay request runs, its console is collected here instead of being relayed to the terminal.
 static console_capture: dict[str, str] = {}
 
@@ -144,9 +141,7 @@ pub def engine_channel(store: Path) -> Result[Channel, str]:
     """Connect to the store's records engine, starting it when none runs; a check may outlive any read deadline."""
     store.mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
     identity = identity_for(store, installed_compiler()?)?
-    mut channel = connect(store, identity).map_err(detail)?
-    channel.transport.wait_at_most(0)
-    return Ok(channel)
+    return connect(store, identity).map_err(detail)
 
 
 pub def project_view_name(
@@ -635,15 +630,12 @@ pub class RequestDelivery:
         """Submit the request once through `connected` and await its completion."""
         mut channel = connected.clone()
         request = session_id().map_err(answer)?
-        # A native build may legitimately outlive a fixed read deadline; service ownership still bounds its lifetime.
-        channel.transport.wait_at_most(0)
         match channel.send(request, Message.Submit(submit)):
             Ok(SendOutcome.Sent(_)) => pass
             Ok(SendOutcome.Blocked) => return Err(Lost(detail="engine request blocked without credit"))
             Err(failed) =>
                 # The engine may have answered and closed before the write: a refusal it sent is the answer.
                 # Otherwise the write's own failure says whether the stream ended under the request.
-                channel.transport.wait_at_most(ANSWER_AFTER_WRITE_SECONDS)
                 if let Ok(frame) = channel.receive():
                     match frame.message:
                         Message.Refused(value) => return Err(Lost(detail=value.detail))

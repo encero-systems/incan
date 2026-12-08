@@ -27,7 +27,7 @@ use crate::protocol::{Admission, CompileRequest, MISMATCH, Reply, WorkerCommand,
 use crate::record_protocol::{RecordAdmission, RecordMessage, accept_record_reply, admit_record, record_frame};
 use crate::retention::{Retention, Selection};
 
-/// The seconds a connected caller has to send its request, and to take the reply.
+/// An incoming activation has no authenticated caller lifetime. Bound its request and reply I/O.
 const READ_SECONDS: u64 = 5;
 const WRITE_SECONDS: u64 = 10;
 /// Lower-only bounds for tests and constrained machines, both read once by [`lowered`] when the worker starts: each
@@ -404,7 +404,7 @@ impl WorkerHost {
     fn receive_protected(&mut self, connection: Connection) -> Option<WorkerActivation> {
         let mut caller = connection;
         bound_reads(&mut caller, READ_SECONDS);
-        bound_writes(&caller, WRITE_SECONDS);
+        bound_writes(&mut caller, WRITE_SECONDS);
         if !self.served_peer(&caller) {
             hang_up(&caller);
             return None;
@@ -669,7 +669,10 @@ fn bind_host(settings: &HostSettings, selection: Option<Selection>, footprint: i
             Ok(retention) => host.retention = Some(retention),
             Err(error) => {
                 host.retire(Retirement::Budget);
-                return Err(format!("compiler worker idle memory admission: {error}"));
+                let reason = format!("compiler worker idle memory admission: {error}");
+                // The starter only reads this private readiness receipt after reaping this child.
+                let _ = fs::write(PathBuf::from(&settings.ready).with_extension("failed"), &reason);
+                return Err(reason);
             }
         }
     }
