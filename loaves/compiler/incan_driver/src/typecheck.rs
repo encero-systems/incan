@@ -20,6 +20,7 @@ use incan_frontend::module::{ExportedSymbol, exported_symbols};
 use incan_frontend::parsed_module::ParsedModule;
 use incan_frontend::typechecker::{
     CBindingDescriptor, DependencyInterfacePreparationCache, ModuleDependencyInterface, TypeCheckInfo,
+    VocabularyPackage,
 };
 use incan_frontend::{diagnostics, typechecker};
 use incan_lang::lang::standard_packages::StandardPackageNamespacePolicy;
@@ -102,6 +103,7 @@ pub(crate) fn typecheck_modules(
         unit,
         loaves,
         own_standard_package,
+        vocabulary_package: vocabulary_package(unit, modules, own_standard_package),
         package,
         graph_body_records,
         body_reuse,
@@ -231,6 +233,7 @@ struct CheckContext<'a> {
     unit: &'a UnitDescription,
     loaves: &'a Arc<LoafIndex>,
     own_standard_package: Option<&'static StandardPackageNamespacePolicy>,
+    vocabulary_package: Option<Arc<VocabularyPackage>>,
     package: Option<&'a str>,
     graph_body_records: &'a incan_frontend::checker_records::GraphBodyRecords,
     body_reuse: &'a dyn crate::session::CallableBodySource,
@@ -243,6 +246,37 @@ struct CheckContext<'a> {
     /// dependency closure contribute no lookup table or copied export declaration.
     dependency_exports: Vec<std::cell::OnceCell<Arc<[ExportedSymbol]>>>,
     memory_trace: bool,
+}
+
+/// Select the same source-module domain the vocabulary's library publishes, excluding unrelated adapter scripts.
+fn vocabulary_package(
+    unit: &UnitDescription,
+    modules: &[ParsedModule],
+    standard: Option<&StandardPackageNamespacePolicy>,
+) -> Option<Arc<VocabularyPackage>> {
+    unit.vocab_entry.as_ref()?;
+    let script = unit.source_root.join("main.incn");
+    let library = unit.source_root.join("lib.incn");
+    let modules = modules
+        .iter()
+        .filter(|module| {
+            module.file_path.starts_with(&unit.source_root)
+                && module.file_path != script
+                && !unit.excluded_sources.contains(&module.file_path)
+                && (module.file_path == library
+                    || standard.is_none_or(|policy| {
+                        module
+                            .path_segments
+                            .first()
+                            .is_some_and(|root| policy.namespace_roots.contains(&root.as_str()))
+                    }))
+        })
+        .map(|module| module.path_segments.clone())
+        .collect();
+    Some(Arc::new(VocabularyPackage {
+        name: unit.package.clone(),
+        modules,
+    }))
 }
 
 /// What one typecheck pass produces, module by module.
@@ -287,6 +321,9 @@ impl CheckContext<'_> {
         checker.set_not_prepared_loaves(self.not_prepared.clone());
         if let Some(policy) = self.own_standard_package {
             checker.set_own_standard_package(policy);
+        }
+        if let Some(package) = &self.vocabulary_package {
+            checker.set_vocabulary_package(Arc::clone(package));
         }
         checker.set_graph_body_records(self.graph_body_records.clone());
         checker
