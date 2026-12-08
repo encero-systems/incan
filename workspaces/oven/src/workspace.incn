@@ -539,7 +539,7 @@ def member_operand(command: str, member: Member) -> Result[str, str]:
     if command not in ["run", "check"]:
         return Ok(member.root.0)
     project = intake_result(read_project(member.root))?
-    source_root = Path(source_root_of(project))
+    source_root = Path(source_root_of(project)?)
     program = source_root.joinpath("main.incn")
     if program.is_file():
         return Ok(program.0)

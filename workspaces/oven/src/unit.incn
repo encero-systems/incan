@@ -396,9 +396,12 @@ def described(
     purpose: ActivationPurpose,
 ) -> Result[UnitDescription, str]:
     """Resolve the source's canonical project unless an explicit direct invocation requires a standalone unit."""
-    entry = source.absolute().map_err((error) => f"{source.0}: {error.message()}")?
-    if not entry.is_file():
-        return Err(f"{entry.0}: no such source file")
+    named = source.absolute().map_err((error) => f"{source.0}: {error.message()}")?
+    if not named.is_file():
+        return Err(f"{named.0}: no such source file")
+    # Resolve the directories that select the Loaf while retaining the caller's entry filename.
+    directory = named.parent().resolve().map_err((error) => f"{named.0}: {error.message()}")?
+    entry = directory.joinpath(named.name())
     if direct:
         return Ok(single_file_unit(entry, profile, standard_loaves("", profile, reader, selected_standard)?))
     match discovered_project(entry)?:
@@ -408,12 +411,7 @@ def described(
             root = found.resolve().map_err((error) => f"{found.0}: {error.message()}")?
             active = resolve_features(graph, root.0, request, reader, selected_toolchain, selected_facets, purpose)?
             projects = projects_by_root(graph.projects)
-            # A project's roots are resolved, so its entry is named through its resolved directory too: `oven build .`
-            # spells it `<project>/./src/lib.incn`, and a checkout may be reached through a link. An entry spelled
-            # outside its own source root would have that root's sources listed a second time, under another name.
-            directory = entry.parent().resolve().map_err((error) => f"{entry.0}: {error.message()}")?
-            placed = directory.joinpath(entry.name())
-            return project_unit(placed, projects[root.0], profile, root.0, active, projects, reader, selected_standard)
+            return project_unit(entry, projects[root.0], profile, root.0, active, projects, reader, selected_standard)
 
 
 pub def with_c_abi_target(unit: UnitDescription, triple: str) -> Result[UnitDescription, str]:
@@ -468,7 +466,7 @@ def project_unit(
         UnitDescription(
             source=entry.0,
             project_root=own.root,
-            source_root=source_root_of(own),
+            source_root=source_root_of(own)?,
             package=own.intent.name,
             registry_id=own.intent.registry_id,
             version=own.intent.version,
@@ -543,7 +541,7 @@ def project_loaves(
                 name=dependency.intent.name,
                 dir=directory.0,
                 standard=false,
-                source_root=Some(source_root_of(dependency)),
+                source_root=Some(source_root_of(dependency)?),
             ),
         )
         direct.append(edge.dependency_root)
@@ -559,7 +557,7 @@ def project_loaves(
                 name=name,
                 dir=directory.0,
                 standard=false,
-                source_root=Some(source_root_of(projects[root])),
+                source_root=Some(source_root_of(projects[root])?),
             ),
         )
     # 4. Every standard package is available, except the one the unit is.

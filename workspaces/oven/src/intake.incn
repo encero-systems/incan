@@ -429,15 +429,21 @@ pub def read_project(root: Path, reader: ManifestReader = ManifestReader()) -> R
     return held.deref_mut().project(root, snapshot, issued)
 
 
-pub def source_root_of(project: LocalProject) -> str:
-    """The declared source root, otherwise `src` when present, otherwise the project root."""
-    return source_root_for(Path(project.root), project.intent)
+pub def source_root_of(project: LocalProject) -> Result[str, str]:
+    """Resolve the selected source directory before discovery, preserving the name of an absent optional source tree."""
+    root = Path(source_root_for(Path(project.root), project.intent))
+    match root.resolve():
+        Ok(canonical) => return Ok(canonical.0)
+        Err(error) =>
+            if error.kind == "not_found":
+                return Ok(root.0)
+            return Err(f"cannot {error.message()}")
 
 
 pub def library_source(root: Path, reader: ManifestReader = ManifestReader()) -> Result[Path, str]:
     """Locate an Incan library through the same source-root policy as its compiler unit."""
     project = intake_result(read_project(root, reader))?
-    return Ok(Path(source_root_of(project)).joinpath("lib.incn"))
+    return Ok(Path(source_root_of(project)?).joinpath("lib.incn"))
 
 
 pub def entry_source(path: Path, reader: ManifestReader) -> Result[Option[Path], str]:
@@ -452,7 +458,7 @@ pub def entry_source(path: Path, reader: ManifestReader) -> Result[Option[Path],
     if not path.joinpath("loaf.toml").is_file():
         return Ok(None)
     project = intake_result(read_project(path, reader))?
-    root = Path(source_root_of(project))
+    root = Path(source_root_of(project)?)
     for name in ["lib.incn", "main.incn"]:
         source = root.joinpath(name)
         if source.is_file():
