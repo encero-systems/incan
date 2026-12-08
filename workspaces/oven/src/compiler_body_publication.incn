@@ -15,9 +15,10 @@ from pub::internal_models import (
     checking_basis_key,
     GraphNamespaceValue,
     encode_graph_namespace_value,
-    namespace_header_of,
+    namespace_admission_records,
 )
 from pub::internal_models.checker_records import CHECKER_PROFILE
+from pub::internal_models.namespace_references import namespace_interface_key
 from pub::internal_models.records import (
     ReadScope,
     RecordKey,
@@ -569,12 +570,16 @@ def stage_compiled_namespaces(
             value,
             receipt,
         )?
-        # The header beside the frame carries the namespace's admission facts, read under the same witnesses, so an
-        # unchanged namespace is admitted without opening its interface or Body IR.
-        if let Some(header) = namespace_header_of(value)?:
+        # A checker can select the header and open the positioned interface under the same snapshot.
+        if let Some((header, interface)) = namespace_admission_records(value)?:
             header_key = namespace_header_key(origin, namespace.module)
             header_receipt = source.receipt(scope, header_key, reads, position.evidence)?
             _ = prepare_evaluation(prepared, "compiled-namespace-header-" + namespace.module, rank, header, header_receipt)?
+            interface_key = namespace_interface_key(origin, namespace.module)
+            interface_receipt = source.receipt(scope, interface_key, reads, position.evidence)?
+            _ = prepare_evaluation(
+                prepared, "compiled-namespace-interface-" + namespace.module, rank, interface, interface_receipt,
+            )?
         stage_namespace_layout(prepared, source, scope, layouts, origin, namespace.module, reads, rank, position.evidence)?
         # A member body's plan reads this row: it carries the member's Body IR, which has no owner record of its own.
         source.add(encode_record_key(key)?, value)

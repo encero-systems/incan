@@ -176,6 +176,7 @@ pub from rust::internal_models_native import (
     NamespaceHeaderValue,
     encode_namespace_header,
     decode_namespace_header,
+    namespace_admission_records,
     namespace_header_of,
     namespace_reference_filename,
     encode_namespace_proof,
