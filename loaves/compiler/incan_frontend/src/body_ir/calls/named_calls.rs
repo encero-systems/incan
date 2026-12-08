@@ -441,9 +441,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         };
         let slots: Vec<DeclaredSlot> = params.iter().map(DeclaredSlot::from_semantic_param).collect();
 
-        // Source evaluation observes the callable value before its arguments. The target read also performs the
-        // one ownership/last-use decision for that lexical environment, which `CallableTarget::Local` preserves
-        // for a later executor instead of re-deriving it from the local's source spelling.
+        // Source evaluation observes the callable before its arguments. Preserve the checked target place and its
+        // read candidate so liveness can settle its ownership together with the argument reads.
         let mut place = bir::Place::from_local(local);
         super::carrier_projection::retain_checked_narrowing(&mut place, &self.locals[local.index()].ty, &checked);
         let (fact, last_use) = self.ownership_fact_for_place(&place, &self.locals[local.index()].ty.clone());
