@@ -44,6 +44,7 @@ use crate::sequence_builtins::argument_type;
 use crate::slice_inputs::{
     lower_slice_method, slice_argument, slice_length, slice_view, snapshot_slice_place, viewed_list_shape,
 };
+use crate::static_projections;
 use crate::static_storage::{persist_static_value, read_static};
 
 /// A static receiver's identity and the snapshot a method reads or changes before it is committed.
@@ -376,7 +377,6 @@ pub fn lower_list_method(
             }
         }
     }
-    let (reference, cell) = list_method_receiver(builder, arguments, mutable, span)?;
     let receiver_type = if mutable {
         PlanType::ListMutRef(leaf, depth)
     } else {
@@ -385,6 +385,22 @@ pub fn lower_list_method(
     let output = call_destination(builder, destination, result.clone(), span)?;
     let mut all_parameters = vec![receiver_type];
     all_parameters.extend(parameters);
+    if mutable && let Some(source) = static_projections::mutable_receiver(arguments)? {
+        return static_projections::mutate_collection(
+            builder,
+            source,
+            operands,
+            output,
+            span,
+            |frame, receiver, mut operands, output| {
+                let reference = list_borrow(frame, receiver, true, span)?;
+                operands.insert(0, reference);
+                list_call(frame, name, element, all_parameters, result, operands, output, span);
+                Ok(())
+            },
+        );
+    }
+    let (reference, cell) = list_method_receiver(builder, arguments, mutable, span)?;
     let mut all_operands = vec![reference];
     all_operands.extend(operands);
     list_call(
@@ -426,9 +442,33 @@ fn lower_list_reservation(
         RvalueKind::NumericCast(count, PlanType::Int, PlanType::USize),
         span,
     ));
-    let (reference, cell) = list_method_receiver(builder, arguments, true, span)?;
     let output = call_destination(builder, destination, PlanType::Unit, span)?;
     let method = if exact { "reserve_exact" } else { "reserve" };
+    if let Some(source) = static_projections::mutable_receiver(arguments)? {
+        let operands = vec![read_place(additional, false, span)];
+        return static_projections::mutate_collection(
+            builder,
+            source,
+            operands,
+            output,
+            span,
+            |frame, receiver, mut operands, output| {
+                let reference = list_borrow(frame, receiver, true, span)?;
+                operands.insert(0, reference);
+                instantiated_external_call(
+                    frame,
+                    &format!("alloc::vec::Vec::{method}"),
+                    vec![list_element(&leaf, depth)],
+                    vec![PlanType::ListMutRef(leaf, depth), PlanType::USize],
+                    PlanType::Unit,
+                    operands,
+                    output,
+                    span,
+                )
+            },
+        );
+    }
+    let (reference, cell) = list_method_receiver(builder, arguments, true, span)?;
     instantiated_external_call(
         builder,
         &format!("alloc::vec::Vec::{method}"),
@@ -485,9 +525,6 @@ fn static_place_receiver(
 ) -> Result<StaticReceiver, String> {
     if read.place.global().is_none() {
         return Ok(None);
-    }
-    if !read.place.projection.is_empty() {
-        return Err("unsupported Body IR projected static collection method".into());
     }
     if mutable && read.fact != OwnershipFact::MutBorrow {
         return Err("unsupported Body IR static collection method without mutable borrow fact".into());
