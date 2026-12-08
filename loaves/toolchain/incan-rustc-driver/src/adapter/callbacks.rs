@@ -246,7 +246,8 @@ impl rustc_driver::Callbacks for Callbacks {
     fn after_expansion(&mut self, _compiler: &interface::Compiler, tcx: TyCtxt<'_>) -> rustc_driver::Compilation {
         self.timing.mark("rustc_expansion");
         crate::native_crates::bind_extern_crates(tcx);
-        if let Err(error) = verify_library_argument_profiles(tcx, &self.plan) {
+        self.external_verification.begin_session();
+        if let Err(error) = verify_library_argument_profiles(tcx, &self.plan, &mut self.external_verification) {
             refuse(tcx, error);
         }
         match instantiate_generic_externals(tcx, &self.plan) {
@@ -254,32 +255,30 @@ impl rustc_driver::Callbacks for Callbacks {
             Ok(None) => {}
             Err(error) => refuse(tcx, error),
         }
-        match verify_library_layouts(tcx, &self.plan) {
+        match verify_library_layouts(tcx, &self.plan, &mut self.external_verification) {
             Ok(Some(plan)) => self.replace_plan(tcx, plan),
             Ok(None) => {}
             Err(error) => refuse(tcx, error),
         }
         for value in self.plan.enums.iter().filter(|value| !value.library_item.is_empty()) {
-            if let Err(error) = verify_library_enum(tcx, value) {
+            if let Err(error) = verify_library_enum(tcx, value, &mut self.external_verification) {
                 refuse(tcx, error);
             }
         }
-        if let Err(error) = crate::cloneable_closures::verify_captures(tcx, &self.plan) {
+        if let Err(error) = crate::cloneable_closures::verify_captures(tcx, &self.plan, &mut self.external_verification)
+        {
             refuse(tcx, error);
         }
         if let Err(error) = crate::statics::verify_method_results(tcx, &self.plan) {
             refuse(tcx, error);
         }
-        if let Err(error) = verify_planned_clone_bounds(tcx, &self.plan) {
+        if let Err(error) = verify_planned_clone_bounds(tcx, &self.plan, &mut self.external_verification) {
             refuse(tcx, error);
         }
         let externals = tracing::trace_span!(
             target: "incan::invocation", "incan_rustc_driver::verify_native_externals",
         )
         .entered();
-        if !self.plan.externals.is_empty() {
-            self.external_verification.select(tcx);
-        }
         let mut reused = 0;
         for external in &self.plan.externals {
             match self.external_verification.verify(tcx, external) {
