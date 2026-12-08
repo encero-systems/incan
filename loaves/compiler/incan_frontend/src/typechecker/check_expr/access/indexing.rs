@@ -146,7 +146,9 @@ impl TypeChecker {
         while let ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) = base_ty {
             base_ty = *inner;
         }
-        base_ty = self.empty_collection_index_receiver(base, base_ty);
+        if let Some(settled) = self.settled_empty_collection_receiver(base) {
+            base_ty = settled;
+        }
         let index_ty = self.check_expr(index);
         if let Some(never) = Self::never_after_operands([&base_ty, &index_ty]) {
             return never;
@@ -347,6 +349,7 @@ impl TypeChecker {
         span: Span,
     ) -> ResolvedType {
         let base_ty = self.check_expr(base);
+        let base_ty = self.settled_empty_collection_receiver(base).unwrap_or(base_ty);
 
         let start_ty = slice.start.as_ref().map(|s| self.check_expr(s));
         let end_ty = slice.end.as_ref().map(|e| self.check_expr(e));

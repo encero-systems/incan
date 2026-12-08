@@ -816,3 +816,4 @@ check/refused/native_dependency_trait_absence
 check/refused/native_sized_alias_obligation
 interop/rust_types/native_trait_predicate_witnesses
 behavior/lowering_expressions/return_only_generic_method_contexts
+behavior/execution_collections/appended_elements_type_empty_list_reads
