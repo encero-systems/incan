@@ -7,8 +7,8 @@ from compiler_product_requests import prepared_product_request
 from graph_read_demands import note_graph_demand, note_graph_witness_demand
 from pub::incan_platform.error_text import store_result
 from pub::incan_platform.store import Lookup, Snapshot, owned, read_frame_cached
-from pub::incan_platform.store.files import index_failure
-from pub::incan_platform.store.index import Location, find, view_digest
+from pub::incan_platform.store.index import Location, view_digest
+from pub::incan_platform.store.view_layers import visible_location
 from pub::incan_mir_plan import PLAN_MODULE_FAMILY
 from pub::internal_models.records import RecordKey, RecordRequest
 from std.encoding.hex import hexlify
@@ -140,7 +140,7 @@ class PlanReadState:
         """Open the frame through the store's exact-key and integrity checks."""
         indexed = match location:
             Some(found) => Some(found)
-            None => find(selected.root, selected.index, key).map_err((error) => index_failure(error).message())?
+            None => store_result(visible_location(selected, key))?
         selected_location = match indexed:
             Some(found) => found
             None =>

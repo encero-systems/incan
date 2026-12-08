@@ -31,8 +31,8 @@ from pub::incan_platform.store import (
     stage_put,
 )
 from pub::incan_platform.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, matches_value_frame
-from pub::incan_platform.store.files import index_failure
-from pub::incan_platform.store.index import Location, entries_with_prefix
+from pub::incan_platform.store.index import Location
+from pub::incan_platform.store.view_layers import visible_prefix_entries
 from pub::internal_models import (
     ProducerRank,
     ProducerStage,
@@ -708,7 +708,7 @@ pub def family_outputs(
                 carried[indexed].append(output)
     mut listed: list[str] = []
     for prefix in ranges:
-        entries = entries_with_prefix(selected.root, selected.index, prefix).map_err((error) => index_failure(error).message())?
+        entries = store_result(visible_prefix_entries(selected, prefix))?
         for entry in entries:
             indexed = entry.key
             fields = indexed.split("\t")
@@ -773,7 +773,7 @@ pub def family_slots(selected: Snapshot, family: str, profile: str, slots: Outpu
     prefix = family_range(family, profile)? + slots.identity_profile + "\t" + slots.origin + "\t"
     excluded = set(slots.excluded)
     mut listed: list[OutputSlot] = []
-    for entry in entries_with_prefix(selected.root, selected.index, prefix).map_err((error) => f"{error.object}: {error.detail}")?:
+    for entry in store_result(visible_prefix_entries(selected, prefix))?:
         if let Some(location) = entry.location:
             if location.tombstone:
                 continue
@@ -1058,7 +1058,7 @@ def retire_edges(
     profile = fields[1]
     outgoing = outgoing_prefix(profile, "\t".join(fields[2:7]))
     mut earlier: list[OutgoingEdge] = []
-    for entry in entries_with_prefix(selected.root, selected.index, outgoing).map_err((error) => f"{error.object}: {error.detail}")?:
+    for entry in store_result(visible_prefix_entries(selected, outgoing))?:
         if let Some(location) = entry.location:
             if location.tombstone:
                 continue

@@ -1,0 +1,80 @@
+"""Editor views inherit current native units and retain only their own writes."""
+
+from rust::std::mem import drop
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from pub::incan_platform.error_text import io_result, store_result
+from pub::incan_platform.store import HOME_VIEW, begin_compared, commit, get, put
+from bakery import prepare_seal, staging
+from bakery_records import record_key
+from bakery_roots import collect, register_root
+from editor_view_owners import EditorViewOwners
+from engine_overlay import editor_view_name
+from store_path_conversion import payload_path, snapshot
+from unit_freshness import fingerprint
+
+
+pub def test_editors_inherit_current_units_and_retire_their_own_records() -> Result[None, str]:
+    """
+    1. Open a live editor while the parent holds the pre-relink unit.
+    2. Relink and collect, then read the current unit through the same editor.
+    3. Close the editor and collect its own unit while the parent keeps the relinked one.
+    """
+    scratch = io_result(TemporaryDirectory.try_new())?
+    project = scratch.path()
+    store = project.joinpath("bakery")
+    editor = editor_view_name("retention")?
+    stale = fingerprint(["pre-relink"])?
+    current = fingerprint(["relinked"])?
+    authored = fingerprint(["editor-authored"])?
+
+    # 1. The first generation of the editor can see the parent's old unit.
+    old_payload = bake_unit(store, HOME_VIEW, stale, "old native unit")?
+    register_root(store, project.0, "relink", [stale])?
+    mut owner = EditorViewOwners()
+    owner.include(store, editor)?
+    assert has_unit(store, editor, stale)?
+    authored_payload = bake_unit(store, editor, authored, "editor native unit")?
+    before_relink = store_result(snapshot(store, editor))?
+    editor_capture = put(begin_compared(before_relink), "editor capture", b"captured program")
+    drop(before_relink)
+
+    # 2. A later selection inherits the relinked unit, while retaining the editor's own native unit.
+    current_payload = bake_unit(store, HOME_VIEW, current, "current native unit")?
+    register_root(store, project.0, "relink", [current])?
+    _ = collect(store, 0)?
+    assert not old_payload.is_file()
+    assert not has_unit(store, editor, stale)?
+    assert has_unit(store, editor, current)?
+    assert has_unit(store, editor, authored)?
+    assert not has_unit(store, HOME_VIEW, authored)?
+    assert current_payload.is_file() and authored_payload.is_file()
+    captured = store_result(commit(editor_capture))?
+    assert store_result(get(captured, "editor capture"))? is not None
+    assert store_result(get(store_result(snapshot(store, HOME_VIEW))?, "editor capture"))? is None
+
+    # 3. The next collection records retirement and releases the editor's only payload.
+    drop(owner)
+    _ = collect(store, 0)?
+    assert not has_unit(store, editor, authored)?
+    assert not authored_payload.is_file()
+    assert has_unit(store, HOME_VIEW, current)?
+    assert current_payload.is_file()
+    return Ok(None)
+
+
+def has_unit(store: Path, view: str, identity: str) -> Result[bool, str]:
+    """Resolve the unit record through a short-lived selection of the named view."""
+    selected = store_result(snapshot(store, view))?
+    return Ok(store_result(get(selected, record_key(identity)))? is not None)
+
+
+def bake_unit(store: Path, view: str, identity: str, content: str) -> Result[Path, str]:
+    """Prepare a real Bakery unit and publish its record in the selected author's view."""
+    staged = staging(store, identity)?
+    io_result(staged.joinpath("native").write_bytes(content.encode("utf-8")))?
+    mut prepared = prepare_seal(store, identity, staged, "library", "retention", [], "test")?
+    prepared.transaction.view = view
+    physical = payload_path(store, prepared.fact.files[0].digest)
+    _ = store_result(commit(prepared.transaction))?
+    return Ok(physical)

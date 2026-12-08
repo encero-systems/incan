@@ -1,7 +1,7 @@
 """
 Overlay requests (14.1): an editor's unsaved buffer reaches the records engine through an editor view.
 
-Each project view has one editor view, forked on the first overlay request and never merged back. The editor's buffer
+Each project view has one editor view, layered on the shared home records and never merged back. The editor's buffer
 and the program's other editable files are mirrored into an overlay root beside the store, outside the bakery whose
 files capture never re-reads, so the engine captures the overlay exactly as it would a build, with the same logical
 names and therefore the same unit keys. The engine checks the overlay's entry, and the compiler's JSON report answers
@@ -13,6 +13,9 @@ from observation import FileMetadata, ObservationClock, file_metadata, trace
 from publication import publish_binary
 from std.json import JsonValue, parse
 from pub::incan_platform.path_components import names_current_directory
+from pub::incan_platform.error_text import store_result
+from pub::incan_platform.store import HOME_VIEW
+from pub::incan_platform.store.view_layers import layered_view
 from intake import ManifestReader, entry_source
 from unit_freshness import fingerprint
 from error_text import json_result
@@ -42,8 +45,9 @@ pub model OverlayDiagnostic:
 
 
 pub def editor_view_name(project_view: str) -> Result[str, str]:
-    """The one editor view of a project view."""
-    return Ok(EDITOR_VIEW_PREFIX + fingerprint(["incan.editor-view/1", project_view])?)
+    """The one editor view of a project view, reading through the store's shared records."""
+    editor = EDITOR_VIEW_PREFIX + fingerprint(["incan.editor-view/1", project_view])?
+    return store_result(layered_view(editor, HOME_VIEW))
 
 
 pub def is_editor_view(view: str) -> bool:
