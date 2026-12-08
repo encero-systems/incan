@@ -74,7 +74,7 @@ pub def inspect_bindings(options: BindingOptions) -> Result[i32, str]:
     """Print every checked C binding the source or project declares, ordered by file and name."""
     export = graph_response(["codegraph", options.path, "--format", "jsonl"] + options.features)?
     base = Path(options.path).resolve().map_err((error) => f"{options.path}: {error.message()}")?
-    mut root = base.0
+    mut root = base.0.clone()
     if Path(root).is_file():
         root = project_root_of(base).unwrap_or(base.parent()).0
     if options.format == "receipt":

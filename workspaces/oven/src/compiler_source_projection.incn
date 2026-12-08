@@ -311,7 +311,7 @@ class SourceProjector:
                         record = owners[owner_index]
                         marks.add_scope_binding(record.key.facet)
                         relative = record.start - boundary.start
-                        mut offset = byte_start
+                        mut offset = byte_start.clone()
                         if relative != 0:
                             offset += len(text[:relative].encode("utf-8"))
                         # The parser's dedent span reaches the next declaration or EOF, including separating newlines.
@@ -579,7 +579,7 @@ pub def owner_census_key(origin: str, path: str) -> RecordKey:
 
 pub def signature_record(owner: Borrowed[SourceProjectionRecord]) -> SourceProjectionRecord:
     """Project one declaration's header without its implementation, preserving its kind-qualified source owner."""
-    mut key = owner.key
+    mut key = owner.key.clone()
     key.family = SourceFamily.DeclarationSignature.value()
     surface = match key.facet.startswith("class:"):
         true => class_declaration_surface(owner.text)
@@ -681,7 +681,7 @@ def class_declaration_surface(source: str) -> str:
 
 def callable_declaration(line: str) -> bool:
     """Recognize the callable declaration forms whose indented bodies do not contribute to checked signatures."""
-    mut header = line
+    mut header = line.clone()
     for prefix in ["pub ", "async "]:
         if header.startswith(prefix):
             header = header[len(prefix):]

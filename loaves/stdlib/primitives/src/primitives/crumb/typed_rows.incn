@@ -1,5 +1,6 @@
 """Direct RFC 173 row encoding and reconstruction under caller-supplied Crumb descriptions."""
 
+from std.derives.copying import Clone
 from crate.primitives.crumb.budget import Budget
 from crate.primitives.crumb.description_dictionary import Dictionary, admit_dictionary, slot
 from crate.primitives.crumb.description_read import read_dictionary
@@ -68,7 +69,7 @@ pub class TypedRowWriter:
 
     pub def finish(self) -> Result[bytes, CrumbError]:
         """Emit descriptions and completed rows with the Value writer's exact physical framing."""
-        mut budget = self.budget
+        mut budget = self.budget.clone()
         mut body = EncodingBuffer.create()
         body.count(len(self.dictionary.entries), budget)?
         for admitted in self.dictionary.entries:

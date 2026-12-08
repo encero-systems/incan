@@ -318,7 +318,7 @@ def copy_generated(source: Path, destination: Path, prefix: str, mut pins: Dict[
 
 def input_directory(root: Path, parts: list[str]) -> Result[Path, str]:
     """Refuse links at each relative path from the admitted physical root."""
-    mut current = root
+    mut current = root.clone()
     if not current.is_dir() or current.is_symlink():
         return Err(f"{current.0}: expected a physical input directory")
     for part in parts:

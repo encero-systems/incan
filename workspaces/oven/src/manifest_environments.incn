@@ -133,7 +133,7 @@ def local_base(dependencies: list[LocalDependency], alias: str) -> Option[LocalD
 
 def replace_local(dependencies: list[LocalDependency], edge: LocalDependency) -> list[LocalDependency]:
     """Keep an overridden edge in the same position, or append a new environment-only edge."""
-    mut selected = dependencies
+    mut selected = dependencies.clone()
     for index in range(len(selected)):
         if selected[index].alias == edge.alias:
             selected[index] = edge

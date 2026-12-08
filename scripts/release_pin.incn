@@ -68,7 +68,7 @@ pub def pinned_reference(pin: BuildToolchainPin, target: str) -> Result[str, str
 pub def manifest_name(reference: str) -> str:
     """The `repository@digest` form of a pinned `repository:tag@digest`, which fetches the manifest by digest alone."""
     parts = reference.split("@")
-    mut repository = parts[0]
+    mut repository = parts[0].clone()
     segments = repository.split("/")
     tag = segments[len(segments) - 1].split(":")
     if len(tag) == 2:

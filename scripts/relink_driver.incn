@@ -245,7 +245,7 @@ pub def run(relink: Relink) -> Result[DriverBuild, str]:
     mut source: Option[OvenSourceDecision] = None
     builder = relink.compiler_builder()
     context = standard_context(relink.built_by(Path(builder)))?
-    mut tools = context
+    mut tools = context.clone()
     if relink.standard:
         seed = select_seed_source(
             relink.repo, Path(relink.helper_home), relink.seed_source, seed_version, rebuild_native,
@@ -309,7 +309,7 @@ def prepare_relink_build(
         Some(support) =>
             temporary = io_result(TemporaryDirectory.try_new())?
             scratch = io_result(temporary.persist())?
-            mut bootstrap = context
+            mut bootstrap = context.clone()
             bootstrap.home = scratch
             bootstrap.seed_driver_home = relink.toolchain_home.0
             match publish_relink_providers(bootstrap, toolchain, seed_version, support):
@@ -1114,14 +1114,14 @@ def report_relink_timing(trace_directory: str, timings: list[tuple[str, float]])
     release `INCAN_RELINK_TRACE=1` prints them, after one notice naming the replacement. A record that cannot be
     written is dropped.
     """
-    mut directory = trace_directory
+    mut directory = trace_directory.clone()
     if directory == "":
         directory = get_or("INCAN_ENGINE_TRACE", "")
     if directory != "":
         match Path(directory).joinpath(f"engine-relink-{id()}.jsonl").open("a"):
             Err(_) => pass
             Ok(opened) =>
-                mut sink = opened
+                mut sink = opened.clone()
                 for name, seconds in timings:
                     record = JsonValue.object(
                         {"schema": JsonValue.string("incan.engine.trace/1"), "kind": JsonValue.string("line"), "producer": JsonValue.string(

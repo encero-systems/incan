@@ -86,7 +86,7 @@ def source_lock(
 
 pub def selected_features(facet: LocalFacet, target: str) -> LockFeatures:
     """Keep an actually selected default request explicit for future source-only replay."""
-    mut requested = facet.requested
+    mut requested = facet.requested.clone()
     if "default" in facet.features and "default" not in requested:
         requested = sorted(requested + ["default"])
     return LockFeatures(target=target, domain=facet.domain.value(), requested=requested, enabled=facet.features)

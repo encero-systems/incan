@@ -44,7 +44,7 @@ pub def standard_graphs(
     mut origins = read_origins_of(units + published_standard_graphs(available, profile, exclude)?, toolchain)?
     mut graphs: list[GraphUnit] = []
     mut seen = [exclude] + [unit.package for unit in units if unit.package in available]
-    mut queue = units
+    mut queue = units.clone()
     while len(queue) > 0:
         current = queue.pop()
         if current.path.0 not in origins:

@@ -422,7 +422,7 @@ pub def complete_closure(
         mut realized: list[RealizedUnit] = []
         if len(lock.requests) > 0:
             compile = producer.compile
-            mut work = native
+            mut work = native.clone()
             work.work = native.work.joinpath(str(position))
             realized = compile(work, lock.requests)?
         verify_realized_graph(ready, realized)?

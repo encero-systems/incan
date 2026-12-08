@@ -54,7 +54,7 @@ pub def retain_callable_products(unit: UnitDescription, toolchain: Toolchain) ->
         or len(unit.cloves) != 0
     ):
         trace(f"{unit.package}: checked-source reuse refused for executable vocabulary or C headers")
-        mut refused = unit
+        mut refused = unit.clone()
         refused.checked_context = None
         refused.lowering_context = None
         refused.checked_products = None
@@ -90,14 +90,14 @@ pub def retain_callable_products(unit: UnitDescription, toolchain: Toolchain) ->
     trace(f"{unit.package}: checked-source components {" ".join(parts)}")
     ledger.save()?
     # 3. Expanded nodes never enter scalar products; source bytes are checked by the item producer itself.
-    mut selected = unit
+    mut selected = unit.clone()
     producer = fingerprint(parts)?
     selected.rust_facts_context = fingerprint(rust_inputs)?
     if len(imported_abi) > 0:
         selected.rust_fact_imported_abi = fingerprint(imported_abi)?
     selected.rust_fact_facades = facades
     selected.lowering_context = Some(producer)
-    mut context = producer
+    mut context = producer.clone()
     if len(unit.declared_features) > 0 or len(unit.active_features) > 0:
         context = fingerprint(
             [
@@ -288,7 +288,7 @@ pub def select_graph_rust_facts(unit: UnitDescription, graph: Option[SourceGraph
     """
     if len(unit.rust_fact_facades) == 0 and unit.rust_fact_imported_abi == "":
         return Ok(unit)
-    mut selected = unit
+    mut selected = unit.clone()
     mut facades = take(selected.rust_fact_facades)
     mut imported_abi = take(selected.rust_fact_imported_abi)
     if let Some(collected) = graph:

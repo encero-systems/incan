@@ -99,7 +99,7 @@ pub def resolve_link_out(
 def checked_tree(prepared: PreparedOut, source: OutSource, members: list[OutFile]) -> Result[Path, str]:
     """Verify the declared C-read tree and the complete physical inventory of restored fact files."""
     mut prefix = ""
-    mut directory = prepared.root
+    mut directory = prepared.root.clone()
     if source.path != ".":
         safe_relative(source.path)?
         prefix = source.path + "/"

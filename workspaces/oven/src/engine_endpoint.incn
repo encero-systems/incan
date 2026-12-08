@@ -219,7 +219,7 @@ pub def handshake(initial: Channel, identity: Identity, lifetime: str = "") -> R
     while another caller's build runs is greeted when that build ends: it waits for its Welcome as long as the engine
     holds that lock. A peer that holds none, or a caller that names no lock, is refused once the handshake bound passes.
     """
-    mut channel = initial
+    mut channel = initial.clone()
     if channel.transport.peer().map_err(transport)?.uid != identity.uid:
         return Err(Refusal(kind=RefusalKind.Identity, detail="engine service peer user mismatch"))
     channel.transport.wait_at_most(HANDSHAKE_SECONDS)
@@ -365,7 +365,7 @@ def recorded_identity(root: Path, record: Path) -> Result[Identity, Refusal]:
 
 def ask_to_stop(selected: ServiceEndpoint, identity: Identity) -> Result[None, Refusal]:
     """Greet the engine where it listens and ask it to stop; it answers `Stopping` and ends after its current work."""
-    mut socket = selected.socket
+    mut socket = selected.socket.clone()
     if let Some(recorded) = recorded_endpoint(selected.record):
         socket = recorded
     connected = dial(socket).map_err(transport)?

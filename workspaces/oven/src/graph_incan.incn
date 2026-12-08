@@ -122,7 +122,7 @@ pub def inspect_incan_with_unit(
     if source.name() == "lib.incn":
         unit.kind = "library"
     metadata_only = metadata is not None
-    mut checked_loaves = source_loaves
+    mut checked_loaves = source_loaves.clone()
     mut reads_rust_facts = false
     if let Some(inputs) = metadata:
         checked_loaves = [loaf for loaf in unit.loaves if loaf.is_dependency() and loaf.name in interfaces]
@@ -143,7 +143,7 @@ pub def inspect_prepared(
 ) -> Result[Path, str]:
     """Retain one prepared unit's checked graph without selecting dependencies or compiling native code."""
     project = Path(ready.project_root)
-    mut cache_root = project
+    mut cache_root = project.clone()
     if let Some(selected) = owner:
         cache_root = selected
     digest, source_portable = export_digest(ready, project, toolchain, metadata_only)?
@@ -290,7 +290,7 @@ pub def publish_prepared_graph(
     if is_unchecked(cached):
         return Err(f"{ready.package}: cannot publish an unchecked graph")
     key = unit_key(ready, toolchain)?
-    package = ready.package
+    package = ready.package.clone()
     if unit_key(ready, toolchain)?.replayed() != key.replayed():
         return Err(f"{package}: inputs changed while exporting its graph; retry the build")
     drop(ready)
@@ -331,13 +331,13 @@ pub def prepared_unit(
     each built crate replacing the toolchain's of the same name. Its standard Loaves are kept, and every other Loaf it
     reaches is linked to its checked interface.
     """
-    mut selected = unit
+    mut selected = unit.clone()
     selected.loaves = linked_loaves(
         [loaf for loaf in unit.loaves if not loaf.is_dependency()] + source_loaves,
         interfaces,
     )?
     checking = [loaf.name for loaf in source_loaves]
-    mut ready = selected
+    mut ready = selected.clone()
     if metadata_only:
         ready = prepare_linked_inputs(selected, toolchain, checking, registry, metadata_only=true)?
     else:
@@ -351,9 +351,9 @@ pub def prepared_unit(
 
 def linked_loaves(loaves: list[UnitLoaf], interfaces: Dict[str, Path]) -> Result[list[UnitLoaf], str]:
     """The Loaves with each non-standard one pointing at its checked interface; one without an interface is refused."""
-    mut linked = loaves
+    mut linked = loaves.clone()
     for index in range(len(linked)):
-        mut loaf = linked[index]
+        mut loaf = linked[index].clone()
         if loaf.is_dependency():
             if loaf.name not in interfaces:
                 return Err(f"inspection needs the checked interface of {loaf.name}")

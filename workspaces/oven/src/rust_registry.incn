@@ -227,7 +227,7 @@ pub def project_registry(
     if lock.toolchain.version != TOOLCHAIN or lock.toolchain.identity != identity:
         trace(f"lock stale {path.0}: toolchain {lock.toolchain.version} ({lock.toolchain.identity}), not {TOOLCHAIN} ({identity})")
         return Ok(registry)
-    mut selected = registry
+    mut selected = registry.clone()
     selected.recorded_bindings = recorded_bindings(lock, registry.units)?
     selected.installation_bindings = []
     selected.resolution_mode = lock.mode
@@ -369,7 +369,7 @@ pub def selected_source_registry(
     readings: NativeClosureInput,
 ) -> Result[RegistryUnits, str]:
     """Resolve and import source registry inputs after binding the selected standard generation."""
-    mut source_registry = registry
+    mut source_registry = registry.clone()
     bind_installed_standard_registry(source_registry, root, facets, readings)?
     return selected_registry(source_registry, facets, profile)
 

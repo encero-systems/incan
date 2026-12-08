@@ -345,7 +345,7 @@ def _lower_ascii(value: Borrowed[str]) -> str:
     """Lowercase ASCII letters while leaving all other characters unchanged."""
     mut out: list[u8] = []
     for code in _encode_utf8(value):
-        mut lowered = code
+        mut lowered = code.clone()
         if code >= 65 and code <= 90:
             lowered = code + 32
         byte: u8 = lowered.wrapping_resize()
