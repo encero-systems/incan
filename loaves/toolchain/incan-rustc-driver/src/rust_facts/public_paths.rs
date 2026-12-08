@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
-use incan_frontend::rust_abi_cache::{RustPublicRoot, RustTypeIdentity, RustTypeNames};
+use incan_frontend::rust_abi_cache::{RustPublicRoot, RustTypeIdentity, RustTypeNames, select_rust_type};
 use rustc_data_structures::unord::UnordSet;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{CrateNum, DefId, DefPathHash, StableCrateId};
@@ -21,6 +21,8 @@ struct LocalPaths {
     local: HashMap<DefId, String>,
     definitions: BTreeMap<String, RustTypeIdentity>,
     ambiguous: HashSet<String>,
+    duplicate_crate_names: HashSet<u64>,
+    distinct: BTreeMap<RustTypeIdentity, String>,
 }
 
 /// Scope the producer's public re-exports to its extraction. Session-local definition IDs cannot escape this pass.
@@ -41,6 +43,43 @@ impl LocalExportPaths {
             }
         }
         Self(LOCAL_EXPORT_PATHS.with(|current| current.replace(Some(paths))))
+    }
+
+    /// Retain defining spellings. A bounded consumer request also knows when the same crate name identifies
+    /// multiple compiled crates, so an already valid public spelling can keep their metadata distinct.
+    pub(super) fn bounded(consumer: Option<TyCtxt<'_>>) -> Self {
+        let mut paths = LocalPaths::default();
+        if let Some(tcx) = consumer {
+            let mut names = HashMap::new();
+            for &krate in tcx.crates(()) {
+                let id = tcx.stable_crate_id(krate).as_u64();
+                if let Some(other) = names.insert(tcx.crate_name(krate), id) {
+                    paths.duplicate_crate_names.extend([other, id]);
+                }
+            }
+        }
+        Self(LOCAL_EXPORT_PATHS.with(|current| current.replace(Some(paths))))
+    }
+
+    /// Resolve types from coexisting versions against the same witnessed bindings as other consumer projections.
+    /// Keep a distinct spelling in the bounded facts before textual types from the two versions can collide.
+    pub(super) fn distinguish_crate_versions<'a>(&self, roots: impl Iterator<Item = (&'a str, &'a RustPublicRoot)>) {
+        LOCAL_EXPORT_PATHS.with_borrow_mut(|current| {
+            let Some(paths) = current.as_mut().filter(|paths| !paths.duplicate_crate_names.is_empty()) else {
+                return;
+            };
+            let roots = roots.collect::<Vec<_>>();
+            let identities = roots
+                .iter()
+                .flat_map(|(_, root)| root.paths.keys().copied())
+                .filter(|identity| paths.duplicate_crate_names.contains(&identity.crate_id))
+                .collect::<std::collections::BTreeSet<_>>();
+            for identity in identities {
+                if let Some(selected) = select_rust_type("", identity, roots.iter().copied()) {
+                    paths.distinct.insert(identity, selected.into_owned());
+                }
+            }
+        });
     }
 
     /// Keep the recorded definitions independent of the public roots selected by this extraction.
@@ -164,7 +203,19 @@ pub(super) fn public_path(tcx: TyCtxt<'_>, def: DefId) -> Option<String> {
     let (publishing, published) = LOCAL_EXPORT_PATHS.with_borrow(|active| {
         (
             active.is_some(),
-            active.as_ref().and_then(|paths| paths.local.get(&def).cloned()),
+            active.as_ref().and_then(|paths| {
+                paths
+                    .local
+                    .get(&def)
+                    .or_else(|| {
+                        paths
+                            .duplicate_crate_names
+                            .contains(&tcx.stable_crate_id(def.krate).as_u64())
+                            .then(|| type_identity(tcx, def))
+                            .and_then(|identity| paths.distinct.get(&identity))
+                    })
+                    .cloned()
+            }),
         )
     });
     if let Some(path) = published {

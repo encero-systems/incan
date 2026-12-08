@@ -553,6 +553,15 @@ fn collect_nominal_type(
         IncanType::Generic { base, args } => {
             return collect_generic_nominal_type(constructors, module, base, args, instances, ancestors);
         }
+        IncanType::Named(base)
+            if constructors
+                .generic_owners
+                .get(base)
+                .and_then(|index| module.nominal_declarations.get(*index))
+                .is_some_and(opaque_rust_template) =>
+        {
+            return collect_generic_nominal_type(constructors, module, base, &[], instances, ancestors);
+        }
         IncanType::Tuple(elements) => {
             for element in elements {
                 collect_nominal_type(constructors, module, element, instances, ancestors)?;
@@ -609,7 +618,7 @@ fn retained_type(
                 if !admitted_owner(declaration) {
                     continue;
                 }
-                if declaration.type_parameters.len() != args.len() {
+                if !nominal_instance_arity_admits(declaration, args.len()) {
                     return Err(format!("unsupported Body IR nominal type argument arity on {base}"));
                 }
                 let mut retained_arguments = args.clone();
@@ -664,7 +673,7 @@ fn collect_generic_nominal_type(
         if !admitted_owner(declaration) {
             continue;
         }
-        if declaration.type_parameters.len() != arguments.len() {
+        if !nominal_instance_arity_admits(declaration, arguments.len()) {
             return Err(format!("unsupported Body IR nominal type argument arity on {base}"));
         }
         return retain_nominal_instance(
@@ -677,6 +686,17 @@ fn collect_generic_nominal_type(
         );
     }
     Ok(())
+}
+
+/// Opaque Rust storage has no source fields to substitute. The native driver verifies omitted rustc defaults.
+pub(crate) fn opaque_rust_template(declaration: &NominalDeclaration) -> bool {
+    native_owner(declaration) && declaration.fields.is_empty() && declaration.derives.is_empty()
+}
+
+/// Keep authored layouts exact, while an opaque Rust application's written arguments may omit trailing defaults.
+fn nominal_instance_arity_admits(declaration: &NominalDeclaration, supplied: usize) -> bool {
+    let template = declaration.type_parameters.len();
+    template == supplied || (supplied < template && opaque_rust_template(declaration))
 }
 
 /// Reuse exact source or physical native instances before rejecting a recursive field expansion of their owner.
@@ -736,7 +756,12 @@ pub fn close_layout(instance: &NominalInstance) -> Result<NominalDeclaration, St
             identities.entry(key.clone()).or_insert_with(|| identity.clone());
         }
     }
-    result.name = nominal_symbol(&template.name, &instance.arguments);
+    if instance.arguments.is_empty() && !template.type_parameters.is_empty() && opaque_rust_template(template) {
+        result.type_parameters.clear();
+        result.type_parameter_count = 0;
+    } else {
+        result.name = nominal_symbol(&template.name, &instance.arguments);
+    }
     result.field_types.clear();
     for ty in &template.field_types {
         result.field_types.push(substitute(ty, names, &instance.arguments)?);

@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use incan_mir_plan_native::{Carrier, EnumDeclaration, ListLeaf, PlanType};
 use incan_semantics_core::body_ir::{
-    BodyIrModule, NewtypeDeserialize, NewtypeStringConversion, NominalDeclaration, native_enum_declaration,
-    native_opaque_nominal, nominal_carrier_key, rust_item_identity,
+    BodyIrModule, NewtypeDeserialize, NewtypeStringConversion, NominalDeclaration, held_rust_items,
+    native_enum_declaration, native_opaque_nominal, nominal_carrier_key, rust_item_identity,
 };
 use incan_semantics_core::{
     CanonicalSymbolId, CompilerNodeId, HirSourceSpan, IncanType, SemanticSourceTargetKind, SymbolNamespace,
@@ -16,11 +16,13 @@ use incan_semantics_core::{
 
 use incan_semantics_core::semantic_digest::{enum_layout_witness, model_layout_witness};
 
+use crate::library_model_arguments::library_model_arguments;
 use crate::models::model_type;
 use crate::native_type_identity::{argument_identities, constructor_index};
-use crate::nominal_instances::{NominalInstance, close_layout};
+use crate::nominal_instances::{NominalInstance, close_layout, specialize_nominals_with_instances};
 use crate::nominal_records::{RecordedLayouts, computed_layout_witnesses, unit_product_nominals};
 use crate::options::retain_carrier;
+use crate::plan_indices::table_position;
 use crate::program_context::synthetic_program_context;
 use crate::symbols::model_symbol;
 use crate::tests::test_rows::{SourceMutRow, run_source_mut_rows};
@@ -337,6 +339,50 @@ const IMPORTED_OWNER_CASES: &[SourceMutRow<CanonicalSymbolId, String>] = &[
                 witness(&closed(&header_key)?)?.0 != over_packet.0,
                 "a different argument kept the specialization"
             );
+            Ok(())
+        },
+    },
+    // Opaque layouts share one owner and admit both explicit arguments and a prefix that leaves rustc defaults.
+    SourceMutRow {
+        name: "an_opaque_native_owner_retains_each_checked_default_arity",
+        source: "Packet",
+        check: |_source, packet| {
+            let path = "native::Wrapper";
+            let int = IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Int);
+            let types = [
+                IncanType::Named(path.into()),
+                generic(path.into(), vec![int.clone()]),
+                generic(path.into(), vec![int.clone(), int]),
+            ];
+            let mut module = BodyIrModule::declarations_only("app".into());
+            let mut owner = nominal(packet, "Packet", &[]);
+            owner.field_types = types.to_vec();
+            module.nominal_declarations.push(owner);
+            let held = held_rust_items(std::slice::from_ref(&module));
+            assert_eq!(held.len(), 1);
+            assert_eq!(held[0].type_parameter_count, 2);
+            module.nominal_declarations.extend(held);
+            let templates = constructor_index(&module.nominal_declarations);
+            let retained = specialize_nominals_with_instances(&templates, &mut module, &[], &mut BTreeMap::new())?;
+            assert_eq!(
+                retained
+                    .iter()
+                    .map(|instance| instance.arguments.len())
+                    .collect::<Vec<_>>(),
+                [0, 1, 2]
+            );
+            let constructors = constructor_index(&module.nominal_declarations);
+            for (written, ty) in types.iter().enumerate() {
+                let PlanType::Model(index, _) = model_type(&constructors, &module.nominal_declarations, ty, "")? else {
+                    return Err("opaque native application did not retain a model".into());
+                };
+                let model = module
+                    .nominal_declarations
+                    .get(table_position(index))
+                    .ok_or("missing native model")?;
+                let arguments = library_model_arguments(&constructors, &module, model, &retained, &[], &[])?;
+                assert_eq!(arguments.len(), written);
+            }
             Ok(())
         },
     },
