@@ -1,7 +1,7 @@
 """Settle one captured program request, select its result and protect the caller's execution roots."""
 
 from std.fs import Path
-from std.environ import get_or
+from request_environment import get_or
 from std.primitives.locking import LockGuard
 from rust::std::rc import Rc
 from rust::std::mem import drop, take

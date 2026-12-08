@@ -1,0 +1,38 @@
+"""Environment names read by native compiler and activation boundaries."""
+
+# These names are process reads in pinned rustc 1.98.0. Other compile-time values use the session's logical
+# environment or the request's disposable Rust facet process. The paths below are under `compiler/`.
+pub const RUSTC_INPUTS = [
+    # rustc_codegen_ssa/src/back/{archive,link,linker}.rs finds executables and constructs the linker's search path.
+    "PATH",
+    # rustc_codegen_ssa/src/back/link.rs selects the SDK and launches xcrun when the SDK is absent.
+    "SDKROOT", "DEVELOPER_DIR", "TOOLCHAINS",
+    # rustc_target/src/spec/mod.rs and spec/base/qnx_sdp.rs read additional target specifications.
+    "RUST_TARGET_PATH", "QNX_TARGET",
+    # rustc_interface/src/util.rs and rustc_thread_pool/src/lib.rs select worker stacks and thread-pool settings.
+    "RUST_MIN_STACK", "RAYON_NUM_THREADS", "RAYON_RS_NUM_CPUS",
+    # rustc_span/src/def_id.rs and rustc_incremental/src/persist/file_format.rs select the compiler version hash.
+    "RUSTC_FORCE_RUSTC_VERSION",
+    # rustc_ast/src/attr/version.rs reads the version presented to version cfg predicates.
+    "RUSTC_OVERRIDE_VERSION_STRING",
+    # rustc_session/src/{session,utils}.rs and rustc_interface/src/passes.rs set diagnostics and Cargo context.
+    "RUSTC_LOG", "RUSTC_CTFE_BACKTRACE", "COLORTERM", "TERM", "CARGO_CRATE_NAME", "CARGO_PKG_NAME",
+    # rustc_metadata/src/creader.rs names the crate version in metadata loader diagnostics.
+    "CARGO_PKG_VERSION_MAJOR", "CARGO_PKG_VERSION_MINOR", "CARGO_PKG_VERSION_PATCH",
+    # rustc_codegen_llvm/src/llvm_util.rs restricts its default LLVM threading policy in CI.
+    "CI",
+    # rustc_driver_impl/src/lib.rs configures the panic hook, backtraces and ICE reports.
+    "RUST_BACKTRACE", "RUSTC_ICE", "RUSTC_BREAK_ON_ICE",
+    # rustc_session/src/config.rs, rustc_incremental/src/assert_dep_graph.rs, and rustc_middle/src/dep_graph/graph.rs
+    # select optional compiler debugging outputs and checks.
+    "RUSTC_GRAPHVIZ_FONT", "RUST_DEP_GRAPH", "RUST_DEP_GRAPH_FILTER", "RUST_FORBID_DEP_GRAPH_EDGE",
+    # rustc_data_structures/src/obligation_forest/graphviz.rs enables optional obligation traces.
+    "DUMP_OBLIGATION_FOREST_GRAPHVIZ",
+]
+
+# Native diagnostics and compiler-side request controls, selected only for the activation that asked for them.
+pub const COMPILER_REQUEST_INPUTS = [
+    "INCAN_NATIVE_FINGERPRINT_REPORT", "INCAN_NATIVE_PLAN_REPORT",
+    "INCAN_DIRECT_SEMANTIC_REPORT", "INCAN_DIRECT_REFUSAL_REPORT", "INCAN_DIRECT_VALIDATION_REPORT",
+    "INCAN_DIRECT_CENSUS_BODY", "INCAN_DIRECT_CENSUS_PROGRESS", "INCAN_TEST_PLAN_FAILURE_ONCE",
+]

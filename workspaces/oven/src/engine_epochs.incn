@@ -3,7 +3,6 @@
 from rust::std::str import from_utf8
 from rust::std::rc import Rc
 from rust::std::mem import take
-from std.environ import get_optional
 from std.fs import Path
 from std.encoding.hex import hexlify
 from std.hash import sha256
@@ -30,6 +29,7 @@ from pub::incan_platform.store import (
 from store_path_conversion import snapshot, store_path
 from features import FeatureRequest
 from observation import SourceReading, children, observe, trace
+from request_environment import environment_value
 from rust_freshness import refresh_environment
 from unit import describe, discovered_project
 from unit_freshness import collect_program_reach, fingerprint
@@ -237,7 +237,7 @@ pub def observe_submit(
             Err(reason) => trace(f"source graph unavailable for {source.0}: {reason}")
     request = CaptureRequest(
         roots=[source.0],
-        selection=InputSelection(command="run", profile=submit.input_selection, features=diagnostic_features()),
+        selection=InputSelection(command="run", profile=submit.input_selection, features=diagnostic_features()?),
         whole_unit=true,
         reach=reach,
         project_library=project_library,
@@ -286,11 +286,11 @@ def first_standalone_reach(source: Path, profile: str, selected: Borrowed[Select
     return Ok(collected)
 
 
-def diagnostic_features() -> list[str]:
+def diagnostic_features() -> Result[list[str], str]:
     """Bind an explicitly selected body-refusal diagnosis to the captured unit without changing ordinary requests."""
-    match get_optional("OVEN_BODY_REFUSALS"):
-        Some(mode) => return ["incan.body-refusal-list/1", "body-refusals:" + mode]
-        None => return []
+    match environment_value("OVEN_BODY_REFUSALS")?:
+        Some(mode) => return Ok(["incan.body-refusal-list/1", "body-refusals:" + mode])
+        None => return Ok([])
 
 
 pub def after_projection(captured: CapturedRequest) -> Result[CapturedRequest, str]:
