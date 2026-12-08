@@ -9,7 +9,9 @@ use crate::CodegraphRecord;
 use crumb::{decode_payload_row, encode_payload_row};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Write};
 use std::path::Path;
 use value::GraphValue;
 
@@ -25,6 +27,9 @@ pub enum GraphArtifactError {
     /// The producer or reader could not encode or decode a graph wire value.
     #[error("invalid graph wire value: {0}")]
     Wire(#[from] serde_json::Error),
+    /// The output could not accept an encoded graph section.
+    #[error("cannot write graph artifact: {0}")]
+    Write(#[from] io::Error),
     /// The artifact's header, dictionary, index or payload violates the versioned binary layout.
     #[error("malformed graph artifact: {0}")]
     Malformed(String),
@@ -65,13 +70,38 @@ struct Origins {
 pub fn encode_graph(records: &[CodegraphRecord], root: &Path) -> Result<Vec<u8>, GraphArtifactError> {
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let ids = paths::identities(records, &root)?;
+    let mut output = Vec::new();
+    write_graph_rows(records.iter(), &root, ids, &mut output)?;
+    Ok(output)
+}
+
+/// Encode owned records into one output stream, releasing each typed record as its serialized row is produced.
+/// The byte layout is identical to `encode_graph`; the caller owns the output's publication boundary.
+pub fn write_owned_graph(
+    records: Vec<CodegraphRecord>,
+    root: &Path,
+    output: &mut impl Write,
+) -> Result<(), GraphArtifactError> {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let ids = paths::identities(&records, &root)?;
+    write_graph_rows(records.into_iter(), &root, ids, output)
+}
+
+/// Write the index ahead of its single packed row buffer, using the same codec for borrowed and owned inputs.
+fn write_graph_rows<R: Borrow<CodegraphRecord>>(
+    records: impl ExactSizeIterator<Item = R>,
+    root: &Path,
+    ids: BTreeMap<String, String>,
+    output: &mut impl Write,
+) -> Result<(), GraphArtifactError> {
     let mut fields = BTreeMap::new();
     let mut payload = Vec::new();
     let mut entries = Vec::with_capacity(records.len());
     let mut origins = BTreeSet::new();
     for record in records {
-        let mut wire = serde_json::to_value(record)?;
-        paths::portable(&mut wire, &root, &ids);
+        let mut wire = serde_json::to_value(record.borrow())?;
+        drop(record);
+        paths::portable(&mut wire, root, &ids);
         let kind = wire
             .get("record")
             .and_then(Value::as_str)
@@ -95,6 +125,7 @@ pub fn encode_graph(records: &[CodegraphRecord], root: &Path) -> Result<Vec<u8>,
         });
         payload.extend_from_slice(&bytes);
     }
+    drop(ids);
     let mut names: Vec<_> = fields.into_iter().collect();
     names.sort_by_key(|(_, index)| *index);
     let index = Index {
@@ -105,20 +136,20 @@ pub fn encode_graph(records: &[CodegraphRecord], root: &Path) -> Result<Vec<u8>,
         schema_version: crate::CODEGRAPH_SCHEMA_VERSION,
         origins: origins.into_iter().collect(),
     };
-    let mut bytes = GRAPH_ARTIFACT_VERSION.to_le_bytes().to_vec();
+    output.write_all(&GRAPH_ARTIFACT_VERSION.to_le_bytes())?;
     for section in [
         postcard::to_allocvec(&origins).map_err(|error| GraphArtifactError::Malformed(error.to_string()))?,
         postcard::to_allocvec(&index).map_err(|error| GraphArtifactError::Malformed(error.to_string()))?,
     ] {
-        bytes.extend_from_slice(
+        output.write_all(
             &u64::try_from(section.len())
                 .map_err(|error| GraphArtifactError::Malformed(error.to_string()))?
                 .to_le_bytes(),
-        );
-        bytes.extend_from_slice(&section);
+        )?;
+        output.write_all(&section)?;
     }
-    bytes.extend_from_slice(&payload);
-    Ok(bytes)
+    output.write_all(&payload)?;
+    Ok(())
 }
 
 /// Read a graph file's package origins from the bytes ahead of its record index: the version, then the origins section.
@@ -368,7 +399,7 @@ fn crumb_model(kind: &str) -> Option<(&'static [u8], &'static str)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GraphArtifact, GraphArtifactError, crumb_model, encode_graph};
+    use super::{GraphArtifact, GraphArtifactError, crumb_model, encode_graph, write_owned_graph};
     use crate::{
         CODEGRAPH_SCHEMA_VERSION, CodegraphFileRecord, CodegraphHeaderRecord, CodegraphLanguage, CodegraphMode,
         CodegraphProvenance, CodegraphRecord,
@@ -571,6 +602,18 @@ mod tests {
             }),
         ];
         values.into_iter().map(serde_json::from_value).collect()
+    }
+
+    /// The staged Rust producer and byte-buffer consumers use the same portable row and index layout.
+    #[test]
+    fn owned_graph_writer_preserves_the_wire_bytes() -> Result<(), GraphArtifactError> {
+        let records = origin_records()?;
+        let root = Path::new(".");
+        let expected = encode_graph(&records, root)?;
+        let mut streamed = Vec::new();
+        write_owned_graph(records, root, &mut streamed)?;
+        assert_eq!(streamed, expected);
+        Ok(())
     }
 
     #[test]
