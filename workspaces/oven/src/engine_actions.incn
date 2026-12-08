@@ -369,7 +369,7 @@ def prepare_captured_program(mut pending: BorrowedMut[Pending], console: str) ->
         captured.epoch, pending.view, console, Some(captured.selected), pending.unit_options, pending.origin,
         captured.readings, count_providers=pending.proofs,
     )
-    observations = finish_compiler_observations()
+    mut observations = finish_compiler_observations()
     ready = prepared?
     admit_compiler_inputs(pending.capture, observations)?
     return Ok(Some(ready))
