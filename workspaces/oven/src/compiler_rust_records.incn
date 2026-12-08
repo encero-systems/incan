@@ -228,9 +228,7 @@ pub def stage_selected_rust_records(
     selected: Snapshot, mut prepared: Transaction, origin: str, records: SelectedRustRecords,
 ) -> Result[list[RecordKey], str]:
     """Stage changed declaration and lookup values, retiring slots and definitions the selected set removed."""
-    marker = f"incan.engine.rust-record-selection/2\t{origin}"
-    observed = records.slots.encode("utf-8")
-    if store_result(get(selected, marker))? == Some(observed):
+    if rust_selection_current(selected, origin, records)?:
         return Ok([])
     values = selected_rust_values(origin, records)?
     mut changed: list[RecordKey] = []
@@ -243,8 +241,30 @@ pub def stage_selected_rust_records(
         if store_result(get(selected, encoded))? != Some(values[encoded]):
             stage_put(prepared, encoded, values[encoded])
             changed.append(decode_record_key(encoded)?)
-    stage_put(prepared, marker, observed)
+    stage_put(prepared, rust_selection_key(origin), records.slots.encode("utf-8"))
     return Ok(changed)
+
+
+def rust_selection_key(origin: str) -> str:
+    """Name the transaction's binding between an origin and its sealed extraction."""
+    return f"incan.engine.rust-record-selection/2\t{origin}"
+
+
+pub def rust_selection_current(selected: Snapshot, origin: str, records: SelectedRustRecords) -> Result[bool, str]:
+    """Check that the pinned snapshot already holds the exact Rust extraction this request selected."""
+    marker = store_result(get(selected, rust_selection_key(origin)))?
+    return Ok(marker == Some(records.slots.encode("utf-8")))
+
+
+pub def rust_evidence_key(key: Borrowed[RecordKey], origin: str) -> bool:
+    """Restrict the committed extraction to its own declaration and lookup keys."""
+    return (
+        key.origin == origin and key.context == ""
+        and (
+            (key.family == RUST_SLOT and key.identity_profile == SOURCE_PROFILE and key.facet == "selected")
+            or (key.family == LIBRARY_DECLARATION and key.identity_profile == IDENTITY_PROFILE)
+        )
+    )
 
 
 pub def selected_rust_values(origin: str, records: SelectedRustRecords) -> Result[Dict[str, bytes], str]:

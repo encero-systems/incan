@@ -294,10 +294,16 @@ pub def payload_current(store: Path, file: FactFile) -> bool:
     if not intact or file_metadata(path) != Ok(Some(observed)):
         return false
     if settled:
-        verified[file.digest] = stamp
-        if receipt.parent().mkdir(true, true).is_ok():
-            _ = publish_binary(receipt, stamp.encode("utf-8"))
+        remember_payload(store, file.digest, stamp)
     return true
+
+
+def remember_payload(store: Path, digest: str, stamp: str) -> None:
+    """Keep the exact file generation that the current immutable-payload verification established."""
+    verified[digest] = stamp
+    receipt = verified_receipt(store, digest)
+    if receipt.parent().mkdir(true, true).is_ok():
+        _ = publish_binary(receipt, stamp.encode("utf-8"))
 
 
 def verified_receipt(store: Path, digest: str) -> Path:
@@ -449,7 +455,9 @@ pub def prepare_seal(
     digests = prepare_payloads(store, [staged.joinpath(relative) for relative in relatives]).map_err(store_failure)?
     mut files: list[FactFile] = []
     for index in range(len(relatives)):
-        files.append(stored_file(staged, relatives[index], digests[index].digest)?)
+        file = stored_file(staged, relatives[index], digests[index].digest)?
+        remember_sealed_payload(store, file)
+        files.append(file)
     fact = Fact(identity=identity, kind=kind, name=name, reaches=reaches, files=files)
     current = snapshot(store).map_err(store_failure)?
     mut transaction = begin(current)
@@ -465,6 +473,14 @@ pub def prepare_seal(
     _ = staged.remove_tree()
     release(store, staged.name())
     return Ok(PreparedFact(fact=fact, transaction=transaction))
+
+
+def remember_sealed_payload(store: Path, file: Borrowed[FactFile]) -> None:
+    """Record the readonly generation just admitted by the payload installer while its preparation lease is live."""
+    path = payload_path(store, file.digest)
+    if let Ok(Some(observed)) = file_metadata(path):
+        if observed.is_file() and observed.size == file.size and observed.advances() and observed.settled_for_capture(0):
+            remember_payload(store, file.digest, observed.stamp())
 
 
 def sealed_unit_rows(current: Snapshot, fact: Fact, provenance: str, repairing: bool) -> Result[bytes, str]:
