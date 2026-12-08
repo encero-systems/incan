@@ -608,8 +608,10 @@ pub def prepare_program(
         false => None
     preparation_console = f"{console}.preparation"
     toolchain.console = preparation_console
+    preparing_dependencies = begin_work()
     prepared = prepare_program_unit(view, planned, toolchain, work)
     diagnostics = relay_preparation_console(preparation_console, console)?
+    record_work(Operation.EngineGraphStaging, "program-native-dependencies", preparing_dependencies)
     toolchain.console = console
     mut ready = prepared?
     provider_bodies = match work:
@@ -623,11 +625,13 @@ pub def prepare_program(
     mut key: Option[Key] = None
     mut reach: Option[SourceGraph] = None
     if whole == "":
+        selecting_rust = begin_work()
         keyed, graph = unit_key_and_reach(ready, toolchain)?
         ready = select_graph_rust_facts(ready, graph)?
         ready = bind_program_rust_records(selected_bakery()?, ready, toolchain, graph)?
         key = Some(keyed)
         reach = graph
+        record_work(Operation.EngineGraphStaging, "program-rust-reach", selecting_rust)
     record_work(Operation.EnginePrepare, epoch.roots[0], preparing)
     return Ok(PreparedProgram(
         unit=ready, toolchain=toolchain, sources=sources, whole=whole, key=key, reach=reach,
