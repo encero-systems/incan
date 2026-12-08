@@ -256,7 +256,7 @@ pub fn admit_graph_row(
 }
 
 /// Authenticate the written envelope and its sole schema, reusing existing backing when available.
-fn admit_graph_input(
+pub(crate) fn admit_graph_input(
     input: GraphRowInput<'_>,
     description: &Description,
     budget: &mut Budget,

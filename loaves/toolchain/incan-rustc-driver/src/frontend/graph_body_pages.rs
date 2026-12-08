@@ -67,7 +67,7 @@ impl GraphBodyRecordPages {
             frame.body.named_type_identities = self
                 .namespaces
                 .scope_access
-                .resolve(&frame.source, &digest)
+                .resolve(&frame.source, &digest, "reused checked owner")
                 .map_err(RecordAdapterFault::InvalidField)?;
         }
         Ok(record)
@@ -241,7 +241,7 @@ impl incan_frontend::checker_records::GraphBodyRecordSource for GraphBodyRecordP
         value: String,
         body_ir: Vec<u8>,
         executable_scopes: Vec<incan_frontend::checker_records::ExecutableScopeWitness>,
-        preparation: Option<internal_models_native::namespace_layout_records::NamespacePreparationRecord>,
+        preparation: Option<internal_models_native::namespace_layout_records::NamespacePlanningProjection>,
     ) {
         self.namespaces
             .publish(header, value, body_ir, executable_scopes, preparation);
