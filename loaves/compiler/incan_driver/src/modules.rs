@@ -177,7 +177,7 @@ pub fn collect_library_modules_detailed_with_session(
 
 /// Collect the library through the same source graph, including a selected vocabulary registration if supplied.
 ///
-/// The caller provides the validated canonical source it will use for checked registration capture.
+/// Source inspection can include the declared vocabulary entry in its API report.
 pub fn collect_library_modules_detailed_with_vocabulary_source(
     path: PathBuf,
     session: &CompilationSession,

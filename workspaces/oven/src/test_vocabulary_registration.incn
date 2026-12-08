@@ -1,43 +1,33 @@
-"""
-Checked vocabulary metadata registers what native publication registers, and refuses what it refuses.
-
-A provider's grammar reaches its documentation and its cold dependents without native work. Both routes admit the
-checked registration through the driver step publication uses, so the manifest rules native publication applies
-refuse the same registrations with the same diagnostic. A registration built from the standard descriptors compares
-equal to the native one, field by field, once its provenance is set aside.
-"""
+"""Publication, checking and documentation use the provider's recorded registration."""
 
 from rust::std::process import Command
 from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
+from api_markdown import api_markdown
 from files import json_text, make_directory, read, read_json, write
 from json_fields import required_items
 from lowering_record_fixtures import stop_example_engine
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from std.testing import fixture as test_fixture
 from pub::incan_platform.error_text import io_result
-from error_text import json_result
 
 
-pub def test_checked_metadata_registers_what_native_publication_registers() -> Result[None, str]:
-    """For each standard-descriptor fixture, the registration a cold dependent is checked against is the native one."""
+pub def test_vocabulary_registration_is_shared_and_reused() -> Result[None, str]:
+    """The provider, dependent and Markdown readers select the same unchanged producer result."""
     scratch = scratch_directory()?
     mut failures: list[str] = []
     for variant in ["source-expression", "string-expression"]:
-        if let Err(error) = verify_registration_parity(scratch.path().joinpath(variant), variant):
+        if let Err(error) = verify_registration_readers(scratch.path().joinpath(variant), variant):
             failures.append(f"{variant}: {error}")
     if len(failures) > 0:
         return Err("\n".join(failures))
     return Ok(None)
 
 
-pub def test_checked_metadata_refuses_what_native_publication_refuses() -> Result[None, str]:
-    """
-    A registration native publication refuses is refused by the provider's checked documentation and by a cold
-    dependent's check, each naming the same manifest rule. The two cases break two different rules of that validator.
-    """
+pub def test_vocabulary_readers_refuse_invalid_registration() -> Result[None, str]:
+    """A retained registration that violates a descriptor rule is refused by all readers."""
     scratch = scratch_directory()?
     accepted = read(fixture().joinpath("string-expression.incn"))?
     mut failures: list[str] = []
@@ -70,62 +60,59 @@ def refusal_cases() -> list[tuple[str, str, str, str]]:
     ]
 
 
-def verify_registration_parity(sandbox: Path, variant: str) -> Result[None, str]:
-    """Publish the provider natively, check it cold for a dependent, and compare the two manifests' registrations."""
+def verify_registration_readers(sandbox: Path, variant: str) -> Result[None, str]:
+    """Reuse the original registration for a provider check, Markdown, and a relocated dependent's source interface."""
     registration = read(fixture().joinpath(variant + ".incn"))?
     project = provider(sandbox.joinpath("native"), variant, registration)?
-    built = native_build(project, sandbox.joinpath("native-bakery"))?
-    if not built.succeeded:
-        return Err(f"native publication refused the fixture: {built.errors}")
+    store = sandbox.joinpath("bakery")
+    built = native_build(project, store)?
+    assert built.succeeded, built.errors
     native = vocabulary_of(project.joinpath("target/incan/loaves/queries/debug/queries.incnlib"))?
+    assert native.get("unit_identity") is not None, "published vocabulary omitted its native registration identity"
+    assert len(required_items(native, "dsl_surfaces")?) > 0, "published vocabulary omitted its surfaces"
+
+    recorded = project.joinpath("target/incan/vocabulary/registration.json")
+    before = read(recorded)?
+    executable = recorded.parent().joinpath("register")
+    io_result(executable.rename(sandbox.joinpath("first-registration")))?
+    checked = provider_check(project, store)?
+    assert checked.succeeded, checked.errors
+    assert not executable.is_file(), "the unchanged check rebuilt the registration program"
+    assert read(recorded)? == before, "the unchanged check changed the registration record"
+
+    docs = metadata(project, store)?
+    assert docs.succeeded, docs.errors
+    empty_api: Dict[str, JsonValue] = {}
+    expected = api_markdown(JsonValue.object(empty_api), Some(native))?.split("## Vocabulary")[1]
+    assert docs.output.endswith("## Vocabulary" + expected), "Markdown differs from the published grammar"
+
     consumer = consumer_of(sandbox.joinpath("checked"), variant, registration)?
-    store = sandbox.joinpath("checked-bakery")
-    checked_run = metadata(consumer, store)?
-    if not checked_run.succeeded:
-        return Err(f"the dependent's checked metadata refused: {checked_run.errors}")
-    checked = vocabulary_of(exported_interface(store, "queries.incnlib")?)?
-    assert native.get("unit_identity") is not None, "the native registration lost its unit identity"
-    assert checked.get("checked_source") is not None, "the checked registration lost its export claim"
-    assert len(required_items(native, "dsl_surfaces")?) > 0, "the native registration has no surfaces to compare"
-    for field in compared_fields():
-        native_field = json_text(json_result(native.require(field))?)?
-        checked_field = json_text(json_result(checked.require(field))?)?
-        if native_field != checked_field:
-            return Err(f"`{field}` differs\nnative:  {native_field}\nchecked: {checked_field}")
+    dependent = metadata(consumer, store)?
+    assert dependent.succeeded, dependent.errors
+    checked_manifest = vocabulary_of(exported_interface(store, "queries.incnlib")?)?
+    assert json_text(native)? == json_text(checked_manifest)?, "source metadata changed the published registration"
+    assert not executable.is_file(), "a metadata reader rebuilt the registration program"
+    relocated = consumer.joinpath("deps/queries/target/incan/vocabulary/register")
+    assert not relocated.is_file(), "the dependent built its own registration program"
     return Ok(None)
 
 
 def verify_refusal_parity(sandbox: Path, registration: str, diagnostic: str) -> Result[None, str]:
-    """Require native publication, the provider's checked documentation and a dependent's check to refuse alike."""
-    published = provider(sandbox.joinpath("native"), "string-expression", registration)?
-    refused(native_build(published, sandbox.joinpath("native-bakery"))?, "native publication", diagnostic)?
-    documented = provider(sandbox.joinpath("documented"), "string-expression", registration)?
-    documented_metadata = metadata(documented, sandbox.joinpath("documented-bakery"))?
-    refused(documented_metadata, "the provider's checked metadata", diagnostic)?
-    consumer = consumer_of(sandbox.joinpath("dependent"), "string-expression", registration)?
-    dependent_metadata = metadata(consumer, sandbox.joinpath("dependent-bakery"))?
-    return refused(dependent_metadata, "a dependent's checked metadata", diagnostic)
+    """Require the same descriptor refusal from publication, the unit check, and Markdown."""
+    project = provider(sandbox.joinpath("provider"), "string-expression", registration)?
+    store = sandbox.joinpath("bakery")
+    refused(native_build(project, store)?, "publication", diagnostic)?
+    refused(provider_check(project, store)?, "unit check", diagnostic)?
+    return refused(metadata(project, store)?, "Markdown", diagnostic)
 
 
 def refused(run: Run, route: str, diagnostic: str) -> Result[None, str]:
     """A refusal that names the rule; an acceptance, or a refusal for another reason, is the failure."""
     if run.succeeded:
         return Err(f"{route} accepted a registration native publication refuses")
-    if diagnostic not in run.errors:
-        return Err(f"{route} refused without naming the rule `{diagnostic}`:\n{run.errors}")
+    if diagnostic not in run.errors and diagnostic not in run.output:
+        return Err(f"{route} refused without naming the rule `{diagnostic}`:\n{run.errors}\n{run.output}")
     return Ok(None)
-
-
-def compared_fields() -> list[str]:
-    """The manifest's registration fields that its provenance does not decide."""
-    return [
-        "metadata_version",
-        "crate_path",
-        "package_name",
-        "keyword_registrations",
-        "dsl_surfaces",
-        "provider_manifest",
-    ]
 
 
 model Run:
@@ -133,6 +120,7 @@ model Run:
 
     pub succeeded: bool
     pub errors: str
+    pub output: str
 
 
 def native_build(project: Path, store: Path) -> Result[Run, str]:
@@ -142,6 +130,15 @@ def native_build(project: Path, store: Path) -> Result[Run, str]:
     built = run(command, store)?
     stop_engine(store)?
     return Ok(built)
+
+
+def provider_check(project: Path, store: Path) -> Result[Run, str]:
+    """Check the provider's library entry through the ordinary compiler command."""
+    mut command = Command.new(engine_binary())
+    command.current_dir(project.0).args(["check", "src/lib.incn", "--format", "json"])
+    checked = run(command, store)?
+    stop_engine(store)?
+    return Ok(checked)
 
 
 def metadata(project: Path, store: Path) -> Result[Run, str]:
@@ -158,7 +155,8 @@ def run(mut command: Command, store: Path) -> Result[Run, str]:
     command.env("INCAN_BAKERY", store.0).env_remove("INCAN_ENGINE_TRACE")
     outcome = command.output().map_err((error) => str(error))?
     errors = str(from_utf8(outcome.stderr).map_err((error) => str(error))?)
-    return Ok(Run(succeeded=outcome.status.success(), errors=errors))
+    output = str(from_utf8(outcome.stdout).map_err((error) => str(error))?)
+    return Ok(Run(succeeded=outcome.status.success(), errors=errors, output=output))
 
 
 def provider(root: Path, variant: str, registration: str) -> Result[Path, str]:

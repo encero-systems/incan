@@ -264,6 +264,11 @@ pub enum VocabProvenance {
 }
 
 impl VocabExports {
+    /// Validate the grammar of a prepared registration using the same rules as manifest admission.
+    pub fn validate_descriptors(&self) -> Result<(), LibraryManifestError> {
+        super::validation::validate_vocabulary_descriptors(&self.dsl_surfaces)
+    }
+
     /// Encode this vocabulary through the same wire conversion used by the complete library manifest.
     ///
     /// This encoding supports retained producer identities; it does not admit a library or validate helper bindings
