@@ -435,13 +435,11 @@ pub(in crate::typechecker) struct Graph {
 }
 
 impl Graph {
-    /// An immutable slot cannot lend replacement access even if the whole owner can be reassigned.
+    /// Bracket reads of tuples and frozen collections cannot lend replacement access. Checked dot projections of
+    /// tuple fields are structural places and inherit the access of their owner.
     fn read_only_binding_slot(&self, place: &Place) -> bool {
-        match place.projection.last() {
-            Some(Projection::TupleSlot(_)) => true,
-            Some(Projection::Element(span)) => self.place_binding_read_only_indices.contains_key(span),
-            _ => false,
-        }
+        matches!(place.projection.last(), Some(Projection::Element(span))
+            if self.place_binding_read_only_indices.contains_key(span))
     }
 
     /// Loans stored by a checked local, independent of temporary borrows of its outer storage.
