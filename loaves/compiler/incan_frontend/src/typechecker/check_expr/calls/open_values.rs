@@ -8,7 +8,7 @@ use super::body_ir_generics::{concrete, normalized};
 use crate::ast::{Expr, Span, Spanned};
 use crate::diagnostics::errors;
 use crate::resolved_type_subst::{substitute_resolved_type, type_param_subst_map};
-use crate::symbols::{FunctionInfo, ResolvedType, TypeInfo};
+use crate::symbols::{FunctionInfo, MethodInfo, ResolvedType, TypeInfo};
 use crate::typechecker::type_info::{BodyIrOpenCall, BodyIrOpenValue};
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind};
 
@@ -33,11 +33,67 @@ impl TypeChecker {
             || self.body_ir_decorator_factory_span == Some(span)
             || names.len() != info.type_params.len()
             || info.type_param_bound_details.values().any(|bounds| !bounds.is_empty())
-            || self.type_info.expressions.body_ir_open_values.contains_key(&span)
         {
             return;
         }
-        let result = normalized(&info.return_type, names, self);
+        self.retain_open_call_group(identity, &info.return_type, names, bindings, checked_bindings, span);
+    }
+
+    /// Keep a selected receiver method's result in the same lexical settlement used for a source function.
+    pub(in crate::typechecker) fn retain_open_source_method(
+        &mut self,
+        method: &MethodInfo,
+        result: &ResolvedType,
+        bindings: &HashMap<String, ResolvedType>,
+        checked_bindings: &HashMap<String, ResolvedType>,
+        span: Span,
+    ) {
+        let Some(identity) = method
+            .identity
+            .as_ref()
+            .filter(|identity| identity.kind == SemanticSourceTargetKind::Method)
+        else {
+            return;
+        };
+        let names = &method.type_params;
+        if method.is_async
+            || method.receiver.is_none()
+            || method
+                .type_param_bound_details
+                .values()
+                .any(|bounds| !bounds.is_empty())
+            || names.iter().all(|name| {
+                bindings.get(name).is_some_and(|ty| self.factory_type_is_bound(ty))
+                    || checked_bindings
+                        .get(name)
+                        .is_some_and(|ty| self.factory_type_is_bound(ty))
+            })
+        {
+            return;
+        }
+        let receiver = bindings
+            .iter()
+            .filter(|(name, _)| !names.contains(name))
+            .map(|(name, ty)| (name.clone(), ty.clone()))
+            .collect();
+        let result = substitute_resolved_type(result, &receiver);
+        self.retain_open_call_group(identity, &result, names, bindings, checked_bindings, span);
+    }
+
+    /// Allocate one independent binder scope for the exact selected call and its checked result template.
+    fn retain_open_call_group(
+        &mut self,
+        identity: &CanonicalSymbolId,
+        result: &ResolvedType,
+        names: &[String],
+        bindings: &HashMap<String, ResolvedType>,
+        checked_bindings: &HashMap<String, ResolvedType>,
+        span: Span,
+    ) {
+        if self.type_info.expressions.body_ir_open_values.contains_key(&span) {
+            return;
+        }
+        let result = normalized(result, names, self);
         let mut executable = bindings.clone();
         let checked_parameters = names
             .iter()
@@ -298,16 +354,17 @@ impl TypeChecker {
         }
         let mut bindings = self.type_info.expressions.body_ir_open_calls[group].bindings.clone();
         let expected = substitute_resolved_type(expected, &bindings);
-        if concrete(&expected) && !self.types_compatible(&expected, actual) {
+        let actual = normalized(actual, &[], self);
+        if concrete(&expected) && !self.types_compatible(&expected, &actual) {
             self.errors.push(errors::type_mismatch(
                 &self.diagnostic_type(&expected),
-                &self.diagnostic_type(actual),
+                &self.diagnostic_type(&actual),
                 span,
             ));
             self.type_info.expressions.body_ir_open_calls[group].invalidated = true;
             return;
         }
-        self.infer_type_param_bindings(&expected, actual, &mut bindings);
+        self.infer_type_param_bindings(&expected, &actual, &mut bindings);
         let call = &self.type_info.expressions.body_ir_open_calls[group];
         let checked = call
             .parameters

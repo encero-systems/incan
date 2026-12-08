@@ -526,20 +526,14 @@ impl TypeChecker {
             );
         }
         if explicit_type_args.is_empty() && self.errors.len() == errors_before_call {
-            self.refuse_unsettled_call_type_params(
-                OpenTypeParamCall {
-                    callee: method,
-                    method: true,
-                    declaration: method_info.identity.as_ref(),
-                    type_params: &method_info.type_params,
-                    bound_details: &method_info.type_param_bound_details,
-                    params: &method_info.params,
-                    return_type: &return_type,
-                    args,
-                    bindings: &type_bindings,
-                    span: call_site_span,
-                },
-                method_info.receiver.is_none(),
+            self.settle_generic_method_result(
+                method,
+                &method_info,
+                &return_type,
+                args,
+                &type_bindings,
+                &instantiation,
+                call_site_span,
             );
         }
         self.type_info
@@ -548,5 +542,35 @@ impl TypeChecker {
             .get(&call_site_span)
             .cloned()
             .unwrap_or_else(|| substitute_resolved_type(&return_type, &type_bindings))
+    }
+
+    /// Apply lexical result inference before reporting an unresolved method type parameter.
+    #[allow(clippy::too_many_arguments)]
+    fn settle_generic_method_result(
+        &mut self,
+        name: &str,
+        method: &MethodInfo,
+        result: &ResolvedType,
+        args: &[CallArg],
+        bindings: &HashMap<String, ResolvedType>,
+        instantiation: &HashMap<String, ResolvedType>,
+        span: Span,
+    ) {
+        self.retain_open_source_method(method, result, bindings, instantiation, span);
+        self.refuse_unsettled_call_type_params(
+            OpenTypeParamCall {
+                callee: name,
+                method: true,
+                declaration: method.identity.as_ref(),
+                type_params: &method.type_params,
+                bound_details: &method.type_param_bound_details,
+                params: &method.params,
+                return_type: result,
+                args,
+                bindings,
+                span,
+            },
+            method.receiver.is_none(),
+        );
     }
 }
