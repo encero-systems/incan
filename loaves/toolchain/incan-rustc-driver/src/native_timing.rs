@@ -149,12 +149,12 @@ impl Timing {
 
 /// Record what a worker keeps between requests when native phase timing was requested: each store, the values it
 /// keeps and the bytes they were read from, beside the worker's physical footprint and live heap.
-pub(crate) fn record_resident_stores(stores: &[(&'static str, usize, u64)]) {
+pub(crate) fn record_resident_stores(stores: impl FnOnce() -> Vec<(&'static str, usize, u64)>) {
     if !requested() {
         return;
     }
-    let kept: Vec<serde_json::Value> = stores
-        .iter()
+    let kept: Vec<serde_json::Value> = stores()
+        .into_iter()
         .map(|(store, values, bytes)| serde_json::json!({"store": store, "values": values, "bytes": bytes}))
         .collect();
     let record = serde_json::json!({
@@ -164,6 +164,19 @@ pub(crate) fn record_resident_stores(stores: &[(&'static str, usize, u64)]) {
         "stores": kept,
     });
     write_trace(format!("resident-stores: {record}\n").as_bytes());
+}
+
+/// Attribute the allocator's live-byte change to one released owner on the serial idle turn.
+pub(crate) fn release_idle_owner(owner: &'static str, release: impl FnOnce()) {
+    if std::env::var_os("INCAN_NATIVE_TIMING").as_deref() != Some(OsStr::new("heap")) {
+        release();
+        return;
+    }
+    let before = crate::worker::live_heap();
+    release();
+    let after = crate::worker::live_heap();
+    let record = serde_json::json!({"owner": owner, "process": std::process::id(), "before": before, "after": after});
+    write_trace(format!("resident-idle-release: {record}\n").as_bytes());
 }
 
 /// Whether this invocation asked for native phase timing.
