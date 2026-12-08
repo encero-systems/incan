@@ -11,6 +11,7 @@ use incan_semantics_core::{IncanPrimitiveType, IncanType, NumericTypeId};
 
 use crate::decls::has_derive;
 use crate::frame::{Builder, drop_owned, forget_owned, place_type, read_place, temporary, terminate_call, value_type};
+use crate::lists::list_type_for_leaf;
 use crate::models::runtime_storage_marker;
 use crate::plan_indices::table_position;
 use crate::text_plan::clone_text_reference;
@@ -381,8 +382,8 @@ pub fn dictionary_method_signature(
         return Err(format!("unsupported Body IR dictionary method arity {method:?}"));
     }
     match method {
-        DictMethodId::Keys => Ok(("keys".into(), Vec::new(), PlanType::List(key, 1))),
-        DictMethodId::Values => Ok(("values".into(), Vec::new(), PlanType::List(value, 1))),
+        DictMethodId::Keys => Ok(("keys".into(), Vec::new(), list_type_for_leaf(key)?)),
+        DictMethodId::Values => Ok(("values".into(), Vec::new(), list_type_for_leaf(value)?)),
         _ => Err(format!("unsupported Body IR dictionary Method {method:?}")),
     }
 }
