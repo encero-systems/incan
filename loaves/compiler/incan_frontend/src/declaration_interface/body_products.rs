@@ -1,7 +1,7 @@
 //! Accepted scalar bodies and checked source-module calls under the callable interface's existing identities.
 //!
-//! Calls retain their complete checked candidate/signature witnesses and exact current header inputs. Import and
-//! nominal declarations remain exact environment inputs; their bodies and calls stay outside this scalar product.
+//! Source calls retain checked candidate and signature witnesses. Direct Rust calls can use the library activation's
+//! authenticated Rust signature context. Import and nominal declarations remain exact environment inputs.
 //! Closed primitive literal defaults are retained; computed defaults and scope-changing bodies refuse capture.
 //! Primitive mutable storage retains its checked
 //! mutation contract and complete assignment operations. Physical locators must also match; a semantic digest alone
@@ -23,7 +23,8 @@ use serde::{Deserialize, Serialize};
 use super::callable_module::{CheckedCallableModule, CheckedCallableRead, current_candidates_match};
 use super::{CheckedCallableInterface, CheckedDeclarationFingerprints, decode_record, encode_record, invalid};
 use crate::ast::{
-    BindingKind, CallArg, Declaration, Expr, FunctionDecl, Literal, ParamKind, Program, Span, Spanned, Statement, Type,
+    BindingKind, CallArg, Declaration, Expr, FunctionDecl, ImportKind, Literal, ParamKind, Program, Span, Spanned,
+    Statement, Type,
 };
 use crate::library_manifest::LibraryManifestError;
 use crate::symbols::ResolvedType;
@@ -137,11 +138,25 @@ impl CallableBodyProducts {
         package: &str,
         module: &[String],
     ) -> Result<ValidatedCallableBodies, LibraryManifestError> {
+        self.select_with_rust(program, source, package, module, false)
+    }
+
+    /// Select callable products in an authenticated scope. Rust calls are eligible only when Oven supplied their
+    /// selected signature records in the library's checked context.
+    pub fn select_with_rust(
+        &self,
+        program: &Program,
+        source: &str,
+        package: &str,
+        module: &[String],
+        checked_rust: bool,
+    ) -> Result<ValidatedCallableBodies, LibraryManifestError> {
         // ---- Admission: retain the complete current namespace and source provenance ----
         self.validate()?;
         admitted_functions(program)?;
         let headers = signature_inputs(program, source)?;
         let names = headers.keys().cloned().collect::<BTreeSet<_>>();
+        let native = native_import_names(program, checked_rust);
         let owner = self
             .entries
             .first()
@@ -193,7 +208,7 @@ impl CallableBodyProducts {
             let Declaration::Function(function) = &declaration.node else {
                 continue;
             };
-            let Some(reads) = admitted_reads(function, &names) else {
+            let Some(reads) = admitted_reads(function, &names, &native) else {
                 continue;
             };
             let Some(header_source) = header_source(&headers, &function.name, declaration.span) else {
@@ -288,7 +303,7 @@ impl CallableBodyInputs {
     /// Capture accepted headers and lexical ownership before consuming a successful checker. Unwitnessed reads and
     /// diagnostics refuse capture; missing evidence can never be interpreted as an empty dependency set.
     pub fn from_checked(program: &Program, source: &str, checker: &TypeChecker) -> Result<Self, LibraryManifestError> {
-        Self::from_checked_with_package(program, source, checker, None)
+        Self::from_checked_with_package(program, source, checker, None, false)
     }
 
     /// Capture private products for an authored unit. The unit package is transport ownership for program modules;
@@ -298,8 +313,9 @@ impl CallableBodyInputs {
         source: &str,
         checker: &TypeChecker,
         producer_package: &str,
+        checked_rust: bool,
     ) -> Result<Self, LibraryManifestError> {
-        Self::from_checked_with_package(program, source, checker, Some(producer_package))
+        Self::from_checked_with_package(program, source, checker, Some(producer_package), checked_rust)
     }
 
     /// Capture accepted inputs while separating the private replay envelope from semantic symbol ownership.
@@ -308,6 +324,7 @@ impl CallableBodyInputs {
         source: &str,
         checker: &TypeChecker,
         producer_package: Option<&str>,
+        checked_rust: bool,
     ) -> Result<Self, LibraryManifestError> {
         // ---- Admission: preserve ordinary diagnostics and the complete source namespace ----
         admitted_functions(program)?;
@@ -316,8 +333,9 @@ impl CallableBodyInputs {
         }
         let headers = signature_inputs(program, source)?;
         let names = headers.keys().cloned().collect::<BTreeSet<_>>();
+        let native = native_import_names(program, checked_rust);
         if !program.declarations.iter().any(|declaration| {
-            matches!(&declaration.node, Declaration::Function(function) if admitted_reads(function, &names).is_some())
+            matches!(&declaration.node, Declaration::Function(function) if admitted_reads(function, &names, &native).is_some())
         }) {
             return Err(invalid("callable products have no admitted scalar body"));
         }
@@ -330,7 +348,7 @@ impl CallableBodyInputs {
             let Declaration::Function(function) = &declaration.node else {
                 continue;
             };
-            let Some(reads) = admitted_reads(function, &names) else {
+            let Some(reads) = admitted_reads(function, &names, &native) else {
                 continue;
             };
             let header = match producer_package {
@@ -631,10 +649,33 @@ fn admitted_functions(program: &Program) -> Result<(), LibraryManifestError> {
     Ok(())
 }
 
+/// Find lexical Rust import bindings for a unit whose checked context authenticates its Rust records.
+fn native_import_names(program: &Program, checked_rust: bool) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    if checked_rust {
+        for declaration in &program.declarations {
+            if let Declaration::Import(import) = &declaration.node
+                && let ImportKind::RustFrom { items, .. } = &import.kind
+            {
+                names.extend(
+                    items
+                        .iter()
+                        .map(|item| item.alias.as_ref().unwrap_or(&item.name).clone()),
+                );
+            }
+        }
+    }
+    names
+}
+
 /// Enumerate a straight-line scalar body's reads, admitting an initial literal docstring and primitive bindings.
 /// Reassignment targets must already be bound; ordinary checking owns mutation acceptance before publication.
 /// No admitted statement creates a nested scope, so skipped functions preserve physical scope numbering.
-fn admitted_reads(function: &FunctionDecl, names: &BTreeSet<String>) -> Option<BTreeSet<String>> {
+fn admitted_reads(
+    function: &FunctionDecl,
+    names: &BTreeSet<String>,
+    native: &BTreeSet<String>,
+) -> Option<BTreeSet<String>> {
     let (statement, prefix) = function.body.split_last()?;
     if !scalar_signature(function) || is_synthetic_span(statement.span) {
         return None;
@@ -674,13 +715,13 @@ fn admitted_reads(function: &FunctionDecl, names: &BTreeSet<String>) -> Option<B
                 .ty
                 .as_ref()
                 .is_some_and(|ty| is_synthetic_span(ty.span) || !scalar_type(&ty.node))
-            || !parameter_expression(&assignment.value, &bindings, names, &mut reads)
+            || !parameter_expression(&assignment.value, &bindings, names, native, &mut reads)
         {
             return None;
         }
         bindings.insert(assignment.name.clone());
     }
-    parameter_expression(value, &bindings, names, &mut reads).then_some(reads)
+    parameter_expression(value, &bindings, names, native, &mut reads).then_some(reads)
 }
 
 /// Admit unexpanded primitive signatures with closed literal defaults. Computed defaults and generic environments
@@ -789,6 +830,7 @@ fn parameter_expression(
     expression: &Spanned<Expr>,
     bindings: &BTreeSet<String>,
     names: &BTreeSet<String>,
+    native: &BTreeSet<String>,
     reads: &mut BTreeSet<String>,
 ) -> bool {
     if is_synthetic_span(expression.span) {
@@ -798,9 +840,10 @@ fn parameter_expression(
         Expr::Ident(name) => bindings.contains(name),
         Expr::Literal(Literal::Int(_) | Literal::Float(_) | Literal::Bool(_) | Literal::String(_)) => true,
         Expr::Binary(left, _, right) => {
-            parameter_expression(left, bindings, names, reads) && parameter_expression(right, bindings, names, reads)
+            parameter_expression(left, bindings, names, native, reads)
+                && parameter_expression(right, bindings, names, native, reads)
         }
-        Expr::Unary(_, operand) | Expr::Paren(operand) => parameter_expression(operand, bindings, names, reads),
+        Expr::Unary(_, operand) | Expr::Paren(operand) => parameter_expression(operand, bindings, names, native, reads),
         Expr::Call(callee, arguments, values) if arguments.is_empty() && !is_synthetic_span(callee.span) => {
             let Expr::Ident(name) = &callee.node else {
                 return false;
@@ -810,7 +853,7 @@ fn parameter_expression(
             }
             if !values.iter().all(|value| {
                 matches!(value, CallArg::Positional(value)
-                if parameter_expression(value, bindings, names, reads))
+                if parameter_expression(value, bindings, names, native, reads))
             }) {
                 return false;
             }
@@ -818,7 +861,7 @@ fn parameter_expression(
                 reads.insert(name.clone());
                 return true;
             }
-            matches!(builtins::from_str(name), Some(BuiltinFnId::Print))
+            native.contains(name) || matches!(builtins::from_str(name), Some(BuiltinFnId::Print))
         }
         _ => false,
     }

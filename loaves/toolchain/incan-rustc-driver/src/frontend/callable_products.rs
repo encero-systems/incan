@@ -1,9 +1,8 @@
 //! Native source-item products selected by Oven's source-independent semantic context.
 //!
 //! A module product contains independent checked bodies, not a replacement checking route. Its frontend owner
-//! admits only scalar expressions with complete local-call witnesses and validates exact current locators. Imported
-//! calls and other bodies fall back to ordinary source checking; a missing, corrupt or concurrently replaced product
-//! is an ordinary miss.
+//! admits scalar expressions with complete call witnesses and validates exact current locators. A missing, corrupt
+//! or concurrently replaced product is an ordinary miss.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -24,6 +23,7 @@ pub(super) struct CallableProducts {
     package: String,
     project_root: PathBuf,
     inputs: BTreeMap<PathBuf, CallableBodyInputs>,
+    checked_rust: bool,
 }
 
 #[derive(Debug)]
@@ -32,6 +32,7 @@ struct StoredCallableBodies {
     package: String,
     library: bool,
     project_root: PathBuf,
+    checked_rust: bool,
 }
 
 impl CallableBodySource for StoredCallableBodies {
@@ -64,7 +65,13 @@ impl CallableBodySource for StoredCallableBodies {
         });
         let products = super::callable_crumb::decode(&bytes, &owner, &source).ok()?;
         let selection = products
-            .select(&module.ast, &module.source, &self.package, &module.path_segments)
+            .select_with_rust(
+                &module.ast,
+                &module.source,
+                &self.package,
+                &module.path_segments,
+                self.checked_rust,
+            )
             .ok()?;
         if selection.is_empty() {
             return None;
@@ -79,6 +86,7 @@ impl CallableProducts {
     /// Install the private scalar source when Oven supplied its authenticated compilation context.
     pub(super) fn prepare(unit: &UnitDescription, session: &mut CompilationSession) -> Self {
         let directory = product_directory(unit);
+        let checked_rust = unit.kind == UnitKind::Library && unit.graph_rust_records.is_some();
         let project_root = directory
             .as_ref()
             .and_then(|_| unit.project_root.canonicalize().ok())
@@ -89,6 +97,7 @@ impl CallableProducts {
                 package: unit.package.clone(),
                 library: unit.kind == UnitKind::Library,
                 project_root: project_root.clone(),
+                checked_rust,
             }));
         }
         Self {
@@ -96,6 +105,7 @@ impl CallableProducts {
             package: unit.package.clone(),
             project_root,
             inputs: BTreeMap::new(),
+            checked_rust,
         }
     }
 
@@ -105,7 +115,13 @@ impl CallableProducts {
         if self.directory.is_none() {
             return;
         }
-        match CallableBodyInputs::from_checked_for_unit(&module.ast, &module.source, checker, &self.package) {
+        match CallableBodyInputs::from_checked_for_unit(
+            &module.ast,
+            &module.source,
+            checker,
+            &self.package,
+            self.checked_rust,
+        ) {
             Ok(inputs) => {
                 self.inputs.insert(module.file_path.clone(), inputs);
             }

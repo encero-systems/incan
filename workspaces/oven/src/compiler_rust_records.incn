@@ -276,6 +276,7 @@ pub def own_rust_slot(slot: JsonValue, native: str) -> bool:
     return (
         native != "" and nested(slot, "identity").as_str() is not None
         and nested(slot, "defining_library").as_str() == Some(native)
+        and nested(slot, "alias").as_str().unwrap_or("") == ""
     )
 
 
