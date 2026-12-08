@@ -38,9 +38,24 @@ pub(crate) use builtins::carried_view_binding;
 pub(super) use source::{CallableSource, Unavailable};
 
 use super::{TypeCheckInfo, TypeChecker};
-use crate::ast::{Expr, Span, Spanned, Statement, Type};
+use crate::ast::{AssertKind, Expr, Pattern, PatternArg, Span, Spanned, Statement, Type};
 use crate::diagnostics::CompileError;
 use crate::symbols::ResolvedType;
+
+/// Return an assertion's one observed operand when success introduces no stored binding.
+fn assertion_observation(kind: &AssertKind) -> Option<&Spanned<Expr>> {
+    match kind {
+        AssertKind::Condition(condition) => Some(condition),
+        AssertKind::IsPattern { value, pattern } => match &pattern.node {
+            Pattern::Constructor(_, arguments)
+                if arguments.iter().all(|argument| {
+                    matches!(argument, PatternArg::Positional(pattern) if matches!(pattern.node, Pattern::Wildcard))
+                }) => Some(value),
+            _ => None,
+        },
+        AssertKind::Raises { .. } => None,
+    }
+}
 
 /// One body-owned source analysis. Unsupported projection and malformed internal facts remain distinct from a
 /// completed analysis with user-program conflicts; none of these variants alone enables executable lowering.
