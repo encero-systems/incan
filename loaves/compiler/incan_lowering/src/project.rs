@@ -10,6 +10,7 @@ use crate::traits::append_specialized_project_trait_bodies;
 
 /// One joined planning context and the source-provenance order of its owning modules.
 pub fn project_context(modules: &[BodyIrModule], entry: usize) -> Result<(BodyIrModule, Vec<String>), String> {
+    let _stage = crate::trace_channel::planning_stage("join_checked_project");
     let mut context = selected_context(modules, entry);
     let mut projections = Vec::with_capacity(modules.len());
     for position in 0..modules.len() {
@@ -24,6 +25,7 @@ pub fn project_context_parallel(
     modules: Arc<Vec<BodyIrModule>>,
     entry: usize,
 ) -> Result<(BodyIrModule, Vec<String>), String> {
+    let _stage = crate::trace_channel::planning_stage("join_runtime_delta");
     let mut context = selected_context(&modules, entry);
     let weights: Vec<i64> = modules
         .iter()
