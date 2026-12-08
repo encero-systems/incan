@@ -11,7 +11,7 @@ from lowering_record_fixtures import lowering_example_run, proof_count, stop_exa
 from rust_library_item_paths import linked_record_path
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from toolchain_types import NativeCrate
-from unit_rust import describe_native
+from unit_rust import describe_native, toolchain_for
 
 
 pub def test_a_program_description_selects_shipped_rust_imports_from_sibling_modules() -> Result[None, str]:
@@ -39,6 +39,29 @@ pub def test_a_program_description_selects_shipped_rust_imports_from_sibling_mod
     repeated = describe_native(entry, "release", FeatureRequest())?
     assert repeated.graph_rust_cache == first.graph_rust_cache
     assert repeated.graph_rust_slots == first.graph_rust_slots
+    return Ok(None)
+
+
+pub def test_a_standalone_program_description_binds_installed_rust_support() -> Result[None, str]:
+    """Describe a source outside a Loaf that imports a shipped crate without a version."""
+    scratch = scratch_directory()?
+    entry = scratch.path().joinpath("main.incn")
+    write(
+        entry,
+        "from rust::incan_std_primitives::num import require_finite_f32\n\n"
+        + "def main() -> None:\n    println(require_finite_f32(17.25f32))\n",
+    )?
+    described = describe_native(entry, "release", FeatureRequest())?
+    toolchain = toolchain_for(described)?
+    name = "incan_std_primitives"
+    installed = [native.path for native in toolchain.externs if native.name == name]
+    bound = [native.path for native in described.externs if native.name == name]
+    assert len(installed) == 1
+    assert bound == installed
+    assert described.rust_crates == []
+    assert described.graph_rust_slots != ""
+    slots = read(Path(described.graph_rust_slots))?
+    assert "incan_std_primitives::num::require_finite_f32" in slots, slots
     return Ok(None)
 
 
