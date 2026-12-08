@@ -788,3 +788,4 @@ behavior/execution_collections/dictionary_nested_list_values
 behavior/ownership_values_and_fields/debug_collection_interpolation
 interop/calls/rust_thread_safety_evidence
 check/accepted/rust_std_methods_beside_a_native_library_import
+project/checks/own_standard_prelude_member
