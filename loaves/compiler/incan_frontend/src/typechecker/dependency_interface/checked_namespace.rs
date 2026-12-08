@@ -964,7 +964,7 @@ mod tests {
     /// A retained editable interface must install the same nominal ownership tables used by ordinary dependencies.
     #[test]
     fn installable_retains_nominal_scopes_carriers_and_layouts() -> Result<(), String> {
-        let source = "@requires(quantity: int)\npub trait Counted:\n    def count(self) -> int:\n        return self.quantity\n\npub model Order with Counted:\n    pub quantity: int\n    pub unit_price: float\n\npub def total(order: Order) -> float:\n    return float(order.quantity) * order.unit_price\n";
+        let source = "@requires(quantity: int)\npub trait Counted:\n    def count(self) -> int:\n        return self.quantity\n\npub model Order with Counted:\n    pub quantity: int\n    pub unit_price: float = 1.0 + 2.0\n\npub def total(order: Order, factor: float = 2.0 + 1.0) -> float:\n    return float(order.quantity) * order.unit_price * factor\n";
         let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
         let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
         let module_path = vec!["domain".to_string()];

@@ -13,6 +13,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub mod nominal_planning;
+mod planning_roster;
+
+pub use planning_roster::{
+    NamespaceDefaultRows, encode_namespace_plan_roster, has_deferred_declaration, open_namespace_plan_roster,
+};
 
 /// Borrowed graph provenance captured from the same activation that built this checked owner.
 pub struct ExecutableOwnerInputs<'a> {
@@ -568,10 +573,57 @@ pub(super) fn verify_executable_frames(mut module: BodyIrModule) -> Result<(), S
                 .and_then(|bytes| open_graph_executable_scope(bytes, source, digest).map_err(String::from))
         },
     )?;
+    let planning = encode_namespace_plan_roster(source, &mut module, &packed)?;
+    let default_rows = NamespaceDefaultRows::open(&planning)?;
+    let mut receiver = open_namespace_plan_roster(&planning, source, Some("receiver inheritance"), |digest, _, _| {
+        packed
+            .values
+            .get(digest)
+            .ok_or_else(|| "missing planning scope".to_owned())
+            .and_then(|bytes| open_graph_executable_scope(bytes, source, digest).map_err(String::from))
+    })?;
+    verify_planning_defaults(&mut receiver, &default_rows, &planning, source)?;
+    assert_eq!(receiver, projected);
+    let field_default = receiver
+        .nominal_declarations
+        .iter()
+        .find_map(|declaration| declaration.field_default_body.as_deref())
+        .ok_or("missing retained model field defaults")?;
+    assert!(!has_deferred_declaration(field_default));
     assert_eq!(restored, module, "publication preserves the source's executable");
     for (declaration, executable) in projected.bodies.iter().zip(&restored.bodies) {
         assert!(declaration.scopes.is_empty());
         assert_eq!(declaration.params, executable.params);
     }
+    Ok(())
+}
+
+/// Rejoin each ordinary default from its exact owner and slot, then compare the declaration projection as a whole.
+#[cfg(test)]
+fn verify_planning_defaults(
+    receiver: &mut BodyIrModule,
+    rows: &NamespaceDefaultRows,
+    defaults: &[u8],
+    source: &str,
+) -> Result<(), String> {
+    use incan_semantics_core::body_ir::CallableParamDefault;
+    let rebindings = crate::body_ir::CallRebindings::new();
+    let mut found = 0;
+    for frame in receiver.bodies.iter_mut().filter(|body| has_deferred_declaration(body)) {
+        for slot in 0..frame.params.len() {
+            let CallableParamDefault::Source(default) = &frame.params[slot].default else {
+                continue;
+            };
+            assert!(default.stmts.is_empty());
+            let restored = rows.read(defaults, frame, slot, source, &rebindings)?;
+            assert!(std::ptr::eq(
+                rows.read(defaults, frame, slot, source, &rebindings)?,
+                restored
+            ));
+            frame.params[slot].default = CallableParamDefault::Source(Box::new(restored.clone()));
+            found += 1;
+        }
+    }
+    assert_eq!(found, 1);
     Ok(())
 }

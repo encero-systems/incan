@@ -112,7 +112,7 @@ impl CompilationAnalysis {
         &mut self,
         modules: &[ParsedModule],
     ) -> Result<Vec<Option<RetainedNamespace>>, CliDiagnosticFailure> {
-        self.namespace_bodies.take_planning_modules(modules)
+        self.namespace_bodies.take_planning_modules(modules, &self.imports)
     }
 
     /// Project the inheritance demands the native request adds to its ordinary Loaf declaration roots.
