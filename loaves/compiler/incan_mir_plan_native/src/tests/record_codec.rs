@@ -3,7 +3,10 @@
 use super::support::{block, empty_function, place_at};
 use crate::body::{Callee, CalleeKind, Parameter, Projection, Terminator, TerminatorKind, Unwind};
 use crate::nominal::{NominalKind, ProductNominal};
-use crate::plan::{Carrier, EnumDeclaration, EnumVariant, ExternalFunction, ModelDeclaration, Plan};
+use crate::plan::{
+    Carrier, EnumDeclaration, EnumVariant, ExternalFunction, GenericEnumDeclaration, GenericEnumVariant,
+    GenericLayoutField, GenericLayoutType, GenericModelDeclaration, ModelDeclaration, Plan, PlanExport, StaticCell,
+};
 use crate::record_types::{CheckedPrimitiveType, CheckedType};
 use crate::records::codec::{decode_record_plan, encode_record_plan};
 use crate::records::function::{decode_product, encode_product, product_nominals};
@@ -111,11 +114,115 @@ fn complete_plan_round_trip() -> Result<(), String> {
         assert!(decode_record_plan(&encode_record_plan(&plan)?)? == plan);
     }
 
-    plan.tests.push("unsupported entry".to_owned());
-    assert!(
-        encode_record_plan(&plan).is_err(),
-        "native-interface dropped a collected test entry"
-    );
+    plan.tests.push("main".to_owned());
+    assert!(decode_record_plan(&encode_record_plan(&plan)?)? == plan);
+    Ok(())
+}
+
+/// Keep computed storage and its slot references, library names and generic declarations, and test registration.
+#[test]
+fn complete_native_inventory() -> Result<(), String> {
+    let span = source_span("native_tables.incn", 12, 8);
+    let mut initialize = empty_function("initialize", PlanType::String, &span);
+    for kind in [
+        CalleeKind::StaticLoad(4),
+        CalleeKind::ModuleInitialized(4),
+        CalleeKind::ModuleComplete(4),
+        CalleeKind::FieldMetadata(0, 0),
+        CalleeKind::InstallPanicHook(vec![PlanType::Unit]),
+    ] {
+        initialize.blocks.push(block(
+            Vec::new(),
+            Terminator {
+                kind: TerminatorKind::Call(
+                    Callee {
+                        kind,
+                        span: span.clone(),
+                    },
+                    Vec::new(),
+                    place_at(0, Projection::Whole, &span),
+                    0,
+                    Unwind::Continue,
+                ),
+                span: span.clone(),
+            },
+            &span,
+        ));
+    }
+    let test = empty_function("test_storage", PlanType::Unit, &span);
+    let mut plan = Plan::new(Vec::new(), Vec::new(), vec![initialize, test], Vec::new(), span.clone());
+    plan.models.push(ModelDeclaration::new(
+        "MetadataOwner".to_owned(),
+        true,
+        vec![Parameter {
+            name: "value".to_owned(),
+            ty: PlanType::String,
+            span: span.clone(),
+        }],
+        vec![true],
+        Vec::new(),
+        span.clone(),
+    ));
+    plan.statics.push(StaticCell {
+        slot: 4,
+        ty: PlanType::String,
+        initializer: "initialize".to_owned(),
+        span: span.clone(),
+        module_completion: true,
+    });
+    plan.exports = vec![
+        PlanExport {
+            name: "Published".to_owned(),
+            path: "crate::Provider".to_owned(),
+        },
+        PlanExport {
+            name: "Imported".to_owned(),
+            path: "::dependency::Name".to_owned(),
+        },
+    ];
+    plan.tests.push("test_storage".to_owned());
+    let parameter = GenericLayoutType::Parameter("T".to_owned());
+    let applied = GenericLayoutType::Applied("Provider".to_owned(), vec![parameter.clone()]);
+    let signature = GenericLayoutType::FunctionPointer(vec![
+        GenericLayoutType::SharedReference(Box::new(parameter.clone())),
+        GenericLayoutType::Concrete(PlanType::Bool),
+    ]);
+    plan.generic_models.push(GenericModelDeclaration {
+        name: "Provider".to_owned(),
+        source_name: "PublicProvider".to_owned(),
+        parameters: vec!["T".to_owned()],
+        fields: vec![
+            GenericLayoutField {
+                name: "payload".to_owned(),
+                ty: parameter,
+                public: true,
+            },
+            GenericLayoutField {
+                name: "check".to_owned(),
+                ty: signature,
+                public: false,
+            },
+        ],
+        derives: vec![derives::as_str(DeriveId::Clone).to_owned()],
+        span: span.clone(),
+    });
+    plan.generic_enums.push(GenericEnumDeclaration {
+        name: "Payload".to_owned(),
+        parameters: vec!["T".to_owned()],
+        variants: vec![
+            GenericEnumVariant {
+                name: "Empty".to_owned(),
+                fields: Vec::new(),
+            },
+            GenericEnumVariant {
+                name: "Pair".to_owned(),
+                fields: vec![GenericLayoutType::Tuple(vec![applied])],
+            },
+        ],
+        derives: Vec::new(),
+        span,
+    });
+    assert!(decode_record_plan(&encode_record_plan(&plan)?)? == plan);
     Ok(())
 }
 
