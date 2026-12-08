@@ -38,8 +38,8 @@ use serde::{Deserialize, Serialize};
 
 use indexed::SchemaHashes;
 
-/// Layout 16 adds trait classification and implementation predicate evidence to the declaration records.
-pub const RUST_ABI_CACHE_VERSION: u32 = 16;
+/// Layout 17 records native predicate answers, trait template coverage, and closed Sized evidence.
+pub const RUST_ABI_CACHE_VERSION: u32 = 17;
 
 /// Earliest shipped layout whose index can identify requests for the current extractor.
 const SHIPPED_INDEX_VERSION: u32 = 10;
@@ -169,6 +169,8 @@ pub(crate) struct RustTypeAlias {
     pub(crate) type_params: Vec<String>,
     /// The native target display before substituting a use site's arguments.
     pub(crate) target: String,
+    /// Rustc's size answer for an alias with no generic arguments.
+    pub(crate) native_sized: Option<bool>,
 }
 
 /// Whether one addressed Rust item is a type alias, retaining its small projection only when it is.
@@ -192,6 +194,7 @@ impl RustTypeAliasLookup {
         Self::Alias(RustTypeAlias {
             type_params: info.type_params.clone(),
             target: target.clone(),
+            native_sized: info.native_sized,
         })
     }
 
@@ -1007,7 +1010,7 @@ fn shipped_index_paths(bytes: &[u8]) -> Result<BTreeSet<String>, RustAbiCacheErr
         at = end;
     }
     let sections = match version {
-        15 => Sections::decode(&decoded, at, bytes.len())?,
+        15 | 16 => Sections::decode(&decoded, at, bytes.len())?,
         14 => Sections::decode_v14(&decoded, at, bytes.len())?,
         _ => Sections::decode_previous(&decoded, at, bytes.len())?,
     };
