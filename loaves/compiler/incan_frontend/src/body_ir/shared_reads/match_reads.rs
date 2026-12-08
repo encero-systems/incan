@@ -140,6 +140,7 @@ pub(super) fn retain_borrowed_payload_bindings(
         return;
     }
     lend_locals(body, &lent, signatures, field_types, candidates);
+    let lent_set = lent.into_iter().collect();
     walk_mut(&mut body.block.stmts, &mut |statement| {
         if let bir::StatementKind::Assign {
             rvalue: bir::Rvalue::Match { scrutinee, arms },
@@ -152,7 +153,7 @@ pub(super) fn retain_borrowed_payload_bindings(
                 read.fact = bir::OwnershipFact::Clone;
             }
             for arm in arms {
-                lend_payload_bindings(&mut arm.pattern, &lent);
+                lend_payload_bindings(&mut arm.pattern, &lent_set);
             }
         }
     });
@@ -265,7 +266,7 @@ pub(super) fn lendable_value(ty: &IncanType, identities: &bir::SharedIdentities)
 }
 
 /// Rewrite each proved arm-local binding as a borrow of its checked payload.
-fn lend_payload_bindings(pattern: &mut bir::Pattern, lent: &[bir::LocalId]) {
+pub(in crate::body_ir) fn lend_payload_bindings(pattern: &mut bir::Pattern, lent: &HashSet<bir::LocalId>) {
     match pattern {
         bir::Pattern::Var(binding) if lent.contains(&binding.local) => {
             binding.fact = bir::OwnershipFact::Borrow;

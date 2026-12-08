@@ -367,8 +367,97 @@ def main() -> None:
 """
 
 
+const MIGRATED_CURSORS: str = """@derive(Clone)
+enum Item:
+    Integer(int)
+    Table(list[Item])
+
+    pub def is_integer(self) -> bool:
+        match self:
+            Item.Integer(_) => return true
+            _ => return false
+
+    pub def number(self) -> int:
+        match self:
+            Item.Integer(value) => return value
+            _ => return -1
+
+    pub def span(self) -> Option[int]:
+        match self:
+            Item.Integer(number) => return Some(number)
+            _ => return None
+
+
+def traverse(item: Item, keys: list[int]) -> bool:
+    mut current = item.clone()
+    for key in keys:
+        match current:
+            Item.Table(children) =>
+                if key < 0 or key >= len(children):
+                    return false
+                current = children[key]
+            _ => return false
+    return current.is_integer()
+
+
+pub def traverse_ref(item: Borrowed[Item], keys: list[int]) -> bool:
+    mut current = item.clone()
+    for key in keys:
+        match current:
+            Item.Table(children) =>
+                if key < 0 or key >= len(children):
+                    return false
+                current = children[key]
+            _ => return false
+    return current.is_integer()
+
+
+pub class Reader:
+    def select(self, item: Item, keys: list[int]) -> Item:
+        mut current = item.clone()
+        for key in keys:
+            if let Some(span) = current.span():
+                assert span >= 0
+            match current:
+                Item.Table(children) =>
+                    if key < 0 or key >= len(children):
+                        return Item.Integer(0)
+                    current = children[key]
+                _ => return Item.Integer(0)
+        return current
+
+    pub def read(self, item: Item) -> Item:
+        return self.select(item, [0, 0])
+
+
+pub class Holder:
+    pub item: Item
+
+    pub def walk(self, keys: list[int]) -> bool:
+        mut current = self.item.clone()
+        for key in keys:
+            match current:
+                Item.Table(children) =>
+                    if key < 0 or key >= len(children):
+                        return false
+                    current = children[key]
+                _ => return false
+        return current.is_integer()
+
+
+def main() -> None:
+    tree = Item.Table([Item.Table([Item.Integer(4), Item.Integer(9)]), Item.Integer(5)])
+    println(traverse(tree, [0, 0]))
+    println(traverse_ref(tree, [0, 0]))
+    reader = Reader()
+    println(reader.read(tree).number())
+    println(reader.read(Item.Table([Item.Integer(9)])).number())
+    println(Holder(item=tree).walk([0, 0]))
+"""
+
+
 pub def test_last_use_derived_clone_matches_an_owned_input() -> Result[None, str]:
-    """The migration's clone can transfer an unused owner, and an independent field snapshot remains a copy."""
+    """Keep observable snapshots and lower read-only or consuming source cursors without copies."""
     explicit = MIGRATED_OWNED_INPUT.replace("mut current = item.clone()", "mut current: Owned[Item] = item")
     expected = "true\n0\ntrue\ntrue\nfalse"
     explicit_report = plan_report("explicit_owned_input", explicit, expected)?
@@ -377,7 +466,25 @@ pub def test_last_use_derived_clone_matches_an_owned_input() -> Result[None, str
         planned = clones(migrated_report, function)?
         assert planned == 0 and planned == clones(explicit_report, function)?, f"{function}: {planned} clones"
     assert clones(migrated_report, "snapshot")? == 1
+    cursors = plan_report("migrated_cursors", MIGRATED_CURSORS, "true\ntrue\n4\n0\ntrue")?
+    names = plan_function_names(cursors)
+    for function in ["traverse", "traverse_ref", cursor_method(names, "Holder", "walk")?]:
+        assert clones(cursors, function)? == 0, f"{function} copies its selection"
+        assert plan_counts(cursors, function, ["drops"])? == 0, f"{function} owns cursor storage"
+    select = cursor_method(names, "Reader", "select")?
+    assert clones(cursors, select)? == 0, "Reader.select copies its selection"
+    assert "incan_native_runtime::get_list" not in cursors, "an indexed cursor read copies its child"
     return Ok(None)
+
+
+def cursor_method(names: list[str], receiver: str, method: str) -> Result[str, str]:
+    """Find the exact frame for a source cursor method in the native plan."""
+    receiver_key = f"_receiver_{len(receiver)}_{encoded_name(receiver)}_"
+    method_key = f"_method_{len(method)}_{encoded_name(method)}_"
+    selected = [name for name in names if receiver_key in name and method_key in name]
+    if len(selected) != 1:
+        return Err(f"expected one frame for {receiver}.{method}, found {len(selected)}")
+    return Ok(selected[0])
 
 
 const FIELD_PATHS: str = """pub enum Value:
