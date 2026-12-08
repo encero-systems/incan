@@ -203,10 +203,12 @@ fn builtin_length(ty: &ResolvedType) -> bool {
     }
 }
 
-/// Structural display can recursively reach only builtin formatting if all its components can.
+/// Structural display reaches only builtin formatting if all its components can. A checked decimal uses
+/// builtin formatting for its digits regardless of precision and scale.
 fn observable_display(ty: &ResolvedType) -> bool {
     match ty {
         ResolvedType::Numeric(_) => true,
+        ResolvedType::Generic(..) if crate::typechecker::helpers::decimal_shape(ty).is_some() => true,
         ResolvedType::Ref(inner)
         | ResolvedType::RefMut(inner)
         | ResolvedType::FrozenList(inner)
