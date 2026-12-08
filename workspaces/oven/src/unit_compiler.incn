@@ -41,6 +41,7 @@ from bakery import bakery
 from compiler_refusals import PreparedWarnings, check_for_warnings, compile_or_replay, replay_checked_warnings
 from compiler_rust_records import bind_request_rust_records, supports_rust_records
 from compiler_worker import compile_resident, served_resident
+from compiler_body_rows import PROJECT_SOURCE_MODULES_MARKER
 from core_process import wait_for_command
 from engine_lowering_evidence import EvaluatedLoweringRefusal, PlanRefusalReport
 from files import discard_file, json_text, open_stream, read, read_bytes
@@ -334,7 +335,7 @@ pub def executable_warnings(
     unit: UnitDescription, toolchain: Toolchain, store: Path, key: Key, identity: str, defer_publication: bool,
 ) -> Result[Option[PreparedWarnings], str]:
     """Replay a selected source check or admit a raw source edit which can reuse the native output."""
-    if replay_checked_warnings(store, identity, unit.project_root, toolchain.console)?:
+    if replay_checked_warnings(store, identity, unit.project_root, unit.source, toolchain.console)?:
         return Ok(None)
     path = write_unit(
         unit, crate_name(unit), None, described_by(key), Some(toolchain), typed=toolchain.typed_unit_descriptions(),
@@ -468,7 +469,10 @@ pub def graph_body_output_path(unit: UnitDescription, key: Key) -> Path:
     """Name the typed executable sidecar using this unit's descriptor key."""
     directory = Path(unit.project_root).joinpath("target").joinpath("incan").joinpath("units")
     description = descriptor_path(directory, described_by(key), true)
-    return Path(description.0 + executable_graph_output_marker() + ".published" + scope_output_suffix())
+    return Path(
+        description.0 + PROJECT_SOURCE_MODULES_MARKER + executable_graph_output_marker()
+        + ".published" + scope_output_suffix(),
+    )
 
 
 pub def checker_record_counts(output: Path, issued_unit: Option[Path] = None) -> Result[CheckerRecordCounts, str]:

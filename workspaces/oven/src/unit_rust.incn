@@ -305,7 +305,7 @@ def retained_library(
     if library.publication_profile() is not None:
         _ = provider_call_shapes_member(store, fact)?
     if warnings != "":
-        _ = replay_checked_warnings(store, warnings, library.project_root, toolchain.console)?
+        _ = replay_checked_warnings(store, warnings, library.project_root, library.source, toolchain.console)?
     mut completed = PreparedUnitCompletion(code=0)
     completed.library_fact = Some(fact)
     return Ok(completed)

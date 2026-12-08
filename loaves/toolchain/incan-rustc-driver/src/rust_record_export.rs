@@ -86,13 +86,8 @@ fn rust_paths(unit: &UnitDescription, session: &CompilationSession) -> Result<BT
         let entry = unit.source.canonicalize().map_err(|error| error.to_string())?;
         let collected = crate::test_unit::collect(unit, session)?;
         if collected.sources.iter().any(|(path, _)| path == &entry) {
-            let generated = crate::frontend::checked_program::collect_test_entries(
-                &entry,
-                collected.sources,
-                collected.frame.as_deref(),
-                session,
-            )
-            .map_err(|error| error.render_human())?;
+            let generated = crate::frontend::checked_program::collect_test_entries(&entry, collected.sources, session)
+                .map_err(|error| error.render_human())?;
             paths.extend(incan_driver::session::imported_rust_paths(&generated));
         }
     }
