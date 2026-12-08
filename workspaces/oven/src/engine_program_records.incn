@@ -234,6 +234,9 @@ pub model ProgramOutcome:
     pub lowering_demand_evaluations: int = 0
     pub lowering_demand_reuses: int = 0
     pub native_interface_evaluations: int = 0
+    pub native_interface_bytes: int = 0
+    pub native_interface_write_ns: int = 0
+    pub native_interface_parts_written: int = 0
     # Modules whose functions the compiler restored from their module plan records, lowering none of their bodies.
     pub plan_module_reuses: int = 0
     pub reusable_declarations: int = 0

@@ -4,6 +4,7 @@
 pub mod body;
 pub mod codec;
 pub mod function;
+pub(crate) mod interface_parts;
 mod interface_tables;
 pub mod layout;
 pub mod lowering_events;
@@ -15,6 +16,7 @@ mod schema_function_records;
 mod schema_layout_records;
 mod schema_layout_type_records;
 mod schema_nominal_identities;
+pub(crate) mod unit_interface;
 mod wire_body_records;
 mod wire_function_records;
 mod wire_layout_records;

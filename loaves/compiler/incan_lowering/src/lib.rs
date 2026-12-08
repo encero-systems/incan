@@ -109,6 +109,7 @@ mod mutable_parameters;
 mod namespace_executable;
 mod native_arguments;
 mod native_callables;
+mod native_interface;
 mod native_traits;
 mod native_type_identity;
 mod newtype_constants;
@@ -143,7 +144,7 @@ mod ranges;
 #[cfg(test)]
 mod record_codec_parity;
 mod record_plan_outputs;
-pub use record_plan_outputs::publish_whole_plan_record;
+pub use native_interface::{INTERFACE_COST, publish_whole_plan_record, read_report_plan, resolve_report_plan};
 mod record_positions;
 mod redo_counts;
 mod reflection;

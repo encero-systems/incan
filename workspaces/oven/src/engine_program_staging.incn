@@ -13,6 +13,7 @@ from compiler_body_values import (
 )
 from compiler_graph_records import EditCutoff, EditReaders, PlanImportReach, ReceiptProjectionCache
 from compiler_plan_reads import PlanReads
+from compiler_native_interface import SelectedInterface
 from compiler_plan_modules import PlanModuleAdmissions, plan_module_admissions
 from compiler_plan_values import (
     AdmittedPlanModule, SelectedPlanModule, plan_reads_changed, select_plan_inventory_except,
@@ -79,6 +80,7 @@ pub model SelectedProgramRecords:
     pub kept_plans_unchanged: bool = false
     pub plan_selection: Option[str]
     pub plan_reads: PlanReads
+    pub interface: SelectedInterface
     pub runtime_key: str
     pub previous_link: Option[PreviousLinkMember]
 
@@ -173,12 +175,14 @@ pub def select_program_records(
     if not listing_refusals:
         if let Some(requirements) = plan_frames.value(graph, runtime_key, "runtime-requirements")?:
             selected_bodies.append(SelectedBodyPage(key=RUNTIME_REQUIREMENTS, value=requirements))
+    interface = SelectedInterface.select(graph, origin, ready)?
+    selected_bodies.extend(interface.inputs(graph, plan_frames)?)
     return Ok(SelectedProgramRecords(
         origin=origin, bodies=retained_bodies, pages=selected_bodies, checker_page_count=checker_page_count, ranked=checking,
         covered=covered, plan_records=plan_modules.records, kept_plans=plan_modules.kept,
         kept_plans_unchanged=plan_modules.kept_unchanged,
         plan_selection=expected_plan_selection,
-        runtime_key=runtime_key, previous_link=previous_link, plan_reads=plan_frames,
+        interface=interface, runtime_key=runtime_key, previous_link=previous_link, plan_reads=plan_frames,
     ))
 
 
