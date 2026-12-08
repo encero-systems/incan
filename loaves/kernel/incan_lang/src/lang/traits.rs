@@ -283,6 +283,7 @@ pub const fn rust_paths(id: TraitId) -> &'static [&'static str] {
     match id {
         TraitId::Default => &["core::default::Default", "std::default::Default"],
         TraitId::Clone => &["core::clone::Clone", "std::clone::Clone"],
+        TraitId::Eq => &["core::cmp::Eq", "std::cmp::Eq"],
         _ => &[],
     }
 }

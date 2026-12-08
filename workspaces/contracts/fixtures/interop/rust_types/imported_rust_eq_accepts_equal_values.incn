@@ -1,0 +1,11 @@
+# behavior: An imported Rust Eq bound accepts a concrete integer argument (#4161)
+# expect-stdout:
+#   1
+
+from rust::std::cmp import Eq as RustEq
+
+def needs_eq[T with RustEq](value: T) -> int:
+    return 1
+
+def main() -> None:
+    println(needs_eq(13))

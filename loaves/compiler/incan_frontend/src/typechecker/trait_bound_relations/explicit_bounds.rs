@@ -44,9 +44,9 @@ impl TypeChecker {
         {
             return GenericBoundTarget::Trait;
         }
-        match self.foreign_trait_bound_requires_native_check(bound) {
-            Some(true) => return GenericBoundTarget::Trait,
-            Some(false) => return GenericBoundTarget::Type,
+        match self.imported_native_bound(bound) {
+            Some((_, true)) => return GenericBoundTarget::Trait,
+            Some((_, false)) => return GenericBoundTarget::Type,
             None => {}
         }
         let is_active_type_param = self
@@ -136,10 +136,8 @@ impl TypeChecker {
         {
             return !matches!(self.derive_support(ty, derive), DeriveSupport::Missing(_));
         }
-        if let Some(defer) = self.foreign_trait_bound_requires_native_check(&bound.name) {
-            return defer
-                && (!bound.type_args.is_empty()
-                    || self.native_array_trait_evidence(ty, bound.name.trim_start_matches("::")) != Some(false));
+        if let Some((path, is_trait)) = self.imported_native_bound(&bound.name) {
+            return is_trait && (!bound.type_args.is_empty() || self.native_trait_evidence(ty, path) != Some(false));
         }
         if let Some(placeholder_name) = self.active_type_param_name(ty) {
             return self.active_type_param_satisfies_bound_info(placeholder_name, bound, bindings);
@@ -553,8 +551,8 @@ impl TypeChecker {
         if let Some(marker) = self.native_thread_marker(bound) {
             return self.native_thread_safety(ty, marker) != Some(false);
         }
-        if let Some(defer) = self.foreign_trait_bound_requires_native_check(bound) {
-            return defer && self.native_array_trait_evidence(ty, bound.trim_start_matches("::")) != Some(false);
+        if let Some((path, is_trait)) = self.imported_native_bound(bound) {
+            return is_trait && self.native_trait_evidence(ty, path) != Some(false);
         }
         if bound == builtin_traits::as_str(TraitId::Awaitable) {
             return self.type_satisfies_awaitable_bound(ty, None);
@@ -674,25 +672,23 @@ impl TypeChecker {
             .then_some(derive)
     }
 
-    /// Keep imported Rust bounds at the native validation boundary rather than requiring an Incan trait adoption.
-    ///
-    /// Rust decides whether the lowered scalar, container, or model implements the foreign trait. This does not
-    /// prove an implementation: lowering must retain the bound, and native compilation remains required. Positive
-    /// non-trait metadata rejects the bound; local Incan traits never enter this path, even when names coincide.
-    pub(super) fn foreign_trait_bound_requires_native_check(&self, bound: &str) -> Option<bool> {
+    /// Resolve an imported bound to its retained Rust path and whether it names a trait. The checker uses that
+    /// identity for available proof and preserves undecided obligations for native validation.
+    fn imported_native_bound<'scope>(&'scope self, bound: &'scope str) -> Option<(&'scope str, bool)> {
         // Absolute Rust paths are produced from resolved imports and retained in checked provider signatures.
         // Native Incan module paths use dot notation, so this does not bypass nominal source-trait validation.
-        if bound.starts_with("::") {
-            return Some(true);
+        if let Some(path) = bound.strip_prefix("::") {
+            return Some((path, true));
         }
         let symbol = self.lookup_symbol(bound)?;
         let SymbolKind::RustItem(info) = &symbol.kind else {
             return None;
         };
-        Some(
+        Some((
+            &info.path,
             info.metadata
                 .as_ref()
                 .is_none_or(|metadata| matches!(metadata.kind, incan_lang::interop::RustItemKind::Trait(_))),
-        )
+        ))
     }
 }
