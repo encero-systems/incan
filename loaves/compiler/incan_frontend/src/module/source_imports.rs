@@ -380,15 +380,19 @@ pub(super) fn discover_source_root_from_layout(base_dir: &Path) -> PathBuf {
 /// Resolve one of a standard package's own modules under its physical source root.
 ///
 /// The caller checks namespace ownership and strips `std`. A directory's standard prelude and the namespace it
-/// defines share one logical module identity, just as they do in a published standard Loaf.
-pub fn resolve_source_module_path(source_root: &Path, segments: &[String]) -> Option<SourceModuleRef> {
+/// defines share one logical module identity. Record each absent candidate before the chosen file.
+pub fn resolve_standard_source_module(
+    source_root: &Path,
+    segments: &[String],
+    probes: &mut Vec<PathBuf>,
+) -> Option<SourceModuleRef> {
     let mut candidates = vec![segments.to_vec()];
     if !segments.is_empty() && segments != [stdlib::STDLIB_PRELUDE_SEGMENT] {
         let mut prelude = segments.to_vec();
         prelude.push(stdlib::STDLIB_PRELUDE_SEGMENT.to_owned());
         candidates.push(prelude);
     }
-    resolve_first_source_candidate(source_root, Some(source_root), &candidates, &mut Vec::new())
+    resolve_first_source_candidate(source_root, Some(source_root), &candidates, probes)
 }
 
 /// Resolve the first candidate path that exists under `base`, appending each absent path looked for to `probes`.
