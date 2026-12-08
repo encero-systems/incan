@@ -17,6 +17,17 @@ use crate::symbols::ResolvedType;
 /// Frontiers after a pattern succeeds and fails, plus any aliases scoped to the successful branch.
 pub(super) type ConditionEdges = (Vec<usize>, Vec<usize>, Vec<CanonicalSymbolId>);
 
+/// How a continuing match arm supplies its selected result.
+#[derive(Clone, Copy)]
+pub(super) enum MatchUse<'a> {
+    /// Only the arm's effects are observed.
+    Statement,
+    /// The classified payload is transferred to the destination.
+    Bind(&'a CanonicalSymbolId),
+    /// Each selected result transfers or copies into its checked storage type.
+    Store(&'a ResolvedType),
+}
+
 /// One evaluation of a pattern's subject and the dependencies any selected payload retains.
 struct PatternSource {
     place: Option<Path>,
@@ -391,10 +402,10 @@ impl Builder<'_> {
         &mut self,
         scrutinee: &Spanned<Expr>,
         arms: &[Spanned<MatchArm>],
-        assignment_payload: Option<&CanonicalSymbolId>,
+        usage: MatchUse<'_>,
         incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
-        if let Some(outgoing) = self.dictionary_match(scrutinee, arms, incoming.clone())? {
+        if let Some(outgoing) = self.dictionary_match(scrutinee, arms, usage, incoming.clone())? {
             return Ok(outgoing);
         }
         let (evaluated, subject) = self.match_source(scrutinee, incoming, false)?;
@@ -410,7 +421,7 @@ impl Builder<'_> {
                 ..PatternArm::default()
             };
             let arm_input = self.match_arm_pattern(&arm.node.pattern, &subject, &mut pattern_arm, remaining.clone())?;
-            if let Some(payload) = assignment_payload {
+            if let MatchUse::Bind(payload) = usage {
                 self.constrained.insert(Root::Binding(payload.clone()));
             }
             let arm_input = if let Some(guard) = &arm.node.guard {
@@ -421,24 +432,7 @@ impl Builder<'_> {
                 arm_input
             };
             let arm_input = self.after_pattern_guard(&mut pattern_arm, arm_input);
-            let continuing = match &arm.node.body {
-                MatchBody::Expr(value) => self.expression(
-                    value,
-                    arm_input,
-                    assignment_payload
-                        .is_some_and(|payload| self.checker.type_info.resolved_identity(value.span) == Some(payload)),
-                )?,
-                MatchBody::Block(body) => {
-                    let continuing = self.block(body, arm_input)?;
-                    if assignment_payload.is_some() && !continuing.is_empty() {
-                        return Err(Unavailable {
-                            span: arm.span,
-                            reason: "classified match fallback arm does not terminate".into(),
-                        });
-                    }
-                    continuing
-                }
-            };
+            let continuing = self.match_arm_body(arm, usage, arm_input)?;
             self.leave_pattern_bindings(&pattern_arm.aliases);
             if !continuing.is_empty() {
                 ends.push(self.carrier_state());
@@ -447,6 +441,34 @@ impl Builder<'_> {
         }
         self.join_carrier_states(&entry, &ends);
         Ok(outgoing)
+    }
+
+    /// Project the selected arm into the checked destination, or evaluate only its effects in statement position.
+    pub(super) fn match_arm_body(
+        &mut self,
+        arm: &Spanned<MatchArm>,
+        usage: MatchUse<'_>,
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        match (&arm.node.body, usage) {
+            (MatchBody::Expr(value), MatchUse::Store(destination)) => self.stored_value(value, destination, incoming),
+            (MatchBody::Expr(value), MatchUse::Bind(payload)) => self.expression(
+                value,
+                incoming,
+                self.checker.type_info.resolved_identity(value.span) == Some(payload),
+            ),
+            (MatchBody::Expr(value), MatchUse::Statement) => self.expression(value, incoming, false),
+            (MatchBody::Block(body), _) => {
+                let continuing = self.block(body, incoming)?;
+                if matches!(usage, MatchUse::Bind(_)) && !continuing.is_empty() {
+                    return Err(Unavailable {
+                        span: arm.span,
+                        reason: "classified match fallback arm does not terminate".into(),
+                    });
+                }
+                Ok(continuing)
+            }
+        }
     }
 
     /// Evaluate the subject and select its checked storage, view, or physical carrier once for all arms.

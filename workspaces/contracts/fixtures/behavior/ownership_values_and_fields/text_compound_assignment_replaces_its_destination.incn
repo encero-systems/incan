@@ -1,0 +1,12 @@
+# behavior: Text compound assignment reads the right operand and replaces the destination with concatenated text
+# expect-stdout:
+#   ink/well
+#   /well
+
+def main() -> None:
+    tail = "/well"
+    selected_tail = tail
+    mut title = "ink"
+    title += selected_tail
+    println(title)
+    println(tail)

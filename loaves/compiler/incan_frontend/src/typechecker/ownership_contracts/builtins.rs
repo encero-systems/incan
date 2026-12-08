@@ -5,6 +5,7 @@ use incan_lang::lang::builtins::BuiltinMethodId;
 use incan_lang::lang::surface::bytes_methods::BytesMethodId;
 use incan_lang::lang::surface::constructors::{self, ConstructorId};
 use incan_lang::lang::surface::dict_methods::DictMethodId;
+use incan_lang::lang::surface::frozen_bytes_methods::FrozenBytesMethodId;
 use incan_lang::lang::surface::iterator_methods::IteratorMethodId;
 use incan_lang::lang::surface::option_methods::OptionMethodId;
 use incan_lang::lang::surface::result_methods::ResultMethodId;
@@ -32,6 +33,8 @@ pub(super) fn observes_inputs(operation: BuiltinMethodId, arguments: &[CallArg])
         operation,
         BuiltinMethodId::Str(_)
             | BuiltinMethodId::FrozenStr(_)
+            | BuiltinMethodId::Bytes(BytesMethodId::Decode)
+            | BuiltinMethodId::FrozenBytes(FrozenBytesMethodId::Decode)
             | BuiltinMethodId::Float(..)
             | BuiltinMethodId::IntegerHelper(..)
             | BuiltinMethodId::NumericResize(..)

@@ -891,7 +891,11 @@ fn validate_invocations(graph: &Graph) -> Result<(), InvalidGraph> {
                         expression,
                         invocation,
                     } = &loan.source.root
-                        && (owner != &graph.owner || expression != &argument.span || invocation != span)
+                        && (owner != &graph.owner
+                            || !((*expression == argument.span && invocation == span)
+                                || (loan.parent.is_some()
+                                    && argument.span.start <= invocation.start
+                                    && invocation.end <= argument.span.end)))
                     {
                         return Err(InvalidGraph("argument temporary belongs to another invocation"));
                     }

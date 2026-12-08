@@ -1,0 +1,13 @@
+# behavior: An annotated local keeps the borrowed native value returned from its owner's selected signature
+# expect-stdout:
+#   17
+
+from rust::std::sync import Arc
+from rust::std::sync::atomic import AtomicUsize, Ordering
+
+def main() -> None:
+    value: usize = 17
+    initial = value
+    owner = Arc.new(AtomicUsize.new(initial))
+    let counter: Borrowed[AtomicUsize] = owner.as_ref()
+    println(int(counter.load(Ordering.SeqCst)))

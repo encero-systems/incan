@@ -248,6 +248,16 @@ impl Builder<'_> {
             }
             return Ok((incoming, false));
         }
+        // A selected native reference already has an evaluated value. Retain the loan with that local slot:
+        // the owner may be a native wrapper with a different layout from the borrowed referent.
+        if (self.prospective || self.checker.native_borrow_pass)
+            && let Some(relation) = self.native_result_relation(&assignment.value)?
+        {
+            let (incoming, loans) = self.evaluate_native_result(&assignment.value, &relation, incoming)?;
+            self.root(root, assignment.name_span)?;
+            self.retain_dependent_local(assignment, root, loans, "native borrowed result local")?;
+            return Ok((incoming, true));
+        }
         let element = self
             .checker
             .type_info
@@ -494,6 +504,15 @@ impl Builder<'_> {
         loans: Vec<LoanId>,
         subject: &str,
     ) -> Result<(), Unavailable> {
+        if loans
+            .iter()
+            .any(|id| matches!(self.graph.loans[id.0].source.root, Root::Temporary { .. }))
+        {
+            return Err(Unavailable {
+                span: assignment.value.span,
+                reason: "a local cannot retain a loan of statement temporary storage".into(),
+            });
+        }
         if self.graph.dependent_locals.insert(root.clone(), loans).is_some() {
             return Err(Unavailable {
                 span: assignment.name_span,
@@ -637,7 +656,7 @@ impl Builder<'_> {
         ))
     }
 
-    /// Primitive scalar compound assignment reads its selected target before the right operand, then writes the
+    /// Builtin compound assignment reads its selected target before the right operand, then writes the
     /// same place. Overloaded operators remain calls whose access contract cannot be inferred from their spelling.
     pub(super) fn compound_assignment(
         &mut self,
@@ -665,9 +684,16 @@ impl Builder<'_> {
         let checked_local_list = identity.kind == SemanticSourceTargetKind::Local
             && !self.aliases.contains_key(&identity)
             && assignment.op == crate::ast::CompoundOp::Add
-            && matches!(target, Some(ResolvedType::Generic(name, _)) if name == "List")
+            && matches!(target, Some(ResolvedType::Generic(name, _))
+                if incan_lang::lang::types::collections::from_str(name)
+                    == Some(incan_lang::lang::types::collections::CollectionTypeId::List))
             && info.expr_type(assignment.value.span) == target;
-        if info.resolved_operator_call(span).is_some() || (!scalar && !checked_local_list) {
+        let checked_text = target == Some(&ResolvedType::Str)
+            && assignment.op == crate::ast::CompoundOp::Add
+            && info
+                .expr_type(assignment.value.span)
+                .is_some_and(super::super::super::helpers::is_str_like);
+        if info.resolved_operator_call(span).is_some() || (!scalar && !checked_local_list && !checked_text) {
             return Err(Unavailable {
                 span,
                 reason: "compound operator needs selected callable access facts".into(),
@@ -906,7 +932,7 @@ impl Builder<'_> {
             Statement::Expr(Spanned {
                 node: Expr::Match(scrutinee, arms),
                 ..
-            }) => self.match_statement(scrutinee, arms, None, incoming),
+            }) => self.match_statement(scrutinee, arms, matches::MatchUse::Statement, incoming),
             // A discarded returned view still borrows its source for the call; its result loan is never used. A
             // discarded call that carries a view drops its carrier the same way, with its view and its error.
             Statement::Expr(value) => match self.view_source(value)? {
