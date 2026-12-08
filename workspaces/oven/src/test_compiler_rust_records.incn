@@ -7,7 +7,9 @@ from std.testing import fixture
 from compiler_rust_records import own_rust_slot
 from files import make_directory, parse_json, write
 from lowering_record_fixtures import lowering_example_run, proof_count, stop_example_engine
+from rust_library_item_paths import linked_record_path
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from toolchain_types import NativeCrate
 
 
 pub def test_rust_edits_reach_only_the_owners_that_read_the_items() -> Result[None, str]:
@@ -90,3 +92,12 @@ def private_resident_scratch() -> None:
     open_resident_scratch()
     yield None
     close_resident_scratch()
+
+
+pub def test_a_renamed_native_binding_uses_its_producers_record_path() -> None:
+    """A consumer alias does not rename the declaration set published with the compiled library."""
+    directory = Path("published")
+    expected = directory.joinpath("producer.incngraph.rustabi")
+    for archive in ["libproducer.rlib", "libproducer-123.rlib", "libproducer-123.dylib"]:
+        binding = NativeCrate(name="renamed", path=directory.joinpath(archive).0)
+        assert linked_record_path(binding).0 == expected.0

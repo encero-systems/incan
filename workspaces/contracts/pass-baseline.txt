@@ -477,6 +477,7 @@ format/strings/spellings
 graph/cli/invalid
 graph/incan/admitted_relationships
 graph/incan/relationships
+graph/rust/mixed_receipt
 graph/rust/relationships
 interop/calls/borrowed_reader_source_signature_refused
 interop/calls/generic_receiver
@@ -712,3 +713,4 @@ behavior/ownership_values_and_fields/generic_result_keeps_callable_aliases
 behavior/ownership_values_and_fields/result_map_err_keeps_its_callback_inputs
 behavior/ownership_values_and_fields/temporary_receiver_lives_through_its_call
 behavior/ownership_values_and_fields/debug_format_reads_its_checked_operand
+interop/calls/consumer_rust_reexport

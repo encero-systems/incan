@@ -36,6 +36,7 @@ from rust_units import build_dependencies, closure_search
 from rust_build import BuiltUnit, RustBuild, facet_bindings, incan_artifacts
 from rust_registry import bind_installed_standard_registry, read_registry_units, registry_selection, selected_registry
 from rust_manifest import rust_facet
+from rust_library_items import linked_record_sets
 from registry_units import RegistryUnits
 from rust_target import target_configuration
 from search_index import search_index
@@ -51,7 +52,7 @@ from native_references import closure_reference, native_anchors
 from unit_compiler import PreparedUnitCompletion, compile_prepared_unit_completion
 from provider_body_work import ProviderBodyWork
 from callable_products import retain_callable_products
-from compiler_rust_records import bind_provider_rust_records, bind_request_rust_records
+from compiler_rust_records import bind_provider_rust_records, bind_request_rust_records, supports_rust_records
 from provider_call_shapes import (
     LIBRARY_CALL_SHAPES_PROFILE,
     PROVIDER_CALL_SHAPES,
@@ -462,6 +463,8 @@ pub def prepare_linked_inputs(
     if len(toolchain.compiler_facts) != len(toolchain.rust_abi) + 1:
         for cache in unit.rust_abi:
             admit_fact(Path(cache))?
+    if supports_rust_records(toolchain):
+        unit.rust_abi = linked_record_sets(unit.externs, unit.rust_crates, unit.rust_abi)?
     return Ok(unit)
 
 
