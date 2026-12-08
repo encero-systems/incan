@@ -1,0 +1,6 @@
+"""Provider surface for the helper refusal."""
+
+pub const marker: int = 0
+
+def helper() -> int:
+    return 17

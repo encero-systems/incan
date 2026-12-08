@@ -44,10 +44,11 @@ pub(in crate::library_manifest) fn validate_vocabulary(
     sha256_digest("native vocabulary unit identity", &desugarer.unit_identity, false)
         .map_err(LibraryManifestError::Invalid)?;
 
-    if desugarer.abi_version != incan_vocab::VOCAB_SYNTAX_VERSION {
+    if !incan_vocab::supports_vocab_syntax(desugarer.abi_version) {
         return Err(LibraryManifestError::Invalid(format!(
-            "vocabulary syntax version {}; supported version {}; rebuild the Loaf",
+            "vocabulary syntax version {}; supported version {} or {}; rebuild the Loaf",
             desugarer.abi_version,
+            incan_vocab::LEGACY_VOCAB_SYNTAX_VERSION,
             incan_vocab::VOCAB_SYNTAX_VERSION
         )));
     }

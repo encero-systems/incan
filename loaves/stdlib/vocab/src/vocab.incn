@@ -73,7 +73,7 @@ pub from std.primitives.vocab import (
 )
 # Compatibility constants mirror the primitive authority; importing a const creates a second public declaration.
 pub const VOCAB_METADATA_VERSION: int = 1
-pub const VOCAB_SYNTAX_VERSION: int = 3
+pub const VOCAB_SYNTAX_VERSION: int = 4
 
 
 pub def registration_metadata(registration: VocabRegistration) -> JsonValue:
