@@ -1,0 +1,74 @@
+"""Client waits end with the named process even when an inherited descriptor stays open."""
+
+from rust::std::os::unix::net import UnixStream
+from rust::std::process import Command, id
+from rust::std::thread import sleep, spawn
+from rust::std::time import Duration, Instant
+from pub::incan_platform.error_text import io_result
+from pub::incan_platform.ipc import Connection
+from core_process import capture_command
+from scratch import scratch_directory
+
+
+pub def test_a_client_stops_waiting_for_a_dead_compiler_with_an_open_socket() -> Result[None, str]:
+    """A surviving socket end cannot stand in for the selected compiler process after its exit."""
+    receiver, keeper = UnixStream.pair().map_err((error) => str(error))?
+    mut client = Connection.from_stream(receiver)?
+    mut command = Command.new("/bin/sleep")
+    command.arg("1")
+    mut child = command.spawn().map_err((error) => str(error))?
+    client.watch_process(int(child.id()), "compiler worker")?
+    received = client.receive()
+    _ = child.wait().map_err((error) => str(error))?
+    assert Connection.from_stream(keeper)?.descriptor() >= 0
+    match received:
+        Ok(_) => return Err("a dead compiler answered")
+        Err(reason) => assert "compiler worker" in reason and "exited or was replaced" in reason, reason
+    return Ok(None)
+
+
+pub def test_a_client_stops_waiting_for_an_engine_that_loses_its_lock() -> Result[None, str]:
+    """The same process can remain live after withdrawing its authority to answer as the engine."""
+    scratch = scratch_directory()?
+    lifetime = scratch.path().joinpath("engine.lock")
+    mut held = Some(io_result(lifetime.lock_exclusive())?)
+    receiver, keeper = UnixStream.pair().map_err((error) => str(error))?
+    mut client = Connection.from_stream(receiver)?
+    client.watch_process(int(id()), "engine", lifetime.0)?
+    assert held is not None
+    held = None
+    match client.receive():
+        Ok(_) => return Err("an engine that released its lock answered")
+        Err(reason) => assert "engine" in reason and "released its lifetime lock" in reason, reason
+    assert Connection.from_stream(keeper)?.descriptor() >= 0
+    return Ok(None)
+
+
+pub def test_socket_close_can_end_a_read_from_another_thread() -> Result[None, str]:
+    """A read waiting for bytes releases the mutex, so close can wake it without help from the peer."""
+    receiver, keeper = UnixStream.pair().map_err((error) => str(error))?
+    mut client = Connection.from_stream(receiver)?
+    client.watch_process(int(id()), "reader fixture")?
+    read_end = client.clone()
+    reading = spawn(() => read_end.receive().is_err())
+    sleep(Duration.from_millis(25))
+    client.close()?
+    match reading.join():
+        Ok(closed) => assert closed, "a closed socket returned a frame"
+        Err(_) => return Err("the reader thread panicked")
+    assert Connection.from_stream(keeper)?.descriptor() >= 0
+    return Ok(None)
+
+
+pub def test_cold_capture_ends_when_the_compiler_exits_with_inherited_streams() -> Result[None, str]:
+    """Both captured streams finish at the foreground child's exit while a descendant retains their descriptors."""
+    scratch = scratch_directory()?
+    mut command = Command.new("/bin/sh")
+    command.current_dir(scratch.path().0)
+    command.args(["-c", "(sleep 5; printf late) & printf early; printf error >&2"])
+    began = Instant.now()
+    status, stdout, stderr = capture_command(command, "cold compiler fixture")?
+    assert status.success()
+    assert stdout == b"early" and stderr == b"error"
+    assert began.elapsed().as_secs() < 5
+    return Ok(None)
