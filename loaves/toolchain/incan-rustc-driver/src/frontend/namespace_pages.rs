@@ -587,11 +587,12 @@ impl NamespacePages {
                     admit_layouts(ir, &planning, &mut recorded)?;
                 }
                 let rebound = Arc::new(program.rebound_calls.remove(Path::new(path)).unwrap_or_default());
-                recorded.select_plan_frames(ir.module_id.path(), planning, Arc::clone(&rebound))?;
+                recorded.select_plan_frames(ir.module_id.path(), planning.clone(), Arc::clone(&rebound))?;
                 if let Some(namespace) = deferred {
                     let executable = super::namespace_preparation::SelectedExecutable {
                         namespace,
                         rebindings: rebound,
+                        planning,
                     };
                     recorded.select_executable(ir.module_id.path().to_owned(), Arc::new(executable))?;
                 }

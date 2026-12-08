@@ -105,6 +105,17 @@ pub fn apply_body_call_rebindings(body: &mut bir::Body, changed: &CallRebindings
     visit_parameter_defaults(body, &mut replace);
 }
 
+/// Apply the same checked locators when an omitted argument opens its independently retained default.
+pub fn apply_default_call_rebindings(default: &mut bir::DefaultComputation, changed: &CallRebindings) {
+    if !changed.is_empty() {
+        refresh_statements(&mut default.stmts, &mut |previous| {
+            if let Some(target) = changed.get(previous) {
+                *previous = target.clone();
+            }
+        });
+    }
+}
+
 /// Record each positioned import locator a retained namespace could rebind. The executable adapter applies
 /// relocations through the same slots when an actual displacement is selected.
 pub fn retained_dependency_call_targets(module: &mut bir::BodyIrModule) -> BTreeSet<CanonicalSymbolId> {

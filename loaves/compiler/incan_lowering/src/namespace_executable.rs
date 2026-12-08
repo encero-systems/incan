@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use incan_semantics_core::body_ir::Body;
+use incan_semantics_core::body_ir::{Body, CallableParamDefault, DefaultComputation};
 
 use crate::classes::body_module_identity;
 use crate::nominal_records::RecordedLayouts;
@@ -30,6 +30,9 @@ impl NamespaceBodyDemand {
 pub trait NamespaceExecutableSource: std::fmt::Debug + Send + Sync {
     /// Materialize a selected callable while keeping its current prepared signature and specialization.
     fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Body, String>;
+
+    /// Restore the selected source default without requesting the callee's executable statements.
+    fn source_default<'a>(&'a self, frame: &'a Body, slot: usize) -> Result<Cow<'a, DefaultComputation>, String>;
 }
 
 impl RecordedLayouts {
@@ -47,6 +50,23 @@ impl RecordedLayouts {
         match self.executables.get(&owner) {
             Some(source) => source.demand(body, demand).map(Cow::Owned),
             None => Ok(Cow::Borrowed(body)),
+        }
+    }
+
+    /// Demand a source default only after lowering has identified an omitted argument.
+    pub(crate) fn source_default<'a>(
+        &'a self,
+        body: &'a Body,
+        slot: usize,
+        inline: &'a DefaultComputation,
+    ) -> Result<Cow<'a, DefaultComputation>, String> {
+        if self.executables.is_empty() || body.canonical.is_none() {
+            return Ok(Cow::Borrowed(inline));
+        }
+        let owner = body_module_identity(body)?;
+        match self.executables.get(&owner) {
+            Some(source) => source.source_default(body, slot),
+            None => Ok(Cow::Borrowed(inline)),
         }
     }
 }
