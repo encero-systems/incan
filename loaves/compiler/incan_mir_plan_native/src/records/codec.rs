@@ -4,9 +4,7 @@ use std::collections::BTreeSet;
 
 use crate::nominal::{NominalKind, NominalReference, ProductNominal};
 use crate::plan::{Function, Plan};
-use crate::records::function::{
-    decode_noted_product, decode_noted_runtime, encode_product, encode_runtime, product_nominals,
-};
+use crate::records::function::{decode_noted_product, decode_noted_runtime, encode_interface_function, encode_runtime};
 use crate::records::layout::{
     decode_enums, decode_models, decode_zip_carriers, encode_enums, encode_models, encode_zip_carriers,
 };
@@ -90,29 +88,9 @@ pub fn encode_entry_binding(entry: &str, inputs: &[String]) -> Result<Vec<u8>, S
 
 /// Encode one complete plan or explicitly refuse a field the codec cannot preserve.
 ///
-/// Each function's product names its models and enums by their interface declaration names.
+/// Each function names its models and enums by their interface declaration names. Owner-local demands and carried
+/// frames belong to keyed products. The interface already has its own runtime and function tables.
 pub fn encode_record_plan(plan: &Plan) -> Result<Vec<u8>, String> {
-    let mut functions = Vec::with_capacity(plan.functions.len());
-    let mut references = Vec::with_capacity(plan.functions.len());
-    for function in &plan.functions {
-        let named = product_nominals(function, &[], &[])?;
-        functions.push(encode_product(function, &[], &interface_nominals(plan, &named)?, &[])?);
-        references.push(named);
-    }
-    encode_record_plan_products(plan, functions, references)
-}
-
-/// Encode a complete interface while retaining its keyed function-product bytes in declaration order.
-///
-/// A product's runtime list is the lowering demand its declaration recorded. The unit's resolved runtime inventory is
-/// a separate interface field, so a keyed product never carries another declaration's requirements. A product names
-/// declarations, never positions; `references` binds each product's ordinals to this interface's own tables, and is
-/// empty only when no product names a model or enum.
-pub fn encode_record_plan_products(
-    plan: &Plan,
-    functions: Vec<Vec<u8>>,
-    references: Vec<Vec<NominalReference>>,
-) -> Result<Vec<u8>, String> {
     let counts = [
         ("statics", plan.statics.len()),
         ("exports", plan.exports.len()),
@@ -126,17 +104,14 @@ pub fn encode_record_plan_products(
     if plan.functions.is_empty() {
         return Err("native-interface refuses an empty plan".to_owned());
     }
-    if functions.len() != plan.functions.len() {
-        return Err("native-interface product count differs from its plan functions".to_owned());
+    let mut functions = Vec::with_capacity(plan.functions.len());
+    let mut references = Vec::with_capacity(plan.functions.len());
+    for function in &plan.functions {
+        let (encoded, named) = encode_interface_function(function, |named| interface_nominals(plan, named))
+            .map_err(|error| format!("{}: {error}", function.name))?;
+        functions.push(encoded);
+        references.push(named);
     }
-    if !references.is_empty() && references.len() != functions.len() {
-        return Err("native-interface product references differ from its plan functions".to_owned());
-    }
-    let references = if references.is_empty() {
-        vec![Vec::new(); functions.len()]
-    } else {
-        references
-    };
     let stored = StoredPlan {
         functions,
         references,
@@ -202,11 +177,6 @@ fn decode_noted_record_plan(encoded: &[u8]) -> Result<(Plan, Vec<String>), Strin
     plan.programs = stored.programs;
     plan.zip_carriers = zip_carriers;
     Ok((plan, crates))
-}
-
-/// Expose the whole interface's ordered function contributions for byte-equivalence checks.
-pub fn record_plan_products(encoded: &[u8]) -> Result<Vec<Vec<u8>>, String> {
-    Ok(read_plan(encoded)?.functions)
 }
 
 /// Name each referenced interface declaration by its native declaration name.

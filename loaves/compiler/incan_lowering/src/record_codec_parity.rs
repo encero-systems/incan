@@ -101,17 +101,11 @@ fn lowering_events_read_back_unchanged() -> Result<(), String> {
 /// Check a native interface and a list of admitted definitions against the records they were encoded from.
 #[test]
 fn interfaces_and_definitions_read_back_unchanged() -> Result<(), String> {
-    let interface = native::NativeInterface {
-        entry: "main".into(),
-        plan: vec![9, 8, 7],
-    };
+    let interface = native::NativeInterface { plan: vec![9, 8, 7] };
     let encoded = native::encode_native_interface(&interface).map_err(|error| format!("interface: {error}"))?;
     let read =
         native::decode_native_interface(&encoded).map_err(|error| format!("the interface reads back: {error}"))?;
-    assert_eq!(
-        (read.entry, read.plan),
-        (interface.entry.clone(), interface.plan.clone())
-    );
+    assert_eq!(read.plan, interface.plan);
     assert_eq!(
         native::decode_native_interface(&encoded).map_err(|error| format!("round trip: {error}"))?,
         interface

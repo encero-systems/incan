@@ -16,7 +16,7 @@ use crate::body::{
 };
 use crate::nominal::{
     NominalKind, NominalReference, NominalRemap, ProductNominal, UnitNominals, binding_remap, capture_remap,
-    preserving_remap, resolve_nominals,
+    preserving_remap, remap_leaf, resolve_nominals,
 };
 use crate::plan::{ExternalFunction, Function, FunctionSlot, GenericLoan};
 use crate::positions::{PositionChange, WirePositions};
@@ -109,6 +109,19 @@ pub fn encode_product(
         return Err("native product round trip changed its helper frames".to_owned());
     }
     Ok(text)
+}
+
+/// Encode one function in declaration order with the interface's own names for its nominal references. The caller
+/// loss-checks the complete interface after assembling its independently encoded tables.
+pub(crate) fn encode_interface_function(
+    function: &Function,
+    declaration_names: impl FnOnce(&[NominalReference]) -> Result<Vec<ProductNominal>, String>,
+) -> Result<(Vec<u8>, Vec<NominalReference>), String> {
+    let mut remap = capture_remap();
+    let mut stored = stored_product(function, &[], &[], &mut remap)?;
+    stored.nominals = declaration_names(&remap.references)?;
+    let encoded = write_wire(PRODUCT_ROOT, &STORED_PRODUCT_SCHEMA, wire_stored_product(&stored)?)?;
+    Ok((encoded, remap.references))
 }
 
 /// Compare the whole plan's exact encoded function, helper frames and demand with an admitted capture.
@@ -427,6 +440,19 @@ pub struct RestoredSlot {
 }
 
 impl PlacedRecord {
+    /// Authenticate a placed product's declaration and helper frames against its unit positions. The unit interface
+    /// uses the assembled plan, so this check does not serialize the placed product again.
+    pub fn verify_function(&self, references: &[NominalReference], function: &Function) -> Result<Vec<String>, String> {
+        let (restored, _, _) = restore_noted_product(&self.stored, references, None)?;
+        if restored != *function {
+            return Err(format!(
+                "admitted plan function {} differs from its unit plan",
+                function.name
+            ));
+        }
+        Ok(self.stored.frames.iter().map(|frame| frame.name.clone()).collect())
+    }
+
     /// The declarations the product names, in its ordinal order.
     pub fn nominals(&self) -> &[ProductNominal] {
         &self.stored.nominals
@@ -998,6 +1024,11 @@ fn store_target(target: &CalleeKind, remap: &mut NominalRemap) -> Result<StoredT
         CalleeKind::LinkedStaticMethod(path, name) => {
             StoredTarget::LinkedStaticMethod(store_binding(path)?, name.clone())
         }
+        CalleeKind::SpawnGenerator(name, leaf, depth) => {
+            StoredTarget::SpawnGenerator(name.clone(), remap_leaf(leaf, remap)?, *depth)
+        }
+        CalleeKind::YieldGenerator(leaf, depth) => StoredTarget::YieldGenerator(remap_leaf(leaf, remap)?, *depth),
+        CalleeKind::CollectGenerator(leaf, depth) => StoredTarget::CollectGenerator(remap_leaf(leaf, remap)?, *depth),
         _ => return store_closure_target(target, remap),
     })
 }
@@ -1068,6 +1099,11 @@ fn restore_target(target: &StoredTarget, remap: &mut NominalRemap) -> Result<Cal
         StoredTarget::LinkedStaticMethod(path, name) => {
             CalleeKind::LinkedStaticMethod(restore_named_binding(path, remap)?, name.clone())
         }
+        StoredTarget::SpawnGenerator(name, leaf, depth) => {
+            CalleeKind::SpawnGenerator(name.clone(), remap_leaf(leaf, remap)?, *depth)
+        }
+        StoredTarget::YieldGenerator(leaf, depth) => CalleeKind::YieldGenerator(remap_leaf(leaf, remap)?, *depth),
+        StoredTarget::CollectGenerator(leaf, depth) => CalleeKind::CollectGenerator(remap_leaf(leaf, remap)?, *depth),
     })
 }
 

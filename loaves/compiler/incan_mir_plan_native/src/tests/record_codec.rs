@@ -1,17 +1,60 @@
 //! Complete native-interface round trips include SDK layouts and selected entries, not only function instructions.
 
-use super::support::empty_function;
-use crate::body::Parameter;
+use super::support::{block, empty_function, place_at};
+use crate::body::{Callee, CalleeKind, Parameter, Projection, Terminator, TerminatorKind, Unwind};
+use crate::nominal::{NominalKind, ProductNominal};
 use crate::plan::{Carrier, EnumDeclaration, EnumVariant, ExternalFunction, ModelDeclaration, Plan};
 use crate::record_types::{CheckedPrimitiveType, CheckedType};
-use crate::records::codec::{
-    decode_record_plan, encode_record_plan, encode_record_plan_products, record_plan_products,
-};
-use crate::records::function::encode_product;
+use crate::records::codec::{decode_record_plan, encode_record_plan};
+use crate::records::function::{decode_product, encode_product, product_nominals};
 use crate::records::plan_function::LoweringDemands;
 use crate::types::{ListLeaf, PlanType, TupleElement, source_span};
 use crate::wire::read_wire;
 use incan_lang::lang::derives::{self, DeriveId};
+
+/// Generator calls keep the producer name and relocate their yield carrier like any other nominal.
+#[test]
+fn generator_calls_round_trip_with_other_revised_targets() -> Result<(), String> {
+    let span = source_span("generator_calls.incn", 1, 1);
+    let mut function = empty_function("main", PlanType::Unit, &span);
+    let leaf = ListLeaf::Model(4, "Item".into());
+    for kind in [
+        CalleeKind::SpawnGenerator("items".into(), leaf.clone(), 2),
+        CalleeKind::YieldGenerator(leaf.clone(), 2),
+        CalleeKind::CollectGenerator(leaf, 2),
+        CalleeKind::CallExclusiveClosure(vec![PlanType::Unit]),
+    ] {
+        let call = TerminatorKind::Call(
+            Callee {
+                kind,
+                span: span.clone(),
+            },
+            Vec::new(),
+            place_at(0, Projection::Whole, &span),
+            0,
+            Unwind::Continue,
+        );
+        function.blocks.push(block(
+            Vec::new(),
+            Terminator {
+                kind: call,
+                span: span.clone(),
+            },
+            &span,
+        ));
+    }
+    let names = [ProductNominal {
+        kind: NominalKind::Model,
+        identity: "Item".into(),
+        digest: "checked Item".into(),
+    }];
+    let references = product_nominals(&function, &[], &[])?;
+    assert_eq!(references.len(), 1);
+    assert_eq!(references[0].index, 4);
+    let product = encode_product(&function, &[], &names, &[])?;
+    assert!(decode_product(&product, &references)?.0 == function);
+    Ok(())
+}
 
 /// Concrete collection fields, uninhabited aggregate slots and typed enum witnesses survive the complete-plan check.
 #[test]
@@ -76,9 +119,9 @@ fn complete_plan_round_trip() -> Result<(), String> {
     Ok(())
 }
 
-/// A runtime demand owned by the second declaration stays on that exact keyed product in the whole plan.
+/// A keyed product owns its own demand. The interface independently holds the resolved runtime inventory.
 #[test]
-fn whole_plan_keeps_keyed_product_bytes() -> Result<(), String> {
+fn whole_plan_keeps_its_own_runtime_inventory() -> Result<(), String> {
     let span = source_span("keyed_products.incn", 1, 1);
     let first = empty_function("first", PlanType::Unit, &span);
     let second = empty_function("second", PlanType::Unit, &span);
@@ -104,18 +147,15 @@ fn whole_plan_keeps_keyed_product_bytes() -> Result<(), String> {
         encode_product(&second, &second_runtime, &[], &[])?,
     ];
     let plan = Plan::new(Vec::new(), Vec::new(), vec![first, second], second_runtime, span);
-    let encoded = encode_record_plan_products(&plan, keyed.clone(), Vec::new())?;
+    let encoded = encode_record_plan(&plan)?;
     assert!(encoded.starts_with(b"CRMB"));
     assert!(keyed[0].starts_with(b"CRMB") && keyed[1].starts_with(b"CRMB"));
-    assert!(record_plan_products(&encoded)? == keyed);
+    assert!(decode_record_plan(&encoded)? == plan);
+    assert_eq!(decode_product(&keyed[1], &[])?.1, plan.externals);
     let schema = &crate::records::wire_schema::STORED_PRODUCT_SCHEMA;
     assert!(
         read_wire(&keyed[0], b"mirpln\x00", schema).is_err(),
         "a function product was accepted under the unit plan selector"
-    );
-    assert!(
-        encode_record_plan_products(&plan, vec![keyed[0].clone(), b"{}".to_vec()], Vec::new()).is_err(),
-        "a textual child reached native-plan publication"
     );
     Ok(())
 }
