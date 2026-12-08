@@ -1,9 +1,6 @@
 //! Materialize a call-scoped copy of a projection before an overlapping owner transfers.
 
-use super::{
-    Candidate, FieldTypes, HashMap, HashSet, Signatures, bir, call_argument_slot, call_parameter, overlapping,
-    place_type,
-};
+use super::{Candidate, FieldTypes, HashMap, HashSet, Signatures, bir, call_argument_slot, call_parameter, place_type};
 use crate::typechecker::{CallInputOverlaps, OverlapRepair};
 use incan_semantics_core::{HirSourceSpan, IncanInputAccess, IncanType};
 
@@ -70,7 +67,7 @@ pub(super) fn prepare(
         let exclusive = taken.fact == bir::OwnershipFact::MutBorrow;
         let moves = takes_argument(callee, owner, signatures, candidates)
             && (taken.fact == bir::OwnershipFact::Move || taken.fact == bir::OwnershipFact::Clone && taken.last_use);
-        if !(exclusive || moves) || !overlapping(&view.place, &taken.place) {
+        if !(exclusive || moves) || !field_types.places.overlaps(&view.place, &taken.place, locals) {
             continue;
         }
         let Some(ty) = projection_type(&view.place, locals, field_types) else {

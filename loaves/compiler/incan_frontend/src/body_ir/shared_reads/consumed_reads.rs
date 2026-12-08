@@ -99,19 +99,19 @@ fn consumed_on_any_path(statements: &[bir::Statement], context: &ReadContext<'_>
                 derived: owner != context.local,
                 ..*context
             };
-            (moves(statement, owner) && !closure_reads::shared_statement(statement, next, &owner_context))
-                || binds_payload(statement, owner)
+            (moves(statement, &owner_context) && !closure_reads::shared_statement(statement, next, &owner_context))
+                || binds_payload(statement, &owner_context)
         });
     });
     consumed
 }
 
 /// Whether this statement's own operands, not those of a nested block, transfer the whole local or one of its fields.
-fn moves(statement: &bir::Statement, local: bir::LocalId) -> bool {
+fn moves(statement: &bir::Statement, context: &ReadContext<'_>) -> bool {
     let moved = |value: &bir::Operand| {
         matches!(value, bir::Operand::Place(read)
             if read.fact == bir::OwnershipFact::Move
-                && read.place.local_id() == Some(local)
+                && context.reaches(&read.place)
                 && read.place.projection.iter().all(|step| matches!(step, bir::PlaceElem::Field { .. })))
     };
     let element = |argument: &bir::ArgumentElement| match argument {
@@ -145,10 +145,10 @@ fn moves(statement: &bir::Statement, local: bir::LocalId) -> bool {
 /// Whether a match or pattern test binds a payload of the whole local, or of one of its fields, by value: a moved,
 /// cloned or exclusively borrowed binding takes storage out of the subject, which needs the owned subject. Lowering
 /// cannot move a native enum's payload out of shared storage, and on the base such a match kept the subject owned.
-fn binds_payload(statement: &bir::Statement, local: bir::LocalId) -> bool {
+fn binds_payload(statement: &bir::Statement, context: &ReadContext<'_>) -> bool {
     let subject = |value: &bir::Operand| {
         matches!(value, bir::Operand::Place(read)
-            if read.place.local_id() == Some(local)
+            if context.reaches(&read.place)
                 && read.place.projection.iter().all(|step| matches!(step, bir::PlaceElem::Field { .. })))
     };
     match &statement.kind {
