@@ -248,6 +248,9 @@ impl Builder<'_> {
         }
         let mut loans = source.loans.to_vec();
         loans.extend(place.through);
+        if source.loans.is_empty() && place.through.is_some() {
+            self.pattern_read_dependencies.insert(binding.clone());
+        }
         Self::stage_pattern_dependencies(arm, binding, &loans, pattern.span)?;
         Ok(incoming)
     }

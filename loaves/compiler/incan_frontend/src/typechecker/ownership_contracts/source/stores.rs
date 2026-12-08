@@ -230,12 +230,26 @@ impl Builder<'_> {
             return Ok(None);
         }
         let place = self.optional_place(value)?;
-        if place.as_ref().is_some_and(|path| {
-            (!can_copy || path.place.projection.is_empty()) && !self.graph.stored_dependencies(&path.place).is_empty()
-        }) {
+        if place
+            .as_ref()
+            .is_some_and(|path| self.store_retains_dependencies(path, can_copy))
+        {
             return Err(missing_dependencies(value.span));
         }
         Ok(place)
+    }
+
+    /// A cloneable independent payload can be read through the checked arm binding and stored by value.
+    /// Keep the read dependency on the match subject active for that access, without passing it to the destination.
+    fn store_retains_dependencies(&self, path: &Path, can_copy: bool) -> bool {
+        if self.graph.stored_dependencies(&path.place).is_empty() {
+            return false;
+        }
+        let is_pattern_read = matches!(
+            &path.place.root,
+            super::Root::Binding(root) if self.pattern_read_dependencies.contains(root)
+        );
+        !can_copy || (path.place.projection.is_empty() && !is_pattern_read)
     }
 
     /// Evaluate each independently stored tuple component in written order.
