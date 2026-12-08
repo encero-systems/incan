@@ -143,17 +143,12 @@ def library_graph(
     """
     The graph of a facet's Rust library.
 
-    1. A dependency contributes its published graph, or refuses by name when the publication is missing.
-    2. Only the selected project's own library is exported from source, once per digest of its inputs.
+    1. A selected library contributes its published graph.
+    2. The root can be inspected from source before it publishes. A missing dependency graph is refused by name.
     """
-    # 1. A library built for a dependency has published its graph beside it, and that graph is the one used.
-    key = facet.key()
-    mut graph = Path("")
-    if not own and key in prepared.built:
-        graph = Path(prepared.built[key].directory).joinpath(f"{declared.crate_name}.incngraph")
-    if graph.0 != "" and graph.is_file():
-        project = Path(GitStore.authored_path(facet.project)?)
-        return Ok(GraphUnit(path=graph, root=project, package=declared.package, version=declared.version))
+    # 1. The native producer publishes the graph beside its archive in the selected store-owned directory.
+    if let Some(graph) = published_library_graph(facet, declared, prepared)?:
+        return Ok(graph)
     if not own:
         return Err(f"{declared.package}: missing published dependency graph; build its Loaf before inspection")
     # 2. Any other library is exported once per digest of its sources, features and inputs.
@@ -162,6 +157,29 @@ def library_graph(
     keyed = inputs + [facet.domain.value(), str(sorted(facet.features)), "library"]
     graph = checked_export(facet, declared.package, arguments, environment, false, keyed, toolchain)?
     return Ok(GraphUnit(path=graph, root=Path(facet.project), source_root=facet.project))
+
+
+pub def published_root_rust_graph(prepared: GraphDependencies) -> Result[Option[GraphUnit], str]:
+    """Include the selected root's Rust graph when an Incan source is the entry point of a mixed Loaf."""
+    for facet in prepared.facets:
+        if facet.project == prepared.request.project and facet.domain == DependencyDomain.Target:
+            declared = rust_facet(facet.project, false, prepared.request.manifests)?
+            if declared.kind == "":
+                return Ok(None)
+            return published_library_graph(facet, declared, prepared)
+    return Ok(None)
+
+
+def published_library_graph(
+    facet: LocalFacet, declared: RustFacet, prepared: GraphDependencies,
+) -> Result[Option[GraphUnit], str]:
+    """Use the bound archive's graph, whose header names the Rust crate even when the Loaf name differs."""
+    if let Some(unit) = prepared.built.get(facet.key()):
+        graph = Path(unit.directory).joinpath(f"{declared.crate_name}.incngraph")
+        if graph.is_file():
+            project = Path(GitStore.authored_path(facet.project)?)
+            return Ok(Some(GraphUnit(path=graph, root=project, package=unit.crate_name, version=declared.version)))
+    return Ok(None)
 
 
 def binary_graph(

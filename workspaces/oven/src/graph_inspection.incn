@@ -6,6 +6,7 @@ from rust::std::time import Instant
 from std.fs import Path
 from std.json import JsonValue, parse
 from bakery import bakery, claim
+from codegen import rust_iteration
 from features import FeatureRequest
 from files import json_text, parse_json, read
 from graph_cache import (
@@ -46,7 +47,7 @@ from graph_context import pack
 from graph_context_index import ContextIndex, with_author
 from graph_context_items import anchor_root, observe_anchor_root, observed_anchor_root, written_by
 from graph_process import process_facts
-from graph_rust import inspect_rust
+from graph_rust import inspect_rust, published_root_rust_graph
 from json_fields import array_value, required_items, required_text, string_value
 from publication import publish
 from rust_manifest import rust_facet
@@ -153,7 +154,7 @@ pub model GraphOptions:
             return Ok("")
         source = entry_source(path)
         mut parts = [self.presentation_domain(), path.0, source.0, self.profile, self.cached_format(), self.query]
-        parts = parts + [self.term]
+        parts = parts + [self.term, str(rust_iteration(self.profile))]
         parts = parts + [str(self.limit), str(self.strict), str(self.allow_errors), self.stale]
         if self.match_export_modes:
             parts.append("status:export-modes/1")
@@ -1118,6 +1119,8 @@ def inspect_source(
             # 2. A project's dependencies contribute the graphs they published, and registry Loaves theirs.
             prepared = prepare_graph(root, profile, request, substitutes, toolchain)?
             mut paths = prepared.paths + registry_graphs(registry_artifacts(prepared.facets, prepared.request)?)
+            if let Some(graph) = published_root_rust_graph(prepared)?:
+                paths.append(graph)
             # 3. A library is already among the prepared graphs; any other source adds the graph of its own unit.
             if source.name() != "lib.incn":
                 paths.append(own_unit_graph(source, root, prepared, toolchain)?)

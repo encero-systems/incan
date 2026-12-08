@@ -69,7 +69,7 @@ from rust_build import (
     extern_artifacts,
     facet_bindings,
     facet_search,
-    facet_slot,
+    rust_library_view,
     incan_artifacts,
     incremental_directory,
     invoke_rustc,
@@ -914,8 +914,7 @@ def compile_local_rust_library(
     3. Otherwise compile, require unchanged inputs, and bake the library, graph and dependency evidence together.
     """
     # 1. The directory is a view; the unit's dependency evidence names what its identity covers.
-    unit = facet_slot(facet, request.profile)
-    directory = output.joinpath(f"{declared.crate_name}-{unit}")
+    directory = rust_library_view(output, facet, declared, request.profile)
     directory.mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
     dependencies = directory.joinpath("library.d")
     graph = directory.joinpath(f"{declared.crate_name}.incngraph")

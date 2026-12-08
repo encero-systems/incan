@@ -174,6 +174,11 @@ pub def rust_output(project: Path, profile: str) -> Path:
     return project.joinpath("target").joinpath("incan").joinpath("rust").joinpath(output_profile(profile))
 
 
+pub def rust_library_view(output: Path, facet: LocalFacet, declared: RustFacet, profile: str) -> Path:
+    """Locate a local Rust library's build view for both production and admission."""
+    return output.joinpath(f"{declared.crate_name}-{facet_slot(facet, profile)}")
+
+
 pub def prepared_build(request: RustBuild) -> Result[RustBuild, str]:
     """
     Select the installed compiler once, then retain its fingerprint for every facet in this build.
