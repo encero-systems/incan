@@ -12,7 +12,7 @@ model Source:
 
 def main() -> None:
     mut source = Source(count=1)
-    let count = source.count
+    let count = source.count.clone()
     values = [1, 2]
     content = Content.Items([value for value in values])
     source.count = 2

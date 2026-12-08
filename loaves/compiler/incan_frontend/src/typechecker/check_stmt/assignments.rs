@@ -31,7 +31,6 @@ impl TypeChecker {
             .is_some_and(|symbol| symbol.span == assign.name_span);
         if declares {
             self.note_capturing_binding(&assign.value, assign.name_span, span);
-            self.note_inferred_field_capture(assign);
         } else {
             self.refuse_capturing_reassignment(Some(&assign.name), &assign.value, assign.name_span);
         }
@@ -115,7 +114,7 @@ impl TypeChecker {
             self.check_new_binding_value(assign, annotated_ty.as_ref())
         };
         let place_mode = (new_local && explicit_mode.is_none())
-            .then(|| self.assignment_place_mode(assign, annotated_ty.as_ref()))
+            .then(|| self.assignment_place_mode(assign, annotated_ty.as_ref(), &value_ty))
             .flatten();
         let annotated_ty = match (place_mode, annotated_ty) {
             (Some(_), Some(ResolvedType::Ref(inner) | ResolvedType::RefMut(inner))) => Some(*inner),
@@ -138,32 +137,12 @@ impl TypeChecker {
             return;
         }
 
-        // A local borrow takes a reference to the place rather than copying it, so it is not a place copy.
-        let local_borrow = matches!(annotated_ty, Some(ResolvedType::Ref(_) | ResolvedType::RefMut(_)));
         self.check_local_element_borrow(
             &assign.value,
             annotated_ty.as_ref(),
             place_mode.or_else(|| explicit_mode.as_ref().map(|mode| mode.mode)),
             &value_ty,
         );
-        let inferred_field = (explicit_mode.is_none()
-            && !local_borrow
-            && new_local
-            && place_mode.is_none()
-            && matches!(assign.binding, BindingKind::Inferred | BindingKind::Let)
-            && assign.name_span.expansion.is_none()
-            && annotated_ty.as_ref().is_none_or(|annotation| annotation == &value_ty)
-            && !matches!(
-                &value_ty,
-                ResolvedType::Unknown | ResolvedType::TypeVar(_) | ResolvedType::Ref(_) | ResolvedType::RefMut(_)
-            ))
-        .then(|| self.current_mut_parameter_field(&assign.value))
-        .flatten();
-        let warning_slot = self.place_binding_warnings.as_ref().map(Vec::len);
-        if new_local && explicit_mode.is_none() && place_mode.is_none() && !local_borrow {
-            self.warn_place_binding_migration(assign);
-        }
-
         // New binding
         let is_mutable = matches!(assign.binding, BindingKind::Mutable)
             && place_mode != Some(OwnershipMode::Borrowed)
@@ -186,21 +165,18 @@ impl TypeChecker {
         if let Some(mode) = place_mode {
             self.record_place_mode(assign, mode, &ty, is_mutable);
         }
-        if inferred_field.is_some()
-            && let Some(warning_slot) = warning_slot
-        {
-            self.stage_inferred_parameter_field(assign, span, warning_slot);
-        }
         if local_borrow_of_value {
             self.record_native_local_borrow(assign, ty, is_mutable);
         }
     }
 
     /// Assign a local place loan to the same checked storage used by an authored local ownership mode.
+    /// A lossless numeric conversion produces a value in the destination type instead of naming a place of that type.
     fn assignment_place_mode(
         &self,
         assignment: &AssignmentStmt,
         annotation: Option<&ResolvedType>,
+        value_ty: &ResolvedType,
     ) -> Option<OwnershipMode> {
         if !super::super::ownership_contracts::place_bindings::checked_place(&self.type_info, &assignment.value) {
             return None;
@@ -208,8 +184,15 @@ impl TypeChecker {
         match annotation {
             Some(ResolvedType::Ref(_)) => Some(OwnershipMode::Borrowed),
             Some(ResolvedType::RefMut(_)) => Some(OwnershipMode::BorrowedMut),
+            Some(target)
+                if target != value_ty
+                    && (self.numeric_values_compatible(value_ty, target)
+                        || super::super::helpers::decimal_types_compatible(value_ty, target) == Some(true)) =>
+            {
+                None
+            }
             _ if assignment.binding == BindingKind::Mutable => Some(OwnershipMode::BorrowedMut),
-            _ => None,
+            _ => Some(OwnershipMode::Borrowed),
         }
     }
 

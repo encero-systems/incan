@@ -135,10 +135,8 @@ struct Builder<'a> {
     /// Whether an ordinary iteration-only profile may evaluate fresh aggregate list elements. Explicit ownership
     /// profiles keep their established refusal until retained aggregate storage has a complete transfer proof.
     allow_fresh_aggregate_elements: bool,
-    /// Advisory bindings describe source access independently of the executable ownership profile.
+    /// Ordinary aliases use source access independently of the executable input ABI.
     prospective: bool,
-    /// Checked declaration initializers staged by statement checking in this body's diagnostic writer.
-    place_binding_candidates: &'a BTreeSet<Span>,
     graph: Graph,
     locals: BTreeMap<CanonicalSymbolId, Permission>,
     aliases: BTreeMap<CanonicalSymbolId, Path>,
@@ -180,16 +178,14 @@ struct Builder<'a> {
     returned_payload_type: Option<ResolvedType>,
     /// Returns that do not borrow the declared view source. These are program errors, reported by the caller.
     view_errors: Vec<crate::diagnostics::CompileError>,
-    /// The current executable proof stops at this store. The prospective place graph can continue past it.
-    executable_stop: Option<(Unavailable, usize)>,
+    /// Alias arguments whose overlap must be decided after callable ABI settlement.
     call_alias_overlaps: Vec<(Span, Vec<super::CallInputOverlap>)>,
 }
 
-/// Diagnostics and the current proof's boundary produced while building a source graph.
+/// Source diagnostics and selected call overlaps produced while building an ownership graph.
 #[derive(Default)]
 pub(super) struct GraphReports {
     pub(super) view_errors: Vec<crate::diagnostics::CompileError>,
-    pub(super) executable_stop: Option<(Unavailable, usize)>,
     pub(super) call_alias_overlaps: Vec<(Span, Vec<super::CallInputOverlap>)>,
 }
 
@@ -202,7 +198,7 @@ pub(super) fn build(
     span: Span,
     identity: &CanonicalSymbolId,
 ) -> Result<Graph, Unavailable> {
-    build_reporting_views(checker, callable, span, identity, false, None).0
+    build_reporting_views(checker, callable, span, identity, false, false).0
 }
 
 /// Build the body's graph and also return the diagnostics for returns that do not borrow the declared view.
@@ -212,7 +208,7 @@ pub(super) fn build_reporting_views(
     span: Span,
     identity: &CanonicalSymbolId,
     allow_fresh_aggregate_elements: bool,
-    place_bindings: Option<(&BTreeSet<Span>, bool)>,
+    ordinary_places: bool,
 ) -> (Result<Graph, Unavailable>, GraphReports) {
     let mut reports = GraphReports::default();
     let graph = build_graph(
@@ -221,7 +217,7 @@ pub(super) fn build_reporting_views(
         span,
         identity,
         allow_fresh_aggregate_elements,
-        place_bindings,
+        ordinary_places,
         &mut reports,
     );
     (graph, reports)
@@ -233,7 +229,7 @@ pub(super) fn build_property(
     checker: &TypeChecker,
     body: &[Spanned<Statement>],
     span: Span,
-    place_bindings: &BTreeSet<Span>,
+    reports: &mut GraphReports,
 ) -> Result<Graph, Unavailable> {
     let owner = checker
         .type_info
@@ -245,10 +241,12 @@ pub(super) fn build_property(
             span,
             reason: "property lacks its checked owner".into(),
         })?;
-    let mut builder = Builder::new(checker, owner, false, span, place_bindings, true);
+    let mut builder = Builder::new(checker, owner, false, span, true);
     let receiver = Spanned::new("self".to_string(), span);
     builder.receiver_root(Some((&receiver, Receiver::Immutable)))?;
-    builder.block(body, vec![0])?;
+    let result = builder.block(body, vec![0]);
+    reports.call_alias_overlaps = builder.call_alias_overlaps;
+    result?;
     Ok(builder.graph)
 }
 
@@ -261,7 +259,7 @@ fn build_graph(
     span: Span,
     identity: &CanonicalSymbolId,
     allow_fresh_aggregate_elements: bool,
-    place_bindings: Option<(&BTreeSet<Span>, bool)>,
+    ordinary_places: bool,
     reports: &mut GraphReports,
 ) -> Result<Graph, Unavailable> {
     let (parameters, body, receiver, name, kind) = match callable {
@@ -312,16 +310,7 @@ fn build_graph(
             reason: "escaping or nested ownership contract".into(),
         });
     }
-    let empty = BTreeSet::new();
-    let (place_bindings, prospective) = place_bindings.unwrap_or((&empty, false));
-    let mut builder = Builder::new(
-        checker,
-        identity,
-        allow_fresh_aggregate_elements,
-        span,
-        place_bindings,
-        prospective,
-    );
+    let mut builder = Builder::new(checker, identity, allow_fresh_aggregate_elements, span, ordinary_places);
     builder.inputs(parameters, identity)?;
     let receiver_root = builder.receiver_root(receiver)?;
     if let Some(view) = view {
@@ -357,7 +346,6 @@ fn build_graph(
     }
     let result = builder.block(body, vec![0]);
     reports.view_errors = builder.view_errors;
-    reports.executable_stop = builder.executable_stop;
     reports.call_alias_overlaps = builder.call_alias_overlaps;
     result?;
     Ok(builder.graph)
@@ -403,7 +391,6 @@ fn empty_graph(owner: &CanonicalSymbolId, span: Span) -> Graph {
         local_loans: BTreeMap::new(),
         ordinary_place_aliases: false,
         pending_alias_accesses: Vec::new(),
-        place_bindings: Vec::new(),
         place_binding_read_only_indices: BTreeMap::new(),
         prospective_store_reads: BTreeSet::new(),
         pattern_reads: BTreeMap::new(),
@@ -432,7 +419,6 @@ impl<'a> Builder<'a> {
         identity: &CanonicalSymbolId,
         allow_fresh_aggregate_elements: bool,
         span: Span,
-        place_binding_candidates: &'a BTreeSet<Span>,
         prospective: bool,
     ) -> Self {
         Builder {
@@ -441,7 +427,6 @@ impl<'a> Builder<'a> {
             owner: identity.clone(),
             allow_fresh_aggregate_elements,
             prospective,
-            place_binding_candidates,
             locals: checked_local_permissions(checker),
             graph: empty_graph(identity, span),
             constrained: BTreeSet::new(),
@@ -463,7 +448,6 @@ impl<'a> Builder<'a> {
             view_in_tuple: false,
             returned_payload_type: None,
             view_errors: Vec::new(),
-            executable_stop: None,
             call_alias_overlaps: Vec::new(),
         }
     }
@@ -521,23 +505,13 @@ impl<'a> Builder<'a> {
 }
 
 impl<'a> Builder<'a> {
-    /// Keep the first unsupported executable access. The same graph can continue for place diagnostics
-    /// without publishing its new facts as part of the executable proof.
-    pub(super) fn project_after_executable_stop(&mut self, stop: Unavailable) -> Result<(), Unavailable> {
-        if self.prospective {
-            return Ok(());
-        }
-        if self.place_binding_candidates.is_empty() {
-            return Err(stop);
-        }
-        if self.executable_stop.is_none() {
-            self.executable_stop = Some((stop, self.view_errors.len()));
-        }
-        Ok(())
+    /// A source access supported by the ordinary place graph may still lack an explicit input proof.
+    pub(super) fn require_source_profile(&self, stop: Unavailable) -> Result<(), Unavailable> {
+        if self.prospective { Ok(()) } else { Err(stop) }
     }
 
     /// Evaluate an expression in source order. A checked Copy read is not a transfer; ordinary unconstrained values
-    /// retain their existing semantics until the separate ordinary-binding migration ships.
+    /// keep the transfer requirements of their storage boundary.
     fn expression(
         &mut self,
         expression: &Spanned<Expr>,
@@ -630,7 +604,7 @@ impl<'a> Builder<'a> {
             Expr::DictComp(comprehension) => self.dict_comprehension(comprehension, expression.span, incoming),
             Expr::Match(scrutinee, arms) if let Some(result) = self.checked_independent_result(expression.span) => {
                 if !self.prospective {
-                    self.project_after_executable_stop(Unavailable {
+                    self.require_source_profile(Unavailable {
                         span: expression.span,
                         reason: "expression needs checked call or dependency access facts".into(),
                     })?;
@@ -643,7 +617,7 @@ impl<'a> Builder<'a> {
                     .is_some_and(|ty| self.copy_value(ty)) =>
             {
                 if !self.prospective {
-                    self.project_after_executable_stop(Unavailable {
+                    self.require_source_profile(Unavailable {
                         span: expression.span,
                         reason: "expression needs checked call or dependency access facts".into(),
                     })?;
@@ -744,7 +718,7 @@ impl<'a> Builder<'a> {
                 if self.prospective {
                     return Ok(());
                 }
-                return self.project_after_executable_stop(stop);
+                return self.require_source_profile(stop);
             }
             return Err(stop);
         }
@@ -921,7 +895,7 @@ impl<'a> Builder<'a> {
                             )));
             if observes || carrier {
                 if !self.prospective {
-                    self.project_after_executable_stop(Unavailable {
+                    self.require_source_profile(Unavailable {
                         span: expression.span,
                         reason: "call has no selected explicit input access facts".into(),
                     })?;
@@ -945,7 +919,7 @@ impl<'a> Builder<'a> {
                         .contains_key(&expression.span))
             {
                 if !self.prospective {
-                    self.project_after_executable_stop(Unavailable {
+                    self.require_source_profile(Unavailable {
                         span: expression.span,
                         reason: "call has no selected explicit input access facts".into(),
                     })?;
@@ -977,7 +951,7 @@ impl<'a> Builder<'a> {
                 .contains_key(&span)
         {
             if !self.prospective {
-                self.project_after_executable_stop(Unavailable {
+                self.require_source_profile(Unavailable {
                     span,
                     reason: "a builtin Option clone needs its checked executable invocation".into(),
                 })?;
@@ -1000,7 +974,7 @@ impl<'a> Builder<'a> {
                     .explicit_input_calls
                     .contains_key(&span) =>
             {
-                self.project_after_executable_stop(Unavailable {
+                self.require_source_profile(Unavailable {
                     span,
                     reason: "call has no selected explicit input access facts".into(),
                 })?;

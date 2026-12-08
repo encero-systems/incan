@@ -1,7 +1,8 @@
 //! Retain checked call inputs that need their settled passing modes to decide an overlap.
 
+use incan_lang::lang::types::collections::CollectionTypeId;
 use incan_semantics_core::body_ir::{Body, LocalOrigin};
-use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess, SemanticSourceTargetKind, SymbolOrigin};
+use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess, IncanType, SemanticSourceTargetKind, SymbolOrigin};
 
 use crate::ast::{Expr, Receiver, Span, Spanned};
 use crate::diagnostics::{CompileError, errors};
@@ -31,6 +32,8 @@ pub(crate) struct CallInputOverlap {
 pub(crate) enum OverlapRepair {
     /// A direct expression can supply a snapshot.
     Copy,
+    /// The other input may lend an alias while this direct owner supplies an independent copy.
+    CopyOwner,
     /// A direct expression cannot supply a snapshot of this type.
     Uncloneable(String),
     /// Both places may need exclusive access, which cannot be repaired with a copy.
@@ -53,27 +56,15 @@ impl CallInputOverlap {
     pub(crate) fn refusal(&self, frame: &Body) -> Option<CompileError> {
         let projected = frame.params.get(self.projected_slot)?;
         let owner = frame.params.get(self.owner_slot)?;
-        let projected_access = settled_access(frame, self.projected_slot)?;
-        let owner_access = settled_access(frame, self.owner_slot)?;
+        let projected_access = settled_call_access(frame, self.projected_slot)?;
+        let owner_access = settled_call_access(frame, self.owner_slot)?;
         let exclusive = owner_access == IncanInputAccess::Exclusive;
         let taken = owner_access == IncanInputAccess::Owned;
         if let OverlapRepair::Alias(alias) = &self.repair {
             if !(exclusive || taken || projected_access == IncanInputAccess::Exclusive) {
                 return None;
             }
-            return Some(
-                CompileError::type_error(
-                    format!(
-                        "Call arguments '{}' and '{}' conflict with live alias '{}'",
-                        projected.name, owner.name, alias.declaration_name
-                    ),
-                    self.projected_span,
-                )
-                .with_stable_code("INCAN-T0126")
-                .with_related_span(self.owner_span, format!("overlapping argument '{}'", owner.name))
-                .with_related_span(alias.declaration_span, "this alias borrows the same storage")
-                .with_hint("Use .clone() when the argument should use independent storage"),
-            );
+            return Some(self.alias_refusal(alias, &projected.name, &owner.name));
         }
         if self.repair == OverlapRepair::Exclusive {
             return (exclusive && projected_access == IncanInputAccess::Exclusive).then(|| {
@@ -108,24 +99,112 @@ impl CallInputOverlap {
         )
     }
 
+    /// Name both declaration slots when the source graph has already proved this pair conflicts.
+    fn describe_proven_conflict(&self, call: &InputCall, error: &CompileError) -> Option<CompileError> {
+        let OverlapRepair::Alias(alias) = &self.repair else {
+            return None;
+        };
+        let other = if error.span == self.projected_span {
+            self.owner_span
+        } else if error.span == self.owner_span {
+            self.projected_span
+        } else {
+            return None;
+        };
+        if error.stable_code() != Some("INCAN-T0126")
+            || !error.related_spans().iter().any(|related| related.span == other)
+        {
+            return None;
+        }
+        let name = |slot: usize| {
+            let offset = usize::from(call.receiver.is_some());
+            match slot.checked_sub(offset) {
+                Some(parameter) => call.parameters.get(parameter)?.name.as_deref(),
+                None => Some("self"),
+            }
+        };
+        Some(self.alias_refusal(alias, name(self.projected_slot)?, name(self.owner_slot)?))
+    }
+
+    /// Render a selected alias conflict with the same argument and binding provenance for both proofs.
+    fn alias_refusal(&self, alias: &CanonicalSymbolId, projected: &str, owner: &str) -> CompileError {
+        CompileError::type_error(
+            format!(
+                "Call arguments '{projected}' and '{owner}' conflict with live alias '{}'",
+                alias.declaration_name
+            ),
+            self.projected_span,
+        )
+        .with_stable_code("INCAN-T0126")
+        .with_related_span(self.owner_span, format!("overlapping argument '{owner}'"))
+        .with_related_span(alias.declaration_span, "this alias borrows the same storage")
+        .with_hint("Use .clone() when the argument should use independent storage")
+    }
+
     /// The direct input may furnish a snapshot when its ABI requires one.
     pub(crate) fn allows_copy(&self) -> bool {
         self.repair == OverlapRepair::Copy
     }
+
+    /// Copyable direct inputs can be settled by Body IR without admitting a conflicting alias transfer.
+    pub(crate) fn requires_refusal_check(&self) -> bool {
+        !matches!(self.repair, OverlapRepair::Copy | OverlapRepair::CopyOwner)
+    }
+}
+
+/// Give a proven graph conflict the selected call's argument names without changing graph admission.
+pub(super) fn describe_proven_alias_conflicts(
+    facts: &TypeCheckInfo,
+    overlaps: &[(Span, Vec<CallInputOverlap>)],
+    errors: Vec<CompileError>,
+) -> Vec<CompileError> {
+    if overlaps.is_empty() || errors.is_empty() {
+        return errors;
+    }
+    let mut described = Vec::with_capacity(errors.len());
+    for error in errors {
+        let replacement = overlaps.iter().find_map(|(site, pairs)| {
+            let call = facts.protocols.explicit_input_calls.get(site)?;
+            pairs
+                .iter()
+                .find_map(|pair| pair.describe_proven_conflict(call, &error))
+        });
+        if let Some(replacement) = replacement {
+            if !described.contains(&replacement) {
+                described.push(replacement);
+            }
+        } else {
+            described.push(error);
+        }
+    }
+    described
 }
 
 /// Read the settled parameter and receiver authority consumed by native argument lowering.
-pub(crate) fn settled_access(frame: &Body, slot: usize) -> Option<IncanInputAccess> {
+pub(crate) fn settled_call_access(frame: &Body, slot: usize) -> Option<IncanInputAccess> {
     let parameter = frame.params.get(slot)?;
     let access = match parameter.input_access {
         IncanInputAccess::Inferred => match frame.locals.get(parameter.local.index()).map(|local| &local.origin) {
             Some(LocalOrigin::Receiver { mutable: false }) => IncanInputAccess::Shared,
             Some(LocalOrigin::Receiver { mutable: true }) => IncanInputAccess::Exclusive,
+            _ if matches!(parameter.ty, IncanType::Ref(_)) => IncanInputAccess::Shared,
+            _ if matches!(parameter.ty, IncanType::RefMut(_)) => IncanInputAccess::Exclusive,
             _ if parameter.mutable
                 && !parameter.native_owned
                 && !parameter.ty.abi_v0_facts().ownership.is_trivially_copy() =>
             {
                 IncanInputAccess::Exclusive
+            }
+            _ if !parameter.native_owned
+                && !frame.is_generator()
+                && parameter.ty.collection().is_some_and(|(id, _)| {
+                    matches!(
+                        id,
+                        CollectionTypeId::List | CollectionTypeId::Dict | CollectionTypeId::Set
+                    )
+                }) =>
+            {
+                IncanInputAccess::Shared
             }
             _ => IncanInputAccess::Owned,
         },
@@ -261,7 +340,15 @@ impl TypeChecker {
                     continue;
                 }
                 let repair = if let Some(alias) = alias {
-                    OverlapRepair::Alias(alias.clone())
+                    if takes && self.argument_has_checked_copy(owner_type) {
+                        if owner.alias.is_some() {
+                            // Passing borrowed contents by value already materializes the ordinary owned input.
+                            continue;
+                        }
+                        OverlapRepair::CopyOwner
+                    } else {
+                        OverlapRepair::Alias(alias.clone())
+                    }
                 } else if exclusive && projected_access == Some(IncanInputAccess::Exclusive) {
                     if projected.slot > owner.slot {
                         continue;
@@ -329,11 +416,11 @@ impl TypeChecker {
                 pairs: Vec::new(),
             });
         for pair in pairs {
-            if matches!(pair.repair, OverlapRepair::Alias(_)) {
+            if matches!(pair.repair, OverlapRepair::Alias(_) | OverlapRepair::CopyOwner) {
                 overlaps.pairs.retain(|direct| {
                     let same = direct.projected_slot == pair.projected_slot && direct.owner_slot == pair.owner_slot;
                     let reversed = direct.owner_slot == pair.projected_slot && direct.projected_slot == pair.owner_slot;
-                    !(same || reversed)
+                    !(same || reversed && matches!(pair.repair, OverlapRepair::Alias(_)))
                 });
             }
             overlaps.pairs.push(pair);

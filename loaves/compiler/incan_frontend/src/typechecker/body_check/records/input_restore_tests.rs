@@ -46,155 +46,6 @@ def selection(items: list[str], index: int) -> Result[int, str]:
     Ok(())
 }
 
-/// A checked pattern names a source-frame binding independently of the call-parameter records in the same graph.
-#[test]
-fn prospective_pattern_transfer_roundtrips_its_selected_binding() -> Result<(), Box<dyn std::error::Error>> {
-    let source = r#"def read[T](_value: T) -> int:
-    return 1
-
-def observe[T](value: Option[Generator[int]], other: T, pair: tuple[int, int]) -> int:
-    left, right = pair
-    first = read(other)
-    if let Some(selected) = value:
-        if let Some(_) = value:
-            return first + left + right + read(other)
-    return left
-"#;
-    let (program, checker, owner) = fixture(source, "observe")?;
-    let view = checker.checked_body(owner).ok_or("missing prospective body")?;
-    let pending = view.local.protocols.pending_place_checks.get(&owner).ok_or_else(|| {
-        format!(
-            "missing source obligations: {:#?}, {:#?}",
-            view.warnings, view.diagnostics
-        )
-    })?;
-    let positions = Positions::for_local(&checker, &program, owner, &view.local)?;
-    let row = super::project_pending_place_checks(&positions, pending)?;
-    assert_eq!(row[3], "8");
-    let mut restored = BodyLocal {
-        owner,
-        ..BodyLocal::default()
-    };
-    restore(&positions, &mut restored, &row)?;
-    let replayed = restored
-        .protocols
-        .pending_place_checks
-        .get(&owner)
-        .ok_or("missing replayed pattern obligation")?;
-    assert_eq!(replayed.graph.pattern_reads, pending.graph.pattern_reads);
-    assert_eq!(super::project_pending_place_checks(&positions, replayed)?, row);
-    Ok(())
-}
-
-/// A pending ordinary-input check retains the checked tuple slots and read-only index across replay.
-#[test]
-fn prospective_input_graph_roundtrips_tuple_places() -> Result<(), Box<dyn std::error::Error>> {
-    let source = r#"def read[T](_value: T) -> int:
-    return 1
-
-def view[T](value: T, pair: tuple[int, int]) -> int:
-    left, right = pair
-    let element = pair[0]
-    first = read(value)
-    return left + right + element + first + read(value)
-"#;
-    let (program, checker, owner) = fixture(source, "view")?;
-    let view = checker.checked_body(owner).ok_or("missing prospective body")?;
-    let pending = view
-        .local
-        .protocols
-        .pending_place_checks
-        .get(&owner)
-        .ok_or("missing ordinary-input obligation")?;
-    let positions = Positions::for_local(&checker, &program, owner, &view.local)?;
-    let row = super::project_pending_place_checks(&positions, pending)?;
-    assert!(row.iter().any(|token| token == "tuple-slot"));
-    let mut restored = BodyLocal {
-        owner,
-        ..BodyLocal::default()
-    };
-    restore(&positions, &mut restored, &row)?;
-    let replayed = restored
-        .protocols
-        .pending_place_checks
-        .get(&owner)
-        .ok_or("missing replayed graph")?;
-    assert_eq!(super::project_pending_place_checks(&positions, replayed)?, row);
-    assert!(replayed.graph.place_binding_read_only_indices.values().any(|slot| {
-        matches!(
-            slot,
-            crate::typechecker::ownership_contracts::flow::ReadOnlyIndex::TupleSlot(0)
-        )
-    }));
-    Ok(())
-}
-
-/// A pending call-input check retains the dependency from an evaluated iterator argument through replay.
-#[test]
-fn prospective_input_graph_roundtrips_argument_dependencies() -> Result<(), Box<dyn std::error::Error>> {
-    let source = r#"def read[T](_value: T) -> int:
-    return 1
-
-def use_iterator(_values: Iterator[int]) -> int:
-    return 2
-
-def view[T](value: T, pair: tuple[int, int]) -> int:
-    left, right = pair
-    items = [1]
-    count = use_iterator(items.iter())
-    first = read(value)
-    return left + right + count + first + read(value)
-"#;
-    let (program, checker, owner) = fixture(source, "view")?;
-    let view = checker.checked_body(owner).ok_or("missing prospective body")?;
-    let pending = view
-        .local
-        .protocols
-        .pending_place_checks
-        .get(&owner)
-        .ok_or("missing ordinary-input obligation")?;
-    let positions = Positions::for_local(&checker, &program, owner, &view.local)?;
-    let row = super::project_pending_place_checks(&positions, pending)?;
-    let (site, invocation) = pending
-        .graph
-        .invocations
-        .iter()
-        .find(|(_, call)| call.callee.declaration_name == "use_iterator")
-        .ok_or("missing selected iterator input")?;
-    let [argument] = invocation.arguments.as_slice() else {
-        return Err("iterator input did not retain its selected slot".into());
-    };
-    let [dependency] = argument.dependencies.as_slice() else {
-        return Err("iterator input did not retain its source loan".into());
-    };
-    assert_eq!(row[3], "7");
-    let mut restored = BodyLocal {
-        owner,
-        ..BodyLocal::default()
-    };
-    restore(&positions, &mut restored, &row)?;
-    let replayed = restored
-        .protocols
-        .pending_place_checks
-        .get(&owner)
-        .ok_or("missing replayed graph")?;
-    let invocation = replayed
-        .graph
-        .invocations
-        .get(site)
-        .ok_or("missing replayed iterator call")?;
-    assert!(invocation.final_accesses.iter().any(|&node| {
-        matches!(&replayed.graph.nodes[node].event,
-            crate::typechecker::ownership_contracts::flow::Event::Access {
-                access: crate::typechecker::ownership_contracts::flow::Access::Read,
-                through: Some(actual),
-                ..
-            } if actual == dependency)
-    }));
-    assert_eq!(super::project_pending_place_checks(&positions, replayed)?, row);
-    Ok(())
-}
-
 /// Rebind a Rust field through the current provider and the record's exact checked field occurrence.
 #[test]
 fn restored_rust_field_requires_an_admitted_field_and_occurrence() -> Result<(), Box<dyn std::error::Error>> {
@@ -525,11 +376,10 @@ fn native_value_types_roundtrip_by_local_identity() -> Result<(), Box<dyn std::e
     Ok(())
 }
 
-/// A writable alias in an ordinary body replays as the same source proof and retains its local destination.
+/// An ordinary body replays its writable alias and the immutable tuple projection of its shared alias.
 #[test]
 fn ordinary_place_alias_graph_replays_its_local_loan() -> Result<(), Box<dyn std::error::Error>> {
-    let source =
-        "def through() -> int:\n    mut source = 1\n    mut alias = source\n    alias = 2\n    return source\n";
+    let source = "def through(pair: tuple[int, int]) -> int:\n    mut source = 1\n    mut alias = source\n    alias = 2\n    let first = pair[0]\n    return source + first\n";
     let (program, checker, owner) = fixture(source, "through")?;
     let positions = Positions::new(&checker, &program, owner, false)?;
     let row = checker
@@ -540,7 +390,7 @@ fn ordinary_place_alias_graph_replays_its_local_loan() -> Result<(), Box<dyn std
                 .find(|row| row.first().is_some_and(|family| family == "input-flow"))
         })
         .ok_or("missing ordinary place graph")?;
-    assert_eq!(row.get(3).map(String::as_str), Some("9"));
+    assert_eq!(row.get(3).map(String::as_str), Some("10"));
     let mut local = BodyLocal {
         owner,
         ..BodyLocal::default()
@@ -551,9 +401,14 @@ fn ordinary_place_alias_graph_replays_its_local_loan() -> Result<(), Box<dyn std
         return Err("missing checked ordinary place graph".into());
     };
     assert!(
-        graph.ordinary_place_aliases && graph.local_loans.len() == 1,
+        graph.ordinary_place_aliases && graph.local_loans.len() == 2,
         "{graph:?}"
     );
+    assert_eq!(graph.place_binding_read_only_indices.len(), 1);
+    assert!(matches!(
+        graph.place_binding_read_only_indices.values().next(),
+        Some(super::flow::ReadOnlyIndex::TupleSlot(0))
+    ));
     assert!(analysis.conflicts.is_empty(), "{analysis:?}");
     Ok(())
 }
@@ -949,7 +804,7 @@ fn check_tuple_projection_schema(
 /// classification has a wire representation. The next activation therefore checks the body afresh.
 #[test]
 fn current_source_value_uses_are_not_projected_as_record_authority() -> Result<(), Box<dyn std::error::Error>> {
-    let source = "enum Family:\n    Local\ndef read_family(value: str) -> Result[Family, str]:\n    return Ok(Family.Local)\ndef collect(seed: Borrowed[int], rows: list[list[str]], proof: Owned[int] = 0) -> Result[Family, str]:\n    header = rows[0]\n    family = read_family(header[3])?\n    return Ok(family)\n";
+    let source = "enum Family:\n    Local\ndef read_family(value: str) -> Result[Family, str]:\n    return Ok(Family.Local)\ndef collect(seed: Borrowed[int], proof: Owned[int] = 0) -> Result[Family, str]:\n    header = [\"family\"]\n    family = read_family(header[0])?\n    return Ok(family)\n";
     let (program, checker, owner) = fixture(source, "collect")?;
     let positions = Positions::new(&checker, &program, owner, false)?;
     let view = checker.checked_body(owner).ok_or("missing classified owner body")?;

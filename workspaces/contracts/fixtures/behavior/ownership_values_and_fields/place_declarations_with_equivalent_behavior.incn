@@ -1,4 +1,4 @@
-# behavior: Safe bare, let, and mut place declarations run without a migration warning (RFC 129, #3531).
+# behavior: Safe bare, let, and mut place declarations borrow places and finish with an exact result (RFC 129, #3531).
 # expect-stdout:
 #   2
 #   3

@@ -341,6 +341,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 out,
             );
         }
+        if let Some(place) = self.checked_callable_alias(callee) {
+            return self.lower_alias_callable_call(callee, place, call, out);
+        }
         if let Some(&local) = self.bindings.get(&name) {
             return self.lower_local_callable_value(callee, &name, local, call, out);
         }
@@ -824,6 +827,35 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             .projection
             .extend(self.lower_checked_field_projections(recv, name, span));
         Some(self.call_stored_callable(place, slots, args, span, scope, out))
+    }
+
+    /// Identify a physical callable loan through the checked binding identity, even when it shadows another local.
+    pub(super) fn checked_callable_alias(&self, expression: &ast::Spanned<ast::Expr>) -> Option<bir::Place> {
+        let identity = self.type_info.resolved_identity(expression.span)?;
+        Some(self.input_alias(identity)?.place.clone())
+    }
+
+    /// Invoke a callable through its stored alias using the same read as a direct call through the field.
+    pub(super) fn lower_alias_callable_call(
+        &mut self,
+        expression: &ast::Spanned<ast::Expr>,
+        place: bir::Place,
+        call: &CallLoweringSite<'_>,
+        out: &mut Vec<bir::Statement>,
+    ) -> bir::Operand {
+        let ty = self.resolve_ty(expression.span);
+        if call.type_args.is_empty()
+            && let IncanType::Function { params, .. } = ty
+        {
+            let slots = params.iter().map(DeclaredSlot::from_semantic_param).collect();
+            return self.call_stored_callable(place, slots, call.args, call.span, call.scope, out);
+        }
+        self.unsupported_operand(
+            "callable alias needs a checked function signature without type application".into(),
+            call.scope,
+            call.hir_span,
+            out,
+        )
     }
 
     /// Call a stored instance field in place. A property or module storage read is evaluated by the ordinary

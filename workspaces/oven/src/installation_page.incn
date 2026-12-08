@@ -178,19 +178,10 @@ def recalled_page(
     clock: Option[Clock],
 ) -> Result[Installation, str]:
     """Decode once per selected immutable value generation; changed bytes always pass through integrity validation."""
-    if "current" in pages and generations.get("key", "") == key and generations.get("generation", "") == generation:
-        record_work(Operation.InstallationPageReuse, directory.0, clock)
-        page = pages["current"]
-        return Ok(
-            Installation(
-                toolchain=page.toolchain,
-                manifests=page.manifests,
-                paths=page.paths,
-                stamps=page.stamps,
-                documents=page.documents,
-                payloads=page.payloads,
-            ),
-        )
+    if generations.get("key", "") == key and generations.get("generation", "") == generation:
+        if let Some(page) = pages.get("current"):
+            record_work(Operation.InstallationPageReuse, directory.0, clock)
+            return Ok(page)
     mapped = store_result(mapped_value(view, spec, spec.records[0], digest))?
     page = decode(mapped).map_err((detail) => f"installation page {digest}: {detail}")?
     if observe(store_result(selected_value(view, spec, spec.records[0], digest))?)?.stamp != generation:

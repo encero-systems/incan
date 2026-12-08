@@ -534,7 +534,7 @@ impl TypeCheckInfo {
         self.protocols.call_input_overlaps.values().flat_map(|call| {
             call.pairs
                 .iter()
-                .filter(|pair| !pair.allows_copy())
+                .filter(|pair| pair.requires_refusal_check())
                 .map(|pair| CallableInputCheck {
                     target: call.target.clone(),
                     requirement: InputRequirement::Overlap(pair.clone()),

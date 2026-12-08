@@ -47,7 +47,7 @@ impl Builder<'_> {
         closure: &Spanned<Expr>,
         incoming: Vec<usize>,
     ) -> Result<RetainedResult, Unavailable> {
-        let project_owned_captures = self.prospective || self.executable_stop.is_some();
+        let project_owned_captures = self.prospective;
         let captured = self.evaluate_closure_captures(closure, project_owned_captures, incoming)?;
         let loans = captured.loans.iter().map(|(_, loan)| *loan).collect();
         if captured

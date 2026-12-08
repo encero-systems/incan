@@ -266,7 +266,7 @@ pub class Holder:
         return traverse(self.item, keys)
 
     pub def snapshot(mut self) -> bool:
-        current = self.item
+        current = self.item.clone()
         self.item = Item.Integer(0)
         return current.is_integer()
 
