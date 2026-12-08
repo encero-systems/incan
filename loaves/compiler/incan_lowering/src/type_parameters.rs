@@ -210,9 +210,8 @@ pub fn close_trait_environment(
     Ok(Some(closed))
 }
 
-/// Close checked types and preserve the value ABI of captured callables passed to original generic parameters.
-pub fn instantiate(body: &Body, arguments: &[IncanType], owned_callable_slots: &[i64]) -> Result<Body, String> {
-    let names = body.type_parameters.clone();
+/// Validate the declaration and binding count before a consumer closes any part of a checked generic frame.
+fn validate_instantiation(body: &Body, arguments: &[IncanType]) -> Result<(), String> {
     match &body.canonical {
         Some(identity) => {
             if identity.kind != SemanticSourceTargetKind::Function
@@ -224,29 +223,29 @@ pub fn instantiate(body: &Body, arguments: &[IncanType], owned_callable_slots: &
         }
         None => return Err("unsupported Body IR unproven declaration with type parameters".into()),
     }
-    if names.len() != arguments.len() {
+    if body.type_parameters.len() != arguments.len() {
         return Err(format!("unsupported Body IR type argument arity on {}", body.name));
     }
+    Ok(())
+}
+
+/// Close checked types and preserve the value ABI of captured callables passed to original generic parameters.
+pub fn instantiate(body: &Body, arguments: &[IncanType], owned_callable_slots: &[i64]) -> Result<Body, String> {
+    validate_instantiation(body, arguments)?;
+    let names = &body.type_parameters;
     let storage = callable_storage_arguments(body, arguments, owned_callable_slots)?;
     let mut result = retain_owned_callable_storage(body, owned_callable_slots, &storage)?;
-    result.trait_default_instantiation = close_trait_environment(&body.trait_default_instantiation, &names, arguments)?;
-    let body_name = body.name.clone();
-    let source_owners = body.named_type_identities.clone();
+    result.trait_default_instantiation = close_trait_environment(&body.trait_default_instantiation, names, arguments)?;
     for local in &mut result.locals {
-        let concrete = substitute(&local.ty, &names, &storage)
-            .map_err(|reason| format!("{reason} in instantiated local of {body_name}"))?;
-        local.ty = source_nominal_storage(&source_owners, &concrete)?;
+        local.ty = instantiated_local_type(body, &local.ty, &storage)?;
     }
-    for index in 0..result.params.len() {
-        let parameter = instantiate_parameter(&result.params[index], &names, &storage)?;
-        let concrete = source_nominal_storage(&source_owners, &parameter.ty)?;
-        result.params[index] = parameter;
-        result.params[index].ty = concrete;
+    for parameter in &mut result.params {
+        *parameter = instantiate_parameter(parameter, names, &storage)?;
+        parameter.ty = source_nominal_storage(&body.named_type_identities, &parameter.ty)?;
     }
-    let concrete = substitute(&result.return_type, &names, &storage)?;
-    result.return_type = source_nominal_storage(&source_owners, &concrete)?;
-    close_result_requirements(&mut result, &names, &storage)?;
-    let mut name = body_name;
+    result.return_type = instantiated_result_type(body, &storage)?;
+    close_result_requirements(&mut result, names, &storage)?;
+    let mut name = body.name.clone();
     for argument in arguments {
         name.push_str(&type_component(argument));
     }
@@ -255,6 +254,51 @@ pub fn instantiate(body: &Body, arguments: &[IncanType], owned_callable_slots: &
     }
     result.name = name;
     Ok(result)
+}
+
+/// Close a checked local type at its original owner, preserving the diagnostic from full instantiation.
+fn instantiated_local_type(body: &Body, ty: &IncanType, storage: &[IncanType]) -> Result<IncanType, String> {
+    let concrete = substitute(ty, &body.type_parameters, storage)
+        .map_err(|reason| format!("{reason} in instantiated local of {}", body.name))?;
+    source_nominal_storage(&body.named_type_identities, &concrete)
+}
+
+/// Close the result against the same ordered binders and source nominal scope as the locals.
+fn instantiated_result_type(body: &Body, storage: &[IncanType]) -> Result<IncanType, String> {
+    let concrete = substitute(&body.return_type, &body.type_parameters, storage)?;
+    source_nominal_storage(&body.named_type_identities, &concrete)
+}
+
+/// Close only storage types for nominal discovery. The caller supplies ordinary checked arguments, with no owned
+/// callable slots. Validate the rest of the checked type environment in the same order as executable instantiation.
+pub fn instantiated_layout_types(body: &Body, arguments: &[IncanType]) -> Result<(Vec<IncanType>, IncanType), String> {
+    validate_instantiation(body, arguments)?;
+    let names = &body.type_parameters;
+    if body.callable_representation.is_none()
+        && body
+            .locals
+            .iter()
+            .any(|local| pointer_instantiation(&local.ty, names, arguments))
+    {
+        return Err("unsupported Body IR generic callable without representation facts".into());
+    }
+    close_trait_environment(&body.trait_default_instantiation, names, arguments)?;
+    let locals = body
+        .locals
+        .iter()
+        .map(|local| instantiated_local_type(body, &local.ty, arguments))
+        .collect::<Result<Vec<_>, _>>()?;
+    for parameter in &body.params {
+        let ty = substitute(&parameter.ty, names, arguments)?;
+        source_nominal_storage(&body.named_type_identities, &ty)?;
+    }
+    let result = instantiated_result_type(body, arguments)?;
+    if let Some(profile) = &body.checked_input_profile {
+        for (_, required_type) in &profile.result_requirements {
+            substitute(required_type, names, arguments)?;
+        }
+    }
+    Ok((locals, result))
 }
 
 /// Close result obligations with the same declared binders as the frame, retaining their original call anchors.

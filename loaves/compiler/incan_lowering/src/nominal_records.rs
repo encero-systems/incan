@@ -10,9 +10,10 @@ use incan_semantics_core::body_ir::{
 };
 use incan_semantics_core::semantic_digest::{enum_layout_witness, model_layout_witness, semantic_digest};
 use incan_semantics_core::stable_identity::StableDeclarationId;
-use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin};
+use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, CompilerNodeKind, SymbolOrigin};
+use internal_models_native::namespace_layout_records::PlanFrameWitness;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use sha2::{Digest, Sha256};
 
@@ -66,13 +67,58 @@ impl DescribedCarrier {
     }
 }
 
-/// The layout witnesses a program's namespaces recorded when they were checked and published, by declaration
-/// identity. A source declaration is described from its namespace's record instead of being digested again; a
-/// specialization lowering closes, which carries its type arguments, is always digested.
+/// Checked planning facts admitted from a program's exact namespace revisions, by declaration or frame identity.
+/// A source frame or declaration can use the producer's recorded facts. A specialization lowering closes supplies
+/// the checked meaning and positions of its own frame.
 #[derive(Clone, Debug, Default)]
 pub struct RecordedLayouts {
     models: HashMap<CanonicalSymbolId, (String, String)>,
     enums: HashMap<CanonicalSymbolId, (String, String)>,
+    frames: HashMap<String, Arc<RecordedPlanFrames>>,
+}
+
+/// Read the positioned Plan inputs from one independently authenticated namespace companion.
+pub trait PlanFrameSource: std::fmt::Debug + Send + Sync {
+    /// Decode the companion after its exact selected namespace address and value digest agree.
+    fn read_plan_frames(&self) -> Result<Vec<PlanFrameWitness>, String>;
+}
+
+type FrameIndex = HashMap<CompilerNodeId, PlanFrameWitness>;
+
+/// One namespace's exact frame input roster, read at most once in the request that consumes it.
+#[derive(Debug)]
+enum RecordedPlanFrames {
+    Produced(FrameIndex),
+    Selected {
+        source: Box<dyn PlanFrameSource>,
+        opened: OnceLock<Result<FrameIndex, String>>,
+    },
+}
+
+impl RecordedPlanFrames {
+    /// Find a frame in produced or authenticated data, opening the selected record only on demand.
+    fn frame(&self, id: &CompilerNodeId) -> Result<Option<&PlanFrameWitness>, String> {
+        let rows = match self {
+            Self::Produced(rows) => rows,
+            Self::Selected { source, opened } => opened
+                .get_or_init(|| index_plan_frames(source.read_plan_frames()?))
+                .as_ref()
+                .map_err(Clone::clone)?,
+        };
+        Ok(rows.get(id))
+    }
+}
+
+/// Index the exact checked frame ids of one namespace revision.
+fn index_plan_frames(frames: Vec<PlanFrameWitness>) -> Result<FrameIndex, String> {
+    let mut index = FrameIndex::with_capacity(frames.len());
+    for frame in frames {
+        let id = CompilerNodeId::new(CompilerNodeKind::Declaration, frame.owner.clone());
+        if index.insert(id, frame).is_some() {
+            return Err("multiple namespace Plan witnesses for one selected frame".into());
+        }
+    }
+    Ok(index)
 }
 
 impl RecordedLayouts {
@@ -84,6 +130,38 @@ impl RecordedLayouts {
     /// Record the layout witness, its specialization and version digests, of the enum declared at `canonical`.
     pub fn record_enum(&mut self, canonical: CanonicalSymbolId, witness: (String, String)) {
         self.enums.insert(canonical, witness);
+    }
+
+    /// Keep a position-bearing key witness for one exact source frame in the selected namespace.
+    pub fn record_plan_frames(&mut self, module: &str, frames: Vec<PlanFrameWitness>) -> Result<(), String> {
+        self.add_plan_frames(module, RecordedPlanFrames::Produced(index_plan_frames(frames)?))
+    }
+
+    /// Select a namespace planner's input record without reading it until a keyed frame requests its facts.
+    pub fn select_plan_frames(&mut self, module: &str, source: Box<dyn PlanFrameSource>) -> Result<(), String> {
+        self.add_plan_frames(
+            module,
+            RecordedPlanFrames::Selected {
+                source,
+                opened: OnceLock::new(),
+            },
+        )
+    }
+
+    /// A module gets exactly one producer roster in this request, including an explicitly empty roster.
+    fn add_plan_frames(&mut self, module: &str, frames: RecordedPlanFrames) -> Result<(), String> {
+        if self.frames.insert(module.to_owned(), Arc::new(frames)).is_some() {
+            return Err("multiple namespace Plan witness rosters for one selected module".into());
+        }
+        Ok(())
+    }
+
+    /// Borrow the already authenticated input of one declaration in the selected source graph.
+    pub(crate) fn plan_frame(&self, module: &str, id: &CompilerNodeId) -> Result<Option<&PlanFrameWitness>, String> {
+        match self.frames.get(module) {
+            Some(frames) => frames.frame(id),
+            None => Ok(None),
+        }
     }
 
     /// The witness recorded for a source model, which carries no type arguments.

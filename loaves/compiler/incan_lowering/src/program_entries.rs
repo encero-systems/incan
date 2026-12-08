@@ -467,18 +467,20 @@ fn lower_ordinary_frame(
         records,
         keyed.generation.as_deref(),
         None,
+        &program.recorded,
     )?;
     let owner = RecordOwner::of(context, body, keyed.report, inputs.is_some())?;
-    if let (Some(directory), Some((witness, positions))) = (keyed.directory, &inputs) {
+    if let (Some(directory), Some(inputs)) = (keyed.directory, &inputs) {
+        let witness = &inputs.key;
+        let positions = &inputs.positions;
         sync_carriers(&mut keyed.nominals, intrinsics);
-        let current = location(&body.span, frame.source, frame.file);
         if let Some((function, runtime, references, frames, encoded)) = retained_scalar(
             directory,
             witness,
             &keyed.nominals,
             &keyed.linked,
             Some(context),
-            Some(&current),
+            Some(&inputs.span),
             positions,
         ) && let Some(requests) = restore_requests(&encoded, context, Some(program))
         {
@@ -505,7 +507,7 @@ fn lower_ordinary_frame(
                 &keyed.nominals,
                 &keyed.linked,
                 context,
-                Some(&current),
+                Some(&inputs.span),
                 positions,
             );
             frame_product("unreused", "ordinary", &format!("{} {reason}", frame_label(body)));
@@ -535,7 +537,7 @@ fn lower_fresh_ordinary_frame(
     intrinsics: &mut Vec<EnumDeclaration>,
     keyed: &mut KeyedProducts<'_>,
     owner: &RecordOwner,
-    inputs: Option<&ProductInputs>,
+    inputs: Option<&ProductInputs<'_>>,
 ) -> Result<OrdinaryFrame, FrameRefusal> {
     let attempt = enter_producer(
         "compiler",
@@ -567,14 +569,16 @@ fn record_lowered_ordinary(
     intrinsics: &[EnumDeclaration],
     keyed: &mut KeyedProducts<'_>,
     owner: &RecordOwner,
-    inputs: Option<&ProductInputs>,
+    inputs: Option<&ProductInputs<'_>>,
     (context, program): (&BodyIrModule, &ProgramContext),
 ) -> Result<(), String> {
     let (function, runtime, pending, synthesized) = lowered;
     let mut kept = false;
     match encode_requests(pending, context, program) {
         Ok(requests) => {
-            if let (Some(directory), Some((witness, positions))) = (keyed.directory, inputs) {
+            if let (Some(directory), Some(inputs)) = (keyed.directory, inputs) {
+                let witness = &inputs.key;
+                let positions = &inputs.positions;
                 sync_carriers(&mut keyed.nominals, intrinsics);
                 // The ordinary compiler already has its complete lowered function. Record the optional product's
                 // refusal without changing that ordinary verdict.
@@ -612,8 +616,8 @@ fn record_lowered_ordinary(
             }
         }
         Err(reason) => {
-            if let Some((witness, _)) = inputs {
-                report_evaluated_scalar_refusal(keyed.report, &owner.identity, &function.name, &reason, witness)?;
+            if let Some(inputs) = inputs {
+                report_evaluated_scalar_refusal(keyed.report, &owner.identity, &function.name, &reason, &inputs.key)?;
             }
         }
     }

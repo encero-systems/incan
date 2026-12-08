@@ -20,6 +20,7 @@ use crate::typecheck::receiver_inheritance::{SourceReceivers, has_extension};
 use crate::typecheck::{TypecheckedModules, typecheck_modules};
 use crate::unit::UnitDescription;
 use incan_frontend::ast::{Program, Span};
+use incan_frontend::checker_records::{GraphBodyRecords, GraphNamespaceRecord};
 use incan_frontend::contract_metadata::{
     CanonicalModelBundle, materialize_contract_models, read_project_model_bundles,
 };
@@ -33,6 +34,9 @@ use incan_frontend::{diagnostics, lexer, parser, vocab_desugar_pass};
 #[cfg(test)]
 mod static_storage_tests;
 
+mod namespace_bodies;
+use namespace_bodies::{NamespaceBodies, NamespaceBody};
+
 /// Checked products produced by one [`CompilationSession`] analysis pass: each module's checked facts, which Body IR
 /// lowers from, and its portable semantic snapshot, which tooling reads.
 #[derive(Debug, Clone)]
@@ -43,7 +47,7 @@ pub struct CompilationAnalysis {
     type_info_by_path: BTreeMap<PathBuf, Arc<TypeCheckInfo>>,
     type_info_by_module_path: BTreeMap<Vec<String>, Arc<TypeCheckInfo>>,
     semantic_snapshots_by_path: BTreeMap<PathBuf, incan_semantics_core::SemanticModuleSnapshot>,
-    pub(crate) namespace_body_by_path: BTreeMap<PathBuf, Arc<incan_semantics_core::body_ir::BodyIrModule>>,
+    namespace_bodies: NamespaceBodies,
     pub(crate) namespace_package_roots: BTreeSet<incan_semantics_core::CanonicalSymbolId>,
     lowering_namespaces: Vec<Arc<incan_frontend::checker_records::GraphNamespaceHeader>>,
 }
@@ -67,9 +71,30 @@ impl CompilationAnalysis {
         &self.semantic_snapshots_by_path
     }
 
-    /// Return a whole-module Body IR record admitted with this source namespace.
-    pub fn namespace_body_for_path(&self, path: &Path) -> Option<&incan_semantics_core::body_ir::BodyIrModule> {
-        self.namespace_body_by_path.get(path).map(Arc::as_ref)
+    /// Identify an authenticated source namespace without reading its executable frame.
+    pub fn namespace_admitted(&self, path: &Path) -> bool {
+        self.namespace_bodies.contains(path)
+    }
+
+    /// Borrow the exact executable frame for a selected source when a consumer needs its body.
+    pub fn namespace_body_for_path(
+        &self,
+        path: &Path,
+    ) -> Result<Option<&incan_semantics_core::body_ir::BodyIrModule>, CliDiagnosticFailure> {
+        self.namespace_bodies.open(path)
+    }
+
+    /// Supply the selected payloads to the Body IR consumers and transfer the request's owners if requested.
+    pub(crate) fn read_admitted_namespace_bodies(
+        &self,
+        modules: &[ParsedModule],
+    ) -> Result<Vec<Option<Arc<incan_semantics_core::body_ir::BodyIrModule>>>, CliDiagnosticFailure> {
+        self.namespace_bodies.read_admitted_namespace_bodies(modules)
+    }
+
+    /// Release the selected body handles after transferring the executable payloads to native preparation.
+    pub(crate) fn release_namespace_bodies(&mut self) {
+        self.namespace_bodies.entries.clear();
     }
 
     /// Project the inheritance demands the native request adds to its ordinary Loaf declaration roots.
@@ -81,7 +106,7 @@ impl CompilationAnalysis {
         ReceiverSelection::collect(
             modules,
             &self.source_receivers,
-            |index| Ok(self.namespace_body_for_path(&modules[index].file_path)),
+            |index| self.namespace_body_for_path(&modules[index].file_path),
             package,
         )
     }
@@ -97,7 +122,7 @@ impl CompilationAnalysis {
         selection.validate(
             modules,
             &self.source_receivers,
-            |index| Ok(self.namespace_body_for_path(&modules[index].file_path)),
+            |index| self.namespace_body_for_path(&modules[index].file_path),
             published,
             package,
         )
@@ -162,7 +187,7 @@ pub struct CompilationSession {
     callable_body_reuse: Arc<dyn CallableBodySource>,
     /// Graph-selected checker values remain a separate identity-keyed transport and never enter scalar callable-body
     /// products or the compilation-unit description.
-    graph_body_records: incan_frontend::checker_records::GraphBodyRecords,
+    graph_body_records: Arc<GraphBodyRecords>,
     /// The unit's source root, copied from its description.
     pub source_root: PathBuf,
     /// The compiled Loaves the program imports from: its dependencies and the standard packages.
@@ -263,7 +288,7 @@ impl CompilationSession {
             unit: unit.clone(),
             captured_source_paths: Arc::default(),
             callable_body_reuse: Arc::new(BTreeMap::new()),
-            graph_body_records: incan_frontend::checker_records::GraphBodyRecords::default(),
+            graph_body_records: Arc::default(),
         })
     }
 
@@ -325,8 +350,8 @@ impl CompilationSession {
     }
 
     /// Install graph-admitted checker values for the record-scoped body boundary of this session's module checks.
-    pub fn set_graph_body_records(&mut self, records: incan_frontend::checker_records::GraphBodyRecords) {
-        self.graph_body_records = records;
+    pub fn set_graph_body_records(&mut self, records: GraphBodyRecords) {
+        self.graph_body_records = Arc::new(records);
     }
 
     /// The compiled Loaves the program imports from.
@@ -444,7 +469,7 @@ impl CompilationSession {
             crate::typecheck::TypecheckOutput::Full
         };
         let checked = self.typecheck_unit(modules, package, &imports, visit, output)?;
-        self.analysis_from_checked(modules, imports, collect_semantic_snapshots, checked)
+        Ok(self.analysis_from_checked(modules, imports, collect_semantic_snapshots, checked))
     }
 
     /// Assemble the products of the shared checker for consumers of settled source frames.
@@ -454,107 +479,43 @@ impl CompilationSession {
         imports: Arc<SourceModuleImports>,
         collect_semantic_snapshots: bool,
         checked: TypecheckedModules,
-    ) -> Result<CompilationAnalysis, CliDiagnosticFailure> {
+    ) -> CompilationAnalysis {
         let mut lowering_namespaces = checked.lowering_namespaces;
         let mut namespace_package_roots = checked.namespace_package_roots;
-        let mut namespace_bodies = checked.namespace_bodies;
-        self.read_admitted_namespace_bodies(
-            modules,
-            &checked.header_admitted,
-            &mut namespace_bodies,
-            &mut lowering_namespaces,
-            &mut namespace_package_roots,
-        )?;
         let mut type_info_by_path = BTreeMap::new();
         let mut type_info_by_module_path = BTreeMap::new();
         let mut semantic_snapshots_by_path = BTreeMap::new();
-        let mut namespace_body_by_path = BTreeMap::new();
-        for ((module, type_info), namespace_body) in modules.iter().zip(checked.type_infos).zip(namespace_bodies) {
+        let mut namespace_bodies = BTreeMap::new();
+        let selected = checked.namespace_bodies.into_iter().zip(checked.header_admitted);
+        for ((module, type_info), (namespace_body, header)) in modules.iter().zip(checked.type_infos).zip(selected) {
             if collect_semantic_snapshots {
                 let snapshot = build_semantic_module_snapshot_v0(&module.ast, &module.path_segments, &type_info);
                 semantic_snapshots_by_path.insert(module.file_path.clone(), snapshot);
             }
             type_info_by_path.insert(module.file_path.clone(), Arc::clone(&type_info));
             type_info_by_module_path.insert(module.path_segments.clone(), type_info);
-            if let Some(body) = namespace_body {
-                namespace_body_by_path.insert(module.file_path.clone(), Arc::new(body));
+            if let Some(header) = header {
+                namespace_bodies.insert(module.file_path.clone(), NamespaceBody::selected(header.source.clone()));
+                namespace_package_roots.extend(header.package_roots.iter().cloned());
+                lowering_namespaces.push(header);
+            } else if let Some(body) = namespace_body {
+                namespace_bodies.insert(module.file_path.clone(), NamespaceBody::Ready(Arc::new(body)));
             }
         }
-        Ok(CompilationAnalysis {
+        CompilationAnalysis {
             imports,
             source_receivers: checked.source_receivers,
             callable_inputs: checked.callable_inputs,
             type_info_by_path,
             type_info_by_module_path,
             semantic_snapshots_by_path,
-            namespace_body_by_path,
+            namespace_bodies: NamespaceBodies {
+                entries: namespace_bodies,
+                records: Arc::clone(&self.graph_body_records),
+            },
             lowering_namespaces,
             namespace_package_roots,
-        })
-    }
-
-    /// Read executable bodies for the admitted namespaces. Lowering witnesses and roots come from the selected header.
-    fn read_admitted_namespace_bodies(
-        &self,
-        modules: &[ParsedModule],
-        header_admitted: &[Option<incan_frontend::checker_records::GraphNamespaceAdmission>],
-        bodies: &mut [Option<incan_semantics_core::body_ir::BodyIrModule>],
-        lowering_namespaces: &mut Vec<Arc<incan_frontend::checker_records::GraphNamespaceHeader>>,
-        package_roots: &mut BTreeSet<incan_semantics_core::CanonicalSymbolId>,
-    ) -> Result<(), CliDiagnosticFailure> {
-        let count = header_admitted.iter().flatten().count();
-        if count == 0 {
-            return Ok(());
         }
-        let _invocation = tracing::trace_span!(
-            target: "incan::invocation",
-            "incan_driver::read_admitted_namespace_bodies",
-            modules = count,
-        )
-        .entered();
-        for ((module, admitted), body) in modules.iter().zip(header_admitted).zip(bodies.iter_mut()) {
-            let Some(header) = admitted else {
-                continue;
-            };
-            let record = self.admitted_namespace_body(module)?;
-            lowering_namespaces.push(Arc::clone(header));
-            package_roots.extend(header.package_roots.iter().cloned());
-            *body = Some(record.body_ir);
-        }
-        Ok(())
-    }
-
-    /// Open exactly the graph frame authorized by an already admitted namespace header.
-    fn admitted_namespace_body(
-        &self,
-        module: &ParsedModule,
-    ) -> Result<incan_frontend::checker_records::GraphNamespaceRecord, CliDiagnosticFailure> {
-        let refused = |message: String| {
-            CliDiagnosticFailure::single(
-                "",
-                "",
-                diagnostics::CompileError::new(message, Span::default()),
-                diagnostics::DiagnosticPhase::Tooling,
-            )
-        };
-        let source = module
-            .file_path
-            .strip_prefix(&self.unit.project_root)
-            .map_err(|_| {
-                refused(format!(
-                    "admitted namespace {} is outside the project",
-                    module.file_path.display()
-                ))
-            })?
-            .to_string_lossy();
-        self.graph_body_records
-            .namespace(&source)
-            .map_err(|error| refused(format!("graph namespace `{source}` refused: {error:?}")))?
-            .ok_or_else(|| {
-                refused(format!(
-                    "graph namespace `{source}` was admitted by its header but has no frame"
-                ))
-            })
     }
 
     /// Validate the same receiver selection as a native request, without demanding the ordinary callable roots of
@@ -571,9 +532,9 @@ impl CompilationSession {
             .map(|_| std::cell::OnceCell::new())
             .collect::<Vec<_>>();
         let namespace = |index: usize| {
-            if checked.header_admitted[index].is_some() {
+            if let Some(header) = &checked.header_admitted[index] {
                 retained[index]
-                    .get_or_init(|| self.admitted_namespace_body(&modules[index]))
+                    .get_or_init(|| admitted_namespace_body(&self.graph_body_records, &header.source))
                     .as_ref()
                     .map(|record| Some(&record.body_ir))
                     .map_err(Clone::clone)
@@ -842,6 +803,29 @@ impl CompilationSession {
             }
         }
     }
+}
+
+/// Open exactly the graph frame authorized by an already admitted namespace header.
+fn admitted_namespace_body(
+    records: &GraphBodyRecords,
+    source: &str,
+) -> Result<GraphNamespaceRecord, CliDiagnosticFailure> {
+    let refused = |message: String| {
+        CliDiagnosticFailure::single(
+            "",
+            "",
+            diagnostics::CompileError::new(message, Span::default()),
+            diagnostics::DiagnosticPhase::Tooling,
+        )
+    };
+    records
+        .namespace(source)
+        .map_err(|error| refused(format!("graph namespace `{source}` refused: {error:?}")))?
+        .ok_or_else(|| {
+            refused(format!(
+                "graph namespace `{source}` was admitted by its header but has no frame"
+            ))
+        })
 }
 
 /// The Rust paths a unit imports directly or names through `@rust.derive`.

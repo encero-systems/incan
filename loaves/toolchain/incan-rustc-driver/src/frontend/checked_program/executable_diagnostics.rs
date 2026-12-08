@@ -32,9 +32,13 @@ pub(super) fn checked_requirement(
     };
     let mut reference = None;
     for (index, module) in modules.iter().enumerate() {
-        let body = authored
-            .get(index)
-            .or_else(|| analysis.namespace_body_for_path(&module.file_path));
+        let body = match authored.get(index) {
+            Some(body) => Some(body),
+            None => match analysis.namespace_body_for_path(&module.file_path) {
+                Ok(body) => body,
+                Err(failure) => return failure.render_human(),
+            },
+        };
         if let Some(span) = body.and_then(|body| call_in_module(body, root)) {
             return render_requirement(&error, &module.file_path.to_string_lossy(), &module.source, span);
         }
