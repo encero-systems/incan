@@ -39,6 +39,30 @@ pub def test_a_resident_uses_the_next_requests_scratch_after_its_starter_is_remo
     return Ok(None)
 
 
+pub def test_run_resolves_its_own_entry_outside_the_source_root() -> Result[None, str]:
+    """Run a case inside a nested Loaf whose selected script normally lives under src (#4156)."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    home = linked_home(root.joinpath("home"))?
+    bakery = root.joinpath("bakery")
+    binary = oven_binary()
+    project = root.joinpath("contracts")
+    entry = project.joinpath("fixtures/behavior/standalone_case.incn")
+    make_directory(entry.parent())?
+    make_directory(project.joinpath("src"))?
+    write(root.joinpath("loaf.toml"), '[workspace]\nmembers = ["contracts"]\n')?
+    manifest = '[project]\nname = "outside_source_root_regression"\nversion = "0.1.0"\n'
+    write(project.joinpath("loaf.toml"), manifest + '\n[project.scripts]\nmain = "src/main.incn"\n')?
+    write(project.joinpath("src/main.incn"), 'def main() -> None:\n    println("script")\n')?
+    text = 'def response() -> str:\n    return "outside src"\n\ndef main() -> None:\n    println(response())\n'
+    write(entry, text)?
+    result = invoked(binary, home, bakery, "run", entry, "", "1")
+    owner_stop(binary, home, bakery)?
+    output = result?
+    assert output == "outside src\n", output
+    return Ok(None)
+
+
 pub def test_compiler_pool_reuses_idle_drivers_and_skips_slots_held_by_other_callers() -> Result[None, str]:
     """Change caller-owned settings, then hold the first slot as an outstanding request would."""
     scratch = scratch_directory()?
