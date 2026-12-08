@@ -9,33 +9,33 @@ use incan_semantics_core::{
 
 use crate::checker_field_grammar::full_digest;
 use crate::crumb_rows::{ModelField, model_description, required_value};
-use crate::graph_crumb_fields::{decode_graph_row, encode_graph_row, integer, number, text_value};
-use internal_models_bindings::{Description, Value};
+use crate::graph_crumb_fields::{
+    GraphRowInput, MAX_GRAPH_RECORD_BYTES, admit_graph_input, encode_graph_row, graph_read_budget, integer, number,
+    text_value,
+};
+use internal_models_bindings::{
+    Description, MappedView, RowSet, Value, binary_field_at, binary_message, read_field_at, row_field_count, row_key,
+};
 
-const ROW: &[u8] = b"nslay4\x00";
+const ROW: &[u8] = b"nslay5\x00";
 
-/// Inputs and witnesses carried by a successful checked namespace.
-#[derive(Debug)]
+/// The authenticated companion's backing. Each consumer opens only its own fields.
 pub struct NamespaceLayoutRecord {
-    /// Digest of the complete checked namespace value produced alongside these layouts.
-    pub namespace: String,
-    /// Source layouts in identity order, with their checked input identities for rechecking this namespace.
-    pub layouts: Vec<LayoutWitness>,
-    /// Checked free callable inputs sorted by the selected frame's node identity.
-    pub frames: Arc<[PlanFrameWitness]>,
-    /// Positioned canonical targets of imported calls, in canonical order without duplicate locators.
-    pub call_targets: Arc<[CanonicalSymbolId]>,
-    /// Typed checked storage and member selections with their own Crumb description.
-    pub nominal_frames: Vec<u8>,
-    /// Declaration, dependency and layout inputs needed before a Plan product can be selected.
+    rows: RowSet,
+}
+
+/// The producer's declaration payload and the preparation facts published beside it.
+#[derive(Debug, Default)]
+pub struct NamespacePlanningProjection {
+    /// The namespace's declaration tables and callable signatures, with exact scope references.
+    pub declarations: Vec<u8>,
+    /// Call and construction facts used independently of the declaration tables.
     pub preparation: NamespacePreparationRecord,
 }
 
 /// Checked facts consumed while assembling a program, before it demands an executable body.
 #[derive(Debug, Default)]
 pub struct NamespacePreparationRecord {
-    /// The namespace's declaration tables and callable signatures, with exact scope references.
-    pub declarations: Vec<u8>,
     /// First source position of each selected call target, in canonical target order.
     pub calls: Vec<NamespaceCallSite>,
     /// Exact Rust layouts constructed by checked statements, in canonical path order.
@@ -100,9 +100,10 @@ pub struct LayoutWitness {
 fn description() -> Description {
     model_description(
         ROW,
-        "incan.compiler.namespace-layouts/4",
+        "incan.compiler.namespace-layouts/5",
         &[
             ModelField::new(b"calls_", "call_targets", "list<string>"),
+            ModelField::new(b"decls_", "declarations", "binary"),
             ModelField::new(
                 b"frames",
                 "frames",
@@ -113,7 +114,7 @@ fn description() -> Description {
             ModelField::new(
                 b"prep__",
                 "preparation",
-                "tuple<binary,list<tuple<string,boolean,i64,i64>>,list<string>,list<tuple<string,string,i64,i64,i64>>>",
+                "tuple<list<tuple<string,boolean,i64,i64>>,list<string>,list<tuple<string,string,i64,i64,i64>>>",
             ),
             ModelField::new(b"types_", "nominal_frames", "binary"),
         ],
@@ -121,10 +122,7 @@ fn description() -> Description {
 }
 
 /// A layout companion can stand beside one exact namespace and name each admitted declaration once.
-fn validate(namespace: &str, layouts: &[LayoutWitness], frames: &[PlanFrameWitness]) -> Result<(), String> {
-    if !full_digest(&format!("sha256:{namespace}")) {
-        return Err("invalid checked namespace layout companion".into());
-    }
+fn validate_frames(frames: &[PlanFrameWitness]) -> Result<(), String> {
     let mut previous = "";
     for frame in frames {
         if frame.owner.as_str() <= previous
@@ -142,6 +140,11 @@ fn validate(namespace: &str, layouts: &[LayoutWitness], frames: &[PlanFrameWitne
         }
         previous = &frame.owner;
     }
+    Ok(())
+}
+
+/// Validate layout versions and their exact checked input witnesses in producer order.
+fn validate_layouts(layouts: &[LayoutWitness]) -> Result<(), String> {
     let mut previous = "";
     for row in layouts {
         let (specialization, version) = &row.witness;
@@ -164,9 +167,13 @@ pub fn encode_namespace_layouts(
     frames: &[PlanFrameWitness],
     call_targets: BTreeSet<CanonicalSymbolId>,
     nominal_frames: Vec<u8>,
-    preparation: NamespacePreparationRecord,
+    projection: NamespacePlanningProjection,
 ) -> Result<Vec<u8>, String> {
-    validate(&namespace, &layouts, frames)?;
+    if !full_digest(&format!("sha256:{namespace}")) {
+        return Err("invalid checked namespace layout companion".into());
+    }
+    validate_layouts(&layouts)?;
+    validate_frames(frames)?;
     let layouts = layouts
         .into_iter()
         .map(|row| {
@@ -192,16 +199,17 @@ pub fn encode_namespace_layouts(
                         .collect(),
                 ),
             ),
+            required_value(b"decls_", Value::Binary(projection.declarations)),
             required_value(b"frames", Value::List(frames.iter().map(encode_frame).collect())),
             required_value(b"layout", Value::List(layouts)),
             required_value(b"ns____", Value::Text(namespace)),
-            required_value(b"prep__", encode_preparation(preparation)?),
+            required_value(b"prep__", encode_preparation(projection.preparation)?),
             required_value(b"types_", Value::Binary(nominal_frames)),
         ],
     )
 }
 
-/// Write declaration bytes, call positions and Rust construction paths as distinct planning inputs.
+/// Write the call positions and Rust construction paths used by preparation.
 fn encode_preparation(preparation: NamespacePreparationRecord) -> Result<Value, String> {
     let calls = preparation
         .calls
@@ -218,7 +226,6 @@ fn encode_preparation(preparation: NamespacePreparationRecord) -> Result<Value, 
         })
         .collect::<Result<_, String>>()?;
     Ok(Value::Tuple(vec![
-        Value::Binary(preparation.declarations),
         Value::List(calls),
         Value::List(preparation.constructed_rust.into_iter().map(Value::Text).collect()),
         Value::List(
@@ -236,12 +243,8 @@ fn decode_preparation(value: Value) -> Result<NamespacePreparationRecord, String
     let Value::Tuple(fields) = value else {
         return Err("invalid namespace preparation record".into());
     };
-    let [
-        Value::Binary(declarations),
-        Value::List(calls),
-        Value::List(paths),
-        Value::List(receiver_calls),
-    ]: [_; 4] = fields.try_into().map_err(|_| "invalid namespace preparation fields")?
+    let [Value::List(calls), Value::List(paths), Value::List(receiver_calls)]: [_; 3] =
+        fields.try_into().map_err(|_| "invalid namespace preparation fields")?
     else {
         return Err("invalid namespace preparation fields".into());
     };
@@ -278,7 +281,6 @@ fn decode_preparation(value: Value) -> Result<NamespacePreparationRecord, String
         constructed_rust.insert(path);
     }
     Ok(NamespacePreparationRecord {
-        declarations,
         calls: sites,
         constructed_rust,
         receiver_calls: receiver_calls
@@ -375,16 +377,83 @@ fn decode_frame(row: Value) -> Result<PlanFrameWitness, String> {
     })
 }
 
-/// Read a bounded companion. Its namespace digest still needs to be matched to the selected producer value.
-pub fn decode_namespace_layouts(bytes: &[u8]) -> Result<NamespaceLayoutRecord, String> {
-    let [calls, frames, layouts, namespace, preparation, nominal_frames]: [_; 6] =
-        decode_graph_row(bytes, ROW, &description(), 6)?
-            .try_into()
-            .map_err(|_| "invalid checked namespace layout fields")?;
-    let Value::List(layouts) = layouts.value else {
+impl NamespaceLayoutRecord {
+    /// Validate one bounded companion against the executable digest selected by the same graph snapshot.
+    pub fn open(view: &MappedView, expected_namespace: &str) -> Result<Self, String> {
+        let rows = admit_graph_input(
+            GraphRowInput::Mapped(view),
+            &description(),
+            &mut graph_read_budget()?,
+            MAX_GRAPH_RECORD_BYTES,
+        )?;
+        if row_key(&rows, 0) != ROW || row_field_count(&rows, 0) != 7 {
+            return Err("invalid checked namespace layout fields".into());
+        }
+        let record = Self { rows };
+        let namespace = text_value(record.field(b"ns____")?)?;
+        if namespace != expected_namespace || !full_digest(&format!("sha256:{namespace}")) {
+            return Err("namespace planning companion disagrees with the selected namespace".into());
+        }
+        Ok(record)
+    }
+
+    /// Decode one requested field of the admitted companion.
+    fn field(&self, key: &[u8; 6]) -> Result<Value, String> {
+        read_field_at(&self.rows, 0, &key.to_vec(), &mut graph_read_budget()?).map_err(|error| binary_message(&error))
+    }
+
+    /// Lend the immutable bytes of an admitted binary field to its own prepared reader.
+    fn binary(&self, key: &[u8; 6]) -> Result<MappedView, String> {
+        binary_field_at(&self.rows, 0, &key.to_vec(), &mut graph_read_budget()?).map_err(|error| binary_message(&error))
+    }
+
+    /// Lend the declaration projection without reconstructing the companion's other fields.
+    pub fn declarations(&self) -> Result<MappedView, String> {
+        self.binary(b"decls_")
+    }
+
+    /// Lend the nominal frame inputs without requiring the positioned Plan key roster.
+    pub fn nominal_frames(&self) -> Result<MappedView, String> {
+        self.binary(b"types_")
+    }
+
+    /// Decode only the retained layout witnesses and their checked producer inputs.
+    pub fn layouts(&self) -> Result<Vec<LayoutWitness>, String> {
+        let layouts = decode_layouts(self.field(b"layout")?)?;
+        validate_layouts(&layouts)?;
+        Ok(layouts)
+    }
+
+    /// Decode only the checked inputs to ordinary and generic Plan keys.
+    pub fn frames(&self) -> Result<Arc<[PlanFrameWitness]>, String> {
+        let Value::List(rows) = self.field(b"frames")? else {
+            return Err("invalid namespace Plan frame inventory".into());
+        };
+        let frames = rows.into_iter().map(decode_frame).collect::<Result<Vec<_>, _>>()?;
+        validate_frames(&frames)?;
+        Ok(frames.into())
+    }
+
+    /// Decode only the positioned import locators that can require rebinding.
+    pub fn call_targets(&self) -> Result<Arc<[CanonicalSymbolId]>, String> {
+        let Value::List(calls) = self.field(b"calls_")? else {
+            return Err("invalid namespace call-target inventory".into());
+        };
+        decode_call_targets(calls)
+    }
+
+    /// Decode call and construction facts independently of its declarations, Plan keys, and layout witnesses.
+    pub fn preparation(&self) -> Result<NamespacePreparationRecord, String> {
+        decode_preparation(self.field(b"prep__")?)
+    }
+}
+
+/// Read the typed layout rows without consulting any other member of the companion.
+fn decode_layouts(value: Value) -> Result<Vec<LayoutWitness>, String> {
+    let Value::List(layouts) = value else {
         return Err("invalid checked namespace layout inventory".into());
     };
-    let layouts = layouts
+    layouts
         .into_iter()
         .map(|row| {
             let Value::Tuple(row) = row else {
@@ -398,31 +467,7 @@ pub fn decode_namespace_layouts(bytes: &[u8]) -> Result<NamespaceLayoutRecord, S
                 witness: (text_value(specialization)?, text_value(version)?),
             })
         })
-        .collect::<Result<Vec<_>, String>>()?;
-    let Value::List(calls) = calls.value else {
-        return Err("invalid namespace call-target inventory".into());
-    };
-    let call_targets = decode_call_targets(calls)?;
-    let Value::Binary(nominal_frames) = nominal_frames.value else {
-        return Err("invalid namespace nominal frame payload".into());
-    };
-    let record = NamespaceLayoutRecord {
-        namespace: text_value(namespace.value)?,
-        layouts,
-        frames: match frames.value {
-            Value::List(rows) => rows
-                .into_iter()
-                .map(decode_frame)
-                .collect::<Result<Vec<_>, _>>()?
-                .into(),
-            _ => return Err("invalid namespace Plan frame inventory".into()),
-        },
-        call_targets,
-        nominal_frames,
-        preparation: decode_preparation(preparation.value)?,
-    };
-    validate(&record.namespace, &record.layouts, &record.frames)?;
-    Ok(record)
+        .collect()
 }
 
 /// Authenticate the checked canonical locator roster before it can steer dependency rebinding.
@@ -445,7 +490,9 @@ fn decode_call_targets(rows: Vec<Value>) -> Result<Arc<[CanonicalSymbolId]>, Str
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::{NamespacePreparationRecord, PlanFrameWitness, decode_namespace_layouts, encode_namespace_layouts};
+    use internal_models_bindings::{complete_view, mapped_bytes};
+
+    use super::{NamespaceLayoutRecord, NamespacePlanningProjection, PlanFrameWitness, encode_namespace_layouts};
 
     /// Keep a stable owner and exact positioned inputs, and refuse a projection that loses its final owner node.
     #[test]
@@ -465,12 +512,18 @@ mod tests {
             std::slice::from_ref(&frame),
             BTreeSet::new(),
             Vec::new(),
-            NamespacePreparationRecord::default(),
+            NamespacePlanningProjection {
+                declarations: b"exact declaration range".to_vec(),
+                ..NamespacePlanningProjection::default()
+            },
         )?;
-        let decoded = decode_namespace_layouts(&encoded)?;
-        assert_eq!(decoded.namespace, namespace);
-        assert_eq!(decoded.frames.as_ref(), std::slice::from_ref(&frame));
-        assert!(decoded.layouts.is_empty());
+        let backing = mapped_bytes(&encoded)?;
+        let mapped = complete_view(&backing).ok_or("missing namespace test mapping")?;
+        let decoded = NamespaceLayoutRecord::open(&mapped, &namespace)?;
+        assert!(NamespaceLayoutRecord::open(&mapped, &"bc".repeat(32)).is_err());
+        assert_eq!(decoded.frames()?.as_ref(), std::slice::from_ref(&frame));
+        assert!(decoded.layouts()?.is_empty());
+        assert_eq!(decoded.declarations()?.0.as_bytes(), b"exact declaration range");
         frame.positions.pop();
         assert!(
             encode_namespace_layouts(
@@ -479,7 +532,7 @@ mod tests {
                 &[frame],
                 BTreeSet::new(),
                 Vec::new(),
-                NamespacePreparationRecord::default(),
+                NamespacePlanningProjection::default(),
             )
             .is_err()
         );

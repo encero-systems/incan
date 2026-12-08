@@ -406,8 +406,8 @@ pub fn encode_graph_executable_namespace(
 
 /// Project the authored declaration tables and frame roster with the same scope directory as the executable.
 ///
-/// Callable statements and panic sites belong to the independently addressed executable record. Parameter defaults
-/// remain part of the declaration contract because a different callable can evaluate them.
+/// Statement blocks, panic sites and the lexical scope tree belong to the independently addressed executable.
+/// Parameter defaults remain part of the declaration contract because a different callable can evaluate them.
 pub fn encode_graph_namespace_declarations(
     source: &str,
     module: &mut BodyIrModule,
@@ -421,13 +421,15 @@ pub fn encode_graph_namespace_declarations(
             (
                 std::mem::take(&mut body.block.stmts),
                 std::mem::take(&mut body.panic_facts),
+                std::mem::take(&mut body.scopes),
             )
         })
         .collect::<Vec<_>>();
     let encoded = encode_graph_executable_namespace(source, module, scopes, slots);
-    for (body, (statements, panics)) in module.bodies.iter_mut().zip(executables) {
+    for (body, (statements, panics, lexical_scopes)) in module.bodies.iter_mut().zip(executables) {
         body.block.stmts = statements;
         body.panic_facts = panics;
+        body.scopes = lexical_scopes;
     }
     encoded
 }
@@ -554,5 +556,22 @@ pub(super) fn verify_executable_frames(mut module: BodyIrModule) -> Result<(), S
     })?;
     assert_eq!(reads.len(), packed.values.len());
     assert_eq!(restored, module);
+    let declarations = encode_graph_namespace_declarations(source, &mut module, &packed.digests, &packed.slots)?;
+    let projected = restore_graph_namespace_declarations(
+        internal_models::decode_executable_namespace_frame(&declarations)?,
+        source,
+        |digest| {
+            packed
+                .values
+                .get(digest)
+                .ok_or_else(|| "missing declaration scope".to_owned())
+                .and_then(|bytes| open_graph_executable_scope(bytes, source, digest).map_err(String::from))
+        },
+    )?;
+    assert_eq!(restored, module, "publication preserves the source's executable");
+    for (declaration, executable) in projected.bodies.iter().zip(&restored.bodies) {
+        assert!(declaration.scopes.is_empty());
+        assert_eq!(declaration.params, executable.params);
+    }
     Ok(())
 }
