@@ -75,16 +75,8 @@ pub struct GraphNamespaceHeader {
     pub lowering_inputs: Arc<[(incan_semantics_core::CompilerNodeId, String)]>,
 }
 
-/// One unchanged namespace admitted by its header: what checking reads of it, with no interface or Body IR decoded.
-#[derive(Debug, Clone)]
-pub struct GraphNamespaceAdmission {
-    /// Settled argument accesses imported by this namespace at publication.
-    pub call_reads: Arc<[SettledCallRead]>,
-    /// Ordered checker warnings admitted with the namespace, without opening the executable frame.
-    pub warnings: Arc<[crate::diagnostics::CompileError]>,
-    /// Authenticated declaration surface, materialized from the namespace frame only when a checker installs it.
-    pub interface: Arc<dyn GraphNamespaceInterface>,
-}
+/// An unchanged namespace admitted by its header. Its interface is materialized when a consumer needs it.
+pub type GraphNamespaceAdmission = Arc<GraphNamespaceHeader>;
 
 /// A scope whose immutable bindings were produced by the compiler or admitted from its exact typed record.
 #[derive(Debug)]

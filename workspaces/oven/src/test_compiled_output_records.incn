@@ -36,6 +36,7 @@ from pub::internal_models import (
     encode_compiled_body_rows,
 )
 from pub::internal_models.checker_records import CHECKER_PROFILE, CheckedFamily
+from pub::internal_models.namespace_references import namespace_interface_key
 from compiler_namespace_products import contract_key, interface_key, member_key
 from compiler_graph_records import reusable_evaluation
 from compiler_prepared_records import PreparedBodyRecordSource, member_plan_inputs
@@ -976,7 +977,12 @@ pub def test_a_published_namespace_has_a_header_beside_its_frame() -> Result[Non
         Some(found) => decode_namespace_header(found.value).map_err((error) => error)?
         None => return Err("a published namespace has no reusable header")
     assert header.module == "main.incn" and header.identity_proof == b"compiler identity proof"
+    interface_key = namespace_interface_key("main", "main.incn")
+    match reusable_evaluation(published.snapshot, interface_key, CHECKER_PROFILE)?:
+        Some(found) => assert found.value == b"interface"
+        None => return Err("a published namespace has no positioned interface")
     edited = publish_source_projection(published.snapshot, project_source("main", "main.incn", "def main() -> None:\n    \"\"\"Docs.\"\"\"\n    println(\"edited\")\n")?)?
     assert reusable_evaluation(edited.snapshot, namespace_key("main", "main.incn"), CHECKER_PROFILE)?.is_none()
     assert reusable_evaluation(edited.snapshot, namespace_header_key("main", "main.incn"), CHECKER_PROFILE)?.is_none()
+    assert reusable_evaluation(edited.snapshot, interface_key, CHECKER_PROFILE)?.is_none()
     return Ok(None)

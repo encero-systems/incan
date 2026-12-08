@@ -42,10 +42,8 @@ pub struct TypecheckedModules {
     pub namespace_package_roots: std::collections::BTreeSet<incan_semantics_core::CanonicalSymbolId>,
     /// The checked headers of complete Body IR namespaces admitted in this pass.
     pub lowering_namespaces: Vec<Arc<incan_frontend::checker_records::GraphNamespaceHeader>>,
-    /// Modules admitted whole by their namespace header, aligned with `type_infos`: checking read no frame of theirs
-    /// beyond the interfaces it installed, so their Body IR, witnesses and package roots are still to be read by a
-    /// consumer that lowers them.
-    pub header_admitted: Vec<bool>,
+    /// Selected headers aligned with `type_infos`. Checking installs only the interfaces its consumers use.
+    pub header_admitted: Vec<Option<incan_frontend::checker_records::GraphNamespaceAdmission>>,
     /// Non-fatal parser and typechecker diagnostics, for reports that expose them.
     ///
     /// Ordered by module, then by parser-before-typechecker within each module, so a machine-readable report is
@@ -256,7 +254,7 @@ struct CheckProducts {
     namespace_bodies: Vec<Option<incan_semantics_core::body_ir::BodyIrModule>>,
     namespace_package_roots: std::collections::BTreeSet<incan_semantics_core::CanonicalSymbolId>,
     lowering_namespaces: Vec<Arc<incan_frontend::checker_records::GraphNamespaceHeader>>,
-    header_admitted: Vec<bool>,
+    header_admitted: Vec<Option<incan_frontend::checker_records::GraphNamespaceAdmission>>,
     dependency_interfaces: Vec<Option<Arc<ModuleDependencyInterface>>>,
 }
 
@@ -503,7 +501,7 @@ impl CheckProducts {
             namespace_bodies: Vec::with_capacity(count),
             namespace_package_roots: std::collections::BTreeSet::new(),
             lowering_namespaces: Vec::new(),
-            header_admitted: vec![false; count],
+            header_admitted: vec![None; count],
             dependency_interfaces: vec![None; count],
         }
     }
@@ -527,9 +525,9 @@ impl CheckProducts {
                 self.namespace_package_roots
                     .extend(record.header.package_roots.iter().cloned());
             }
-            NamespaceAdmission::Header(_) => {
+            NamespaceAdmission::Header(header) => {
                 self.namespace_bodies.push(None);
-                self.header_admitted[idx] = true;
+                self.header_admitted[idx] = Some(header);
             }
         }
     }

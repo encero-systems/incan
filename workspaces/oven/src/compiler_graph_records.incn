@@ -7,6 +7,7 @@ from compiler_plan_reads import LOWERING_PROFILE, PlanReads
 from pub::internal_models.executable_scope import EXECUTABLE_SCOPE_FAMILY
 from graph_read_demands import note_graph_demand
 from pub::internal_models.namespace_order import decode_namespace_order
+from pub::internal_models.namespace_references import NAMESPACE_INTERFACE_FAMILY
 from pub::internal_models.record_scope import checked_row_family, checked_row_request
 from pub::internal_models.source_value_records import SOURCE_PROFILE
 from std.encoding.hex import hexlify
@@ -545,20 +546,24 @@ pub model NamespaceRecord:
 
 
 pub model NamespaceRecordSelection:
-    """The selected namespace frames and the headers beside them, verified under one shared set of witness reads."""
+    """The namespace frame, header, and positioned interface selections from one snapshot."""
 
     pub frames: list[NamespaceRecord] = []
     pub headers: list[NamespaceRecord] = []
+    pub interfaces: list[NamespaceRecord] = []
 
 
 pub def reusable_namespace_records(
     selected: Snapshot, profile: str, slots: OutputSlots, cutoff: EditCutoff, mut receipts: ReceiptProjectionCache,
 ) -> Result[NamespaceRecordSelection, str]:
-    """Select every namespace frame and namespace header; a header reads the same witnesses as its frame."""
+    """Verify all selected namespace records under one shared set of witness reads."""
     mut verified: Dict[str, tuple[RecordRequest, str]] = {}
     frames = select_namespace_records(selected, "namespace", profile, slots, verified, cutoff, receipts)?
     headers = select_namespace_records(selected, "namespace-header", profile, slots, verified, cutoff, receipts)?
-    return Ok(NamespaceRecordSelection(frames=frames, headers=headers))
+    interfaces = select_namespace_records(
+        selected, NAMESPACE_INTERFACE_FAMILY, profile, slots, verified, cutoff, receipts,
+    )?
+    return Ok(NamespaceRecordSelection(frames=frames, headers=headers, interfaces=interfaces))
 
 
 pub def select_namespace_records(
