@@ -377,6 +377,7 @@ pub def test_a_plan_module_selection_reads_again_only_the_slots_that_changed() -
     nothing: set[str] = set()
     first = select_plan_modules(graph, origin, [], [], nothing, nothing, unchanged)?
     assert len(first.pages) == 2 and len(first.records) == 2 and first.authority is None
+    assert not first.kept_unchanged
     capable = select_plan_modules(graph, origin, [], [], nothing, nothing, unchanged, compact_authority=true)?
     assert capable.authority is not None, "the capable selector produced 0 authority pages, expected 1"
     mut recording = begin(graph)
@@ -387,6 +388,7 @@ pub def test_a_plan_module_selection_reads_again_only_the_slots_that_changed() -
     mut reads = finish_frame_reads()
     again = kept?
     assert again.outputs == first.outputs and len(again.records) == 2 and again.authority is None
+    assert again.kept_unchanged, "the same kept slots would rewrite the stored selection"
     selected_again = select_plan_modules(graph, origin, [], [], nothing, nothing, unchanged, compact_authority=true)?
     for pages in [again.pages, capable.pages, selected_again.pages]:
         assert [(page.key, page.digest) for page in pages] == [(page.key, page.digest) for page in first.pages]
@@ -411,6 +413,7 @@ pub def test_a_plan_module_selection_reads_again_only_the_slots_that_changed() -
     reads = finish_frame_reads()
     third = changed?
     assert len(third.pages) == 2 and len(third.records) == 2
+    assert not third.kept_unchanged, "a changed Plan module would leave the old stored selection"
     evaluations = [read.key for read in reads if read.key.startswith("incan.engine.evaluation\t")]
     assert len(evaluations) == 1, f"{len(evaluations)} evaluations were read for one republished slot"
     return verify_returned_plan_product_copy()
