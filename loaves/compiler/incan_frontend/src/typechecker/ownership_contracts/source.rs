@@ -906,13 +906,25 @@ impl<'a> Builder<'a> {
                 }
                 return self.builtin_carrier_operation(receiver, arguments, expression.span, incoming);
             }
-            if self.prospective
-                && operation
-                    == incan_lang::lang::builtins::BuiltinMethodId::Dict(
-                        incan_lang::lang::surface::dict_methods::DictMethodId::Get,
-                    )
+            if operation
+                == incan_lang::lang::builtins::BuiltinMethodId::Dict(
+                    incan_lang::lang::surface::dict_methods::DictMethodId::Get,
+                )
                 && let [CallArg::Positional(key), CallArg::Positional(default)] = arguments
+                && (self.prospective
+                    || !self
+                        .checker
+                        .type_info
+                        .protocols
+                        .explicit_input_calls
+                        .contains_key(&expression.span))
             {
+                if !self.prospective {
+                    self.project_after_executable_stop(Unavailable {
+                        span: expression.span,
+                        reason: "call has no selected explicit input access facts".into(),
+                    })?;
+                }
                 return self.builtin_defaulted_lookup(receiver, key, default, expression.span, incoming);
             }
         }
