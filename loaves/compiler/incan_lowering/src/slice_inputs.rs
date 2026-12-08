@@ -21,10 +21,10 @@ use crate::calls::instantiated_external_call;
 use crate::checked_values::scalar_place;
 use crate::frame::{Builder, place_type, read_place, temporary, value_type};
 use crate::function_items::function_item_callee;
-use crate::layout_types::{collection_leaf, shared_receiver_type};
+use crate::layout_types::shared_receiver_type;
 use crate::list_methods::call_destination;
 use crate::list_values::list_borrow;
-use crate::lists::{list_element, list_shape, require_list_shape};
+use crate::lists::{list_element, list_shape, list_type_for_element, require_list_shape};
 use crate::operand_borrows::list_slice_view;
 use crate::operators::comparison_trait_path;
 use crate::plan_indices::plan_index;
@@ -51,24 +51,10 @@ pub fn read_only_list_slot(stored: PlanType) -> PlanType {
     }
 }
 
-/// The owned list a slice view's elements belong to, the inverse of `list_element`.
-pub fn slice_list_type(element: &PlanType) -> Result<PlanType, String> {
-    let list = match element {
-        PlanType::List(leaf, depth) => PlanType::List(leaf.clone(), depth + 1),
-        other => PlanType::List(collection_leaf(other)?, 1),
-    };
-    match list_shape(&list) {
-        Some((leaf, depth)) if list_element(&leaf, depth) == *element => Ok(list),
-        _ => Err(format!(
-            "unsupported Body IR slice element without a list layout {element:?}"
-        )),
-    }
-}
-
 /// The list layout of a list carrier, or of the list whose elements a slice view lends.
 pub fn viewed_list_shape(ty: &PlanType) -> Option<(ListLeaf, i64)> {
     match slice_element(ty) {
-        Some(element) => list_shape(&slice_list_type(&element).ok()?),
+        Some(element) => list_shape(&list_type_for_element(&element).ok()?),
         None => list_shape(ty),
     }
 }
@@ -212,7 +198,7 @@ pub fn slice_snapshot(
     element: &PlanType,
     span: &SourceSpan,
 ) -> Result<Place, String> {
-    let output = temporary(builder, slice_list_type(element)?, span);
+    let output = temporary(builder, list_type_for_element(element)?, span);
     copy_slice(builder, view, element, output.clone(), span)?;
     Ok(output)
 }
@@ -230,7 +216,7 @@ pub fn copy_slice(
         "[]::to_vec",
         vec![element.clone()],
         vec![PlanType::SliceRef(vec![element.clone()])],
-        slice_list_type(element)?,
+        list_type_for_element(element)?,
         vec![view],
         output,
         span,
@@ -252,7 +238,7 @@ pub fn lower_slice_method(
     };
     match (method, arguments.len()) {
         (ListMethodId::Clone, 1) => {
-            let output = call_destination(builder, destination, slice_list_type(&element)?, span)?;
+            let output = call_destination(builder, destination, list_type_for_element(&element)?, span)?;
             copy_slice(builder, view, &element, output, span)
         }
         (ListMethodId::Count, 1) => {
@@ -449,7 +435,7 @@ mod tests {
             let Some((leaf, depth)) = list_shape(&list) else {
                 return Err("a list has a list shape".into());
             };
-            assert!(slice_list_type(&list_element(&leaf, depth))? == list);
+            assert!(list_type_for_element(&list_element(&leaf, depth))? == list);
         }
         Ok(())
     }
