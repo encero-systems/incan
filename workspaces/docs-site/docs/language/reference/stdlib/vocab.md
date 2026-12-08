@@ -12,7 +12,7 @@ from std.vocab import DesugarRequest, DesugarResponse, DesugarOutput, DesugarErr
 | Constant | Type | Value |
 | --- | --- | --- |
 | `VOCAB_METADATA_VERSION` | `int` | `1` |
-| `VOCAB_SYNTAX_VERSION` | `int` | `3` |
+| `VOCAB_SYNTAX_VERSION` | `int` | `4` |
 
 The field tables below give every model's public fields and Incan constructor defaults. A field without a default is required. Wire decoding also validates the response shape and can refuse omitted fields. Builder methods return the model named by their section; `Self` denotes that type. List-appending builders preserve argument order. Factory spellings must contain at least one whitespace-separated token.
 
@@ -191,6 +191,7 @@ All syntax alternatives below have derived JSON serialization. Unit enum alterna
 | Factory | Return | Source range |
 | --- | --- | --- |
 | `path(name: str, span: Span)` | `Self` | Explicit range; splits dotted names into path segments. |
+| `helper(reference, span: Span)` | `Self` | Explicit range. The reference must be a qualified public callable in the vocabulary's own package. |
 | `call(callee: IncanExpr, arguments: list[IncanExpr])` | `Self` | Inherits the callee's range; retains each argument's range. |
 | `list(items: list[IncanExpr], span: Span)` | `Self` | Explicit enclosing range, including for an empty list. |
 
@@ -212,7 +213,10 @@ pub enum IncanExprKind:
     Unary(str, list[IncanExpr])
     Embedded(VocabFragment)
     Scoped(VocabScopedSurface)
+    Helper(bytes)
 ```
+
+`IncanExpr.helper` checks the reference at the provider build. It accepts a function, callable alias, facade re-export or partial reached through an imported module binding. A missing, private, ambiguous or non-callable member is refused. The `Helper` payload contains the compiler's canonical declaration identity. Construct it through `IncanExpr.helper`.
 
 `Path` requires at least one segment. `Call` contains the callee followed by positional arguments. `Attribute` has one receiver; `Index` and `Binary` have two operands; `Unary` has one. Invalid operand counts are refused. Integer payloads must fit a signed 64-bit value; floating payloads must be finite JSON numbers.
 

@@ -1,10 +1,12 @@
 //! Translate the published `std.vocab` syntax schema at the compiler boundary, preserving source locations.
 //! Only these public shapes cross the worker pipe; compiler AST serialization is never an interchange format.
 
+use incan_vocab::{LEGACY_VOCAB_SYNTAX_VERSION, VOCAB_SYNTAX_VERSION};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use super::helper_imports::HelperBinding;
 use crate::ast;
 
 mod declarations;
@@ -22,31 +24,69 @@ pub(super) enum Output {
     Expression(ast::Spanned<ast::Expr>),
 }
 
+/// One validated reply with the helper identities its generated syntax reads.
+#[derive(Debug, Clone)]
+pub(super) struct Expansion {
+    /// The original output position and its ordinary syntax.
+    pub(super) output: Output,
+    /// Canonical declarations the generated syntax binds through the provider.
+    pub(super) helpers: Vec<HelperBinding>,
+}
+
 /// Decode a public response, rejecting schema drift and out-of-node source locations before AST construction.
-pub(super) fn response(value: &Value, anchor: ast::Span, request_identity: &str) -> Result<Output, String> {
-    if value.get("schema_version").and_then(Value::as_u64) != Some(u64::from(incan_vocab::VOCAB_SYNTAX_VERSION)) {
+pub(super) fn response(
+    value: &Value,
+    anchor: ast::Span,
+    request_identity: &str,
+    expected_version: u32,
+) -> Result<Expansion, String> {
+    let version = &value["schema_version"];
+    if version.as_u64() != Some(u64::from(expected_version)) {
         return Err(format!(
-            "vocabulary response schema version is unsupported; supported version {}",
-            incan_vocab::VOCAB_SYNTAX_VERSION
+            "vocabulary response schema version is unsupported; supported version {LEGACY_VOCAB_SYNTAX_VERSION} or \
+             {VOCAB_SYNTAX_VERSION}; expected {expected_version}, received {version}"
         ));
     }
     validate_spans(value, anchor)?;
     let mut value = value["output"].clone();
-    expand_output_spans(&mut value, anchor, request_identity);
+    let mut helpers = Vec::new();
+    prepare_output(&mut value, anchor, request_identity, expected_version, &mut helpers)?;
     let output: SurfaceOutput =
         serde_json::from_value(value).map_err(|error| format!("malformed response: {error}"))?;
-    match output {
-        SurfaceOutput::Declarations(values) => Ok(Output::Declarations(declarations(values, anchor)?)),
-        SurfaceOutput::Expression(value) => Ok(Output::Expression(value.into_ast(anchor)?)),
-        SurfaceOutput::Statements(values) => Ok(Output::Statements(statements(values, anchor)?)),
-    }
+    let output = match output {
+        SurfaceOutput::Declarations(values) => Output::Declarations(declarations(values, anchor)?),
+        SurfaceOutput::Expression(value) => Output::Expression(value.into_ast(anchor)?),
+        SurfaceOutput::Statements(values) => Output::Statements(statements(values, anchor)?),
+    };
+    Ok(Expansion { output, helpers })
 }
 
-/// Assign compiler-owned contexts from the vocabulary request and canonical output path before AST decoding.
-/// Providers supply only original-source ranges; persistence stores their public response and repeats this derivation.
-fn expand_output_spans(value: &mut Value, anchor: ast::Span, path: &str) {
+/// Assign compiler-owned spans and local names from the request and its structured output path.
+/// Persistence keeps the response and derives the same bindings when it is read back.
+fn prepare_output(
+    value: &mut Value,
+    anchor: ast::Span,
+    path: &str,
+    version: u32,
+    helpers: &mut Vec<HelperBinding>,
+) -> Result<(), String> {
     match value {
         Value::Object(fields) => {
+            if let Some(kind) = fields.get("kind").and_then(Value::as_object)
+                && let Some(token) = kind.get("Helper")
+            {
+                if version == LEGACY_VOCAB_SYNTAX_VERSION {
+                    return Err(format!(
+                        "vocabulary syntax version {version} cannot carry a checked helper"
+                    ));
+                }
+                if kind.len() != 1 {
+                    return Err("malformed response: expected exactly one expression kind".into());
+                }
+                let helper = HelperBinding::decode(token, path)?;
+                fields.insert("kind".into(), json!({"Path": [helper.local()]}));
+                helpers.push(helper);
+            }
             if fields.contains_key("span") || fields.contains_key("kind") || fields.contains_key("name") {
                 let mut span = fields
                     .get("span")
@@ -61,17 +101,24 @@ fn expand_output_spans(value: &mut Value, anchor: ast::Span, path: &str) {
             }
             for (key, child) in fields {
                 if key != "span" {
-                    expand_output_spans(child, anchor, &format!("{path}/field:{}:{key}", key.len()));
+                    prepare_output(
+                        child,
+                        anchor,
+                        &format!("{path}/field:{}:{key}", key.len()),
+                        version,
+                        helpers,
+                    )?;
                 }
             }
         }
         Value::Array(items) => {
             for (index, child) in items.iter_mut().enumerate() {
-                expand_output_spans(child, anchor, &format!("{path}/index:{index}"));
+                prepare_output(child, anchor, &format!("{path}/index:{index}"), version, helpers)?;
             }
         }
         _ => {}
     }
+    Ok(())
 }
 
 /// Ensure every supplied span belongs to the requesting node; absent spans inherit that node's location.
@@ -106,11 +153,14 @@ pub(super) fn validate_spans(value: &Value, anchor: ast::Span) -> Result<(), Str
 }
 
 /// Translate a parsed declaration into the versioned public request, excluding compiler routing metadata.
-pub(super) fn request(block: &ast::VocabBlockStmt, span: ast::Span, module: &str) -> Result<Value, String> {
-    Ok(
-        json!({"schema_version": incan_vocab::VOCAB_SYNTAX_VERSION, "module_path": module,
-        "node": {"Declaration": declaration(block, span)?}}),
-    )
+pub(super) fn request(
+    block: &ast::VocabBlockStmt,
+    span: ast::Span,
+    module: &str,
+    schema_version: u32,
+) -> Result<Value, String> {
+    Ok(json!({"schema_version": schema_version, "module_path": module,
+        "node": {"Declaration": declaration(block, span)?}}))
 }
 
 /// Preserve declaration heads and clause ownership using parser facts, without re-resolving their meaning.
@@ -615,7 +665,25 @@ fn assignment(
 
 #[cfg(test)]
 mod tests {
-    use super::{ast, expression};
+    use super::{LEGACY_VOCAB_SYNTAX_VERSION, VOCAB_SYNTAX_VERSION, ast, expression, json, response};
+
+    /// Decode original syntax through the same reader while keeping helpers specific to the new wire version.
+    #[test]
+    fn legacy_workers_are_bound_to_their_published_syntax() -> Result<(), Box<dyn std::error::Error>> {
+        let anchor = ast::Span::default();
+        let mut reply = json!({
+            "schema_version": LEGACY_VOCAB_SYNTAX_VERSION,
+            "output": {"Expression": {"kind": {"Int": 7}}}
+        });
+        response(&reply, anchor, "legacy", LEGACY_VOCAB_SYNTAX_VERSION)?;
+        assert!(response(&reply, anchor, "current", VOCAB_SYNTAX_VERSION).is_err());
+        reply["output"]["Expression"]["kind"] = json!({"Helper": []});
+        let error = response(&reply, anchor, "legacy", LEGACY_VOCAB_SYNTAX_VERSION)
+            .err()
+            .ok_or("legacy syntax accepted a helper")?;
+        assert!(error.contains("cannot carry a checked helper"), "{error}");
+        Ok(())
+    }
 
     /// The syntax retained by the host does not enlarge the published vocabulary expression model.
     #[test]

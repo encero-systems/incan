@@ -32,6 +32,7 @@ model RegistrationUnit:
     identity: str
     directory: Path
     entry: str
+    import_module: str
 
 
 pub def prepare_vocabulary(described: UnitDescription, toolchain: Toolchain) -> Result[UnitDescription, str]:
@@ -79,7 +80,7 @@ pub def prepare_vocabulary(described: UnitDescription, toolchain: Toolchain) -> 
     payload = run_registration(output)?
     mut worker = JsonValue.null()
     if not nested(payload, "desugarer").is_null():
-        worker_unit = worker_description(registration.program, registration.entry, directory)?
+        worker_unit = worker_description(registration.program, registration.import_module, directory)?
         worker_key = unit_key(worker_unit, toolchain)?
         executable = directory.joinpath("desugar")
         worker_code = compile_prepared_unit(worker_unit, toolchain, executable, Some(worker_key))?
@@ -123,18 +124,29 @@ def registration_unit(unit: UnitDescription, toolchain: Toolchain) -> Result[Reg
     directory = Path(unit.project_root).joinpath("target/incan/vocabulary")
     directory.mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
     entry = entry_module(unit)?
+    import_module = vocabulary_import_module(unit, entry)
     wrapper = directory.joinpath("main.incn")
-    write_changed(wrapper, registration_main(entry))?
+    write_changed(wrapper, registration_main(import_module))?
     mut program = unit.clone()
     program.source = wrapper.0
-    program.source_root = unit.project_root
     program.kind = "program"
     program.program_entries = []
     program.vocabulary = true
     program.vocab = None
     key = unit_key(program, toolchain)?
     identity = fingerprint(["incan.vocabulary-registration/1", key.digest])?
-    return Ok(RegistrationUnit(program=program, key=key, identity=identity, directory=directory, entry=entry))
+    return Ok(RegistrationUnit(
+        program=program, key=key, identity=identity, directory=directory, entry=entry, import_module=import_module,
+    ))
+
+
+def vocabulary_import_module(unit: UnitDescription, entry: str) -> str:
+    """Name an entry in the authored source root there, or an external entry in the generated adapter's root."""
+    relative = entry.replace(".", "/")
+    path = Path(unit.project_root).joinpath(relative).0
+    if path.startswith(unit.source_root + "/"):
+        return "crate." + path[len(unit.source_root) + 1:].replace("/", ".")
+    return "crate." + entry
 
 
 def host_registration(described: UnitDescription) -> Result[UnitDescription, str]:
