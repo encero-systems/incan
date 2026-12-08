@@ -73,6 +73,9 @@ pub model PlanRecordCounts:
     pub plan_evaluations: int = 0
     pub plan_reuses: int = 0
     pub native_interface_evaluations: int = 0
+    pub native_interface_bytes: int = 0
+    pub native_interface_write_ns: int = 0
+    pub native_interface_parts_written: int = 0
 
 
 pub model CompletedPlanEvents:
@@ -572,6 +575,12 @@ pub def plan_record_counts(
     if interface.is_file():
         _ = decode_native_interface(read_bytes(interface)?)?
         counts.native_interface_evaluations = 1
+        cost = report.joinpath("native-interface.cost.json")
+        if cost.is_file():
+            observed = json_result(parse(read(cost)?))?
+            counts.native_interface_bytes = required_int(observed, "bytes")?
+            counts.native_interface_write_ns = required_int(observed, "write_ns")?
+            counts.native_interface_parts_written = required_int(observed, "parts")?
     if not retain:
         return Ok((counts, None))
     mut events: list[LoweringEvent] = []

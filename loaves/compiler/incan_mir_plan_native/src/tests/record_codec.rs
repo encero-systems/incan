@@ -11,6 +11,7 @@ use crate::record_types::{CheckedPrimitiveType, CheckedType};
 use crate::records::codec::{decode_record_plan, encode_record_plan};
 use crate::records::function::{decode_product, encode_product, product_nominals};
 use crate::records::plan_function::LoweringDemands;
+use crate::records::unit_interface::UnitTable;
 use crate::types::{ListLeaf, PlanType, TupleElement, source_span};
 use crate::wire::read_wire;
 use incan_lang::lang::derives::{self, DeriveId};
@@ -223,6 +224,16 @@ fn complete_native_inventory() -> Result<(), String> {
         span,
     });
     assert!(decode_record_plan(&encode_record_plan(&plan)?)? == plan);
+    let mut retained = Plan::new(Vec::new(), Vec::new(), Vec::new(), Vec::new(), plan.span.clone());
+    for &table in UnitTable::ALL {
+        let bytes = table.encode(&plan, &mut retained)?;
+        assert!(table.agrees(&plan, &retained));
+        assert!(table.encode(&plan, &mut retained)? == bytes);
+    }
+    let members: Vec<_> = plan.functions.iter().enumerate().collect();
+    let module = crate::encode_interface_module(&members)?;
+    retained.functions = crate::decode_interface_module(&module)?;
+    assert!(retained == plan);
     Ok(())
 }
 

@@ -1,0 +1,7 @@
+pub model Envelope[T]:
+    pub value: T
+
+
+pub def example() -> Envelope[int]:
+    """Publish an instance of the provider's generic layout."""
+    return Envelope(value=42)

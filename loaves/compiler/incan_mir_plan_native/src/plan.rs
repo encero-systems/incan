@@ -139,7 +139,7 @@ impl Deref for FunctionSlot {
 
 impl PartialEq for FunctionSlot {
     fn eq(&self, other: &Self) -> bool {
-        self.function == other.function
+        Arc::ptr_eq(&self.function, &other.function) || self.function == other.function
     }
 }
 
