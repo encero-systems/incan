@@ -1,6 +1,7 @@
 """Expose the platform socket, store and trace items the Rust compiler worker host uses, by stable Rust names."""
 
 from rust::std::rc import Rc
+from rust::std::sync import Arc
 from std.fs import Path
 pub from std.fs.locking import FileLock
 
@@ -10,6 +11,7 @@ pub from pub::incan_platform.trace import Clock, Emitter, Operation, begin as tr
 from pub::incan_platform.trace import flush as flush_trace
 pub from pub::incan_platform.store import (
     Lookup,
+    SegmentValue,
     Snapshot,
     Transaction,
     begin,
@@ -20,7 +22,7 @@ pub from pub::incan_platform.store import (
     lookup,
     owned,
     put,
-    read_frame_cached,
+    read_frame,
     read_manifest,
     read_store_identity,
     snapshot as store_snapshot,
@@ -39,6 +41,11 @@ pub from pub::incan_platform.store.index import (
     view_digest,
 )
 pub from std.primitives.views import MappedFile, MappedView
+
+
+pub def segment_mapping(value: Borrowed[SegmentValue]) -> Arc[MappedFile]:
+    """Keep the original store mapping alive in the native request reader."""
+    return value.mapping()
 
 
 pub def peer_uid(connection: Connection) -> Result[u32, str]:
