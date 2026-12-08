@@ -377,10 +377,26 @@ pub(super) fn discover_source_root_from_layout(base_dir: &Path) -> PathBuf {
     }
 }
 
-/// Resolve a module path under `source_root` to its source file, the way a crate-root import of it resolves; a
-/// standard package reaches its own `std.<root>` modules this way.
-pub fn resolve_source_module_path(source_root: &Path, segments: &[String]) -> Option<SourceModuleRef> {
-    resolve_first_source_candidate(source_root, Some(source_root), &[segments.to_vec()], &mut Vec::new())
+/// Resolve an owned standard namespace under its package's source root, including its directory prelude.
+///
+/// Record every absent candidate before the chosen file so a later lookup can detect a changed binding.
+pub fn resolve_standard_source_module(
+    source_root: &Path,
+    segments: &[String],
+    probes: &mut Vec<PathBuf>,
+) -> Option<SourceModuleRef> {
+    let file = resolve_module_path_from_base(source_root, segments, probes).or_else(|| {
+        let directory = segments
+            .iter()
+            .fold(source_root.to_path_buf(), |root, part| root.join(part));
+        let prelude = directory.join(stdlib::STDLIB_PRELUDE_SEGMENT);
+        first_module_file(
+            [prelude.with_extension("incn"), prelude.with_extension("incan")],
+            probes,
+        )
+    })?;
+    let identity = logical_module_segments_from_file(source_root, &file)?;
+    Some(SourceModuleRef::new(file, identity))
 }
 
 /// Resolve the first candidate path that exists under `base`, appending each absent path looked for to `probes`.
@@ -531,6 +547,11 @@ pub(super) fn resolve_module_path_from_base(
         file_path.join("__init__.incn"),
         file_path.join("__init__.incan"),
     ];
+    first_module_file(candidates, probes)
+}
+
+/// Select the first existing source and retain each earlier absence in lookup order.
+fn first_module_file(candidates: impl IntoIterator<Item = PathBuf>, probes: &mut Vec<PathBuf>) -> Option<PathBuf> {
     for candidate in candidates {
         if candidate.exists() {
             return Some(candidate.canonicalize().unwrap_or(candidate));

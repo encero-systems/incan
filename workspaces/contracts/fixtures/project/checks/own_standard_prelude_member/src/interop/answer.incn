@@ -1,0 +1,9 @@
+"""The implementation behind the namespace's re-export."""
+
+pub class Answer:
+    """A namespace with a public static member."""
+
+    @staticmethod
+    pub def value() -> int:
+        """Return the answer."""
+        return 42
