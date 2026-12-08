@@ -10,6 +10,7 @@ use incan_frontend::checker_records::{
 use incan_frontend::typechecker::executable_frames::restore_graph_executable_namespace;
 use incan_semantics_core::body_ir::BodyIrModule;
 use internal_models::{GraphNamespaceView, NamespaceReference};
+use internal_models_native::namespace_layout_records::NamespacePreparationRecord;
 use internal_models_native::{MappedView, PreparedWireReader, decode_prepared_checked_projection};
 use sha2::{Digest, Sha256};
 
@@ -61,6 +62,7 @@ struct SelectedBody {
     executable_scopes: Vec<ExecutableScopeWitness>,
     /// Exact authored bytes held only until the backend returns a reusable decoded body.
     authored: Option<Vec<u8>>,
+    preparation: Option<NamespacePreparationRecord>,
 }
 
 struct ResidentBody {
@@ -97,14 +99,19 @@ pub(super) struct NamespacePages {
     installed_interfaces: Option<Arc<ResidentInterfaces>>,
     admissions: Mutex<HashMap<String, Arc<GraphNamespaceHeader>>>,
     checked: Mutex<HashMap<String, SelectedBody>>,
-    pub(super) scope_access: GraphScopeAccess,
+    pub(super) scope_access: Arc<GraphScopeAccess>,
 }
 
 /// Prepare one closed graph executable dictionary per installed compiler process.
-static EXECUTABLE_NAMESPACE: LazyLock<Result<PreparedWireReader, String>> =
+pub(super) static EXECUTABLE_NAMESPACE: LazyLock<Result<PreparedWireReader, String>> =
     LazyLock::new(internal_models::prepare_executable_namespace_reader);
 
 impl NamespacePages {
+    /// Whether this request selects and publishes source planning companions.
+    pub(super) fn publishes_planning(&self) -> bool {
+        self.layouts.is_some()
+    }
+
     /// Read the bounded transport once. Older installations write ordinary keyed namespace files.
     pub(super) fn open(
         directory: &Path,
@@ -118,7 +125,7 @@ impl NamespacePages {
             namespace_layout_key, namespace_layout_reference_filename,
         };
         GraphScopeAccess::validate_format(directory)?;
-        let scope_access = GraphScopeAccess::new(directory, bakery);
+        let scope_access = Arc::new(GraphScopeAccess::new(directory, bakery));
         let frames = read_references(
             directory,
             &internal_models::namespace_reference_filename(),
@@ -162,6 +169,7 @@ impl NamespacePages {
                 layouts,
                 previous,
                 access,
+                scopes: Arc::clone(&selection.scope_access),
                 selections: Mutex::default(),
             });
         }
@@ -175,7 +183,7 @@ impl NamespacePages {
         bakery: Option<&Path>,
         project: &Path,
         retain_bodies: bool,
-        scope_access: GraphScopeAccess,
+        scope_access: Arc<GraphScopeAccess>,
     ) -> Self {
         let scope = bakery.filter(|_| retain_bodies).map(|bakery| ProgramScope {
             bakery: bakery.to_owned(),
@@ -335,6 +343,7 @@ impl NamespacePages {
                 wire_bytes,
                 executable_scopes,
                 authored: None,
+                preparation: None,
             },
         );
         Ok(Some(record))
@@ -387,6 +396,7 @@ impl NamespacePages {
                 wire_bytes,
                 executable_scopes,
                 authored: None,
+                preparation: None,
             },
         );
         Ok(Some(GraphNamespaceRecord { header, body_ir }))
@@ -461,13 +471,18 @@ impl NamespacePages {
             .transpose()
             .map_err(RecordAdapterFault::InvalidField)?
             .flatten();
+        if self.layouts.is_some() && planning.is_none() {
+            return Err(RecordAdapterFault::InvalidField(format!(
+                "selected namespace `{source}` has no planning companion"
+            )));
+        }
         let selected = admit_header(
             access,
             source,
             &self.headers[header],
             interface,
             self.installed_interfaces.clone(),
-            planning.map(|source| source as Arc<dyn incan_frontend::checker_records::NamespaceCallTargets>),
+            planning.map(|source| source as Arc<dyn incan_frontend::checker_records::NamespacePlanningSource>),
         )?;
         admissions.insert(source.to_owned(), Arc::clone(&selected));
         Ok(Some(selected))
@@ -486,7 +501,7 @@ impl NamespacePages {
     /// Record the selection made for `source` in this request, for `retain` or `settle` to keep later. Without a
     /// resident scope nothing is recorded.
     fn note(&self, source: &str, selected: SelectedBody) {
-        if self.scope.is_some()
+        if (self.scope.is_some() || selected.preparation.is_some())
             && let Ok(mut checked) = self.checked.lock()
         {
             checked.insert(source.to_owned(), selected);
@@ -500,6 +515,7 @@ impl NamespacePages {
         value: String,
         body_ir: Vec<u8>,
         executable_scopes: Vec<ExecutableScopeWitness>,
+        preparation: Option<NamespacePreparationRecord>,
     ) {
         let source = header.source.clone();
         self.note(
@@ -511,6 +527,7 @@ impl NamespacePages {
                 wire_bytes: body_ir.len(),
                 executable_scopes,
                 authored: Some(body_ir),
+                preparation,
             },
         );
     }
@@ -524,12 +541,15 @@ impl NamespacePages {
         output: &Path,
     ) -> Result<Arc<incan_lowering::RecordedLayouts>, String> {
         let Some(layouts) = &self.layouts else {
+            if !program.deferred_namespaces.is_empty() {
+                return Err("selected executable namespaces have no planning companions".into());
+            }
             return Ok(Arc::default());
         };
         let project = project
             .canonicalize()
             .map_err(|error| format!("cannot resolve project directory {}: {error}", project.display()))?;
-        let checked = self
+        let mut checked = self
             .checked
             .lock()
             .map_err(|_| "checked namespace selections are poisoned")?;
@@ -541,28 +561,46 @@ impl NamespacePages {
                 continue;
             };
             let source = source.to_string_lossy();
-            let Some(current) = checked.get(source.as_ref()) else {
-                continue;
-            };
-            if current.digest.frame.is_none() {
+            if let Some(current) = checked.get_mut(source.as_ref())
+                && let Some(preparation) = current.preparation.take()
+            {
                 layouts.publish(
                     &source,
                     (ir, text),
                     &admitted,
                     current.digest.value.clone(),
+                    preparation,
                     output,
                     &mut recorded,
                 )?;
-            } else if let Some(namespace) = reference_for(&self.references, &source)
-                && current.digest.matches(namespace)
+                continue;
+            }
+            let deferred = program.deferred_namespaces.remove(ir.module_id.path());
+            if let Some(namespace) = reference_for(&self.references, &source)
+                && (deferred.is_some()
+                    || checked
+                        .get(source.as_ref())
+                        .is_some_and(|current| current.digest.matches(namespace)))
                 && let Some(planning) = layouts.select(&source, namespace)?
             {
                 if needs_layouts(ir) {
                     admit_layouts(ir, planning.read()?, &mut recorded);
                 }
-                let rebound = program.rebound_calls.remove(Path::new(path)).unwrap_or_default();
-                recorded.select_plan_frames(ir.module_id.path(), planning, rebound)?;
+                let rebound = Arc::new(program.rebound_calls.remove(Path::new(path)).unwrap_or_default());
+                recorded.select_plan_frames(ir.module_id.path(), planning, Arc::clone(&rebound))?;
+                if let Some(namespace) = deferred {
+                    let executable = super::namespace_preparation::SelectedExecutable {
+                        namespace,
+                        rebindings: rebound,
+                    };
+                    recorded.select_executable(ir.module_id.path().to_owned(), Arc::new(executable))?;
+                }
+            } else if deferred.is_some() {
+                return Err(format!("selected namespace `{source}` has no authenticated Plan facts"));
             }
+        }
+        if !program.deferred_namespaces.is_empty() {
+            return Err("selected executable namespaces are outside the current authored sources".into());
         }
         Ok(Arc::new(recorded))
     }
@@ -776,7 +814,7 @@ fn admit_namespace(
         interface: checked,
         package_roots: super::namespace_admission::checked_package_roots(record.package_roots)?,
         lowering_inputs: lowering_inputs.into(),
-        call_targets: None,
+        planning: None,
     });
     Ok(Some((
         GraphNamespaceRecord { header, body_ir },

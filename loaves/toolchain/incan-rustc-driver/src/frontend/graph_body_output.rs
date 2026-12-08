@@ -78,6 +78,7 @@ struct PendingNamespaceValue {
     call_contracts: Option<Vec<internal_models::SettledCallContract>>,
     body_ir: Vec<u8>,
     executable_scopes: Vec<ExecutableScopeWitness>,
+    preparation: Option<internal_models_native::namespace_layout_records::NamespacePreparationRecord>,
     dependencies: Vec<String>,
     lowering_inputs: Vec<Vec<String>>,
 }
@@ -332,6 +333,7 @@ impl GraphBodyOutput {
                 call_contracts: None,
                 body_ir: Vec::new(),
                 executable_scopes: Vec::new(),
+                preparation: None,
                 dependencies: dependencies.to_vec(),
                 lowering_inputs: Vec::new(),
             });
@@ -530,7 +532,7 @@ impl GraphBodyOutput {
             return Ok(Vec::new());
         }
         self.namespaces.clear();
-        self.attach_body_ir(modules, bodies, &[], reads, None)?;
+        self.attach_body_ir(modules, bodies, &[], reads, None, false)?;
         let profile = incan_frontend::checker_records::GRAPH_BODY_RECORD_PROFILE.to_owned();
         self.values
             .into_iter()
@@ -751,12 +753,18 @@ impl PendingNamespaceValue {
                 call_reads,
                 warnings: self.warnings,
                 lowering_inputs: self.settled_inputs.into(),
-                call_targets: None,
+                planning: None,
             });
             let owners = &header.lowering_inputs;
             if !owners.windows(2).any(|pair| pair[0].0.path() == pair[1].0.path()) {
                 let value_digest = hex::encode(Sha256::digest(&published_record));
-                selected.publish_namespace(header, value_digest, value.body_ir, self.executable_scopes);
+                selected.publish_namespace(
+                    header,
+                    value_digest,
+                    value.body_ir,
+                    self.executable_scopes,
+                    self.preparation,
+                );
             }
         }
         Ok(internal_models::CompiledNamespaceValue {
