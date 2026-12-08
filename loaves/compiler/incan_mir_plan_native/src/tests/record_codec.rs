@@ -232,6 +232,8 @@ fn complete_native_inventory() -> Result<(), String> {
     }
     let members: Vec<_> = plan.functions.iter().enumerate().collect();
     let module = crate::encode_interface_module(&members)?;
+    assert_eq!(module, crate::encode_interface_module(&members)?);
+    assert!(crate::decode_interface_module(&module[..module.len() - 1]).is_err());
     retained.functions = crate::decode_interface_module(&module)?;
     assert!(retained == plan);
     Ok(())
