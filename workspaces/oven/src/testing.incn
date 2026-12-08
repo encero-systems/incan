@@ -41,7 +41,7 @@ pub def test_sources(project: Path) -> Result[list[Path], str]:
     2. Return each path once in stable order.
     """
     # 1. The manifest owns the source root; the test role additionally owns the tests directory.
-    root = source_root_of(intake_result(read_project(project))?)
+    root = source_root_of(intake_result(read_project(project))?)?
     mut paths: list[str] = []
     for directory in [Path(root), project.joinpath("tests")]:
         for source in directory_test_sources(directory)?:
