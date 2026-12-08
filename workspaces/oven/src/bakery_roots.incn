@@ -9,12 +9,13 @@ from bakery_views import layout_identity
 from files import make_directory, read
 from observation import trace
 from publication import publish
-from sealed_set import payload_references as sealed_payload_references
+from sealed_set import payload_record_prefixes, payload_references as sealed_payload_references
 from pub::incan_platform.ipc import session_id
 from pub::incan_platform.process_lease import ProcessLease, held, hold
 from pub::incan_platform.store import Snapshot, begin, commit, delete, get, keys
+from pub::incan_platform.store.collection import StoredPayload, inspect_payloads
 from pub::incan_platform.store.files import StoreError
-from store_path_conversion import collect_records, snapshot
+from store_path_conversion import collect_records, snapshot, store_path
 from storage_admission import Collectable, read_reservations, release, tree_bytes
 from unit_freshness import fingerprint
 
@@ -257,38 +258,44 @@ def expiring(registrations: Registrations, reaches: dict[str, list[str]]) -> dic
     return expired
 
 
+pub model CollectionPreview:
+    """What explicit collection would expire, with the entire physical payload inventory."""
+
+    pub expiring: dict[str, bool]
+    pub collectable: Collectable
+    pub payloads: list[StoredPayload]
+
+
 pub def preview_collection(store: Path) -> Result[Collectable, str]:
+    """Estimate reclaimable storage for a refused admission."""
+    return Ok(collection_preview(store)?.collectable)
+
+
+pub def collection_preview(store: Path, installed: list[Path] = []) -> Result[CollectionPreview, str]:
     """
     What `collect` would reclaim now, read without changing registrations, records or staging.
 
     1. Decide the expiring records exactly as collection does.
-    2. Count the payload bytes only expiring records name; a payload another record or sealed set names stays.
+    2. Attribute actual payload files to records and leases. Count the files no remaining owner retains.
     3. Count the staging directories whose producer's claim is free.
 
-    Superseded layout files and payloads no record names are not estimated; collection removes them as well.
+    Superseded layout files are excluded from the byte estimate.
     """
     # 1. The same registrations and snapshot rule as `expire_unregistered`.
-    registrations = read_registrations(store)?
-    current = snapshot(store).map_err(store_failure)?
-    expired = expiring(registrations, unit_reaches(current)?)
-    # 2. A payload is reclaimed only once every record naming it leaves.
-    mut leaving: dict[str, int] = {}
-    mut remaining: dict[str, bool] = {}
-    for key in keys(current).map_err(store_failure)?:
-        match get(current, key).map_err(store_failure)?:
-            None => pass
-            Some(value) =>
-                if key.startswith("incan.bakery.unit\t") and key[len("incan.bakery.unit\t"):] in expired:
-                    for fact in checked_facts(key, value).map_err(store_failure)?:
-                        for file in fact.files:
-                            leaving[file.digest] = file.size
-                else:
-                    for digest in payload_references(key, value).map_err(store_failure)?:
-                        remaining[digest] = true
+    mut registrations = read_registrations(store)?
+    registrations.live += installed_units(store, installed)?
+    expired = expiring(registrations, unit_reaches(snapshot(store).map_err(store_failure)?)?)
+    # 2. A payload remains if any current record, live old snapshot or active preparation owns its digest.
+    payloads = inspect_payloads(
+        store_path(store),
+        [record_key("")] + payload_record_prefixes(),
+        set([record_key(identity) for identity in expired.keys()]),
+        payload_references,
+    ).map_err(store_failure)?
     mut payload_bytes = 0
-    for digest in leaving.keys():
-        if digest not in remaining:
-            payload_bytes += leaving[digest]
+    for payload in payloads:
+        if payload.reference == "":
+            payload_bytes += payload.bytes
     # 3. Ended staging is what collection clears; a live producer's staging stays.
     mut staging = 0
     mut staging_bytes = 0
@@ -296,12 +303,16 @@ pub def preview_collection(store: Path) -> Result[Collectable, str]:
         staging += 1
         staging_bytes += tree_bytes(entry)
     return Ok(
-        Collectable(
-            units=len(expired),
-            projects=len(registrations.orphaned),
-            payload_bytes=payload_bytes,
-            staging=staging,
-            staging_bytes=staging_bytes,
+        CollectionPreview(
+            expiring=expired,
+            payloads=payloads,
+            collectable=Collectable(
+                units=len(expired),
+                projects=len(registrations.orphaned),
+                payload_bytes=payload_bytes,
+                staging=staging,
+                staging_bytes=staging_bytes,
+            ),
         ),
     )
 
@@ -376,13 +387,6 @@ pub def project_roots(store: Path) -> Result[list[ProjectRoots], str]:
                 registrations[lines[0]] = registered(marker)?
         projects.append(ProjectRoots(project=project, orphaned=orphaned, registrations=registrations))
     return Ok(projects)
-
-
-pub def expiring_records(store: Path) -> Result[list[str], str]:
-    """The identities collection would expire now: records only superseded or orphaned registrations use."""
-    registrations = read_registrations(store)?
-    current = snapshot(store).map_err(store_failure)?
-    return Ok([identity for identity in expiring(registrations, unit_reaches(current)?).keys()])
 
 
 pub def unit_facts(store: Path) -> Result[dict[str, list[Fact]], str]:

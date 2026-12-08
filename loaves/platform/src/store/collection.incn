@@ -9,7 +9,10 @@ from crate.store import (
     Lookup,
     Snapshot,
     ViewRoot,
+    admit_manifest,
     current,
+    get,
+    keys_with_prefix,
     lease_token,
     manifest_path,
     owned,
@@ -38,6 +41,23 @@ pub model Reclaimed:
     pub bytes: int = 0
     pub payloads: int = 0
     pub payload_bytes: int = 0
+
+
+pub model StoredPayload:
+    """One physical payload and the record or preparation that keeps it, if one exists."""
+
+    pub digest: str
+    pub file: str
+    pub bytes: int
+    pub reference: str
+
+
+model PayloadPlacement:
+    """A committed content name or its adjacent preparation file, guarded by the same digest."""
+
+    path: Path
+    digest: str
+    temporary: bool
 
 
 model Marked:
@@ -279,9 +299,97 @@ def no_payload_references(key: str, value: bytes) -> Result[list[str], StoreErro
     return Ok([])
 
 
-def sweep_payloads(root: Path, marked: set[str]) -> Result[Reclaimed, StoreError]:
-    """Unlink unreferenced content only while holding its exclusive preparation lock; live producers win the race."""
-    mut result = Reclaimed()
+pub def inspect_payloads(
+    root: Path,
+    prefixes: list[str],
+    expiring_home_keys: set[str],
+    references: (str, bytes) -> Result[list[str], StoreError],
+) -> Result[list[StoredPayload], StoreError]:
+    """
+    Attribute physical payloads to current records, live historical snapshots or in-flight preparation.
+
+    The caller identifies the record families that own payloads, supplies their codec, and names home records that
+    collection would expire. Publication stays paused during observation. Collection rechecks the kernel's leases
+    and preparation locks before unlinking.
+    """
+    if not root.joinpath("CURRENT").exists():
+        return physical_payloads(root, {})
+    writer = root.joinpath("locks/publication").store_lock_exclusive().map_err((error) => io_failure(root, error))?
+    latest = snapshot(root)?
+    mut seen = Marked()
+    mut retained: dict[str, str] = {}
+    for entry in latest.views.as_ref():
+        selected = admit_manifest(root, latest.generation, latest.digest, entry.view, Some(latest))?
+        seen.roots.add(lease_token(selected))
+        read_payload_references(retained, selected, prefixes, expiring_home_keys, references, false)?
+    for selected in live_snapshots(root, seen)?:
+        read_payload_references(retained, selected, prefixes, expiring_home_keys, references, true)?
+    return physical_payloads(root, retained)
+
+
+def read_payload_references(
+    mut retained: dict[str, str],
+    view: Snapshot,
+    prefixes: list[str],
+    expiring_home_keys: set[str],
+    references: (str, bytes) -> Result[list[str], StoreError],
+    historical: bool,
+) -> Result[None, StoreError]:
+    """Decode only payload-owning families and retain a witness for each digest."""
+    for prefix in prefixes:
+        for key in keys_with_prefix(view, prefix)?:
+            if not historical and view.view == HOME_VIEW and key in expiring_home_keys:
+                continue
+            match get(view, key)?:
+                None => pass
+                Some(value) =>
+                    mut reference = f"{view.view}: {key}"
+                    if historical:
+                        reference = f"snapshot {view.generation} {reference}"
+                    for digest in references(key, value)?:
+                        if digest not in retained:
+                            retained[digest] = reference.clone()
+    return Ok(None)
+
+
+def physical_payloads(root: Path, retained: dict[str, str]) -> Result[list[StoredPayload], StoreError]:
+    """Measure files in the same canonical payload namespace the sweep visits."""
+    mut result: list[StoredPayload] = []
+    for file in payload_files(root)?:
+        mut reference = ""
+        if not file.temporary:
+            reference = retained.get(file.digest, "")
+        if reference == "" and preparation_held(root, file.path, file.digest)?:
+            reference = f"preparation {file.digest}"
+        match payload_size(file.path):
+            Ok(size) => result.append(StoredPayload(
+                digest=file.digest, file=file.path.name(), bytes=size, reference=reference,
+            ))
+            Err(error) =>
+                # The producer may have renamed its temporary file after discovery.
+                if not file.temporary or file.path.exists():
+                    return Err(error)
+    return Ok(result)
+
+
+def preparation_held(root: Path, path: Path, digest: str) -> Result[bool, StoreError]:
+    """Observe an existing preparation guard without creating a lock file for an unpublished name."""
+    leases = root.joinpath("payload-leases")
+    if not leases.joinpath(f".{digest}.incan.lock").exists():
+        return Ok(false)
+    free = leases.joinpath(digest).store_try_lock_exclusive().map_err((error) => io_failure(path, error))?
+    return Ok(free is None)
+
+
+def payload_size(path: Path) -> Result[int, StoreError]:
+    """Read the physical file's logical byte length."""
+    info = path.store_stat().map_err((error) => io_failure(path, error))?
+    return info.store_size().map_err((error) => io_failure(path, error))
+
+
+def payload_files(root: Path) -> Result[list[PayloadPlacement], StoreError]:
+    """List named payloads and interrupted preparation files without following symlinks."""
+    mut result: list[PayloadPlacement] = []
     directory = root.joinpath("payloads")
     if not directory.is_dir():
         return Ok(result)
@@ -289,19 +397,47 @@ def sweep_payloads(root: Path, marked: set[str]) -> Result[Reclaimed, StoreError
         if not prefix.is_dir() or prefix.is_symlink():
             continue
         for path in prefix.store_children().map_err((error) => io_failure(prefix, error))?:
-            digest = path.name()
-            if len(digest) != 64 or digest in marked or path.is_symlink():
-                continue
-            leases = root.joinpath("payload-leases")
-            ensure_directory(leases)?
-            free = leases.joinpath(digest).store_try_lock_exclusive().map_err((error) => io_failure(path, error))?
-            if free is None:
-                continue
-            size = path.store_stat().map_err((error) => io_failure(path, error))?.store_size().map_err(
-                (error) => io_failure(path, error),
-            )?
-            path.store_unlink().map_err((error) => io_failure(path, error))?
-            result.files += 1
-            result.bytes += size
-        sync_directory(prefix)?
+            if not path.is_symlink() and path.is_file():
+                if let Some(file) = payload_placement(path, prefix.name()):
+                    result.append(file)
+    return Ok(result)
+
+
+def payload_placement(path: Path, prefix: str) -> Option[PayloadPlacement]:
+    """Recognize only this placement's digest names and the nonce suffix written during installation."""
+    parts = path.name().split(".")
+    digest = parts[0]
+    if len(digest) != 64 or digest[:2] != prefix:
+        return None
+    for character in digest:
+        if character not in "0123456789abcdef":
+            return None
+    temporary = len(parts) == 3 and parts[2] == "tmp" and natural(parts[1]) is not None
+    if len(parts) != 1 and not temporary:
+        return None
+    return Some(PayloadPlacement(path=path, digest=digest, temporary=temporary))
+
+
+def sweep_payloads(root: Path, marked: set[str]) -> Result[Reclaimed, StoreError]:
+    """Unlink unreferenced content only while holding its exclusive preparation lock; live producers win the race."""
+    mut result = Reclaimed()
+    mut touched: set[str] = set()
+    for file in payload_files(root)?:
+        if not file.temporary and file.digest in marked:
+            continue
+        leases = root.joinpath("payload-leases")
+        ensure_directory(leases)?
+        path = file.path
+        free = leases.joinpath(file.digest).store_try_lock_exclusive().map_err((error) => io_failure(path, error))?
+        if free is None:
+            continue
+        if file.temporary and not path.exists():
+            continue
+        size = payload_size(path)?
+        path.store_unlink().map_err((error) => io_failure(path, error))?
+        result.files += 1
+        result.bytes += size
+        touched.add(path.parent().value)
+    for prefix in touched:
+        sync_directory(root.at(prefix))?
     return Ok(result)
