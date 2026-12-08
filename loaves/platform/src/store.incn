@@ -36,6 +36,7 @@ write requires the starting revision even when its bytes are equal.
 
 from rust::std::process import id
 from rust::std::rc import Rc
+from rust::std::sync import Arc
 from rust::std::str import from_utf8
 from rust::std::mem import drop, take
 from rust::std::vec import Vec
@@ -75,6 +76,8 @@ pub from crate.store.manifest import manifest_path
 from crate.store.path import StorePath as Path
 from crate.store.pending import pending_writes
 from crate.store.request_reads import frame_address, observed_frame, requested_frame, retain_frame
+pub from crate.store.segment_reads import SegmentValue
+from crate.store.segment_reads import begin_segment_reads, end_segment_reads, open_segment
 pub from crate.store.request_reads import (
     FrameRead, Lookup, begin_request_reads, end_request_reads, measure_frame_reads, finish_frame_reads,
 )
@@ -485,7 +488,7 @@ def select_binding(view: Snapshot, key: str, materialize: bool) -> Result[Bindin
             revision = hexlify(location.digest)
             match read_frame(view.root, key, location)?:
                 Lookup.Found(value) =>
-                    semantic = hexlify(view_digest(value))
+                    semantic = hexlify(view_digest(value.view))
                     mut selected_value: bytes = b""
                     if materialize:
                         selected_value = owned(value)
@@ -515,6 +518,16 @@ pub def lookup_members(
     limit: int,
 ) -> Result[MemberBindings, StoreError]:
     """Read one bounded canonical page of live keys below `prefix`, with a digest bound to the selected index root."""
+    begin_segment_reads()
+    result = select_members(view, prefix, lower, upper, continuation, limit)
+    end_segment_reads()
+    return result
+
+
+def select_members(
+    view: Snapshot, prefix: str, lower: str, upper: str, continuation: str, limit: int,
+) -> Result[MemberBindings, StoreError]:
+    """Authenticate matching members with one shared mapping per selected segment."""
     if limit <= 0:
         return Err(failure("format", prefix, "member lookup limit must be positive"))
     mut members: list[MemberBinding] = []
@@ -565,10 +578,10 @@ pub def get(view: Snapshot, key: str) -> Result[Option[bytes], StoreError]:
         Lookup.Absent => return Ok(None)
 
 
-pub def owned(value: MappedView) -> bytes:
+pub def owned(value: SegmentValue) -> bytes:
     """A found value copied into owned bytes: the one decode of a record out of its segment, counted."""
     counted["decoded"] = counted.get("decoded", 0) + value.len()
-    return value.to_bytes()
+    return value.view.to_bytes()
 
 
 pub def read_frame(root: Path, key: str, location: Location) -> Result[Lookup, StoreError]:
@@ -581,33 +594,19 @@ pub def read_frame(root: Path, key: str, location: Location) -> Result[Lookup, S
     address = frame_address(path, key, location)
     if let Some(selected) = requested_frame(address):
         return Ok(selected)
-    mapped = path.store_map_read().map_err((error) => failure("integrity", path.value, error.message()))?
-    selected = read_placed_frame(path, mapped, key, location)?
+    mapped = open_segment(path, location.offset, location.length).map_err(
+        (error) => failure("integrity", path.value, error.message()),
+    )?
+    frame = part(path, mapped.as_ref().view(location.offset, location.length), "frame runs past its segment")?
+    selected = read_placed_frame(path, frame, key, location, mapped)?
     retain_frame(address, selected)
     return Ok(selected)
 
 
-pub def read_frame_cached(
-    root: Path, key: str, location: Location, mut mappings: Dict[str, MappedFile],
+def read_placed_frame(
+    path: Path, frame: MappedView, key: str, location: Location, mapped: Arc[MappedFile],
 ) -> Result[Lookup, StoreError]:
-    """Reuse immutable segment mappings within one leased request, retaining at most 32 segments."""
-    path = root.joinpath("segments").joinpath(f"{location.segment}.seg")
-    address = frame_address(path, key, location)
-    if let Some(selected) = requested_frame(address):
-        return Ok(selected)
-    mut mapped = match mappings.get(location.segment):
-        Some(selected) => selected
-        None => path.store_map_read().map_err((error) => failure("integrity", path.value, error.message()))?
-    if len(mappings) < 32 and location.segment not in mappings:
-        mappings[location.segment] = mapped
-    selected = read_placed_frame(path, mapped, key, location)?
-    retain_frame(address, selected)
-    return Ok(selected)
-
-
-def read_placed_frame(path: Path, mapped: Borrowed[MappedFile], key: str, location: Location) -> Result[Lookup, StoreError]:
     """Verify an indexed frame from its established immutable backing and retain only the bounded value view."""
-    frame = part(path, mapped.view(location.offset, location.length), "frame runs past its segment")?
     counted["records"] = counted.get("records", 0) + 1
     counted["bytes"] = counted.get("bytes", 0) + location.length
     if view_digest(frame) != location.digest:
@@ -627,7 +626,7 @@ def read_placed_frame(path: Path, mapped: Borrowed[MappedFile], key: str, locati
         return Ok(Lookup.Deleted)
     value = part(path, frame.slice(8 + size, frame.len() - 8 - size), "frame key runs past the frame")?
     observed_frame(key, location, value.len())
-    return Ok(Lookup.Found(value))
+    return Ok(Lookup.Found(SegmentValue.anchored(value, mapped)))
 
 
 def part(path: Path, found: Option[MappedView], detail: str) -> Result[MappedView, StoreError]:

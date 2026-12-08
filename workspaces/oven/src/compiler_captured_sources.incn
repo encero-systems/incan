@@ -485,7 +485,7 @@ def carried_projection(
     match store_result(lookup(selected, capture_key))?:
         Lookup.Absent | Lookup.Deleted => return Ok(false)
         Lookup.Found(stored) =>
-            if source_value(capture.key, stored.0.as_bytes())? != capture.text.encode("utf-8"):
+            if source_value(capture.key, stored.view.0.as_bytes())? != capture.text.encode("utf-8"):
                 return Ok(false)
     slot = encode_record_key(positioned_source_key(identity[0], identity[1]))?
     match prior_source(selected, slot, "carried-source-positions")?:
