@@ -1,0 +1,191 @@
+//! Reuse successful external signature checks across native compiler sessions.
+
+use std::collections::BTreeSet;
+
+use rustc_data_structures::fingerprint::Fingerprint;
+use rustc_data_structures::stable_hash::{StableHash, StableHasher};
+use rustc_hir::def_id::DefId;
+use rustc_middle::ty::{self, GenericArgsRef, Ty, TyCtxt};
+use sha2::{Digest, Sha256};
+
+use super::{PlanError, callees, has_opaque_return_abi};
+use crate::plan::ExternalFunction;
+use crate::types::native_type;
+
+const MAX_VERIFIED_EXTERNALS: usize = 8192;
+
+/// A bounded set of successful external checks under one exact loaded metadata closure.
+#[derive(Default)]
+pub(super) struct VerifiedExternals {
+    scope: Option<[u8; 32]>,
+    signatures: BTreeSet<[u8; 16]>,
+}
+
+impl VerifiedExternals {
+    /// Begin with no metadata or external verification evidence.
+    pub(super) const fn empty() -> Self {
+        Self {
+            scope: None,
+            signatures: BTreeSet::new(),
+        }
+    }
+
+    /// Keep a proof only while rustc reports the same loaded crate metadata and target.
+    pub(super) fn select(&mut self, tcx: TyCtxt<'_>) {
+        let scope = metadata_digest(tcx);
+        if self.scope != Some(scope) {
+            self.signatures.clear();
+            self.scope = Some(scope);
+        }
+    }
+
+    /// Resolve the current definition and admitted native types. Reuse an exact successful check when its
+    /// inputs have no reference to the current compilation's synthesized definitions. Return whether a proof was lent.
+    pub(super) fn verify<'tcx>(&mut self, tcx: TyCtxt<'tcx>, external: &ExternalFunction) -> Result<bool, PlanError> {
+        let def = callees::planned_external(tcx, external)?;
+        let args = callees::external_arguments(tcx, def, external)?;
+        if def.is_local() || !args.iter().all(metadata_argument) {
+            return verify_signature(tcx, def, args, external, None).map(|()| false);
+        }
+        let Ok(expected) = expected_types(tcx, external) else {
+            return verify_signature(tcx, def, args, external, None).map(|()| false);
+        };
+        if !expected.0.iter().chain([&expected.1]).all(|ty| metadata_type(*ty)) {
+            return verify_signature(tcx, def, args, external, Some(expected)).map(|()| false);
+        }
+        let key = signature_key(tcx, def, args, &expected.0, expected.1);
+        if self.signatures.contains(&key) {
+            return Ok(true);
+        }
+        verify_signature(tcx, def, args, external, Some(expected))?;
+        if self.signatures.len() < MAX_VERIFIED_EXTERNALS {
+            self.signatures.insert(key);
+        }
+        Ok(false)
+    }
+}
+
+/// Fingerprint rustc's loaded metadata identities in canonical order, independent of session crate numbers.
+fn metadata_digest(tcx: TyCtxt<'_>) -> [u8; 32] {
+    let mut crates: Vec<_> = tcx
+        .crates(())
+        .iter()
+        .map(|&krate| (tcx.stable_crate_id(krate).as_u64(), tcx.crate_hash(krate).as_u128()))
+        .collect();
+    crates.sort_unstable();
+    let mut digest = Sha256::new();
+    digest.update(tcx.sess.target.llvm_target.as_bytes());
+    digest.update([0]);
+    for (identity, metadata) in crates {
+        digest.update(identity.to_le_bytes());
+        digest.update(metadata.to_le_bytes());
+    }
+    digest.finalize().into()
+}
+
+/// Admit structural types and types whose complete definition belongs to the loaded metadata closure.
+fn metadata_type(ty: Ty<'_>) -> bool {
+    ty.walk().all(|argument| {
+        if let Some(inner) = argument.as_type() {
+            match inner.kind() {
+                ty::Adt(adt, _) => !adt.did().is_local(),
+                ty::Foreign(id) => !id.is_local(),
+                ty::Bool
+                | ty::Char
+                | ty::Int(_)
+                | ty::Uint(_)
+                | ty::Float(_)
+                | ty::Str
+                | ty::Never
+                | ty::Tuple(_)
+                | ty::Slice(_)
+                | ty::Ref(..)
+                | ty::RawPtr(..) => true,
+                _ => false,
+            }
+        } else {
+            argument.as_region().is_some()
+        }
+    })
+}
+
+/// Generic verification is reusable when every type argument is external and there are no unevaluated constants.
+fn metadata_argument(argument: ty::GenericArg<'_>) -> bool {
+    argument.as_region().is_some() || argument.as_type().is_some_and(metadata_type)
+}
+
+/// Select the stable identity and exact expected native inputs, excluding session-local type identities.
+fn signature_key<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def: DefId,
+    args: GenericArgsRef<'tcx>,
+    parameters: &[Ty<'tcx>],
+    output: Ty<'tcx>,
+) -> [u8; 16] {
+    let fingerprint: Fingerprint = tcx.with_stable_hashing_context(|mut context| {
+        let mut hasher = StableHasher::new();
+        context.while_hashing_spans(false, |context| {
+            tcx.def_path_hash(def).stable_hash(context, &mut hasher);
+            args.stable_hash(context, &mut hasher);
+            parameters.stable_hash(context, &mut hasher);
+            output.stable_hash(context, &mut hasher);
+        });
+        hasher.finish()
+    });
+    fingerprint.to_le_bytes()
+}
+
+/// Resolve the admitted Plan types, retaining the raw result for the opaque return ABI check.
+fn expected_types<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    external: &ExternalFunction,
+) -> Result<(Vec<Ty<'tcx>>, Ty<'tcx>), PlanError> {
+    let mut parameters = Vec::with_capacity(external.parameters.len());
+    for parameter in &external.parameters {
+        parameters.push(tcx.erase_and_anonymize_regions(native_type(tcx, parameter)?));
+    }
+    let output = native_type(tcx, &external.return_type)?;
+    Ok((parameters, output))
+}
+
+/// Check bounds, opaque returns and the exact callable signature before rustc consumes the foreign call.
+fn verify_signature<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def: DefId,
+    args: GenericArgsRef<'tcx>,
+    external: &ExternalFunction,
+    expected: Option<(Vec<Ty<'tcx>>, Ty<'tcx>)>,
+) -> Result<(), PlanError> {
+    callees::verify_bounds(tcx, def, args)?;
+    callees::verify_return_abi(tcx, def, args, &external.return_type, &external.path)?;
+    let signature = tcx
+        .fn_sig(def)
+        .instantiate(tcx, args)
+        .map(|signature| tcx.instantiate_bound_regions_with_erased(signature));
+    let raw = signature.skip_normalization();
+    // Rust borrow checking consumes the opaque return type even if a factory's concrete layout is known.
+    if has_opaque_return_abi(tcx, raw.output()) && raw.output() != native_type(tcx, &external.return_type)? {
+        return Err(PlanError::Unsupported {
+            function: external.path.clone(),
+            reason: "opaque SDK trait return ABI differs from its concrete carrier".into(),
+        });
+    }
+    let signature = tcx.normalize_erasing_regions(ty::TypingEnv::fully_monomorphized(), signature);
+    let (parameters, output) = match expected {
+        Some(types) => types,
+        None => expected_types(tcx, external)?,
+    };
+    if signature.inputs() != parameters
+        || signature.output() != tcx.erase_and_anonymize_regions(output)
+        || signature.c_variadic()
+        || signature.safety().is_unsafe()
+    {
+        return Err(PlanError::Invalid {
+            function: external.path.clone(),
+            reason: format!(
+                "external metadata differs from the admitted safe scalar signature: native {signature:?}, admitted {parameters:?} -> {output:?}"
+            ),
+        });
+    }
+    Ok(())
+}

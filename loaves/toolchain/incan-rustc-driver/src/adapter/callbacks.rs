@@ -1,10 +1,10 @@
 //! The rustc driver callbacks that declare planned items and verify the compilation.
 
 use super::{
-    Arc, Callbacks, FAILURE, FileName, Input, Plan, PlanError, SYNTHETIC_SOURCE_NAME, Sources, TyCtxt,
-    add_source_backed_declarations, ast, callees, completed_codegen, declarations, has_opaque_return_abi,
-    install_active_plan, instantiate_generic_externals, interface, mir_built, native_alias_type, native_bridge_items,
-    native_function_signature, native_roots, native_static_items, native_type_or_refuse, refuse, replace_active_plan,
+    Arc, Callbacks, FAILURE, FileName, Input, Plan, SYNTHETIC_SOURCE_NAME, Sources, TyCtxt,
+    add_source_backed_declarations, ast, completed_codegen, declarations, install_active_plan,
+    instantiate_generic_externals, interface, mir_built, native_alias_type, native_bridge_items,
+    native_function_signature, native_roots, native_static_items, refuse, replace_active_plan,
     verify_library_argument_profiles, verify_library_enum, verify_library_layouts, verify_planned_clone_bounds,
 };
 
@@ -273,64 +273,22 @@ impl rustc_driver::Callbacks for Callbacks {
         if let Err(error) = verify_planned_clone_bounds(tcx, &self.plan) {
             refuse(tcx, error);
         }
+        let externals = tracing::trace_span!(
+            target: "incan::invocation", "incan_rustc_driver::verify_native_externals",
+        )
+        .entered();
+        if !self.plan.externals.is_empty() {
+            self.external_verification.select(tcx);
+        }
+        let mut reused = 0;
         for external in &self.plan.externals {
-            let def = match callees::planned_external(tcx, external) {
-                Ok(def) => def,
+            match self.external_verification.verify(tcx, external) {
+                Ok(lent) => reused += usize::from(lent),
                 Err(error) => refuse(tcx, error),
-            };
-            let args = match callees::external_arguments(tcx, def, external) {
-                Ok(args) => args,
-                Err(error) => refuse(tcx, error),
-            };
-            if let Err(error) = callees::verify_bounds(tcx, def, args) {
-                refuse(tcx, error);
-            }
-            if let Err(error) = callees::verify_return_abi(tcx, def, args, &external.return_type, &external.path) {
-                refuse(tcx, error);
-            }
-            let signature = tcx
-                .fn_sig(def)
-                .instantiate(tcx, args)
-                .map(|signature| tcx.instantiate_bound_regions_with_erased(signature));
-            let raw_signature = signature.skip_normalization();
-            // A hidden concrete factory layout is not the SDK method's opaque return ABI. Borrow checking still
-            // requires the opaque type, so revealing its layout here would admit a broken MIR call destination.
-            if has_opaque_return_abi(tcx, raw_signature.output())
-                && raw_signature.output() != native_type_or_refuse(tcx, &external.return_type)
-            {
-                refuse(
-                    tcx,
-                    PlanError::Unsupported {
-                        function: external.path.clone(),
-                        reason: "opaque SDK trait return ABI differs from its concrete carrier".into(),
-                    },
-                );
-            }
-            // Ordinary associated outputs still normalize under the checked concrete Self implementation.
-            let signature =
-                tcx.normalize_erasing_regions(rustc_middle::ty::TypingEnv::fully_monomorphized(), signature);
-            let parameters: Vec<_> = external
-                .parameters
-                .iter()
-                .map(|ty| tcx.erase_and_anonymize_regions(native_type_or_refuse(tcx, ty)))
-                .collect();
-            let output = tcx.erase_and_anonymize_regions(native_type_or_refuse(tcx, &external.return_type));
-            if signature.inputs() != parameters
-                || signature.output() != output
-                || signature.c_variadic()
-                || signature.safety().is_unsafe()
-            {
-                refuse(
-                    tcx,
-                    PlanError::Invalid {
-                        function: external.path.clone(),
-                        reason: format!(
-                            "external metadata differs from the admitted safe scalar signature: native {signature:?}, admitted {parameters:?} -> {output:?}"
-                        ),
-                    },
-                );
             }
         }
+        tracing::trace!(target: "incan::invocation", reused, fresh = self.plan.externals.len() - reused, "native external verification");
+        drop(externals);
         self.timing.mark("incan_native_verification");
         rustc_driver::Compilation::Continue
     }
