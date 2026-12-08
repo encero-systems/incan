@@ -1,0 +1,3 @@
+"""Publish the date available in this Loaf's source."""
+
+pub from crate.datetime.local_date import LocalDate
