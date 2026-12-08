@@ -8,8 +8,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanInputAccess};
 
+mod closure_captures;
 mod mutation;
 mod operations;
+pub(in crate::typechecker) use closure_captures::ClosureCaptures;
+use closure_captures::validate_closures;
 pub(in crate::typechecker) use mutation::{MutationBody, MutationEffects, MutationForward, analyze_mutation};
 pub(in crate::typechecker) use operations::{OperandDependency, OperationInputs};
 
@@ -422,7 +425,7 @@ pub(in crate::typechecker) struct Graph {
     pub invocations: BTreeMap<HirSourceSpan, Invocation>,
     /// Observer and operator dependencies retain their evaluated operand and exact consumption event.
     pub operations: BTreeMap<HirSourceSpan, OperationInputs>,
-    /// Closures bound to a local, by closure expression, with the captures they read or borrow when built.
+    /// What a closure reads or borrows when built, by closure expression.
     pub closures: BTreeMap<HirSourceSpan, ClosureCaptures>,
     /// Caller-visible parameter changes and forwarding calls from this callable. These are ordinary source-graph
     /// facts; the module flow phase closes their interprocedural edges after every callable graph is available.
@@ -509,107 +512,6 @@ impl Graph {
             entry: 0,
         }
     }
-}
-
-/// A closure bound to a local. It reads each captured Copy value when it is built and retains a loan for every
-/// other capture, reborrowing a captured alias through its existing loan. Every call of the local uses all of
-/// those retained loans.
-#[derive(Debug, Clone)]
-pub(in crate::typechecker) struct ClosureCaptures {
-    pub local: CanonicalSymbolId,
-    /// The captured declarations, in the checker's capture order.
-    pub captures: Vec<CanonicalSymbolId>,
-    /// The declaration and loan for each borrowed capture.
-    pub loans: Vec<(CanonicalSymbolId, LoanId)>,
-    /// The declaration and read event for each captured Copy value.
-    pub reads: Vec<(CanonicalSymbolId, usize)>,
-}
-
-/// Each capture is either a retained loan or one read at the closure itself. The retained links are
-/// validated here; they are never recovered from spans.
-fn validate_closures(graph: &Graph) -> Result<(), InvalidGraph> {
-    for (span, closure) in &graph.closures {
-        if closure.local.kind != incan_semantics_core::SemanticSourceTargetKind::Local {
-            return Err(InvalidGraph("closure is not bound to a local"));
-        }
-        let mut covered = BTreeSet::new();
-        for (capture, id) in &closure.loans {
-            let loan = graph.loans.get(id.0).ok_or(InvalidGraph("closure loan is unknown"))?;
-            let Root::Binding(root) = &loan.source.root else {
-                return Err(InvalidGraph("closure loan borrows a bounded temporary"));
-            };
-            // A captured alias is reborrowed through its own loan; a direct capture is borrowed whole.
-            let source_matches = match loan.parent {
-                Some(parent) => {
-                    graph.local_loans.get(capture) == Some(&parent)
-                        || graph
-                            .dependent_locals
-                            .get(capture)
-                            .is_some_and(|dependencies| dependencies.contains(&parent))
-                }
-                None => loan.source.projection.is_empty() && capture == root,
-            };
-            if !closure.captures.contains(capture) || !source_matches {
-                return Err(InvalidGraph("closure loan borrows no captured place"));
-            }
-            let valid_access = match loan.kind {
-                LoanKind::Shared => !loan.writable,
-                LoanKind::Exclusive => {
-                    loan.writable
-                        && loan.parent.is_some_and(|parent| {
-                            graph.local_loans.get(capture) == Some(&parent)
-                                && graph.loans.get(parent.0).is_some_and(|parent| {
-                                    parent.kind == LoanKind::Exclusive
-                                        && parent.writable
-                                        && parent.source == loan.source
-                                })
-                        })
-                }
-            };
-            if loan.span != *span || !valid_access {
-                return Err(InvalidGraph("closure loan differs from its captured borrow"));
-            }
-            covered.insert(capture.clone());
-        }
-        if graph.local_loans.contains_key(&closure.local) {
-            return Err(InvalidGraph("closure local holds a loan its closure does not record"));
-        }
-        for (capture, index) in &closure.reads {
-            let node = graph
-                .nodes
-                .get(*index)
-                .ok_or(InvalidGraph("closure capture read is outside callable"))?;
-            let Event::Access {
-                place,
-                access: Access::Read,
-                through,
-            } = &node.event
-            else {
-                return Err(InvalidGraph("closure capture is not a read"));
-            };
-            let Root::Binding(source) = &place.root else {
-                return Err(InvalidGraph("closure capture reads a bounded temporary"));
-            };
-            let source_matches = match through {
-                Some(parent) => {
-                    graph.local_loans.get(capture) == Some(parent)
-                        && graph.loans.get(parent.0).is_some_and(|loan| loan.source == *place)
-                }
-                None => place.projection.is_empty() && capture == source,
-            };
-            if node.span != *span
-                || !source_matches
-                || !closure.captures.contains(capture)
-                || !covered.insert(capture.clone())
-            {
-                return Err(InvalidGraph("closure capture read differs from its capture"));
-            }
-        }
-        if covered.len() != closure.captures.len() {
-            return Err(InvalidGraph("closure capture has neither a read nor a loan"));
-        }
-    }
-    Ok(())
 }
 
 /// Source conflict category, independent of human diagnostic wording or native compiler diagnostics.

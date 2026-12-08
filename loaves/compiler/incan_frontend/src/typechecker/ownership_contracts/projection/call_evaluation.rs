@@ -299,7 +299,11 @@ impl CheckedInputBody<'_> {
                     .ok_or("input place has no canonical identity")?;
                 // A closure local holds its closure value; its loan is the captured borrow, not an alias.
                 if let Some(id) = self.graph.local_loans.get(identity)
-                    && !self.graph.closures.values().any(|closure| &closure.local == identity)
+                    && !self
+                        .graph
+                        .closures
+                        .values()
+                        .any(|closure| closure.local.as_ref() == Some(identity))
                 {
                     let loan = self.graph.loans.get(id.0).ok_or("input alias loan is absent")?;
                     return Ok(Some((loan.source.clone(), Some(*id))));
