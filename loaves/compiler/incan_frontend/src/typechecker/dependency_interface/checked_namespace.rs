@@ -12,6 +12,7 @@ use super::{
 use super::{CompileError, ResolvedType};
 use crate::loaf_index::LoafIdentity;
 use crate::numeric_conversions::table_position;
+use crate::typechecker::PUBLIC_LIBRARY_NAMESPACE;
 use incan_semantics_core::SemanticRegistryValue;
 
 mod member_identities;
@@ -363,7 +364,8 @@ impl CheckedNamespaceInterface {
         self.install().map_err(CheckedNamespaceError::Invalid)
     }
 
-    /// Rebuild the dependency tables, refusing a declaration whose identity, symbol or alias target is missing.
+    /// Rebuild the dependency tables. Forward imported callables to the selected Loaf so a retained facade cannot
+    /// install a previous publication's declaration span or signature as a direct member.
     fn install(&self) -> Result<Arc<ModuleDependencyInterface>, String> {
         self.validate()?;
         let mut converter = TypeChecker::new();
@@ -400,8 +402,7 @@ impl CheckedNamespaceInterface {
                 .get(key)
                 .ok_or_else(|| format!("checked namespace declaration `{name}` has no identity"))?
                 .clone();
-            let kind = namespace_rust_import(declaration, &identity)
-                .or_else(|| converter.symbol_kind_from_api_declaration(None, declaration));
+            let kind = namespace_declaration_symbol(&mut converter, declaration, &identity);
             let Some(mut kind) = kind else {
                 let crate::api_metadata::ApiDeclaration::Alias(alias) = declaration else {
                     return Err(format!("checked namespace declaration `{name}` has no semantic symbol"));
@@ -439,7 +440,8 @@ impl CheckedNamespaceInterface {
                 Some(identity),
             ));
         }
-        let (exports, identities) = self.exports_and_identities(&keys);
+        let (exports, mut identities) = self.exports_and_identities(&keys);
+        identities.retain(|name, _| !reexports.contains_key(name));
         self.retain_interface_nominal_scope(&mut converter, &symbols, &identities);
         let (transitive_public_types, transitive_public_traits) = provider_transitive_semantics(&symbols, &identities);
         let symbols = Arc::new(symbols);
@@ -848,6 +850,26 @@ fn namespace_declaration_span(declaration: &crate::api_metadata::ApiDeclaration)
         crate::api_metadata::ApiDeclaration::Alias(item) => item.anchor.span,
         crate::api_metadata::ApiDeclaration::Partial(item) => item.anchor.span,
     }
+}
+
+/// Materialize declarations owned by this namespace. A Loaf callable alias keeps its checked link so consumers
+/// bind the current publication using the same dependency member resolver as source collection.
+fn namespace_declaration_symbol(
+    converter: &mut TypeChecker,
+    declaration: &crate::api_metadata::ApiDeclaration,
+    identity: &CanonicalSymbolId,
+) -> Option<SymbolKind> {
+    if let crate::api_metadata::ApiDeclaration::Alias(alias) = declaration
+        && identity.kind == SemanticSourceTargetKind::Function
+        && alias
+            .target_path
+            .first()
+            .is_some_and(|root| root == PUBLIC_LIBRARY_NAMESPACE)
+    {
+        return None;
+    }
+    namespace_rust_import(declaration, identity)
+        .or_else(|| converter.symbol_kind_from_api_declaration(None, declaration))
 }
 
 /// Restore a public Rust import from its checked alias and existing canonical item identity.
