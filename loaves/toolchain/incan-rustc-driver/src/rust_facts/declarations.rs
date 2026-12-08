@@ -61,7 +61,7 @@ fn binding(tcx: TyCtxt<'_>, path: &str, mut declaration: NativeDeclaration) -> N
                 .split('|')
                 .next()
                 .unwrap_or(&declaration.definition.identity)
-        && let Some(binding) = crate::native_crates::root(tcx, root)
+        && let Some(binding) = super::crate_discovery::fact_crate_root(tcx, root)
     {
         declaration.exporting_library = Some(tcx.crate_name(binding.krate).to_string());
         declaration.alias = Some(LibraryDeclarationKey {
@@ -281,10 +281,10 @@ impl<'tcx> DeclarationSet<'tcx> {
     }
 }
 
-/// Classify a declaration from Rust's semantic category. Modules and constructors have lookup projections.
-fn definition_key(tcx: TyCtxt<'_>, def: DefId) -> Option<LibraryDeclarationKey> {
+/// Classify a checked Rust definition in the shared declaration model, using the same key in every observer.
+pub(crate) fn definition_key(tcx: TyCtxt<'_>, def: DefId) -> Option<LibraryDeclarationKey> {
     use LibraryDeclarationKind::{Class, Const, Enum, Function, Static, Trait, TypeAlias};
-    let kind = match tcx.def_kind(def) {
+    let kind = match super::crate_discovery::native_item_kind(tcx, def) {
         DefKind::Struct | DefKind::Union => Class,
         DefKind::Enum => Enum,
         DefKind::Fn | DefKind::AssocFn => Function,
@@ -297,14 +297,7 @@ fn definition_key(tcx: TyCtxt<'_>, def: DefId) -> Option<LibraryDeclarationKey> 
         DefKind::TyAlias => TypeAlias,
         _ => return None,
     };
-    let path = crate::rust_graph_records::path(tcx, def);
-    let identity = match tcx.def_kind(def) {
-        DefKind::Fn | DefKind::AssocFn => {
-            let signature = tcx.fn_sig(def).instantiate_identity().skip_normalization();
-            format!("{path}|{signature}")
-        }
-        _ => path,
-    };
+    let identity = crate::rust_graph_records::definition_identity(tcx, def);
     Some(LibraryDeclarationKey { kind, identity })
 }
 
@@ -348,6 +341,11 @@ fn dependency_description(tcx: TyCtxt<'_>, def: DefId, path: &str, named: &mut H
     item
 }
 
+/// Inherent associated items have bodies. Rustc's defaultness query is defined for trait items and trait impls.
+fn associated_body_available(tcx: TyCtxt<'_>, def: DefId) -> bool {
+    matches!(tcx.def_kind(tcx.parent(def)), DefKind::Impl { of_trait: false }) || tcx.defaultness(def).has_value()
+}
+
 /// Disjoint consumer body phases. A compile-time edge may reach a private helper after its optimized phase.
 #[derive(Default)]
 struct BodyEvidence {
@@ -384,9 +382,9 @@ impl BodyEvidence {
         self.ctfe_checked = true;
         let available = match tcx.def_kind(def) {
             DefKind::Const { .. } => true,
-            DefKind::AssocConst { .. } => tcx.defaultness(def).has_value(),
+            DefKind::AssocConst { .. } => associated_body_available(tcx, def),
             DefKind::Fn => tcx.is_const_fn(def),
-            DefKind::AssocFn => tcx.is_const_fn(def) && tcx.defaultness(def).has_value(),
+            DefKind::AssocFn => tcx.is_const_fn(def) && associated_body_available(tcx, def),
             _ => false,
         };
         if !available {
