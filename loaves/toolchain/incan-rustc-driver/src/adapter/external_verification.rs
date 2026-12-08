@@ -13,12 +13,15 @@ use crate::plan::ExternalFunction;
 use crate::types::native_type;
 
 const MAX_VERIFIED_EXTERNALS: usize = 8192;
+const MAX_VERIFIED_BOUNDS: usize = 4096;
 
 /// A bounded set of successful external checks under one exact loaded metadata closure.
 #[derive(Default)]
-pub(super) struct VerifiedExternals {
+pub(crate) struct VerifiedExternals {
     scope: Option<[u8; 32]>,
+    scope_current: bool,
     signatures: BTreeSet<[u8; 16]>,
+    bounds: BTreeSet<[u8; 16]>,
 }
 
 impl VerifiedExternals {
@@ -26,17 +29,29 @@ impl VerifiedExternals {
     pub(super) const fn empty() -> Self {
         Self {
             scope: None,
+            scope_current: false,
             signatures: BTreeSet::new(),
+            bounds: BTreeSet::new(),
         }
     }
 
-    /// Keep a proof only while rustc reports the same loaded crate metadata and target.
-    pub(super) fn select(&mut self, tcx: TyCtxt<'_>) {
+    /// Require the new native session to reselect its witness on the first reusable check.
+    pub(super) fn begin_session(&mut self) {
+        self.scope_current = false;
+    }
+
+    /// Retain proofs only while rustc reports the same loaded crate metadata and target.
+    fn select(&mut self, tcx: TyCtxt<'_>) {
+        if self.scope_current {
+            return;
+        }
         let scope = metadata_digest(tcx);
         if self.scope != Some(scope) {
             self.signatures.clear();
+            self.bounds.clear();
             self.scope = Some(scope);
         }
+        self.scope_current = true;
     }
 
     /// Resolve the current definition and admitted native types. Reuse an exact successful check when its
@@ -53,6 +68,7 @@ impl VerifiedExternals {
         if !expected.0.iter().chain([&expected.1]).all(|ty| metadata_type(*ty)) {
             return verify_signature(tcx, def, args, external, Some(expected)).map(|()| false);
         }
+        self.select(tcx);
         let key = signature_key(tcx, def, args, &expected.0, expected.1);
         if self.signatures.contains(&key) {
             return Ok(true);
@@ -62,6 +78,28 @@ impl VerifiedExternals {
             self.signatures.insert(key);
         }
         Ok(false)
+    }
+
+    /// Validate an external predicate once for the exact loaded metadata and fully metadata-owned arguments.
+    /// Local types and constants are always checked in their own session.
+    pub(crate) fn verify_bounds<'tcx>(
+        &mut self,
+        tcx: TyCtxt<'tcx>,
+        def: DefId,
+        args: GenericArgsRef<'tcx>,
+    ) -> Result<(), PlanError> {
+        if def.is_local() || !args.iter().all(metadata_argument) {
+            return callees::verify_bounds(tcx, def, args);
+        }
+        self.select(tcx);
+        let key = signature_key(tcx, def, args, &[], tcx.types.unit);
+        if !self.bounds.contains(&key) {
+            callees::verify_bounds(tcx, def, args)?;
+            if self.bounds.len() < MAX_VERIFIED_BOUNDS {
+                self.bounds.insert(key);
+            }
+        }
+        Ok(())
     }
 }
 
