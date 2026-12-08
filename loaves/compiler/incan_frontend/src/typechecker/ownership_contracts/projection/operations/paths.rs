@@ -3,7 +3,7 @@
 use incan_semantics_core::HirSourceSpan;
 
 use super::super::super::flow;
-use crate::ast::{AssertKind, BinaryOp, Condition, Expr, MatchBody, Spanned, Statement};
+use crate::ast::{BinaryOp, Condition, Expr, MatchBody, Spanned, Statement};
 use crate::typechecker::ownership_contracts::CallableSource;
 
 /// Source event regions retain their producer order, but only these reconstructed edges establish execution.
@@ -94,9 +94,8 @@ impl SourcePaths<'_> {
                     Vec::new()
                 }
                 Statement::Assert(assertion) => {
-                    let AssertKind::Condition(condition) = &assertion.kind else {
-                        return Err("operation execution requires an ordinary assertion");
-                    };
+                    let condition = super::super::super::assertion_observation(&assertion.kind)
+                        .ok_or("operation execution requires an assertion without payload bindings")?;
                     let success = self.expression(condition, incoming)?;
                     if let Some(message) = &assertion.message {
                         // Failure terminates after its message, including when either region produces no event.
