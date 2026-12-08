@@ -822,15 +822,15 @@ const BRANCH_AND_LOOP_CASES: &[(&str, bool)] = &[
         true,
     ),
     (
-        "def branch(value: Owned[str], flag: bool) -> str:\n    if flag:\n        taken = value\n    return value\n",
+        "def branch(value: Owned[str], flag: bool) -> str:\n    if flag:\n        let taken: Owned[str] = value\n    return value\n",
         true,
     ),
     (
-        "def repeat(value: Owned[str]) -> None:\n    loop:\n        taken = value\n        continue\n",
+        "def repeat(value: Owned[str]) -> None:\n    loop:\n        let taken: Owned[str] = value\n        continue\n",
         true,
     ),
     (
-        "def restore(mut value: Owned[str]) -> str:\n    taken = value\n    value = \"new\"\n    return value\n",
+        "def restore(mut value: Owned[str]) -> str:\n    let taken: Owned[str] = value\n    value = \"new\"\n    return value\n",
         false,
     ),
     (

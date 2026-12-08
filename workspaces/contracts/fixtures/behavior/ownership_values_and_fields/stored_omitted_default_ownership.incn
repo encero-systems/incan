@@ -14,7 +14,7 @@ model Entry:
 
 def main() -> None:
     mut entry = Entry(count=1)
-    let count = entry.count
+    let count = entry.count.clone()
     entry.count = 2
     println(count)
     println(entry.title)

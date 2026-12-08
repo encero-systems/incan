@@ -618,7 +618,7 @@ impl Builder<'_> {
         if resolved == access && !copied && !held && !Self::ordinary_source_input(resolved, site.call, slot) {
             return Err(stop);
         }
-        self.project_after_executable_stop(stop)?;
+        self.require_source_profile(stop)?;
         if resolved == IncanInputAccess::Exclusive {
             let reserved = self.reborrowed_exclusive_argument(expression)?;
             let (result, loan) = self.evaluate_prospective_loan(expression, site.span, incoming, !reserved, true)?;
@@ -759,7 +759,7 @@ impl Builder<'_> {
     /// Once the existing executable proof has stopped, its projected remainder can use ordinary input settlement
     /// without publishing that access as part of the executable record.
     fn projecting_ordinary_inputs(&self) -> bool {
-        self.prospective || self.executable_stop.is_some()
+        self.prospective
     }
 
     /// A copyable ordinary argument observes its source even when the executable frame takes a by-value input.

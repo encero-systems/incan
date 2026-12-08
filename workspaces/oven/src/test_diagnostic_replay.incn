@@ -24,8 +24,8 @@ pub def test_warm_and_copied_programs_replay_cold_diagnostics() -> Result[None, 
     copied = root.joinpath("copied")
     store = root.joinpath("bakery")
     independent = root.joinpath("fresh-bakery")
-    source = "def first[T](items: list[T]) -> T:\n    picked = items[0]\n    return picked\n\n\n"
-    program = source + "def main() -> None:\n    println(first([4, 5]))\n"
+    source = "def first() -> int:\n    let picked = 5\n    let picked = 4\n    return picked\n\n\n"
+    program = source + "def main() -> None:\n    println(first())\n"
     for project in [original, copied]:
         make_directory(project)?
         write(project.joinpath("main.incn"), program)?
@@ -37,7 +37,7 @@ pub def test_warm_and_copied_programs_replay_cold_diagnostics() -> Result[None, 
     stop_example_engine(binary, store)?
     stop_example_engine(binary, independent)?
     diagnostic = from_utf8(cold).map_err((error) => str(error))?
-    assert "INCAN-T0125" in diagnostic, diagnostic
+    assert "INCAN-T0145" in diagnostic, diagnostic
     assert cold == warm, f"unchanged program changed stderr from {len(cold)} to {len(warm)} bytes"
     assert fresh == relocated, f"copied program changed stderr from {len(fresh)} to {len(relocated)} bytes"
     return Ok(None)
@@ -88,8 +88,8 @@ def compare_release_diagnostics(binary: str, root: Path, kept: Path, fresh: Path
     before_text = from_utf8(before).map_err((error) => str(error))?
     fresh_text = from_utf8(independent).map_err((error) => str(error))?
     for diagnostics in [before_text, fresh_text]:
-        for location in ["provider/src/lib.incn:3:14", "app/src/steady.incn:3:14"]:
-            if location not in diagnostics or "INCAN-T0125" not in diagnostics:
+        for location in ["provider/src/lib.incn:3:9", "app/src/steady.incn:3:9"]:
+            if location not in diagnostics or "INCAN-T0145" not in diagnostics:
                 return Err(f"the cold build did not report {location}:\n{diagnostics}")
     if unchanged != before or edited != independent:
         unchanged_text = from_utf8(unchanged).map_err((error) => str(error))?
@@ -129,8 +129,8 @@ def write_warning_workspace(root: Path) -> Result[Path, str]:
     write(root.joinpath("leaf/loaf.toml"), "[project]\nname = \"leaf\"\nversion = \"0.1.0\"\n")?
     leaf = root.joinpath("leaf/src/lib.incn")
     write(leaf, "pub def label() -> str:\n    return \"before\"\n")?
-    write(root.joinpath("provider/src/lib.incn"), copying_function("provided", "provider"))?
-    write(root.joinpath("app/src/steady.incn"), copying_function("steady", "consumer"))?
+    write(root.joinpath("provider/src/lib.incn"), shadowing_function("provided", "provider"))?
+    write(root.joinpath("app/src/steady.incn"), shadowing_function("steady", "consumer"))?
     write(
         root.joinpath("app/src/main.incn"),
         "from pub::leaf import label\nfrom pub::provider import provided\nfrom crate.steady import steady\n\n"
@@ -139,9 +139,9 @@ def write_warning_workspace(root: Path) -> Result[Path, str]:
     return Ok(leaf)
 
 
-def copying_function(name: str, value: str) -> str:
-    """A stable copy diagnostic in the named function, with a value the executable must print."""
-    return f"pub def {name}() -> str:\n    fields = [\"{value}\"]\n    picked = fields[0]\n    return picked\n"
+def shadowing_function(name: str, value: str) -> str:
+    """A stable shadowing diagnostic in the named function, with a value the executable must print."""
+    return f"pub def {name}() -> str:\n    let picked = \"unused\"\n    let picked = \"{value}\"\n    return picked\n"
 
 
 def release_diagnostics(binary: str, app: Path, store: Path, expected: str) -> Result[tuple[bytes, JsonValue], str]:

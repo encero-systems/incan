@@ -328,7 +328,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 return;
             };
             let ty = global.ty.clone();
-            let value = builder.source_place_operand(bir::Place::from_global(global), &ty);
+            let value = builder.source_place_operand(bir::Place::from_global(global), &ty, hir_span(callee_span));
             builder.push_assign_temp(bir::Rvalue::Use(value), ty, call.scope, hir_span(callee_span), out);
         }) {
             return value;
@@ -359,7 +359,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                     out,
                 );
             };
-            builder.source_place_operand(bir::Place::from_global(global), ty)
+            builder.source_place_operand(bir::Place::from_global(global), ty, hir_span(callee_span))
         })
     }
 

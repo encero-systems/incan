@@ -301,7 +301,7 @@ fn source_relationship_does_not_enable_execution() -> Result<(), Box<dyn std::er
 
 /// Diagnose a writable place declaration from a read-only source at the source and its permission grant.
 #[test]
-fn place_migration_requires_writable_source() -> Result<(), Box<dyn std::error::Error>> {
+fn place_binding_requires_writable_source() -> Result<(), Box<dyn std::error::Error>> {
     let checker = checked(
         "model Page:\n    title: str\ndef main() -> None:\n    page = Page(title=\"old\")\n    mut title = page.title\n    title = \"new\"\n",
     )?;
@@ -315,43 +315,27 @@ fn place_migration_requires_writable_source() -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
-/// A later source read after the last alias use observes the write without a migration warning.
+/// A later source read after the last alias use observes the write without a conflict.
 #[test]
-fn place_migration_allows_source_read_after_loan() -> Result<(), Box<dyn std::error::Error>> {
+fn place_binding_allows_source_read_after_loan() -> Result<(), Box<dyn std::error::Error>> {
     let checker = checked(
         "model Page:\n    count: int\ndef changed() -> int:\n    mut page = Page(count=1)\n    mut value: int = page.count\n    value = 2\n    return page.count\ndef independent(flag: bool) -> int:\n    mut page = Page(count=1)\n    mut value = page.count\n    if flag:\n        value = 2\n        return value\n    return page.count\n",
     )?;
     assert!(checker.errors.is_empty(), "{:?}", checker.errors);
-    assert!(
-        !checker.warnings.iter().any(|w| w.stable_code() == Some("INCAN-T0125")),
-        "{:?}",
-        checker.warnings
-    );
     Ok(())
 }
 
 /// Keep the overlapping operation and a reachable dependent use for each live place-loan conflict.
 #[test]
-fn place_migration_reports_live_conflict_sites() -> Result<(), Box<dyn std::error::Error>> {
+fn place_binding_reports_live_conflict_sites() -> Result<(), Box<dyn std::error::Error>> {
     let checker = checked(concat!(
         "model Page:\n    count: int\ndef replace() -> int:\n    mut page = Page(count=1)\n    let value = page.count\n    page = Page(count=2)\n    return value\ndef change() -> int:\n    mut values = [1]\n    value = values[0]\n    values[0] = 2\n    return value\ndef read() -> int:\n    mut page = Page(count=1)\n    mut value = page.count\n    before = page.count + 1\n    return before + value\n",
         "model Title:\n    text: str\ndef append() -> str:\n    mut title = Title(text=\"ink\")\n    saved = title.text\n    title.text += \"well\"\n    return saved\n",
     ))?;
-    let [error] = checker.errors.as_slice() else {
-        return Err(format!("expected one writable-loan error: {:?}", checker.errors).into());
-    };
-    assert_eq!(error.stable_code(), Some("INCAN-T0126"));
-    assert_eq!(error.related_spans().len(), 2, "{error:?}");
-    let warnings: Vec<_> = checker
-        .warnings
-        .iter()
-        .filter(|w| w.stable_code() == Some("INCAN-T0125"))
-        .collect();
-    let reasons = ["is replaced or moved", "is changed", "is changed"];
-    assert_eq!(warnings.len(), reasons.len(), "{warnings:?}");
-    for (warning, reason) in warnings.iter().zip(reasons) {
-        assert!(warning.message.contains(reason), "{warning:?}");
-        assert_eq!(warning.related_spans().len(), 2, "{warning:?}");
+    assert_eq!(checker.errors.len(), 4, "{:?}", checker.errors);
+    for error in &checker.errors {
+        assert_eq!(error.stable_code(), Some("INCAN-T0126"));
+        assert_eq!(error.related_spans().len(), 2, "{error:?}");
     }
     Ok(())
 }
@@ -359,7 +343,7 @@ fn place_migration_reports_live_conflict_sites() -> Result<(), Box<dyn std::erro
 /// Shared aliases and projections through a borrowed newtype can coexist. A dead exclusive loan leaves its owner
 /// available again.
 #[test]
-fn place_migration_quiet_for_safe_declarations() -> Result<(), Box<dyn std::error::Error>> {
+fn place_binding_quiet_for_safe_declarations() -> Result<(), Box<dyn std::error::Error>> {
     let checker = checked(concat!(
         "model Page:\n    count: int\ndef main() -> None:\n    mut page = Page(count=1)\n    bare = page.count\n    let saved = page.count\n    println(bare + saved)\n    mut written: int = page.count\n    written = 2\n    println(written)\n    page.count = 3\n    println(page.count)\n",
         "type Label = newtype str\ndef text(input: Borrowed[Option[Label]]) -> str:\n    let held = input\n    return match held:\n        Some(label) => label.0\n        None => \"\"\n",
@@ -369,20 +353,15 @@ fn place_migration_quiet_for_safe_declarations() -> Result<(), Box<dyn std::erro
         "def lookup(mut proof: BorrowedMut[int], size: int) -> str:\n    mut entries: dict[str, str] = {}\n    entries[\"first\"] = \"value\"\n    let limit = size\n    proof = limit\n    if limit > 0:\n        return entries.get(\"key\", \"default\")\n    return \"\"\n",
         "def print_amount(amount: decimal[3, 1]) -> None:\n    let widened: decimal[4, 2] = amount\n    println(widened)\n",
         "def select(size: int) -> int:\n    let limit = size\n    retained = loop:\n        if limit > 0:\n            break limit\n        break 0\n    return retained\n",
-        "def adder(size: int) -> (int) -> int:\n    let limit = size\n    return (value) => value + limit\n",
+        "def adder(size: int) -> (int) -> int:\n    let limit = size + 0\n    return (value) => value + limit\n",
     ))?;
     assert!(checker.errors.is_empty(), "{:?}", checker.errors);
-    assert!(
-        !checker.warnings.iter().any(|w| w.stable_code() == Some("INCAN-T0125")),
-        "{:?}",
-        checker.warnings
-    );
     Ok(())
 }
 
 /// A getter borrows its implicit read-only receiver and writes through a mutable receiver can reach its caller.
 #[test]
-fn place_migration_uses_checked_receiver_permissions() -> Result<(), Box<dyn std::error::Error>> {
+fn place_binding_uses_checked_receiver_permissions() -> Result<(), Box<dyn std::error::Error>> {
     let checker = checked(
         "class Page:\n    count: int\n    property stored -> int:\n        mut value = self.count\n        return value\n    def change(mut self) -> None:\n        mut local = self.count\n        local = 2\n",
     )?;
@@ -396,7 +375,7 @@ fn place_migration_uses_checked_receiver_permissions() -> Result<(), Box<dyn std
 
 /// A mutable tuple owner allows replacement of the tuple, while its slots grant only shared loans.
 #[test]
-fn place_migration_preserves_tuple_slot_permissions() -> Result<(), Box<dyn std::error::Error>> {
+fn place_binding_preserves_tuple_slot_permissions() -> Result<(), Box<dyn std::error::Error>> {
     let checker = checked(
         "def shared() -> int:\n    mut pair = (1, 2)\n    let left, right = pair\n    println(pair[-1])\n    return left + right\ndef writable() -> int:\n    mut pair = (1, 2)\n    mut left, right = pair\n    mut first = pair[0]\n    return left + right + first\n",
     )?;
@@ -404,15 +383,6 @@ fn place_migration_preserves_tuple_slot_permissions() -> Result<(), Box<dyn std:
         return Err(format!("expected the scalar index to be refused: {:?}", checker.errors).into());
     };
     assert_eq!(error.stable_code(), Some("INCAN-T0126"));
-    let warnings: Vec<_> = checker
-        .warnings
-        .iter()
-        .filter(|w| w.stable_code() == Some("INCAN-T0125"))
-        .collect();
-    assert_eq!(warnings.len(), 2, "{warnings:?}");
-    for warning in warnings {
-        assert!(warning.message.contains("requires a writable source"), "{warning:?}");
-    }
     Ok(())
 }
 

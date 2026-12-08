@@ -50,7 +50,7 @@ def main() -> None:
             println("empty")
     println(f"{STATE.names}")
 
-    if let Ok(number) = alias.outcome:
+    if let Ok(number) = STATE.outcome:
         println(number)
     match STATE.record:
         case (Some(number), _):

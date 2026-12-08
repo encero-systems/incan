@@ -14,7 +14,7 @@ def test_basic_assignments() -> None:
     mut b: int = 2
 
     # Manual swap using temporary
-    temp: int = a
+    temp: int = a.clone()
     a = b
     b = temp
     println(f"{x} {y} {z} {a} {b}")

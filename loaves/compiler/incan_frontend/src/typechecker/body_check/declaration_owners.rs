@@ -164,7 +164,6 @@ impl TypeChecker {
         )
         .entered();
         self.record_check_work("body", "callable", span);
-        let previous_place_bindings = self.place_binding_warnings.replace(Vec::new());
         #[cfg(test)]
         if self.legacy_body_checking {
             self.retain_callable_input_bindings(ownership_source);
@@ -172,7 +171,7 @@ impl TypeChecker {
             self.check_callable_body_in_frame(body, is_async, context);
             self.native_result_reach = previous_native_result;
             self.settle_appended_bindings(body);
-            self.finish_callable_place_bindings(ownership_source, span, previous_place_bindings);
+            self.record_explicit_input_flow(ownership_source, span);
             self.record_mutation_flow(span);
             return None;
         }
@@ -183,7 +182,7 @@ impl TypeChecker {
         self.check_callable_body_in_frame(body, is_async, context);
         self.native_result_reach = previous_native_result;
         self.settle_appended_bindings(body);
-        self.finish_callable_place_bindings(ownership_source, span, previous_place_bindings);
+        self.record_explicit_input_flow(ownership_source, span);
         self.record_mutation_flow(span);
         if let Some(layout) = records::CallableScopeLayout::capture(&self.symbols, first_child) {
             self.callable_scope_layouts.insert(span, layout);
@@ -193,18 +192,6 @@ impl TypeChecker {
         let index = self.body_checks.len();
         self.body_checks.push(BodyCheckInput::Local(local));
         Some(index)
-    }
-
-    /// Finalize the active callable's warnings without shifting diagnostics already owned by nested bodies.
-    fn finish_callable_place_bindings(
-        &mut self,
-        callable: CallableSource<'_>,
-        span: Span,
-        enclosing: Option<Vec<CompileError>>,
-    ) {
-        let mut warnings = std::mem::replace(&mut self.place_binding_warnings, enclosing).unwrap_or_default();
-        self.record_explicit_input_flow(callable, span, &mut warnings);
-        self.warnings.append(&mut warnings);
     }
 
     /// Check one computed property's statements in its own writer, preserving its original synchronous block rules.
@@ -228,34 +215,22 @@ impl TypeChecker {
         )
         .entered();
         self.record_check_work("body", "property", span);
-        let previous_place_bindings = self.place_binding_warnings.replace(Vec::new());
         #[cfg(test)]
         if self.legacy_body_checking {
             self.check_property_body_in_frame(body);
             self.settle_appended_bindings(body);
-            self.finish_property_place_bindings(body, span, previous_place_bindings);
+            self.record_property_place_bindings(body, span);
             return;
         }
         let scope = BodyCheckScope::enter(self);
         self.check_property_body_in_frame(body);
         self.settle_appended_bindings(body);
-        self.finish_property_place_bindings(body, span, previous_place_bindings);
+        self.record_property_place_bindings(body, span);
         let mut local = scope.finish(self);
         local.owner = span;
         self.body_checks.push(BodyCheckInput::Local(local));
     }
 
-    /// Finalize a getter's migration warnings from the checked property and its implicit receiver.
-    fn finish_property_place_bindings(
-        &mut self,
-        body: &[Spanned<Statement>],
-        span: Span,
-        enclosing: Option<Vec<CompileError>>,
-    ) {
-        let mut warnings = std::mem::replace(&mut self.place_binding_warnings, enclosing).unwrap_or_default();
-        self.record_property_place_bindings(body, span, &mut warnings);
-        self.warnings.append(&mut warnings);
-    }
     /// Apply the property's existing synchronous statement semantics under its prepared receiver and return scope.
     /// Callable-only flow finalization stays outside this property boundary, matching the original checker.
     pub(super) fn check_property_body_in_frame(&mut self, body: &[Spanned<Statement>]) {

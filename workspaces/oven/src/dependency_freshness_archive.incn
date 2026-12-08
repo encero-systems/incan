@@ -86,7 +86,7 @@ def verify_staged_loaf_artifacts(scratch: Path) -> Result[None, str]:
         write(original.joinpath("example.incnlib"), "checked interface")?
         write(original.joinpath("example.incnbody"), "executable bodies")?
         write(original.joinpath("libexample.rlib"), "native library")?
-        write(original.joinpath("build.log"), f"warning INCAN-T0125 at {scratch.0}/private/source.incn:1")?
+        write(original.joinpath("build.log"), f"warning INCAN-T0145 at {scratch.0}/private/source.incn:1")?
         write(original.joinpath("example.unit.json"), "builder unit")?
     stage_loaves(source, stage)?
     for profile in ["debug", "release"]:

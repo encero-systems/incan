@@ -258,7 +258,7 @@ def settle_rust_dependencies(
         mut retained: Dict[int, RunningUnit] = {}
         mut progressed = false
         for position in sorted([position for position in active.workers.keys()]):
-            item = active.workers[position]
+            item = active.workers[position].clone()
             match item.child.borrow_mut().try_wait().map_err((error) => f"cannot wait for Rust unit: {error}")?:
                 None => retained[position] = item
                 Some(status) =>

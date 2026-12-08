@@ -353,18 +353,21 @@ impl BodyBuilder<'_, '_> {
         elements: &[(usize, Option<usize>)],
     ) -> Result<(), String> {
         let place = self.indexed_alias_source(place);
-        let local = place
-            .local_id()
-            .and_then(|id| self.locals.get(id.index()))
-            .ok_or("explicit input has no local owner storage")?;
-        // RFC 164: a place reached through a whole native borrow local starts with that borrow's dereference.
-        let through_borrow = usize::from(
-            matches!(place.projection.first(), Some(bir::PlaceElem::Deref))
-                && matches!(local.ty, IncanType::Ref(_) | IncanType::RefMut(_)),
-        );
-        if local.identity.as_deref() != Some(root)
-            || place.projection.len() != fields.len() + elements.len() + through_borrow
-        {
+        let (identity, through_borrow) = if let Some(global) = place.global() {
+            (Some(&global.identity), 0)
+        } else {
+            let local = place
+                .local_id()
+                .and_then(|id| self.locals.get(id.index()))
+                .ok_or("explicit input has no owner storage")?;
+            // A whole native reference local adds its physical dereference before the checked projections.
+            let through_borrow = usize::from(
+                matches!(place.projection.first(), Some(bir::PlaceElem::Deref))
+                    && matches!(local.ty, IncanType::Ref(_) | IncanType::RefMut(_)),
+            );
+            (local.identity.as_deref(), through_borrow)
+        };
+        if identity != Some(root) || place.projection.len() != fields.len() + elements.len() + through_borrow {
             return Err("explicit input storage differs from its checked source owner".into());
         }
         let mut fields = fields.iter();
