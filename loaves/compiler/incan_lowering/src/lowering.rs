@@ -25,7 +25,7 @@ use crate::comparison_methods::{attach_enum_comparisons, comparison_functions};
 use crate::continuation_context::{
     RuntimeModule, continuation_inputs, extend_continuation_context, refresh_entry_context,
 };
-use crate::decls::{lower_model_declarations, publish_local_layouts};
+use crate::decls::{LayoutFacts, lower_model_declarations, publish_local_layouts};
 use crate::decorator_caches::validate_instance_binding;
 use crate::display_methods::display_functions;
 use crate::enum_instances::{specialize_enums, specialized_enum_layouts};
@@ -580,6 +580,8 @@ fn finish_unit_plan(
     statics.extend(instance_cells);
     let retained_constructors = retained_program.constructors.clone();
     if context.nominal_declarations.len() != original_nominal_count {
+        let unions = collect_unions(&context);
+        let facts = LayoutFacts::from_module(&context, &unions)?;
         inventories.models = lower_model_declarations(
             &retained_constructors,
             &context,
@@ -588,6 +590,7 @@ fn finish_unit_plan(
             &retained_nominals,
             kind == "library",
             0,
+            &facts,
         )?;
     }
     let zip_carriers = finish_instance_layouts(
@@ -809,10 +812,19 @@ pub fn initial_plan_roots(
     recorded: &crate::RecordedLayouts,
 ) -> Result<ProgramContext, String> {
     trace_lowering(trace, "checked deserialize");
-    let (checked_functions, checked_runtime, checked_instances) =
-        lower_checked_deserialize(&constructors, context, nominal_instances, file, intrinsics, 0, recorded)?;
+    let (checked_functions, checked_runtime, checked_instances) = lower_checked_deserialize(
+        &constructors,
+        context,
+        nominal_instances,
+        file,
+        intrinsics,
+        0,
+        recorded,
+        unions,
+    )?;
     trace_lowering(trace, "string conversions");
-    let (string_functions, conversion_runtime) = lower_string_conversions(&constructors, context, file, intrinsics, 0)?;
+    let (string_functions, conversion_runtime) =
+        lower_string_conversions(&constructors, context, file, intrinsics, 0, unions)?;
     let (prepared_models, prepared_enums, program) = initial_plan_layouts(
         constructors,
         body_indices,
@@ -860,6 +872,7 @@ fn resume_plan_roots(
     previous_model_count: usize,
     inventories: &mut Inventories,
 ) -> Result<(), String> {
+    let unions = collect_unions(context);
     let (checked_functions, checked_runtime, checked_instances) = lower_checked_deserialize(
         &constructors,
         context,
@@ -868,9 +881,17 @@ fn resume_plan_roots(
         intrinsics,
         previous_nominal_count,
         &program.recorded,
+        &unions,
     )?;
-    let (string_functions, conversion_runtime) =
-        lower_string_conversions(&constructors, context, file, intrinsics, previous_nominal_count)?;
+    let (string_functions, conversion_runtime) = lower_string_conversions(
+        &constructors,
+        context,
+        file,
+        intrinsics,
+        previous_nominal_count,
+        &unions,
+    )?;
+    let facts = LayoutFacts::from_module(context, &unions)?;
     let new_models = lower_model_declarations(
         &constructors,
         context,
@@ -879,6 +900,7 @@ fn resume_plan_roots(
         nominal_instances,
         kind == "library",
         previous_model_count,
+        &facts,
     )?;
     extend_program_context(program, context, constructors, new_unions)?;
     inventories
@@ -910,6 +932,7 @@ fn initial_plan_layouts(
     overflow_checks: bool,
     trace: bool,
 ) -> Result<(Vec<ModelDeclaration>, Vec<EnumDeclaration>, ProgramContext), String> {
+    let facts = LayoutFacts::from_module(context, unions)?;
     trace_lowering(trace, "model declarations");
     let models = lower_model_declarations(
         &constructors,
@@ -919,9 +942,10 @@ fn initial_plan_layouts(
         nominal_instances,
         kind == "library",
         0,
+        &facts,
     )?;
     trace_lowering(trace, "enum declarations");
-    let mut enums = lower_enum_declarations(&constructors, context, file, intrinsics)?;
+    let mut enums = lower_enum_declarations(&constructors, context, file, intrinsics, &facts)?;
     attach_enum_comparisons(&constructors, context, &mut enums, intrinsics)?;
     let mut program = program_context(constructors, body_indices, context, intrinsics, unions, overflow_checks)?;
     program.enum_equality_bridges = Arc::new(

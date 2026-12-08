@@ -17,7 +17,6 @@ use crate::plan_indices::plan_index;
 use crate::string_conversion_contracts::{conversion_name, conversion_trait};
 use crate::string_input::owned_string_frame;
 use crate::type_parameters::substitute;
-use crate::unions::collect_unions;
 
 /// Plan selected raw chain roots from `start`, leaving a continuation's unchanged roots intact.
 pub fn lower_string_conversions(
@@ -26,6 +25,7 @@ pub fn lower_string_conversions(
     file: &str,
     intrinsics: &mut Vec<EnumDeclaration>,
     start: usize,
+    unions: &[IncanType],
 ) -> Result<(Vec<Function>, Vec<ExternalFunction>), String> {
     let mut functions = Vec::new();
     let mut externals = Vec::new();
@@ -49,24 +49,9 @@ pub fn lower_string_conversions(
         retain_carrier(constructors, module, intrinsics, &input_result, file)?;
         let nominals = &module.nominal_declarations;
         let enums = &module.enum_declarations;
-        let result = native_source_type(
-            constructors,
-            nominals,
-            enums,
-            &collect_unions(module),
-            &output,
-            intrinsics,
-            "",
-        )?;
-        let underlying_result = native_source_type(
-            constructors,
-            nominals,
-            enums,
-            &collect_unions(module),
-            &input_result,
-            intrinsics,
-            "",
-        )?;
+        let result = native_source_type(constructors, nominals, enums, unions, &output, intrinsics, "")?;
+        let underlying_result =
+            native_source_type(constructors, nominals, enums, unions, &input_result, intrinsics, "")?;
         let span = plan_span(file, 1, 1);
         let (function, runtime) = conversion_function(
             constructors.clone(),
@@ -76,6 +61,7 @@ pub fn lower_string_conversions(
             (result, underlying_result),
             intrinsics,
             &span,
+            unions,
         )?;
         functions.push(function);
         externals.extend(runtime);
@@ -100,6 +86,7 @@ fn conversion_function(
     (result, underlying_result): (PlanType, PlanType),
     intrinsics: &[EnumDeclaration],
     span: &SourceSpan,
+    unions: &[IncanType],
 ) -> Result<(Function, Vec<ExternalFunction>), String> {
     let declaration = &module.nominal_declarations[index];
     let mut builder = owned_string_frame(constructors.clone(), module, &name, result.clone(), intrinsics, span);
@@ -107,7 +94,7 @@ fn conversion_function(
         &constructors,
         &module.nominal_declarations,
         &module.enum_declarations,
-        &collect_unions(module),
+        unions,
         underlying_field(declaration)?,
         intrinsics,
         "",

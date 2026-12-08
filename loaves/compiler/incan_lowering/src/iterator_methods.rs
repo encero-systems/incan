@@ -12,7 +12,6 @@ use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
 use crate::plan_indices::plan_index;
 use crate::trait_links::contains;
-use crate::unions::collect_unions;
 
 /// Authorize only a concrete source adopter actually retained as an SDK storage argument.
 pub fn iterator_methods(
@@ -21,6 +20,7 @@ pub fn iterator_methods(
     owner: usize,
     native_names: &[String],
     intrinsics: &[EnumDeclaration],
+    unions: &[IncanType],
 ) -> Result<Option<IteratorMethods>, String> {
     let declaration = &module.nominal_declarations[owner];
     if !native_names.contains(&declaration.name) || !library_item(declaration).is_empty() {
@@ -98,13 +98,12 @@ pub fn iterator_methods(
         if selected.is_some() {
             return Err("unsupported Body IR ambiguous native iterator declaration".into());
         }
-        let unions = collect_unions(module);
         selected = Some(IteratorMethods {
             item: native_source_type(
                 constructors,
                 &module.nominal_declarations,
                 &module.enum_declarations,
-                &unions,
+                unions,
                 &arguments[0],
                 intrinsics,
                 "",
