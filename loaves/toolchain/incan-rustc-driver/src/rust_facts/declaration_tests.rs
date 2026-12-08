@@ -8,8 +8,10 @@ use std::sync::Arc;
 
 use incan_frontend::library_manifest::{LibraryManifest, LibraryRustAbi};
 use incan_frontend::loaf_index::LoafIndex;
+use incan_frontend::rust_abi_cache::rust_signature_row;
 use incan_frontend::rust_abi_cache::{LibraryDeclarationKind, NativeFacts, RustAbiCache, encode_native_facts};
 use incan_frontend::typechecker::TypeChecker;
+use internal_models_native::library_declaration_rows::library_declaration_semantic_digest;
 use sha2::{Digest, Sha256};
 
 use super::{RustFactsRequest, RustFactsScope, extract};
@@ -79,6 +81,129 @@ fn rustc_paths() -> TestResult<(PathBuf, PathBuf)> {
         return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
     }
     Ok((rustc, PathBuf::from(String::from_utf8(output.stdout)?.trim())))
+}
+
+/// A checked graph and its published lookup share signature meaning and never require a producer-only re-export.
+#[test]
+fn rust_graph_declarations_share_published_signatures() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let directory = root.path();
+    let (rustc, sysroot) = rustc_paths()?;
+    let owner = directory.join("owner");
+    let value = compile(&rustc, &owner, "value_owner", "pub struct Value;", &[])?;
+    let bridge = compile(
+        &rustc,
+        &directory.join("bridge"),
+        "producer_bridge",
+        "pub use value_owner::Value;",
+        &[("value_owner".into(), value)],
+    )?;
+    let input = directory.join("lib.rs");
+    let output = directory.join("provider_native.incngraph");
+    let source = format!(
+        "{OWN}\npub struct Constants;\nimpl Constants {{ pub const COUNT: i64 = 3; pub const fn value() -> i64 {{ Self::COUNT }} }}\npub const fn count() -> i64 {{ Constants::value() }}\nmod values {{ pub struct Carrier; }}\npub use values::Carrier;\npub fn carrier() -> Carrier {{ Carrier }}\npub fn foreign(value: producer_bridge::Value) -> producer_bridge::Value {{ value }}"
+    );
+    fs::write(&input, source)?;
+    crate::rust_codegraph::export(&[
+        output.display().to_string(),
+        directory.display().to_string(),
+        "--sysroot".into(),
+        sysroot.display().to_string(),
+        "--crate-name=provider_native".into(),
+        "--crate-type=rlib".into(),
+        "--edition=2024".into(),
+        format!("--extern=producer_bridge={}", bridge.display()),
+        format!("-Ldependency={}", owner.display()),
+        input.display().to_string(),
+    ])?;
+    let cache = RustAbiCache::open(&output.with_extension("incngraph.rustabi"))?;
+    assert!(cache.get_with_origin("provider_native::Constants::COUNT")?.is_some());
+    assert!(cache.get_with_origin("provider_native::count")?.is_some());
+    let carrier = cache
+        .get_with_origin("provider_native::Carrier")?
+        .ok_or("missing published Rust carrier")?;
+    assert_eq!(carrier.item.visibility, incan_lang::interop::RustVisibility::Public);
+    assert!(carrier.item.definition_path.is_none());
+    let function = cache
+        .get("provider_native::carrier")?
+        .ok_or("missing carrier function")?;
+    let incan_lang::interop::RustItemKind::Function(function) = function.kind else {
+        return Err("carrier is not a Rust function".into());
+    };
+    assert_eq!(function.return_type, "provider_native::Carrier");
+    let foreign = cache
+        .get("provider_native::foreign")?
+        .ok_or("missing foreign carrier function")?;
+    let incan_lang::interop::RustItemKind::Function(foreign) = foreign.kind else {
+        return Err("foreign carrier is not a Rust function".into());
+    };
+    assert_eq!(foreign.return_type, "value_owner::Value");
+    assert_eq!(foreign.params[0].type_display, "value_owner::Value");
+    let selected = cache.get_with_origin(PATH)?.ok_or("missing published Rust item")?;
+    let declaration = selected.declaration.ok_or("missing published declaration origin")?;
+    let row = rust_signature_row(&declaration, &selected.item)?;
+    let digest = hex::encode(library_declaration_semantic_digest(&declaration.definition, row)?);
+    let artifact = incan_codegraph::artifact::GraphArtifact::decode(&fs::read(output)?)?;
+    let records = artifact.records(directory, "declaration")?;
+    let emitted = records
+        .iter()
+        .filter(|record| record["name"] == "native_len")
+        .collect::<Vec<_>>();
+    let [record] = emitted.as_slice() else {
+        return Err("expected one graph declaration for the published Rust item".into());
+    };
+    let (path, signature) = declaration
+        .definition
+        .identity
+        .split_once('|')
+        .ok_or("missing signature in item key")?;
+    assert_eq!(path, PATH);
+    assert_eq!(record["stable_identity"]["signature"], signature);
+    assert_eq!(
+        record["stable_identity"]["origin"]["path"],
+        serde_json::json!(["provider_native", "native_len"])
+    );
+    assert_eq!(record["semantic_digest"], digest);
+    check_published_derive_macro(directory, &sysroot)
+}
+
+/// A derive appears in the source analysis under its exported macro name and form.
+fn check_published_derive_macro(directory: &Path, sysroot: &Path) -> TestResult {
+    let input = directory.join("derive.rs");
+    let output = directory.join("provider_derive.incngraph");
+    fs::write(
+        &input,
+        "extern crate proc_macro;
+         use proc_macro::TokenStream;
+         /// Export a derive under a different name from its Rust implementation.
+         #[proc_macro_derive(Demo)]
+         pub fn derive_demo(_: TokenStream) -> TokenStream { TokenStream::new() }
+         /// Preserve an attributed item when this macro is invoked.
+         #[proc_macro_attribute]
+         pub fn annotate(_: TokenStream, input: TokenStream) -> TokenStream { input }",
+    )?;
+    crate::rust_codegraph::export(&[
+        output.display().to_string(),
+        directory.display().to_string(),
+        "--sysroot".into(),
+        sysroot.display().to_string(),
+        "--crate-name=provider_derive".into(),
+        "--crate-type=proc-macro".into(),
+        "--edition=2024".into(),
+        input.display().to_string(),
+    ])?;
+    let cache = RustAbiCache::open(&output.with_extension("incngraph.rustabi"))?;
+    let item = cache.get("provider_derive::Demo")?.ok_or("missing published derive")?;
+    let incan_lang::interop::RustItemKind::Macro(info) = item.kind else {
+        return Err("published derive has the wrong Rust item kind".into());
+    };
+    assert_eq!(info.forms, [incan_lang::interop::RustMacroForm::Derive]);
+    let attribute = cache
+        .get_with_origin("provider_derive::annotate")?
+        .and_then(|lookup| lookup.declaration)
+        .ok_or("missing published attribute declaration")?;
+    assert_eq!(attribute.definition.identity, "provider_derive::annotate");
+    Ok(())
 }
 
 /// Identical exported function spellings can select different defining crates. An indexed Loaf's selected

@@ -40,7 +40,7 @@ pub(super) fn signature_display<'tcx>(tcx: TyCtxt<'tcx>, item: DefId, value: Ty<
 
 /// One item's metadata; the nominal types its signatures name join `named`.
 pub(super) fn describe(tcx: TyCtxt<'_>, def: DefId, path: &str, named: &mut HashSet<DefId>) -> RustItemMetadata {
-    let kind = match tcx.def_kind(def) {
+    let kind = match super::crate_discovery::native_item_kind(tcx, def) {
         DefKind::Struct | DefKind::Enum | DefKind::Union => RustItemKind::Type(type_info(tcx, def, named)),
         DefKind::TyAlias => RustItemKind::Type(alias_info(tcx, def, named)),
         DefKind::Fn | DefKind::AssocFn | DefKind::Ctor(_, rustc_hir::def::CtorKind::Fn) => {
@@ -707,8 +707,7 @@ pub(super) fn trait_info(tcx: TyCtxt<'_>, def: DefId, named: &mut HashSet<DefId>
 /// A module's public children and what each one is.
 pub(super) fn module_info(tcx: TyCtxt<'_>, def: DefId) -> RustModuleInfo {
     RustModuleInfo {
-        children: tcx
-            .module_children(def)
+        children: super::crate_discovery::module_children(tcx, def)
             .iter()
             .filter(|child| child.vis.is_public())
             .map(|child| RustModuleChild {
