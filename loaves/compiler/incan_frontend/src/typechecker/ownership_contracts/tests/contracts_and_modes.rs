@@ -372,12 +372,14 @@ fn place_migration_reports_live_conflict_sites() -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
-/// Shared aliases can coexist and a dead exclusive loan leaves its owner available again.
+/// Shared aliases and projections through a borrowed newtype can coexist. A dead exclusive loan leaves its owner
+/// available again.
 #[test]
 fn place_migration_quiet_for_safe_declarations() -> Result<(), Box<dyn std::error::Error>> {
-    let checker = checked(
+    let checker = checked(concat!(
         "model Page:\n    count: int\ndef main() -> None:\n    mut page = Page(count=1)\n    bare = page.count\n    let saved = page.count\n    println(bare + saved)\n    mut written: int = page.count\n    written = 2\n    println(written)\n    page.count = 3\n    println(page.count)\n",
-    )?;
+        "type Label = newtype str\ndef text(input: Borrowed[Option[Label]]) -> str:\n    let held = input\n    return match held:\n        Some(label) => label.0\n        None => \"\"\n",
+    ))?;
     assert!(checker.errors.is_empty(), "{:?}", checker.errors);
     assert!(
         !checker.warnings.iter().any(|w| w.stable_code() == Some("INCAN-T0125")),

@@ -68,8 +68,8 @@ pub(in crate::typechecker::ownership_contracts) fn call_result_projection<'a>(
 /// Select the checked identity for one stored projection.
 ///
 /// Ordinary fields carry their canonical `Field` identity. A newtype's physical `.0` slot deliberately carries the
-/// canonical `Newtype` owner used by Body IR, so accept it only when the exact member spelling and the base
-/// expression's checked root nominal identity agree. Computed properties never become stored projections.
+/// canonical `Newtype` owner used by Body IR, so accept it only when the member spelling and exact nominal
+/// identity agree. Follow reference layers to the referent; computed properties never become stored projections.
 pub(in crate::typechecker::ownership_contracts) fn stored_projection_identity<'a>(
     facts: &'a TypeCheckInfo,
     expression: &Spanned<Expr>,
@@ -87,16 +87,21 @@ pub(in crate::typechecker::ownership_contracts) fn stored_projection_identity<'a
     if member != "0"
         || identity.namespace != SymbolNamespace::OrdinaryLexical
         || identity.kind != SemanticSourceTargetKind::Newtype
-        || facts
-            .expressions
-            .expression_type_identities
-            .get(&base.span)
-            .and_then(|identities| identities.get(&Vec::new()))
-            != Some(identity)
     {
         return None;
     }
-    Some(identity)
+    let mut ty = facts.expr_type(base.span)?;
+    let mut path = Vec::new();
+    while let ResolvedType::Ref(referent) | ResolvedType::RefMut(referent) = ty {
+        path.push(0);
+        ty = referent;
+    }
+    let nominal = facts
+        .expressions
+        .expression_type_identities
+        .get(&base.span)?
+        .get(&path)?;
+    (nominal == identity).then_some(identity)
 }
 
 /// The checked ordinal of a builtin tuple projection. The type and exact result are recorded by field checking.
