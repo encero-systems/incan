@@ -151,7 +151,7 @@ fn restored_payload() -> Result<AdmittedPayload, String> {
         positions: Vec::new(),
     };
     Ok(AdmittedPayload {
-        function: placed,
+        function: crate::scalar_store::AdmittedPlanFunction::retain(placed),
         requests: Vec::new(),
         event,
         coordinates_match: true,
@@ -347,6 +347,10 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
             assert!(
                 Arc::ptr_eq(&made, &kept) && restores == 1,
                 "a kept product was restored again"
+            );
+            assert!(
+                matches!(&kept.function, crate::scalar_store::AdmittedPlanFunction::Independent(slot) if slot.keeps_placement()),
+                "a frame that is independent of the unit retained its second body representation"
             );
             let moved = RestoreInputs { line: 31, ..inputs };
             first.restored(&moved, || {

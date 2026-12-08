@@ -446,7 +446,8 @@ fn positioned_slots(
         carries_helpers |= member.lending.is_none();
         let placed = &member.product.function;
         let nominals = placed.nominals();
-        if !member.applicability.applies_to(placed, &keyed.linked, &allows) || nominals.len() != member.references.len()
+        if !placed.applies_to(&member.applicability, &keyed.linked, &allows)
+            || nominals.len() != member.references.len()
         {
             return None;
         }

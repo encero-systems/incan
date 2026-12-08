@@ -9,12 +9,12 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use incan_mir_plan_native::{
-    EventPosition, EventReference, ExternalFunction, Function, LoweringEvent, LoweringRefusal, NominalKind,
-    NominalReference, PlacedRecord, PlanFunctionRecord, PositionChange, ProductNominal, RestoredSlot, SourceSpan,
-    UnitNominals, WirePositions, decode_lowering_event, decode_plan_function_record, decode_product_parts,
-    encode_evaluated_lowering_refusal, encode_lowering_event, encode_lowering_refusal, encode_plan_function_record,
-    encode_product, matches_product, place_product_record, plan_function_digest, positioned_product_requirements,
-    product_nominals, resolve_nominals, unresolved_nominal,
+    EventPosition, EventReference, ExternalFunction, Function, FunctionSlot, LoweringEvent, LoweringRefusal,
+    NominalKind, NominalReference, PlacedRecord, PlanFunctionRecord, PositionChange, ProductNominal,
+    RestoreApplicability, RestoredSlot, SourceSpan, UnitNominals, WirePositions, decode_lowering_event,
+    decode_plan_function_record, decode_product_parts, encode_evaluated_lowering_refusal, encode_lowering_event,
+    encode_lowering_refusal, encode_plan_function_record, encode_product, matches_product, place_product_record,
+    plan_function_digest, positioned_product_requirements, product_nominals, resolve_nominals, unresolved_nominal,
 };
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::semantic_digest::semantic_digest;
@@ -535,11 +535,48 @@ pub fn finalized_plan_product(
 
 /// A product restored once from its selected module page and its exact native publication identity.
 pub struct AdmittedPayload {
-    pub function: PlacedRecord,
+    pub function: AdmittedPlanFunction,
     pub requests: Vec<Vec<u8>>,
     pub event: LoweringEvent,
     pub coordinates_match: bool,
     pub digest: String,
+}
+
+/// Own exactly one body representation for a resident module member.
+pub enum AdmittedPlanFunction {
+    Bound(PlacedRecord),
+    Independent(FunctionSlot),
+}
+
+impl AdmittedPlanFunction {
+    /// Share a resolved slot when the producer's body needs no additional unit context.
+    pub(crate) fn retain(placed: PlacedRecord) -> Self {
+        match placed.independent_slot() {
+            Some(slot) => Self::Independent(slot),
+            None => Self::Bound(placed),
+        }
+    }
+
+    /// The named declarations a new unit must resolve before reusing this body.
+    pub(crate) fn nominals(&self) -> &[ProductNominal] {
+        match self {
+            Self::Bound(placed) => placed.nominals(),
+            Self::Independent(_) => &[],
+        }
+    }
+
+    /// Revalidate the checked decisions that affected the last finalized position.
+    pub(crate) fn applies_to(
+        &self,
+        applicability: &RestoreApplicability,
+        linked: &BTreeSet<String>,
+        allows: &dyn Fn(&str) -> bool,
+    ) -> bool {
+        match self {
+            Self::Bound(placed) => applicability.applies_to(placed, linked, allows),
+            Self::Independent(_) => true,
+        }
+    }
 }
 
 /// Read the product of a body from the final event of its module's admitted plan record.
@@ -579,7 +616,7 @@ pub fn admitted_payload(
     let recorded = event_nodes(&positions) == decoded.positions;
     decoded.positions = Vec::new();
     Ok(AdmittedPayload {
-        function: placed,
+        function: AdmittedPlanFunction::retain(placed),
         requests: record.requests,
         event: decoded,
         coordinates_match: recorded,
@@ -613,11 +650,22 @@ fn input_difference(stored: &[String], current: &[String]) -> &'static str {
 /// Restore an admitted product whose declarations resolved in the current unit: its function, the runtime it demands
 /// and the helper frames it carries, from the record already read. A product that does not restore is a miss.
 pub fn admitted_function(
-    placed: &PlacedRecord,
+    function: &AdmittedPlanFunction,
     resolved: &[NominalReference],
     linked: &BTreeSet<String>,
     runtime_scope: &BodyIrModule,
 ) -> Option<RestoredSlot> {
+    let placed = match function {
+        AdmittedPlanFunction::Bound(placed) => placed,
+        AdmittedPlanFunction::Independent(slot) => {
+            return resolved.is_empty().then(|| RestoredSlot {
+                slot: slot.clone(),
+                runtime: Vec::new(),
+                frames: Vec::new(),
+                applicability: RestoreApplicability::default(),
+            });
+        }
+    };
     let allow = |path: &str| sealed_runtime_path(runtime_scope, path);
     let pending = (!runtime_scope.runtime_binding_scopes.is_empty()).then_some(&allow as &dyn Fn(&str) -> bool);
     placed.restore_slot(resolved, linked, pending).ok()
