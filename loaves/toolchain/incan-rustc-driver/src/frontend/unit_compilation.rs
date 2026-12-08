@@ -161,13 +161,17 @@ impl CheckedUnit<'_> {
     /// Lower the checked program to its plan, and publish the plan and runtime records the invocation asked for.
     fn lower(&mut self) -> Result<LoweredUnit, Box<dyn std::error::Error>> {
         let program = &mut self.program;
-        let recorded_layouts = match (&self.dependencies.namespace_pages, &self.dependencies.graph_body_output) {
+        let mut recorded_layouts = match (&self.dependencies.namespace_pages, &self.dependencies.graph_body_output) {
             (Some(pages), Some(output)) => tracing::trace_span!(
                 target: "incan::invocation", "incan_rustc_driver::prepare_namespace_layouts",
             )
             .in_scope(|| pages.prepare_layouts(program, &self.project_root, output))?,
             _ => Arc::default(),
         };
+        if self.native_products.is_some() {
+            Arc::make_mut(&mut recorded_layouts)
+                .select_rust_declarations(Arc::new(RustDeclarations(Arc::clone(&program.dependencies.loaves))));
+        }
         let release = tracing::trace_span!(
             target: "incan::invocation", "incan_rustc_driver::release_checked_context",
         )
@@ -371,6 +375,17 @@ impl CheckedUnit<'_> {
             tracing::warn!(target: "incan::invocation", %reason, "provider body tally unavailable");
         }
         Ok(completed)
+    }
+}
+
+/// Borrow the same winning Rust facts from the dependency index after releasing the checker's projection.
+#[derive(Debug)]
+struct RustDeclarations(Arc<incan_frontend::loaf_index::LoafIndex>);
+
+impl incan_lowering::RustDeclarationSource for RustDeclarations {
+    /// Follow the admitted Rust path lookup to the defining declaration.
+    fn definition(&self, path: &str) -> Option<(String, incan_frontend::rust_abi_cache::LibraryDeclarationKey)> {
+        self.0.rust_declaration_identity(path)
     }
 }
 

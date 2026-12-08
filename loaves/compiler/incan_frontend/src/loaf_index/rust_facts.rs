@@ -2,7 +2,8 @@
 
 use super::{LoafIndex, LoafIndexError, LoafNamespace};
 use crate::rust_abi_cache::{
-    NativeDeclaration, NativeLookup, RustAbiCache, RustPublicRoot, RustTypeIdentity, select_rust_type, type_paths,
+    LibraryDeclarationKey, NativeDeclaration, NativeLookup, RustAbiCache, RustPublicRoot, RustTypeIdentity,
+    select_rust_type, type_paths,
 };
 use incan_lang::interop::{RustItemKind, RustItemMetadata, rust_thread_safety_key};
 use std::collections::BTreeSet;
@@ -180,6 +181,11 @@ impl LoafIndex {
             |item| NativeLookup::from(item.clone()),
             |cache, path| cache.get_with_type_projection(path, |path, id| self.select_rust_type(path, id), true),
         )
+    }
+
+    /// Name the same selected Rust definition without rehydrating whole checker items after checking releases them.
+    pub fn rust_declaration_identity(&self, path: &str) -> Option<(String, LibraryDeclarationKey)> {
+        self.resolve_rust_fact(path, |_| None, RustAbiCache::declaration_identity)?
     }
 
     /// Report a checker's read while the winning metadata and declaration share the resolution memo entry.
