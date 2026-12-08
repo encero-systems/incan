@@ -3,18 +3,18 @@
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use incan_worker_host_bindings::{FileLock, try_worker_slot};
+use incan_worker_host_bindings::{FileLock, dial, try_worker_slot};
 
 const POOL_LOCK: &str = "pool.lock";
 const OWNER_LOCK: &str = "owner.lock";
 const ACTIVATION_LOCK: &str = "activation.lock";
 const IDLE: &str = "idle";
 const RETIRE: &str = "retire";
-const WITHDRAWAL_TIMEOUT: Duration = Duration::from_secs(2);
+// The pool lock has no owner record and its critical sections do not run compiler work.
+const POOL_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The launcher's selection of the physical home, admission budget, and this endpoint's caller lock.
 pub(crate) struct Selection {
@@ -49,6 +49,7 @@ struct IdleWorker {
 /// A decision made while holding the home lock. Waiting for process exit always happens after releasing it.
 enum Admission {
     Granted,
+    /// At least one live charge is protected by a caller or an activation.
     Busy,
     Withdrawing(Vec<Withdrawal>),
 }
@@ -67,7 +68,12 @@ impl Retention {
         let directory = new_registration(&selection.root)?;
         // Eviction opens this inode without creating it, even while the worker is first settling.
         lock_file(&directory.join(ACTIVATION_LOCK))?;
-        let owner = lock(&directory.join(OWNER_LOCK))?;
+        let owner = lock_file(&directory.join(OWNER_LOCK))?;
+        if !try_lock(&owner)? {
+            return Err(io::Error::other(
+                "new compiler worker registration already has an owner",
+            ));
+        }
         Ok(Self {
             root: selection.root,
             directory,
@@ -116,27 +122,29 @@ impl Retention {
     /// Resolve contention before readiness. Each admit holds just one charge until its activation opens.
     fn admit_bytes(&self, bytes: u64, ready: Option<&Path>) -> io::Result<()> {
         let bytes = bytes.min(self.limit);
-        let mut waited = Duration::ZERO;
+        let mut waiting = None;
         loop {
-            match self.account(bytes, None, true)? {
+            let victims = match self.account(bytes, None, true)? {
                 Admission::Granted => break,
-                Admission::Busy => {
-                    if waited.is_zero()
-                        && let Some(path) = ready
-                    {
-                        fs::write(path.with_extension("waiting"), [])?;
-                    }
-                    let start = Instant::now();
-                    std::thread::sleep(Duration::from_millis(2));
-                    waited += start.elapsed();
+                Admission::Busy => None,
+                Admission::Withdrawing(victims) => Some(victims),
+            };
+            if waiting.is_none() {
+                waiting = Some(Instant::now());
+                if let Some(path) = ready {
+                    fs::write(path.with_extension("waiting"), [])?;
                 }
-                Admission::Withdrawing(victims) => wait_for_withdrawals(&victims)?,
+            }
+            match victims {
+                // Recheck the charges, so an activation can release one even while its worker stays alive.
+                None => std::thread::sleep(Duration::from_millis(2)),
+                Some(victims) => wait_for_withdrawals(&victims)?,
             }
         }
-        if !waited.is_zero() {
+        if let Some(started) = waiting {
             self.report(&format!(
                 "compiler worker waited: budget has no unclaimed idle driver ({} ns)",
-                waited.as_nanos()
+                started.elapsed().as_nanos()
             ))?;
         }
         Ok(())
@@ -201,8 +209,8 @@ impl Retention {
     fn account(&self, incoming: u64, idle_rank: Option<u64>, starting: bool) -> io::Result<Admission> {
         let _pool = lock(&self.root.join(POOL_LOCK))?;
         let idle = self.idle_workers()?;
-        let mut used = idle.iter().fold(0u64, |sum, worker| sum.saturating_add(worker.bytes));
-        let available = self.limit - incoming;
+        let mut used: u128 = idle.iter().map(|worker| u128::from(worker.bytes)).sum();
+        let available = u128::from(self.limit - incoming);
         let rank = idle_rank.unwrap_or_else(|| idle.last().map_or(0, |worker| worker.rank.saturating_add(1)));
         if used <= available {
             // A just-started driver holds this charge until activation transfers it to working memory.
@@ -211,31 +219,43 @@ impl Retention {
         }
         let mut withdrawing = Vec::new();
         let mut claimed = Vec::new();
+        let mut live_holders = false;
         for worker in idle {
             if used <= available {
                 break;
             }
             if try_lock(&worker.owner)? {
-                used -= worker.bytes;
+                used -= u128::from(worker.bytes);
+                discard_registration(&worker.directory)?;
                 continue;
             }
             if worker.directory.join(RETIRE).exists() {
-                used -= worker.bytes;
+                used -= u128::from(worker.bytes);
                 withdrawing.push(Withdrawal { worker, _claim: None });
                 continue;
             }
             let Some(slot) = try_worker_slot(worker.slot.clone()).map_err(io::Error::other)? else {
+                live_holders = true;
                 continue;
             };
             if let Some(activity) = open_if_present(&worker.directory.join(ACTIVATION_LOCK))?
                 && try_lock(&activity)?
             {
-                used -= worker.bytes;
+                used -= u128::from(worker.bytes);
                 claimed.push((worker, slot, activity));
+            } else {
+                live_holders = true;
             }
         }
-        if used > available && !starting {
-            return Ok(Admission::Busy);
+        if used > available {
+            if !live_holders {
+                return Err(io::Error::other(
+                    "compiler worker budget is exhausted with no live charge holder",
+                ));
+            }
+            if !starting {
+                return Ok(Admission::Busy);
+            }
         }
         for (worker, slot, activity) in claimed {
             if worker.mark_withdrawn()? {
@@ -309,24 +329,17 @@ impl IdleWorker {
 
     /// Join the exact process lifetime outside the pool lock before making its physical bytes available again.
     fn wait_for_exit(&self) -> io::Result<()> {
-        let until = Instant::now() + WITHDRAWAL_TIMEOUT;
         while !try_lock(&self.owner)? {
-            if Instant::now() >= until {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "idle compiler worker did not withdraw",
-                ));
-            }
             std::thread::sleep(Duration::from_millis(2));
         }
         self.owner.unlock()
     }
 }
 
-/// Wake pending retirees and wait for their charges to be returned without locking the pool or the caller slots.
+/// Wake pending retirees and wait for their charges to be returned while other workers can lock the pool.
 fn wait_for_withdrawals(victims: &[Withdrawal]) -> io::Result<()> {
     for victim in victims {
-        let _ = UnixStream::connect(&victim.worker.socket);
+        let _ = dial(&victim.worker.socket);
     }
     for victim in victims {
         victim.worker.wait_for_exit()?;
@@ -375,10 +388,19 @@ fn lock_file(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-/// Hold a lock until the guard leaves its scope.
+/// Hold a lock until the guard leaves its scope. The kernel cannot identify a stalled holder of this pool lock.
 fn lock(path: &Path) -> io::Result<File> {
     let file = lock_file(path)?;
-    file.lock()?;
+    let started = Instant::now();
+    while !try_lock(&file)? {
+        if started.elapsed() >= POOL_LOCK_TIMEOUT {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("compiler worker lock {} timed out", path.display()),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
     Ok(file)
 }
 
