@@ -353,6 +353,23 @@ impl TypeChecker {
         return_ty
     }
 
+    /// Resolve ordinary generic function results from the declaration before structural substitution.
+    /// The specialized display supplies associated projections and const-dependent lengths. The caller still applies
+    /// the ordinary result normalization in either case, including Rust aliases on non-generic functions.
+    pub(super) fn rust_function_result_signature<'a>(
+        declared: &'a RustFunctionSig,
+        selected: &'a RustFunctionSig,
+    ) -> &'a RustFunctionSig {
+        let display = &declared.return_type;
+        if declared.type_params.is_empty()
+            || display.contains(" as ")
+            || (display.contains(';') && !Self::rust_display_const_parameters(display).is_empty())
+        {
+            return selected;
+        }
+        declared
+    }
+
     /// Type exposed for an async Rust call when it is not the direct operand of `await`.
     ///
     /// In an `await` operand we keep the existing source-async behavior: the inner call checks to its output type and
