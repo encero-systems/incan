@@ -28,7 +28,8 @@ from loaf_local_graph import LocalDemand, LocalFacet, local_facets, root_purpose
 from publication import publish
 from observation import trace
 from rust_activation import DependencyDomain
-from rust_units import build_dependencies, compile_rust_library, stored_library
+from rust_bakery import stored_library
+from rust_units import build_dependencies, compile_rust_library
 from rust_metadata_admission import RustAdmissions, RustMetadataInputs, admitted_rust_libraries
 from rust_unit_receipts import read_receipt, receipt_document
 from source_security import validate_native_sources
@@ -128,7 +129,9 @@ def complete_native_units(
             return Ok(None)
     mut complete: Dict[str, BuiltUnit] = {}
     for key in cached.keys():
-        complete[key] = stored_library(cached[key])?
+        match stored_library(cached[key])?:
+            Some(unit) => complete[key] = unit
+            None => return Ok(None)
     for facet in facets:
         declared = rust_facet(facet.project, false, request.manifests)?
         own = facet.project == root.0 and facet.domain == DependencyDomain.Target
