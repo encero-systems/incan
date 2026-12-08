@@ -8,7 +8,7 @@ from bakery_records import Fact
 from compiler_refusals import replay_checked_warnings
 from compiler_worker import show_compiler_warnings
 from engine_program_records import NativeUnit, decode_program
-from incan_units import executable_project_root, view_executable
+from incan_units import executable_project_root, place_executable
 from shared_link import carriers_present, library_witness
 
 
@@ -21,6 +21,7 @@ pub def stored_program(selected: Snapshot, key: str) -> Result[Option[NativeUnit
 
 pub def restore_program(
     store: Path, unit: NativeUnit, console: str = "", replay_preparation: bool = true,
+    for_execution: bool = false,
 ) -> Result[bool, str]:
     """
     Validate the exact selected launch payload and its required companions, restoring only missing or changed views.
@@ -33,7 +34,9 @@ pub def restore_program(
             if not carriers_present(store, fact, Path(unit.binary))?:
                 return Ok(false)
             binary = Path(unit.binary)
-            view_executable(store, fact, binary, "program", loader_witness(store, fact, unit) is not None)?
+            _ = place_executable(
+                store, fact, binary, "program", loader_witness(store, fact, unit) is not None, for_execution,
+            )?
             preparation = match replay_preparation:
                 true => unit.preparation
                 false => b""
