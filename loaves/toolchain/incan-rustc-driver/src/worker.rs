@@ -27,8 +27,14 @@ mod console;
 
 /// Serve the requests the worker host admits until it retires.
 pub(crate) fn serve(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let startup = tracing::trace_span!(
+        target: "incan::invocation", "incan_rustc_driver::start_worker",
+        launch_identity = arguments.get(1).map_or("", String::as_str),
+    )
+    .entered();
     let mut host = incan_worker_host_native::start(arguments, footprint())?;
     let home = incan_worker_host_native::selected_home(&host);
+    drop(startup);
     while let Some(activation) = incan_worker_host_native::next_activation(&mut host) {
         match activation {
             WorkerActivation::Compile(request) => {
