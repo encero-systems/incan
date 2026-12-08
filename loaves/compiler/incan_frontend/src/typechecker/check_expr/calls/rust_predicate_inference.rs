@@ -37,7 +37,14 @@ impl TypeChecker {
                     &signature.type_params,
                     bindings,
                 );
-                if self.native_thread_safety(&subject, marker) == Some(false) {
+                let (answer, missing) = self.native_thread_safety_evidence(&subject, marker);
+                if missing {
+                    let ty = self.diagnostic_rust_type(&subject);
+                    self.errors
+                        .push(crate::diagnostics::errors::rust_thread_safety_evidence_missing(
+                            &ty, marker, span,
+                        ));
+                } else if answer == Some(false) {
                     self.errors.push(CompileError::type_error(
                         format!(
                             "Rust type `{}` does not satisfy bound `{}`",

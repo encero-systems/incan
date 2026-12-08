@@ -338,7 +338,17 @@ impl TypeChecker {
             };
             let trait_definition_path = trait_metadata.and_then(|metadata| metadata.definition_path.as_deref());
             let implemented = if let Some(marker) = rust_auto_trait(trait_path) {
-                self.native_thread_safety(&ResolvedType::RustPath(backing_path.to_owned()), marker) == Some(true)
+                match self.native_thread_safety(&ResolvedType::RustPath(backing_path.to_owned()), marker) {
+                    Some(implemented) => implemented,
+                    None => {
+                        self.errors.push(errors::rust_thread_safety_evidence_missing(
+                            backing_path,
+                            marker,
+                            trait_span,
+                        ));
+                        return;
+                    }
+                }
             } else {
                 Self::rust_type_metadata_implements_trait(&backing_metadata, trait_path, trait_definition_path)
             };
