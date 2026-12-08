@@ -311,23 +311,51 @@ const COLLECT_TARGET: ShapeVariant = variant(
         field(b"k\x86\xb2s\xff4", "1", "i64"),
     ],
 );
+pub(crate) const MODULE_INITIALIZED: &[u8] = b"\x67\x77\xd2\x6c\xe6\xba";
+pub(crate) const MODULE_COMPLETE: &[u8] = b"\x08\xef\x13\xeb\xe5\x3b";
+pub(crate) const INSTALL_PANIC_HOOK: &[u8] = b"\xce\x3f\x1b\x1f\x2d\x41";
 /// Generator calls keep their exact element carrier and depth alongside the spawn's producer name.
 pub(crate) const GENERATOR_TARGET_VARIANTS: &[ShapeVariant] =
     &[EXCLUSIVE_TARGET, SPAWN_TARGET, YIELD_TARGET, COLLECT_TARGET];
 
 pub(crate) const FIELD_METADATA: &[u8] = b"T?\x92[\xf5(";
+const FIELD_METADATA_TARGET: ShapeVariant = variant(
+    FIELD_METADATA,
+    "FieldMetadata",
+    &[
+        field(b"_\xec\xebf\xff\xc8", "0", "i64"),
+        field(b"k\x86\xb2s\xff4", "1", "i64"),
+    ],
+);
 /// Reflection names both the checked owner and the standard metadata-model layout.
 pub(crate) const REFLECTION_TARGET_VARIANTS: &[ShapeVariant] = &[
     EXCLUSIVE_TARGET,
     SPAWN_TARGET,
     YIELD_TARGET,
     COLLECT_TARGET,
+    FIELD_METADATA_TARGET,
+];
+
+/// Computed storage completion and checked metadata hooks retain their exact native owner slots.
+pub(crate) const MODULE_TARGET_VARIANTS: &[ShapeVariant] = &[
+    EXCLUSIVE_TARGET,
+    SPAWN_TARGET,
+    YIELD_TARGET,
+    COLLECT_TARGET,
+    FIELD_METADATA_TARGET,
     variant(
-        FIELD_METADATA,
-        "FieldMetadata",
-        &[
-            field(b"_\xec\xebf\xff\xc8", "0", "i64"),
-            field(b"k\x86\xb2s\xff4", "1", "i64"),
-        ],
+        MODULE_INITIALIZED,
+        "ModuleInitialized",
+        &[field(b"_\xec\xebf\xff\xc8", "0", "i64")],
+    ),
+    variant(
+        MODULE_COMPLETE,
+        "ModuleComplete",
+        &[field(b"_\xec\xebf\xff\xc8", "0", "i64")],
+    ),
+    variant(
+        INSTALL_PANIC_HOOK,
+        "InstallPanicHook",
+        &[field(b"_\xec\xebf\xff\xc8", "0", "list<enum@234b6c9b62c7>")],
     ),
 ];
