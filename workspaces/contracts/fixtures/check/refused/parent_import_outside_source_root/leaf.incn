@@ -1,0 +1,3 @@
+pub def value() -> Result[int, str]:
+    """Provide a declaration that cannot be imported from above the source root."""
+    return Ok(1)

@@ -224,11 +224,7 @@ impl TypeChecker {
             if module.is_python || module.path.first().is_some_and(|segment| segment == "rust") {
                 continue;
             }
-            let written = ImportPath::simple(module.path.clone());
-            let import = ImportPath::simple(
-                self.resolved_source_module_path(&written)
-                    .unwrap_or_else(|| module.path.clone()),
-            );
+            let import = ImportPath::absolute(module.path.clone());
             let Some(members) = self.dependency_module_entry_for_path(&import, &self.dependency_member_symbols) else {
                 continue;
             };
