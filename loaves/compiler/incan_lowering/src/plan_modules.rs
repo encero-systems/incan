@@ -3,7 +3,7 @@
 mod compact;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -11,10 +11,10 @@ use std::time::SystemTime;
 
 use incan_mir_plan_native::{
     ADMITTED_MODULE_NOTE, AdmittedDefinition, AdmittedFunction, AdmittedModule, MAX_PLAN_MODULE_SELECTION_BYTES,
-    PARTIAL_MODULE_NOTE, PLAN_MODULE_SELECTION_PAGE, POSITIONED_MODULE_PAGE, PlanModuleMember,
+    PARTIAL_MODULE_NOTE, PLAN_MODULE_SELECTION_PAGE, POSITIONED_MODULE_PAGE, PlanModuleMember, PlanModuleReuse,
     PlanModuleSelectionRecord, PlanModuleValue, PlanSelectedModule, PlanSelectionScope, REPOSITION_MODULE_PAGE,
     WholeModuleAdmission, decode_plan_module, decode_plan_module_selection, encode_module_note,
-    encode_whole_module_admission, read_plan_module_directory, write_module_placement,
+    encode_whole_module_admission, read_plan_module_directory, read_plan_module_reuse, write_module_placement,
 };
 
 use internal_models_bindings::{MappedView, complete_view, take_mapped_bytes};
@@ -180,19 +180,62 @@ pub(crate) fn staged_page_reads(path: &Path) -> u64 {
 
 /// The bytes of the store frame range a frame list names.
 fn framed_bytes(frame: &ListedFrame) -> Option<Vec<u8>> {
-    use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::File::open(&frame.segment).ok()?;
-    file.seek(SeekFrom::Start(frame.offset)).ok()?;
-    let mut bytes = vec![0; frame.length];
+    read_range(&mut file, frame.offset, frame.length)
+}
+
+/// Read exactly one bounded frame from the open segment.
+fn read_range(file: &mut std::fs::File, offset: u64, length: usize) -> Option<Vec<u8>> {
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut bytes = vec![0; length];
     file.read_exact(&mut bytes).ok()?;
     Some(bytes)
 }
 
+/// Identity of one previously authenticated segment range. The selected digest is carried by the owning page.
+#[derive(PartialEq, Eq)]
+pub(crate) struct SegmentRange {
+    path: PathBuf,
+    offset: u64,
+    length: usize,
+    stamp: [u64; 7],
+}
+
+impl SegmentRange {
+    /// Identify the opened immutable segment, including a change time that also detects restored modification times.
+    #[cfg(unix)]
+    fn observe(frame: &ListedFrame, file: &std::fs::File) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata().ok()?;
+        Some(Self {
+            path: frame.segment.clone(),
+            offset: frame.offset,
+            length: frame.length,
+            stamp: [
+                metadata.dev(),
+                metadata.ino(),
+                metadata.len(),
+                metadata.mtime().cast_unsigned(),
+                metadata.mtime_nsec().cast_unsigned(),
+                metadata.ctime().cast_unsigned(),
+                metadata.ctime_nsec().cast_unsigned(),
+            ],
+        })
+    }
+
+    /// Require ordinary authentication where the host does not supply an equivalent segment identity.
+    #[cfg(not(unix))]
+    fn observe(_frame: &ListedFrame, _file: &std::fs::File) -> Option<Self> {
+        None
+    }
+}
 /// An admitted module's final events by native function name, and whether its bodies must be placed at the current
 /// source's node positions.
 pub struct AdmittedPage {
     pub events: HashMap<String, PlanModuleMember>,
     pub inspect_placement: bool,
+    /// Effects belonging to this verified page and no other positioned namespace revision.
+    pub(crate) reuse: Option<PlanModuleReuse>,
 }
 
 impl AdmittedPage {
@@ -247,7 +290,31 @@ impl ModulePage {
 
     /// Authenticate this request's actual backing before lending a prior positioned function.
     pub(crate) fn current_positioned_bytes(&self) -> bool {
-        self.positioned_content().is_some() && self.view().is_some()
+        if self.positioned_content().is_none() {
+            return false;
+        }
+        if let Some(view) = self.encoded.get() {
+            return view.is_some();
+        }
+        if let Some(frame) = listed_frame(&self.path)
+            && frame.content == self.content
+            && !self.path.is_file()
+            && let Ok(mut file) = std::fs::File::open(&frame.segment)
+            && let Some(backing) = SegmentRange::observe(&frame, &file)
+        {
+            if self.resident.authenticated_segment(&backing) {
+                return true;
+            }
+            let view =
+                read_range(&mut file, frame.offset, frame.length).and_then(|bytes| verified_view(bytes, &self.content));
+            let verified = view.is_some();
+            let _ = self.encoded.set(view);
+            if verified && SegmentRange::observe(&frame, &file).as_ref() == Some(&backing) {
+                self.resident.remember_segment(backing);
+            }
+            return verified;
+        }
+        self.view().is_some()
     }
 
     /// Require the same owner the authenticated module page names before projecting an event.
@@ -282,14 +349,15 @@ impl ModulePage {
 /// Read a page's bytes into `cell` once, from its copy or its store frame, keeping them only when their digest is
 /// `content`. A page that cannot be read admits nothing, as [`admitted_page`] describes.
 fn page_view<'a>(cell: &'a OnceLock<Option<MappedView>>, path: &Path, content: &[u8; 32]) -> Option<&'a MappedView> {
-    cell.get_or_init(|| {
-        let bytes = staged_bytes(path).ok()?;
-        if <[u8; 32]>::from(Sha256::digest(&bytes)) != *content {
-            return None;
-        }
-        transferred_view(bytes)
-    })
-    .as_ref()
+    cell.get_or_init(|| verified_view(staged_bytes(path).ok()?, content))
+        .as_ref()
+}
+
+/// Pass the backing to the range reader only when its full bytes are the selected content.
+fn verified_view(bytes: Vec<u8>, content: &[u8; 32]) -> Option<MappedView> {
+    (<[u8; 32]>::from(Sha256::digest(&bytes)) == *content)
+        .then(|| transferred_view(bytes))
+        .flatten()
 }
 
 /// Transfer the request's encoded allocation to the range reader without copying a page.
@@ -448,6 +516,7 @@ fn no_page() -> AdmittedPage {
     AdmittedPage {
         events: HashMap::new(),
         inspect_placement: true,
+        reuse: None,
     }
 }
 
@@ -463,6 +532,11 @@ fn read_page(view: &MappedView, module: &str, inspect: bool) -> Option<AdmittedP
             .map(|member| (member.function.clone(), member))
             .collect(),
         inspect_placement: inspect,
+        reuse: if inspect {
+            None
+        } else {
+            read_plan_module_reuse(view).ok()?
+        },
     })
 }
 
