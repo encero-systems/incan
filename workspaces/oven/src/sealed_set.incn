@@ -53,6 +53,12 @@ from sealed_local_records import local_envelope, local_envelope_objects, local_r
 
 const FORMAT: str = "incan.sealed-set/2"
 const SET_PREFIX: str = "sealed/set/"
+const REVISION_PREFIX: str = "sealed/record/"
+
+
+pub def payload_record_prefixes() -> list[str]:
+    """The record families whose values own sealed payloads."""
+    return [SET_PREFIX, REVISION_PREFIX]
 # Where each part of a transport manifest sits in its encoded array.
 pub const MANIFEST_FORMAT_PART: int = 0
 pub const MANIFEST_PROFILE_PART: int = 1
@@ -212,7 +218,7 @@ def publish_verified(
 pub def record_key(spec: SetSpec, record: Record) -> Result[str, StoreError]:
     """The full immutable revision identity, scoped by origin and identity profile, independent of value digest."""
     fields = [spec.profile.identity, spec.profile.schema, spec.profile.codec, spec.origin, record.key, record.revision]
-    return Ok("sealed/record/" + content_digest(json_bytes(strings(fields))?))
+    return Ok(REVISION_PREFIX + content_digest(json_bytes(strings(fields))?))
 
 
 pub def mapped_value(view: Snapshot, spec: SetSpec, record: Record, digest: str) -> Result[MappedView, StoreError]:
@@ -425,7 +431,7 @@ pub def payload_references(key: str, value: bytes) -> Result[list[str], StoreErr
     if key.startswith(SET_PREFIX):
         verified = admitted_receipt(key[len(SET_PREFIX):], value)?
         return Ok([object.digest for object in verified.objects])
-    if key.startswith("sealed/record/"):
+    if key.startswith(REVISION_PREFIX):
         if value[:4] == b"CRMB":
             return local_envelope_objects(value).map_err((detail) => failure(StoreFailure.Integrity, key, detail))
         text = RustString.from_utf8(value).map_err((error) => failure(StoreFailure.Integrity, key, str(error)))?
