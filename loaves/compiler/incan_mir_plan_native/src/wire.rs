@@ -156,7 +156,8 @@ impl Schema {
             .map_or(0, |index| 1 << index)
     }
 
-    /// Keep the legacy descriptions unless an actual value selected the corresponding revised form.
+    /// Keep legacy descriptions for unchanged values. When a row needs multiple revisions of one shape, the last
+    /// selected revision includes the earlier revisions' alternatives.
     fn write_descriptions(&self, request: &mut RowWriteRequest, revisions: usize) {
         if revisions == 0 {
             for description in self.descriptions() {
@@ -170,7 +171,8 @@ impl Schema {
                 .iter()
                 .chain(self.scoped_revisions)
                 .enumerate()
-                .find(|(index, revision)| revisions & (1 << index) != 0 && revision.shape.selector == shape.selector);
+                .filter(|(index, revision)| revisions & (1 << index) != 0 && revision.shape.selector == shape.selector)
+                .last();
             let encoded = selected.map_or(description, |(index, _)| &self.revised_descriptions()[index]);
             request.description(encoded.clone(), false);
         }

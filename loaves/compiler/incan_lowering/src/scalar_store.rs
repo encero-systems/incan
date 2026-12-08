@@ -450,10 +450,6 @@ fn valid_record(encoded: &[u8], inputs: &[String]) -> bool {
     record_payload(encoded, inputs, None, &[]).is_some_and(|(placed, _)| placed.restores_at_own_ordinals())
 }
 
-/// A finalized keyed product: its storage record, its resolved ordinals and the native product at this request's
-/// source positions.
-pub type FinalizedProduct = (Vec<u8>, Vec<NominalReference>, Vec<u8>);
-
 /// Retain the whole-program plan's final function under a keyed product's unchanged inputs and lowering demand.
 ///
 /// 1. Read the product lowering retained or reused for this declaration, at the positions this request resolved.
@@ -470,7 +466,7 @@ pub fn finalized_plan_product(
     positions: &[(i64, i64)],
     frames: &[Function],
     reported: &[u8],
-) -> Result<FinalizedProduct, String> {
+) -> Result<Vec<u8>, String> {
     // 1. The event key names the product by its complete producer inputs.
     let path = Path::new(directory).join(format!("{key}.incnfunction"));
     let encoded = std::fs::read(&path).map_err(|error| format!("cannot read plan-function product {error}"))?;
@@ -490,7 +486,7 @@ pub fn finalized_plan_product(
         if record.digest != plan_function_digest(&record.function, &record.requests)? {
             return Err("plan-function product digest disagrees with its capture".into());
         }
-        return Ok((encoded, references, current));
+        return Ok(encoded);
     }
     let whole = product_nominals(function, &demand, frames)?;
     let mut nominals = Vec::with_capacity(whole.len());
@@ -523,7 +519,7 @@ pub fn finalized_plan_product(
     )?;
     finish_producer(retried, "produced");
     if last == encoded {
-        return Ok((encoded, whole, current));
+        return Ok(encoded);
     }
     // 3. A reused product was already final when retained, so any difference is a lowering defect, never a refresh.
     if reused {
@@ -533,9 +529,7 @@ pub fn finalized_plan_product(
         ));
     }
     publish_record(directory, &record.inputs, &last)?;
-    let payload = decode_plan_function_record(&last)?.function;
-    let positioned = positioned_product(&payload, positions, &file, function.span.line, &mut Vec::new())?;
-    Ok((last, whole, positioned))
+    Ok(last)
 }
 
 /// A product restored once from its selected module page and its exact native publication identity.

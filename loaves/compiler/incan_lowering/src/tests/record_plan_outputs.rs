@@ -62,6 +62,18 @@ impl Request {
     fn interface_plan(&self) -> Result<Plan, String> {
         decode_record_plan(&decode_native_interface(&file_access::read_file(&self.report(INTERFACE_REPORT))?)?.plan)
     }
+
+    /// Locate the explicit entry producer event independently of the unit interface.
+    fn entry_event(&self) -> Result<Option<PathBuf>, String> {
+        for path in file_access::read_dir(&self.report)? {
+            if path.extension().is_some_and(|ext| ext == "event")
+                && decode_lowering_event(&file_access::read_file(&path)?)?.role == "entry"
+            {
+                return Ok(Some(path));
+            }
+        }
+        Ok(None)
+    }
 }
 
 impl Drop for Request {
@@ -146,6 +158,11 @@ fn fresh_keyed_plan_retains_the_whole_program_function() -> Result<(), String> {
     let key = retain_product(&request, &unit_function("main", 2), false)?;
     publish_plan_records(&unit, &request.products, &request.report, &request.admissions)?;
     assert_eq!(request.interface_plan()?, unit);
+    assert_eq!(
+        file_access::read_file(&request.report(INTERFACE_REPORT))?,
+        file_access::read_file(&whole_report.report(INTERFACE_REPORT))?,
+    );
+    assert!(request.entry_event()?.is_some());
     let reported = decode_lowering_event(&file_access::read_file(&request.report(&format!("{key}.event")))?)?;
     let retained = file_access::read_file(&Path::new(&request.products).join(format!("{key}.incnfunction")))?;
     assert_eq!(reported.product, retained);
@@ -236,9 +253,9 @@ fn keyed_plan_naming_a_model_publishes_its_interface() -> Result<(), String> {
     Ok(())
 }
 
-/// A unit whose keyed product carries a helper frame publishes no interface, and reports why.
+/// A helper frame is part of the interface but has no independent graph body witness.
 #[test]
-fn keyed_plan_carrying_a_frame_refuses_the_interface() -> Result<(), String> {
+fn keyed_plan_carrying_a_frame_reports_the_plan_without_an_entry_event() -> Result<(), String> {
     let request = Request::new("frame")?;
     let caller = unit_function("main", 1);
     let frame = unit_function("__incan_closure_main_0", 2);
@@ -250,65 +267,57 @@ fn keyed_plan_carrying_a_frame_refuses_the_interface() -> Result<(), String> {
         &event(&request, &inputs, &caller.name, false, &[]),
     )?;
     publish_plan_records(&unit, &request.products, &request.report, &request.admissions)?;
-    assert!(
-        !request.report(INTERFACE_REPORT).is_file(),
-        "a unit with a carried frame published an interface"
-    );
+    assert_eq!(request.interface_plan()?, unit);
+    assert!(request.entry_event()?.is_none());
     assert!(
         request
             .refusals()?
             .iter()
             .any(|refusal| refusal.refusal.contains("helper frame carried")),
-        "an omitted interface carried no lowering refusal"
+        "a missing graph witness carried no lowering refusal"
     );
     Ok(())
 }
 
-/// A unit whose plan gains a runtime frame no product witnesses publishes no interface, and names the frame.
+/// A runtime frame belongs in the interface even when no product supplies a graph witness for it.
 #[test]
-fn keyed_plan_with_a_generated_runtime_frame_refuses_the_interface() -> Result<(), String> {
+fn keyed_plan_with_a_generated_runtime_frame_reports_the_plan_without_an_entry_event() -> Result<(), String> {
     let request = Request::new("runtime-frame")?;
     let caller = unit_function("main", 1);
     let adapter = unit_function("__incan_module_runtime_assert__runtime_frame", 2);
     let unit = plan(vec![caller.clone(), adapter.clone()], &[]);
     retain_product(&request, &caller, false)?;
     publish_plan_records(&unit, &request.products, &request.report, &request.admissions)?;
-    assert!(
-        !request.report(INTERFACE_REPORT).is_file(),
-        "an unwitnessed runtime frame published an interface"
-    );
+    assert_eq!(request.interface_plan()?, unit);
+    assert!(request.entry_event()?.is_none());
     assert!(
         request
             .refusals()?
             .iter()
             .any(|refusal| refusal.function == adapter.name && refusal.refusal.contains("generated function")),
-        "an omitted interface did not name its unwitnessed generated function"
+        "the graph refusal did not name its unwitnessed generated function"
     );
     assert_eq!(publication_member_visits(), 1, "publication revisited its member names");
     Ok(())
 }
 
-/// A unit whose main returns a value, as a `Result` main does, still compiles: it publishes no interface, and says why.
-///
-/// An async main never gets this far: its product refuses coroutine state, so its unit publishes no interface anyway.
+/// A returning main is part of the interface but cannot use the synchronous unit entry record.
 #[test]
-fn keyed_plan_with_a_returning_main_refuses_the_interface() -> Result<(), String> {
+fn keyed_plan_with_a_returning_main_refuses_the_entry_event() -> Result<(), String> {
     let request = Request::new("returning-main")?;
     let mut main = unit_function("main", 1);
     main.return_type = PlanType::Int;
     let unit = plan(vec![main.clone()], &[]);
     retain_product(&request, &main, false)?;
     publish_plan_records(&unit, &request.products, &request.report, &request.admissions)?;
-    assert!(
-        !request.report(INTERFACE_REPORT).is_file(),
-        "a main the entry record cannot bind published an interface"
-    );
+    assert_eq!(request.interface_plan()?, unit);
+    assert!(request.entry_event()?.is_none());
     assert!(
         request
             .refusals()?
             .iter()
             .any(|refusal| refusal.function == "main" && refusal.refusal.contains("synchronous unit main")),
-        "an omitted interface did not say why the entry was refused"
+        "the report did not explain the missing entry event"
     );
     Ok(())
 }
@@ -387,8 +396,9 @@ fn admitted_definition_publication_uses_settled_products_without_reading_pages()
     assert_eq!(definitions[0].identity, "stable.main");
     assert_eq!(definitions[0].key, plan_evidence().key);
     assert_eq!(definitions[0].digest, plan_evidence().digest);
-    assert!(!request.report(INTERFACE_REPORT).is_file());
-    // A complete interface must still read actual product bytes and refuse a missing page.
+    assert_eq!(request.interface_plan()?, unit);
+    assert!(request.entry_event()?.is_none());
+    // A fully witnessed interface must still read the actual product bytes and refuse a missing page.
     let complete = plan(vec![unit_function("main", 1)], &[]);
     assert!(publish_plan_records(&complete, &request.products, &request.report, &request.admissions).is_err());
     verify_incomplete_compact_publication()
@@ -552,7 +562,8 @@ fn verify_incomplete_compact_publication() -> Result<(), String> {
     );
     assert_eq!(ordinary_events(&request)?, ["main"]);
     assert_eq!(file_access::read_file(&changed_path)?, changed_bytes);
-    assert!(!request.report(INTERFACE_REPORT).is_file());
+    assert_eq!(request.interface_plan()?, unit);
+    assert!(request.entry_event()?.is_none());
     assert!(!request.report(ADMITTED_DEFINITIONS).is_file());
     require_exact_helper_definitions(&request, &unit, &evidence)?;
 
@@ -679,9 +690,8 @@ fn native_inputs(request: &Request) -> Result<std::collections::BTreeMap<String,
         .collect())
 }
 
-/// A unit that publishes no native interface still names a native input for every function no event names: a helper
-/// frame by the product that carries it, an unwitnessed generated function by its own content. Native incremental
-/// reuse can then track every definition, and an input changes exactly when what it names changes.
+/// The report names a native input for every function no event names: a helper frame by the product that carries it,
+/// an unwitnessed generated function by its own content. Each input changes exactly when what it names changes.
 #[test]
 fn every_function_without_an_event_has_a_native_input() -> Result<(), String> {
     let caller = unit_function("main", 1);
@@ -706,7 +716,7 @@ fn every_function_without_an_event_has_a_native_input() -> Result<(), String> {
         )?;
         let unit = plan(vec![caller.clone(), frame.clone(), adapter.clone()], &[]);
         publish_plan_records(&unit, &request.products, &request.report, &request.admissions)?;
-        assert!(!request.report(INTERFACE_REPORT).is_file());
+        assert!(request.entry_event()?.is_none());
         let named = native_inputs(&request)?;
         let key = file_access::read_dir(&request.report)?
             .into_iter()
@@ -793,8 +803,7 @@ fn complete_admitted_interface_matches_the_whole_plan_bytes() -> Result<(), Stri
     let whole = plan(vec![function], &[]);
     publish_plan_records(&whole, &request.products, &request.report, &request.admissions)?;
     assert_interface_plan_matches(&request, &whole)?;
-    let interface = decode_native_interface(&file_access::read_file(&request.report(INTERFACE_REPORT))?)?;
-    file_access::remove_file(request.report(&format!("{}.event", interface.entry)))?;
+    file_access::remove_file(request.entry_event()?.ok_or("missing selected entry event")?)?;
 
     evidence.digest = format!("sha256:{}", "ef".repeat(32));
     report_admitted(
@@ -920,8 +929,7 @@ fn settled_positioned_module_emits_one_compact_note() -> Result<(), String> {
     assert_eq!(changed_event.function, "main");
     assert_eq!(ordinary_events(&request)?, ["main"]);
     let interface = file_access::read_file(&request.report(INTERFACE_REPORT))?;
-    let selected_entry = decode_native_interface(&interface)?.entry;
-    file_access::remove_file(request.report(&format!("{selected_entry}.event")))?;
+    file_access::remove_file(request.entry_event()?.ok_or("missing selected entry event")?)?;
     assert_eq!(publish(&mut request, None, owner, evidence, &unit)?, None);
     let scalar = read_module_admission(&note_path.to_string_lossy())?;
     assert!(scalar.complete && scalar.functions.len() == 1);

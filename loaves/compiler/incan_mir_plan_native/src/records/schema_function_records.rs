@@ -276,8 +276,42 @@ pub(crate) static SHAPE_FUNCTION_RECORDS_STORED_UNWIND: Shape = Shape {
 };
 
 pub(crate) const CALL_EXCLUSIVE_CLOSURE: &[u8] = b"\xe4\x35\xa8\xda\x10\x51";
-pub(crate) const EXCLUSIVE_TARGET_VARIANTS: &[ShapeVariant] = &[variant(
+const EXCLUSIVE_TARGET: ShapeVariant = variant(
     CALL_EXCLUSIVE_CLOSURE,
     "CallExclusiveClosure",
     &[field(b"_\xec\xebf\xff\xc8", "0", "list<enum@234b6c9b62c7>")],
-)];
+);
+pub(crate) const EXCLUSIVE_TARGET_VARIANTS: &[ShapeVariant] = &[EXCLUSIVE_TARGET];
+
+pub(crate) const SPAWN_GENERATOR: &[u8] = b"\x85\xb4\x8c\x14\x50\x1c";
+pub(crate) const YIELD_GENERATOR: &[u8] = b"\xe3\x4a\xdd\xda\x3e\x76";
+pub(crate) const COLLECT_GENERATOR: &[u8] = b"\xc3\xae\xf8\x79\xdc\x41";
+/// Generator calls keep their exact element carrier and depth alongside the spawn's producer name.
+pub(crate) const GENERATOR_TARGET_VARIANTS: &[ShapeVariant] = &[
+    EXCLUSIVE_TARGET,
+    variant(
+        SPAWN_GENERATOR,
+        "SpawnGenerator",
+        &[
+            field(b"_\xec\xebf\xff\xc8", "0", "string"),
+            field(b"k\x86\xb2s\xff4", "1", "enum@dd8db593bdc0"),
+            field(b"\xd4s^:&^", "2", "i64"),
+        ],
+    ),
+    variant(
+        YIELD_GENERATOR,
+        "YieldGenerator",
+        &[
+            field(b"_\xec\xebf\xff\xc8", "0", "enum@dd8db593bdc0"),
+            field(b"k\x86\xb2s\xff4", "1", "i64"),
+        ],
+    ),
+    variant(
+        COLLECT_GENERATOR,
+        "CollectGenerator",
+        &[
+            field(b"_\xec\xebf\xff\xc8", "0", "enum@dd8db593bdc0"),
+            field(b"k\x86\xb2s\xff4", "1", "i64"),
+        ],
+    ),
+];
