@@ -569,6 +569,8 @@ pub struct AdmittedPayload {
     pub event: LoweringEvent,
     pub coordinates_match: bool,
     pub digest: String,
+    /// Bytes of the product's source envelope, shared with the mapped page and charged once in its page total.
+    pub wire_bytes: usize,
 }
 
 /// Own exactly one body representation for a resident module member.
@@ -640,6 +642,7 @@ pub fn admitted_payload(
         event: decoded,
         coordinates_match: recorded,
         digest: record.digest,
+        wire_bytes: product.0.as_bytes().len(),
     })
 }
 

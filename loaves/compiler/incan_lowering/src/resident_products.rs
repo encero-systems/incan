@@ -411,34 +411,43 @@ pub fn release_idle_scratch() {
     }
 }
 
-/// What this worker keeps between requests, store by store: the values kept and the bytes they were read from (a
-/// restored product is read from its page's bytes, so it adds none of its own).
+/// What the worker keeps between requests and the source bytes each group covers. A restored product's source
+/// envelope also belongs to its mapped page. Its wire charge is attributed here without implying an extra mapping.
 pub fn resident_inventory() -> Vec<(&'static str, usize, u64)> {
     let mut inventory = Vec::new();
-    if let Ok(guard) = PAGES.lock() {
-        let pages: Vec<&Arc<ResidentPage>> = guard
-            .as_ref()
-            .map(|pages| pages.pages.values().collect())
-            .unwrap_or_default();
-        let bytes = pages.iter().map(|page| page.bytes).sum();
-        let restored = pages
-            .iter()
-            .map(|page| page.restored.lock().map_or(0, |restored| restored.members.len()))
-            .sum();
-        inventory.push(("lowering module pages", pages.len(), bytes));
-        inventory.push(("lowering restored products", restored, 0));
+    if let Ok(guard) = PAGES.lock()
+        && let Some(pages) = guard.as_ref()
+    {
+        let mut bytes = 0;
+        let mut restored_count = 0;
+        let mut restored_bytes = 0;
+        for page in pages.pages.values() {
+            bytes += page.bytes;
+            if let Ok(restored) = page.restored.lock() {
+                restored_count += restored.members.len();
+                restored_bytes += restored
+                    .members
+                    .values()
+                    .map(|product| recorded_length(product.wire_bytes))
+                    .sum::<u64>();
+            }
+        }
+        inventory.push(("lowering module pages", pages.pages.len(), bytes));
+        inventory.push(("lowering restored products", restored_count, restored_bytes));
     }
     if let Ok(guard) = FULL_PAGES.lock()
         && let Some((pages, held)) = guard.as_ref()
     {
         inventory.push(("lowering module pages with events", pages.len(), *held));
     }
-    if let Ok(guard) = PLACED.lock() {
-        let placements: Vec<u64> = guard
-            .as_ref()
-            .map(|placements| placements.values().map(|(_, bytes)| *bytes).collect())
-            .unwrap_or_default();
-        inventory.push(("lowering placed products", placements.len(), placements.iter().sum()));
+    if let Ok(guard) = PLACED.lock()
+        && let Some(placements) = guard.as_ref()
+    {
+        inventory.push((
+            "lowering placed products",
+            placements.len(),
+            placements.values().map(|(_, bytes)| *bytes).sum(),
+        ));
     }
     inventory
 }

@@ -1,5 +1,8 @@
 //! Concrete source-trait specialization and checker-selected static dispatch.
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
 use incan_semantics_core::body_ir::{
     Body, BodyIrModule, EnumDeclaration, NominalDeclaration, TraitDefaultInstantiation, TraitImplementation,
     TraitTypeArgument,
@@ -15,29 +18,34 @@ use crate::classes::receiver_mode;
 use crate::plan_indices::table_position;
 use crate::type_parameters::substitute;
 
-/// Instantiate this module's open defaults for every adopter of the project the frontend retained.
-///
-/// An imported trait's default lives in the module that declares the trait, while its adopter's implementation
-/// records live in the adopter's module, so the records of every module are consulted. Each instance keeps the
-/// default's canonical identity, and with it the declaring module's source provenance.
-pub fn append_specialized_project_trait_bodies(
-    module: &BodyIrModule,
-    modules: &[BodyIrModule],
-    bodies: &mut Vec<Body>,
-) -> Result<(), String> {
-    if !module.bodies.iter().any(|body| is_default_body(module, body)) {
-        bodies.extend(module.bodies.iter().cloned());
-        return Ok(());
+/// A checked project lends its implementation and owner records to all modules that specialize trait defaults.
+pub(crate) struct ProjectTraits<'a> {
+    modules: &'a [BodyIrModule],
+    adopters: OnceLock<TraitAdopters<'a>>,
+}
+
+impl<'a> ProjectTraits<'a> {
+    /// Delay indexing until a module reaches its first default body.
+    pub(crate) fn new(modules: &'a [BodyIrModule]) -> Self {
+        Self {
+            modules,
+            adopters: OnceLock::new(),
+        }
     }
-    let mut implementations: Vec<TraitImplementation> = Vec::new();
-    let mut owners: Vec<NominalDeclaration> = Vec::new();
-    let mut enum_owners: Vec<EnumDeclaration> = Vec::new();
-    for adopter in modules {
-        implementations.extend(adopter.trait_implementations.iter().cloned());
-        owners.extend(adopter.nominal_declarations.iter().cloned());
-        enum_owners.extend(adopter.enum_declarations.iter().cloned());
+
+    /// Keep ordinary bodies in source order and specialize each imported or local default only for its adopters.
+    pub(crate) fn append_bodies(&self, module: &BodyIrModule, bodies: &mut Vec<Body>) -> Result<(), String> {
+        for body in &module.bodies {
+            if let Some(identity) = body.canonical.as_ref().filter(|_| is_default_body(module, body)) {
+                self.adopters
+                    .get_or_init(|| TraitAdopters::new(self.modules))
+                    .append(body, identity, bodies)?;
+            } else {
+                bodies.push(body.clone());
+            }
+        }
+        Ok(())
     }
-    append_specialized_bodies(module, &implementations, &owners, &enum_owners, bodies)
 }
 
 /// A retained trait method body, including receiver-free associated defaults.
@@ -77,25 +85,44 @@ pub fn is_lazy_method_body(module: &BodyIrModule, body: &Body) -> bool {
     })
 }
 
-/// Replace each open default of the module by one instance per adopter whose implementation it is.
-fn append_specialized_bodies(
-    module: &BodyIrModule,
-    implementations: &[TraitImplementation],
-    owners: &[NominalDeclaration],
-    enums: &[EnumDeclaration],
-    result: &mut Vec<Body>,
-) -> Result<(), String> {
-    for body in &module.bodies {
-        if !is_default_body(module, body) {
-            result.push(body.clone());
-            continue;
+/// Borrow one source-ordered implementation list per default and the earliest checked layout per owner.
+#[derive(Default)]
+struct TraitAdopters<'a> {
+    implementations: HashMap<&'a CanonicalSymbolId, Vec<&'a TraitImplementation>>,
+    models: HashMap<&'a CanonicalSymbolId, &'a NominalDeclaration>,
+    enums: HashMap<&'a CanonicalSymbolId, &'a EnumDeclaration>,
+}
+
+impl<'a> TraitAdopters<'a> {
+    /// Index the checked project once. Each declaration remains owned by its original module.
+    fn new(modules: &'a [BodyIrModule]) -> Self {
+        let mut adopters = Self::default();
+        for module in modules {
+            for implementation in &module.trait_implementations {
+                adopters
+                    .implementations
+                    .entry(&implementation.implementation)
+                    .or_default()
+                    .push(implementation);
+            }
+            for model in &module.nominal_declarations {
+                adopters.models.entry(&model.canonical).or_insert(model);
+            }
+            for enumeration in &module.enum_declarations {
+                adopters.enums.entry(&enumeration.canonical).or_insert(enumeration);
+            }
         }
+        adopters
+    }
+
+    /// Append the checked instantiations of one default in their original adoption order.
+    fn append(&self, body: &Body, identity: &CanonicalSymbolId, result: &mut Vec<Body>) -> Result<(), String> {
+        let Some(implementations) = self.implementations.get(identity) else {
+            return Ok(());
+        };
         // One default can fill several slots of one adoption; each adoption of an adopter receives one instantiation.
         let mut instantiated: Vec<&TraitImplementation> = Vec::new();
-        for implementation in implementations {
-            if body.canonical.as_ref() != Some(&implementation.implementation) {
-                continue;
-            }
+        for &implementation in implementations {
             if instantiated
                 .iter()
                 .any(|retained| same_adoption(retained, implementation))
@@ -103,7 +130,7 @@ fn append_specialized_bodies(
                 continue;
             }
             instantiated.push(implementation);
-            let concrete = concrete_self_type(&implementation.owner, owners, enums)?;
+            let concrete = self.concrete_self_type(&implementation.owner)?;
             // A default with overlapping owner and method scopes is not representable by the flat binding
             // environment; never substitute the adopter's U for the default's independent method U.
             if deferred_shadowed_default(body, &concrete, &implementation.type_arguments) {
@@ -111,8 +138,28 @@ fn append_specialized_bodies(
             }
             result.push(specialize_body(body, &concrete, &implementation.type_arguments));
         }
+        Ok(())
     }
-    Ok(())
+
+    /// Retain the owner's parameters in Self until checked nominal instance scheduling closes them.
+    fn concrete_self_type(&self, owner: &CanonicalSymbolId) -> Result<IncanType, String> {
+        if let Some(declaration) = self.models.get(owner) {
+            if declaration.type_parameters.is_empty() {
+                return Ok(IncanType::Named(declaration.carrier_name()));
+            }
+            let arguments = declaration
+                .type_parameters
+                .iter()
+                .cloned()
+                .map(IncanType::TypeVar)
+                .collect();
+            return Ok(generic(declaration.template_carrier_name(), arguments));
+        }
+        self.enums
+            .get(owner)
+            .map(|declaration| IncanType::Named(declaration.carrier_name()))
+            .ok_or_else(|| "unsupported Body IR trait default without retained owner layout".into())
+    }
 }
 
 /// Leave an unsupported default unavailable without rejecting unrelated used methods of its adopter (#1698).
@@ -226,34 +273,6 @@ pub fn instantiate_type(ty: &IncanType, concrete: &IncanType, arguments: &[Trait
         }
         _ => ty.clone(),
     }
-}
-
-/// Retain the implementing owner's own parameters in Self until checked nominal instance scheduling closes them.
-fn concrete_self_type(
-    owner: &CanonicalSymbolId,
-    owners: &[NominalDeclaration],
-    enums: &[EnumDeclaration],
-) -> Result<IncanType, String> {
-    for declaration in owners {
-        if declaration.canonical != *owner {
-            continue;
-        }
-        if declaration.type_parameters.is_empty() {
-            return Ok(IncanType::Named(declaration.carrier_name()));
-        }
-        let arguments = declaration
-            .type_parameters
-            .iter()
-            .map(|parameter| IncanType::TypeVar(parameter.clone()))
-            .collect();
-        return Ok(generic(declaration.template_carrier_name(), arguments));
-    }
-    for declaration in enums {
-        if declaration.canonical == *owner {
-            return Ok(IncanType::Named(declaration.carrier_name()));
-        }
-    }
-    Err("unsupported Body IR trait default without retained owner layout".into())
 }
 
 /// Retain a concrete default's checked declaring-trait bindings beside its class and method arguments.
