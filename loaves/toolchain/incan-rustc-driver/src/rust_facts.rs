@@ -75,11 +75,9 @@ impl RustFactsScope {
     }
 }
 
-/// The compiler's rustc as a session's Rust facts source: the unit's own crates, read for the paths no ABI cache holds.
+/// The pinned rustc inputs for producing a bounded Rust declaration set.
 #[derive(Debug)]
 pub struct RustcFacts {
-    /// Exact native generation that identifies a bounded fallback extraction cache.
-    pub unit: incan_driver::unit::UnitDescription,
     /// The pinned toolchain's sysroot, which supplies `std`, `core` and `alloc`.
     pub sysroot: PathBuf,
     /// The target the unit compiles for, when Oven selects one other than the compiler's host.
@@ -88,15 +86,6 @@ pub struct RustcFacts {
     pub externs: Vec<(String, PathBuf)>,
     /// The directories that resolve those crates' own dependencies.
     pub search: Vec<PathBuf>,
-}
-
-impl incan_driver::session::RustFactsSource for RustcFacts {
-    /// Reuse the exact bounded extraction for this request and native generation, after shipped ABI lookup, as the
-    /// stored cache itself.
-    fn facts(&self, paths: &BTreeSet<String>) -> Result<incan_frontend::rust_abi_cache::RustAbiCache, String> {
-        incan_driver::rust_abi::cached_path_facts(&self.unit, paths, |requested| self.extract_paths(requested))
-            .map_err(|error| error.message)
-    }
 }
 
 impl RustcFacts {

@@ -51,7 +51,7 @@ from native_references import closure_reference, native_anchors
 from unit_compiler import PreparedUnitCompletion, compile_prepared_unit_completion
 from provider_body_work import ProviderBodyWork
 from callable_products import retain_callable_products
-from compiler_rust_records import bind_provider_rust_records
+from compiler_rust_records import bind_provider_rust_records, bind_request_rust_records
 from provider_call_shapes import (
     LIBRARY_CALL_SHAPES_PROFILE,
     PROVIDER_CALL_SHAPES,
@@ -83,7 +83,7 @@ pub def describe_native(
     # The public v1 unit can reach an independently installed editor that predates Crumb search indexes.
     if toolchain.search_index_crumb and not consumer_crumb:
         ready.search_index = Some(search_index(toolchain, None, false)?)
-    return Ok(ready)
+    return bind_request_rust_records(ready, toolchain)
 
 
 pub def toolchain_for(unit: UnitDescription) -> Result[Toolchain, str]:

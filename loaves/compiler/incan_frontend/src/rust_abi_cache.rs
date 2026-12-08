@@ -408,6 +408,14 @@ struct Sections {
 }
 
 impl RustAbiCache {
+    /// Name the file that supplied these records when a lazy item read fails.
+    pub(crate) fn source_path(&self) -> Option<&Path> {
+        match &self.payload {
+            Payload::File { path, .. } => Some(path),
+            Payload::Bytes(_) => None,
+        }
+    }
+
     /// Read borrowed cache bytes, retaining an owned copy for on-demand item decoding.
     pub fn decode(bytes: &[u8]) -> Result<Self, RustAbiCacheError> {
         Self::decode_owned(bytes.to_vec())

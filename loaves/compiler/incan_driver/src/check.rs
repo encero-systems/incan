@@ -28,6 +28,8 @@ pub use editor_document::editor_loaves;
 #[cfg(test)]
 mod editor_document_tests;
 mod retained_modules;
+#[cfg(test)]
+mod rust_record_tests;
 pub(crate) use retained_modules::RetainedModule;
 pub use retained_modules::RetainedModuleChecks;
 
@@ -214,7 +216,7 @@ fn check_report_observed(
     document: bool,
 ) -> CliResult<DiagnosticReport> {
     let _trace = tracing::trace_span!(target: "incan::invocation", "incan_driver::check_pipeline").entered();
-    // Opening the session and extracting Rust facts read artifacts and run rustc, so their failures stay retryable.
+    // Opening supplied record sets reads artifacts, so storage failures stay retryable.
     let import_failure = |error: CliError| DiagnosticReport {
         reproducible: false,
         ..diagnostic_report_from_failure(CliDiagnosticFailure::single(

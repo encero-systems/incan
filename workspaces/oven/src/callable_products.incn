@@ -23,6 +23,7 @@ from unit_freshness import (
     compiler_fingerprint,
     fingerprint,
     linked_natives,
+    loaf_identities,
     native_identities,
     toolchain_cache_identities,
 )
@@ -323,6 +324,17 @@ pub def select_graph_rust_facts(unit: UnitDescription, graph: Option[SourceGraph
     if len(inputs) > 1:
         selected.rust_facts_context = fingerprint(inputs)?
     return Ok(selected)
+
+
+pub def rust_record_context(unit: UnitDescription, toolchain: Toolchain) -> Result[str, str]:
+    """Witness the native inputs of an extraction when the unit has no checked-product context."""
+    locations = resolved_loaves(unit)?
+    installed = installed_toolchain_root(toolchain)?
+    identities = ArtifactIdentities()
+    search = native_search_inputs(unit, installed, identities, locations)?
+    context = fingerprint(native_identities(linked_natives(unit))? + loaf_identities(unit)? + search)?
+    identities.verify()?
+    return Ok(context)
 
 
 def rust_fact_artifacts(

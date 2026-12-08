@@ -281,8 +281,8 @@ pub def test_prepared_descriptor_generations_keep_their_own_witnesses_and_report
     mut unit = ordinary_unit()
     unit.project_root = scratch.path().0
     key = Key(digest="portable", parts=[], descriptor="descriptor")
-    legacy = write_unit(unit, "app", None, described_by(key), false, typed=false)?
-    typed = write_unit(unit, "app", None, described_by(key), false, typed=true)?
+    legacy = write_unit(unit, "app", None, described_by(key), typed=false)?
+    typed = write_unit(unit, "app", None, described_by(key), typed=true)?
     assert legacy.name() == "descriptor.unit.json" and typed.name() == "descriptor.unit.crumb"
     assert json_result(
         read_unit_document(legacy)?.dumps(),
@@ -299,7 +299,7 @@ pub def test_prepared_descriptor_generations_keep_their_own_witnesses_and_report
     assert original[:4] == b"CRMB"
     io_result(typed.write_bytes(b"CRMBtruncated"))?
     assert read_unit_document(typed).is_err()
-    refreshed = write_unit(unit, "app", None, described_by(key), false, typed=true)?
+    refreshed = write_unit(unit, "app", None, described_by(key), typed=true)?
     assert read_bytes(refreshed)? == original
     return Ok(None)
 
