@@ -1,11 +1,13 @@
 """Expose the platform socket, store and trace items the Rust compiler worker host uses, by stable Rust names."""
 
 from rust::std::rc import Rc
+from std.fs import Path
+pub from std.fs.locking import FileLock
 
 pub from pub::incan_platform.ipc import Connection, Listener, SocketFile, dial, listen, reachable, socket_file, withdraw
 from pub::incan_platform.ipc import wait_for_reads
-pub from pub::incan_platform.trace import Clock, Emitter, begin as trace_begin
-from pub::incan_platform.trace import Operation, flush as flush_trace
+pub from pub::incan_platform.trace import Clock, Emitter, Operation, begin as trace_begin
+from pub::incan_platform.trace import flush as flush_trace
 pub from pub::incan_platform.store import (
     Lookup,
     Snapshot,
@@ -101,10 +103,15 @@ pub def open_emitter(destination: str, producer: str, run: str, request: str) ->
         Err(_) => return None
 
 
-pub def emit_activation(emitter: Emitter, clock: Clock) -> None:
-    """Record one activation's driver-request span and flush it, ignoring an unwritable channel."""
-    _ = emitter.emit(clock, Operation.DriverRequest, "activation")
+pub def emit_worker_operation(emitter: Emitter, clock: Clock, operation: Operation, input: str) -> None:
+    """Record one driver span and flush it, ignoring an unwritable channel."""
+    _ = emitter.emit(clock, operation, input)
     _ = flush_trace()
+
+
+pub def try_worker_slot(path: str) -> Result[Option[FileLock], str]:
+    """Keep the caller's slot unclaimed while a budget retirement withdraws its worker."""
+    return Path(path).try_lock_exclusive().map_err((error) => error.message())
 
 
 pub def store_error_text(error: StoreError) -> str:

@@ -34,7 +34,7 @@ from engine_programs import ProgramOutcome
 from engine_proofs import retain as retain_report, report as read_report
 from record_pages import PAGE_ROWS
 from observation import file_metadata, observe
-from trace_adapter import count_frozen_work, finish_frozen_counting
+from trace_adapter import collect_reasons, collected_reasons, count_frozen_work, finish_frozen_counting, worker_retired
 from unit_sources import SourceGraph
 from error_text import json_result
 from json_fields import required_int, required_items, required_text
@@ -239,7 +239,12 @@ pub def test_frozen_inputs_get_zero_stats() -> Result[None, str]:
     frame = FrameRead(key="read-key", revision="rev", reads=2, frame_bytes=57, value_bytes=21)
     demand = GraphDemand(role="signature", store="store", generation=7, manifest="manifest", view="view", key="demand-key")
     outcome = ProgramOutcome(code=0, frame_reads=[frame], graph_demands=[demand], artifact_refusals={"changed-signature": 3})
-    _ = retain_report(reports, run, counters, outcome)?
+    collect_reasons()
+    reason = "compiler worker 123 retired: idle memory budget (64 bytes, home limit 128 bytes)"
+    worker_retired(reason)
+    retained_report = retain_report(reports, run, counters, outcome)
+    _ = collected_reasons()
+    _ = retained_report?
     selected = store_result(snapshot(reports))?
     stored = store_result(get(selected, f"incan.engine.proofs\t{run}"))?
     match stored:
@@ -264,12 +269,16 @@ pub def test_frozen_inputs_get_zero_stats() -> Result[None, str]:
     expected_refusals = parse_json("""{"changed-signature":3}""")?
     assert json_result(proof.require("store_reads"))?.equals(expected_frames)
     assert json_result(proof.require("graph_demands"))?.equals(expected_demands)
+    retirements = required_items(proof, "worker_retirements")?
+    assert len(retirements) == 1
+    assert retirements[0].equals(JsonValue.string(reason))
     paged_run = "10000000000000000000000000000000"
     mut many: list[FrameRead] = []
     for ordinal in range(PAGE_ROWS + 2):
         many.append(FrameRead(key=f"key-{ordinal}", revision="rev", reads=1, frame_bytes=21, value_bytes=8))
     _ = retain_report(reports, paged_run, counters, ProgramOutcome(code=0, frame_reads=many, graph_demands=[demand]))?
     rendered = parse_json(read_report(reports, paged_run)?)?
+    assert rendered.get("worker_retirements").is_none()
     rows = required_items(rendered, "store_reads")?
     assert len(rows) == PAGE_ROWS + 2
     for ordinal in range(len(rows)):

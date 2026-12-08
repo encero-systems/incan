@@ -244,7 +244,7 @@ fn record_main_signature<'tcx>(
     (stock, native): (rustc_middle::ty::PolyFnSig<'tcx>, rustc_middle::ty::PolyFnSig<'tcx>),
 ) {
     if std::env::var_os("INCAN_NATIVE_TIMING").as_deref() != Some(std::ffi::OsStr::new("incremental"))
-        || std::env::var_os("INCAN_NATIVE_FINGERPRINT_REPORT").is_none()
+        || incan_driver::invocation_inputs::setting("INCAN_NATIVE_FINGERPRINT_REPORT").is_none()
         || std::env::var_os("INCAN_ENGINE_TRACE").is_none()
     {
         return;

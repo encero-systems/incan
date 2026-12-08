@@ -175,7 +175,7 @@ impl incan_frontend::checker_records::GraphBodyRecordSource for GraphBodyRecordP
         })? {
             return Ok(());
         }
-        let Some(oven) = std::env::var_os("INCAN_GRAPH_PEER_READER") else {
+        let Some(oven) = incan_driver::invocation_inputs::peer_reader() else {
             return Ok(());
         };
         let temporary = self
@@ -183,7 +183,7 @@ impl incan_frontend::checker_records::GraphBodyRecordSource for GraphBodyRecordP
             .get_or_init(|| {
                 tempfile::Builder::new()
                     .prefix("incan-reopened-peers-")
-                    .tempdir()
+                    .tempdir_in(incan_driver::invocation_inputs::temporary_root())
                     .map_err(Arc::new)
             })
             .as_ref()

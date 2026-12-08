@@ -202,7 +202,6 @@ def check_plan_selection_option(
     receiving.driver = "/bin/echo"
     if expected_exit != 0:
         receiving.driver = "/usr/bin/false"
-    receiving.worker_generation = fingerprint(["selected Plan argument observer", root.0])?[0:16]
     receiving.console = root.joinpath("driver").0
     identity = fingerprint(["selected Plan arguments", root.0])?
     key = Key(digest=identity, codegen=identity, parts=[], refusal="isolated argument control")
