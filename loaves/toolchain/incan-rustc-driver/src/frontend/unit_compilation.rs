@@ -44,7 +44,9 @@ pub(super) fn compile_unit(
     let receipt = checked.receipt.clone();
     let lowered = receipt.checked_warnings(|| checked.lower())?;
     installed_reads.finish()?;
-    checked.compile_native(lowered, arguments, hands_off)
+    checked
+        .prepare_native(lowered, arguments)?
+        .compile(arguments, hands_off)
 }
 
 /// One unit checked for native compilation: the native inputs its description grants, its dependencies, and its
@@ -78,7 +80,16 @@ struct LoweredUnit {
     surface: Option<PreparedSurface>,
     published_unions: Vec<NativeUnionDeclaration>,
     tests: serde_json::Value,
-    compact_definitions: Option<Vec<incan_mir_plan_native::AdmittedDefinition>>,
+    plan_admissions: PlanAdmissions,
+    runtime_records: RuntimePlanRecords,
+}
+
+/// Native inputs and the small execution state needed after checked source and record publication finish.
+struct PreparedUnit {
+    handoff: crate::rustc_process::RustcHandoff,
+    timing: crate::native_timing::Timing,
+    identity: crate::identity::DriverIdentity,
+    body_count: Option<(PathBuf, usize)>,
 }
 
 /// Read the invocation's options and dependencies against the unit, then check its source.
@@ -158,7 +169,7 @@ fn check_unit(
 }
 
 impl CheckedUnit<'_> {
-    /// Lower the checked program to its plan, and publish the plan and runtime records the invocation asked for.
+    /// Lower the checked program and select its publication inputs while source diagnostics are still available.
     fn lower(&mut self) -> Result<LoweredUnit, Box<dyn std::error::Error>> {
         let program = &mut self.program;
         let mut recorded_layouts = match (&self.dependencies.namespace_pages, &self.dependencies.graph_body_output) {
@@ -224,49 +235,31 @@ impl CheckedUnit<'_> {
             .transpose()?;
         self.timing.mark("plan_lowered");
         let tests = crate::test_unit::report(&program.tests, &plan.tests)?;
-        let mut compact_definitions = None;
-        if let Some(report) = &self.dependencies.plan_record_report {
-            if let Some(products) = &mut self.dependencies.plan_record_products {
-                let _publication = tracing::trace_span!(
-                    target: "incan::invocation", "incan_rustc_driver::publish_plan_records",
-                )
-                .entered();
-                let published = incan_lowering::publish_plan_records(
-                    &plan,
-                    &products.root.to_string_lossy(),
-                    &report.to_string_lossy(),
-                    &plan_admissions,
-                )?;
-                products.compact_notes = published.pin;
-                compact_definitions = Some(published.definitions);
-                runtime_records.publish(&products.root)?;
-            } else {
-                incan_lowering::publish_whole_plan_record(&plan, report)?;
-            }
-        }
         Ok(LoweredUnit {
             plan,
             surface,
             published_unions,
             tests,
-            compact_definitions,
+            plan_admissions,
+            runtime_records,
         })
     }
 
-    /// Resolve the plan's exact native dependencies, prepare a library's publication, and run or hand off rustc.
-    fn compile_native(
+    /// Finish the checked reads before publishing native plan records. Namespace bodies kept for reuse return to
+    /// their exact resident records, and rustc receives only its plan, link inputs, and captured source texts.
+    fn prepare_native(
         mut self,
         lowered: LoweredUnit,
         arguments: &[String],
-        hands_off: Option<&dyn Fn() -> bool>,
-    ) -> Result<UnitCompiled, Box<dyn std::error::Error>> {
+    ) -> Result<PreparedUnit, Box<dyn std::error::Error>> {
         // ---- Exact native dependencies, including checked Loaf implementation layouts ----
         let LoweredUnit {
             plan,
             surface,
             published_unions,
             tests,
-            compact_definitions,
+            plan_admissions,
+            runtime_records,
         } = lowered;
         let dependencies = self.dependencies;
         let native_inputs = tracing::trace_span!(
@@ -311,12 +304,23 @@ impl CheckedUnit<'_> {
         // Native compilation consumes the Plan and the selected libraries. Keep the generation-guarded path views
         // for the next edit, but retire this request's decoded installed groups before the footprint decision.
         incan_frontend::loaf_index::settle_retained_loaves(true);
-        // The checked program, its Body IR and the lowering's temporaries are gone; return their pages before rustc
-        // runs here or the footprint that decides a handoff is read, so neither counts the frontend's freed
-        // heap.
+        // Return freed frontend pages before allocating publication buffers or checking the native handoff limit.
         incan_platform::release_free_heap();
         self.timing.mark("frontend_heap_released");
         drop(release);
+
+        // ---- Publish records using the retained plan and its selected evidence ----
+        let mut plan_record_products = dependencies.plan_record_products;
+        let compact_definitions = publish_lowered_records(
+            &plan,
+            &plan_admissions,
+            runtime_records,
+            &mut plan_record_products,
+            dependencies.plan_record_report.as_deref(),
+        )?;
+        drop(plan_admissions);
+        self.timing.mark("plan_records_published");
+
         // Clove archives a checked binding links are found in the directories Oven compiled them into (RFC 159).
         let mut rustc_args = dependencies.rustc_args;
         rustc_args.extend(
@@ -340,11 +344,8 @@ impl CheckedUnit<'_> {
             kind,
             overflow_checks: self.overflow_checks,
             library_facades,
-            plan_record_report: dependencies
-                .plan_record_products
-                .as_ref()
-                .and(dependencies.plan_record_report),
-            plan_record_products: dependencies.plan_record_products,
+            plan_record_report: plan_record_products.as_ref().and(dependencies.plan_record_report),
+            plan_record_products,
             tests: (kind == UnitKind::Test)
                 .then(|| serde_json::to_vec(&tests))
                 .transpose()?,
@@ -354,15 +355,64 @@ impl CheckedUnit<'_> {
             captured_texts,
             compact_definitions,
         };
+        Ok(PreparedUnit {
+            handoff,
+            timing: self.timing,
+            identity: self.identity,
+            body_count: dependencies
+                .compile_body_count_report
+                .map(|report| (report, body_evaluations)),
+        })
+    }
+}
+
+/// Publish selected Plan products after releasing source checking state. A report without product inputs
+/// still receives the standalone interface produced from the same assembled native Plan.
+fn publish_lowered_records(
+    plan: &crate::plan::Plan,
+    admissions: &PlanAdmissions,
+    runtime: RuntimePlanRecords,
+    products: &mut Option<crate::rustc_process::PlanRecordProducts>,
+    report: Option<&Path>,
+) -> Result<Option<Vec<incan_mir_plan_native::AdmittedDefinition>>, Box<dyn std::error::Error>> {
+    let Some(report) = report else {
+        return Ok(None);
+    };
+    let Some(products) = products else {
+        incan_lowering::publish_whole_plan_record(plan, report)?;
+        return Ok(None);
+    };
+    let _publication = tracing::trace_span!(
+        target: "incan::invocation", "incan_rustc_driver::publish_plan_records",
+    )
+    .entered();
+    let published = incan_lowering::publish_plan_records(
+        plan,
+        &products.root.to_string_lossy(),
+        &report.to_string_lossy(),
+        admissions,
+    )?;
+    products.compact_notes = published.pin;
+    runtime.publish(&products.root)?;
+    Ok(Some(published.definitions))
+}
+
+impl PreparedUnit {
+    /// Run or hand off rustc before certifying the original provider's observed body evaluations.
+    fn compile(
+        mut self,
+        arguments: &[String],
+        hands_off: Option<&dyn Fn() -> bool>,
+    ) -> Result<UnitCompiled, Box<dyn std::error::Error>> {
         // A worker over its footprint ceiling answers with the handoff and retires; its caller runs rustc fresh.
         let completed = if hands_off.is_some_and(|hands_off| hands_off()) {
-            UnitCompiled::HandedOff(handoff.hand_off(&mut self.timing)?)
+            UnitCompiled::HandedOff(self.handoff.hand_off(&mut self.timing)?)
         } else {
-            handoff.compile(&self.identity)?;
+            self.handoff.compile(&self.identity)?;
             UnitCompiled::InProcess
         };
         // The caller admits this observation only after the original native work succeeds, including when handed off.
-        if let Some(report) = dependencies.compile_body_count_report
+        if let Some((report, body_evaluations)) = self.body_count
             && let Err(reason) = crate::checked_body_counts::publish_provider(&report, &arguments[0], body_evaluations)
         {
             tracing::warn!(target: "incan::invocation", %reason, "provider body tally unavailable");
