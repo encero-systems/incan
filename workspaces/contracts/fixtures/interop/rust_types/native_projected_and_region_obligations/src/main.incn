@@ -1,0 +1,36 @@
+# behavior: Both Rust trait call forms use projected arguments, native region substitutions, and sized layout facts (#4177).
+# expect-stdout:
+#   true
+#   true
+#   true
+#   true
+#   true
+
+from rust::std::marker import Sized as RustSized
+from rust::native_obligation_facts import Ordered, Projected, layout, tied
+
+
+def admitted[T with Projected[int]](value: T) -> bool:
+    """Require the concrete trait instantiation whose projected payload is admitted."""
+    return true
+
+
+def ordered[T with Ordered](value: Borrowed[T]) -> bool:
+    """Require the native ordering on the argument's two region slots."""
+    return true
+
+
+def sized[T with RustSized](value: Borrowed[T]) -> bool:
+    """Require the size proved by the native layout's private constituent."""
+    return true
+
+
+def main() -> None:
+    """Check and execute the closed native obligations."""
+    value = 5
+    println(admitted(value))
+    println(Projected.verify(value, 9))
+    pair = tied(value)
+    println(ordered(pair))
+    println(Ordered.ordered(pair))
+    println(sized(layout()))
