@@ -6,6 +6,7 @@ pub struct ReadyUnit {
     context: Arc<BodyIrModule>,
     constructors: Arc<ConstructorIndex>,
     retained_constructors: Arc<ConstructorIndex>,
+    body_indices: BodyIndex,
     recorded: Arc<crate::RecordedLayouts>,
     publication: Option<LibrarySource>,
     entry_owner: String,
@@ -30,10 +31,12 @@ struct LibrarySource {
 fn close_unit_frames(finishing: Finishing, kind: &str, trace: bool) -> Result<UnitAttempt, crate::LoweringError> {
     let original_nominal_count = finishing.context.nominal_declarations.len();
     trace_lowering(trace, "generic instances");
+    let instance_work = planning_stage("settle_governed_instances");
     let (finishing, instance_cells) = match finishing.lower_generic_instances(original_nominal_count)? {
         Ok(lowered) => lowered,
         Err((retry, requests)) => return Ok(UnitAttempt::NeedsRuntime(retry, requests)),
     };
+    drop(instance_work);
     let Finishing {
         template_constructors,
         constructors,
@@ -56,8 +59,11 @@ fn close_unit_frames(finishing: Finishing, kind: &str, trace: bool) -> Result<Un
         products,
     } = finishing;
     // Generic instances have closed. Only library publication still needs the source templates and frame positions.
+    let signatures = planning_stage("release_closed_carrier_signatures");
     drop((closed_carrier_signatures, owners, sources, files, unions, products));
+    drop(signatures);
     let retained_constructors = retained_program.constructors.clone();
+    let body_indices = retained_program.body_indices.clone();
     let recorded = Arc::clone(&retained_program.recorded);
     let publication = (kind == "library").then_some(LibrarySource {
         template_constructors,
@@ -73,6 +79,7 @@ fn close_unit_frames(finishing: Finishing, kind: &str, trace: bool) -> Result<Un
         context,
         constructors,
         retained_constructors,
+        body_indices,
         recorded,
         publication,
         entry_owner,
@@ -98,6 +105,7 @@ impl ReadyUnit {
             mut context,
             constructors,
             retained_constructors,
+            body_indices,
             recorded,
             publication,
             entry_owner,
@@ -110,6 +118,7 @@ impl ReadyUnit {
         } = self;
         let kind = kind.as_str();
         if context.nominal_declarations.len() != original_nominal_count {
+            let _layouts = planning_stage("join_late_model_layouts");
             let unions = collect_unions(&context);
             let facts = LayoutFacts::from_module(&context, &retained_constructors, &unions)?;
             inventories.models = lower_model_declarations(
@@ -129,8 +138,14 @@ impl ReadyUnit {
         Arc::make_mut(&mut context)
             .nominal_declarations
             .truncate(original_nominal_count);
+        validate_futures(&constructors, &context, &intrinsics, &recorded)?;
+        drop(recorded);
+        let entries = PlanEntries::select(&context, &body_indices, &entry_owner, kind, tests)?;
+        drop(body_indices);
+
+        // ---- Completed publication ----
         let sources_count = inventories.enums.len();
-        let selection = match publication {
+        let (exports, templates, enum_templates) = match publication {
             Some(LibrarySource {
                 template_constructors,
                 source_context,
@@ -138,9 +153,8 @@ impl ReadyUnit {
                 body_positions,
                 retained_program,
             }) => {
-                // Library publication reads the original carrier positions while updating the folded output layouts.
-                inventories.enums.extend(intrinsics.iter().cloned());
-                CompletionSelection::Library(LibraryPublication {
+                publish_local_layouts(&mut inventories.models, &mut inventories.enums);
+                LibraryPublication {
                     template_constructors,
                     constructors,
                     source_context,
@@ -149,40 +163,21 @@ impl ReadyUnit {
                     retained_nominals,
                     retained_program,
                     body_positions,
-                    intrinsics,
+                    intrinsics: &intrinsics,
                     entry_file: &entry_file,
                     linked_static_exports,
-                })
+                }
+                .publish(&mut inventories, published)?
             }
             None => {
-                drop(retained_nominals);
-                let futures = validate_futures(&constructors, &context, &intrinsics, &recorded);
-                drop(constructors);
-                inventories.enums.extend(intrinsics);
-                let entries = select_entries(&context, &entry_owner, kind, tests, &inventories, Some(sources_count));
-                drop(context);
-                CompletionSelection::Entries { futures, entries }
+                drop((retained_nominals, constructors, context));
+                (Vec::new(), Vec::new(), Vec::new())
             }
         };
-
-        // ---- Completed publication ----
-        let (exports, templates, enum_templates, entries) = match selection {
-            CompletionSelection::Library(library) => {
-                publish_local_layouts(&mut inventories.models, &mut inventories.enums);
-                validate_futures(&library.constructors, &library.context, &library.intrinsics, &recorded)?;
-                let context = Arc::clone(&library.context);
-                let (exports, templates, enum_templates) = library.publish(&mut inventories, published)?;
-                let entries = select_entries(&context, &entry_owner, kind, tests, &inventories, Some(sources_count))?;
-                (exports, templates, enum_templates, entries)
-            }
-            CompletionSelection::Entries { futures, entries } => {
-                futures?;
-                (Vec::new(), Vec::new(), Vec::new(), entries?)
-            }
-        };
-        let Some(entries) = entries else {
-            return Ok(None);
-        };
+        if kind == "library" {
+            publish_local_layouts(&mut [], &mut intrinsics);
+        }
+        inventories.enums.extend(intrinsics);
         let planned = completed_plan(
             entries,
             &entry_file,
@@ -194,19 +189,8 @@ impl ReadyUnit {
             zip_carriers,
             sources_count,
         )?;
-        Ok(Some(planned))
+        Ok(planned)
     }
-}
-
-/// Programs and test units carry only entry and coroutine results through carrier folding. A library also needs
-/// its specialized context until its exports and generic layouts have been published.
-#[allow(clippy::large_enum_variant)]
-enum CompletionSelection<'a> {
-    Library(LibraryPublication<'a>),
-    Entries {
-        futures: Result<(), String>,
-        entries: Result<Option<PlanEntries>, String>,
-    },
 }
 
 impl Finishing {
@@ -261,7 +245,7 @@ struct LibraryPublication<'a> {
     retained_nominals: Vec<NominalInstance>,
     retained_program: ProgramContext,
     body_positions: Vec<usize>,
-    intrinsics: Vec<EnumDeclaration>,
+    intrinsics: &'a [EnumDeclaration],
     entry_file: &'a str,
     linked_static_exports: &'a BTreeMap<CanonicalSymbolId, LinkedStaticAccessors>,
 }

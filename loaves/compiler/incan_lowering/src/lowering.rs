@@ -19,7 +19,6 @@ use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, IncanType};
 use crate::async_::validate_futures;
 use crate::body_index::{BodyIndex, body_index, extend_body_index};
 use crate::checked_json::lower_checked_deserialize;
-use crate::classes::{body_module_identity, is_program_entry};
 use crate::comparison_methods::{attach_enum_comparisons, comparison_functions};
 use crate::continuation_context::{
     RuntimeModule, continuation_inputs, extend_continuation_context, refresh_entry_context,
@@ -43,8 +42,8 @@ use crate::plan_indices::plan_index;
 use crate::plan_modules::PlanAdmissions;
 use crate::program_context::{ProgramContext, extend_program_context};
 use crate::program_entries::{
-    EmittedFrames, collected_test_entries, comparison_bridge_instances, loaf_exports, lower_ordinary_bodies,
-    no_emitted_frames, selected_program_entries, validate_program_entry_selection,
+    EmittedFrames, PlanEntries, comparison_bridge_instances, loaf_exports, lower_ordinary_bodies, no_emitted_frames,
+    validate_program_entry_selection,
 };
 use crate::project::{project_context, project_context_parallel};
 use crate::runtime_calls::selected_runtime_requirements;
@@ -802,49 +801,10 @@ pub(crate) fn layout_tables(
     Ok((constructors, body_indices, unions, intrinsics))
 }
 
-/// The selected native roots after source entry and test validation.
-struct PlanEntries {
-    tests: Vec<String>,
-    programs: Vec<String>,
-}
-
-/// Validate the checked roots while the body context is live. Before the fold, test return carriers still use
-/// their lowering positions.
-fn select_entries(
-    context: &BodyIrModule,
-    entry_owner: &str,
-    kind: &str,
-    tests: &[String],
-    inventories: &Inventories,
-    unfolded_sources: Option<usize>,
-) -> Result<Option<PlanEntries>, String> {
-    let (has_main, declares_main) = main_selection(context, entry_owner);
-    let tests = collected_test_entries(
-        context,
-        entry_owner,
-        tests,
-        &inventories.functions,
-        &inventories.enums,
-        unfolded_sources,
-    )?;
-    let programs = if kind == "program" {
-        if !has_main {
-            if declares_main {
-                return Err("unsupported Body IR selected main representation".into());
-            }
-            return Ok(None);
-        }
-        selected_program_entries(context)?
-    } else {
-        Vec::new()
-    };
-    Ok(Some(PlanEntries { tests, programs }))
-}
-
-/// Transfer native inventories and selected roots into the plan and fold its remaining storage and templates.
+/// Transfer the final native inventories into the plan, fold once, and bind the selected entry names.
 #[allow(clippy::too_many_arguments)]
 fn completed_plan(
-    entries: PlanEntries,
+    entries: PlanEntries<'_>,
     file: &str,
     inventories: Inventories,
     statics: Vec<StaticCell>,
@@ -853,7 +813,7 @@ fn completed_plan(
     enum_templates: Vec<GenericEnumDeclaration>,
     zip_carriers: Vec<ZipCarrier>,
     sources: usize,
-) -> Result<Plan, String> {
+) -> Result<Option<Plan>, String> {
     let planned = Plan {
         enums: inventories.enums,
         models: inventories.models,
@@ -862,15 +822,17 @@ fn completed_plan(
         span: source_span(file, 1, 1),
         statics,
         exports,
-        tests: entries.tests,
+        tests: Vec::new(),
         zip_carriers,
-        programs: entries.programs,
+        programs: Vec::new(),
         generic_models: templates,
         generic_enums: enum_templates,
     };
     // Library publication can still add static accessors and alias arguments. Close the complete tables once.
-    let _folding = planning_stage("fold_native_layouts");
-    fold_carrier_positions(planned, plan_index(sources))
+    let folding = planning_stage("fold_native_layouts");
+    let planned = fold_carrier_positions(planned, plan_index(sources))?;
+    drop(folding);
+    entries.apply(planned)
 }
 
 /// The immutable source context with its matching constructor index, module provenance and specialized layouts.
@@ -1051,23 +1013,4 @@ pub fn validate_plan_inputs(
         validate_project_module(module, modules, retained)?;
     }
     Ok(entry)
-}
-
-/// Separate the checked program entry from an ordinary declaration merely spelled main.
-fn main_selection(context: &BodyIrModule, entry_owner: &str) -> (bool, bool) {
-    let mut selected = false;
-    let mut declared = false;
-    for body in &context.bodies {
-        match body_module_identity(body) {
-            Ok(owner) if owner == entry_owner => {}
-            _ => continue,
-        }
-        if body.name == "main" {
-            declared = true;
-        }
-        if is_program_entry(context, body) {
-            selected = true;
-        }
-    }
-    (selected, declared)
 }
