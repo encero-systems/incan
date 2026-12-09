@@ -7,7 +7,7 @@ Its description is `toolchain.json` (`incan.toolchain/1`) in the generation the 
 - `sysroot`: the pinned Rust toolchain the compiler was built against. The compiler verifies the match by content
   (its `rustc -vV` output and `rustc_driver` library bytes), so any location of the same compiler is accepted. An
   installed toolchain names its `sysroot` link, which points at the machine's Rust installation.
-- `rust_abi`: the ABI caches of the toolchain's Rust crates (`std`, `core`, `alloc`): the Rust facts checking reads.
+- `rust_abi`: the checked Rust library publications of the toolchain's Rust crates (`std`, `core`, `alloc`).
 - `externs`: the crates every unit may name, each `{"name", "path"}`: the runtime and its support crates. An explicit
   manifest dependency takes precedence over a support crate's ambient alias. Packed references also carry
   `unit_identity` and `payload_digest` for admission without deriving a producer identity from its bytes.
@@ -58,7 +58,7 @@ from unit_publication import (
     verified_payload,
     relocate_payload,
 )
-from compiler_facts import FactAdmission, admit_fact, retire_facts, verified_fact, relocate_fact
+from compiler_facts import FactAdmission, admit_fact, retire_facts, verified_fact, relocate_fact, rust_fact_files
 from apple_sdk import selected_sdk
 from std.environ import get_or
 from jec import begin, record
@@ -91,7 +91,8 @@ pub def prepare_installation(directory: Path) -> Result[tuple[Toolchain, Install
     paths = admit_toolchain(document, directory)?
     admit_compiler_facts(toolchain)?
     payloads = [(path.0[len(directory.0) + 1:], verified_payload(path)?) for path in paths]
-    facts = [(path[len(directory.0) + 1:], verified_fact(Path(path))?) for path in [toolchain.driver] + toolchain.rust_abi]
+    files = [toolchain.driver] + rust_fact_files(toolchain.rust_abi)
+    facts = [(path[len(directory.0) + 1:], verified_fact(Path(path))?) for path in files]
     return Ok((toolchain, InstallationAdmission(payloads=payloads, facts=facts)))
 
 
@@ -315,7 +316,7 @@ def retire_legacy_admission(directory: Path) -> Result[None, str]:
 pub def admit_compiler_facts(toolchain: Toolchain) -> Result[None, str]:
     """Admit compiler, Rust fact caches and SDK settings before any unit asks for their content identities."""
     clock = begin()
-    for path in [toolchain.driver] + toolchain.rust_abi:
+    for path in [toolchain.driver] + rust_fact_files(toolchain.rust_abi):
         admit_fact(Path(path))?
     compiler = Path(toolchain.sysroot).joinpath("bin/rustc")
     if compiler.is_file():

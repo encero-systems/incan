@@ -12,6 +12,7 @@ from invocation_identity import invocation_facts
 from lock_format import LOCK_NAME
 from source_identity import source_inputs
 from compiler_observations import CompilerObservations, captured_compiler_inputs, collecting_compiler_observations
+from compiler_facts import rust_fact_files
 from request_environment import environment_value
 from target_selection import build_host
 
@@ -336,7 +337,7 @@ pub def compilation_observations(
     """
     # 1. Collect authored files, known external dependencies and installed native inputs.
     mut paths = authored_files(project, set())?
-    paths.extend([toolchain.driver] + toolchain.rust_abi + [native.path for native in toolchain.externs])
+    paths.extend([toolchain.driver] + rust_fact_files(toolchain.rust_abi) + [native.path for native in toolchain.externs])
     paths.extend(linked + extern_paths(arguments))
     # The previous compilation's list only adds early observations: one that cannot be read or parsed adds none, and
     # `inputs_unchanged` then refuses proof for any dependency the new list names that was not observed here.

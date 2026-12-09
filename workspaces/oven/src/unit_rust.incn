@@ -62,7 +62,7 @@ from provider_call_shapes import (
 from scratch import scratch_directory
 from unit_freshness import Key, published_artifact_files, unit_key
 from unit_publication import record_payload
-from compiler_facts import admit_fact
+from compiler_facts import admit_fact, rust_fact_files
 from compiler_refusals import ordinary_compilation, replay_checked_warnings, retain_checked_warnings, warning_identity
 from frozen_inputs import observation as frozen_observation
 from vocabulary import prepare_vocabulary, published_workers, selected_vocabulary_entry, stage_vocabulary
@@ -464,7 +464,7 @@ pub def prepare_linked_inputs(
     # Installed ABI facts were admitted and sealed into the installation page. Synthetic and staged toolchains still
     # need the direct admission path used by installation preparation and focused tests.
     if len(toolchain.compiler_facts) != len(toolchain.rust_abi) + 1:
-        for cache in unit.rust_abi:
+        for cache in rust_fact_files(unit.rust_abi):
             admit_fact(Path(cache))?
     if supports_rust_records(toolchain):
         unit.rust_abi = linked_record_sets(unit.externs, unit.rust_crates, unit.rust_abi)?
