@@ -178,10 +178,7 @@ impl CheckedUnit<'_> {
             target: "incan::invocation", "incan_rustc_driver::release_checked_context",
         )
         .entered();
-        // Checking is done, and the Rust items it decoded are not lowering inputs. Lowering keeps the index for runtime
-        // resolution, so release the items rather than carry them through lowering and rustc.
-        program.dependencies.loaves.release_resolved_rust_items();
-        // Checking freed its analysis and the session; return those pages before lowering allocates its contexts.
+        // Return the checker and publication pages before lowering allocates its contexts.
         incan_platform::release_free_heap();
         self.timing.mark("checked_heap_released");
         drop(release);

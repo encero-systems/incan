@@ -73,6 +73,14 @@ impl CompilationAnalysis {
         &self.semantic_snapshots_by_path
     }
 
+    /// Release source facts after Body IR construction and checked call settlement.
+    /// Namespace admission and lowering witnesses remain available to graph publication.
+    pub fn release_source_check_facts(&mut self) {
+        self.source_receivers = Vec::new();
+        self.type_info_by_path.clear();
+        self.type_info_by_module_path.clear();
+    }
+
     /// Identify an authenticated source namespace without reading its executable frame.
     pub fn namespace_admitted(&self, path: &Path) -> bool {
         self.namespace_bodies.contains(path)
