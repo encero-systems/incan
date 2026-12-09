@@ -3,7 +3,7 @@
 from rust::incan_loaf_names import artifact_stem
 from std.fs import Path
 from home import dependency_artifact_dir, standard_artifact_dir
-from toolchain import load_toolchain
+from toolchain import Toolchain, load_toolchain
 from unit_compiler import run_compiler
 
 pub const FACTS_USAGE: str = "oven inspect facts LIBRARY [DECLARATION] [--docs]"
@@ -37,17 +37,18 @@ pub def parse_facts(arguments: list[str]) -> Result[FactsInspection, str]:
 
 pub def inspect_facts(request: FactsInspection) -> Result[i32, str]:
     """Print the compiler's COMIC view without checking or building a source project."""
-    library = library_marker(request.library)?
+    toolchain = load_toolchain()?
+    library = library_marker(request.library, toolchain)?
     mut arguments = ["--library-facts", library.0]
     if let Some(declaration) = request.declaration:
         arguments.append(declaration)
     if request.docs:
         arguments.append("--docs")
-    return run_compiler(load_toolchain()?, arguments)
+    return run_compiler(toolchain, arguments)
 
 
-def library_marker(library: str) -> Result[Path, str]:
-    """Select an explicit compiled interface, a local build, or the installed standard Loaf by name."""
+def library_marker(library: str, toolchain: Toolchain) -> Result[Path, str]:
+    """Select an explicit compiled interface, a local build, or an installed standard library by name."""
     explicit = Path(library)
     if explicit.is_file():
         if not explicit.name().endswith(".incnlib"):
@@ -64,4 +65,8 @@ def library_marker(library: str) -> Result[Path, str]:
         installed = standard_artifact_dir(library, profile)?.joinpath(marker)
         if installed.is_file():
             return Ok(installed)
+    for published in toolchain.rust_abi:
+        native = Path(published)
+        if native.name() == marker:
+            return Ok(native)
     return Err(f"compiled library `{library}` was not found")

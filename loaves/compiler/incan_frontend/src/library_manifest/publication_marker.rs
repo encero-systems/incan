@@ -32,6 +32,14 @@ impl PublishedLibraryMarker {
 impl LibraryManifest {
     /// Write only package selection and worker logistics here. All checked type and contract facts live in records.
     pub fn encode_publication_marker(&self) -> Result<String, LibraryManifestError> {
+        self.marker_with_native_cache_header(None)
+    }
+
+    /// State which independently shipped Rust ABI cache version the standard native reader still accepts.
+    pub(super) fn marker_with_native_cache_header(
+        &self,
+        native_cache_header: Option<String>,
+    ) -> Result<String, LibraryManifestError> {
         self.validate_contract()?;
         let surface = self.contract_metadata.api.is_none()
             || contains_rust_surface(&serde_json::to_value(&self.exports).map_err(serialization_error)?)
@@ -49,7 +57,7 @@ impl LibraryManifest {
             .rust_abi
             .as_ref()
             .map(|value| json!({"cache_digest": value.cache_digest}));
-        serde_json::to_string(&json!({
+        let mut marker = json!({
             "schema": SCHEMA,
             "name": self.name,
             "version": self.version,
@@ -59,8 +67,11 @@ impl LibraryManifest {
             "rust_abi": rust_abi,
             "contract_metadata": {"provider": {"active_features": self.contract_metadata.provider.active_features}},
             "public_rust_surface": surface,
-        }))
-        .map_err(serialization_error)
+        });
+        if let Some(header) = native_cache_header {
+            marker["rust_abi_cache_header"] = Value::String(header);
+        }
+        serde_json::to_string(&marker).map_err(serialization_error)
     }
 }
 

@@ -5,6 +5,7 @@ from rust::std::mem import take
 from rust::std::ops import DerefMut
 from rust::std::rc import Rc
 from rust::incan_loaf_names import artifact_stem
+from std.encoding.hex import hexlify
 from std.fs import Path
 from std.json import JsonValue
 from files import json_text, read_json
@@ -270,10 +271,12 @@ def provider_abi_needs_extraction(providers: list[Path], installed: list[str]) -
     return Ok(false)
 
 
-def rust_abi_version(path: Path) -> Result[bytes, str]:
-    """Read the fixed-width version prefix of a Rust ABI cache without decoding or copying its payload."""
+def rust_abi_version(path: Path) -> Result[str, str]:
+    """Read the admitted driver cache format used by bounded Rust provider extractions."""
+    if path.suffix() == ".incnlib":
+        return required_text(read_json(path)?, "rust_abi_cache_header")
     file = io_result(path.open("rb"))?
-    return io_result(file.read_bytes(4))
+    return Ok(hexlify(io_result(file.read_bytes(4))?))
 
 
 pub def select_graph_rust_facts(unit: UnitDescription, graph: Option[SourceGraph]) -> Result[UnitDescription, str]:

@@ -52,6 +52,7 @@ from unit_sources import SourceGraph, recorded_linked_reach
 from workspace_inheritance import root_members
 from error_text import intake_result
 from rust_freshness import refresh_environment
+from compiler_facts import rust_fact_files
 
 # The prefix that marks a declared Git dependency among the editable dependency roots a manifest declares.
 const GIT_ENTRY: str = "git\t"
@@ -1035,7 +1036,7 @@ def stable_across_read(before: FileMetadata, after: FileMetadata) -> bool:
 
 def toolchain_roots(toolchain: Toolchain) -> list[str]:
     """Each named file, the content-named directory of each native crate, and the registry the closure lives in."""
-    mut roots = [toolchain.driver, toolchain.sysroot] + toolchain.rust_abi + toolchain.search
+    mut roots = [toolchain.driver, toolchain.sysroot] + rust_fact_files(toolchain.rust_abi) + toolchain.search
     for native in toolchain.externs:
         roots.append(Path(native.path).parent().0)
     for named in [toolchain.registry_units, toolchain.registry_lock, toolchain.c_compiler]:
