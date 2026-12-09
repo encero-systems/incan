@@ -510,6 +510,17 @@ pub def unit_natives(
     return Ok(natives)
 
 
+pub def unit_rust_root(
+    facet: LocalFacet, built: Dict[str, BuiltUnit], request: RustBuild,
+) -> Result[Option[NativeCrate], str]:
+    """Grant import authority only to the Rust library selected for this unit's own facet."""
+    if let Some(library) = built.get(facet.key()):
+        declared = rust_facet(facet.project, false, request.manifests)?
+        if declared.kind != "":
+            return Ok(Some(NativeCrate(name=library.crate_name, path=library.artifact)))
+    return Ok(None)
+
+
 pub def unit_loaves(
     facet: LocalFacet,
     interfaces: Dict[str, Path],
@@ -720,8 +731,10 @@ def checked_units(
         if facet.domain == DependencyDomain.Target:
             selected = facets
         mut metadata: Option[RustMetadataInputs] = None
-        if let Some(admissions) = rust_admissions:
-            metadata = Some(admissions.for_unit(facet, root=false)?)
+        mut own_rust: Option[NativeCrate] = None
+        match rust_admissions:
+            Some(admissions) => metadata = Some(admissions.for_unit(facet, root=false)?)
+            None => own_rust = unit_rust_root(facet, built, request)?
         path, ready = inspect_incan_with_unit(
             source,
             request.profile,
@@ -735,6 +748,7 @@ def checked_units(
             reader=request.manifests,
             facets=selected,
             metadata=metadata,
+            own_rust=own_rust,
         )?
         trace(f"graph checked {package}: {started.elapsed().as_millis()} ms")
         mut selected_path = path.clone()
