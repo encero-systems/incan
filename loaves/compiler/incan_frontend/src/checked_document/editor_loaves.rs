@@ -16,7 +16,7 @@ use crate::api_metadata::{
     checked_api_modules_for_public_namespace, checked_api_public_module_paths,
 };
 use crate::library_manifest::LibraryManifest;
-use crate::loaf_index::{LoafEntry, LoafIndex, LoafNamespace};
+use crate::loaf_index::{LoafEntry, LoafIndex, LoafIndexError, LoafNamespace};
 
 /// The identity of a program's Loaf closure: each Loaf's key and stable identity, in key order, read from the admitted
 /// inventory without decoding a manifest. The program's editor documents and its Loaf index name the same digest.
@@ -38,6 +38,54 @@ pub fn editor_loaves(index: &LoafIndex) -> EditorLoaves {
         digest: loaves_digest(index),
         loaves: index.entries().map(editor_loaf).collect(),
     }
+}
+
+/// Render a uniquely selected callable from the compiled dependency's admitted manifest.
+pub fn callable_signature(
+    index: &LoafIndex,
+    library: &str,
+    module: &[String],
+    name: &str,
+) -> Result<Option<String>, LoafIndexError> {
+    let Some(entry) = index.demand(library)? else {
+        return Ok(None);
+    };
+    let manifest = &entry.artifact.manifest;
+    if module.is_empty() {
+        let mut functions = manifest.exports.functions.iter().filter(|function| function.name == name);
+        let Some(function) = functions.next().filter(|_| functions.next().is_none()) else {
+            return Ok(None);
+        };
+        let signature = super::api_markdown::format_function_signature(
+            &function.name,
+            function.is_async,
+            &function.type_params,
+            &function.params,
+            &function.return_type,
+            function.ownership.as_ref(),
+        );
+        return Ok(Some(format!("pub {signature}:")));
+    }
+
+    let Some(api) = &manifest.contract_metadata.api else {
+        return Ok(None);
+    };
+    let mut functions = checked_api_modules_for_public_namespace(api, module)
+        .into_iter()
+        .flat_map(|source| &source.declarations)
+        .filter_map(|declaration| match declaration {
+            ApiDeclaration::Function(function)
+                if function.name == name && checked_api_declaration_is_public_namespace_member(declaration) =>
+            {
+                Some(function)
+            }
+            _ => None,
+        });
+    let Some(function) = functions.next().filter(|_| functions.next().is_none()) else {
+        return Ok(None);
+    };
+    let signature = super::api_markdown::format_api_function_signature(function);
+    Ok(Some(format!("pub {signature}:")))
 }
 
 /// One Loaf: its namespace, public modules and flat exports.
