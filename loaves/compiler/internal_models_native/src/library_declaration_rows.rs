@@ -14,7 +14,7 @@ const LANGUAGE: &[u8] = b"lang__";
 const LIBRARY: &[u8] = b"lib___";
 const EXPORTED: &[u8] = b"pub___";
 const SIGNATURE: &[u8] = b"sig___";
-const POSITIONED_SIGNATURE: &[u8] = b"source";
+const SIGNATURE_POSITIONS: &[u8] = b"source";
 const REFERENCES: &[u8] = b"refs__";
 const BODY: &[u8] = b"body__";
 const IDENTITY: &[u8] = b"ident_";
@@ -55,8 +55,8 @@ pub struct LibraryDeclarationRow {
     pub library: String,
     pub exported: bool,
     pub signature: Vec<u8>,
-    /// Producer positions needed for a source projection when they differ from the checked signature.
-    pub positioned_signature: Option<Vec<u8>>,
+    /// Sparse producer locations that restore the source projection without repeating the checked signature.
+    pub signature_positions: Option<Vec<u8>>,
     pub references: Vec<LibraryDeclarationKey>,
     /// Signature-side information about private or dependent layout slots.
     pub storage: Option<Vec<u8>>,
@@ -130,14 +130,14 @@ static SCHEMAS: LazyLock<Result<BTreeMap<LibraryDeclarationKind, DeclarationSche
         ModelField::new(EXPORTED, "exported", "boolean"),
         ModelField::new(REFERENCES, "references", "list<list<string>>"),
         ModelField::new(SIGNATURE, "signature", "binary"),
-        ModelField::non_canonical(POSITIONED_SIGNATURE, "positioned_signature", "option<binary>"),
+        ModelField::non_canonical(SIGNATURE_POSITIONS, "signature_positions", "option<binary>"),
         ModelField::new(STORAGE, "storage", "option<binary>"),
     ];
     LIBRARY_DECLARATION_KINDS
         .into_iter()
         .map(|kind| {
             let name = kind.name();
-            let path = format!("compiler.library.{name}/2");
+            let path = format!("compiler.library.{name}/3");
             let mut selector = [0; 7];
             selector[..6].copy_from_slice(&Sha256::digest(path.as_bytes())[..6]);
             let description = model_description(&selector, &path, &fields);
@@ -241,6 +241,11 @@ pub fn library_declaration_schema_hash(kind: LibraryDeclarationKind) -> Result<&
     Ok(&declaration_schema(kind)?.hash)
 }
 
+/// Return the selector of the registered description used in a declaration's Crumb reference envelope.
+pub fn library_declaration_schema_selector(kind: LibraryDeclarationKind) -> Result<&'static [u8], String> {
+    Ok(&declaration_schema(kind)?.selector)
+}
+
 /// Verify the hash selected from a record set's schema dictionary before reading the record.
 pub fn require_library_declaration_schema(
     kind: LibraryDeclarationKind,
@@ -315,8 +320,8 @@ impl LibraryDeclarationRow {
             required_value(REFERENCES, Value::List(references.collect())),
             required_value(SIGNATURE, Value::Binary(self.signature)),
             field_value(
-                POSITIONED_SIGNATURE,
-                self.positioned_signature
+                SIGNATURE_POSITIONS,
+                self.signature_positions
                     .map_or(Value::NoneValue, |bytes| Value::Some(vec![Value::Binary(bytes)])),
                 false,
             ),
@@ -344,14 +349,14 @@ impl LibraryDeclarationRow {
             Value::Boolean(exported),
             Value::List(references),
             Value::Binary(signature),
-            positioned_signature,
+            signature_positions,
             storage,
         ] = fields
         else {
             return Err("invalid library declaration fields".to_owned());
         };
         let body_digest = optional_bytes(body)?;
-        let positioned_signature = optional_bytes(positioned_signature)?;
+        let signature_positions = optional_bytes(signature_positions)?;
         let storage = optional_bytes(storage)?;
         let references = references
             .into_iter()
@@ -364,7 +369,7 @@ impl LibraryDeclarationRow {
                 library,
                 exported,
                 signature,
-                positioned_signature,
+                signature_positions,
                 references,
                 storage,
                 body_digest,
@@ -418,7 +423,7 @@ mod tests {
             library: "facet".into(),
             exported: true,
             signature: b"fn(&str) -> i64".to_vec(),
-            positioned_signature: None,
+            signature_positions: None,
             references: Vec::new(),
             storage: None,
             body_digest: Some(vec![body_digest; 32]),

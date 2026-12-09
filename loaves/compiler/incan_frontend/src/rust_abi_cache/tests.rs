@@ -158,6 +158,21 @@ fn a_rust_declaration_names_the_unknown_schema() -> Result<(), String> {
     });
     declaration.exporting_library = Some("facade".into());
     facts.declarations.insert(alias.clone(), declaration.clone());
+    let type_identity = super::RustTypeIdentity {
+        crate_id: 7,
+        local_id: 43,
+    };
+    facts
+        .type_names
+        .definitions
+        .insert("provider::Type".into(), type_identity);
+    facts.type_names.roots.insert(
+        "facade".into(),
+        super::RustPublicRoot {
+            crate_id: 12,
+            paths: BTreeMap::from([(type_identity, "Type".into())]),
+        },
+    );
     let scratch = tempfile::tempdir().map_err(|error| error.to_string())?;
     let publications = scratch.path().join("native-records");
     crate::library_manifest::write_rust_library_records(&publications, &BTreeSet::from(["facade".into()]), &facts)
@@ -165,11 +180,48 @@ fn a_rust_declaration_names_the_unknown_schema() -> Result<(), String> {
     let library = RustAbiCache::open(&publications.join("facade/facade.incnlib"))?;
     assert!(library.covers_crate("facade"));
     assert!(!library.covers_crate("provider"));
+    let provider = RustAbiCache::open(&publications.join("provider/provider.incnlib"))?;
+    let facade_names = library
+        .type_names()?
+        .ok_or("missing native names in the re-exporting crate")?;
+    let provider_names = provider
+        .type_names()?
+        .ok_or("missing native names in the defining crate")?;
+    assert!(std::ptr::eq(facade_names, provider_names));
+    assert_eq!(facade_names.definitions.get("provider::Type"), Some(&type_identity));
     let lookup = library
         .get_with_origin(&alias)?
         .ok_or("published Rust alias disappeared")?;
     assert_eq!(lookup.item, exported);
     assert_eq!(lookup.declaration, Some(declaration));
+
+    use crate::library_manifest::{AliasExport, LibraryManifest, LibraryRustAbi, RUST_ABI_SCHEMA_VERSION};
+    let mut loaf = LibraryManifest::new("authored", "0.1.0");
+    loaf.exports.aliases.push(AliasExport {
+        name: "VALUE".into(),
+        target_path: vec!["rust".into(), "provider".into(), "VALUE".into()],
+        projected_function: None,
+        projected_type: None,
+    });
+    loaf.rust_abi = Some(LibraryRustAbi {
+        schema_version: RUST_ABI_SCHEMA_VERSION,
+        items: facts.items.into_values().collect(),
+        cache_digest: None,
+        declarations: facts.declarations,
+    });
+    let records = loaf.compiler_records("authored").map_err(|error| error.to_string())?;
+    let row = records
+        .records
+        .iter()
+        .find(|row| row.family.as_str() == "alias")
+        .ok_or("missing authored alias")?;
+    let authored = LibraryDeclarationKey {
+        kind: LibraryDeclarationKind::Alias,
+        identity: "authored::VALUE".into(),
+    };
+    let row = internal_models_native::library_declaration_rows::decode_library_declaration(&authored, &row.value)?;
+    assert_eq!(row.references, [key]);
+    assert_eq!(row.language, "incan");
     Ok(())
 }
 
