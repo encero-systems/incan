@@ -310,7 +310,9 @@ fn forward_input(
     {
         return crate::slice_inputs::shared_list_view(builder, source, span).map(|(operand, _)| operand);
     }
-    if access == IncanInputAccess::Owned && reference_contract(required).is_ok_and(|(_, writable)| !writable) {
+    if matches!(access, IncanInputAccess::Inferred | IncanInputAccess::Owned)
+        && reference_contract(required).is_ok_and(|(referent, writable)| referent == *provided && !writable)
+    {
         return explicit_place_argument(
             builder,
             source,

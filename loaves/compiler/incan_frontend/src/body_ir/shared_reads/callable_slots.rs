@@ -28,6 +28,8 @@ struct Slots {
     inputs: HashMap<Storage, Vec<IncanInputAccess>>,
     sources: HashMap<Storage, HashSet<Storage>>,
     lending: HashSet<Input>,
+    /// Pattern locals keep the callable ABI of the payload they read.
+    pattern_locals: HashSet<Storage>,
     pending: Vec<Input>,
 }
 
@@ -115,9 +117,10 @@ impl Slots {
         }
     }
 
-    /// A slot with an authored input contract is a conversion boundary, so inference must stop there.
+    /// An authored input contract or a stored pattern payload is a callable conversion boundary.
     fn is_inferred(&self, storage: &Storage, slot: usize) -> bool {
         !matches!(storage, Storage::PublishedInput(..))
+            && !self.pattern_locals.contains(storage)
             && self.inputs.get(storage).and_then(|inputs| inputs.get(slot)) == Some(&IncanInputAccess::Inferred)
     }
 
@@ -255,7 +258,7 @@ pub(super) fn retain(
     }
 }
 
-/// Reads of checked function-valued places provide the value whose type the destination settles.
+/// Collect callable flow and keep the physical signature of checked pattern payloads.
 fn collect(
     slots: &mut Slots,
     frame: Frame,
@@ -264,6 +267,20 @@ fn collect(
     signatures: &HashMap<CanonicalSymbolId, Vec<Storage>>,
 ) {
     match &statement.kind {
+        bir::StatementKind::Assign {
+            rvalue: bir::Rvalue::Match { arms, .. },
+            ..
+        } => {
+            // A pattern local gets its callable signature from the matched carrier's payload.
+            for arm in arms {
+                super::super::match_::visit_pattern_bindings(&arm.pattern, &mut |binding| {
+                    let local = Storage::Local(frame, binding.local);
+                    if slots.inputs.contains_key(&local) {
+                        slots.pattern_locals.insert(local);
+                    }
+                });
+            }
+        }
         bir::StatementKind::Assign {
             place,
             rvalue: bir::Rvalue::Use(source),
