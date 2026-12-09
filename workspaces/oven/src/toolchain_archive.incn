@@ -48,8 +48,9 @@ from toolchain_target_pack import target_installation
 from rust_target import decoded
 from registry_units import RegistryUnit
 from registry_shipping import packed_checkout, ships, ships_search, shipped_entries
-from observation import file_digest
-from unit_publication import publication, published_identity, record_path, record_payload
+from observation import file_digest, observe, observed_metadata
+from unit_publication import packing_payload, publication, published_identity, record_path, record_verified_payload
+from toolchain_tar import ArchivePayloads
 from cli_help import render, unknown_option
 from jec import begin, record
 from installation_check import verify_runtime
@@ -148,7 +149,7 @@ pub def pack_toolchain(output: Path) -> Result[None, str]:
     3. Remove the staging directory, whether or not packing succeeded, and report packing's own failure first.
     """
     toolchain = load_toolchain()?
-    directory = toolchain_directory()?
+    directory = io_result(toolchain_directory()?.resolve())?
     # A target's support ships as that target's installation; the build host's driver seals its records here.
     mut shipped = toolchain.clone()
     mut sealing = toolchain.driver.clone()
@@ -187,7 +188,7 @@ def pack_staged(toolchain: Toolchain, directory: Path, stage: Path, output: Path
     # with the standard sources, so the installation never names the checkout it was built from.
     externs = stage_externs(toolchain.externs, stage)?
     search = stage_search([path for path in toolchain.search if ships_search(path, shipped)], stage, "")?
-    stage_loaves(directory.joinpath("loaves"), stage)?
+    payloads = stage_loaves(directory.joinpath("loaves"), stage)?
     stage_standard_sources(stage)?
     # 4. The description names only paths inside the toolchain, so the archive installs wherever it is unpacked.
     mut description = portable_description(driver, abi, externs, search)
@@ -244,14 +245,14 @@ def pack_staged(toolchain: Toolchain, directory: Path, stage: Path, output: Path
     write_json(stage.joinpath("toolchain.json"), description)?
     # The release signer the installation carries travels inside the archive (DD-0016).
     _ = ship(directory, stage)?
-    # 5. The stage becomes one archive that holds the files the links point at, not the links.
-    return archive(stage, output)
+    # 5. Published equivalents become tar hardlinks while their individual receipts travel with both profiles.
+    return archive(stage, output, payloads)
 
 
 def sealed_records(driver: str, stage: Path, manifests: Path, typed: bool) -> Result[CompilerRecordPin, str]:
     """Seal the compiler records of the staged Loaves into the stage, exporting them from a view of their manifests."""
     shipped_manifests(stage, manifests)?
-    return convert(driver, manifests, stage, typed)
+    return convert(driver, manifests, stage, typed, portable=true)
 
 
 def stage_rust_std_dispatch(directory: Path, stage: Path) -> Result[Option[str], str]:
@@ -382,7 +383,7 @@ def portable_description(driver: str, abi: list[str], externs: list[JsonValue], 
     return JsonValue.object(fields)
 
 
-pub def archive(stage: Path, output: Path) -> Result[None, str]:
+pub def archive(stage: Path, output: Path, payloads: ArchivePayloads = ArchivePayloads()) -> Result[None, str]:
     """
     Archive a stage with the compression `output`'s name asks for, replacing `output` only with a complete archive.
 
@@ -400,8 +401,7 @@ pub def archive(stage: Path, output: Path) -> Result[None, str]:
     )
     # 2. Nothing is written at `output` until the archive is complete, and its name chooses the compression.
     pending = absolute.parent().joinpath(f".{absolute.name()}.pending-{id()}")
-    arguments = tar_arguments(output, pending, stage)?
-    match run_command("tar", arguments + ["."]):
+    match payloads.write(stage, pending, output.name()):
         Ok(_) => pass
         Err(message) =>
             if pending.exists():
@@ -415,24 +415,6 @@ pub def archive(stage: Path, output: Path) -> Result[None, str]:
     )?
     println(f"packed {TOOLCHAIN}: {absolute.0}")
     return Ok(None)
-
-
-def tar_arguments(output: Path, pending: Path, stage: Path) -> Result[list[str], str]:
-    """
-    The `tar` options that archive a stage into `pending`, dereferencing its links, compressed as `output` says. On
-    macOS the archive leaves out the AppleDouble entries macOS `tar` writes for extended attributes, which another
-    host would install as files.
-    """
-    mut arguments = ["-chf", pending.0, "-C", stage.0]
-    if OS == "macos":
-        arguments.append("--no-mac-metadata")
-    if output.0.endswith(".tar.zst"):
-        arguments.append("--zstd")
-    elif output.0.endswith(".tar.gz"):
-        arguments.append("-z")
-    elif not output.0.endswith(".tar"):
-        return Err("toolchain archive must end in .tar, .tar.gz or .tar.zst")
-    return Ok(arguments)
 
 
 def stage_registry(toolchain: Toolchain, stage: Path) -> Result[set[str], str]:
@@ -591,7 +573,7 @@ def from_registry(relative: str) -> str:
     return "../" + relative
 
 
-pub def stage_loaves(source: Path, stage: Path) -> Result[None, str]:
+pub def stage_loaves(source: Path, stage: Path) -> Result[ArchivePayloads, str]:
     """
     Ship compiled standard Loaves and their portable native closures, excluding unit descriptions and build logs.
 
@@ -601,36 +583,44 @@ pub def stage_loaves(source: Path, stage: Path) -> Result[None, str]:
     """
     if not source.is_dir():
         return Err(f"no standard Loaves at {source.0}")
-    for package in source.iterdir().map_err((error) => f"standard Loaves: cannot {error.message()}")?:
-        for profile in (
-            package
-                .iterdir()
-                .map_err((error) => f"standard Loaf profiles: cannot {error.message()}")?
-        ):
+    mut payloads = ArchivePayloads()
+    for package in sorted([entry.name() for entry in io_result(source.iterdir())?]):
+        profiles = io_result(source.joinpath(package).iterdir())?
+        for profile in profiles:
             if ".previous." in profile.name():
                 return Err(f"stale standard generation cannot be packed: {profile.0}")
-            if not profile.is_dir() or profile.name() not in PACKED_PROFILES:
+        for name in PACKED_PROFILES:
+            profile = source.joinpath(package).joinpath(name)
+            if not profile.is_dir():
                 continue
-            for artifact in (
-                profile
-                    .iterdir()
-                    .map_err((error) => f"standard Loaf artifacts: cannot {error.message()}")?
-            ):
-                name = artifact.name()
-                if (
-                    not artifact.is_file()
-                    or name == "build.log"
-                    or ".unit.json" in name
-                    or ".unit.crumb" in name
-                    or name.endswith(RESTATED_RECORD_SUFFIX)
-                ):
+            prefix = f"loaves/{package}/{name}/"
+            for name in sorted([entry.name() for entry in io_result(profile.iterdir())?]):
+                artifact = profile.joinpath(name)
+                if not standard_archive_member(artifact):
                     continue
-                destination = stage.joinpath("loaves").joinpath(package.name()).joinpath(profile.name()).joinpath(name)
+                relative = prefix + name
+                destination = stage.joinpath(relative)
+                if name.startswith(".") or name.endswith(".oven-unit"):
+                    link_file(artifact, destination)?
+                    continue
+                observed = observed_metadata(artifact)?
+                proof = packing_payload(artifact, observed.stamp())?
                 if name.endswith(".native.json"):
-                    stage_native(artifact, destination, stage, FROM_PROFILE)?
+                    digest = stage_native(artifact, destination, stage, FROM_PROFILE, Some(proof.identity))?
+                    payloads.retain(artifact, observed, relative, digest)
                 else:
                     link_file(artifact, destination)?
-    return Ok(None)
+                    payloads.retain(artifact, observed, relative, proof.payload)
+    return Ok(payloads)
+
+
+def standard_archive_member(artifact: Path) -> bool:
+    """Keep shipped standard members and receipts while leaving local view proofs and producer diagnostics behind."""
+    name = artifact.name()
+    return (
+        artifact.is_file() and name != "build.log" and ".unit.json" not in name and ".unit.crumb" not in name
+        and not name.endswith(RESTATED_RECORD_SUFFIX) and not name.endswith(FILE_VIEW_SUFFIX)
+    )
 
 
 def stage_standard_sources(stage: Path) -> Result[None, str]:
@@ -655,7 +645,9 @@ def stage_source_tree(source: Path, destination: Path) -> Result[None, str]:
     return Ok(None)
 
 
-def stage_native(source: Path, destination: Path, stage: Path, prefix: str) -> Result[None, str]:
+def stage_native(
+    source: Path, destination: Path, stage: Path, prefix: str, producer: Option[str] = None,
+) -> Result[str, str]:
     """
     Resolve a closure's anchored references once and express its native dependencies from its installed directory.
 
@@ -683,11 +675,18 @@ def stage_native(source: Path, destination: Path, stage: Path, prefix: str) -> R
     mut schema = NATIVE_CLOSURE_SCHEMA
     if destination.name() == "native.json":
         schema = RUST_NATIVE_SCHEMA
-    write_json(destination, replaced(rewritten, "schema", JsonValue.string(schema))?)?
-    if record_path(source).is_file():
-        record_payload(destination, published_identity(source)?)?
-        stage_publication(record_path(destination), record_path(destination))?
-    return Ok(None)
+    text = json_text(replaced(rewritten, "schema", JsonValue.string(schema))?)?
+    make_directory(destination.parent())?
+    write(destination, text)?
+    if producer is None and not record_path(source).is_file():
+        return Ok("")
+    identity = match producer:
+        Some(found) => found
+        None => published_identity(source)?
+    digest = hexlify(sha256.digest(text.encode()))
+    record_verified_payload(destination, identity, digest, observe(destination)?.stamp)?
+    stage_publication(record_path(destination), record_path(destination))?
+    return Ok(digest)
 
 
 def stage_extern_pairs(
@@ -776,9 +775,9 @@ def stage_native_directory(source: Path, destination: Path, stage: Path, prefix:
         source.iterdir().map_err((error) => f"native artifact directory: cannot {error.message()}")?
     ):
         name = entry.name()
-        if name in OBSERVATION_CACHES or name.endswith(RESTATED_RECORD_SUFFIX):
+        if name in OBSERVATION_CACHES or name.endswith(RESTATED_RECORD_SUFFIX) or not entry.is_file():
             continue
-        if entry.is_file() and (name == "native.json" or name.endswith(".native.json")):
+        if name == "native.json" or name.endswith(".native.json"):
             stage_native(entry, destination.joinpath(name), stage, prefix)?
         else:
             link_file(entry, destination.joinpath(name))?
@@ -801,7 +800,9 @@ def stage_profile(source: Path, stage: Path) -> Result[str, str]:
             names.append(file.name())
     mut listed: list[str] = []
     for name in sorted(names):
-        listed.append(f"{name}\t{file_digest(source.joinpath(name))?}")
+        file = source.joinpath(name)
+        proof = packing_payload(file, observe(file)?.stamp)?
+        listed.append(f"{name}\t{proof.payload}")
     digest = hexlify(sha256.digest("\n".join(listed).encode("utf-8")))
     relative = "native/" + source.parent().name() + "-" + digest
     destination = stage.joinpath(relative)

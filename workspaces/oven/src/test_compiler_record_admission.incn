@@ -53,7 +53,7 @@ pub def test_a_shipped_sealed_set_installs_without_converting_or_copying() -> Re
     """
     An archive that ships its sealed set and its admitted store installs by verification alone.
 
-    1. Seal one record into a toolchain directory, as packing does.
+    1. Seal the same record in two toolchain directories, as packing does, and compare the shipped stores.
     2. Install it with a driver that cannot run, naming the shipped pin.
     3. The pin is the shipped one, and the transport and the store's objects are unchanged, file for file.
     """
@@ -61,7 +61,12 @@ pub def test_a_shipped_sealed_set_installs_without_converting_or_copying() -> Re
     installed = scratch.path().joinpath("toolchain")
     # 1. The sealed set and store an archive carries.
     driver = ship_one_record(installed)?
-    sealed = convert(driver.0, installed, installed)?
+    sealed = convert(driver.0, installed, installed, portable=true)?
+    repeated = scratch.path().joinpath("repeated")
+    repeated_driver = ship_one_record(repeated)?
+    _ = convert(repeated_driver.0, repeated, repeated, portable=true)?
+    for member in ["compiler-records", "compiler-record-store"]:
+        assert inventory(installed.joinpath(member), "")? == inventory(repeated.joinpath(member), "")?, member
     before = sealed_inventory(installed)?
     # 2. Installation is handed the archive's pin.
     pin = installed_records(driver.0, installed, Some(sealed))?
