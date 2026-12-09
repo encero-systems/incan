@@ -3,21 +3,18 @@
 
 mod crumb;
 mod paths;
-mod value;
 
 use crate::CodegraphRecord;
-use crumb::{decode_payload_row, encode_payload_row};
-use serde::{Deserialize, Serialize};
+use crumb::{
+    decode_graph_value, decode_index, decode_origins, decode_payload_row, encode_graph_value, encode_index,
+    encode_origins, encode_payload_row, payload_schema, read_first_row,
+};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use value::GraphValue;
 
-/// Layout version of `.incngraph`: a little-endian u32 version; the origins section (a little-endian u64 length, then
-/// postcard `Origins`); the record index (a u64 length, then postcard `Index`); then the Crumb rows. Version 3 added
-/// the package origins to the index; version 4 moved them into their own section ahead of it, which a reader takes from
-/// the first bytes of the file without the index or any record.
-pub const GRAPH_ARTIFACT_VERSION: u32 = 4;
+/// Layout version of `.incngraph`. Independent Crumb origins and a paged range directory precede the record rows.
+pub const GRAPH_ARTIFACT_VERSION: u32 = 7;
 
 /// A malformed or unsupported graph never supplies partial semantic facts to an inspection consumer.
 #[derive(Debug, thiserror::Error)]
@@ -37,7 +34,6 @@ pub enum GraphArtifactError {
 }
 
 /// One independently decodable graph record in payload order.
-#[derive(Serialize, Deserialize)]
 struct Entry {
     kind: String,
     id: String,
@@ -46,20 +42,13 @@ struct Entry {
 }
 
 /// Record ranges are decoded once; independently typed Crumb rows remain lazy.
-#[derive(Serialize, Deserialize)]
 struct Index {
     fields: Vec<String>,
     entries: Vec<Entry>,
 }
 
-/// Every package origin a reference, call or import record names on its own or its bindings' identities, once, as its
-/// JSON text in text order, under the wire schema that spells them: what dependency selection reads, so no reader
-/// decodes the index or a record for it.
-#[derive(Serialize, Deserialize)]
-struct Origins {
-    schema_version: u32,
-    origins: Vec<String>,
-}
+/// The package and module path of one compiler-resolved dependency origin.
+type PackageOrigin = (String, Vec<String>);
 
 /// Encode compiler-owned facts without persisting JSON, physical source roots or span-bearing declaration IDs.
 pub fn encode_graph(records: &[CodegraphRecord], root: &Path) -> Result<Vec<u8>, GraphArtifactError> {
@@ -72,17 +61,21 @@ pub fn encode_graph(records: &[CodegraphRecord], root: &Path) -> Result<Vec<u8>,
     for record in records {
         let mut wire = serde_json::to_value(record)?;
         paths::portable(&mut wire, &root, &ids);
-        let kind = wire
-            .get("record")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
+        let object = wire
+            .as_object_mut()
+            .ok_or_else(|| GraphArtifactError::Malformed("expected graph object".into()))?;
+        let Some(Value::String(kind)) = object.remove("record") else {
+            return Err(GraphArtifactError::Malformed("missing graph record kind".into()));
+        };
+        let id = match object.remove("id") {
+            Some(Value::String(id)) if kind != "header" && !id.is_empty() => id,
+            None if kind == "header" => String::new(),
+            _ => return Err(GraphArtifactError::Malformed("invalid graph record identity".into())),
+        };
         if matches!(kind.as_str(), "reference" | "call" | "import") {
             package_origins(&wire, &mut origins)?;
         }
-        let id = wire.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
-        let document = postcard::to_allocvec(&GraphValue::pack(wire, &mut fields)?)
-            .map_err(|error| GraphArtifactError::Malformed(error.to_string()))?;
+        let document = encode_graph_value(wire, &mut fields)?;
         let (selector, model) = crumb_model(&kind)
             .ok_or_else(|| GraphArtifactError::Malformed(format!("unknown graph record kind {kind}")))?;
         let bytes = encode_payload_row(selector.to_vec(), model.to_string(), kind.clone(), id.clone(), document)
@@ -101,91 +94,47 @@ pub fn encode_graph(records: &[CodegraphRecord], root: &Path) -> Result<Vec<u8>,
         fields: names.into_iter().map(|(name, _)| name).collect(),
         entries,
     };
-    let origins = Origins {
-        schema_version: crate::CODEGRAPH_SCHEMA_VERSION,
-        origins: origins.into_iter().collect(),
-    };
-    let mut bytes = GRAPH_ARTIFACT_VERSION.to_le_bytes().to_vec();
-    for section in [
-        postcard::to_allocvec(&origins).map_err(|error| GraphArtifactError::Malformed(error.to_string()))?,
-        postcard::to_allocvec(&index).map_err(|error| GraphArtifactError::Malformed(error.to_string()))?,
-    ] {
-        bytes.extend_from_slice(
-            &u64::try_from(section.len())
-                .map_err(|error| GraphArtifactError::Malformed(error.to_string()))?
-                .to_le_bytes(),
-        );
-        bytes.extend_from_slice(&section);
-    }
-    bytes.extend_from_slice(&payload);
+    let mut bytes = encode_origins(origins)?;
+    bytes.extend(encode_index(index)?);
+    bytes.extend(payload);
     Ok(bytes)
 }
 
-/// Read a graph file's package origins from the bytes ahead of its record index: the version, then the origins section.
+/// Read a graph file's package origins from its first Crumb row, ahead of the record index.
 /// Neither the index nor any record is read. This is a storage projection for selecting dependency Loaves; package
 /// selection and closure traversal remain with the consumer.
 pub fn read_origins(path: &Path) -> Result<Vec<Value>, GraphArtifactError> {
-    use std::io::Read;
-    let unreadable =
-        |error: std::io::Error| GraphArtifactError::Malformed(format!("cannot read {}: {error}", path.display()));
-    let mut file = std::fs::File::open(path).map_err(unreadable)?;
-    let mut prefix = [0u8; 12];
-    file.read_exact(&mut prefix).map_err(unreadable)?;
-    let (version, length) = prefix.split_at(4);
-    let version = u32::from_le_bytes(
-        version
-            .try_into()
-            .map_err(|_| GraphArtifactError::Malformed("invalid header".into()))?,
-    );
-    if version != GRAPH_ARTIFACT_VERSION {
-        return Err(GraphArtifactError::Version(version));
-    }
-    let length = usize::try_from(u64::from_le_bytes(
-        length
-            .try_into()
-            .map_err(|_| GraphArtifactError::Malformed("invalid header".into()))?,
-    ))
-    .map_err(|error| GraphArtifactError::Malformed(error.to_string()))?;
-    let mut section = Vec::new();
-    file.take(u64::try_from(length).map_err(|error| GraphArtifactError::Malformed(error.to_string()))?)
-        .read_to_end(&mut section)
-        .map_err(unreadable)?;
-    if section.len() != length {
-        return Err(GraphArtifactError::Malformed("truncated origins section".into()));
-    }
-    let origins: Origins =
-        postcard::from_bytes(&section).map_err(|error| GraphArtifactError::Malformed(error.to_string()))?;
-    origin_values(&origins)
+    let file = std::fs::File::open(path)
+        .map_err(|error| GraphArtifactError::Malformed(format!("cannot read {}: {error}", path.display())))?;
+    let (origins, _) = decode_origins(&read_first_row(file)?)?;
+    Ok(origin_values(&origins))
 }
 
-/// Parse a graph's origins section under the wire schema this reader implements.
-fn origin_values(section: &Origins) -> Result<Vec<Value>, GraphArtifactError> {
-    if section.schema_version != crate::CODEGRAPH_SCHEMA_VERSION {
-        return Err(GraphArtifactError::Malformed("unsupported graph wire schema".into()));
-    }
-    let mut origins = Vec::with_capacity(section.origins.len());
-    for text in &section.origins {
-        let origin: Value = serde_json::from_str(text)?;
-        if origin.get("kind").and_then(Value::as_str) != Some("package") {
-            return Err(GraphArtifactError::Malformed(
-                "the origins section names a non-package origin".into(),
-            ));
-        }
-        origins.push(origin);
-    }
-    Ok(origins)
+/// Project the typed origins to the public JSON representation in the query's established lexical order.
+fn origin_values(origins: &[PackageOrigin]) -> Vec<Value> {
+    let mut values = origins
+        .iter()
+        .map(|(library, module)| serde_json::json!({"kind": "package", "library": library, "module_path": module}))
+        .collect::<Vec<_>>();
+    values.sort_by_cached_key(Value::to_string);
+    values
 }
 
 /// Add the package origins one portable reference, call or import record names, on its own identities and its
-/// bindings', to the graph's origins index as their JSON text.
-fn package_origins(record: &Value, origins: &mut BTreeSet<String>) -> Result<(), GraphArtifactError> {
+/// bindings', to the graph's origins directory as resolved package identities.
+fn package_origins(record: &Value, origins: &mut BTreeSet<PackageOrigin>) -> Result<(), GraphArtifactError> {
     let bindings = record.get("bindings").and_then(Value::as_array);
     for value in std::iter::once(record).chain(bindings.into_iter().flatten()) {
         for field in ["canonical_identity", "stable_identity"] {
             if let Some(origin) = value.get(field).and_then(|value| value.get("origin"))
                 && origin.get("kind").and_then(Value::as_str) == Some("package")
             {
-                origins.insert(serde_json::to_string(origin)?);
+                let crate::CodegraphSymbolOrigin::Package { library, module_path } =
+                    serde_json::from_value(origin.clone())?
+                else {
+                    return Err(GraphArtifactError::Malformed("invalid package origin".into()));
+                };
+                origins.insert((library, module_path));
             }
         }
     }
@@ -195,9 +144,10 @@ fn package_origins(record: &Value, origins: &mut BTreeSet<String>) -> Result<(),
 /// A validated artifact index and its uninterpreted payload. Readers can request record groups without decoding
 /// unrelated facts.
 pub struct GraphArtifact {
-    origins: Origins,
+    origins: Vec<PackageOrigin>,
     index: Index,
     payload: Vec<u8>,
+    schemas: BTreeMap<String, Vec<u8>>,
 }
 
 impl GraphArtifact {
@@ -211,29 +161,16 @@ impl GraphArtifact {
                 .first()
                 .ok_or_else(|| GraphArtifactError::Malformed("missing header".into()))?,
         )?;
-        origin_values(&self.origins)
+        Ok(origin_values(&self.origins))
     }
 
     /// Decode and validate the complete directory of record ranges before exposing any graph values.
     pub fn decode(bytes: &[u8]) -> Result<Self, GraphArtifactError> {
         let malformed = || GraphArtifactError::Malformed("invalid header or record range".into());
-        let version = u32::from_le_bytes(
-            bytes
-                .get(..4)
-                .ok_or_else(malformed)?
-                .try_into()
-                .map_err(|_| malformed())?,
-        );
-        if version != GRAPH_ARTIFACT_VERSION {
-            return Err(GraphArtifactError::Version(version));
-        }
-        let (origins, end) = section(bytes, 4)?;
-        let origins: Origins =
-            postcard::from_bytes(origins).map_err(|error| GraphArtifactError::Malformed(error.to_string()))?;
-        let (index, end) = section(bytes, end)?;
-        let index: Index =
-            postcard::from_bytes(index).map_err(|error| GraphArtifactError::Malformed(error.to_string()))?;
-        let payload = bytes.get(end..).ok_or_else(malformed)?.to_vec();
+        let (origins, first) = decode_origins(bytes)?;
+        let remaining = bytes.get(first..).ok_or_else(malformed)?;
+        let (index, second) = decode_index(remaining)?;
+        let payload = remaining.get(second..).ok_or_else(malformed)?.to_vec();
         if index.entries.first().is_none_or(|entry| entry.kind != "header")
             || index.entries.iter().filter(|entry| entry.kind == "header").count() != 1
         {
@@ -254,10 +191,20 @@ impl GraphArtifact {
         if next != payload.len() {
             return Err(malformed());
         }
+        let mut schemas = BTreeMap::new();
+        for entry in &index.entries {
+            if !schemas.contains_key(&entry.kind)
+                && let Some((selector, model)) = crumb_model(&entry.kind)
+            {
+                let schema = payload_schema(selector, model).ok_or_else(malformed)?;
+                schemas.insert(entry.kind.clone(), schema);
+            }
+        }
         Ok(Self {
             origins,
             index,
             payload,
+            schemas,
         })
     }
 
@@ -303,65 +250,62 @@ impl GraphArtifact {
         let length = usize::try_from(entry.length).map_err(|error| GraphArtifactError::Malformed(error.to_string()))?;
         let row = decode_payload_row(&self.payload[offset..offset + length])
             .ok_or_else(|| GraphArtifactError::Malformed("invalid graph Crumb row".into()))?;
+        let Some(expected) = self.schemas.get(&entry.kind) else {
+            return Err(GraphArtifactError::Malformed(format!(
+                "record `{}` has unknown kind `{}` with schema {:02x?}; no registered schema",
+                entry.id, entry.kind, row.schema,
+            )));
+        };
+        if &row.schema != expected {
+            return Err(GraphArtifactError::Malformed(format!(
+                "record `{}` ({}) has schema {:02x?}, expected {:02x?}",
+                entry.id, entry.kind, row.schema, expected,
+            )));
+        }
         let (selector, model) = crumb_model(&entry.kind)
             .ok_or_else(|| GraphArtifactError::Malformed(format!("unknown graph record kind {}", entry.kind)))?;
         if row.selector != selector || row.model != model || row.kind != entry.kind || row.id != entry.id {
             return Err(GraphArtifactError::Malformed("record does not match its index".into()));
         }
-        let value: GraphValue =
-            postcard::from_bytes(&row.payload).map_err(|error| GraphArtifactError::Malformed(error.to_string()))?;
-        let value = value.unpack(&self.index.fields)?;
-        if value.get("record").and_then(Value::as_str) != Some(row.kind.as_str())
-            || value.get("id").and_then(Value::as_str).unwrap_or_default() != row.id
-        {
-            return Err(GraphArtifactError::Malformed("record does not match its index".into()));
+        let Value::Object(mut value) = decode_graph_value(&row.payload, &self.index.fields)? else {
+            return Err(GraphArtifactError::Malformed("expected graph record fields".into()));
+        };
+        if value.contains_key("record") || value.contains_key("id") {
+            return Err(GraphArtifactError::Malformed("repeated graph record identity".into()));
+        }
+        value.insert("record".into(), Value::String(row.kind));
+        if !row.id.is_empty() {
+            value.insert("id".into(), Value::String(row.id));
         }
         if entry.kind == "header"
             && value.get("schema_version").and_then(Value::as_u64) != Some(u64::from(crate::CODEGRAPH_SCHEMA_VERSION))
         {
             return Err(GraphArtifactError::Malformed("unsupported graph wire schema".into()));
         }
-        Ok(value)
+        Ok(Value::Object(value))
     }
-}
-
-/// One length-prefixed section starting at `at`, and the offset after it.
-fn section(bytes: &[u8], at: usize) -> Result<(&[u8], usize), GraphArtifactError> {
-    let malformed = || GraphArtifactError::Malformed("invalid header or record range".into());
-    let start = at.checked_add(8).ok_or_else(malformed)?;
-    let length = u64::from_le_bytes(
-        bytes
-            .get(at..start)
-            .ok_or_else(malformed)?
-            .try_into()
-            .map_err(|_| malformed())?,
-    );
-    let end = start
-        .checked_add(usize::try_from(length).map_err(|_| malformed())?)
-        .ok_or_else(malformed)?;
-    Ok((bytes.get(start..end).ok_or_else(malformed)?, end))
 }
 
 /// The Crumb selector and versioned model path that a graph record kind's rows are written under; `None` for a kind
 /// the wire format does not know.
 fn crumb_model(kind: &str) -> Option<(&'static [u8], &'static str)> {
     Some(match kind {
-        "header" => (b"cghead\0", "incan.codegraph.header/2"),
-        "file" => (b"cgfile\0", "incan.codegraph.file/2"),
-        "namespace" => (b"cgnmsp\0", "incan.codegraph.namespace/2"),
-        "module" => (b"cgmodu\0", "incan.codegraph.module/2"),
-        "declaration" => (b"cgdecl\0", "incan.codegraph.declaration/2"),
-        "import" => (b"cgimpt\0", "incan.codegraph.import/2"),
-        "export" => (b"cgexpt\0", "incan.codegraph.export/2"),
-        "reference" => (b"cgrefe\0", "incan.codegraph.reference/2"),
-        "call" => (b"cgcall\0", "incan.codegraph.call/2"),
-        "containment" => (b"cgcont\0", "incan.codegraph.containment/2"),
-        "diagnostic" => (b"cgdiag\0", "incan.codegraph.diagnostic/2"),
-        "registry" => (b"cgregi\0", "incan.codegraph.registry/2"),
-        "c_binding" => (b"cgbind\0", "incan.codegraph.c-binding/2"),
-        "c_binding_call" => (b"cgclal\0", "incan.codegraph.c-binding-call/2"),
-        "c_binding_facade" => (b"cgfacd\0", "incan.codegraph.c-binding-facade/2"),
-        "capability" => (b"cgcapb\0", "incan.codegraph.capability/2"),
+        "header" => (b"cghead\0", "incan.codegraph.header/3"),
+        "file" => (b"cgfile\0", "incan.codegraph.file/3"),
+        "namespace" => (b"cgnmsp\0", "incan.codegraph.namespace/3"),
+        "module" => (b"cgmodu\0", "incan.codegraph.module/3"),
+        "declaration" => (b"cgdecl\0", "incan.codegraph.declaration/3"),
+        "import" => (b"cgimpt\0", "incan.codegraph.import/3"),
+        "export" => (b"cgexpt\0", "incan.codegraph.export/3"),
+        "reference" => (b"cgrefe\0", "incan.codegraph.reference/3"),
+        "call" => (b"cgcall\0", "incan.codegraph.call/3"),
+        "containment" => (b"cgcont\0", "incan.codegraph.containment/3"),
+        "diagnostic" => (b"cgdiag\0", "incan.codegraph.diagnostic/3"),
+        "registry" => (b"cgregi\0", "incan.codegraph.registry/3"),
+        "c_binding" => (b"cgbind\0", "incan.codegraph.c-binding/3"),
+        "c_binding_call" => (b"cgclal\0", "incan.codegraph.c-binding-call/3"),
+        "c_binding_facade" => (b"cgfacd\0", "incan.codegraph.c-binding-facade/3"),
+        "capability" => (b"cgcapb\0", "incan.codegraph.capability/3"),
         _ => return None,
     })
 }
@@ -587,6 +531,36 @@ mod tests {
         Ok(())
     }
 
+    /// A large directory admits its bounded pages without asking for the referenced record bytes.
+    #[test]
+    fn a_graph_directory_preserves_ranges_across_pages() -> Result<(), Box<dyn std::error::Error>> {
+        let index = super::Index {
+            fields: vec!["field".into()],
+            entries: (0..5_000_u64)
+                .map(|ordinal| super::Entry {
+                    kind: if ordinal % 2 == 0 { "reference" } else { "call" }.into(),
+                    id: format!("record:{ordinal}"),
+                    offset: ordinal * 128,
+                    length: 128,
+                })
+                .collect(),
+        };
+        let mut encoded = super::encode_index(index)?;
+        let length = encoded.len();
+        encoded.extend(b"payload");
+        let (index, consumed) = super::decode_index(&encoded)?;
+        assert_eq!(consumed, length);
+        assert_eq!(index.fields, ["field"]);
+        assert_eq!(index.entries.len(), 5_000);
+        let entry = &index.entries[4_097];
+        assert_eq!(
+            (&*entry.kind, &*entry.id, entry.offset, entry.length),
+            ("call", "record:4097", 524_416, 128)
+        );
+        assert!(super::decode_index(&encoded[..length - 1]).is_err());
+        Ok(())
+    }
+
     #[test]
     fn the_origins_read_decodes_no_reference_call_or_import_record() -> Result<(), Box<dyn std::error::Error>> {
         let mut encoded = encode_graph(&origin_records()?, Path::new("."))?;
@@ -632,20 +606,13 @@ mod tests {
         std::fs::write(&whole, &encoded)?;
         assert_eq!(super::read_origins(&whole)?, graph.origins()?);
         // Without the record index and the records, the file still answers its origins, and nothing else.
-        let records_start = encoded.len() - graph.payload.len();
         let truncated = directory.join("truncated.incngraph");
-        std::fs::write(&truncated, &encoded[..records_start - graph_index_length(&encoded)?])?;
+        let (_, origins_end) = super::decode_origins(&encoded)?;
+        std::fs::write(&truncated, &encoded[..origins_end])?;
         assert_eq!(super::read_origins(&truncated)?, graph.origins()?);
         assert!(GraphArtifact::decode(&std::fs::read(&truncated)?).is_err());
         std::fs::remove_dir_all(&directory)?;
         Ok(())
-    }
-
-    /// The byte length of an encoded graph's record index, read from the length that precedes it.
-    fn graph_index_length(encoded: &[u8]) -> Result<usize, Box<dyn std::error::Error>> {
-        let origins = usize::try_from(u64::from_le_bytes(encoded[4..12].try_into()?))?;
-        let at = 12 + origins;
-        Ok(usize::try_from(u64::from_le_bytes(encoded[at..at + 8].try_into()?))? + 8)
     }
 
     /// The standard primitives graphs the selected installation ships, every profile it ships one for.
