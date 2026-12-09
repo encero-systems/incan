@@ -6,9 +6,13 @@ document it receives names another digest.
 
 from std.fs import Path
 from std.json import JsonValue
+from std.tempfile import TemporaryDirectory
+from pub::incan_platform.error_text import io_result
 from features import FeatureRequest
 from files import read_json
+from error_text import json_result
 from intake import ManifestReader
+from toolchain import Toolchain
 from unit import describe
 from unit_compiler import crate_name, run_compiler, write_unit
 from unit_rust import prepare_native, toolchain_for
@@ -21,7 +25,20 @@ pub def loaf_index(document: Path, profile: str) -> Result[JsonValue, str]:
     1. Describe the document's unit and prepare its Loaves unattended, as an editor check does; a missing trust stops.
     2. Ask the compiler for the index of the prepared unit.
     """
-    # 1. Preparation never asks the author anything here; a stop is the answer.
+    return editor_loaf_read(document, profile, [])
+
+
+pub def loaf_signature(document: Path, profile: str, module: str, name: str) -> Result[Option[str], str]:
+    """Read the retained signature of a callable imported from a compiled Loaf."""
+    path = module[5:].split(".")
+    answer = editor_loaf_read(document, profile, [path[0], ".".join(path[1:]), name])?
+    if answer.is_null():
+        return Ok(None)
+    return Ok(Some(json_result(answer.expect_str())?))
+
+
+def editor_loaf_read(document: Path, profile: str, selection: list[str]) -> Result[JsonValue, str]:
+    """Prepare the unit's dependency selection and ask the driver for the requested editor facts."""
     unit = describe(document, profile, FeatureRequest(), ManifestReader())?
     toolchain = toolchain_for(unit)?
     if not toolchain.editor_document:
@@ -29,10 +46,19 @@ pub def loaf_index(document: Path, profile: str) -> Result[JsonValue, str]:
     ready = prepare_native(unit, toolchain, true)?
     if ready.trust_stop != "":
         return Err(ready.trust_stop)
-    # 2. The compiler writes the index beside the unit description it read.
     description = write_unit(ready, crate_name(ready), typed=toolchain.typed_unit_descriptions())?
-    output = Path(f"{description.0}.editor-loaves.json")
-    code = run_compiler(toolchain, ["--editor-loaves", description.0, output.0])?
+    if len(selection) == 0:
+        return read_answer(toolchain, document, description, Path(f"{description.0}.editor-loaves.json"), selection)
+    scratch = io_result(TemporaryDirectory.try_new())?
+    output = scratch.path().joinpath("editor-signature.json")
+    return read_answer(toolchain, document, description, output, selection)
+
+
+def read_answer(
+    toolchain: Toolchain, document: Path, description: Path, output: Path, selection: list[str],
+) -> Result[JsonValue, str]:
+    """Keep the output owner alive while requesting and reading one compiler result."""
+    code = run_compiler(toolchain, ["--editor-loaves", description.0, output.0] + selection)?
     if code != 0:
         return Err(f"{document.0}: the compiler could not read the program's Loaves (exit {code})")
     return read_json(output)

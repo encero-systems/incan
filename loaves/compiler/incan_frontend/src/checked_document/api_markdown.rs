@@ -293,14 +293,32 @@ pub fn push_list_fact(facts: &mut Vec<String>, label: &str, values: &[String]) {
 
 /// Format a checked API function signature.
 pub fn format_api_function_signature(function: &ApiFunction) -> String {
-    let prefix = if function.is_async { "async def" } else { "def" };
+    format_function_signature(
+        &function.name,
+        function.is_async,
+        &function.type_params,
+        &function.params,
+        &function.return_type,
+        function.ownership.as_ref(),
+    )
+}
+
+/// Render a checked function signature from either a root export or an authored declaration.
+pub(super) fn format_function_signature(
+    name: &str,
+    is_async: bool,
+    type_params: &[TypeParamExport],
+    params: &[ParamExport],
+    return_type: &TypeRef,
+    ownership: Option<&crate::library_manifest::OwnershipExport>,
+) -> String {
+    let prefix = if is_async { "async def" } else { "def" };
     format!(
-        "{prefix} {}{}({}) -> {}{}",
-        function.name,
-        format_type_params(&function.type_params),
-        format_params(&function.params),
-        format_type_ref(&function.return_type),
-        format_result_source(function.ownership.as_ref(), &function.params)
+        "{prefix} {name}{}({}) -> {}{}",
+        format_type_params(type_params),
+        format_params(params),
+        format_type_ref(return_type),
+        format_result_source(ownership, params)
     )
 }
 
