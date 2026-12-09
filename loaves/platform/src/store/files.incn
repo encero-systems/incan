@@ -4,7 +4,7 @@ from rust::std::process import id, exit as process_exit
 from rust::std::string import String as RustString
 from std.primitives.environ import read as read_environment
 from crate.trace.schema import Clock, Operation, WorkObserver
-from crate.store.index import IndexError
+from crate.store.index import IndexError, unreadable_kind
 from crate.store.path import StoreIoError, StorePath as Path
 
 static WORK: WorkObserver = WorkObserver()
@@ -53,8 +53,24 @@ pub def io_failure(object: Path, error: StoreIoError) -> StoreError:
 
 
 pub def index_failure(error: IndexError) -> StoreError:
-    """A damaged or missing index page."""
-    return failure("integrity", error.object, error.detail)
+    """An index page or pack that could not be read, decoded or installed, with the kind it was found with."""
+    return failure(error.kind, error.object, error.detail)
+
+
+pub def unreadable_failure(object: Path, error: StoreIoError) -> StoreError:
+    """A file the store names that could not be opened, mapped or read, with the kind `unreadable_kind` gives it."""
+    return failure(unreadable_kind(object), object.value, error.message())
+
+
+pub def read_text(path: Path) -> Result[str, StoreError]:
+    """
+    One store descriptor's text, such as `CURRENT` or `FORMAT`: an I/O failure when it cannot be read, and a format
+    failure when its bytes are not UTF-8.
+    """
+    data = path.store_read_bytes().map_err((error) => io_failure(path, error))?
+    match decode_text(data):
+        Some(text) => return Ok(text)
+        None => return Err(failure("format", path.value, "store metadata is not UTF-8 text"))
 
 
 # ---- Snapshots ----

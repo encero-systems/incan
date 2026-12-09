@@ -34,7 +34,7 @@ from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from std.primitives.views import MappedFile, MappedView
 from crate.store.bytes import append_bytes, append_u64
-from crate.store.path import StorePath as Path
+from crate.store.path import StoreIoError, StorePath as Path
 
 const FANOUT: int = 32
 const NAME_BYTES: int = 64
@@ -74,8 +74,12 @@ pub model Page:
 
 
 pub model IndexError:
-    """A damaged, missing or malformed index page, named."""
+    """
+    A damaged, missing, malformed or unreadable index page, or a pack that could not be installed, named with the store
+    failure kind it was found with.
+    """
 
+    pub kind: str
     pub object: str
     pub detail: str
 
@@ -219,12 +223,12 @@ def located_page(root: Path, reference: str) -> Result[PageLocation, IndexError]
         return Ok(PageLocation(file=page_path(root, reference), pack="", offset=0, length=-1, digest=reference))
     parts = reference.split(":")
     if len(parts) != 4 or len(parts[REFERENCE_PACK_PART]) != 64 or len(parts[REFERENCE_DIGEST_PART]) != 64:
-        return Err(IndexError(object=reference, detail="malformed index page reference"))
+        return Err(damaged(reference, "malformed index page reference"))
     match decimal(parts[REFERENCE_OFFSET_PART]):
-        None => return Err(IndexError(object=reference, detail="malformed index page offset"))
+        None => return Err(damaged(reference, "malformed index page offset"))
         Some(offset) =>
             match decimal(parts[REFERENCE_LENGTH_PART]):
-                None => return Err(IndexError(object=reference, detail="malformed index page length"))
+                None => return Err(damaged(reference, "malformed index page length"))
                 Some(length) =>
                     file = pack_path(root, parts[REFERENCE_PACK_PART])
                     return Ok(PageLocation(
@@ -531,7 +535,7 @@ def mapped_page(root: Path, reference: str) -> Result[Layout, IndexError]:
         found.pack = location.pack
         return Ok(found)
     path = location.file
-    mapped = path.store_map_read().map_err((error) => IndexError(object=path.value, detail=error.message()))?
+    mapped = path.store_map_read().map_err((error) => unreadable(path, error))?
     mut length = location.length.clone()
     if length < 0:
         length = mapped.len()
@@ -541,7 +545,7 @@ def mapped_page(root: Path, reference: str) -> Result[Layout, IndexError]:
             pages_read["checked"] = pages_read.get("checked", 0) + 1
             pages_read["checked_bytes"] = pages_read.get("checked_bytes", 0) + view.len()
             if hexlify(view_digest(view)) != location.digest:
-                return Err(IndexError(object=path.value, detail="index page does not match its digest"))
+                return Err(damaged(path.value, "index page does not match its digest"))
             CHECKED.keep(
                 location.digest,
                 layout(checked_copy(path, view)?, location.pack).map_err((detail) => malformed(path, detail))?,
@@ -682,12 +686,33 @@ def scalar(view: MappedView, offset: int) -> Result[int, str]:
 
 def malformed(path: Path, detail: str) -> IndexError:
     """A page whose contents do not decode, named by its file."""
-    return IndexError(object=path.value, detail=f"malformed index page: {detail}")
+    return damaged(path.value, f"malformed index page: {detail}")
 
 
 def malformed_at(reference: str, detail: str) -> IndexError:
     """A page whose contents do not decode, named by its reference."""
-    return IndexError(object=reference, detail=f"malformed index page: {detail}")
+    return damaged(reference, f"malformed index page: {detail}")
+
+
+def damaged(object: str, detail: str) -> IndexError:
+    """A page or page reference that is damaged: an integrity failure, which the owner of the index repairs."""
+    return IndexError(kind="integrity", object=object, detail=detail)
+
+
+def unreadable(path: Path, error: StoreIoError) -> IndexError:
+    """A pack or page file a page reference names that could not be mapped, with the kind `unreadable_kind` gives."""
+    return IndexError(kind=unreadable_kind(path), object=path.value, detail=error.message())
+
+
+pub def unreadable_kind(path: Path) -> str:
+    """
+    The kind of a failure to open, map or read a file the store names: a segment, an index pack or page file, or a
+    manifest. One that is gone is damage, `integrity`, which its owner repairs. One that is there but cannot be opened,
+    mapped or read, as when the host's address space runs out, is `io`, and the records it holds stay intact.
+    """
+    if path.exists():
+        return "io"
+    return "integrity"
 
 
 # ---- Writes ----
@@ -819,7 +844,7 @@ def sorted_entries(additions: list[Entry]) -> list[Entry]:
 
 def write_page(writer: PageWriter, page: Page) -> Result[str, IndexError]:
     """Place one page in the pack being written; returns its reference inside that pack."""
-    data = encode_page(page).map_err((detail) => IndexError(object="index page", detail=detail))?
+    data = encode_page(page).map_err((detail) => IndexError(kind="format", object="index page", detail=detail))?
     return Ok(writer.place(data))
 
 
@@ -851,12 +876,17 @@ pub def install_pack(root: Path, writer: PageWriter, staged: Path) -> Result[str
     target = pack_path(root, name)
     if target.is_file():
         return Ok(name)
-    staged.store_mkdir(true, true).map_err((error) => IndexError(object=staged.value, detail=error.message()))?
+    staged.store_mkdir(true, true).map_err((error) => not_installed(staged, error))?
     written = staged.joinpath(f"{name}.pack")
-    written.store_write_bytes(data).map_err((error) => IndexError(object=written.value, detail=error.message()))?
-    written.store_sync_ordered().map_err((error) => IndexError(object=written.value, detail=error.message()))?
-    written.store_replace(target).map_err((error) => IndexError(object=target.value, detail=error.message()))?
+    written.store_write_bytes(data).map_err((error) => not_installed(written, error))?
+    written.store_sync_ordered().map_err((error) => not_installed(written, error))?
+    written.store_replace(target).map_err((error) => not_installed(target, error))?
     return Ok(name)
+
+
+def not_installed(path: Path, error: StoreIoError) -> IndexError:
+    """A pack the host could not write, order or rename into place: an I/O failure, which damages no page."""
+    return IndexError(kind="io", object=path.value, detail=error.message())
 
 
 def pack_bytes(state: Borrowed[PackState]) -> bytes:

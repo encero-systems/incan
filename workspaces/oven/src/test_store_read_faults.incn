@@ -1,0 +1,150 @@
+"""
+A file the store names that is there but cannot be read is an I/O failure, which leaves the records it holds as they
+are; one that is gone is damage. A store descriptor whose bytes are not text is a format failure.
+"""
+
+from rust::std::fs import Permissions, set_permissions
+from rust::std::os::unix::fs import PermissionsExt
+from scratch import scratch_directory
+from segment_store_fixtures import text, write_one
+from store_path_conversion import collect_layouts, snapshot
+from pub::incan_platform.store import (
+    EXPECT_ABSENT_OR_DAMAGED, Snapshot, lookup, manifest_path, segments, verify_segments,
+)
+from pub::incan_platform.store.files import StoreError, index_failure
+from pub::incan_platform.store.index import page_file
+from pub::incan_platform.store.path import StorePath
+from pub::incan_platform.error_text import io_result, store_io_result, store_result
+
+# The mode of a file nobody may read, `0o000`.
+const UNREADABLE_MODE: u32 = 0
+# The mode of a directory nobody may add a name to, `0o555`, and the mode the store gives its directories, `0o755`.
+const READ_ONLY_DIRECTORY_MODE: u32 = 365
+const DIRECTORY_MODE: u32 = 493
+
+
+pub def test_an_index_page_that_cannot_be_mapped_is_an_io_failure_and_a_gone_one_is_damage() -> Result[None, str]:
+    """
+    A lookup whose index page lies in a pack that is there but cannot be mapped is an I/O failure, and a writer that
+    expects damage does not write over it. Once the pack is gone, the same lookup is damage.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("store")
+    key = "a record whose index page cannot be mapped"
+    view = store_result(write_one(root, key, "value"))?
+    pack = index_pack(view)?
+    store_io_result(pack.store_unlink())?
+    store_io_result(pack.store_mkdir(false, false))?
+    assert text(lookup(view, key)) == "<io>"
+    assert error_kind(write_one(root, key, "replaced", EXPECT_ABSENT_OR_DAMAGED)) == "io"
+    store_io_result(pack.store_remove_tree())?
+    assert text(lookup(view, key)) == "<integrity>"
+    return Ok(None)
+
+
+pub def test_a_manifest_that_cannot_be_read_is_an_io_failure_and_a_gone_one_is_damage() -> Result[None, str]:
+    """Opening a store whose selected manifest is there but cannot be read is an I/O failure; a gone one is damage."""
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("store")
+    view = store_result(write_one(root, "a", "one"))?
+    manifest = manifest_path(view.root, view.generation, view.digest)
+    permit(manifest.value, UNREADABLE_MODE)?
+    assert error_kind(snapshot(root)) == "io"
+    store_io_result(manifest.store_unlink())?
+    assert error_kind(snapshot(root)) == "integrity"
+    return Ok(None)
+
+
+pub def test_a_segment_that_cannot_be_read_is_an_io_failure_to_verification_and_installation() -> Result[None, str]:
+    """
+    Verification reports a segment that is there but cannot be read as an I/O failure and a gone one as damage. A
+    commit that would install the same segment again refuses with an I/O failure, not damage.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("store")
+    first = store_result(write_one(root, "a", "one"))?
+    _ = store_result(write_one(root, "a", "two"))?
+    segment = only_segment(first)?
+    permit(segment.value, UNREADABLE_MODE)?
+    assert kinds(verify_segments(first)) == ["io"]
+    assert error_kind(write_one(root, "a", "one")) == "io"
+    store_io_result(segment.store_unlink())?
+    assert kinds(verify_segments(first)) == ["integrity"]
+    return Ok(None)
+
+
+pub def test_a_pack_the_index_names_that_is_gone_is_damage_to_collection() -> Result[None, str]:
+    """
+    Collection measures each pack the current index names. A pack that is gone is damage, even when this process
+    checked its pages earlier and so reads them without the pack.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("store")
+    key = "a record whose pack collection measures"
+    view = store_result(write_one(root, key, "value"))?
+    assert text(lookup(view, key)) == "value"
+    store_io_result(index_pack(view)?.store_unlink())?
+    match collect_layouts(root):
+        Ok(_) => return Err("collection measured a pack that is gone")
+        Err(error) => assert error.kind == "integrity", error.message()
+    return Ok(None)
+
+
+pub def test_a_pointer_whose_bytes_are_not_text_is_a_format_failure() -> Result[None, str]:
+    """
+    A `CURRENT` pointer whose bytes are not UTF-8 is refused as a format failure, as any other malformed pointer is;
+    one that is there but cannot be read is an I/O failure.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("store")
+    _ = store_result(write_one(root, "a", "one"))?
+    pointer = root.joinpath("CURRENT")
+    io_result(pointer.write_bytes(b"\xff\xfe"))?
+    assert error_kind(snapshot(root)) == "format"
+    permit(pointer.0, UNREADABLE_MODE)?
+    assert error_kind(snapshot(root)) == "io"
+    return Ok(None)
+
+
+pub def test_a_pack_that_cannot_be_installed_is_an_io_failure() -> Result[None, str]:
+    """A commit whose index pack cannot be renamed into place refuses with an I/O failure, not damage."""
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("store")
+    _ = store_result(write_one(root, "a", "one"))?
+    indexes = root.joinpath("indexes")
+    permit(indexes.0, READ_ONLY_DIRECTORY_MODE)?
+    kind = error_kind(write_one(root, "b", "two"))
+    permit(indexes.0, DIRECTORY_MODE)?
+    assert kind == "io", kind
+    return Ok(None)
+
+
+def error_kind(result: Result[Snapshot, StoreError]) -> str:
+    """The kind of a store error, or `ok`."""
+    match result:
+        Ok(_) => return "ok"
+        Err(error) => return error.kind
+
+
+def kinds(errors: list[StoreError]) -> list[str]:
+    """The kind of each store error, in order."""
+    return [error.kind for error in errors]
+
+
+def index_pack(view: Snapshot) -> Result[StorePath, str]:
+    """The pack that holds `view`'s root index page."""
+    return page_file(view.root, view.index).map_err((error) => index_failure(error).message())
+
+
+def only_segment(view: Snapshot) -> Result[StorePath, str]:
+    """The one segment `view` reaches."""
+    names = store_result(segments(view))?
+    if len(names) != 1:
+        return Err(f"the view reaches {len(names)} segments")
+    return Ok(view.root.joinpath("segments").joinpath(f"{names[0]}.seg"))
+
+
+def permit(path: str, mode: u32) -> Result[None, str]:
+    """Set the permission bits of `path`, as a stray tool or a host's policy would."""
+    set_permissions(path, Permissions.from_mode(mode)).map_err((error) => str(error))?
+    return Ok(None)
