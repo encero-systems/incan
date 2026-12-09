@@ -325,11 +325,11 @@ pub(super) fn enum_items(
     Ok(items)
 }
 
-/// Give each generic external declared without type arguments its inferred ones, and its calls the matching
-/// instantiated callee, so signature verification and MIR construction see one explicit instantiation.
+/// Give each generic external declared without type arguments its own inferred ones. Its call keeps the admitted
+/// lookup key and resolves this same refined record for both verification and MIR construction.
 pub(super) fn instantiate_generic_externals(tcx: TyCtxt<'_>, plan: &Plan) -> Result<Option<Plan>, PlanError> {
-    let mut inferred = std::collections::BTreeMap::new();
-    for external in &plan.externals {
+    let mut inferred = Vec::new();
+    for (index, external) in plan.externals.iter().enumerate() {
         if !external.type_arguments.is_empty() {
             continue;
         }
@@ -340,42 +340,14 @@ pub(super) fn instantiate_generic_externals(tcx: TyCtxt<'_>, plan: &Plan) -> Res
         if callees::arity_admits(tcx, def, 0) {
             continue;
         }
-        inferred.insert(external.path.clone(), callees::inferred_arguments(tcx, def, external)?);
+        inferred.push((index, callees::inferred_arguments(tcx, def, external)?));
     }
     if inferred.is_empty() {
         return Ok(None);
     }
     let mut instantiated = plan.clone();
-    for external in &mut instantiated.externals {
-        if external.type_arguments.is_empty()
-            && let Some(arguments) = inferred.get(&external.path)
-        {
-            external.type_arguments.clone_from(arguments);
-        }
-    }
-    for block in instantiated
-        .functions
-        .iter_mut()
-        .filter(|slot| {
-            slot.blocks.iter().any(|block| {
-                let TerminatorKind::Call(callee, ..) = &block.terminator.kind else {
-                    return false;
-                };
-                matches!(&callee.kind, CalleeKind::External(path) if inferred.contains_key(path))
-            })
-        })
-        .flat_map(|slot| slot.make_mut().blocks.iter_mut())
-    {
-        let TerminatorKind::Call(callee, ..) = &mut block.terminator.kind else {
-            continue;
-        };
-        let CalleeKind::External(path) = &callee.kind else {
-            continue;
-        };
-        let Some(types) = inferred.get(path) else {
-            continue;
-        };
-        callee.kind = CalleeKind::Instantiated(path.clone(), types.clone());
+    for (index, types) in inferred {
+        instantiated.externals[index].type_arguments = types;
     }
     Ok(Some(instantiated))
 }

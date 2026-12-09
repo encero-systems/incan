@@ -26,6 +26,8 @@ mod development_allocator;
 mod external_verification;
 mod library_verification;
 mod native_object_products;
+mod query_inputs;
+mod query_report;
 mod rustc_queries;
 pub(crate) mod stable_link;
 
@@ -37,6 +39,7 @@ use library_verification::{
     verify_planned_clone_bounds,
 };
 pub(crate) use native_object_products::PREDECESSOR_LOCATOR;
+pub(crate) use query_inputs::ExternalSite;
 pub(crate) use rustc_queries::{active_plan, recover};
 use rustc_queries::{
     ensure_no_active_plan, install_active_plan, mir_built, native_alias_type, native_function_signature, refuse,
@@ -166,9 +169,13 @@ pub fn compile(
 
     // ---- Fresh rustc session and planned MIR ----
     let plan = Arc::new(plan);
-    let reader = Arc::new(
-        PlanReader::new(Arc::clone(&plan), plan_record_report, compact_definitions).map_err(DriverError::Invocation)?,
-    );
+    let mut reader = PlanReader::for_unit(
+        Arc::clone(&plan),
+        plan_record_report,
+        compact_definitions,
+        kind == UnitKind::Program,
+    )
+    .map_err(DriverError::Invocation)?;
     reader.write_fingerprint_report()?;
     *FAILURE.lock().map_err(|_| DriverError::State)? = None;
     let all = externs.iter().chain(&shared).cloned().collect::<Vec<_>>();
@@ -195,6 +202,9 @@ pub fn compile(
         }
         _ => None,
     };
+    if private.as_ref().is_some_and(|private| private.session.is_some()) {
+        reader.issue_query_inputs().map_err(DriverError::Invocation)?;
+    }
     let stores_objects = shared_store.is_some() && identity.target.ends_with("-apple-darwin");
     let mut completed = native_object_products::LinkCapture::issue(
         private.as_ref().zip(shared_store).filter(|_| stores_objects),
@@ -215,7 +225,7 @@ pub fn compile(
         codegen_started: None,
         completed_objects: completed.as_mut().and_then(|capture| capture.backend_input()),
         partition: kind == UnitKind::Program,
-        reader,
+        reader: Arc::new(reader),
         external_verification: std::mem::take(&mut *compilation),
     };
     let compiled = run_plan_compiler(&args, &mut callbacks);

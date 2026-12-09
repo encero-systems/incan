@@ -37,7 +37,7 @@ pub fn constant(tcx: TyCtxt<'_>, path: &str) -> Result<DefId, PlanError> {
 /// Resolve a planned source name, canonical external path, or explicit runtime operation to its exact function.
 /// Explicit plan arguments are checked separately.
 pub fn resolve(tcx: TyCtxt<'_>, callee: &Callee) -> Result<DefId, PlanError> {
-    match &callee.kind {
+    let definition = match &callee.kind {
         CalleeKind::Planned(name) => planned(tcx, name),
         CalleeKind::InstallPanicHook(signature) => planned(tcx, &crate::panic_hooks::name(signature)),
         CalleeKind::Foreign(declaration) => crate::foreign::resolve(tcx, &declaration.name),
@@ -72,7 +72,12 @@ pub fn resolve(tcx: TyCtxt<'_>, callee: &Callee) -> Result<DefId, PlanError> {
         CalleeKind::FieldMetadata(owner, _) => planned(tcx, &crate::field_metadata::name(*owner)),
         CalleeKind::StaticMethod(slot, method) => planned(tcx, &crate::statics::method_name(*slot, method)),
         CalleeKind::LinkedStaticMethod(path, method) => planned(tcx, &crate::statics::linked_method_name(path, method)),
+    }?;
+    // MIR calls depend on the callable's signature, independently of the selected definition's body record.
+    if definition.is_local() && tcx.def_kind(definition) == DefKind::Fn {
+        tcx.fn_sig(definition);
     }
+    Ok(definition)
 }
 
 /// Resolve the `Clone::clone` trait method through the language item, never through a source-spelled path.
@@ -290,11 +295,7 @@ pub fn external(tcx: TyCtxt<'_>, path: &str) -> Result<DefId, PlanError> {
 /// `Option<&mut T>::copied`; the checked parameters and result do.
 fn instantiated_external(tcx: TyCtxt<'_>, path: &str, types: &[crate::plan::PlanType]) -> Result<DefId, PlanError> {
     let plan = crate::adapter::active_plan().map_err(|_| PlanError::UnknownCallee(path.into()))?;
-    let external = plan
-        .externals
-        .iter()
-        .find(|external| external.path == path && external.type_arguments == types)
-        .ok_or_else(|| PlanError::UnknownCallee(path.into()))?;
+    let external = plan.external(tcx, path, types, crate::adapter::ExternalSite::Signature)?;
     external_with_signature(tcx, path, Some(external))
 }
 
