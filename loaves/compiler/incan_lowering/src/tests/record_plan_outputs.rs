@@ -199,7 +199,7 @@ fn interface_writes_only_changed_parts() -> Result<(), String> {
     let main = unit_function("main", 3);
     let changed_part = format!(
         "{}{INTERFACE_PART_SUFFIX}",
-        interface_module_id(main.span.file.as_str())
+        interface_module_id(main.span.file.as_str())?
     );
     changed.functions[0] = main.into();
     changed.tests.push("helper".into());
