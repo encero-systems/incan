@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
+use internal_models_native::library_metadata::encode_library_metadata;
 use sha2::{Digest, Sha256};
 
 use super::super::lazy_entry::IndexedLoaf;
@@ -23,7 +24,7 @@ use super::{
 use crate::api_metadata::{
     CHECKED_API_METADATA_SCHEMA_VERSION, CheckedApiMetadataPackage, collect_checked_api_metadata,
 };
-use crate::library_manifest::compiler_records::{CompilerRecord, RecordFamily};
+use crate::library_manifest::compiler_records::{CompilerRecord, RecordFamily, documentation_record};
 use crate::library_manifest::executable_surface::{ExecutableSurface, runtime_bindings};
 use crate::library_manifest::install_record::{
     INSTALL_RECORD_SCHEMA, LOAF_FACTS_SCHEMA, LoafInstallRecord, PublishedInstallRecord,
@@ -57,7 +58,7 @@ fn record_set(root: &Path, name: &str, values: &[(&str, Vec<u8>)]) -> Result<Rec
 
 /// The metadata record of the probe Loaf.
 fn probe_metadata() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    Ok(LibraryManifest::encode_compiler_record_value(&Metadata {
+    Ok(encode_library_metadata(Metadata {
         name: "probe_loaf".to_owned(),
         version: "0.1.0".to_owned(),
         incan_version: "0.6.0".to_owned(),
@@ -102,7 +103,8 @@ fn documented_set(
     let (facts, documentation) = original.split_documentation();
     let metadata = probe_metadata()?;
     let contract = LibraryManifest::encode_compiler_record_value(&facts)?;
-    let documentation = LibraryManifest::encode_compiler_record_value(&documentation)?;
+    let [documentation] = <[_; 1]>::try_from(documentation).map_err(|_| "probe requires one documented declaration")?;
+    let documentation = documentation_record(documentation)?.value;
     let facts_read = RecordReads {
         records: 2,
         bytes: metadata.len() + contract.len(),
@@ -368,7 +370,7 @@ const TESTS_TEMPDIR_CASES: &[MutRow<tempfile::TempDir, Box<dyn std::error::Error
     MutRow {
         name: "a_record_group_is_read_and_authenticated_once_per_process",
         check: |root| {
-            let metadata = LibraryManifest::encode_compiler_record_value(&Metadata {
+            let metadata = encode_library_metadata(Metadata {
                 name: "probe_loaf".to_owned(),
                 version: "0.1.0".to_owned(),
                 incan_version: "0.6.0".to_owned(),
@@ -686,7 +688,7 @@ const TESTS_TEMPDIR_CASES: &[MutRow<tempfile::TempDir, Box<dyn std::error::Error
     MutRow {
         name: "a_record_group_decoded_for_a_request_is_released_when_it_ends",
         check: |root| {
-            let metadata = LibraryManifest::encode_compiler_record_value(&Metadata {
+            let metadata = encode_library_metadata(Metadata {
                 name: "released_loaf".to_owned(),
                 version: "0.1.0".to_owned(),
                 incan_version: "0.6.0".to_owned(),
@@ -859,7 +861,7 @@ fn check_released_path_install(
         let install = manifest.prepare_install_record(project_record, false)?;
         let encoded = manifest.to_json_string()?;
         fs::write(&path, &encoded)?;
-        fs::write(&facts_path, manifest.encode_loaf_facts(&encoded, Some(install))?)?;
+        manifest.write_test_loaf_facts(&facts_path, &encoded, Some(install))?;
         Ok(encoded.len())
     };
     let mut manifest = surfaced_library_for("dependency", "pub def price() -> int:\n    return 1999\n")?;

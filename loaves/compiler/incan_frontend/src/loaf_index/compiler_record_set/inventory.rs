@@ -6,31 +6,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::PoisonError;
 
-use serde::Deserialize;
+pub(super) use internal_models_native::library_metadata::LibraryMetadata as Metadata;
+use internal_models_native::library_metadata::decode_library_metadata;
 
 use super::{RecordSet, installed, record_failure, unreadable, valid_digest, validate_payload_directory};
-use crate::library_manifest::LibraryManifest;
 use crate::loaf_index::lazy_entry::Summary;
 use crate::loaf_index::{LoafIdentity, LoafIndexError};
-
-/// Metadata retained separately from declarations so the original Loaf identity survives conversion.
-#[derive(Deserialize)]
-#[cfg_attr(test, derive(serde::Serialize))]
-pub(super) struct Metadata {
-    pub(super) name: String,
-    pub(super) version: String,
-    pub(super) incan_version: String,
-    pub(super) manifest_format: u32,
-    pub(super) manifest_digest: String,
-    pub(super) vocabulary: bool,
-    pub(super) provider_operations: bool,
-    pub(super) native_unions: bool,
-    pub(super) rust_paths: BTreeSet<String>,
-    pub(super) rust_abi_cache_declared: bool,
-    /// The digest of the native ABI cache the manifest names; a set converted before it was recorded has none.
-    #[serde(default)]
-    pub(super) rust_abi_cache_digest: Option<String>,
-}
 
 /// Read only the small, authenticated inventory record used to index an installed Loaf lazily.
 pub(in crate::loaf_index) fn summary(dir: &Path, name: &str) -> Result<Option<Summary>, LoafIndexError> {
@@ -83,7 +64,7 @@ pub(super) fn read_summary(set: &RecordSet, dir: &Path, name: &str) -> Result<Op
     let value = set
         .read_record(entry)
         .map_err(|reason| unreadable(dir, name, record_failure(&entry.key, reason)))?;
-    let metadata: Metadata = LibraryManifest::decode_compiler_record_value(&value)
+    let metadata = decode_library_metadata(&value, &entry.key)
         .map_err(|error| unreadable(dir, name, format!("invalid compiler-record metadata: {error}")))?;
     if metadata.name != name {
         return Err(unreadable(

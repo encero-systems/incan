@@ -31,6 +31,8 @@ mod input_fields;
 pub mod library_declaration_cells;
 pub mod library_declaration_index;
 pub mod library_declaration_rows;
+pub mod library_documentation;
+pub mod library_metadata;
 pub mod manifest_cache;
 pub mod namespace_headers;
 pub mod namespace_layout_records;
