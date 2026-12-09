@@ -75,6 +75,41 @@ pub fn rust_auto_trait(path: &str) -> Option<&'static str> {
     RUST_AUTO_TRAITS.iter().copied().find(|marker| *marker == name)
 }
 
+/// Rust's compiler-provided layout obligations, paired with their standard ABI names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RustSizeTrait {
+    /// The carrier has a compile-time size.
+    Sized,
+    /// The carrier is sized or has metadata that describes its dynamically sized storage.
+    MetaSized,
+    /// The carrier can be named as a pointee, including extern types without layout metadata.
+    PointeeSized,
+}
+
+impl RustSizeTrait {
+    /// The defining Rust path used when a layout requirement recurses into its constituent.
+    pub fn path(self) -> &'static str {
+        match self {
+            Self::Sized => "core::marker::Sized",
+            Self::MetaSized => "core::marker::MetaSized",
+            Self::PointeeSized => "core::marker::PointeeSized",
+        }
+    }
+}
+
+/// Return the compiler-owned size obligation named by a standard Rust trait path.
+pub fn rust_size_trait(path: &str) -> Option<RustSizeTrait> {
+    let name = path
+        .strip_prefix("core::marker::")
+        .or_else(|| path.strip_prefix("std::marker::"))?;
+    match name {
+        "Sized" => Some(RustSizeTrait::Sized),
+        "MetaSized" => Some(RustSizeTrait::MetaSized),
+        "PointeeSized" => Some(RustSizeTrait::PointeeSized),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

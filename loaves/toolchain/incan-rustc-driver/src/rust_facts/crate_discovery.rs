@@ -1,5 +1,6 @@
 //! Rust path and crate description, primitive types, public items, constructors and path resolution.
 
+use super::item_descriptions::native_size;
 use super::{
     BTreeMap, BTreeSet, DefId, DefKind, HashMap, HashSet, MacroKinds, RustItemKind, RustItemMetadata, RustMacroForm,
     RustMacroInfo, RustTypeInfo, RustVisibility, Ty, TyCtxt, describe, inherent_methods, note_named, trait_impls, ty,
@@ -400,6 +401,8 @@ pub(super) fn describe_str(
     let info = RustTypeInfo {
         methods: inherent_methods(tcx, tcx.incoherent_impls(ty::fast_reject::SimplifiedType::Str), named),
         implemented_traits: trait_impls(tcx, tcx.types.str_, named),
+        native_sized: native_size(tcx, tcx.types.str_, ty::SizedTraitKind::Sized, named),
+        native_meta_sized: native_size(tcx, tcx.types.str_, ty::SizedTraitKind::MetaSized, named),
         ..RustTypeInfo::default()
     };
     publish_primitive(facts, "str", info);
@@ -417,6 +420,8 @@ pub(super) fn describe_primitives(
         let info = RustTypeInfo {
             methods: inherent_methods(tcx, crate::callees::primitive_inherent_impls(tcx, native), named),
             implemented_traits: trait_impls(tcx, native, named),
+            native_sized: native_size(tcx, native, ty::SizedTraitKind::Sized, named),
+            native_meta_sized: native_size(tcx, native, ty::SizedTraitKind::MetaSized, named),
             ..RustTypeInfo::default()
         };
         publish_primitive(facts, name, info);

@@ -382,6 +382,21 @@ impl TypeChecker {
         if has_receiver != value_receiver {
             return None;
         }
+        if let Some(trait_path) = trait_path
+            && let Some(metadata) = self.rust_item_metadata_for_path(trait_path)
+            && let RustItemKind::Trait(trait_info) = &metadata.kind
+            && let Some(arguments) = selected.arguments.get(1..1 + trait_info.type_params.len())
+            && self.refuse_disproved_native_trait(
+                &selected.self_type,
+                trait_path,
+                arguments,
+                Some(call.receiver_expr),
+                &selected.path,
+                call.span,
+            )
+        {
+            return Some(ResolvedType::Unknown);
+        }
         if let Some(result) = self.watch_open_rust_trait_result(&call, &selected) {
             return Some(result);
         }
