@@ -651,6 +651,9 @@ pub def library_arguments(declared: RustFacet) -> list[str]:
     arguments = arguments + ["--crate-type", declared.kind, "--edition", declared.edition]
     if declared.kind == "proc-macro":
         arguments = arguments + ["--extern", "proc_macro"]
+    if declared.library_unstable():
+        features = ",".join(sorted(declared.library_features))
+        arguments.append(f"-Zallow-features={features}")
     return arguments
 
 

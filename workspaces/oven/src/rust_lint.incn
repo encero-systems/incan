@@ -163,6 +163,8 @@ def lint_library(
     for name in sorted([key for key in environment.keys()]):
         command.env(name, environment[name])
     command.env_remove("RUSTC_BOOTSTRAP")
+    if declared.library_unstable():
+        command.env("RUSTC_BOOTSTRAP", "1")
     match command.output():
         Err(error) => return Err(f"cannot run {clippy.0}: {error}")
         Ok(result) =>

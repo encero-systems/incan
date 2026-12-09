@@ -170,6 +170,11 @@ pub def validate_facets(
             required(source, "root", manifest, ["rust", "source", "root"])?
         if "bin" in rust_facet:
             validate_binaries(rust_facet["bin"], manifest)?
+        if "lib" in rust_facet:
+            if let Ok(library) = rust_facet["lib"].as_table():
+                if "unstable_features" in library:
+                    features = {"unstable_features": library["unstable_features"]}
+                    read_access(features, BINARY_SEPARATOR, manifest, ["rust", "lib"])?
         if flag(rust_facet, "build-script", false, manifest, ["rust"])? and not issued:
             return Err(
                 refusal(

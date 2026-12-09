@@ -2,9 +2,8 @@
 
 from std.toml import TomlValue
 from std.fs import Path
-from json_fields import field
 from intake import library_source, read_project, ManifestReader
-from toml_fields import optional_string, required_string
+from toml_fields import optional_string, optional_strings, required_string
 from toolchain_access import BINARY_SEPARATOR, ToolchainAccess, read_access
 from error_text import intake_result, toml_result
 
@@ -18,11 +17,17 @@ pub model RustFacet:
     pub edition: str
     # The library crate's Rust or Incan root file, when there is one.
     pub library: str
+    # Unstable compiler features declared for the Rust library crate.
+    pub library_features: list[str] = []
     # The `[[rust.bin]]` crates: name and root file.
     pub binaries: list[RustBinary]
     # The package name and version the unit is compiled as.
     pub package: str
     pub version: str
+
+    pub def library_unstable(self) -> bool:
+        """Whether the library crate declares unstable compiler features."""
+        return len(self.library_features) > 0
 
 
 pub model RustBinary:
@@ -78,12 +83,14 @@ pub def rust_facet(
     mut library_path = ""
     if library.is_file():
         library_path = library.0
+    library_features = declared_library_features(document)?
     return Ok(
         RustFacet(
             crate_name=crate_name,
             kind=kind,
             edition=edition,
             library=library_path,
+            library_features=library_features,
             binaries=binaries,
             package=package,
             version=version,
@@ -112,6 +119,17 @@ def library_type(document: TomlValue, library: Path) -> Result[str, str]:
     match optional_string(document, "rust.type")?:
         Some(declared) => return Ok(declared)
         None => return Ok("lib")
+
+
+def declared_library_features(document: TomlValue) -> Result[list[str], str]:
+    """Read the library table's features while retaining the legacy library source selection."""
+    root = toml_result(document.as_table())?
+    if "rust" not in root:
+        return Ok([])
+    facet = toml_result(root["rust"].as_table())?
+    if "lib" not in facet or facet["lib"].as_table().is_err():
+        return Ok([])
+    return Ok(optional_strings(facet["lib"], "unstable_features")?.unwrap_or([]))
 
 
 def read_binaries(document: TomlValue, root: Path) -> Result[list[RustBinary], str]:

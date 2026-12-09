@@ -154,7 +154,7 @@ def library_graph(
     arguments = library_arguments(declared) + linking(facet, prepared.request, prepared.built, search)?
     environment = package_environment(facet.project, declared, declared.crate_name)
     keyed = inputs + [facet.domain.value(), str(sorted(facet.features)), "library"]
-    graph = checked_export(facet, declared.package, arguments, environment, false, keyed, toolchain)?
+    graph = checked_export(facet, declared.package, arguments, environment, declared.library_unstable(), keyed, toolchain)?
     return Ok(GraphUnit(path=graph, root=Path(facet.project), source_root=facet.project))
 
 

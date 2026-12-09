@@ -86,7 +86,9 @@ pub def compile_binary(
     )?
     directory = binary_directory(output, libraries)?
     binary = directory.joinpath(output_name)
-    unstable = selected_binary.unstable()
+    unstable = selected_binary.unstable() or (
+        testing and selected_binary.source == declared.library and declared.library_unstable()
+    )
     if let Some(selected) = libraries:
         arguments = arguments + runpath_arguments(selected)
     dependencies = directory.joinpath(f"{output_name}.d")

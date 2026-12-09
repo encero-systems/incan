@@ -874,7 +874,7 @@ def retain_rust_library_graph(
     inspected = ["--rust-codegraph", pending.0, facet.project, "--sysroot", toolchain.sysroot] + graph_arguments(
         materialized_arguments(arguments, native),
     )
-    invoke_rustc(toolchain.driver, inspected, environment, false, declared.crate_name, Some(toolchain))?
+    invoke_rustc(toolchain.driver, inspected, environment, declared.library_unstable(), declared.crate_name, Some(toolchain))?
     # 3. A new graph cannot vouch for stale source, a changed native artifact or another observer generation.
     current = rust_library_producer_key(
         facet, directory, arguments, environment, request, toolchain, Some(recorded_symbols(native.parts)?),
@@ -1121,7 +1121,7 @@ def compile_rust_producer(
     context = artifact_context(facet, declared, request.profile)?
     linked = publisher_paths(extern_artifacts(arguments), request.publisher)
     discovered = dependency_arguments(arguments, dependencies) + ["--sysroot", toolchain.sysroot]
-    invoke_rustc(request.rustc, discovered, environment, false, declared.crate_name)?
+    invoke_rustc(request.rustc, discovered, environment, declared.library_unstable(), declared.crate_name)?
     observations = compilation_observations(Path(facet.project), dependencies, arguments, linked, toolchain)?
     identified = rust_library_producer_key(facet, directory, arguments, environment, request, toolchain)?
     trace(f"unit {declared.crate_name} rust: compiled identity={identified.digest} (not baked) {identified.refusal}")
@@ -1135,7 +1135,9 @@ def compile_rust_producer(
         arguments,
         identified,
     )
-    invoke_rustc(toolchain.driver, graph_arguments, environment, false, declared.crate_name, Some(toolchain))?
+    invoke_rustc(
+        toolchain.driver, graph_arguments, environment, declared.library_unstable(), declared.crate_name, Some(toolchain),
+    )?
     # 3. Publish the graph and keep dependency evidence independent of the checkout.
     relocate_dependencies(dependencies, Path(facet.project))?
     publish_rust_graph(pending, graph)?
