@@ -1,0 +1,12 @@
+# behavior: The earlier argument needs an independent value before its owner transfers (#4158).
+# expect-diagnostic: INCAN-T0126
+
+from rust::std::sync import Arc, Mutex
+
+def inspect_then_take(observed: Arc[int], owner: Option[tuple[Arc[int], Mutex[int]]]) -> None:
+    println(Arc.strong_count(observed))
+    println(owner.is_some())
+
+def main() -> None:
+    owner: tuple[Arc[int], Mutex[int]] = (Arc.new(4), Mutex.new(7))
+    inspect_then_take(owner.0, Some(owner))
