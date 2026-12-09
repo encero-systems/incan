@@ -328,6 +328,7 @@ impl TypeChecker {
         self.source_import_targets.clear();
         self.surface_context = SurfaceContext::from_program(program);
         self.supertrait_closure.clear();
+        self.source_iterator_initializers.clear();
         self.enter_nominal_declaring_module(program);
         if !preserve_dependency_semantics {
             self.clear_nominal_declaring_modules();
