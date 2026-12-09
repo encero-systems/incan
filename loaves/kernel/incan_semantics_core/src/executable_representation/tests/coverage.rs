@@ -1,5 +1,6 @@
 //! Version refusal, public membership, dependency coverage and fragment index tests.
 
+use super::super::crumb_projection::{self, Kind};
 use super::{
     BTreeSet, Body, CallableParam, CallableParamDefault, CanonicalSymbolId, CompilerNodeId, CoverageReason,
     DeclarationCoverage, EXECUTABLE_REPRESENTATION_VERSION, ExecutableDeclaration, ExecutableRepresentationError,
@@ -90,7 +91,7 @@ fn linked_static_paths_follow_the_declaration_name() -> Result<(), Box<dyn std::
         ty: IncanType::Primitive(IncanPrimitiveType::Int),
         initial: StaticInitializer::Literal(Constant::Int(100)),
     };
-    let old = postcard::to_allocvec(&ExecutableDeclaration::Static(declaration.clone()))?;
+    let old = crumb_projection::write(Kind::Declaration, &ExecutableDeclaration::Static(declaration.clone()))?;
     let accessors = LinkedStaticAccessors::for_declaration(&declaration).ok_or("missing static binding")?;
     assert!(accessors.guarded.is_none());
     assert!(accessors.initialize_module.is_none());
@@ -103,8 +104,8 @@ fn linked_static_paths_follow_the_declaration_name() -> Result<(), Box<dyn std::
     );
     declaration.initial = StaticInitializer::Linked(Box::new(accessors));
     let linked = ExecutableDeclaration::Static(declaration);
-    let encoded = postcard::to_allocvec(&linked)?;
-    let decoded: ExecutableDeclaration = postcard::from_bytes(&encoded)?;
+    let encoded = crumb_projection::write(Kind::Declaration, &linked)?;
+    let decoded: ExecutableDeclaration = crumb_projection::read(Kind::Declaration, &encoded)?;
     assert_eq!(decoded, linked);
     assert!(decoded.identity().is_some());
 
@@ -118,7 +119,7 @@ fn linked_static_paths_follow_the_declaration_name() -> Result<(), Box<dyn std::
     }
     assert!(invalid.identity().is_none());
 
-    let seed: ExecutableDeclaration = postcard::from_bytes(&old)?;
+    let seed: ExecutableDeclaration = crumb_projection::read(Kind::Declaration, &old)?;
     assert!(matches!(
         seed,
         ExecutableDeclaration::Static(StaticDeclaration {
@@ -126,7 +127,7 @@ fn linked_static_paths_follow_the_declaration_name() -> Result<(), Box<dyn std::
             ..
         })
     ));
-    assert_eq!(postcard::to_allocvec(&seed)?, old);
+    assert_eq!(crumb_projection::write(Kind::Declaration, &seed)?, old);
 
     let mut replacement = StaticDeclaration {
         canonical: identity("decorate", 1),
@@ -206,8 +207,8 @@ fn only_reached_statics_expose_native_accessors() -> Result<(), Box<dyn std::err
         .get(start..end)
         .ok_or("body range outside the artifact")?;
     assert_eq!(
-        postcard::to_allocvec(&old_reader.fragment(&entry)?)?,
-        postcard::to_allocvec(&range.decode(&entry, selected)?.declaration)?
+        crumb_projection::write(Kind::Declaration, &old_reader.fragment(&entry)?)?,
+        crumb_projection::write(Kind::Declaration, &range.decode(&entry, selected)?.declaration)?
     );
     let mut damaged = selected.to_vec();
     damaged[0] ^= 1;
@@ -256,11 +257,8 @@ fn publishes_every_owned_body() -> Result<(), Box<dyn std::error::Error>> {
     let catalog_end = contents.len();
     let catalog_footer: [u8; 8] = contents[catalog_end - 8..catalog_end].try_into()?;
     let catalog_start = catalog_end - 8 - usize::try_from(u64::from_le_bytes(catalog_footer))?;
-    let (version, catalog): (
-        u32,
-        std::collections::BTreeMap<CanonicalSymbolId, (super::super::PublishedBodyRange, bool)>,
-    ) = postcard::from_bytes(&contents[catalog_start..catalog_end - 8])?;
-    assert_eq!(version, EXECUTABLE_REPRESENTATION_VERSION);
+    let catalog: std::collections::BTreeMap<CanonicalSymbolId, (super::super::PublishedBodyRange, bool)> =
+        crumb_projection::read(Kind::BodyCatalog, &contents[catalog_start..catalog_end - 8])?;
     assert_eq!(catalog.len(), module.bodies.len());
     for expected in &module.bodies {
         let identity = expected.canonical.as_ref().ok_or("test body has no checked identity")?;
@@ -268,7 +266,7 @@ fn publishes_every_owned_body() -> Result<(), Box<dyn std::error::Error>> {
         assert!(!projected);
         let start = usize::try_from(range.offset)?;
         let end = start + usize::try_from(range.length)?;
-        let actual: Body = postcard::from_bytes(&contents[start..end])?;
+        let actual: Body = crumb_projection::read(Kind::CheckedBody, &contents[start..end])?;
         assert_eq!(&actual, expected);
     }
     Ok(())
@@ -284,7 +282,7 @@ fn version_refusal_precedes_incompatible_header_or_module_decode() -> Result<(),
         super::OLDEST_SUPPORTED_VERSION - 1,
         EXECUTABLE_REPRESENTATION_VERSION + 1,
     ] {
-        let bytes = postcard::to_allocvec(&version)?;
+        let bytes = [u8::try_from(version)?];
         assert!(matches!(
             SurfaceReader::open(&bytes),
             Err(ExecutableRepresentationError::UnsupportedVersion { found, supported })
@@ -450,9 +448,16 @@ fn index_refuses_overlaps_and_payload_identity_substitution() -> Result<(), Box<
     };
     *offset = 0;
     assert!(index.validate(u64::try_from(reader.payload.len())?).is_err());
-    let wrong = postcard::to_allocvec(&ExecutableDeclaration::Body(Box::new(
-        reader.declaration(&identity("beta", 2))?,
-    )))?;
+    let swapped = ExecutableDeclaration::Body(Box::new(reader.declaration(&identity("beta", 2))?));
+    let wrong = crumb_projection::write(
+        Kind::Declaration,
+        &(
+            swapped,
+            None::<super::super::PublishedSource>,
+            None::<(String, String)>,
+            Vec::<super::super::TraitFieldBindings>::new(),
+        ),
+    )?;
     assert!(
         reader
             .index()
@@ -559,7 +564,7 @@ const COVERAGE_BODY_CASES: &[SourceMutRow<Body>] = &[
             assert!(publication::project_body(&source, &context, "probe", &eligible).is_err());
             assert!(publication::project_compiled_frame(&source, &context, "probe", &eligible).is_err());
             for obsolete in [36_u32, 37, 38, 39, 40, 41, 42, 43, 44] {
-                assert!(require_supported_version(&postcard::to_allocvec(&obsolete)?).is_err());
+                assert!(require_supported_version(&[u8::try_from(obsolete)?]).is_err());
             }
             Ok(())
         },

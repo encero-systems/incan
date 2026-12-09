@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 mod checked_bodies;
 mod class_callable_frames;
 mod class_receivers;
+mod crumb_projection;
 mod linked_layout_codec;
 mod module_codec;
 mod namespace_codec;
@@ -34,7 +35,7 @@ pub use module_codec::{
 };
 /// Bound optional relocation work independently of an executable owner's supported size.
 pub const MAX_OWNER_COORDINATES: usize = 128;
-use module_codec::{append_trait_fields, restore_trait_fields};
+use module_codec::{restore_trait_fields, trait_fields};
 pub use namespace_codec::{executable_owner_scopes, executable_scope_directory};
 pub use source_locations::{ExecutableDiagnosticFacts, PublicationSource, PublishedSource};
 use surface_build::malformed;
@@ -42,6 +43,7 @@ pub use surface_build::{
     LinkedLayoutProducer, PreparedSurface, PublicationRefusal, SurfaceFragments, build_surface, prepare_surface,
     prepare_surface_fragments,
 };
+pub use surface_reading::read_surface_index;
 
 use crate::CanonicalSymbolId;
 use crate::CompilerNodeId;
@@ -121,12 +123,14 @@ use crate::body_ir::{
 /// Version 63 admits a separately authenticated section of caller-instantiable class receiver bodies.
 /// Version 64 publishes every owned checked callable in the implementation section with authenticated references.
 /// Version 65 includes the shared input decisions for tuples, dictionaries, sets, Option, and Result.
-pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 65;
+/// Version 66 publishes executable indexes and checked declarations as compiler-owned Crumb rows.
+pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 66;
 
 /// Only the binding-aware combined layout is admitted. Missing input authority cannot be reconstructed from a
 /// native ABI, and a prior layout cannot silently omit initializer transfers, explicit local obligations, returned
 /// views, conditional profiles or the component carrying a view.
-const OLDEST_SUPPORTED_VERSION: u32 = 60;
+#[cfg(test)]
+const OLDEST_SUPPORTED_VERSION: u32 = EXECUTABLE_REPRESENTATION_VERSION;
 
 /// Required-field witnesses transported separately from the legacy positional nominal layout.
 #[derive(Serialize, Deserialize)]
@@ -143,18 +147,6 @@ struct TraitFieldBindings {
 /// every reader agreeing on what is admissible: a streaming reader and an in-memory one that disagree would
 /// accept and refuse the same artifact depending only on how it was opened.
 pub const MAX_SURFACE_INDEX_BYTES: u64 = 16 * 1024 * 1024;
-
-/// One module's checked representation, framed with the version needed to interpret it.
-///
-/// The version travels inside the encoded bytes rather than beside them, so a representation separated from its
-/// manifest still says what it is.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct EncodedModuleRepresentation {
-    /// Encoded-shape version, checked before the module is interpreted.
-    pub version: u32,
-    /// The checked module this representation carries.
-    pub module: BodyIrModule,
-}
 
 /// The native checked owner restored from a typed executable record.
 ///
