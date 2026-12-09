@@ -2,7 +2,9 @@
 
 from rust::std::process import Command
 from std.fs import Path
-from std.json import JsonValue
+from std.primitives.crumb.values import Metadata, MetadataEntry
+from pub::incan_platform.error_text import io_result
+from pub::internal_models_bindings import encode_library_header
 from files import make_directory, write as write_file
 from observation import load_ledger
 from scratch import wait_past_ticks
@@ -67,13 +69,36 @@ pub def make_executable(path: Path) -> Result[None, str]:
     return admit_fact(path)
 
 
+pub def publish_manifest(path: Path, name: str, build: str, vocab: Metadata, rust_facet: str = "") -> Result[None, str]:
+    """
+    Publish a Loaf's library header through the compiler's own publication writer.
+
+    `build` names the compiled contents, as a real header's executable digest does; `vocab` is the vocabulary section,
+    `Metadata.Null` for a Loaf that publishes none. `rust_facet` names the Rust facet a Loaf without a checked API
+    publishes to its importers, as a real header's Rust ABI cache digest does; empty for a Loaf without one.
+    """
+    mut entries = [
+        MetadataEntry(key="name", value=Metadata.Text(name)),
+        MetadataEntry(key="version", value=Metadata.Text("0.1.0")),
+        MetadataEntry(key="executable_digest", value=Metadata.Text(fingerprint([build])?)),
+        MetadataEntry(key="vocab", value=vocab),
+    ]
+    if rust_facet != "":
+        digest = MetadataEntry(key="cache_digest", value=Metadata.Text(fingerprint([rust_facet])?))
+        entries.append(MetadataEntry(key="rust_abi", value=Metadata.Map([digest])))
+        entries.append(MetadataEntry(key="public_rust_surface", value=Metadata.Boolean(true)))
+    header = Metadata.Map(entries)
+    make_directory(path.parent())?
+    return io_result(path.write_bytes(encode_library_header(header)?))
+
+
 def publish_loaf(directory: Path, name: str, text: str) -> Result[None, str]:
-    """Write the complete artifact set of a Loaf."""
+    """Write the complete artifact set of a Loaf, its manifest as the compiler publishes one."""
     for artifact in artifact_files(directory, name)?:
-        mut content = f"{text} {artifact.name()}"
         if artifact.name().endswith(".incnlib"):
-            content = JsonValue.object({"fixture": JsonValue.string(text)}).to_json().unwrap_or("{}")
-        write(artifact, content)?
+            publish_manifest(artifact, name, text, Metadata.Null)?
+        else:
+            write(artifact, f"{text} {artifact.name()}")?
         record_payload(artifact, fingerprint([text])?)?
     return Ok(None)
 

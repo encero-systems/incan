@@ -5,6 +5,7 @@ from rust::std::os::unix::fs import PermissionsExt
 from rust::std::process import Child, Command, Output, Stdio
 from std.environ import get_or
 from std.fs import Path
+from std.primitives.crumb.values import Metadata, MetadataEntry
 from files import json_text, read, read_bytes, remove
 from retained_readings import recall
 from store_path_conversion import readmit_payload
@@ -30,7 +31,7 @@ from unit_compiler import crate_name, described_by, graph_body_output_path, plan
 from unit_transport import read_unit_document
 from unit_publication import admit_payload, published_identity, record_path, record_payload
 from unit_freshness import Key, artifact_files, reusable, record, description_digest, fingerprint, staleness
-from freshness_fixtures import Fixture, fixture, make_executable, reconcile, unit_key, write
+from freshness_fixtures import Fixture, fixture, make_executable, publish_manifest, reconcile, unit_key, write
 from error_text import json_result
 from target_selection import targets_apple
 from pub::incan_platform.error_text import io_result, store_result
@@ -105,21 +106,17 @@ def verify_vocabulary_symbol_identity(scratch: Path) -> Result[None, str]:
     first_worker = fingerprint(["first worker producer"])?
     next_worker = fingerprint(["next worker producer"])?
     worker_bytes = fingerprint(["same worker bytes"])?
-    first_manifest = (
-        "{\"vocab\": {\"metadata_version\": 1, \"desugarer_artifact\": {\"artifact_kind\": \"NativeWorker\"," +
-        f"\"unit_identity\": \"{first_worker}\", \"sha256\": \"{worker_bytes}\"}}}}}}"
-    )
-    write(manifest, first_manifest)?
+    publish_manifest(manifest, "dep", "vocabulary manifest", worker_vocabulary(first_worker, worker_bytes))?
     record_payload(manifest, "first manifest producer")?
     unit.vocab_admissions = [first_worker]
     original = unit_key(unit, setup.toolchain)?
-    next_manifest = first_manifest.replace(first_worker, next_worker)
-    write(manifest, next_manifest)?
+    publish_manifest(manifest, "dep", "vocabulary manifest", worker_vocabulary(next_worker, worker_bytes))?
     record_payload(manifest, "next manifest producer")?
     unit.vocab_admissions = [next_worker]
     rebuilt = unit_key(unit, setup.toolchain)?
     assert original.digest != rebuilt.digest and original.codegen == rebuilt.codegen
-    write(manifest, next_manifest.replace(worker_bytes, fingerprint(["different worker bytes"])?))?
+    different_bytes = fingerprint(["different worker bytes"])?
+    publish_manifest(manifest, "dep", "vocabulary manifest", worker_vocabulary(next_worker, different_bytes))?
     record_payload(manifest, "next manifest producer")?
     replaced = unit_key(unit, setup.toolchain)?
     assert replaced.digest != rebuilt.digest and replaced.codegen != rebuilt.codegen
@@ -135,6 +132,19 @@ def verify_vocabulary_symbol_identity(scratch: Path) -> Result[None, str]:
     republished = unit_key(unit, setup.toolchain)?
     assert published.digest != republished.digest and published.codegen == republished.codegen
     return Ok(None)
+
+
+def worker_vocabulary(unit_identity: str, content_digest: str) -> Metadata:
+    """A manifest's vocabulary section naming a native worker desugarer by its producer and content digests."""
+    worker = Metadata.Map([
+        MetadataEntry(key="artifact_kind", value=Metadata.Text("NativeWorker")),
+        MetadataEntry(key="unit_identity", value=Metadata.Text(unit_identity)),
+        MetadataEntry(key="sha256", value=Metadata.Text(content_digest)),
+    ])
+    return Metadata.Map([
+        MetadataEntry(key="metadata_version", value=Metadata.Integer(1i128)),
+        MetadataEntry(key="desugarer_artifact", value=worker),
+    ])
 
 
 def verify_be34_position_changes(scratch: Path) -> Result[None, str]:
