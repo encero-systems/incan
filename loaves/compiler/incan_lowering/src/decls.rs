@@ -9,7 +9,7 @@ use incan_mir_plan_native::{
     source_span,
 };
 use incan_semantics_core::body_ir::{BodyIrModule, EnumDeclaration, LifecycleMetadata, NominalDeclaration};
-use incan_semantics_core::{IncanType, SemanticSourceTargetKind};
+use incan_semantics_core::{IncanType, SemanticSourceTargetKind, SymbolOrigin};
 
 use crate::callable_methods::callable_methods;
 use crate::checked_json_contracts::checked_deserialize_name;
@@ -95,15 +95,19 @@ pub fn lower_model_declarations(
 /// Exact union positions and reached serde declarations for one joined native layout generation.
 pub struct LayoutFacts<'a> {
     pub unions: &'a [IncanType],
-    pub serde: (Vec<String>, Vec<String>),
+    pub serde: SerdeReach<'a>,
 }
 
 impl<'a> LayoutFacts<'a> {
     /// Project declaration reach once for the models and enums that lower against these union positions.
-    pub fn from_module(module: &BodyIrModule, unions: &'a [IncanType]) -> Result<Self, String> {
+    pub fn from_module(
+        module: &'a BodyIrModule,
+        constructors: &ConstructorIndex,
+        unions: &'a [IncanType],
+    ) -> Result<Self, String> {
         Ok(Self {
             unions,
-            serde: serde_propagation(module)?,
+            serde: serde_propagation(module, constructors)?,
         })
     }
 }
@@ -116,7 +120,7 @@ struct ModelContext<'a> {
     nominal_instances: &'a [NominalInstance],
     publish_generics: bool,
     unions: &'a [IncanType],
-    reached: &'a (Vec<String>, Vec<String>),
+    reached: &'a SerdeReach<'a>,
     native_names: &'a [String],
 }
 
@@ -585,65 +589,77 @@ fn planned_field_metadata(
 
 /// The nominals a serde-deriving declaration's fields hold: those reached under Serialize, then Deserialize.
 ///
-/// Legacy adds a model's serde derives to each source enum and plain newtype its field types name, one level deep,
-/// within one module's declarations. A stdlib layout's derives belong to its crate.
-pub fn serde_propagation(module: &BodyIrModule) -> Result<(Vec<String>, Vec<String>), String> {
-    let mut serialize: Vec<String> = Vec::new();
-    let mut deserialize: Vec<String> = Vec::new();
+/// A model can pass its serde derives to source enums and plain newtypes directly named by its fields in the
+/// same module. Borrow those names from their checked field types.
+#[derive(Default)]
+pub struct SerdeReach<'a> {
+    serialize: BTreeSet<&'a str>,
+    deserialize: BTreeSet<&'a str>,
+}
+
+/// Join serde roots with only the exact nominal names their fields reach.
+fn serde_propagation<'a>(module: &'a BodyIrModule, constructors: &ConstructorIndex) -> Result<SerdeReach<'a>, String> {
+    let mut serde = SerdeReach::default();
+    let mut enums = None;
     for declaration in &module.nominal_declarations {
         if !library_item(declaration).is_empty() {
             continue;
         }
-        let derives = |name: &str| declaration.derives.iter().any(|derive| derive == name);
-        if !derives("serde::Serialize") && !derives("serde::Deserialize") {
+        let serialize = declaration.derives.iter().any(|derive| derive == "serde::Serialize");
+        let deserialize = declaration.derives.iter().any(|derive| derive == "serde::Deserialize");
+        if !serialize && !deserialize {
             continue;
         }
-        let mut reached: Vec<String> = Vec::new();
+        let mut reached = BTreeSet::new();
         for ty in &declaration.field_types {
             reached_names(ty, &mut reached)?;
         }
         for name in reached {
-            if !declared_beside(module, &name, declaration) {
+            let enums = enums.get_or_insert_with(|| enum_origins(&module.enum_declarations));
+            if declared_origin(module, constructors, enums, name) != Some(&declaration.canonical.origin) {
                 continue;
             }
-            if derives("serde::Serialize") && !serialize.contains(&name) {
-                serialize.push(name.clone());
+            if serialize {
+                serde.serialize.insert(name);
             }
-            if derives("serde::Deserialize") && !deserialize.contains(&name) {
-                deserialize.push(name);
+            if deserialize {
+                serde.deserialize.insert(name);
             }
         }
     }
-    Ok((serialize, deserialize))
+    Ok(serde)
 }
 
-/// Whether `name` is a source enum or nominal declared in the same module as `source`.
-fn declared_beside(module: &BodyIrModule, name: &str, source: &NominalDeclaration) -> bool {
-    if let Some(declaration) = module
-        .enum_declarations
-        .iter()
-        .find(|declaration| declaration.name == name)
-    {
-        return declaration.canonical.origin == source.canonical.origin;
+/// Keep each enum name's first source owner, matching model lookup's declaration order.
+fn enum_origins(declarations: &[EnumDeclaration]) -> BTreeMap<&str, &SymbolOrigin> {
+    let mut origins = BTreeMap::new();
+    for declaration in declarations {
+        origins
+            .entry(declaration.name.as_str())
+            .or_insert(&declaration.canonical.origin);
     }
-    if let Some(declaration) = module
-        .nominal_declarations
-        .iter()
-        .find(|declaration| declaration.name == name)
-    {
-        return declaration.canonical.origin == source.canonical.origin;
-    }
-    false
+    origins
+}
+
+/// Find the first source enum or model in declaration order, with enums taking name precedence.
+fn declared_origin<'a>(
+    module: &'a BodyIrModule,
+    constructors: &ConstructorIndex,
+    enums: &BTreeMap<&str, &'a SymbolOrigin>,
+    name: &str,
+) -> Option<&'a SymbolOrigin> {
+    enums.get(name).copied().or_else(|| {
+        let position = *constructors.named.get(name)?.first()?;
+        Some(&module.nominal_declarations.get(position)?.canonical.origin)
+    })
 }
 
 /// Add the nominal names one field type holds; a union field is refused.
-fn reached_names(ty: &IncanType, names: &mut Vec<String>) -> Result<(), String> {
+fn reached_names<'a>(ty: &'a IncanType, names: &mut BTreeSet<&'a str>) -> Result<(), String> {
     match ty {
         IncanType::NativeBuiltin(_) => return Err("unsupported Body IR serde of a builtin runtime carrier".into()),
         IncanType::Named(name) => {
-            if !names.contains(name) {
-                names.push(name.clone());
-            }
+            names.insert(name);
         }
         IncanType::Generic { args, .. } => {
             if ty.is_union() {
@@ -665,15 +681,11 @@ fn reached_names(ty: &IncanType, names: &mut Vec<String>) -> Result<(), String> 
 }
 
 /// Append each serde derive a serde-deriving declaration's fields require of `name`, unless it is already derived.
-pub fn with_serde_derives(mut derives: Vec<String>, name: &str, reached: &(Vec<String>, Vec<String>)) -> Vec<String> {
-    let (serialize, deserialize) = reached;
-    if serialize.iter().any(|candidate| candidate == name) && !derives.iter().any(|derive| derive == "serde::Serialize")
-    {
+pub fn with_serde_derives(mut derives: Vec<String>, name: &str, reached: &SerdeReach<'_>) -> Vec<String> {
+    if reached.serialize.contains(name) && !derives.iter().any(|derive| derive == "serde::Serialize") {
         derives.push("serde::Serialize".into());
     }
-    if deserialize.iter().any(|candidate| candidate == name)
-        && !derives.iter().any(|derive| derive == "serde::Deserialize")
-    {
+    if reached.deserialize.contains(name) && !derives.iter().any(|derive| derive == "serde::Deserialize") {
         derives.push("serde::Deserialize".into());
     }
     derives

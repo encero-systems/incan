@@ -121,13 +121,7 @@ pub fn lower_ordinary_bodies(
         nominals: product_nominal_table(program, intrinsics, directory),
         linked: linked_crates(context),
     };
-    let mut module_bodies: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for (position, body) in context.bodies.iter().enumerate() {
-        module_bodies
-            .entry(body_module_identity(body)?)
-            .or_default()
-            .push(position);
-    }
+    let module_bodies = program.body_indices.modules()?;
     let mut names = function_names();
     let mut signatures = external_index();
     let mut layout = (kind == "program" && directory.is_some() && record_report.is_some())

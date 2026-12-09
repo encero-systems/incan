@@ -11,8 +11,7 @@ use std::sync::Arc;
 
 use incan_mir_plan_native::{
     Callee, EnumDeclaration, ExternalFunction, FunctionSlot, GenericEnumDeclaration, GenericModelDeclaration,
-    ModelDeclaration, Plan, PlanExport, StaticCell, ZipCarrier, fold_carrier_positions, fold_function_slots,
-    source_span,
+    ModelDeclaration, Plan, PlanExport, StaticCell, ZipCarrier, fold_carrier_positions, source_span,
 };
 use incan_semantics_core::body_ir::{BodyIrModule, LinkedStaticAccessors, NativeUnionDeclaration};
 use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, IncanType};
@@ -581,7 +580,7 @@ fn finish_unit_plan(
     let retained_constructors = retained_program.constructors.clone();
     if context.nominal_declarations.len() != original_nominal_count {
         let unions = collect_unions(&context);
-        let facts = LayoutFacts::from_module(&context, &unions)?;
+        let facts = LayoutFacts::from_module(&context, &retained_constructors, &unions)?;
         inventories.models = lower_model_declarations(
             &retained_constructors,
             &context,
@@ -891,7 +890,7 @@ fn resume_plan_roots(
         previous_nominal_count,
         &unions,
     )?;
-    let facts = LayoutFacts::from_module(context, &unions)?;
+    let facts = LayoutFacts::from_module(context, &constructors, &unions)?;
     let new_models = lower_model_declarations(
         &constructors,
         context,
@@ -932,7 +931,7 @@ fn initial_plan_layouts(
     overflow_checks: bool,
     trace: bool,
 ) -> Result<(Vec<ModelDeclaration>, Vec<EnumDeclaration>, ProgramContext), String> {
-    let facts = LayoutFacts::from_module(context, unions)?;
+    let facts = LayoutFacts::from_module(context, &constructors, unions)?;
     trace_lowering(trace, "model declarations");
     let models = lower_model_declarations(
         &constructors,
@@ -1002,19 +1001,7 @@ fn completed_plan(
     zip_carriers: Vec<ZipCarrier>,
     sources: usize,
 ) -> Result<Option<Plan>, String> {
-    let (has_main, declares_main) = main_selection(context, entry_owner);
-    let test_entries = collected_test_entries(context, entry_owner, tests, &inventories.functions, &inventories.enums)?;
-    let mut program_entries: Vec<String> = Vec::new();
-    if kind == "program" && !has_main {
-        if declares_main {
-            return Err("unsupported Body IR selected main representation".into());
-        }
-        return Ok(None);
-    }
-    if kind == "program" {
-        program_entries = selected_program_entries(context)?;
-    }
-    let planned = Plan {
+    let unfolded = Plan {
         enums: inventories.enums,
         models: inventories.models,
         functions: inventories.functions,
@@ -1022,14 +1009,28 @@ fn completed_plan(
         span: source_span(file, 1, 1),
         statics,
         exports,
-        tests: test_entries,
+        tests: Vec::new(),
         zip_carriers,
-        programs: program_entries,
+        programs: Vec::new(),
         generic_models: templates,
         generic_enums: enum_templates,
     };
-    // The inventories were folded when the last carrier was appended; storage and templates are folded here.
-    Ok(Some(fold_carrier_positions(planned, plan_index(sources))?))
+    // Library publication can still add static accessors and alias arguments. Close the complete tables once.
+    let folding = planning_stage("fold_native_layouts");
+    let mut planned = fold_carrier_positions(unfolded, plan_index(sources))?;
+    drop(folding);
+    let (has_main, declares_main) = main_selection(context, entry_owner);
+    planned.tests = collected_test_entries(context, entry_owner, tests, &planned.functions, &planned.enums)?;
+    if kind == "program" && !has_main {
+        if declares_main {
+            return Err("unsupported Body IR selected main representation".into());
+        }
+        return Ok(None);
+    }
+    if kind == "program" {
+        planned.programs = selected_program_entries(context)?;
+    }
+    Ok(Some(planned))
 }
 
 /// Retain closed storage, restore the source inventory, then finalize with its paired index.
@@ -1057,7 +1058,7 @@ fn finish_instance_layouts(
     Ok(zip_carriers)
 }
 
-/// Publish completed layouts and validate callable and coroutine storage after every instance has contributed.
+/// Append the final carrier suffix and validate coroutine storage before completing the native Plan.
 fn finalize_plan_layouts(
     constructors: &ConstructorIndex,
     context: &BodyIrModule,
@@ -1067,16 +1068,7 @@ fn finalize_plan_layouts(
     recorded: &crate::RecordedLayouts,
 ) -> Result<(), String> {
     // Instance lowering can append carriers needed by a callable or coroutine capture.
-    let sources = inventories.enums.len();
     inventories.enums.extend(intrinsics.iter().cloned());
-    // No carrier is appended after this point, so each carrier position takes its place in the plan's enum table.
-    fold_function_slots(
-        &mut inventories.functions,
-        &mut inventories.models,
-        &mut inventories.enums,
-        &mut inventories.externals,
-        plan_index(sources),
-    )?;
     if publish {
         publish_local_layouts(&mut inventories.models, &mut inventories.enums);
     }
