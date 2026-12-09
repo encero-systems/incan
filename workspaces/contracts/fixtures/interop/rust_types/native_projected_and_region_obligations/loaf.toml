@@ -1,0 +1,9 @@
+[project]
+name = "native_projected_and_region_obligations"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+native_obligation_facts = { loaf = "native_obligation_facts", path = "../../../.shared/native_obligation_facts" }

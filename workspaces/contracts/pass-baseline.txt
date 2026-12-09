@@ -756,3 +756,5 @@ interop/calls/native_closed_trait_arguments
 check/refused/native_nested_clone_obligation
 check/refused/native_from_bound_requires_exact_argument
 check/refused/native_callable_environment_obligation
+check/refused/native_projected_and_region_obligations
+interop/rust_types/native_projected_and_region_obligations

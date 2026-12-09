@@ -69,6 +69,7 @@ impl TypeChecker {
 
     /// Preserve native result provenance through a new local or alias without changing its source type or storage.
     pub(in crate::typechecker) fn retain_rust_value_binding(&mut self, name: &str, expression: &Spanned<Expr>) {
+        self.retain_native_trait_regions(name, expression);
         let path = self.rust_value_item_path(expression);
         let native = self.rust_native_value_type(expression);
         let Some(symbol) = self.symbols.lookup(name) else {

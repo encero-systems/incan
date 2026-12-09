@@ -83,6 +83,7 @@ mod native_newtype_facts;
 mod native_storage;
 mod native_thread_safety;
 mod native_trait_evidence;
+mod native_trait_regions;
 pub(crate) use native_storage::native_frozen_constructor;
 mod namespace_resolution;
 pub(crate) use namespace_resolution::ResolvedNamespaceMemberKind;
@@ -1124,6 +1125,8 @@ struct NativeQueryState {
     /// it is never cached. Without this cache, an owner's type arguments are re-derived from their displays at every
     /// level of generic nesting, which doubles the work per level.
     native_signature_types: RefCell<HashMap<(String, String), rust_record_reads::RustReadMemo<ResolvedType>>>,
+    /// Outer region slots retained on immutable locals for obligations checked inside their owning body.
+    local_rust_regions: HashMap<CanonicalSymbolId, Vec<String>>,
     /// Completed closed Send and Sync obligations for the selected Rust facts.
     thread_safety: RefCell<native_thread_safety::ThreadSafetyAnswers>,
     /// Native iteration protocol calls already selected by this checker, keyed by owner, trait, method and the

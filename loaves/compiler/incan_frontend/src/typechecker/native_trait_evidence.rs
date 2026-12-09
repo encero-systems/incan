@@ -2,15 +2,17 @@
 
 use std::collections::{HashMap, HashSet};
 
+use incan_lang::interop::capabilities::{RustSizeTrait, rust_size_trait};
+use incan_lang::interop::metadata::{RustNativePredicate, RustNativePredicateRequirement, RustSizeEvidence};
 use incan_lang::interop::{RustImplementedTrait, RustItemKind, RustTraitBound, RustTypeInfo, rust_auto_trait};
 use incan_lang::lang::derives::{self, DeriveId};
 use incan_lang::lang::traits::{self, TraitId};
 
-use super::{ResolvedType, TypeChecker};
+use super::{ResolvedType, TypeChecker, native_trait_regions::regions_in_native_type};
 use crate::ast::{Expr, Span, Spanned};
 use crate::diagnostics::errors::{self, GenericBoundTarget, TypeArgumentOrigin};
 use crate::resolved_type_subst::{substitute_resolved_type, type_param_subst_map};
-use crate::typechecker::derive_requirements::DeriveSupport;
+use crate::typechecker::{derive_requirements::DeriveSupport, helpers::render_resolved_type_as_rust_arg};
 
 impl TypeChecker {
     /// Resolve a checked closed Rust obligation from its exact owner and admitted implementation facts.
@@ -37,18 +39,48 @@ impl TypeChecker {
         arguments: &[ResolvedType],
         value: Option<&Spanned<Expr>>,
     ) -> Option<bool> {
+        self.native_trait_value_proof(ty, path, arguments, value).ok().flatten()
+    }
+
+    /// Return missing evidence separately from disproof and from obligations that remain open by construction.
+    pub(in crate::typechecker) fn native_trait_value_proof(
+        &self,
+        ty: &ResolvedType,
+        path: &str,
+        arguments: &[ResolvedType],
+        value: Option<&Spanned<Expr>>,
+    ) -> Result<Option<bool>, String> {
         if matches!(ty, ResolvedType::Function(..))
             && arguments.is_empty()
             && (self.rust_copy_trait(path) || self.rust_trait_matches(path, TraitId::Clone))
-            && let Some(value) = value
         {
-            return Some(!self.callable_has_environment(value));
+            if let Some(value) = value {
+                return Ok(Some(!self.callable_has_environment(value)));
+            }
+            return Err("the callable's checked storage environment".into());
         }
-        TraitEvidence {
+        let mut evidence = TraitEvidence {
             checker: self,
+            value,
             visiting: HashSet::new(),
+            missing: None,
+        };
+        let proof = evidence.prove_reference(ty, path, arguments, &[]);
+        if proof.is_none()
+            && let Some(missing) = evidence.missing
+            && !self.native_trait_type_is_open(ty)
+            && !arguments.iter().any(|arg| self.native_trait_type_is_open(arg))
+        {
+            return Err(missing);
         }
-        .prove_reference(ty, path, arguments, &[])
+        Ok(proof)
+    }
+
+    /// Include nested source placeholders and the binders retained inside a native type display when deciding
+    /// whether a call requests proof for a concrete carrier.
+    fn native_trait_type_is_open(&self, ty: &ResolvedType) -> bool {
+        matches!(ty, ResolvedType::Unknown | ResolvedType::CallSiteInfer)
+            || Self::mentions_foreign_type_variable(&self.rust_inference_type(ty, &[]), &[])
     }
 
     /// Compare a checked Rust trait identity with the compiler registry's paths for an operation.
@@ -67,7 +99,7 @@ impl TypeChecker {
             .any(|candidate| self.rust_trait_identity(candidate) == wanted)
     }
 
-    /// Apply the same proof at an explicit trait call. A missing proof remains the native compiler's obligation.
+    /// Apply the same proof at an explicit trait call and name missing evidence for a closed obligation.
     pub(in crate::typechecker) fn refuse_disproved_native_trait(
         &mut self,
         ty: &ResolvedType,
@@ -77,8 +109,18 @@ impl TypeChecker {
         callee: &str,
         span: Span,
     ) -> bool {
-        if self.native_trait_value_evidence(ty, path, arguments, value) != Some(false) {
-            return false;
+        match self.native_trait_value_proof(ty, path, arguments, value) {
+            Err(missing) => {
+                self.errors.push(errors::rust_trait_evidence_missing(
+                    &self.diagnostic_source_type(ty),
+                    path,
+                    &missing,
+                    span,
+                ));
+                return true;
+            }
+            Ok(Some(false)) => {}
+            Ok(_) => return false,
         }
         self.errors.push(errors::generic_bound_not_satisfied(
             callee,
@@ -96,7 +138,9 @@ impl TypeChecker {
 /// A proof is scoped to one query. A repeated unresolved predicate is not positive evidence.
 struct TraitEvidence<'checker> {
     checker: &'checker TypeChecker,
+    value: Option<&'checker Spanned<Expr>>,
     visiting: HashSet<TraitQuery>,
+    missing: Option<String>,
 }
 
 /// An exact obligation, with its requested arguments and associated equalities.
@@ -109,6 +153,14 @@ struct TraitQuery {
 }
 
 impl TraitEvidence<'_> {
+    /// Keep a missing input of the requested reference. An opaque subgoal of a conditional implementation is
+    /// still checked by the linked Rust compiler, which can resolve facts beyond the selected declaration set.
+    fn record_requested_missing(&mut self, reason: impl FnOnce() -> String) {
+        if self.visiting.len() == 1 {
+            self.missing.get_or_insert_with(reason);
+        }
+    }
+
     /// Solve a marker or trait reference with no explicit arguments.
     fn prove(&mut self, ty: &ResolvedType, path: &str) -> Option<bool> {
         self.prove_reference(ty, path, &[], &[])
@@ -144,13 +196,12 @@ impl TraitEvidence<'_> {
             if let Some(marker) = rust_auto_trait(&query.identity) {
                 return self.checker.native_thread_safety(ty, marker);
             }
-            match query.identity.as_str() {
-                "core::marker::Sized" | "std::marker::Sized" => return self.prove_sized(ty),
-                "core::marker::PointeeSized"
-                | "core::marker::MetaSized"
-                | "std::marker::PointeeSized"
-                | "std::marker::MetaSized" => return (self.prove_sized(ty) == Some(true)).then_some(true),
-                _ => {}
+            if let Some(size) = rust_size_trait(&query.identity) {
+                let result = self.prove_size(ty, size);
+                if result.is_none() && self.checker.rust_canonical_path_for_receiver_type(ty).is_some() {
+                    self.record_requested_missing(|| format!("the Rust layout required by `{}`", size.path()));
+                }
+                return result;
             }
             if let Some(answer) = self.checker.native_array_trait_evidence(ty, path) {
                 return Some(answer);
@@ -187,12 +238,11 @@ impl TraitEvidence<'_> {
         let trait_record = self.checker.rust_item_metadata_for_path(path);
         let mut trait_templates = &[][..];
         let mut templates_complete = false;
+        let mut compiler_provided = false;
         if let Some(record) = trait_record.as_ref()
             && let RustItemKind::Trait(info) = &record.kind
         {
-            if info.is_auto_trait == Some(true) {
-                return None;
-            }
+            compiler_provided = info.compiler_provided;
             templates_complete = info.implementation_templates_complete
                 || standard_native_path(&query.identity)
                     && (self.checker.rust_copy_trait(path)
@@ -236,6 +286,9 @@ impl TraitEvidence<'_> {
             || !query.arguments.iter().all(closed_scalar)
             || !query.equalities.is_empty()
         {
+            if compiler_provided && !templates_complete {
+                self.record_requested_missing(|| format!("compiler-provided Rust evidence for `{path}`"));
+            }
             None
         } else {
             Some(false)
@@ -252,7 +305,20 @@ impl TraitEvidence<'_> {
         if implementation.type_arguments.len() != query.arguments.len() {
             return None;
         }
-        for (template, actual) in implementation.type_arguments.iter().zip(&query.arguments) {
+        let arguments = implementation.type_arguments.iter().zip(&query.arguments);
+        for (template, actual) in arguments
+            .clone()
+            .filter(|(template, _)| !template.contains(" as "))
+            .chain(arguments.filter(|(template, _)| template.contains(" as ")))
+        {
+            if template.contains(" as ") {
+                let normalized =
+                    self.instantiate_requested_argument(template, &implementation.type_params, &bindings)?;
+                if self.checker.rust_trait_carriers_match(&normalized, actual) {
+                    continue;
+                }
+                return self.disjoint_scalar_argument(&normalized, actual).then_some(false);
+            }
             let template = self.impl_type(template, implementation);
             let known = substitute_resolved_type(&template, &bindings);
             if self.checker.rust_trait_carriers_match(&known, actual) {
@@ -272,15 +338,13 @@ impl TraitEvidence<'_> {
                 .associated_type_bindings
                 .iter()
                 .find(|binding| &binding.name == name)?;
-            let actual = self.impl_type(&binding.value_path, implementation);
-            if !self
-                .checker
-                .rust_trait_carriers_match(&substitute_resolved_type(&actual, &bindings), expected)
-            {
-                return None;
+            let actual =
+                self.instantiate_requested_argument(&binding.value_path, &implementation.type_params, &bindings)?;
+            if !self.checker.rust_trait_carriers_match(&actual, expected) {
+                return self.disjoint_scalar_argument(&actual, expected).then_some(false);
             }
         }
-        self.prove_bounds(implementation, &bindings)
+        self.prove_bounds(implementation, &bindings, &query.subject)
     }
 
     /// A native nominal constructor cannot become a scalar by substituting its payload. Aliases, projections,
@@ -301,6 +365,7 @@ impl TraitEvidence<'_> {
         &mut self,
         implementation: &RustImplementedTrait,
         bindings: &HashMap<String, ResolvedType>,
+        subject: &ResolvedType,
     ) -> Option<bool> {
         let evidence = implementation.predicate_evidence.as_ref();
         let mut unknown = evidence.is_some_and(|evidence| !evidence.complete);
@@ -312,11 +377,24 @@ impl TraitEvidence<'_> {
             unknown = true;
         }
         if let Some(evidence) = evidence {
+            let regions = evidence
+                .self_regions
+                .as_ref()
+                .and_then(|template| self.region_bindings(template, subject));
+            if evidence.self_regions.is_some() && regions.is_none() {
+                self.record_requested_missing(|| "the Rust Self carrier's native region arguments".into());
+                unknown = true;
+            }
             for predicate in &evidence.native_predicates {
-                match predicate.satisfied {
+                match native_predicate_proof(predicate, regions.as_ref()) {
                     Some(true) => {}
                     Some(false) => return Some(false),
-                    None => unknown = true,
+                    None => {
+                        if predicate.requirement.is_some() {
+                            self.record_requested_missing(|| format!("the Rust predicate `{}`", predicate.clause));
+                        }
+                        unknown = true;
+                    }
                 }
             }
             for subject in &evidence.static_types {
@@ -362,18 +440,20 @@ impl TraitEvidence<'_> {
         implementation: &RustImplementedTrait,
         bindings: &HashMap<String, ResolvedType>,
     ) -> Option<bool> {
-        let substitute = |display: &str| substitute_resolved_type(&self.impl_type(display, implementation), bindings);
-        let subject = substitute(&bound.self_type);
+        let subject = self.instantiate_impl_display(&bound.self_type, &implementation.type_params, bindings)?;
         let arguments = bound
             .type_arguments
             .iter()
-            .map(|arg| substitute(arg))
-            .collect::<Vec<_>>();
+            .map(|arg| self.instantiate_impl_display(arg, &implementation.type_params, bindings))
+            .collect::<Option<Vec<_>>>()?;
         let equalities = bound
             .associated_type_bindings
             .iter()
-            .map(|item| (item.name.clone(), substitute(&item.value_path)))
-            .collect::<Vec<_>>();
+            .map(|item| {
+                self.instantiate_impl_display(&item.value_path, &implementation.type_params, bindings)
+                    .map(|value| (item.name.clone(), value))
+            })
+            .collect::<Option<Vec<_>>>()?;
         self.prove_reference(&subject, &bound.path, &arguments, &equalities)
     }
 
@@ -381,6 +461,67 @@ impl TraitEvidence<'_> {
     fn impl_type(&self, display: &str, implementation: &RustImplementedTrait) -> ResolvedType {
         let ty = self.checker.native_rust_signature_type(display, "");
         self.checker.rust_inference_type(&ty, &implementation.type_params)
+    }
+
+    /// Preserve the projected type needed to compare an argument or equality in the requested reference.
+    fn instantiate_requested_argument(
+        &mut self,
+        display: &str,
+        parameters: &[String],
+        bindings: &HashMap<String, ResolvedType>,
+    ) -> Option<ResolvedType> {
+        let resolved = self.instantiate_impl_display(display, parameters, bindings);
+        if resolved.is_none() {
+            self.record_requested_missing(|| format!("the associated type `{display}`"));
+        }
+        resolved
+    }
+
+    /// Normalize a projection only after the template's Rust binders are closed. Ordinary types use structural
+    /// substitution, so a rendered source name never replaces an already resolved native argument.
+    fn instantiate_impl_display(
+        &self,
+        display: &str,
+        parameters: &[String],
+        bindings: &HashMap<String, ResolvedType>,
+    ) -> Option<ResolvedType> {
+        if !display.contains(" as ") {
+            let ty = self.checker.native_rust_signature_type(display, "");
+            let ty = self.checker.rust_inference_type(&ty, parameters);
+            return Some(substitute_resolved_type(&ty, bindings));
+        }
+        let displays = bindings
+            .iter()
+            .map(|(name, ty)| (name.as_str(), render_resolved_type_as_rust_arg(ty)))
+            .collect::<HashMap<_, _>>();
+        let closed = TypeChecker::substitute_rust_binders(display, |name| displays.get(name).map(String::as_str), None);
+        self.checker.rust_projected_type(&closed, 0)
+    }
+
+    /// Bind the native lifetime slots of a selected impl. A recursive predicate can use only its own retained
+    /// regions, since the originating source expression describes the outermost obligation.
+    fn region_bindings(&self, template: &[String], subject: &ResolvedType) -> Option<HashMap<String, String>> {
+        let regions = if self.visiting.len() == 1 {
+            self.value.and_then(|value| self.checker.native_value_regions(value))
+        } else {
+            None
+        };
+        let regions = regions.or_else(|| regions_in_native_type(subject).map(std::borrow::Cow::Owned))?;
+        if regions.len() != template.len() {
+            return None;
+        }
+        let mut bindings = HashMap::new();
+        for (parameter, actual) in template.iter().zip(regions.iter()) {
+            if parameter == "'static" && actual != "'static"
+                || bindings
+                    .get(parameter)
+                    .is_some_and(|earlier| earlier != actual || actual == "'_")
+            {
+                return None;
+            }
+            bindings.insert(parameter.clone(), actual.clone());
+        }
+        Some(bindings)
     }
 
     /// Prove a static lifetime only when the checked type has no erased borrow region.
@@ -490,9 +631,12 @@ impl TraitEvidence<'_> {
         }
     }
 
-    /// Size evidence follows a recorded native layout's final field after substituting its owning type arguments.
-    /// Unknown tails defer to the native compiler.
-    fn prove_sized(&mut self, ty: &ResolvedType) -> Option<bool> {
+    /// Solve builtin layouts directly and follow rustc's recorded size constituent for a native nominal.
+    fn prove_size(&mut self, ty: &ResolvedType, size: RustSizeTrait) -> Option<bool> {
+        if size == RustSizeTrait::PointeeSized {
+            return Some(true);
+        }
+        let accepts_dynamic = size == RustSizeTrait::MetaSized;
         match ty {
             ResolvedType::Int
             | ResolvedType::Float
@@ -505,11 +649,13 @@ impl TraitEvidence<'_> {
             | ResolvedType::Ref(_)
             | ResolvedType::RefMut(_)
             | ResolvedType::Function(_, _) => return Some(true),
-            ResolvedType::RustPath(display) if display == "str" || display.starts_with("dyn ") => return Some(false),
+            ResolvedType::RustPath(display) if display == "str" || display.starts_with("dyn ") => {
+                return Some(accepts_dynamic);
+            }
             ResolvedType::Tuple(items) => {
                 let mut unavailable = false;
                 for item in items {
-                    match self.prove(item, "core::marker::Sized") {
+                    match self.prove(item, size.path()) {
                         Some(false) => return Some(false),
                         Some(true) => {}
                         None => unavailable = true,
@@ -522,15 +668,15 @@ impl TraitEvidence<'_> {
                     Ok(syn::Type::BareFn(_) | syn::Type::Reference(_) | syn::Type::Ptr(_) | syn::Type::Array(_)) => {
                         return Some(true);
                     }
-                    Ok(syn::Type::Slice(_)) => return Some(false),
+                    Ok(syn::Type::Slice(_)) => return Some(accepts_dynamic),
                     _ => {}
                 }
             }
-            ResolvedType::Generic(name, _) if name == "[]" => return Some(false),
+            ResolvedType::Generic(name, _) if name == "[]" => return Some(accepts_dynamic),
             ResolvedType::RustPath(display) if self.checker.rust_array_parts(display).is_some() => return Some(true),
             _ => {}
         }
-        // A transparent alias can erase the path that carries its closed Rust layout proof.
+        // A transparent alias can erase the declaration that records the opaque target's layout.
         if let ResolvedType::RustPath(display) = ty
             && display.contains("::")
             && !display.contains('<')
@@ -538,31 +684,63 @@ impl TraitEvidence<'_> {
                 .checker
                 .known_rust_type_alias_for_path(display)
                 .and_then(|lookup| lookup.into_alias())
-            && let Some(sized) = alias.native_sized
+            && let Some(RustSizeEvidence::Known(sized)) = match size {
+                RustSizeTrait::MetaSized => alias.native_meta_sized,
+                _ => alias.native_sized,
+            }
         {
             return Some(sized);
         }
-        let (owner, _, mut arguments, _) = self.checker.rust_identity_for_type(ty)?;
+        let (owner, mut arguments) = self.size_owner(ty)?;
         let record = self.checker.rust_item_metadata_for_complete_type(&owner)?;
         let RustItemKind::Type(info) = &record.kind else {
             return None;
         };
-        if let Some(sized) = info.native_sized {
-            return Some(sized);
-        }
-        if !info.metadata_completeness.is_complete()
-            || info.alias_target.is_some()
-            || !self.checker.complete_rust_owner_arguments(info, &mut arguments)
-        {
-            return None;
-        }
-        let Some(tail) = info.fields.last() else {
-            return info.metadata_completeness.has_constructible_layout().then_some(true);
+        let evidence = if accepts_dynamic {
+            &info.native_meta_sized
+        } else {
+            &info.native_sized
         };
-        let bindings = type_param_subst_map(&info.type_params, &arguments);
-        let ty = self.checker.native_rust_signature_type(&tail.type_display, &owner);
-        let ty = self.checker.rust_inference_type(&ty, &info.type_params);
-        self.prove(&substitute_resolved_type(&ty, &bindings), "core::marker::Sized")
+        match evidence.as_ref()? {
+            RustSizeEvidence::Known(sized) => Some(*sized),
+            RustSizeEvidence::Requires(display) => {
+                if !self.checker.complete_rust_owner_arguments(info, &mut arguments) {
+                    return None;
+                }
+                let bindings = type_param_subst_map(&info.type_params, &arguments);
+                let tail = self.instantiate_impl_display(display, &info.type_params, &bindings)?;
+                self.prove(&tail, size.path())
+            }
+        }
+    }
+
+    /// Preserve a written alias's declaration and type arguments until its own layout evidence has been read.
+    fn size_owner(&self, ty: &ResolvedType) -> Option<(String, Vec<ResolvedType>)> {
+        let owner = self.checker.rust_canonical_path_for_receiver_type(ty)?;
+        let arguments = self.checker.rust_owner_type_args(ty, &owner).unwrap_or_default();
+        Some((owner, arguments))
+    }
+}
+
+/// Solve a retained clause with the exact native substitutions that made its enclosing impl a candidate.
+fn native_predicate_proof(predicate: &RustNativePredicate, bindings: Option<&HashMap<String, String>>) -> Option<bool> {
+    if let Some(satisfied) = predicate.satisfied {
+        return Some(satisfied);
+    }
+    match predicate.requirement.as_ref()? {
+        RustNativePredicateRequirement::ReferenceOwnership { mutable } => Some(!mutable),
+        RustNativePredicateRequirement::RegionOutlives { longer, shorter } => {
+            let bindings = bindings?;
+            let longer = bindings
+                .get(longer)
+                .map(String::as_str)
+                .or_else(|| (longer == "'static").then_some("'static"))?;
+            let shorter = bindings
+                .get(shorter)
+                .map(String::as_str)
+                .or_else(|| (shorter == "'static").then_some("'static"))?;
+            (longer == "'static" || longer == shorter && longer != "'_").then_some(true)
+        }
     }
 }
 

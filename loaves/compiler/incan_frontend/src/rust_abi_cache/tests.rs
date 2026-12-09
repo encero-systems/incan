@@ -34,8 +34,8 @@ fn predecessor_index(current: &[u8], version: u32) -> Result<Vec<u8>, RustAbiCac
         encode_library_blocks, encode_library_index, encode_library_symbols,
     };
 
-    if version == 15 {
-        // Layout 15 carries the same section shapes but a different declaration payload codec.
+    if version >= 15 {
+        // These layouts share the index sections while their declaration payload codecs differ.
         let mut bytes = current.to_vec();
         bytes[..4].copy_from_slice(&version.to_le_bytes());
         return Ok(bytes);
@@ -236,6 +236,19 @@ fn an_alias_lookup_does_not_restore_the_whole_item() -> Result<(), String> {
 #[test]
 fn abi_items_cases() {
     run_mut_rows(ABI_ITEMS_CASES, items);
+}
+
+/// A library manifest with inline Rust facts carries the old boolean independently of its indexed cache version.
+#[test]
+fn legacy_inline_rust_sizes_remain_known() -> Result<(), serde_json::Error> {
+    use incan_lang::interop::metadata::RustSizeEvidence;
+    for sized in [true, false] {
+        let mut legacy = serde_json::to_value(RustTypeInfo::default())?;
+        legacy["native_sized"] = serde_json::Value::Bool(sized);
+        let info: RustTypeInfo = serde_json::from_value(legacy)?;
+        assert_eq!(info.native_sized, Some(RustSizeEvidence::Known(sized)));
+    }
+    Ok(())
 }
 
 const ABI_ITEMS_CASES: &[MutRow<BTreeMap<String, RustItemMetadata>, String>] = &[
