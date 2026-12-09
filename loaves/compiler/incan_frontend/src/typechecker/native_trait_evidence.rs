@@ -226,8 +226,9 @@ impl TraitEvidence<'_> {
         self.prove_templates(&owner, query, path, Some(info))
     }
 
-    /// Both nominal and trait records can supply templates. Disproof requires closed standard ownership so a
-    /// downstream crate's implementation, absent from the provider ABI, remains possible wherever coherence allows it.
+    /// Both nominal and trait records can supply templates. Disproof requires complete template evidence and
+    /// closed standard types for Self and the trait arguments, since a downstream crate could otherwise supply an
+    /// implementation.
     fn prove_templates(
         &mut self,
         owner: &ResolvedType,
@@ -282,8 +283,11 @@ impl TraitEvidence<'_> {
                 },
                 |info| info.metadata_completeness.has_trait_impls(),
             )
-            || !self.closed_standard_owner(owner)
-            || !query.arguments.iter().all(closed_scalar)
+            || !self.closed_standard_type(owner)
+            || !query
+                .arguments
+                .iter()
+                .all(|argument| self.closed_standard_type(argument))
             || !query.equalities.is_empty()
         {
             if compiler_provided && !templates_complete {
@@ -552,13 +556,10 @@ impl TraitEvidence<'_> {
         .then_some(true)
     }
 
-    /// A standard-only owner cannot contain a downstream-local type that would authorize an additional impl.
+    /// A closed standard type cannot contain a downstream-local type that would authorize an additional impl.
     /// A nested source argument can retain the local spelling of an imported native owner.
-    fn closed_standard_owner(&self, ty: &ResolvedType) -> bool {
-        if matches!(
-            ty,
-            ResolvedType::Int | ResolvedType::Float | ResolvedType::Numeric(_) | ResolvedType::Bool
-        ) {
+    fn closed_standard_type(&self, ty: &ResolvedType) -> bool {
+        if closed_scalar(ty) {
             return true;
         }
         let Some((base, definition, arguments, _)) = self.checker.rust_identity_for_type(ty) else {
@@ -571,7 +572,7 @@ impl TraitEvidence<'_> {
                     .checker
                     .rust_canonical_path_for_nominal_receiver(path, None)
                     .is_some_and(|path| standard_native_path(&path));
-        standard && arguments.iter().all(|arg| self.closed_standard_owner(arg))
+        standard && arguments.iter().all(|argument| self.closed_standard_type(argument))
     }
 
     /// Selected Incan representations supply ordinary derivation facts without consulting a foreign owner's ABI.
