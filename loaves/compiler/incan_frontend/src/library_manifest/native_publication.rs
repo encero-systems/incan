@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use incan_lang::interop::metadata::rust_thread_safety_owner;
 use incan_lang::interop::{RustItemKind, RustItemMetadata, RustVisibility};
 use internal_models_native::library_declaration_rows::{
     LibraryDeclarationKey, LibraryDeclarationKind, LibraryDeclarationRow, decode_library_declaration,
@@ -29,6 +30,7 @@ const PATH_INDEX: &str = "native-paths/3";
 pub(crate) const NATIVE_RECORD_REVISION: &str = "crumb:sha256:";
 const TYPE_INDEX: &str = "native-type-names";
 const SYNTHETIC_ORDINAL: usize = REACHABLE_DECLARATION_ORDINAL + 1;
+const THREAD_SAFETY_FIELD: &str = "thread_safety";
 
 /// Exact Rust facts selected for a definition while building its library's record set.
 struct Definition<'a> {
@@ -40,6 +42,7 @@ struct Definition<'a> {
 #[derive(Default)]
 struct NativeLibrary<'a> {
     definitions: BTreeMap<&'a LibraryDeclarationKey, Definition<'a>>,
+    thread_safety: BTreeMap<&'a LibraryDeclarationKey, &'a RustItemMetadata>,
     aliases: BTreeMap<&'a LibraryDeclarationKey, Definition<'a>>,
     paths: BTreeMap<&'a str, &'a LibraryDeclarationKey>,
     metadata: BTreeMap<&'a str, &'a RustItemMetadata>,
@@ -234,7 +237,7 @@ fn collect_libraries<'a>(
         if facts.declarations.contains_key(path) {
             continue;
         }
-        let owner = incan_lang::interop::metadata::rust_thread_safety_owner(path).unwrap_or(path);
+        let owner = rust_thread_safety_owner(path).unwrap_or(path);
         let library = owner.split("::").next().unwrap_or(owner);
         let library = if !libraries.contains_key(library) && !owner.contains("::") {
             "core"
@@ -261,8 +264,11 @@ fn preferred(candidate: &Definition<'_>, existing: &Definition<'_>) -> bool {
 }
 
 impl<'a> NativeLibrary<'a> {
-    /// Keep a single defining row when rustc describes the same item through multiple paths.
+    /// Keep the defining signature and its distinct thread-safety evidence once per declaration.
     fn insert_definition(&mut self, declaration: &'a NativeDeclaration, item: &'a RustItemMetadata) {
+        if matches!(item.kind, RustItemKind::ThreadSafety(_)) {
+            self.thread_safety.insert(&declaration.definition, item);
+        }
         let selected = Definition { declaration, item };
         let definition = self
             .definitions
@@ -296,7 +302,8 @@ impl<'a> NativeLibrary<'a> {
             });
         }
         for (key, definition) in self.definitions {
-            records.push(native_record(key, definition.definition_row()?)?);
+            let evidence = self.thread_safety.get(key).copied();
+            records.push(native_record(key, definition.definition_row(evidence)?)?);
         }
         for (key, binding) in self.aliases {
             records.push(native_record(key, binding.alias_row()?)?);
@@ -333,13 +340,26 @@ impl<'a> NativeLibrary<'a> {
 }
 
 impl Definition<'_> {
-    /// Retain the actual definition facts, including the native body digest rustc exposed to consumers.
-    fn definition_row(&self) -> Result<LibraryDeclarationRow, LibraryManifestError> {
+    /// Retain the checked signature, its auto-trait evidence, and the body digest that rustc exposes to consumers.
+    fn definition_row(
+        &self,
+        evidence: Option<&RustItemMetadata>,
+    ) -> Result<LibraryDeclarationRow, LibraryManifestError> {
         let signature = NativeSignature {
             path: self.item.definition_path.as_deref(),
-            kind: &self.item.kind,
+            kind: (!matches!(self.item.kind, RustItemKind::ThreadSafety(_))).then_some(&self.item.kind),
         };
         let mut signature = project_metadata(&signature).map_err(invalid)?;
+        if let Some(item) = evidence {
+            let thread_safety = NativeSignature {
+                path: item.definition_path.as_deref(),
+                kind: &item.kind,
+            };
+            signature_fields(&mut signature)?.push(MetadataEntry {
+                key: THREAD_SAFETY_FIELD.into(),
+                value: project_metadata(&thread_safety).map_err(invalid)?,
+            });
+        }
         let storage = if self.declaration.definition.kind == LibraryDeclarationKind::TypeAlias {
             let fields = type_signature_fields(&mut signature)?;
             let mut alias = fields
@@ -389,21 +409,22 @@ impl Definition<'_> {
     }
 }
 
+/// Borrow the checked signature's fields before choosing the declaration projection that consumes them.
+fn signature_fields(signature: &mut Metadata) -> Result<&mut Vec<MetadataEntry>, LibraryManifestError> {
+    match signature {
+        Metadata::Map(fields) => Ok(fields),
+        _ => Err(invalid("native declaration has no checked signature fields")),
+    }
+}
+
 /// Find the checked type payload without reconstructing the type's methods or implementations.
 fn type_signature_fields(signature: &mut Metadata) -> Result<&mut Vec<MetadataEntry>, LibraryManifestError> {
-    /// Borrow the named children of a checked record node.
-    fn fields(value: &mut Metadata) -> Option<&mut Vec<MetadataEntry>> {
-        match value {
-            Metadata::Map(fields) => Some(fields),
-            _ => None,
-        }
-    }
-
-    let kind = fields(signature)
-        .and_then(|signature| signature.iter_mut().find(|field| field.key == "kind"))
-        .and_then(|kind| fields(&mut kind.value));
+    let kind = signature_fields(signature)?
+        .iter_mut()
+        .find(|field| field.key == "kind")
+        .and_then(|kind| signature_fields(&mut kind.value).ok());
     kind.and_then(|kind| kind.iter_mut().find(|field| field.key == "Type"))
-        .and_then(|ty| fields(&mut ty.value))
+        .and_then(|ty| signature_fields(&mut ty.value).ok())
         .ok_or_else(|| invalid("native type alias has no checked type signature"))
 }
 
@@ -607,17 +628,19 @@ impl NativeLibraryReader {
         };
         let binding = self.read_definition(defining_library(key)?, key)?;
         let exported = binding.exported;
-        if key.kind != LibraryDeclarationKind::Alias {
-            return restore_native(path, key.clone(), binding, exported, None, project, keep_signature).map(Some);
-        }
-        let alias = NativeAliasBinding {
-            key: key.clone(),
-            library: binding.library,
-            definition_path: fact_value::decode_embedded(binding.signature)?,
+        let (key, row, alias) = if key.kind == LibraryDeclarationKind::Alias {
+            let alias = NativeAliasBinding {
+                key: key.clone(),
+                library: binding.library,
+                definition_path: fact_value::decode_embedded(binding.signature)?,
+            };
+            let target = alias_target(binding.references)?;
+            let definition = self.read_definition(defining_library(&target)?, &target)?;
+            (target, definition, Some(alias))
+        } else {
+            (key.clone(), binding, None)
         };
-        let target = alias_target(binding.references)?;
-        let definition = self.read_definition(defining_library(&target)?, &target)?;
-        restore_native(path, target, definition, exported, Some(alias), project, keep_signature).map(Some)
+        restore_native(path, key, row, exported, alias, project, keep_signature).map(Some)
     }
 
     /// Resolve a checked alias's small target payload without restoring the definition's full signature.
@@ -806,7 +829,7 @@ fn defining_library(key: &LibraryDeclarationKey) -> Result<&str, LibraryManifest
         .ok_or_else(|| invalid("native definition has no crate identity"))
 }
 
-/// Move the selected signature and layout into the existing checked Rust lookup representation.
+/// Move the selected signature or thread-safety projection and layout into the checked Rust lookup.
 fn restore_native(
     path: &str,
     key: LibraryDeclarationKey,
@@ -822,8 +845,19 @@ fn restore_native(
         changed.set(changed.get() || changed_text.is_some());
         changed_text
     };
+    let thread_lookup = rust_thread_safety_owner(path).is_some();
     let mut metadata = read_embedded(row.signature).map_err(invalid)?;
-    let storage = if key.kind == LibraryDeclarationKind::TypeAlias {
+    let fields = signature_fields(&mut metadata)?;
+    let evidence = fields
+        .iter()
+        .position(|field| field.key == THREAD_SAFETY_FIELD)
+        .map(|index| fields.remove(index).value);
+    if thread_lookup {
+        metadata = evidence.ok_or_else(|| invalid("native declaration has no thread-safety evidence"))?;
+    }
+    let storage = if thread_lookup {
+        None
+    } else if key.kind == LibraryDeclarationKind::TypeAlias {
         let stored = row
             .storage
             .ok_or_else(|| invalid("native type alias has no target payload"))?;
