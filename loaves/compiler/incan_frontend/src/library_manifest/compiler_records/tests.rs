@@ -85,7 +85,7 @@ fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std
         .ok_or("missing checking interface")?;
     assert_eq!(signature.len(), 1);
     assert_eq!(signature[0]["name"], "Price");
-    let without_install = manifest.encode_publication_marker()?;
+    let without_install = manifest.publication_header()?;
 
     let checked = typechecker::TypeChecker::new().loaf_install_record("prices", &manifest);
     assert!(checked.modules.iter().any(|module| {
@@ -98,17 +98,17 @@ fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std
     let value = record.record.value.clone();
     let key = record.record.key();
     let revision = sha256_hex(&value);
-    let encoded = manifest.encode_publication_marker()?;
+    let encoded = manifest.publication_header()?;
     assert_ne!(without_install, encoded);
-    let marker: serde_json::Value = serde_json::from_str(&encoded)?;
-    assert_eq!(marker["install_record_digest"], revision);
+    let marker = super::super::fact_set::LibraryPublicationHeader::decode(&encoded)?;
+    assert_eq!(marker.install_record_digest.as_deref(), Some(revision.as_str()));
     fs::write(&path, &encoded)?;
     let prepared = manifest.prepare_loaf_facts(&encoded, Some(record))?;
     fs::write(path.with_extension(FACT_SET_EXTENSION), &prepared.records)?;
     let facts = prepared.receipt;
     fs::write(&sidecar, &facts)?;
 
-    let manifest_digest = sha256_hex(encoded.as_bytes());
+    let manifest_digest = sha256_hex(&encoded);
     let record = read_published_install_record(&path, "prices", &manifest_digest, &revision)?;
     let converted = manifest.compiler_records_with_install(&manifest_digest, Some(record))?;
     let selected = converted

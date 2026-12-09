@@ -44,7 +44,7 @@ use incan_frontend::registry_metadata::{
     CHECKED_REGISTRY_METADATA_SCHEMA_VERSION, CheckedRegistryMetadataModule, CheckedRegistryMetadataPackage,
     CheckedRegistryPackageIdentity, collect_checked_registry_metadata, materialize_registry_reexport_projections,
 };
-use incan_frontend::rust_abi_cache::{LibraryDeclarationKey, LibraryDeclarationKind, NativeDeclaration};
+use incan_frontend::rust_abi_cache::NativeDeclaration;
 use incan_frontend::typechecker::{TypeCheckInfo, TypeChecker};
 use incan_lang::interop::{RustItemKind, RustItemMetadata};
 use incan_semantics_core::body_ir::BodyIrModule;
@@ -66,13 +66,12 @@ pub struct PreparedLoafPublication {
     surface: Vec<u8>,
     checked_bodies: Vec<u8>,
     graph: Option<Vec<u8>>,
-    rust_abi: Option<Vec<u8>>,
     closure: Vec<u8>,
     /// The semantic facts consumers that only compile against this library are keyed on (RFC 179), bound to the
     /// manifest bytes by their digest.
     facts: Vec<u8>,
     fact_set: Vec<u8>,
-    manifest: String,
+    manifest: Vec<u8>,
 }
 
 impl PreparedLoafPublication {
@@ -106,19 +105,13 @@ impl PreparedLoafPublication {
             fs::remove_file(&graph_path)
                 .map_err(|error| CliError::failure(format!("cannot withdraw {}: {error}", graph_path.display())))?;
         }
-        if let Some(rust_abi) = self.rust_abi {
-            write(format!("{}.rustabi", artifact_stem(&self.name)), &rust_abi)?;
-        }
         write(format!("{}.native.json", artifact_stem(&self.name)), &self.closure)?;
         write(
             format!("{}.{FACT_SET_EXTENSION}", artifact_stem(&self.name)),
             &self.fact_set,
         )?;
         write(format!("{}.incnfacts", artifact_stem(&self.name)), &self.facts)?;
-        write(
-            format!("{}.incnlib", artifact_stem(&self.name)),
-            self.manifest.as_bytes(),
-        )
+        write(format!("{}.incnlib", artifact_stem(&self.name)), &self.manifest)
     }
 }
 
@@ -607,7 +600,11 @@ pub fn prepare_loaf_publication(
         receiver_section,
     });
     let index_reexports = install.is_some();
-    let rust_abi = prepare_rust_abi_cache(&mut manifest, index_reexports)?;
+    retain_public_rust_paths(&mut manifest);
+    let rust_records = manifest
+        .prepare_native_records()
+        .map_err(|error| CliError::failure(error.to_string()))?;
+    let has_rust = !rust_records.is_empty();
 
     // ---- Native closure and manifest ----
     let published = closure
@@ -616,21 +613,26 @@ pub fn prepare_loaf_publication(
     let closure = serde_json::to_vec_pretty(&published)
         .map_err(|error| CliError::failure(format!("cannot encode the native closure of {name}: {error}")))?;
     let install = install
-        .map(|install| manifest.prepare_install_record(install, index_reexports && rust_abi.is_some()))
+        .map(|install| manifest.prepare_install_record(install, index_reexports && has_rust))
         .transpose()
         .map_err(|error| CliError::failure(format!("cannot encode the install record of {name}: {error}")))?;
     let encoded = manifest
-        .encode_publication_marker()
+        .publication_header()
         .map_err(|error| CliError::failure(format!("invalid library publication for {name}: {error}")))?;
     let facts = manifest
-        .prepare_loaf_publication_facts(&encoded, install, Some(&surface), Some(&declaration_facts))
+        .prepare_loaf_publication_facts(
+            &encoded,
+            install,
+            Some(&surface),
+            Some(&declaration_facts),
+            rust_records,
+        )
         .map_err(|error| CliError::failure(format!("cannot encode the facts of {name}: {error}")))?;
     Ok(PreparedLoafPublication {
         name,
         surface,
         checked_bodies,
         graph: graph.map(<[u8]>::to_vec),
-        rust_abi,
         closure,
         manifest: encoded,
         facts: facts.receipt,
@@ -651,47 +653,19 @@ pub fn write_loaf(
     prepare_loaf_publication(dir, manifest, surface, closure, anchors, graph, None)?.write(dir)
 }
 
-/// Publish native facts through the indexed ABI codec. An install sidecar lets a consumer select explicit Rust
-/// re-exports from that index. Keep their inline representation for consumers that read the manifest contract.
-fn prepare_rust_abi_cache(manifest: &mut LibraryManifest, index_reexports: bool) -> CliResult<Option<Vec<u8>>> {
-    let public = manifest
+/// Mark the native paths that enter a consumer's public name resolution before its own Rust scope.
+fn retain_public_rust_paths(manifest: &mut LibraryManifest) {
+    let Some(abi) = &mut manifest.rust_abi else { return };
+    abi.binding_paths = manifest
         .contract_metadata
         .identity_graph
         .exports
         .iter()
         .filter_map(|export| {
             let path = export.target_path()?;
-            (path.first().is_some_and(|root| root == "rust"))
-                .then(|| (path[1..].join("::"), export.public_path.join("::")))
+            (path.first().is_some_and(|root| root == "rust")).then(|| path[1..].join("::"))
         })
-        .collect::<BTreeMap<_, _>>();
-    let Some(abi) = &mut manifest.rust_abi else {
-        return Ok(None);
-    };
-    let indexed = abi
-        .items
-        .iter()
-        .filter(|item| index_reexports || !public.contains_key(&item.canonical_path))
-        .map(|item| (item.canonical_path.as_str(), item))
-        .collect::<BTreeMap<_, _>>();
-    if indexed.is_empty() {
-        return Ok(None);
-    }
-    for (path, identity) in &public {
-        if let Some(declaration) = abi.declarations.get_mut(path) {
-            declaration.alias = Some(LibraryDeclarationKey {
-                kind: LibraryDeclarationKind::Alias,
-                identity: identity.clone(),
-            });
-            declaration.exporting_library = Some(manifest.name.clone());
-        }
-    }
-    let bytes =
-        incan_frontend::rust_abi_cache::encode_selected_rust_abi_entries(indexed.into_iter(), &abi.declarations)
-            .map_err(CliError::failure)?;
-    abi.items.retain(|item| public.contains_key(&item.canonical_path));
-    abi.cache_digest = Some(format!("sha256:{:x}", Sha256::digest(&bytes)));
-    Ok(Some(bytes))
+        .collect();
 }
 
 /// Record the lowering's actual native union definitions in the manifest that authenticates their rlib. The semantic

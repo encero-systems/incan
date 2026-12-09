@@ -450,7 +450,7 @@ fn indexed_loaf(
     manifest.rust_abi = Some(abi);
     let record = TypeChecker::new().loaf_install_record("indexed", &manifest);
     let sidecar = manifest.prepare_install_record(&record, true)?;
-    let encoded = manifest.encode_publication_marker()?;
+    let encoded = manifest.publication_header()?;
     let facts = manifest.prepare_loaf_facts(&encoded, Some(sidecar))?;
     fs::write(directory.join("indexed.incnlib"), &encoded)?;
     fs::write(directory.join("indexed.rustabi"), bytes)?;
@@ -525,7 +525,7 @@ fn rust_extraction_follows_only_consumer_observable_private_bodies() -> TestResu
     let requested = BTreeSet::from(["provider_native".to_owned()]);
     incan_frontend::library_manifest::write_rust_library_records(&records, &requested, &facts)?;
     let published = records.join("provider_native").join("provider_native.incnlib");
-    let (mut set, marker) = incan_frontend::library_manifest::fact_set::PublishedFactSet::from_marker(&published)?;
+    let (mut set, marker) = incan_frontend::library_manifest::fact_set::PublishedFactSet::from_publication(&published)?;
     for (name, body_visible) in [
         ("generic", true),
         ("inlined", true),

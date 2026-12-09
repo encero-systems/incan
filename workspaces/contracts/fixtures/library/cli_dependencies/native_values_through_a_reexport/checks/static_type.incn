@@ -1,0 +1,9 @@
+"""Check the value type of the re-exported Rust static."""
+
+from pub::surface import SUFFIX
+
+
+def main() -> None:
+    """Use the static through its alias during type checking."""
+    label: str = "63" + SUFFIX
+    println(label)
