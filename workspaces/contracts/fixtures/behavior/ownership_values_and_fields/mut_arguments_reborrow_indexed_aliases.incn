@@ -1,0 +1,25 @@
+# behavior: A mut parameter writes through explicit and inferred list and dictionary aliases (#3851).
+# expect-stdout:
+#   explicit inferred
+#   dictionary
+
+model Item:
+    pub value: str
+
+
+def change(mut item: Item, value: str) -> None:
+    item.value = value
+
+
+def main() -> None:
+    mut items = [Item(value="before"), Item(value="before")]
+    mut explicit: BorrowedMut[Item] = items[0]
+    change(explicit, "explicit")
+    mut inferred = items[1]
+    change(inferred, "inferred")
+    println(f"{items[0].value} {items[1].value}")
+
+    mut mapping = {"key": Item(value="before")}
+    mut entry: BorrowedMut[Item] = mapping["key"]
+    change(entry, "dictionary")
+    println(mapping["key"].value)

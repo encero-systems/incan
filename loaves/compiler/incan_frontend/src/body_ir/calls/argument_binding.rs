@@ -217,18 +217,20 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// the caller, as the emitted route's `&mut T` does, so the argument is borrowed mutably instead of copied or
     /// moved: the caller keeps owning it (an operand that had selected a move is un-moved, so the caller still
     /// drops it) and sees the callee's changes. A scalar `Copy` argument stays a copy, matching the emitted route's
-    /// by-value `mut` scalar, and a compiler temporary keeps its move, since no caller can observe writes to it.
+    /// by-value `mut` scalar. A temporary owner keeps its move, but a retained indexed alias lends through its
+    /// temporary reference because the caller still owns the indexed value.
     pub(in crate::body_ir) fn borrow_for_mut_parameter(&mut self, operand: bir::Operand) -> bir::Operand {
         let operand = self.copy_nominal_mut_argument(operand, None);
         let bir::Operand::Place(mut source) = operand else {
             return operand;
         };
-        let is_temporary = source
-            .place
-            .local_id()
-            .and_then(|local| self.locals.get(local.index()))
-            .is_some_and(|decl| matches!(decl.origin, bir::LocalOrigin::Temporary));
-        if is_temporary
+        let is_temporary_owner = source.place.local_id().is_some_and(|local| {
+            self.locals
+                .get(local.index())
+                .is_some_and(|decl| matches!(decl.origin, bir::LocalOrigin::Temporary))
+                && !self.indexed_alias_sources.contains_key(&local)
+        });
+        if is_temporary_owner
             || !matches!(
                 source.fact,
                 bir::OwnershipFact::Move | bir::OwnershipFact::Clone | bir::OwnershipFact::Borrow

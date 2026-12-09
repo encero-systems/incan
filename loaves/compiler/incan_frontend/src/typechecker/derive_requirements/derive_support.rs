@@ -131,7 +131,10 @@ impl TypeChecker {
                 if let Some(collection) = collection_type_id(name) {
                     return self.collection_derive_support(ty, collection, args, derive, assumed, visiting);
                 }
-                if let Some(surface_type) = self.surface_type_named(name) {
+                if let Some(surface_type) = self
+                    .surface_type_named(name)
+                    .or_else(|| surface_types::from_runtime_rust_path(name))
+                {
                     return self.surface_derive_support(ty, surface_type, args, derive, assumed, visiting);
                 }
                 if derive == DeriveId::Clone && self.rust_identity_for_type(ty).is_some() {
@@ -189,16 +192,12 @@ impl TypeChecker {
         }
     }
 
-    /// Report whether available native templates include an owned Clone candidate for a foreign field or rusttype.
-    /// Missing or partial metadata remains unknown. No candidate is a storage-admission refusal, never proof that
-    /// the Rust type lacks Clone: extraction may omit unsupported implementation shapes.
+    /// Report whether available native templates include an owned Clone candidate for a Rust carrier or rusttype.
+    /// Missing or partial metadata remains unknown. Extraction may omit unsupported implementation shapes, so
+    /// absent evidence cannot authorize a copy.
     pub(in crate::typechecker) fn native_field_clone_candidate(&self, ty: &ResolvedType) -> Option<bool> {
         let underlying = self.rusttype_native_target(ty);
-        let native = match (ty, underlying.as_ref()) {
-            (ResolvedType::RustPath(_), _) => ty,
-            (_, Some(native)) => native,
-            _ => return None,
-        };
+        let native = underlying.as_ref().unwrap_or(ty);
         let (path, _, _, _) = self.rust_identity_for_type(native)?;
         let metadata = self.rust_item_metadata_for_complete_type(&path)?;
         let RustItemKind::Type(info) = &metadata.kind else {
@@ -343,7 +342,9 @@ impl TypeChecker {
                     self.automatic_nominal_derive(name, &en.derives, &en.traits, derive, false)
                 }
             }
-            TypeInfo::Newtype(newtype) if newtype.is_rusttype => None,
+            TypeInfo::Newtype(newtype) if newtype.is_rusttype => {
+                return self.rusttype_derive_support(ty, derive, assumed, visiting);
+            }
             TypeInfo::Newtype(newtype) => self
                 .newtype_derive(name, newtype, derive, visiting)
                 .map(|derived| derived || Self::dunder_provides(name, &newtype.type_params, &newtype.methods, derive)),
@@ -355,6 +356,30 @@ impl TypeChecker {
             None if self.operator_only_comparison(ty, derive).is_some() => DeriveSupport::Missing(ty.clone()),
             None => DeriveSupport::Unknown,
         }
+    }
+
+    /// A transparent rusttype has the backing type's capabilities. Use the registry for known runtime carriers
+    /// and retained native evidence for foreign carriers, including a complete inventory without a Clone candidate.
+    fn rusttype_derive_support(
+        &self,
+        ty: &ResolvedType,
+        derive: DeriveId,
+        assumed: &[String],
+        visiting: &mut Vec<String>,
+    ) -> DeriveSupport {
+        if let Some((path, _, arguments, _)) = self.rust_identity_for_type(ty)
+            && let Some(surface) = surface_types::from_runtime_rust_path(&path)
+        {
+            return self.surface_derive_support(ty, surface, &arguments, derive, assumed, visiting);
+        }
+        let support = self.native_derive_support(ty, derive);
+        if support == DeriveSupport::Unknown
+            && derive == DeriveId::Clone
+            && self.native_field_clone_candidate(ty) == Some(false)
+        {
+            return DeriveSupport::Missing(ty.clone());
+        }
+        support
     }
 
     /// Whether a private adapter class with direct Rust state omits automatic Debug. Explicit or implied Debug stays
