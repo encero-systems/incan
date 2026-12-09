@@ -41,6 +41,14 @@ impl TypeChecker {
             .any(|candidate| self.rust_trait_identity(candidate) == identity)
     }
 
+    /// Identify native Copy before applying ownership rules to a concrete carrier.
+    pub(super) fn rust_copy_trait(&self, path: &str) -> bool {
+        let wanted = self.rust_trait_identity(path);
+        derives::rust_ownership_trait_paths(DeriveId::Copy)
+            .iter()
+            .any(|candidate| self.rust_trait_identity(candidate) == wanted)
+    }
+
     /// Apply the same proof at an explicit trait call. A missing proof remains the native compiler's obligation.
     pub(in crate::typechecker) fn refuse_disproved_native_trait(
         &mut self,
@@ -168,7 +176,7 @@ impl TraitEvidence<'_> {
             }
             templates_complete = info.implementation_templates_complete
                 || standard_native_path(&query.identity)
-                    && (self.is_copy_trait(path)
+                    && (self.checker.rust_copy_trait(path)
                         || self.checker.rust_trait_matches(path, TraitId::Clone)
                         || self.checker.rust_trait_matches(path, TraitId::Eq));
             trait_templates = info.implementations.as_slice();
@@ -180,6 +188,12 @@ impl TraitEvidence<'_> {
                 continue;
             }
             let Some(bindings) = self.checker.rust_impl_self_bindings(implementation, owner) else {
+                // Incomplete projections can normalize to this owner. An exact native item may also have
+                // a qualified spelling, as with a struct declared inside a trait method.
+                unknown |= implementation
+                    .predicate_evidence
+                    .as_ref()
+                    .is_some_and(|evidence| !evidence.complete && implementation.self_type.contains(" as "));
                 continue;
             };
             match self.prove_implementation(implementation, bindings, query) {
@@ -200,7 +214,7 @@ impl TraitEvidence<'_> {
                 |info| info.metadata_completeness.has_trait_impls(),
             )
             || !self.closed_standard_owner(owner)
-            || !query.arguments.is_empty()
+            || !query.arguments.iter().all(closed_scalar)
             || !query.equalities.is_empty()
         {
             None
@@ -221,6 +235,13 @@ impl TraitEvidence<'_> {
         }
         for (template, actual) in implementation.type_arguments.iter().zip(&query.arguments) {
             let template = self.impl_type(template, implementation);
+            let known = substitute_resolved_type(&template, &bindings);
+            if closed_scalar(&known) && closed_scalar(actual) {
+                if !self.checker.rust_trait_carriers_match(&known, actual) {
+                    return Some(false);
+                }
+                continue;
+            }
             self.checker.infer_type_param_bindings(&template, actual, &mut bindings);
             let expected = substitute_resolved_type(&template, &bindings);
             if !self.checker.rust_trait_carriers_match(&expected, actual) {
@@ -285,7 +306,7 @@ impl TraitEvidence<'_> {
     /// Source callable types share a signature across distinct closure environments, so their Copy and Clone
     /// obligations still need the native closure which owns the captures.
     fn builtin_ownership(&self, ty: &ResolvedType, path: &str) -> Option<bool> {
-        if !self.is_copy_trait(path) && !self.checker.rust_trait_matches(path, TraitId::Clone) {
+        if !self.checker.rust_copy_trait(path) && !self.checker.rust_trait_matches(path, TraitId::Clone) {
             return None;
         }
         match ty {
@@ -359,6 +380,7 @@ impl TraitEvidence<'_> {
     }
 
     /// A standard-only owner cannot contain a downstream-local type that would authorize an additional impl.
+    /// A nested source argument can retain the local spelling of an imported native owner.
     fn closed_standard_owner(&self, ty: &ResolvedType) -> bool {
         if matches!(
             ty,
@@ -370,7 +392,13 @@ impl TraitEvidence<'_> {
             return false;
         };
         let path = definition.as_deref().unwrap_or(&base);
-        standard_native_path(path) && arguments.iter().all(|arg| self.closed_standard_owner(arg))
+        let standard = standard_native_path(path)
+            || !path.contains("::")
+                && self
+                    .checker
+                    .rust_canonical_path_for_nominal_receiver(path, None)
+                    .is_some_and(|path| standard_native_path(&path));
+        standard && arguments.iter().all(|arg| self.closed_standard_owner(arg))
     }
 
     /// Selected Incan representations supply ordinary derivation facts without consulting a foreign owner's ABI.
@@ -387,7 +415,7 @@ impl TraitEvidence<'_> {
             DeriveId::Clone
         } else if self.checker.rust_trait_matches(path, TraitId::Eq) {
             DeriveId::Eq
-        } else if self.is_copy_trait(path) {
+        } else if self.checker.rust_copy_trait(path) {
             return self.prove_copy_carrier(ty, path);
         } else {
             return None;
@@ -401,14 +429,6 @@ impl TraitEvidence<'_> {
             DeriveSupport::Missing(_) => Some(false),
             DeriveSupport::Unknown => None,
         }
-    }
-
-    /// Match the registry's Rust Copy identity before using compiler-known structural rules.
-    fn is_copy_trait(&self, path: &str) -> bool {
-        let wanted = self.checker.rust_trait_identity(path);
-        derives::rust_ownership_trait_paths(DeriveId::Copy)
-            .iter()
-            .any(|candidate| self.checker.rust_trait_identity(candidate) == wanted)
     }
 
     /// Rust copies a shared reference independently of its referent. A mutable source borrow does not thereby
@@ -454,6 +474,17 @@ impl TraitEvidence<'_> {
             | ResolvedType::RefMut(_)
             | ResolvedType::Function(_, _) => return Some(true),
             ResolvedType::RustPath(display) if display == "str" || display.starts_with("dyn ") => return Some(false),
+            ResolvedType::Tuple(items) => {
+                let mut unavailable = false;
+                for item in items {
+                    match self.prove(item, "core::marker::Sized") {
+                        Some(false) => return Some(false),
+                        Some(true) => {}
+                        None => unavailable = true,
+                    }
+                }
+                return (!unavailable).then_some(true);
+            }
             ResolvedType::RustPath(display) if display.starts_with(['&', '*', '[']) || display.contains("fn") => {
                 match syn::parse_str::<syn::Type>(display) {
                     Ok(syn::Type::BareFn(_) | syn::Type::Reference(_) | syn::Type::Ptr(_) | syn::Type::Array(_)) => {
@@ -479,7 +510,7 @@ impl TraitEvidence<'_> {
         {
             return Some(sized);
         }
-        let (owner, _, arguments, _) = self.checker.rust_identity_for_type(ty)?;
+        let (owner, _, mut arguments, _) = self.checker.rust_identity_for_type(ty)?;
         let record = self.checker.rust_item_metadata_for_complete_type(&owner)?;
         let RustItemKind::Type(info) = &record.kind else {
             return None;
@@ -487,17 +518,28 @@ impl TraitEvidence<'_> {
         if let Some(sized) = info.native_sized {
             return Some(sized);
         }
-        if !info.metadata_completeness.has_trait_impls() || info.alias_target.is_some() {
+        if !info.metadata_completeness.is_complete()
+            || info.alias_target.is_some()
+            || !self.checker.complete_rust_owner_arguments(info, &mut arguments)
+        {
             return None;
         }
         let Some(tail) = info.fields.last() else {
-            return Some(true);
+            return info.metadata_completeness.has_constructible_layout().then_some(true);
         };
         let bindings = type_param_subst_map(&info.type_params, &arguments);
         let ty = self.checker.native_rust_signature_type(&tail.type_display, &owner);
         let ty = self.checker.rust_inference_type(&ty, &info.type_params);
         self.prove(&substitute_resolved_type(&ty, &bindings), "core::marker::Sized")
     }
+}
+
+/// An exact scalar cannot normalize through a projection or name an owner local to a downstream crate.
+fn closed_scalar(ty: &ResolvedType) -> bool {
+    matches!(
+        ty,
+        ResolvedType::Int | ResolvedType::Float | ResolvedType::Numeric(_) | ResolvedType::Bool
+    )
 }
 
 /// Whether Rust's standard crates own the identity in this ABI.

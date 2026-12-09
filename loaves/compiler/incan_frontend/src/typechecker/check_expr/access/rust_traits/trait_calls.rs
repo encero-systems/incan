@@ -143,7 +143,7 @@ impl TypeChecker {
 
     /// Infer a receiver-free trait function's Self from its destination and its declared method binders from inputs.
     /// Close associated projections before validation, retaining source declaration types structurally rather than
-    /// replacing an inferred model with a parsed Rust display. Rustc verifies the selected native trait obligations.
+    /// replacing an inferred model with a parsed Rust display. Refuse an obligation disproved by retained facts.
     pub(in crate::typechecker::check_expr::access) fn resolve_rust_trait_associated_call(
         &mut self,
         call: &RustTraitQualifiedCall<'_>,
@@ -181,6 +181,11 @@ impl TypeChecker {
             .map(|name| bindings.get(name).cloned())
             .collect::<Option<Vec<_>>>()?;
         let owner = bindings.get("Self")?;
+        let path = format!("{}::{}", call.rust_path, call.method);
+        let trait_arguments = &inferred_arguments[1..1 + call.trait_info.type_params.len()];
+        if self.refuse_disproved_native_trait(owner, call.rust_path, trait_arguments, &path, call.span) {
+            return Some(ResolvedType::Unknown);
+        }
         let displays = bindings
             .iter()
             .map(|(name, value)| (name.as_str(), render_resolved_type_as_rust_arg(value)))
@@ -191,7 +196,6 @@ impl TypeChecker {
             &render_resolved_type_as_rust_arg(owner),
         ));
         let errors_before = self.errors.len();
-        let path = format!("{}::{}", call.rust_path, call.method);
         self.validate_rust_method_call(&path, &signature, call.args, call.arg_types, false, call.span);
         let mut result = if Self::rust_display_const_parameters(&original.return_type)
             .iter()
