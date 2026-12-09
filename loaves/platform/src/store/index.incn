@@ -34,6 +34,7 @@ from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from std.primitives.views import MappedFile, MappedView
 from crate.store.bytes import append_bytes, append_u64
+from crate.store.failure_kind import StoreFailure
 from crate.store.path import StoreIoError, StorePath as Path
 
 const FANOUT: int = 32
@@ -79,7 +80,7 @@ pub model IndexError:
     failure kind it was found with.
     """
 
-    pub kind: str
+    pub kind: StoreFailure
     pub object: str
     pub detail: str
 
@@ -696,7 +697,7 @@ def malformed_at(reference: str, detail: str) -> IndexError:
 
 def damaged(object: str, detail: str) -> IndexError:
     """A page or page reference that is damaged: an integrity failure, which the owner of the index repairs."""
-    return IndexError(kind="integrity", object=object, detail=detail)
+    return IndexError(kind=StoreFailure.Integrity, object=object, detail=detail)
 
 
 def unreadable(path: Path, error: StoreIoError) -> IndexError:
@@ -704,15 +705,15 @@ def unreadable(path: Path, error: StoreIoError) -> IndexError:
     return IndexError(kind=unreadable_kind(path), object=path.value, detail=error.message())
 
 
-pub def unreadable_kind(path: Path) -> str:
+pub def unreadable_kind(path: Path) -> StoreFailure:
     """
     The kind of a failure to open, map or read a file the store names: a segment, an index pack or page file, or a
     manifest. One that is gone is damage, `integrity`, which its owner repairs. One that is there but cannot be opened,
     mapped or read, as when the host's address space runs out, is `io`, and the records it holds stay intact.
     """
     if path.exists():
-        return "io"
-    return "integrity"
+        return StoreFailure.Io
+    return StoreFailure.Integrity
 
 
 # ---- Writes ----
@@ -844,7 +845,9 @@ def sorted_entries(additions: list[Entry]) -> list[Entry]:
 
 def write_page(writer: PageWriter, page: Page) -> Result[str, IndexError]:
     """Place one page in the pack being written; returns its reference inside that pack."""
-    data = encode_page(page).map_err((detail) => IndexError(kind="format", object="index page", detail=detail))?
+    data = encode_page(page).map_err(
+        (detail) => IndexError(kind=StoreFailure.Format, object="index page", detail=detail),
+    )?
     return Ok(writer.place(data))
 
 
@@ -886,7 +889,7 @@ pub def install_pack(root: Path, writer: PageWriter, staged: Path) -> Result[str
 
 def not_installed(path: Path, error: StoreIoError) -> IndexError:
     """A pack the host could not write, order or rename into place: an I/O failure, which damages no page."""
-    return IndexError(kind="io", object=path.value, detail=error.message())
+    return IndexError(kind=StoreFailure.Io, object=path.value, detail=error.message())
 
 
 def pack_bytes(state: Borrowed[PackState]) -> bytes:

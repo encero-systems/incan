@@ -24,6 +24,7 @@ from crate.store.files import (
     sync_directory,
     sync_file,
 )
+from crate.store.failure_kind import StoreFailure
 from crate.store.index import entries as index_entries, find as index_find
 from crate.store.path import StorePath as Path
 from crate.store.payloads import checked_payload, payload_path, put_payload
@@ -44,7 +45,7 @@ pub def repair_current(committed: Snapshot) -> Result[Snapshot, StoreError]:
     # 1. The caller's retained root is authority; generation order never chooses a candidate.
     root = committed.root
     if committed.generation == 0 or committed.digest == "":
-        return Err(failure("conflict", root.value, "repair requires a previously committed root"))
+        return Err(failure(StoreFailure.Conflict, root.value, "repair requires a previously committed root"))
     held = root
         .joinpath("locks")
         .joinpath("publication")
@@ -57,7 +58,7 @@ pub def repair_current(committed: Snapshot) -> Result[Snapshot, StoreError]:
     for selected in candidate.views.as_ref():
         for entry in index_entries(root, selected.root).map_err(index_failure)?:
             match entry.location:
-                None => return Err(failure("integrity", entry.key, "leaf has no frame location"))
+                None => return Err(failure(StoreFailure.Integrity, entry.key, "leaf has no frame location"))
                 Some(location) => read_frame(root, entry.key, location)?
     # 3. Publish only after the candidate is complete and verified.
     pointer = root.joinpath("CURRENT")
@@ -81,12 +82,12 @@ pub def quarantine_record(view: Snapshot, key: str, codec_damage: bool = false) 
     match lookup(view, key):
         Ok(_) =>
             if not codec_damage:
-                return Err(failure("conflict", key, "only diagnosed damage can be quarantined"))
+                return Err(failure(StoreFailure.Conflict, key, "only diagnosed damage can be quarantined"))
         Err(error) =>
-            if error.kind != "integrity":
+            if error.kind != StoreFailure.Integrity:
                 return Err(error)
     match index_find(view.root, view.index, key).map_err(index_failure)?:
-        None => return Err(failure("conflict", key, "no selected frame to quarantine"))
+        None => return Err(failure(StoreFailure.Conflict, key, "no selected frame to quarantine"))
         Some(location) =>
             # 2. Keep the source segment available to every other key and retained snapshot.
             source = view.root.joinpath("segments").joinpath(f"{location.segment}.seg")
@@ -147,12 +148,14 @@ pub def readmit_payload(root: Path, source: Path, expected: str) -> Result[Prepa
     2. Quarantine damage, then admit through the ordinary payload installer.
     """
     # 1. A proposed replacement cannot authorize its own new identity.
-    actual = hexlify(file_digest(source, "sha256").map_err((error) => failure("io", source.value, error.message()))?)
+    actual = hexlify(file_digest(source, "sha256").map_err((error) => io_failure(source, error))?)
     if actual != expected:
-        return Err(failure("integrity", source.value, "replacement differs from the committed payload digest"))
+        return Err(
+            failure(StoreFailure.Integrity, source.value, "replacement differs from the committed payload digest"),
+        )
     # 2. The ordinary installer retains the same canonical identity without an in-place edit.
     quarantine_payload(root, expected)?
     prepared = put_payload(root, source)?
     if prepared.digest != expected:
-        return Err(failure("integrity", source.value, "replacement changed during re-admission"))
+        return Err(failure(StoreFailure.Integrity, source.value, "replacement changed during re-admission"))
     return Ok(prepared)
