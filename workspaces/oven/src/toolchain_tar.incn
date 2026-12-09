@@ -1,0 +1,145 @@
+"""Stream a deterministic toolchain tar with explicit links to previously written members."""
+
+from rust::std::fs import File as NativeFile
+from rust::std::io import Write, copy, pipe
+from rust::std::mem import drop
+from rust::std::os::fd import AsRawFd, OwnedFd
+from rust::std::os::unix::fs import PermissionsExt
+from rust::std::thread import sleep, spawn
+from rust::std::time import Duration
+from std.compression.gzip import compress_stream as gzip
+from std.compression.zstd import compress_stream as zstd
+from std.fs import Path
+from pub::incan_platform.error_text import io_result
+from source_archive_codec import member_header
+from observation import FileMetadata, observe
+
+const BLOCK: int = 512
+
+
+model TarLinks:
+    """Archive-relative hardlinks and the regular members they share."""
+
+    aliases: Dict[str, str] = {}
+    shared: Dict[str, bool] = {}
+
+
+pub class ArchivePayloads:
+    """The published generations selected by the pack and their placements in the tar."""
+
+    canonical: Dict[str, str] = {}
+    witnesses: Dict[str, str] = {}
+    links: TarLinks = TarLinks()
+
+    pub def retain(mut self, source: Path, observed: FileMetadata, relative: str, digest: str) -> None:
+        """Share equal bytes with compatible executability and keep each source generation for publication."""
+        self.witnesses[source.0] = observed.stamp()
+        executable = observed.mode & 73 != 0
+        key = f"{digest}:{executable}"
+        path = "./" + relative
+        if key in self.canonical:
+            target = self.canonical[key]
+            self.links.aliases[path] = target
+            self.links.shared[target] = executable
+        else:
+            self.canonical[key] = path
+
+    pub def write(self, stage: Path, pending: Path, name: str) -> Result[None, str]:
+        """Finish the pending archive only if all publication proofs, including those for aliases, still apply."""
+        write_tar(stage, pending, name, self.links)?
+        for source in self.witnesses.keys():
+            if observe(Path(source))?.stamp != self.witnesses[source]:
+                return Err(f"{source}: published payload changed while packing")
+        return Ok(None)
+
+
+def write_tar(stage: Path, pending: Path, name: str, links: TarLinks) -> Result[None, str]:
+    """Write the selected compression directly to the pending archive, with no intermediate tar file."""
+    if name.endswith(".tar"):
+        output = NativeFile.create(pending.0).map_err((error) => f"{pending.0}: {error}")?
+        return write_members(stage, output, links)
+    if not name.endswith(".tar.zst") and not name.endswith(".tar.gz"):
+        return Err("toolchain archive must end in .tar, .tar.gz or .tar.zst")
+    if pending.exists():
+        return Err(f"pending toolchain archive already exists: {pending.0}")
+    reader, writer = pipe().map_err((error) => f"cannot open toolchain archive pipe: {error}")?
+    source = Path(f"/dev/fd/{reader.as_raw_fd()}")
+    worker = spawn(() => compress_tar(source, pending, name))
+    # The compressor opens the read end before it creates the destination. If it refuses either open, it ends.
+    while not pending.is_file() and not worker.is_finished():
+        sleep(Duration.from_millis(1))
+    drop(reader)
+    written = write_members(stage, NativeFile.from(OwnedFd.from(writer)), links)
+    compressed = match worker.join():
+        Ok(result) => result
+        Err(_) => return Err("toolchain archive compressor panicked")
+    compressed?
+    return written
+
+
+def compress_tar(pipe_path: Path, pending: Path, name: str) -> Result[None, str]:
+    """Consume the tar stream on its own thread, creating the destination only after the input is open."""
+    source = io_result(pipe_path.open("rb"))?
+    output = io_result(pending.open("xb"))?
+    compressed = match name.endswith(".tar.zst"):
+        true => zstd(source, output, Some(3))
+        false => gzip(source, output)
+    compressed.map_err((error) => f"cannot compress toolchain archive {pending.0}: {error.message()}")?
+    return io_result(output.flush())
+
+
+def write_members(stage: Path, mut output: NativeFile, links: TarLinks) -> Result[None, str]:
+    """Write canonical files before their links, then terminate the tar with two zero blocks."""
+    write_tree(stage, "./", output, links)?
+    for path in sorted(list(links.aliases.keys())):
+        target = links.aliases[path]
+        mode = file_mode(links.shared[target], true)
+        output.write_all(member_header(path, mode, 0, "1", target)?)
+            .map_err((error) => f"cannot write tar link {path}: {error}")?
+    return output.write_all([0u8 for _ in range(2 * BLOCK)])
+        .map_err((error) => f"cannot finish toolchain tar: {error}")
+
+
+def write_tree(
+    directory: Path, prefix: str, mut output: BorrowedMut[NativeFile], links: Borrowed[TarLinks],
+) -> Result[None, str]:
+    """Visit staged members in lexical order. The metadata and times in the tar are independent of staging."""
+    output.write_all(member_header(prefix, "0000755", 0, "5")?)
+        .map_err((error) => f"cannot write tar directory {prefix}: {error}")?
+    for name in sorted([entry.name() for entry in io_result(directory.iterdir())?]):
+        entry = directory.joinpath(name)
+        path = prefix + name
+        if path in links.aliases:
+            continue
+        if entry.is_dir():
+            write_tree(entry, path + "/", output, links)?
+        else:
+            write_file(entry, path, path in links.shared, output)?
+    return Ok(None)
+
+
+def write_file(source: Path, path: str, shared: bool, mut output: BorrowedMut[NativeFile]) -> Result[None, str]:
+    """Pass one member from its open handle to the archive and require the length recorded in its header."""
+    mut input = NativeFile.open(source.0).map_err((error) => f"{source.0}: {error}")?
+    metadata = input.metadata().map_err((error) => f"{source.0}: {error}")?
+    if not metadata.is_file():
+        return Err(f"{source.0}: toolchain archive expected a regular file")
+    size = metadata.len().saturating_resize[int]()
+    bits = metadata.permissions().mode()
+    mode = file_mode(bits & 73u32 != 0u32, shared or bits & 128u32 == 0u32)
+    output.write_all(member_header(path, mode, size, "0")?).map_err((error) => f"{path}: {error}")?
+    if copy(input, output).map_err((error) => f"{path}: {error}")? != metadata.len():
+        return Err(f"{source.0}: file length changed while packing")
+    padding = (BLOCK - size % BLOCK) % BLOCK
+    return output.write_all([0u8 for _ in range(padding)]).map_err((error) => f"{path}: {error}")
+
+
+def file_mode(executable: bool, readonly: bool) -> str:
+    """Normalize archived permissions while preserving executability and read-only state."""
+    if executable:
+        if readonly:
+            return "0000555"
+        return "0000755"
+    if readonly:
+        return "0000444"
+    return "0000644"
