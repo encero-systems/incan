@@ -230,7 +230,12 @@ impl BodyBuilder<'_, '_> {
                     let place = self.lower_expr_to_place(expression, scope, out);
                     self.authenticate_input_place(&place, &root, &fields, &elements)?;
                     let place = self.through_borrow_local(place, argument.access);
-                    self.explicit_place_operand(place, &ty, argument.access, expression)?
+                    if argument.access == IncanInputAccess::Inferred && argument.copies_if_overlapping {
+                        // Keep the checked ordinary read available for call-copy settlement before its owner moves.
+                        self.source_place_operand(place, &ty, hir_span(expression.span))
+                    } else {
+                        self.explicit_place_operand(place, &ty, argument.access, expression)?
+                    }
                 }
                 Some(CheckedInputSource::CarriedLocal) => {
                     return Err("explicit input argument cannot use a retained carrier local proof".into());
