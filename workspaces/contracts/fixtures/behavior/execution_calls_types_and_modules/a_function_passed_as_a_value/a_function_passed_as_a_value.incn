@@ -6,7 +6,7 @@ def square(x: int) -> int:
     return x * x
 
 
-def apply(f: Callable[int, int], v: int) -> int:
+def apply(f: Callable[(int) -> int], v: int) -> int:
     """Return the fixture expression `f(v)`."""
     return f(v)
 

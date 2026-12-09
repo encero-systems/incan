@@ -1,5 +1,5 @@
-from std.traits.callable import Callable1
-from std.traits.callable import Callable1 as Mapper
+from std.traits.callable import Callable
+from std.traits.callable import Callable as Mapper
 
 
 pub model Holder[V]:
@@ -32,14 +32,14 @@ pub model Selector with Picker:
         return self.id
 
 
-pub def apply[F with Mapper[int, int]](f: F, value: int) -> int:
+pub def apply[F with Mapper[(int) -> int]](f: F, value: int) -> int:
     return f(value)
 
 
 pub trait Failing[E]:
     def failure(self) -> E
 
-    def describe[F with Clone, Describe with (Clone, Callable1[E, F])](self, f: Describe) -> F:
+    def describe[F with Clone, Describe with (Clone, Callable[(E) -> F])](self, f: Describe) -> F:
         return f(self.failure())
 
 

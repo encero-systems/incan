@@ -43,7 +43,7 @@ def double(value: int) -> int:
     return value * 2
 
 
-def describe_replacement(value: str | Callable[int, int]) -> str:
+def describe_replacement(value: str | Callable[(int) -> int]) -> str:
     """Narrow and invoke a callback returned inside the dependency's union."""
     if isinstance(value, str):
         return value
@@ -139,7 +139,7 @@ def main() -> None:
     println(show_envelope(IntExpr(value=4)))
     println(show_envelope(5))
     println(bump(IntExpr(value=4)))
-    callback: Callable[int, int] = (value) => value + 2
+    callback: Callable[(int) -> int] = (value) => value + 2
     assert replacement((value) => value + 2) == "9"
     assert extracted_replacement(captured_replacement(5))(7) == 12
     assert extracted_replacement("text")(7) == 7

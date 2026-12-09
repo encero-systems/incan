@@ -1,6 +1,6 @@
 # Former case result_combinators: Result map and and_then take named functions, inspect takes a callable object or a named function over a non-Copy payload, and unwrap reads an Ok payload inside a function generic over an unbounded error type, so no Debug on the error is needed (RFC 070)
 
-from std.traits.callable import Callable1
+from std.traits.callable import Callable
 
 
 def double(value: int) -> int:
@@ -13,7 +13,7 @@ def keep_positive(value: int) -> Result[int, str]:
     return Err("not positive")
 
 
-model Observer with Callable1[int, None]:
+model Observer with Callable[(int) -> None]:
     def __call__(self, value: int) -> None:
         println(f"observer {value}")
 
@@ -39,7 +39,7 @@ def observe_payload(payload: Payload) -> None:
     println(f"payload {payload.name}")
 
 
-model PayloadObserver with Callable1[Payload, None]:
+model PayloadObserver with Callable[(Payload) -> None]:
     def __call__(self, payload: Payload) -> None:
         println(f"observer {payload.name}")
 

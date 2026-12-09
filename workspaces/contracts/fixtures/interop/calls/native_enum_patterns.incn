@@ -119,7 +119,7 @@ def wrapped_flow(value: ControlFlow[Wrapping[int], bool]) -> bool:
         _ => return false
 
 
-def render_message(message: str, formatter: str | Callable[str, str]) -> str:
+def render_message(message: str, formatter: str | Callable[(str) -> str]) -> str:
     """Apply a source message formatter while retaining its text alternative."""
     if isinstance(formatter, str):
         return formatter
@@ -127,7 +127,7 @@ def render_message(message: str, formatter: str | Callable[str, str]) -> str:
         return formatter(message)
 
 
-def forward_message(message: str, formatter: str | Callable[str, str]) -> str:
+def forward_message(message: str, formatter: str | Callable[(str) -> str]) -> str:
     """Forward a narrowed callback and keep the original environment usable afterward."""
     if isinstance(formatter, str):
         return formatter

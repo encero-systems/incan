@@ -6,7 +6,7 @@
 model Transform:
     """Keep an optional function pointer without owning a captured environment."""
 
-    callback: Option[Callable[int, int]]
+    callback: Option[Callable[(int) -> int]]
 
 
 def call_stored(transform: Transform, value: int) -> int:
@@ -36,7 +36,7 @@ def test_function_references() -> (int, int):
     return (doubled, squared)
 
 
-def map_list(items: list[int], transformer: Callable[int, int]) -> list[int]:
+def map_list(items: list[int], transformer: Callable[(int) -> int]) -> list[int]:
     mut result: list[int] = []
     for item in items:
         result.append(transformer(item))

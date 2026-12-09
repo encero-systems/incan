@@ -3,5 +3,5 @@ pub def text_size(content: Borrowed[str]) -> int:
     return len(content)
 
 
-pub def apply(callback: Callable[Borrowed[str], int], content: Borrowed[str]) -> int:
+pub def apply(callback: Callable[(Borrowed[str]) -> int], content: Borrowed[str]) -> int:
     return callback(content)

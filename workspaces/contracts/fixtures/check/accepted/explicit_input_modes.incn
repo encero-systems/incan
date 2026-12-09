@@ -17,5 +17,5 @@ def forward[T](callback: (Owned[T]) -> None, value: Owned[T]) -> None:
     callback(value)
 
 
-def measure(callback: Callable[Borrowed[str], int], value: Borrowed[str]) -> int:
+def measure(callback: Callable[(Borrowed[str]) -> int], value: Borrowed[str]) -> int:
     return callback(value)

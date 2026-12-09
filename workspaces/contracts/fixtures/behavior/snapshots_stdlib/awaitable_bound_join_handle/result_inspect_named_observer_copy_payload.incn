@@ -1,6 +1,6 @@
 # Former case result_inspect_named_observer_copy_payload: Result.inspect and inspect_err take a named function over a Copy payload, beside the callable-object and non-Copy shapes that already ran (RFC 070, #1718)
 
-from std.traits.callable import Callable1
+from std.traits.callable import Callable
 
 
 def observe_int(value: int) -> None:
@@ -11,7 +11,7 @@ def observe_code(code: int) -> None:
     println(f"code {code}")
 
 
-model Observer with Callable1[int, None]:
+model Observer with Callable[(int) -> None]:
     def __call__(self, value: int) -> None:
         println(f"observer {value}")
 

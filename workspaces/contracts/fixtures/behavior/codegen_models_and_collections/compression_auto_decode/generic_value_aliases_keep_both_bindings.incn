@@ -1,6 +1,6 @@
 # Former case generic_value_aliases_keep_both_bindings: generic values and callable aliases stay usable, including callbacks with text and enum captures stored by a generic method in a returned owner
 
-from std.traits.callable import Callable1
+from std.traits.callable import Callable
 
 
 enum Offset:
@@ -15,7 +15,7 @@ def amount(offset: Offset) -> int:
 
 
 @derive(Clone)
-model Adapter[F with (Clone, Callable1[int, int])]:
+model Adapter[F with (Clone, Callable[(int) -> int])]:
     """Keep a callback's captured environment alive through owner aliases."""
 
     callback: F
@@ -29,7 +29,7 @@ model Adapter[F with (Clone, Callable1[int, int])]:
 class Factory:
     """Construct generic owners through a method with a callable type parameter."""
 
-    pub def keep[F with (Clone, Callable1[int, int])](self, callback: F) -> Adapter[F]:
+    pub def keep[F with (Clone, Callable[(int) -> int])](self, callback: F) -> Adapter[F]:
         """Transfer the callback and its environment into the returned owner."""
         return Adapter(callback=callback)
 

@@ -54,7 +54,7 @@ def size_of() -> (list[int]) -> int:
     return (xs) => len(xs)
 
 
-def replacement(value: str | Callable[int, int]) -> str:
+def replacement(value: str | Callable[(int) -> int]) -> str:
     """Invoke the callable member after the text alternative has been excluded."""
     if isinstance(value, str):
         return value
@@ -62,13 +62,13 @@ def replacement(value: str | Callable[int, int]) -> str:
         return str(value(7))
 
 
-def stored_replacement(offset: int) -> str | Callable[int, int]:
+def stored_replacement(offset: int) -> str | Callable[(int) -> int]:
     """Return a union whose callable owns a captured value beyond its creating frame."""
-    callback: Callable[int, int] = (value) => value + offset
+    callback: Callable[(int) -> int] = (value) => value + offset
     return callback
 
 
-def extracted_replacement(value: str | Callable[int, int]) -> Callable[int, int]:
+def extracted_replacement(value: str | Callable[(int) -> int]) -> Callable[(int) -> int]:
     """Clone a narrowed callback out of its union, retaining one owned callable return shape."""
     if isinstance(value, str):
         return double
@@ -100,8 +100,8 @@ def main() -> None:
     sizes: list[(list[int]) -> int] = [size_of()]
     size = sizes[0]
     println(size([1, 2]))
-    callback: Callable[int, int] = (value) => value + 2
-    stored: str | Callable[int, int] = stored_replacement(5)
+    callback: Callable[(int) -> int] = (value) => value + 2
+    stored: str | Callable[(int) -> int] = stored_replacement(5)
     assert replacement(stored) == "12"
     assert replacement((value) => value + 2) == "9"
     assert extracted_replacement(stored)(7) == 12

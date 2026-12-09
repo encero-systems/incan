@@ -2,10 +2,10 @@
 # expect-stdout:
 #   6:8
 
-from std.traits.callable import Callable1
+from std.traits.callable import Callable
 
 
-model Adapter[F with (Clone, Callable1[int, int])]:
+model Adapter[F with (Clone, Callable[(int) -> int])]:
     callback: F
 
     def apply(self, value: int) -> int:
@@ -13,7 +13,7 @@ model Adapter[F with (Clone, Callable1[int, int])]:
         return callback(value)
 
 
-def keep[F with (Clone, Callable1[int, int])](callback: F) -> Adapter[F]:
+def keep[F with (Clone, Callable[(int) -> int])](callback: F) -> Adapter[F]:
     return Adapter(callback=callback)
 
 

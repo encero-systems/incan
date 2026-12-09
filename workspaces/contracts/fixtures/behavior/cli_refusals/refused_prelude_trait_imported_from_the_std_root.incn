@@ -1,7 +1,7 @@
 # behavior: a prelude trait imported from the std root is refused at check time, because the root exports only its submodules (#1767)
 # expect-diagnostic: INCAN-I0001
 
-from std import Debug, Eq, Clone, From, Add, Error, Index, Callable1
+from std import Debug, Eq, Clone, From, Add, Error, Index, Callable
 
 
 def touch_debug(value: Debug) -> None:

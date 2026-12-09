@@ -1,0 +1,13 @@
+# behavior: a declaration can adopt only one signature of the canonical callable trait
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   Callable is adopted more than once
+
+from std.traits.callable import Callable
+
+
+model Twice with Callable[(int) -> int], Callable[(str) -> str]:
+    def __call__(self, value: int) -> int:
+        return value

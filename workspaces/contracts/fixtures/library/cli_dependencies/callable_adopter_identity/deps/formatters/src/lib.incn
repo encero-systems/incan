@@ -1,0 +1,9 @@
+from std.traits.callable import Callable as Format
+
+
+@derive(Clone)
+pub model RowFormatter with Format[(int, int, int) -> str]:
+    pub separator: str
+
+    def __call__(self, a: int, b: int, c: int) -> str:
+        return f"{a}{self.separator}{b}{self.separator}{c}"

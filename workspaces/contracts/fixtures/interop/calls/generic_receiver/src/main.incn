@@ -51,7 +51,7 @@ from rust::incan_std_primitives::iter import nonnegative_count, batch as native_
 from rust::incan_std_primitives::errors import raise_index_error
 from std.derives.copying import Clone
 from std.derives.comparison import Ord
-from std.traits.callable import Callable1
+from std.traits.callable import Callable
 from std.rust import Static
 import collection_lookup
 import collection_lookup_with_enum
@@ -84,11 +84,11 @@ class GenericReader:
         """Close a native-value frame through the same method chain."""
         return self.read(Duration.from_secs(9u64))
 
-    pub def apply[F with Callable1[int, int]](self, value: int, transform: F) -> int:
+    pub def apply[F with Callable[(int) -> int]](self, value: int, transform: F) -> int:
         """Invoke a generic callback while retaining its captured environment."""
         return transform(value)
 
-    pub def keep[F with Callable1[int, int]](self, transform: F) -> F:
+    pub def keep[F with Callable[(int) -> int]](self, transform: F) -> F:
         """Return a callback with its captured environment owned by the caller."""
         return transform
 
@@ -321,7 +321,7 @@ def singleton(value: int) -> Generator[int]:
     yield value
 
 
-def captured_chain[F with (Callable1[int, Generator[int]], Static)](source: Generator[int], step: F) -> Generator[int]:
+def captured_chain[F with (Callable[(int) -> Generator[int]], Static)](source: Generator[int], step: F) -> Generator[int]:
     """1. Retain the native source. 2. Return its lazy chain with the callable's owned environment."""
     # 1. Retain the native source.
     native: NativeGenerator[int] = source

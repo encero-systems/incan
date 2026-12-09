@@ -17,31 +17,31 @@ from rust::std::vec import Vec
 from rust::std::sync import Mutex
 from pub::callability import Adder, ForwardedUnary, NativeDebug, Unary, apply_custom, apply_unary
 from std.io import BinaryReader
-from std.traits.callable import Callable1 as DirectUnary
+from std.traits.callable import Callable as DirectUnary
 import std.traits.callable as callable_traits
 
 
-def apply_forwarded[F with Unary[int, int]](operation: F, value: int) -> int:
+def apply_forwarded[F with Unary[(int) -> int]](operation: F, value: int) -> int:
     """A forwarded alias still selects the standard callable declaration."""
     return operation(value)
 
 
-def apply_transitive[F with ForwardedUnary[int, int]](operation: F, value: int) -> int:
+def apply_transitive[F with ForwardedUnary[(int) -> int]](operation: F, value: int) -> int:
     """A local facade and compiled provider retain the original callable trait."""
     return operation(value)
 
 
-def render_forwarded[F with ForwardedUnary[int, str]](operation: F, value: int) -> str:
+def render_forwarded[F with ForwardedUnary[(int) -> str]](operation: F, value: int) -> str:
     """Keep input and result type arguments distinct through the forwarded trait."""
     return operation(value)
 
 
-def apply_direct[F with DirectUnary[int, int]](operation: F, value: int) -> int:
+def apply_direct[F with DirectUnary[(int) -> int]](operation: F, value: int) -> int:
     """A direct alias preserves the same contextual closure contract."""
     return operation(value)
 
 
-def apply_qualified[F with callable_traits.Callable1[int, int]](operation: F, value: int) -> int:
+def apply_qualified[F with callable_traits.Callable[(int) -> int]](operation: F, value: int) -> int:
     """A module alias preserves the same contextual closure contract."""
     return operation(value)
 

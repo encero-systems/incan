@@ -1,0 +1,60 @@
+# behavior: callable signatures accept functions, closures and adopters at every arity and in fields
+# expect-stdout:
+#   6
+#   12
+#   15
+#   row 7
+#   42
+#   five
+#   13
+
+from std.traits.callable import Callable
+
+
+model Offset with Callable[(int, int, int) -> int]:
+    offset: int
+
+    def __call__(self, a: int, b: int, c: int, extra: int = 5) -> int:
+        return self.offset + a + b + c + extra
+
+
+model Renderer:
+    format_row: Callable[(int) -> str]
+
+    def render(self, value: int) -> str:
+        return self.format_row(value)
+
+
+def total(a: int, b: int, c: int) -> int:
+    return a + b + c
+
+
+def three[F with Callable[(int, int, int) -> int]](mut callback: F) -> int:
+    return callback(1, 2, 3)
+
+
+def zero[F with Callable[() -> int]](mut callback: F) -> int:
+    return callback()
+
+
+def five[R, F with Callable[(int, int, int, int, int) -> R]](mut callback: F) -> R:
+    return callback(1, 2, 3, 4, 5)
+
+
+def thirteen[
+    F with Callable[(int, int, int, int, int, int, int, int, int, int, int, int, int) -> int],
+](mut callback: F) -> int:
+    return callback(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
+
+
+def main() -> None:
+    println(three(total))
+    println(three((a, b, c) => 2 * total(a, b, c)))
+    println(three(Offset(offset=4)))
+    renderer = Renderer(format_row=(value) => f"row {value}")
+    println(renderer.render(7))
+    println(zero(() => 42))
+    println(five((a, b, c, d, e) => "five"))
+    println(thirteen(
+        (a, b, c, d, e, f, g, h, i, j, k, l, m) => a + b + c + d + e + f + g + h + i + j + k + l + m,
+    ))

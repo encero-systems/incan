@@ -7,7 +7,7 @@ def width(value: str) -> int:
     return len(value)
 
 
-def apply(callback: Callable[str, int], value: str) -> int:
+def apply(callback: Callable[(str) -> int], value: str) -> int:
     let sample = value
     return callback(sample)
 

@@ -4,7 +4,7 @@
 #   Call to 'render' violates generic bound
 from pub::provider import Unary
 
-def render[F with Unary[int, str]](operation: F) -> str:
+def render[F with Unary[(int) -> str]](operation: F) -> str:
     """Require an integer input and string result through the checked alias."""
     return operation(42)
 
