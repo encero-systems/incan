@@ -10,7 +10,6 @@ use super::{
     LoafIndexError, RUNTIME_BINDINGS, RecordSet, installed, read_summary, record_failure, unreadable,
     validate_payload_directory,
 };
-use crate::library_manifest::LibraryManifest;
 
 /// Read the runtime callable bindings native lowering needs of one installed Loaf.
 pub(in crate::loaf_index) fn read_runtime_bindings(
@@ -83,7 +82,7 @@ pub(super) fn read_runtime_bindings_in(
         process_bytes = process.bytes
     );
     let bindings: Vec<RuntimeCallableBinding> =
-        LibraryManifest::decode_compiler_record_value(&bytes).map_err(|error| {
+        crate::library_manifest::fact_value::decode(&bytes).map_err(|error| {
             unreadable(
                 dir,
                 name,

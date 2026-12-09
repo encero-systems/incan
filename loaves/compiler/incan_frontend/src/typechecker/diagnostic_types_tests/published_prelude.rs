@@ -64,7 +64,7 @@ fn published_prelude(
         &[(path, protocol_exports), (prelude, prelude_exports)],
     )?;
     manifest.contract_metadata.api = Some(api);
-    std::fs::write(directory.join(format!("{package}.incnlib")), manifest.to_json_string()?)?;
+    manifest.write_checked_interface(&directory.join(format!("{package}.incnlib")))?;
     Ok(std::sync::Arc::new(LoafIndex::new([LoafIndex::standard(
         package, directory,
     )?])?))

@@ -84,7 +84,7 @@ pub(crate) fn prepare_ranges(
         family: RecordFamily::ExecutableRangeSet,
         index: 0,
         name: manifest.name.clone(),
-        value: LibraryManifest::encode_compiler_record_value(&head)?,
+        value: crate::library_manifest::fact_value::encode(&head)?,
     }];
     for (public, declarations) in [(true, &index.declarations), (false, &index.implementation)] {
         for (identity, coverage) in declarations {
@@ -112,7 +112,7 @@ pub(crate) fn prepare_ranges(
                 family: RecordFamily::ExecutableRange,
                 index: 0,
                 name: encode_incan_symbol_identity(identity),
-                value: LibraryManifest::encode_compiler_record_value(&record)?,
+                value: crate::library_manifest::fact_value::encode(&record)?,
             });
         }
     }

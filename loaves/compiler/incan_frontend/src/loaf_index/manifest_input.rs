@@ -69,13 +69,6 @@ pub(super) fn checked_guard(path: &Path, state: Generation, compiler: &(PathBuf,
     hash.finalize().into()
 }
 
-/// Read current UTF-8 bytes, retaining or computing their digest only while descriptor and path stay stable.
-pub(super) fn read(path: &Path) -> io::Result<(String, String)> {
-    let (bytes, digest) = read_bytes(path)?;
-    let content = String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    Ok((content, digest))
-}
-
 /// Read current binary bytes under the same generation guards as manifests. A retained digest never bypasses the
 /// caller's format validation or its comparison with a manifest-authenticated ABI digest.
 pub(super) fn read_bytes(path: &Path) -> io::Result<(Vec<u8>, String)> {

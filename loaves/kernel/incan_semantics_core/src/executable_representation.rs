@@ -18,6 +18,7 @@ mod checked_bodies;
 mod class_callable_frames;
 mod class_receivers;
 mod crumb_projection;
+pub use crumb_projection::project_named_record;
 mod linked_layout_codec;
 mod module_codec;
 mod namespace_codec;

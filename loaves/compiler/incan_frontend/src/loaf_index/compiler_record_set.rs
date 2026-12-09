@@ -285,7 +285,7 @@ pub(super) fn range_value<T: DeserializeOwned>(
         }
     };
     Ok(Some(
-        LibraryManifest::decode_compiler_record_value(bytes).map_err(|error| fail(error.to_string()))?,
+        crate::library_manifest::fact_value::decode(bytes).map_err(|error| fail(error.to_string()))?,
     ))
 }
 
@@ -375,9 +375,9 @@ fn read_surface_in(
                     Some(decode_library_metadata(&bytes, &entry.key).map_err(|error| unreadable(dir, name, error))?)
             }
             EXECUTABLE_DESCRIPTOR => {
-                surface.descriptor = Some(LibraryManifest::decode_compiler_record_value(&bytes).map_err(invalid)?)
+                surface.descriptor = Some(crate::library_manifest::fact_value::decode(&bytes).map_err(invalid)?)
             }
-            _ => surface.public_identities = LibraryManifest::decode_compiler_record_value(&bytes).map_err(invalid)?,
+            _ => surface.public_identities = crate::library_manifest::fact_value::decode(&bytes).map_err(invalid)?,
         }
     }
     let metadata = metadata.ok_or_else(|| {
@@ -700,7 +700,7 @@ fn decode_manifest(
     }
     valid_digest(&metadata.manifest_digest).map_err(|reason| unreadable(dir, name, reason))?;
     let vocab = optional_value(&mut families, "vocabulary", name, dir)?
-        .map(|value| VocabExports::decode_compiler_record_value(&value, name))
+        .map(|value| VocabExports::decode_fact_value(&value, name))
         .transpose()
         .map_err(|error| unreadable(dir, name, format!("invalid compiler-record vocabulary: {error}")))?;
     #[derive(Deserialize)]
@@ -927,8 +927,8 @@ pub(super) fn read_vocabulary(dir: &Path, name: &str) -> Result<Option<(Arc<Voca
     let bytes = set
         .read_record(entry)
         .map_err(|reason| unreadable(dir, name, record_failure(&entry.key, reason)))?;
-    let vocab = VocabExports::decode_compiler_record_value(&bytes, name)
-        .map_err(|error| unreadable(dir, name, error.to_string()))?;
+    let vocab =
+        VocabExports::decode_fact_value(&bytes, name).map_err(|error| unreadable(dir, name, error.to_string()))?;
     if !entry
         .key
         .ends_with(&format!("/{:x}", Sha256::digest(vocab.package_name.as_bytes())))
@@ -1001,7 +1001,7 @@ fn values(families: &mut RecordFamilies<'_>, family: &str) -> Vec<Arc<Vec<u8>>> 
         .collect()
 }
 
-/// Decode every ordered value of one repeatable family through the profile's exact compact codec.
+/// Decode every ordered value of the selected family through its registered fact model.
 fn decode_values<T: DeserializeOwned>(
     families: &mut RecordFamilies<'_>,
     family: &str,
@@ -1011,8 +1011,7 @@ fn decode_values<T: DeserializeOwned>(
     values(families, family)
         .into_iter()
         .map(|value| {
-            crate::library_manifest::compiler_records::declaration_projection(family, name, &value)
-                .and_then(|signature| LibraryManifest::decode_compiler_record_value(&signature))
+            crate::library_manifest::fact_value::decode_named(family, name, &value)
                 .map_err(|error| unreadable(dir, name, format!("invalid compiler-record family `{family}`: {error}")))
         })
         .collect()
@@ -1064,7 +1063,7 @@ fn decode_single<T: DeserializeOwned>(
     dir: &Path,
 ) -> Result<T, LoafIndexError> {
     let value = single_value(families, family, name, dir)?;
-    LibraryManifest::decode_compiler_record_value(&value)
+    crate::library_manifest::fact_value::decode(&value)
         .map_err(|error| unreadable(dir, name, format!("invalid compiler-record family `{family}`: {error}")))
 }
 
@@ -1077,7 +1076,7 @@ fn decode_optional<T: DeserializeOwned>(
 ) -> Result<Option<T>, LoafIndexError> {
     optional_value(families, family, name, dir)?
         .map(|value| {
-            LibraryManifest::decode_compiler_record_value(&value)
+            crate::library_manifest::retained::decode_value(&value)
                 .map_err(|error| unreadable(dir, name, format!("invalid compiler-record family `{family}`: {error}")))
         })
         .transpose()

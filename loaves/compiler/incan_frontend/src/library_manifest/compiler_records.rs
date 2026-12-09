@@ -20,8 +20,8 @@
 //! The digest fields themselves are left out of the metadata value both digests cover.
 
 use internal_models_native::library_declaration_rows::{
-    LibraryDeclarationKey, LibraryDeclarationKind, LibraryDeclarationRow, decode_library_declaration_kind,
-    encode_library_declaration, library_declaration_hash,
+    LibraryDeclarationKey, LibraryDeclarationKind, LibraryDeclarationRow, encode_library_declaration,
+    library_declaration_hash,
 };
 use internal_models_native::library_documentation::{
     LibraryDocumentation, encode_library_documentation, library_documentation_hash,
@@ -180,7 +180,7 @@ impl RecordFamily {
 
     /// The hash of the family's value model: its schema within the record profile.
     fn model_description_hash(self) -> String {
-        sha256_hex(format!("{COMPILER_RECORD_PROFILE}/{}", self.as_str()).as_bytes())
+        sha256_hex(format!("{COMPILER_RECORD_PROFILE}/{}/crumb-value/1", self.as_str()).as_bytes())
     }
 }
 
@@ -205,7 +205,7 @@ pub fn read_registry_metadata(
     struct RegistryView {
         registry: Option<crate::registry_metadata::CheckedRegistryMetadataPackage>,
     }
-    let view: RegistryView = LibraryManifest::decode_compiler_record_value(&bytes)?;
+    let view: RegistryView = crate::library_manifest::fact_value::decode(&bytes)?;
     Ok(view.registry)
 }
 
@@ -331,6 +331,15 @@ impl LibraryManifest {
         )?;
         write(&path.with_extension("incnfacts"), &facts.receipt)?;
         write(path, marker.as_bytes())
+    }
+
+    /// Round-trip checked facts through the same file reader used by a documentation consumer.
+    #[cfg(test)]
+    pub(crate) fn round_trip_checked_interface(&self) -> Result<Self, Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("checked.incnlib");
+        self.write_checked_interface(&path)?;
+        Ok(crate::loaf_index::read_fact_manifest(&path, true)?)
     }
 
     /// Project the checked source tool's metadata and parser registration without writing a library type manifest.
@@ -537,7 +546,13 @@ impl LibraryManifest {
         records.extend(executable);
         records.extend(transport);
         if let Some(rust_abi) = &self.rust_abi {
-            records.push(record(RecordFamily::RustAbi, 0, &self.name, rust_abi)?);
+            // The legacy ABI is one aggregate. Keep its existing codec until it becomes keyed declarations.
+            records.push(CompilerRecord {
+                family: RecordFamily::RustAbi,
+                index: 0,
+                name: self.name.clone(),
+                value: super::retained::encode_value(rust_abi).map_err(LibraryManifestError::Serialize)?,
+            });
         }
         let metadata = self.metadata_value(manifest_digest);
         records.insert(
@@ -658,36 +673,13 @@ impl LibraryManifest {
             &exports.newtypes,
             |item| &item.name,
         )?;
-        named(
-            &mut records,
-            library,
-            facts,
-            RecordFamily::Const,
-            &exports.consts,
-            |item| &item.name,
-        )?;
-        named(
-            &mut records,
-            library,
-            facts,
-            RecordFamily::Static,
-            &exports.statics,
-            |item| &item.name,
-        )?;
-        named(
-            &mut records,
-            library,
-            facts,
-            RecordFamily::MadePrivateType,
-            &self.made_private_types,
-            |item| &item.name,
-        )?;
+        self.append_value_declarations(&mut records, facts)?;
         if let Some(vocab) = &self.vocab {
             records.push(CompilerRecord {
                 family: RecordFamily::Vocabulary,
                 index: 0,
                 name: vocab.package_name.clone(),
-                value: vocab.encode_compiler_record_value()?,
+                value: vocab.encode_fact_value()?,
             });
         }
         named(
@@ -699,6 +691,39 @@ impl LibraryManifest {
             |item| &item.keyword,
         )?;
         Ok(records)
+    }
+
+    /// Append value declarations and private types used by the library's checked surface.
+    fn append_value_declarations(
+        &self,
+        records: &mut Vec<CompilerRecord>,
+        facts: Option<&super::declaration_facts::DeclarationFacts<'_>>,
+    ) -> Result<(), LibraryManifestError> {
+        let library = &self.name;
+        named(
+            records,
+            library,
+            facts,
+            RecordFamily::Const,
+            &self.exports.consts,
+            |item| &item.name,
+        )?;
+        named(
+            records,
+            library,
+            facts,
+            RecordFamily::Static,
+            &self.exports.statics,
+            |item| &item.name,
+        )?;
+        named(
+            records,
+            library,
+            facts,
+            RecordFamily::MadePrivateType,
+            &self.made_private_types,
+            |item| &item.name,
+        )
     }
 
     /// Project the library's indexable inventory without embedding declaration values.
@@ -764,9 +789,9 @@ fn wrap_declaration(
     signature: Vec<u8>,
     facts: Option<&super::declaration_facts::DeclarationFacts<'_>>,
 ) -> Result<Vec<u8>, LibraryManifestError> {
-    let mut canonical: Value = LibraryManifest::decode_compiler_record_value(&signature)?;
+    let mut canonical: Value = crate::library_manifest::fact_value::decode(&signature)?;
     without_positions(&mut canonical);
-    let canonical = LibraryManifest::encode_compiler_record_value(&canonical)?;
+    let canonical = crate::library_manifest::fact_value::encode(&canonical)?;
     let mut key = LibraryDeclarationKey {
         kind,
         identity: format!("{library}::{name}|{}", sha256_hex(&canonical)),
@@ -836,23 +861,6 @@ fn append_reachable_records(
         });
     }
     Ok(())
-}
-
-/// Read the declaration's signature projection from a Crumb model, or use the predecessor's compact value.
-pub(crate) fn declaration_projection<'a>(
-    family: &str,
-    name: &str,
-    value: &'a [u8],
-) -> Result<std::borrow::Cow<'a, [u8]>, LibraryManifestError> {
-    if let Some(kind) = LibraryDeclarationKind::from_name(family)
-        && value.get(32..36) == Some(b"CRMB")
-    {
-        let (_, row) = decode_library_declaration_kind(kind, name, value).map_err(LibraryManifestError::Parse)?;
-        return Ok(std::borrow::Cow::Owned(
-            row.positioned_signature.unwrap_or(row.signature),
-        ));
-    }
-    Ok(std::borrow::Cow::Borrowed(value))
 }
 
 /// One record per name an exported enum publishes at the package root beside its own: each variant and each variant
@@ -971,7 +979,7 @@ fn type_scope_records(
         .collect()
 }
 
-/// Encode one record value with the compiler-record codec.
+/// Encode one checked value under the library fact schema.
 fn record<T: Serialize>(
     family: RecordFamily,
     index: usize,
@@ -982,7 +990,7 @@ fn record<T: Serialize>(
         family,
         index,
         name: name.to_owned(),
-        value: LibraryManifest::encode_compiler_record_value(value)?,
+        value: crate::library_manifest::fact_value::encode(value)?,
     })
 }
 
@@ -1054,6 +1062,11 @@ fn digests(records: &[CompilerRecord]) -> Result<FactDigests, LibraryManifestErr
             semantic.push([key, hex::encode(schema), hex::encode(hash)]);
             continue;
         }
+        // The retained Rust ABI holds signatures and type facts without Incan source positions.
+        if record.family == RecordFamily::RustAbi {
+            semantic.push(semantic_entry(record, &record.value));
+            continue;
+        }
         semantic.push(semantic_entry(record, &canonical_value(record.family, &record.value)?));
     }
     content.sort();
@@ -1076,8 +1089,7 @@ fn digests(records: &[CompilerRecord]) -> Result<FactDigests, LibraryManifestErr
 /// identified by the content of the native library compiled from the same checked bodies, which a consumer's unit
 /// identity folds beside these facts.
 fn canonical_value(family: RecordFamily, value: &[u8]) -> Result<Vec<u8>, LibraryManifestError> {
-    let signature = declaration_projection(family.as_str(), family.as_str(), value)?;
-    let mut decoded: Value = LibraryManifest::decode_compiler_record_value(&signature)?;
+    let mut decoded: Value = crate::library_manifest::fact_value::decode(value)?;
     without_positions(&mut decoded);
     let descriptor = match family {
         RecordFamily::ExecutableDescriptor => Some(&mut decoded),
@@ -1108,7 +1120,7 @@ fn canonical_value(family: RecordFamily, value: &[u8]) -> Result<Vec<u8>, Librar
         fields.remove("path_lookup_digest");
         fields.remove("indexed_rust_reexports");
     }
-    LibraryManifest::encode_compiler_record_value(&decoded)
+    crate::library_manifest::fact_value::encode(&decoded)
 }
 
 /// Remove every source position from a decoded record value: the `span` and `declaration_span` fields, and any field

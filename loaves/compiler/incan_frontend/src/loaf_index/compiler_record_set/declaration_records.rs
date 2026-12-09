@@ -10,7 +10,6 @@ use sha2::{Digest, Sha256};
 use super::{
     LoafIndexError, RecordSet, installed, read_summary, record_failure, unreadable, validate_payload_directory,
 };
-use crate::library_manifest::LibraryManifest;
 
 /// The record families a consumer reads by name: a declaration's own facts, a public namespace, the names an enum
 /// publishes at the package root and a module's type scope. A manifest projection never selects them.
@@ -96,11 +95,9 @@ pub(super) fn read_declaration_in(
             .map_err(|reason| unreadable(dir, name, record_failure(&entry.key, reason)))?;
         bytes += value.len();
         values.push(
-            crate::library_manifest::compiler_records::declaration_projection(family, declaration, &value)
-                .and_then(|signature| LibraryManifest::decode_compiler_record_value(&signature))
-                .map_err(|error| {
-                    unreadable(dir, name, format!("invalid compiler-record family `{family}`: {error}"))
-                })?,
+            crate::library_manifest::fact_value::decode_named(family, declaration, &value).map_err(|error| {
+                unreadable(dir, name, format!("invalid compiler-record family `{family}`: {error}"))
+            })?,
         );
     }
     let process = set.reads();

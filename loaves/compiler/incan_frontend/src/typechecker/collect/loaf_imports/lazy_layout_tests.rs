@@ -636,7 +636,7 @@ fn compare_layouts(
             .iter()
             .find(|record| record.name == *name && record.family == family)
             .ok_or_else(|| format!("{}::{name} has no {} record", manifest.name, family.as_str()))?;
-        let value = LibraryManifest::decode_compiler_record_value(&record.value)?;
+        let value = crate::library_manifest::fact_value::decode(&record.value)?;
         let mut actual = checker.layout_from_root_record(family, &value).ok_or_else(|| {
             format!(
                 "{}::{name} does not restore a {} layout",
@@ -702,7 +702,7 @@ fn compare_authored_layouts(
                     .records
                     .iter()
                     .filter(|record| record.family == family && record.name == name)
-                    .map(|record| LibraryManifest::decode_compiler_record_value::<serde_json::Value>(&record.value))
+                    .map(|record| crate::library_manifest::fact_value::decode::<serde_json::Value>(&record.value))
                     .collect::<Result<Vec<_>, _>>()
             };
             let signatures = read(RecordFamily::DeclarationSignature)?;
@@ -871,7 +871,7 @@ const LAZY_LAYOUT_TESTS_TEMPDIR_CASES: &[MutRow<tempfile::TempDir, Box<dyn std::
                         continue;
                     }
                     let text = std::fs::read_to_string(&path)?;
-                    let manifest = crate::library_manifest::LibraryManifest::from_json_str(&text)?;
+                    let manifest = crate::library_manifest::LibraryManifest::read_from_path(&path)?;
                     let digest = format!("sha256:{:x}", Sha256::digest(text.as_bytes()));
                     match compare_layouts(&manifest, &digest, &mut differences) {
                         Ok((roots, declarations)) => {

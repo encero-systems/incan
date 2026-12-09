@@ -1,7 +1,7 @@
-//! Raw transport structs and conversions for `.incnlib` payloads.
+//! Checked library validation and replay carriers.
 //!
-//! These types mirror the serialized JSON shape. They stay private to the module so the rest of the compiler deals in
-//! validated semantic types instead of transport details.
+//! The frontend uses semantic types after validation. A retained replay restores these fields through Crumb before
+//! it reconstructs the checked export.
 
 use serde::{Deserialize, Serialize};
 
