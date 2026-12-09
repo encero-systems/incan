@@ -135,8 +135,11 @@ fn retain_product(request: &Request, function: &Function, reused: bool) -> Resul
     )?;
     for path in file_access::read_dir(&request.report)? {
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        if let Some(key) = name.strip_suffix(".event") {
-            return Ok(key.to_owned());
+        if name.ends_with(".event") {
+            let event = decode_lowering_event(&file_access::read_file(&path)?)?;
+            if event.function == function.name {
+                return Ok(event.key);
+            }
         }
     }
     Err("lowering reported no plan-function event".into())
@@ -148,16 +151,22 @@ fn plan(functions: Vec<Function>, programs: &[&str]) -> Plan {
     plan
 }
 
-/// A product captured before unit-level runtime resolution is replaced by the function the unit compiles.
+/// Finalization replaces the provisional product and assembles the interface in plan order regardless of file order.
 #[test]
 fn fresh_keyed_plan_retains_the_whole_program_function() -> Result<(), String> {
     let request = Request::new("fresh")?;
     let whole_report = Request::new("whole")?;
     let whole = unit_function("main", 1);
-    let unit = plan(vec![whole.clone()], &[]);
+    let other = unit_function("other", 3);
+    let key = retain_product(&request, &unit_function("main", 2), false)?;
+    let other_key = retain_product(&request, &other, false)?;
+    let mut functions = vec![whole.clone(), other];
+    if key < other_key {
+        functions.swap(0, 1);
+    }
+    let unit = plan(functions, &[]);
     publish_whole_plan_record(&unit, Path::new(&whole_report.report))?;
     assert_eq!(whole_report.interface_plan()?, unit);
-    let key = retain_product(&request, &unit_function("main", 2), false)?;
     publish_plan_records(&unit, &request.products, &request.report, &request.admissions)?;
     assert_eq!(request.interface_plan()?, unit);
     assert_eq!(
