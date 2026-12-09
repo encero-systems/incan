@@ -1,0 +1,11 @@
+# behavior: A generator is refused when it reads a value from a yield expression (#1605)
+# expect-exit: 1
+# expect-stderr-contains:
+#   unsupported source construct: yield expression
+
+pub def read(value: int) -> Generator[int]:
+    next = yield value
+    yield next
+
+def main() -> None:
+    println(read(2).collect())

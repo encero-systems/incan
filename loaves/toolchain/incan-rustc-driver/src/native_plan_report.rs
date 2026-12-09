@@ -118,6 +118,47 @@ mod digest_tests {
     }
 }
 
+/// Planned clone calls by the carrier copied. A list copy snapshots an existing vector or a lent slice.
+#[derive(Default)]
+struct CloneCounts {
+    model: usize,
+    enum_value: usize,
+    closure: usize,
+    list: usize,
+}
+
+impl CloneCounts {
+    /// Count calls in the retained body before rustc can inline or eliminate them.
+    fn for_function(function: &Function) -> Self {
+        let mut counts = Self::default();
+        for block in &function.blocks {
+            let TerminatorKind::Call(callee, ..) = &block.terminator.kind else {
+                continue;
+            };
+            match &callee.kind {
+                CalleeKind::CloneModel(..) => counts.model += 1,
+                CalleeKind::CloneEnum(..) => counts.enum_value += 1,
+                CalleeKind::CloneClosure(..) => counts.closure += 1,
+                CalleeKind::Instantiated(path, _)
+                    if matches!(path.as_str(), "incan_native_runtime::clone_list" | "[]::to_vec") =>
+                {
+                    counts.list += 1;
+                }
+                _ => {}
+            }
+        }
+        counts
+    }
+
+    /// Add one function's clone calls to the unit totals.
+    fn add(&mut self, counts: &Self) {
+        self.model += counts.model;
+        self.enum_value += counts.enum_value;
+        self.closure += counts.closure;
+        self.list += counts.list;
+    }
+}
+
 /// Record aggregate plan nodes and rank authored functions by their exact retained body-node counts.
 fn write_plan(plan: &Plan, report: &mut String) -> Result<(), String> {
     let mut functions = Vec::with_capacity(plan.functions.len());
@@ -132,9 +173,7 @@ fn write_plan(plan: &Plan, report: &mut String) -> Result<(), String> {
     let mut total_unique_cleanup_roots = 0;
     let mut total_cleanup_chain_steps = 0;
     let mut maximum_cleanup_chain = 0;
-    let mut total_model_clones = 0;
-    let mut total_enum_clones = 0;
-    let mut total_closure_clones = 0;
+    let mut total_clones = CloneCounts::default();
     for function in &plan.functions {
         let blocks = function.blocks.len();
         let statements = function
@@ -153,20 +192,7 @@ fn write_plan(plan: &Plan, report: &mut String) -> Result<(), String> {
             .filter(|block| matches!(block.terminator.kind, TerminatorKind::Drop(..)))
             .count();
         let cleanup = cleanup_metrics(function);
-        let mut model_clones = 0;
-        let mut enum_clones = 0;
-        let mut closure_clones = 0;
-        for block in &function.blocks {
-            let TerminatorKind::Call(callee, ..) = &block.terminator.kind else {
-                continue;
-            };
-            match &callee.kind {
-                CalleeKind::CloneModel(..) => model_clones += 1,
-                CalleeKind::CloneEnum(..) => enum_clones += 1,
-                CalleeKind::CloneClosure(..) => closure_clones += 1,
-                _ => {}
-            }
-        }
+        let clones = CloneCounts::for_function(function);
         total_locals += function.locals.len();
         total_blocks += blocks;
         total_statements += statements;
@@ -178,9 +204,7 @@ fn write_plan(plan: &Plan, report: &mut String) -> Result<(), String> {
         total_unique_cleanup_roots += cleanup.unique_roots;
         total_cleanup_chain_steps += cleanup.chain_steps;
         maximum_cleanup_chain = maximum_cleanup_chain.max(cleanup.maximum_chain);
-        total_model_clones += model_clones;
-        total_enum_clones += enum_clones;
-        total_closure_clones += closure_clones;
+        total_clones.add(&clones);
         functions.push((
             statements + blocks + function.locals.len(),
             statements,
@@ -194,17 +218,21 @@ fn write_plan(plan: &Plan, report: &mut String) -> Result<(), String> {
             cleanup.unique_roots,
             cleanup.chain_steps,
             cleanup.maximum_chain,
-            model_clones,
-            enum_clones,
-            closure_clones,
+            clones,
             function.span.file.as_str(),
             function.name.as_str(),
         ));
     }
-    functions.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.16.cmp(right.16)));
+    functions.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.14.cmp(right.14)));
+    let CloneCounts {
+        model: total_model_clones,
+        enum_value: total_enum_clones,
+        closure: total_closure_clones,
+        list: total_list_clones,
+    } = total_clones;
     writeln!(
         report,
-        "plan\tfunctions\t{}\tlocals\t{total_locals}\tblocks\t{total_blocks}\tstatements\t{total_statements}\tcalls\t{total_calls}\tdrops\t{total_drops}\tcleanup-blocks\t{total_cleanup_blocks}\tcleanup-drops\t{total_cleanup_drops}\tcleanup-roots\t{total_cleanup_roots}\tunique-cleanup-roots\t{total_unique_cleanup_roots}\tcleanup-chain-steps\t{total_cleanup_chain_steps}\tmaximum-cleanup-chain\t{maximum_cleanup_chain}\tmodel-clones\t{total_model_clones}\tenum-clones\t{total_enum_clones}\tclosure-clones\t{total_closure_clones}",
+        "plan\tfunctions\t{}\tlocals\t{total_locals}\tblocks\t{total_blocks}\tstatements\t{total_statements}\tcalls\t{total_calls}\tdrops\t{total_drops}\tcleanup-blocks\t{total_cleanup_blocks}\tcleanup-drops\t{total_cleanup_drops}\tcleanup-roots\t{total_cleanup_roots}\tunique-cleanup-roots\t{total_unique_cleanup_roots}\tcleanup-chain-steps\t{total_cleanup_chain_steps}\tmaximum-cleanup-chain\t{maximum_cleanup_chain}\tmodel-clones\t{total_model_clones}\tenum-clones\t{total_enum_clones}\tclosure-clones\t{total_closure_clones}\tlist-clones\t{total_list_clones}",
         plan.functions.len(),
     )
     .map_err(format_error)?;
@@ -221,16 +249,19 @@ fn write_plan(plan: &Plan, report: &mut String) -> Result<(), String> {
         unique_cleanup_roots,
         cleanup_chain_steps,
         maximum_cleanup_chain,
-        model_clones,
-        enum_clones,
-        closure_clones,
+        CloneCounts {
+            model: model_clones,
+            enum_value: enum_clones,
+            closure: closure_clones,
+            list: list_clones,
+        },
         file,
         name,
     ) in functions
     {
         writeln!(
             report,
-            "plan-function\t{nodes}\tstatements\t{statements}\tblocks\t{blocks}\tlocals\t{locals}\tcalls\t{calls}\tdrops\t{drops}\tcleanup-blocks\t{cleanup_blocks}\tcleanup-drops\t{cleanup_drops}\tcleanup-roots\t{cleanup_roots}\tunique-cleanup-roots\t{unique_cleanup_roots}\tcleanup-chain-steps\t{cleanup_chain_steps}\tmaximum-cleanup-chain\t{maximum_cleanup_chain}\tmodel-clones\t{model_clones}\tenum-clones\t{enum_clones}\tclosure-clones\t{closure_clones}\t{file}\t{name}",
+            "plan-function\t{nodes}\tstatements\t{statements}\tblocks\t{blocks}\tlocals\t{locals}\tcalls\t{calls}\tdrops\t{drops}\tcleanup-blocks\t{cleanup_blocks}\tcleanup-drops\t{cleanup_drops}\tcleanup-roots\t{cleanup_roots}\tunique-cleanup-roots\t{unique_cleanup_roots}\tcleanup-chain-steps\t{cleanup_chain_steps}\tmaximum-cleanup-chain\t{maximum_cleanup_chain}\tmodel-clones\t{model_clones}\tenum-clones\t{enum_clones}\tclosure-clones\t{closure_clones}\tlist-clones\t{list_clones}\t{file}\t{name}",
         )
         .map_err(format_error)?;
     }

@@ -1,0 +1,26 @@
+# behavior: An inferred reader, an explicit enum loan, and an indexed match all observe the same payload (#1607)
+# expect-stdout:
+#   3 3 3 0
+
+enum Payload:
+    Empty
+    Numbers(list[int])
+
+pub def inferred(value: Payload) -> int:
+    match value:
+        Payload.Numbers(numbers) => return len(numbers)
+        Payload.Empty => return 0
+
+def borrowed(value: Borrowed[Payload]) -> int:
+    match value:
+        Payload.Numbers(numbers) => return len(numbers)
+        Payload.Empty => return 0
+
+def indexed(values: list[Payload], index: int) -> int:
+    match values[index]:
+        Payload.Numbers(numbers) => return len(numbers)
+        Payload.Empty => return 0
+
+def main() -> None:
+    values = [Payload.Numbers([1, 2, 3]), Payload.Empty]
+    println(inferred(values[0]), borrowed(values[0]), indexed(values, 0), indexed(values, 1))
