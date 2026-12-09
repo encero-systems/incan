@@ -619,10 +619,10 @@ pub fn prepare_loaf_publication(
         .transpose()
         .map_err(|error| CliError::failure(format!("cannot encode the install record of {name}: {error}")))?;
     let encoded = manifest
-        .to_json_string()
-        .map_err(|error| CliError::failure(format!("invalid library manifest for {name}: {error}")))?;
+        .encode_publication_marker()
+        .map_err(|error| CliError::failure(format!("invalid library publication for {name}: {error}")))?;
     let facts = manifest
-        .prepare_loaf_facts(&encoded, install)
+        .prepare_loaf_publication_facts(&encoded, install, Some(&surface))
         .map_err(|error| CliError::failure(format!("cannot encode the facts of {name}: {error}")))?;
     Ok(PreparedLoafPublication {
         name,

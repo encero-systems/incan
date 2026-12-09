@@ -1,9 +1,7 @@
-//! The library manifest (`.incnlib`): the vocabulary a checked library publishes and a consumer's frontend resolves
-//! against.
+//! The checked library facts a consumer's frontend resolves against.
 //!
-//! The manifest model embeds the checked exports, resolved types and source anchors the typechecker produces. A library
-//! unit's publication writes it and the Loaf index reads it (DD-0007). JSON is the on-disk encoding, behind typed read
-//! and write APIs.
+//! The compiler's semantic model holds checked exports, resolved types and source anchors. A Loaf bake persists the
+//! independently addressed record set and its publication marker, and the Loaf index selects the needed records.
 
 pub mod capabilities;
 mod checked_replay;
@@ -17,6 +15,7 @@ mod model;
 pub(crate) mod ownership;
 pub mod package_internal;
 pub mod public_identities;
+mod publication_marker;
 mod retained;
 mod type_projection;
 mod type_refs;

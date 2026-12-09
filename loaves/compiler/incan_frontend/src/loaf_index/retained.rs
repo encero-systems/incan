@@ -124,7 +124,12 @@ fn observe(paths: &[PathBuf]) -> Option<Inputs> {
 pub(super) fn artifact(dir: &Path, name: &str) -> Result<LoafArtifact, LoafIndexError> {
     let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned());
     let key = canonical.join(format!("{}.incnlib", artifact_stem(name)));
-    let paths = [key.clone(), canonical.join(format!("{}.rustabi", artifact_stem(name)))];
+    let paths = [
+        key.clone(),
+        key.with_extension("rustabi"),
+        key.with_extension("incnfacts"),
+        key.with_extension(crate::library_manifest::fact_set::FACT_SET_EXTENSION),
+    ];
     let before = observe(&paths);
     let store = ARTIFACTS.get_or_init(Mutex::default);
     if let Some(inputs) = &before
@@ -163,7 +168,11 @@ pub(super) fn path_install_facts(
     identity: &LoafIdentity,
     read: impl FnOnce() -> Result<Arc<PathInstallFacts>, LoafIndexError>,
 ) -> Result<Arc<PathInstallFacts>, LoafIndexError> {
-    let paths = [path.to_owned(), path.with_extension("incnfacts")];
+    let paths = [
+        path.to_owned(),
+        path.with_extension("incnfacts"),
+        path.with_extension(crate::library_manifest::fact_set::FACT_SET_EXTENSION),
+    ];
     loaf_view(&INSTALL_FACTS, &paths, identity, "install facts", read)
 }
 

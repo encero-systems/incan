@@ -413,6 +413,11 @@ def publish_export(
         remove(note)?
     elif library:
         # 2. A checked library publishes the interface its dependents are checked against.
+        for extension in ["incnrecords", "incnfacts"]:
+            record = pending.parent().joinpath(f"{pending.stem()}.{extension}")
+            selected = interface.parent().joinpath(f"{interface.stem()}.{extension}")
+            publish_binary(selected, record.read_bytes().map_err((error) => f"cannot {error.message()}")?)?
+            remove(record)?
         publish(interface, read(pending)?)?
         remove(pending)?
     # 3. The graph the compiler wrote becomes the entry; an export with neither a graph nor a note is an error.

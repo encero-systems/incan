@@ -450,13 +450,12 @@ fn indexed_loaf(
     manifest.rust_abi = Some(abi);
     let record = TypeChecker::new().loaf_install_record("indexed", &manifest);
     let sidecar = manifest.prepare_install_record(&record, true)?;
-    let encoded = manifest.to_json_string()?;
+    let encoded = manifest.encode_publication_marker()?;
+    let facts = manifest.prepare_loaf_facts(&encoded, Some(sidecar))?;
     fs::write(directory.join("indexed.incnlib"), &encoded)?;
     fs::write(directory.join("indexed.rustabi"), bytes)?;
-    fs::write(
-        directory.join("indexed.incnfacts"),
-        manifest.encode_loaf_facts(&encoded, Some(sidecar))?,
-    )?;
+    fs::write(directory.join("indexed.incnfacts"), facts.receipt)?;
+    fs::write(directory.join("indexed.incnrecords"), facts.records)?;
     Ok(LoafIndex::deferred([(
         "indexed".to_owned(),
         "indexed".to_owned(),

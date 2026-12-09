@@ -175,7 +175,7 @@ fn installed_library(root: &Path, manifest: &LibraryManifest) -> Result<RecordSe
 fn sealed_ranges_read_only_the_requested_trait_and_refuse_changed_bytes_and_wrong_membership()
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::executable_resolution::resolve_loaf_declarations;
-    use crate::library_manifest::executable_ranges::{RANGE, export_ranges, record_key};
+    use crate::library_manifest::executable_ranges::{RANGE, prepare_ranges, record_key};
     use crate::library_manifest::executable_surface::own_public_identities;
     use incan_semantics_core::body_ir::BodyIrModule;
     use incan_semantics_core::encode_incan_symbol_identity;
@@ -210,7 +210,9 @@ fn sealed_ranges_read_only_the_requested_trait_and_refuse_changed_bytes_and_wron
     let first_key = record_key(RANGE, &encode_incan_symbol_identity(first));
     let other_key = record_key(RANGE, &encode_incan_symbol_identity(other));
     let mut other_content = None;
-    for (key, value) in export_ranges(&manifest, &content_name(b"prices manifest"), &bytes)? {
+    for record in prepare_ranges(&manifest, &content_name(b"prices manifest"), &bytes)? {
+        let key = record.key();
+        let value = record.value;
         let digest = content_name(&value);
         if key == other_key {
             other_content = Some(digest.clone());

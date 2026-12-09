@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use serde::de::DeserializeOwned;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -36,6 +36,7 @@ mod inventory;
 mod runtime_bindings;
 #[cfg(test)]
 mod thread_selection;
+use crate::library_manifest::fact_set::PublishedFactSet;
 use declaration_records::NAMED_FAMILIES;
 pub(super) use declaration_records::{names_record, read_declaration};
 use internal_models_native::library_documentation::decode_library_documentation;
@@ -413,6 +414,54 @@ fn read_selected(
     read_group(set, dir, name, projection)
 }
 
+/// Read a baked path Loaf using the same record families as an installed Loaf. The local publication's payload proof
+/// admits its byte range directory before the chosen view decodes a record.
+pub(super) fn read_published(
+    manifest_path: &Path,
+    name: &str,
+    manifest_digest: &str,
+    include_docs: bool,
+) -> Result<(LibraryManifest, String), LoafIndexError> {
+    let dir = manifest_path
+        .parent()
+        .ok_or_else(|| unreadable(manifest_path, name, "library has no directory".into()))?;
+    let invalid = |reason| unreadable(dir, name, reason);
+    let (mut published, _) = PublishedFactSet::open_for_admission(manifest_path, manifest_digest)
+        .map_err(|error| invalid(error.to_string()))?;
+    let projection = if include_docs {
+        Projection::Documented
+    } else {
+        Projection::Complete
+    };
+    let keys = published
+        .keys()
+        .filter(|key| key.split('/').next().is_some_and(|kind| projection.admits(kind)))
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let mut records = Vec::with_capacity(keys.len());
+    for key in &keys {
+        let mut parts = key.split('/');
+        let (Some(kind), Some(ordinal), Some(address), None) = (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(invalid(format!("malformed compiler record key `{key}`")));
+        };
+        valid_digest(address).map_err(invalid)?;
+        let index = ordinal
+            .parse::<usize>()
+            .map_err(|error| invalid(format!("invalid ordinal for `{key}`: {error}")))?;
+        let bytes = published
+            .read(key)
+            .map_err(|error| invalid(error.to_string()))?
+            .ok_or_else(|| invalid(format!("missing compiler record `{key}`")))?;
+        records.push((kind, index, Arc::new(bytes)));
+    }
+    let (manifest, digest) = decode_manifest(materialize(records, dir, name)?, dir, name)?;
+    if digest != manifest_digest {
+        return Err(invalid("library record names another publication".into()));
+    }
+    Ok((manifest, digest))
+}
+
 /// Read one semantic projection from a sealed Loaf group of `set` without opening unselected values.
 fn read_group(
     set: &RecordSet,
@@ -646,8 +695,16 @@ fn decode_manifest(
         .map(|value| VocabExports::decode_compiler_record_value(&value, name))
         .transpose()
         .map_err(|error| unreadable(dir, name, format!("invalid compiler-record vocabulary: {error}")))?;
-    let mut contract_metadata =
-        decode_single::<LibraryContractMetadata>(&mut families, "contract-metadata", name, dir)?;
+    #[derive(Deserialize)]
+    struct PublishedContract {
+        #[serde(flatten)]
+        metadata: LibraryContractMetadata,
+        package_internal: Option<crate::library_manifest::PackageInternalExports>,
+    }
+    let PublishedContract {
+        metadata: mut contract_metadata,
+        package_internal,
+    } = decode_single(&mut families, "contract-metadata", name, dir)?;
     // Compilation projections exclude documentation values entirely.
     let documentation = values(&mut families, DOCUMENTATION);
     if !documentation.is_empty() {
@@ -698,8 +755,7 @@ fn decode_manifest(
         },
         contract_metadata,
         rust_abi: decode_optional::<LibraryRustAbi>(&mut families, "rust-abi", name, dir)?,
-        // Installed Loaves are never a project's shared library, the only publisher of the package-internal section.
-        package_internal: None,
+        package_internal,
     };
     if let Some((family, _)) = families.first_key_value() {
         return Err(unreadable(

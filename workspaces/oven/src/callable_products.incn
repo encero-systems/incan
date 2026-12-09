@@ -8,7 +8,6 @@ from rust::incan_loaf_names import artifact_stem
 from std.fs import Path
 from std.json import JsonValue
 from files import json_text, read_json
-from graph_queries import nested
 from home import loaf_build_dir, unit_ledger
 from json_fields import array_value, required_items, required_text, string_value
 from loaf_local_graph import unique
@@ -246,41 +245,13 @@ def publishes_rust_surface(path: Path) -> Result[bool, str]:
         return Ok(value.as_str() != Some("no"))
     receipt.before_read()
     manifest = read_json(path)?
-    exports = nested(manifest, "exports")
-    metadata = nested(manifest, "contract_metadata")
-    api = nested(metadata, "api")
-    identities = nested(metadata, "identity_graph")
-    public = (
-        api.is_null()
-        or identities.is_null()
-        or rust_surface(exports)
-        or rust_surface(api)
-        or rust_surface(identities)
-    )
+    public = json_result(json_result(manifest.require("public_rust_surface"))?.expect_bool())?
     label = match public:
         true => "yes"
         false => "no"
 
     receipt.retain(JsonValue.string(label))
     return Ok(public)
-
-
-def rust_surface(value: JsonValue) -> bool:
-    """Recognize the manifest's Rust type, canonical origin and projected target representations."""
-    if value.is_object():
-        if value.contains_key("RustPath") or nested(value, "kind").as_str() == Some("rust_crate"):
-            return true
-        if let Some(path) = nested(value, "target_path").as_array():
-            if len(path) > 0 and path[0].as_str() == Some("rust"):
-                return true
-        for child in value.values():
-            if rust_surface(child):
-                return true
-    if let Some(items) = value.as_array():
-        for child in items:
-            if rust_surface(child):
-                return true
-    return false
 
 
 def provider_abi_needs_extraction(providers: list[Path], installed: list[str]) -> Result[bool, str]:

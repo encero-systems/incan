@@ -4,7 +4,7 @@ use super::{
     CheckedExportKind, CheckedExportProjection, CheckedNamedExport, LIBRARY_MANIFEST_FORMAT, LibraryContractMetadata,
     LibraryExports, LibraryIdentityGraph, LibraryManifest, LibraryManifestError, Path, RawLibraryManifest,
     SoftKeywordExports, alias_export_from_checked, class_export_from_checked, const_export_from_checked,
-    enum_export_from_checked, fs, function_export_from_checked, model_export_from_checked, newtype_export_from_checked,
+    enum_export_from_checked, function_export_from_checked, model_export_from_checked, newtype_export_from_checked,
     partial_export_from_checked, retained, rewrite_type_ref_names, static_export_from_checked,
     trait_export_from_checked, type_alias_export_from_checked, validate_raw_manifest,
 };
@@ -99,13 +99,9 @@ impl LibraryManifest {
         validate_raw_manifest(&RawLibraryManifest::from_semantic(self))
     }
 
-    /// Read, decode, validate, and convert a manifest from disk.
+    /// Read the checked facts selected by a library publication marker.
     pub fn read_from_path(path: &Path) -> Result<Self, LibraryManifestError> {
-        let content = fs::read_to_string(path).map_err(|source| LibraryManifestError::Read {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        Self::from_json_str(&content)
+        crate::loaf_index::read_fact_manifest(path, false)
     }
 
     /// Decode, validate, and convert a manifest from JSON text.
@@ -118,14 +114,6 @@ impl LibraryManifest {
     /// however far the shape has moved. See #1339.
     pub fn from_json_str(content: &str) -> Result<Self, LibraryManifestError> {
         Self::require_supported_manifest_format(content)?;
-        Self::decode_validated_json(content)
-    }
-
-    /// Decode records produced and sealed by this exact compiler generation.
-    ///
-    /// The compiler-record profile is already the format gate, so this path avoids scanning the assembled document
-    /// once for its format and a second time for its typed fields. Semantic manifest validation remains unchanged.
-    pub(crate) fn from_compiler_record_json(content: &str) -> Result<Self, LibraryManifestError> {
         Self::decode_validated_json(content)
     }
 
