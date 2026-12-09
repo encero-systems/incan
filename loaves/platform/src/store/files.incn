@@ -4,6 +4,7 @@ from rust::std::process import id, exit as process_exit
 from rust::std::string import String as RustString
 from std.primitives.environ import read as read_environment
 from crate.trace.schema import Clock, Operation, WorkObserver
+from crate.store.failure_kind import StoreFailure
 from crate.store.index import IndexError, unreadable_kind
 from crate.store.path import StoreIoError, StorePath as Path
 
@@ -33,23 +34,23 @@ pub def record_work(operation: Operation, key: str, clock: Option[Clock]) -> Non
 pub model StoreError:
     """A named store failure: integrity, format, conflict, I/O, an expired snapshot, or deferred busy collection."""
 
-    pub kind: str
+    pub kind: StoreFailure
     pub object: str
     pub detail: str
 
     pub def message(self) -> str:
         """One line naming the failure, its object and what was found."""
-        return f"store {self.kind} error in {self.object}: {self.detail}"
+        return f"store {self.kind.value()} error in {self.object}: {self.detail}"
 
 
-pub def failure(kind: str, object: str, detail: str) -> StoreError:
+pub def failure(kind: StoreFailure, object: str, detail: str) -> StoreError:
     """A store error."""
     return StoreError(kind=kind, object=object, detail=detail)
 
 
 pub def io_failure(object: Path, error: StoreIoError) -> StoreError:
     """An I/O error on one path."""
-    return failure("io", object.value, error.message())
+    return failure(StoreFailure.Io, object.value, error.message())
 
 
 pub def index_failure(error: IndexError) -> StoreError:
@@ -70,7 +71,7 @@ pub def read_text(path: Path) -> Result[str, StoreError]:
     data = path.store_read_bytes().map_err((error) => io_failure(path, error))?
     match decode_text(data):
         Some(text) => return Ok(text)
-        None => return Err(failure("format", path.value, "store metadata is not UTF-8 text"))
+        None => return Err(failure(StoreFailure.Format, path.value, "store metadata is not UTF-8 text"))
 
 
 # ---- Snapshots ----
@@ -108,7 +109,7 @@ pub def ensure_directory(path: Path) -> Result[None, StoreError]:
 pub def sync_file(path: Path) -> Result[None, StoreError]:
     """Order one staged object's contents through its placement."""
     clock = begin_work()
-    result = path.store_sync_ordered().map_err((error) => failure("io", path.value, error.message()))
+    result = path.store_sync_ordered().map_err((error) => failure(StoreFailure.Io, path.value, error.message()))
     record_work(Operation.StoreFileSync, path.value, clock)
     return result
 
@@ -195,7 +196,7 @@ pub def publication_boundary(name: str) -> None:
 pub def sync_directory(path: Path) -> Result[None, StoreError]:
     """Order directory entries through the placement, separately from record encoding and locks."""
     clock = begin_work()
-    result = path.store_sync_ordered().map_err((error) => failure("io", path.value, error.message()))
+    result = path.store_sync_ordered().map_err((error) => failure(StoreFailure.Io, path.value, error.message()))
     record_work(Operation.StoreDirectorySync, path.value, clock)
     return result
 

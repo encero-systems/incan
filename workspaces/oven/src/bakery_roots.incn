@@ -14,7 +14,8 @@ from sealed_set import payload_references as sealed_payload_references
 from pub::incan_platform.ipc import session_id
 from pub::incan_platform.process_lease import ProcessLease, held, hold
 from pub::incan_platform.store import PublicationOrder, Snapshot, SnapshotAdmission, begin, delete, get, keys
-from pub::incan_platform.store.files import StoreError
+from pub::incan_platform.store.failure_kind import StoreFailure
+from pub::incan_platform.store.files import StoreError, failure
 from store_path_conversion import collect_records, snapshot, store_path
 from storage_admission import Collectable, read_reservations, release, tree_bytes
 from unit_freshness import fingerprint
@@ -465,11 +466,11 @@ def payload_references(key: str, value: bytes) -> Result[list[str], StoreError]:
 
 def checked_facts(key: str, value: bytes) -> Result[list[Fact], StoreError]:
     """Decode complete unit payload ownership before collection can unlink anything."""
-    variants = decode_unit_variants(value).map_err((detail) => StoreError(kind="integrity", object=key, detail=detail))?
+    variants = decode_unit_variants(value).map_err((detail) => failure(StoreFailure.Integrity, key, detail))?
     mut facts: list[Fact] = []
     for variant in variants:
         if record_key(variant.fact.identity) != key:
-            return Err(StoreError(kind="integrity", object=key, detail="unit names another identity"))
+            return Err(failure(StoreFailure.Integrity, key, "unit names another identity"))
         facts.append(variant.fact)
     return Ok(facts)
 

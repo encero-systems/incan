@@ -9,6 +9,7 @@ import store.bytes
 import store.codec
 import store.collection
 import store.compaction
+import store.failure_kind
 import store.files
 import store.index
 import store.path

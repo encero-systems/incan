@@ -4,6 +4,7 @@ from rust::std::rc import Rc
 from crate.store import Lookup, Snapshot, lookup, read_frame
 from crate.store.codec import EXPECT_ABSENT_OR_DAMAGED, EXPECT_ANY, EXPECT_REPAIR, KIND_VALUE, Write, matches_value_frame
 from crate.store.files import StoreError, failure
+from crate.store.failure_kind import StoreFailure
 from crate.store.index import Location, entries_for_keys as index_entries_for_keys
 from crate.store.segment_reads import begin_segment_reads, end_segment_reads
 
@@ -61,7 +62,7 @@ def kept(write: Borrowed[Write], found: Result[Lookup, StoreError]) -> Result[bo
     """Whether `write` stays pending given its key's lookup, refusing it when its precondition no longer holds."""
     match found:
         Err(error) =>
-            if write.expect not in [EXPECT_ABSENT_OR_DAMAGED, EXPECT_REPAIR] or error.kind != "integrity":
+            if write.expect not in [EXPECT_ABSENT_OR_DAMAGED, EXPECT_REPAIR] or error.kind != StoreFailure.Integrity:
                 return Err(error)
             return Ok(true)
         Ok(outcome) => return needed(write, outcome)
@@ -77,7 +78,7 @@ def needed(write: Borrowed[Write], found: Lookup) -> Result[bool, StoreError]:
             ):
                 return Ok(false)
             if write.expect not in [EXPECT_ANY, EXPECT_REPAIR]:
-                return Err(failure("conflict", write.key, "another value was committed under this key"))
+                return Err(failure(StoreFailure.Conflict, write.key, "another value was committed under this key"))
             return Ok(true)
         Lookup.Deleted => return Ok(write.kind == KIND_VALUE)
         Lookup.Absent => return Ok(write.kind == KIND_VALUE)

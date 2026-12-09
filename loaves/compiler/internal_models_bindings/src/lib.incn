@@ -7,6 +7,7 @@ pub from rust::incan_std_primitives::errors import json_decode_error_string
 from rust::incan_std_primitives::mapping import MappedFile as NativeMapping
 pub from rust::incan_std_data::json import JsonValue as NativeJsonValue
 pub from pub::incan_platform.store import BindingLookup, Snapshot, lookup_binding, lookup_binding_metadata, lookup_members
+pub from pub::incan_platform.store.failure_kind import StoreFailure
 pub from std.primitives.crumb import Budget
 pub from std.primitives.crumb.descriptions import Description, DescriptionMode
 pub from std.primitives.crumb.records import RowRecord

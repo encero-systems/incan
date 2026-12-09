@@ -6,6 +6,7 @@ from std.primitives.hex import hexlify
 from crate.store.bytes import append_bytes, append_u64
 from crate.store.index import Entry, Location
 from crate.store.files import StoreError, failure
+from crate.store.failure_kind import StoreFailure
 
 const LOCATOR_BYTES: int = 32
 const DIGEST_BYTES: int = 32
@@ -151,7 +152,7 @@ def append(mut buffer: list[u8], data: bytes) -> None:
 
 def write_u64(mut buffer: list[u8], value: int) -> Result[None, StoreError]:
     """Append one little-endian u64."""
-    return append_u64(buffer, value, "segment").map_err((detail) => failure("format", "segment", detail))
+    return append_u64(buffer, value, "segment").map_err((detail) => failure(StoreFailure.Format, "segment", detail))
 
 
 pub def leaf_entries(encoded: Borrowed[Encoded], segment: str) -> list[Entry]:

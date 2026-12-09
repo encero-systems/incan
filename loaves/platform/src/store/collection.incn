@@ -21,6 +21,7 @@ from crate.store import (
 )
 from crate.store.files import StoreError, ensure_directory, failure, index_failure, io_failure, natural, place_synced
 from crate.store.files import publication_boundary, remove_tree, sync_directory, unreadable_failure
+from crate.store.failure_kind import StoreFailure
 from crate.store.index import PageWriter, install_pack, installed_reference, pack_path, pack_usage, page_directory
 from crate.store.index import page_file, read_page, repacked
 from crate.store.path import StorePath as Path
@@ -118,7 +119,7 @@ def collect_scoped(
             return Ok(result)
         for selected in pending:
             mark_snapshot(marked, selected, references)?
-    return Err(failure("busy", root.value, "collection deferred because new snapshot leases kept arriving"))
+    return Err(failure(StoreFailure.Busy, root.value, "collection deferred because new snapshot leases kept arriving"))
 
 
 def compacted_packs(root: Path, latest: Snapshot) -> Result[Snapshot, StoreError]:
@@ -183,7 +184,7 @@ def live_snapshots(root: Path, mut marked: Marked) -> Result[list[Snapshot], Sto
     for path in leases.store_children().map_err((error) => io_failure(leases, error))?:
         name = path.name()
         if not name.startswith(".") or not name.endswith(".incan.lock"):
-            return Err(failure("integrity", path.value, "unexpected lease entry"))
+            return Err(failure(StoreFailure.Integrity, path.value, "unexpected lease entry"))
         token = name[1:len(name) - 11]
         if token in marked.roots:
             continue
@@ -193,16 +194,16 @@ def live_snapshots(root: Path, mut marked: Marked) -> Result[list[Snapshot], Sto
             continue
         fields = token.split("-")
         if len(fields) != 3 or len(fields[LEASE_VIEW_PART]) != 64:
-            return Err(failure("integrity", path.value, "malformed live lease descriptor"))
+            return Err(failure(StoreFailure.Integrity, path.value, "malformed live lease descriptor"))
         match natural(fields[LEASE_GENERATION_PART]):
-            None => return Err(failure("integrity", path.value, "malformed lease generation"))
+            None => return Err(failure(StoreFailure.Integrity, path.value, "malformed lease generation"))
             Some(generation) =>
                 if generation == 0:
                     if fields[LEASE_MANIFEST_PART] != "":
-                        return Err(failure("integrity", path.value, "empty snapshot lease names a manifest"))
+                        return Err(failure(StoreFailure.Integrity, path.value, "empty snapshot lease names a manifest"))
                     continue
                 if len(fields[LEASE_MANIFEST_PART]) != 64:
-                    return Err(failure("integrity", path.value, "malformed lease manifest digest"))
+                    return Err(failure(StoreFailure.Integrity, path.value, "malformed lease manifest digest"))
                 manifest = read_manifest(root, generation, fields[LEASE_MANIFEST_PART], HOME_VIEW)?
                 mut found = false
                 for entry in manifest.views.as_ref():
@@ -243,14 +244,16 @@ def mark_snapshot(
                 pending.append(entry.child)
             else:
                 match entry.location:
-                    None => return Err(failure("integrity", name, "leaf without frame location"))
+                    None => return Err(failure(StoreFailure.Integrity, name, "leaf without frame location"))
                     Some(location) =>
                         value = read_frame(view.root, entry.key, location)?
                         match value:
                             Lookup.Found(bytes_view) =>
                                 for digest in references(entry.key, owned(bytes_view))?:
                                     if len(digest) != 64:
-                                        return Err(failure("integrity", entry.key, "malformed payload reference"))
+                                        return Err(
+                                            failure(StoreFailure.Integrity, entry.key, "malformed payload reference"),
+                                        )
                                     marked.payloads.add(digest)
                             _ => pass
                         marked.files.add(view.root.joinpath(f"segments/{location.segment}.seg").value)
