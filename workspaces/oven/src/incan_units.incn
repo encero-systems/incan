@@ -417,16 +417,10 @@ def bake_executable(
 ) -> Result[Made, str]:
     """Compile a missing executable and preserve its producer claim through publication."""
     # 4. A failed bake publishes nothing; its staging directory goes with it.
-    mut selected_pages = graph_body_records.clone()
-    mut ranked_methods: Dict[str, list[MethodLookup]] = {}
-    if let Some(inputs) = ranked:
-        mut pages: list[SelectedBodyPage] = []
-        if let Some(retained) = selected_pages:
-            pages = retained
-        products = ranked_build_pages(store, inputs, toolchain, unit, key, pages, plan_reads)?
-        pages.extend(products.pages)
-        ranked_methods = products.methods
-        selected_pages = Some(pages)
+    no_methods: Dict[str, list[MethodLookup]] = {}
+    selected_pages, ranked_methods = match ranked:
+        Some(inputs) => ranked_executable_pages(store, inputs, toolchain, unit, key, graph_body_records, plan_reads)?
+        None => (graph_body_records, no_methods)
     estimate, reason = match prior_bake(store, unit_name(unit)):
         Ok(Some(size)) => (size, "inputs changed")
         _ => (0, "no stored build")
@@ -494,6 +488,18 @@ def bake_executable(
     result.warnings = warnings
     result.plan_module_selection_digest = completed.plan_module_selection_digest
     return Ok(result)
+
+
+def ranked_executable_pages(
+    store: Path, inputs: RankedBuildInputs, toolchain: Toolchain, unit: UnitDescription, key: Key,
+    graph_body_records: Option[list[SelectedBodyPage]], plan_reads: PlanReads,
+) -> Result[tuple[Option[list[SelectedBodyPage]], Dict[str, list[MethodLookup]]], str]:
+    """Move the request's selected pages into the bake and append the products of its ranked checking."""
+    empty_pages: list[SelectedBodyPage] = []
+    mut pages = graph_body_records.unwrap_or(empty_pages)
+    products = ranked_build_pages(store, inputs, toolchain, unit, key, pages, plan_reads)?
+    pages.extend(products.pages)
+    return Ok((Some(pages), products.methods))
 
 
 def executable_inputs_match(unit: UnitDescription, toolchain: Toolchain, key: Key, checks: bool) -> Result[bool, str]:
