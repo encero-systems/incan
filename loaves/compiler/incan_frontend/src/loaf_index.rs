@@ -90,7 +90,7 @@ use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin};
 
 use crate::library_manifest::executable_ranges::{HEAD, RANGE, RangeHead, RangeRecord};
 use crate::library_manifest::executable_surface::ExecutableSurface;
-use crate::library_manifest::{ExportIdentity, LibraryManifest};
+use crate::library_manifest::{ExportIdentity, LibraryManifest, NATIVE_RECORD_REVISION};
 
 /// The extension of a Loaf's library manifest, `<name>.incnlib`.
 pub const LIBRARY_MANIFEST_EXTENSION: &str = "incnlib";
@@ -203,6 +203,15 @@ impl LoafArtifact {
         name: &str,
         expected: &str,
     ) -> Result<(Option<Arc<RustAbiCache>>, BTreeSet<String>), LoafIndexError> {
+        if expected.starts_with(NATIVE_RECORD_REVISION) {
+            let path = dir.join(format!("{}.incnlib", artifact_stem(name)));
+            return RustAbiCache::open_mixed(&path, expected)
+                .map(|index| (Some(Arc::new(index)), BTreeSet::new()))
+                .map_err(|error| LoafIndexError::Unreadable {
+                    path,
+                    reason: error.to_string(),
+                });
+        }
         let path = dir.join(format!("{}.rustabi", artifact_stem(name)));
         let unreadable = |reason: String| LoafIndexError::Unreadable {
             path: path.clone(),
@@ -1102,7 +1111,7 @@ impl LoafIndex {
         };
         // A Loaf whose demand fails is skipped here; `validate_demands` reports its retained failure.
         for entry in shipping().filter(|entry| entry.summary().is_ok_and(|s| s.rust_paths.contains(canonical_path))) {
-            match entry.indexed_rust_reexports() {
+            match entry.rust_abi_cache() {
                 Ok(Some(cache)) => {
                     if let Some(item) = self.cache_fact(read_cache(&cache, canonical_path), || entry.dir.clone()) {
                         return Some(item);

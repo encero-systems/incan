@@ -628,9 +628,12 @@ pub struct LibraryRustAbi {
     /// Canonical Rust item metadata keyed by `RustItemMetadata::canonical_path`.
     #[serde(default)]
     pub items: Vec<RustItemMetadata>,
-    /// Digest of the indexed `<name>.rustabi` asset containing dependency-owned native facts.
+    /// Revision of the independently indexed Rust declarations in the Loaf's record set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_digest: Option<String>,
+    /// Public Rust bindings available directly from the selected declaration set.
+    #[serde(skip)]
+    pub binding_paths: std::collections::BTreeSet<String>,
     /// Invocation-local witnesses that follow checked items into the declaration record publisher.
     #[serde(skip)]
     pub declarations: BTreeMap<String, NativeDeclaration>,
@@ -653,6 +656,7 @@ impl LibraryRustAbi {
             schema_version: RUST_ABI_SCHEMA_VERSION,
             items,
             cache_digest: None,
+            binding_paths: Default::default(),
             declarations: BTreeMap::new(),
         })
     }
@@ -661,6 +665,17 @@ impl LibraryRustAbi {
     /// proofs.
     pub fn get(&self, canonical_path: &str) -> Option<&RustItemMetadata> {
         self.items.iter().find(|item| item.canonical_path == canonical_path)
+    }
+
+    /// Reconstruct the native selection from admitted metadata without loading its declaration rows.
+    pub(crate) fn for_index(cache_digest: String, binding_paths: std::collections::BTreeSet<String>) -> Self {
+        Self {
+            schema_version: RUST_ABI_SCHEMA_VERSION,
+            items: Vec::new(),
+            cache_digest: Some(cache_digest),
+            binding_paths,
+            declarations: BTreeMap::new(),
+        }
     }
 }
 

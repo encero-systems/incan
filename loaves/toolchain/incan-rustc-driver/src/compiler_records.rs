@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use incan_frontend::library_manifest::{
     capabilities::CapabilityCatalog,
     compiler_records::{RecordContentVerification, RecordFamily},
-    fact_set::{PublishedFactSet, PublishedLibraryMarker},
+    fact_set::{LibraryPublicationHeader, PublishedFactSet},
 };
 use serde::Serialize;
 use serde_json::json;
@@ -41,7 +41,7 @@ pub(crate) fn facts(arguments: &[String]) -> Result<(), Box<dyn std::error::Erro
         [path, name] => (path, Some(name.as_str())),
         _ => return Err("usage: incan-rustc-driver --library-facts PATH [DECLARATION] [--docs]".into()),
     };
-    let (mut set, marker) = PublishedFactSet::from_marker(Path::new(path))?;
+    let (mut set, marker) = PublishedFactSet::from_publication(Path::new(path))?;
     let selected_key = selected
         .map(|name| incan_frontend::library_manifest::select_rust_declaration(&mut set, &marker.name, name))
         .transpose()?
@@ -127,7 +127,7 @@ pub(crate) fn export(arguments: &[String]) -> Result<(), Box<dyn std::error::Err
     for path in manifests {
         let marker = fs::read(&path)?;
         let manifest_digest = format!("{:x}", Sha256::digest(&marker));
-        let name = PublishedLibraryMarker::decode(&marker)?.name;
+        let name = LibraryPublicationHeader::decode(&marker)?.name;
         let profile = path
             .parent()
             .and_then(Path::file_name)

@@ -727,3 +727,4 @@ library/vocabulary/helper_reference_not_callable
 library/vocabulary/helper_reference_private
 library/vocabulary/helper_reference_raw_token
 library/vocabulary/helper_reference_unknown
+library/cli_dependencies/native_values_through_a_reexport

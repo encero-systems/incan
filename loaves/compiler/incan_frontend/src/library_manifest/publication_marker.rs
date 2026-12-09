@@ -1,4 +1,4 @@
-//! The small transport marker Oven reads before it selects a baked compiler record set.
+//! Publication identity and transport receipts for a baked compiler record set.
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -9,14 +9,16 @@ const SCHEMA: &str = "incan.library-publication/2";
 
 /// Identity needed to open the associated compiler record set, independent of every declaration's facts.
 #[derive(Deserialize)]
-pub struct PublishedLibraryMarker {
+pub struct LibraryPublicationHeader {
     schema: String,
     /// Name of the defining Loaf.
     pub name: String,
+    /// Exact selected compilation install record, when this publication carries one.
+    pub install_record_digest: Option<String>,
 }
 
-impl PublishedLibraryMarker {
-    /// Accept only the producer's publication marker at a compiled-library boundary.
+impl LibraryPublicationHeader {
+    /// Admit the publication header before using its library identity.
     pub fn decode(bytes: &[u8]) -> Result<Self, LibraryManifestError> {
         let value: Self =
             serde_json::from_slice(bytes).map_err(|error| LibraryManifestError::Parse(error.to_string()))?;
@@ -30,16 +32,8 @@ impl PublishedLibraryMarker {
 }
 
 impl LibraryManifest {
-    /// Write only package selection and worker logistics here. All checked type and contract facts live in records.
-    pub fn encode_publication_marker(&self) -> Result<String, LibraryManifestError> {
-        self.marker_with_native_cache_header(None)
-    }
-
-    /// State which independently shipped Rust ABI cache version the standard native reader still accepts.
-    pub(super) fn marker_with_native_cache_header(
-        &self,
-        native_cache_header: Option<String>,
-    ) -> Result<String, LibraryManifestError> {
+    /// Publish the new archive selections through the header format the installed Oven reads.
+    pub fn publication_header(&self) -> Result<Vec<u8>, LibraryManifestError> {
         self.validate_contract()?;
         let surface = self.contract_metadata.api.is_none()
             || contains_rust_surface(&serde_json::to_value(&self.exports).map_err(serialization_error)?)
@@ -57,7 +51,7 @@ impl LibraryManifest {
             .rust_abi
             .as_ref()
             .map(|value| json!({"cache_digest": value.cache_digest}));
-        let mut marker = json!({
+        let fields = json!({
             "schema": SCHEMA,
             "name": self.name,
             "version": self.version,
@@ -68,10 +62,7 @@ impl LibraryManifest {
             "contract_metadata": {"provider": {"active_features": self.contract_metadata.provider.active_features}},
             "public_rust_surface": surface,
         });
-        if let Some(header) = native_cache_header {
-            marker["rust_abi_cache_header"] = Value::String(header);
-        }
-        serde_json::to_string(&marker).map_err(serialization_error)
+        serde_json::to_vec(&fields).map_err(serialization_error)
     }
 }
 

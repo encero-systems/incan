@@ -26,7 +26,7 @@ use super::LibraryManifestError;
 use super::compiler_records::{CompilerRecord, RecordFamily};
 use super::install_record::LOAF_FACTS_SCHEMA;
 
-pub use super::publication_marker::PublishedLibraryMarker;
+pub use super::publication_marker::LibraryPublicationHeader;
 
 /// Extension of a baked compiler record set next to the library artifact.
 pub const FACT_SET_EXTENSION: &str = "incnrecords";
@@ -165,7 +165,6 @@ fn encode_directory(kinds: Vec<RecordFamily>, ranges: Vec<FactRange>) -> Result<
 /// Select the registered reference schema of each typed kind or the common model for generic checked values.
 fn shared_schema(family: RecordFamily) -> Result<SharedSchema, String> {
     let (digest, selector) = match family {
-        RecordFamily::RustAbi => return Ok(SharedSchema::default()),
         RecordFamily::Metadata => (library_metadata_schema_hash()?, library_metadata_schema_selector()),
         RecordFamily::Documentation => (
             library_documentation_schema_hash()?,
@@ -196,14 +195,11 @@ fn shared_schema(family: RecordFamily) -> Result<SharedSchema, String> {
 impl SharedSchema {
     /// Give each typed model its own digest and all generic checked values one shared digest.
     fn has_directory_hash(self, generic_seen: &mut bool) -> bool {
-        !self.selector.is_empty() && (self.external_hash || !std::mem::replace(generic_seen, true))
+        self.external_hash || !std::mem::replace(generic_seen, true)
     }
 
     /// Omit the external hash and repeated Crumb reference envelope only when the original header matches exactly.
     fn payload(self, bytes: &[u8]) -> Option<&[u8]> {
-        if self.selector.is_empty() {
-            return Some(bytes);
-        }
         let framed = if self.external_hash {
             bytes.strip_prefix(self.digest)?
         } else {
@@ -224,9 +220,6 @@ impl SharedSchema {
 
     /// Rebuild the exact original outer hash and one-description Crumb reference header in a bounded stack buffer.
     fn prefix(self, payload_len: u64, buffer: &mut [u8; MAX_PREFIX]) -> Option<&[u8]> {
-        if self.selector.is_empty() {
-            return Some(&buffer[..0]);
-        }
         let size = payload_len.checked_add(u64::try_from(self.description_len()).ok()?)?;
         let mut cursor = io::Cursor::new(buffer.as_mut_slice());
         if self.external_hash {
@@ -303,12 +296,12 @@ pub struct FactSetReceipt {
 
 impl PublishedFactSet {
     /// Open an inspection's named publication, using its small marker to identify the baked record set.
-    pub fn from_marker(manifest: &Path) -> Result<(Self, PublishedLibraryMarker), LibraryManifestError> {
+    pub fn from_publication(manifest: &Path) -> Result<(Self, LibraryPublicationHeader), LibraryManifestError> {
         let content = std::fs::read(manifest).map_err(|source| LibraryManifestError::Read {
             path: manifest.to_owned(),
             source,
         })?;
-        let marker = PublishedLibraryMarker::decode(&content)?;
+        let marker = LibraryPublicationHeader::decode(&content)?;
         let manifest_digest = format!("{:x}", Sha256::digest(content));
         let (set, _) = Self::open_for_read(manifest, &manifest_digest)?;
         Ok((set, marker))

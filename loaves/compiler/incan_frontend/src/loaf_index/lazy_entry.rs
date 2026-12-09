@@ -75,6 +75,7 @@ impl Summary {
                     abi.items
                         .iter()
                         .map(|item| item.canonical_path.clone())
+                        .chain(abi.binding_paths.iter().cloned())
                         .collect::<BTreeSet<_>>()
                 })
                 .unwrap_or_default()
@@ -945,7 +946,7 @@ mod tests {
             ..Default::default()
         };
         let install = manifest.prepare_install_record(&install, false)?;
-        let encoded = manifest.encode_publication_marker()?;
+        let encoded = manifest.publication_header()?;
         fs::write(&manifest_path, &encoded)?;
         manifest.write_test_loaf_facts(&manifest_path.with_extension("incnfacts"), &encoded, Some(install))?;
         let expected = ExecutableSurface::of(&manifest);
@@ -962,7 +963,7 @@ mod tests {
 
         let replacement = manifest_path.with_extension("replacement");
         manifest.version = "1.0.1".to_owned();
-        fs::write(&replacement, manifest.encode_publication_marker()?)?;
+        fs::write(&replacement, manifest.publication_header()?)?;
         let mut replaced = false;
         let result = selected.read_path_executable(|values, identity| {
             let surface = values.surface(&identity.name, &identity.version)?;
