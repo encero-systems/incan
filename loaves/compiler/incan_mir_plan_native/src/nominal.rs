@@ -457,6 +457,14 @@ pub struct UnitNominals {
 }
 
 impl UnitNominals {
+    /// Describe the next admitted model without changing any existing ordinal or identity binding.
+    pub fn append_model(&mut self, nominal: ProductNominal, name: String) {
+        let position = ordinal_index(self.models.len());
+        self.model_positions.entry(nominal.identity.clone()).or_insert(position);
+        self.models.push(nominal);
+        self.model_names.push(name);
+    }
+
     /// Describe the unit's static cells, slot by slot, keeping each identity's first slot.
     pub fn with_statics(mut self, statics: Vec<ProductNominal>) -> Self {
         self.static_positions.clear();

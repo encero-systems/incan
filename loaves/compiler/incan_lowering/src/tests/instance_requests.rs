@@ -3,18 +3,24 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use incan_mir_plan_native::{decode_instance_request, encode_instance_request};
+use incan_mir_plan_native::{
+    NominalKind, NominalReference, decode_instance_request, describe_nominals, encode_instance_request,
+};
 use incan_semantics_core::body_ir::{BodyIrModule, CallableParam, CallableParamDefault, LocalId};
 use incan_semantics_core::{
-    CanonicalSymbolId, CompilerNodeId, HirSourceSpan, IncanCallableParamKind, IncanInputAccess,
-    SemanticSourceTargetKind, SymbolOrigin,
+    CanonicalSymbolId, CompilerNodeId, HirSourceSpan, IncanCallableParamKind, IncanInputAccess, IncanPrimitiveType,
+    IncanType, SemanticSourceTargetKind, SymbolOrigin,
 };
 use internal_models_native::library_declaration_rows::LibraryDeclarationKey;
 
 use super::bodies::empty_body;
+use super::model_types::nominal;
 use crate::instance_products::{InstanceProducts, InstanceSource, instance_key, request_identity, restore_requests};
-use crate::nominal_records::PlanDependencySource;
-use crate::program_context::synthetic_program_context;
+use crate::native_type_identity::constructor_index;
+use crate::nominal_instances::retain_frame_nominals;
+use crate::nominal_records::{PlanDependencySource, product_nominal_table, sync_product_models, unit_product_nominals};
+use crate::program_context::{retain_nominal_tables, synthetic_program_context};
+use crate::symbols::model_symbol;
 use crate::type_parameters::Instance;
 
 fn function_identity(name: &str, start: usize, end: usize) -> CanonicalSymbolId {
@@ -33,6 +39,54 @@ fn instance(body: incan_semantics_core::body_ir::Body) -> Instance {
         owned_callable_slots: Vec::new(),
         original_callable: false,
     }
+}
+
+/// A TOML decoder product can name a document slot that only its closed instance adds to the unit.
+#[test]
+fn governed_instance_products_include_late_nominal_layouts() -> Result<(), String> {
+    let mut identity = CanonicalSymbolId::module_declaration(
+        vec!["toml".into()],
+        "_Decoded",
+        SemanticSourceTargetKind::Model,
+        HirSourceSpan::new(0, 10),
+    );
+    identity.origin = SymbolOrigin::Package {
+        library: "incan_stdlib_data".into(),
+        module_path: vec!["toml".into()],
+    };
+    let mut template = nominal(identity, "_Decoded", &[]);
+    template.type_parameters.push("T".into());
+    template.type_parameter_count = 1;
+    template.name = template.template_carrier_name();
+    let concrete = IncanType::Generic {
+        base: template.name.clone(),
+        args: vec![IncanType::Primitive(IncanPrimitiveType::Str)],
+    };
+    let mut templates = BodyIrModule::declarations_only("pub::incan_stdlib_data::toml".into());
+    templates.nominal_declarations.push(template);
+    let template_index = constructor_index(&templates.nominal_declarations);
+    let mut context = BodyIrModule::declarations_only("app".into());
+    let mut program = synthetic_program_context(&context, Arc::default());
+    let mut products = product_nominal_table(&mut program, &[], Some("products"));
+    let mut decode = empty_body("_decode_at");
+    decode.return_type = concrete;
+    let added = retain_frame_nominals(&template_index, &context, &templates, &decode, &mut Vec::new())?;
+    assert_eq!(added.len(), 1);
+    let reference = NominalReference {
+        kind: NominalKind::Model,
+        index: 0,
+        name: model_symbol(&added[0].name),
+    };
+    context.nominal_declarations.extend(added);
+    retain_nominal_tables(&mut program, &context)?;
+    sync_product_models(&mut program, &mut products)?;
+    let independently_described = unit_product_nominals(&mut program, &[]);
+    let references = [reference];
+    assert_eq!(
+        describe_nominals(&references, &products)?,
+        describe_nominals(&references, &independently_described)?,
+    );
+    Ok(())
 }
 
 /// A checked dependency has a selected manifest and no Rust declaration lookups.
