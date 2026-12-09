@@ -9,7 +9,7 @@ use super::{
     ApiDeclaration, CanonicalSymbolId, FunctionOverloadInfo, HashMap, ImportItem, LoafImport, PublicModuleMember,
     ResolvedPublicModuleSymbol, SemanticSourceTargetKind, Span, Symbol, SymbolKind, SymbolOrigin, TypeChecker,
 };
-use crate::library_manifest::declaration_records::DeclarationFacet;
+use crate::library_manifest::declaration_records::{DeclarationSource, qualified_name};
 use crate::library_manifest::{
     CanonicalIdentityExport, ExportIdentity, ExportIdentityKind, LibraryIdentityGraph, PackageInternalExports,
     declaration_key,
@@ -175,31 +175,26 @@ impl TypeChecker {
     /// Whether the signature records of `name`, declared in the module `module` of `library`, prove it is no
     /// `std.testing` marker: none of its declarations carries the marker decorator. `false` when no record says.
     fn record_proves_no_testing_marker(&self, library: &str, module: &[String], name: &str) -> bool {
-        let qualified = module
-            .iter()
-            .map(String::as_str)
-            .chain(std::iter::once(name))
-            .collect::<Vec<_>>()
-            .join("::");
-        let Ok(Some(signatures)) = self
-            .loaves
-            .declaration_facts(library, DeclarationFacet::Signature, &qualified)
-        else {
+        let qualified = qualified_name(module, name);
+        let Ok(Some(sources)) = self.loaves.declaration_sources(library, &qualified) else {
             return false;
         };
-        signatures.iter().all(|signature| {
-            signature
-                .get("decorators")
-                .and_then(Value::as_array)
-                .is_some_and(|decorators| {
-                    decorators.iter().all(|decorator| {
-                        decorator.get("path").and_then(Value::as_array).is_none_or(|path| {
-                            path.len() != 1
-                                || path[0].as_str() != Some(crate::testing_markers::TESTING_MARKER_DECORATOR)
-                        })
-                    })
-                })
-        })
+        !sources.is_empty()
+            && sources.iter().all(|source| {
+                let DeclarationSource::Scoped(key) = source else {
+                    return false;
+                };
+                let Ok(Some(declaration)) = self.loaves.scoped_declaration(library, key) else {
+                    return false;
+                };
+                let ApiDeclaration::Function(function) = declaration.as_ref() else {
+                    return false;
+                };
+                function
+                    .decorators
+                    .iter()
+                    .all(|decorator| decorator.path != [crate::testing_markers::TESTING_MARKER_DECORATOR])
+            })
     }
 
     /// Whether the records prove `item`, imported from the namespace `module` of `library`, is one of its public
@@ -364,13 +359,11 @@ impl TypeChecker {
             .is_some_and(|export| export.kind == ExportIdentityKind::Alias)
         {
             let qualified = source_path.join("::");
-            let signatures = self
-                .loaves
-                .declaration_facts(library, DeclarationFacet::Signature, &qualified)
-                .ok()??;
-            let [value] = signatures.as_slice() else { return None };
-            let declaration = serde::Deserialize::deserialize(value).ok()?;
-            return Some(vec![Arc::new(declaration)]);
+            let sources = self.loaves.declaration_sources(library, &qualified).ok()??;
+            let [DeclarationSource::Scoped(key)] = sources.as_slice() else {
+                return None;
+            };
+            return Some(vec![self.loaves.scoped_declaration(library, key).ok()??]);
         }
         selected
             .filter(|export| export.source_path == source_path)

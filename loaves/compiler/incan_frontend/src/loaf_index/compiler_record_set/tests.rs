@@ -632,9 +632,9 @@ const TESTS_TEMPDIR_CASES: &[MutRow<tempfile::TempDir, Box<dyn std::error::Error
             // The index admits an installed Loaf by its inventory summary before anything demands its records.
             read_summary(&set, &dir, "prices")?.ok_or("the Loaf is installed")?;
             let indexed = set.reads();
-            let (signatures, _) = read_declaration_in(&set, &dir, "prices", "declaration-signature", "prices::price")?
+            let (signatures, _) = read_declaration_in(&set, &dir, "prices", "function", "price")?
                 .ok_or("the signature record is installed")?;
-            assert_eq!(signatures.len(), 1, "one declaration named `prices::price`");
+            assert_eq!(signatures.len(), 1, "one root declaration named `price`");
             assert_eq!(signatures[0]["name"], "price", "the signature of `price`");
             let (records, bytes) = (set.reads().records - indexed.records, set.reads().bytes - indexed.bytes);
             assert_eq!(

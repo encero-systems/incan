@@ -440,8 +440,12 @@ impl TypeChecker {
         }
         let target_path =
             Self::manifest_identity_target_path(manifest, &alias.name).unwrap_or(alias.target_path.as_slice());
-        Self::rust_reexport_target(target_path)
-            .is_some_and(|(_, path)| manifest.rust_abi.as_ref().and_then(|abi| abi.get(&path)).is_some())
+        Self::rust_reexport_target(target_path).is_some_and(|(_, path)| {
+            manifest
+                .rust_abi
+                .as_ref()
+                .is_some_and(|abi| abi.binding_paths.contains(&path) || abi.get(&path).is_some())
+        })
     }
 
     /// Whether [`Self::symbol_kind_from_type_projection`] answers `None` for `projected` without reading anything.
