@@ -743,7 +743,14 @@ impl TypeChecker {
         if call.method == "clone"
             && let Some((trait_path, _)) = selected.path.rsplit_once("::")
             && self.rust_trait_matches(trait_path, TraitId::Clone)
-            && self.refuse_disproved_native_trait(&selected.self_type, trait_path, &[], &selected.path, call.span)
+            && self.refuse_disproved_native_trait(
+                &selected.self_type,
+                trait_path,
+                &[],
+                Some(call.receiver_expr),
+                &selected.path,
+                call.span,
+            )
         {
             return Some(());
         }

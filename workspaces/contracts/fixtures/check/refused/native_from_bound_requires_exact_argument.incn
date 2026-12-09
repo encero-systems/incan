@@ -1,0 +1,14 @@
+# behavior: From[int] on an imported generic bound rejects bool without another call reporting the failure (#4177).
+# expect-diagnostic: INCAN-T0001
+
+from rust::std::convert import From as RustFrom
+
+
+def convert[T with RustFrom[int]](value: T) -> bool:
+    """Require the exact Rust trait instantiation."""
+    return true
+
+
+def main() -> None:
+    """Reject the mismatched carrier at the imported generic bound."""
+    println(convert(true))
