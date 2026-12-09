@@ -10,6 +10,7 @@ from scratch import scratch_directory
 from incan_units import obtain_executable
 from compiler_body_values import SelectedBodyPage
 from files import read, read_bytes, write
+from freshness_fixtures import make_executable
 from unit import UnitDescription
 from unit_compiler import (
     DIGEST_COMPANION,
@@ -24,6 +25,14 @@ from pub::incan_platform.error_text import io_result
 
 const NAMED: str = "6e616d6564.incnmodule.positioned"
 const DIGEST: str = "abababababababababababababababababababababababababababababababab"
+const ARGUMENT_OBSERVER: str = """#!/bin/sh
+case "$1" in
+    --unit) printf '%s\\n' "$*"; exit OBSERVED_EXIT ;;
+    --resident) exit 1 ;;
+esac
+IFS= read -r driver < "$(dirname "$0")/driver-path" || exit 2
+exec "$driver" "$@"
+"""
 
 
 def staged_unit() -> UnitDescription:
@@ -196,19 +205,21 @@ def check_plan_selection_option(
     expected: Option[str],
     expected_exit: i32 = 0,
 ) -> Result[None, str]:
-    """Observe the ordinary invocation and its completion without installing a driver fixture."""
+    """Observe the unit invocation while the installed driver answers its source and Rust-record queries."""
     io_result(root.mkdir(true, true))?
-    mut receiving = toolchain
-    receiving.driver = "/bin/echo"
-    if expected_exit != 0:
-        receiving.driver = "/usr/bin/false"
+    observer = root.joinpath("argument-observer")
+    write(root.joinpath("driver-path"), toolchain.driver + "\n")?
+    write(observer, ARGUMENT_OBSERVER.replace("OBSERVED_EXIT", str(expected_exit)))?
+    make_executable(observer)?
+    mut receiving = toolchain.clone()
+    receiving.driver = observer.0
     receiving.console = root.joinpath("driver").0
     identity = fingerprint(["selected Plan arguments", root.0])?
     key = Key(digest=identity, codegen=identity, parts=[], refusal="isolated argument control")
     products = root.joinpath("products")
     made = obtain_executable(
         unit, receiving, root.joinpath("program"), key, graph_body_records=Some(pages), records_directory=Some(products),
-    )?
+    ).map_err((error) => f"{root.name()}: {error}")?
     assert made.code == expected_exit, f"the argument observer exited {made.code}, expected {expected_exit}"
     assert made.evaluations == 1, "the observer must exercise a new dispatch"
     if expected_exit != 0:

@@ -229,7 +229,7 @@ pub def test_frozen_inputs_get_zero_stats() -> Result[None, str]:
     _ = observe(frozen[1])?
     observed = finish_frozen_counting()
     assert observed.stats == 1 and observed.reads == 0 and observed.hashes == 0
-    mut counters = result.counters
+    mut counters = result.counters.clone()
     counters.frozen.stats += observed.stats
     counters.frozen.reads += observed.reads
     counters.frozen.hashes += observed.hashes
@@ -701,7 +701,7 @@ pub def test_unsettled_metadata_are_read_again_and_the_epoch_encodes_determinist
     decoded = read_epoch(encoded)?
     assert decoded == epoch
     assert encode_epoch(decoded)? == encoded
-    mut scripted = decoded
+    mut scripted = decoded.clone()
     scripted.declarations[0].scripts = ["src/main.incn", "src/second.incn"]
     scripted_bytes = encode_epoch(scripted)?
     assert read_epoch(scripted_bytes)? == scripted
