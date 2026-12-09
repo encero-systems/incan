@@ -728,6 +728,32 @@ fn first_argument_to<'body>(body: &'body bir::Body, target: &str) -> Option<&'bo
     })
 }
 
+/// A shared string input can lend the field on its own, but a later payload transfer needs the original snapshot.
+#[test]
+fn field_argument_only_lends_when_its_owner_stays_available() -> Result<(), Box<dyn std::error::Error>> {
+    let (_, _, mut module) = checked_seed(
+        "model Toolchain:\n    driver: str\ndef invoke(driver: str, toolchain: Option[Toolchain]) -> None:\n    pass\ndef lends() -> None:\n    toolchain = Toolchain(driver=\"rustc\")\n    invoke(toolchain.driver, None)\ndef transfers() -> None:\n    toolchain = Toolchain(driver=\"rustc\")\n    invoke(toolchain.driver, Some(toolchain))\n",
+    )?;
+    super::shared_reads::retain_modules(
+        std::slice::from_mut(&mut module),
+        crate::body_ir::ContextModules::default(),
+    );
+    let text = super::IncanType::Primitive(super::IncanPrimitiveType::Str);
+    for (name, expected) in [
+        ("lends", super::IncanType::Ref(Box::new(text.clone()))),
+        ("transfers", text),
+    ] {
+        let body = named_body(&module, name, "missing field argument caller")?;
+        let argument = first_argument_to(body, "invoke").ok_or("missing field argument")?;
+        let bir::ArgumentElement::One(bir::Operand::Place(read)) = argument else {
+            return Err("field argument has no storage".into());
+        };
+        let local = read.place.local_id().ok_or("field argument has no frame local")?;
+        assert_eq!(body.locals[local.index()].ty, expected);
+    }
+    Ok(())
+}
+
 /// The body named `name` in `module`; `missing` describes the absence.
 fn named_body<'module>(
     module: &'module bir::BodyIrModule,
