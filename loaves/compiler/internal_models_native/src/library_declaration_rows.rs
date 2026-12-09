@@ -1,6 +1,7 @@
 //! Language-neutral declaration records, addressed by kind and declaration identity.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use internal_models_bindings::{Description, Projection, Value, ValueField, description_hash, value_hash};
@@ -9,6 +10,9 @@ use sha2::{Digest, Sha256};
 
 use crate::crumb_rows::{ModelField, field_value, model_description, operation_budget, required_value};
 use crate::graph_crumb_fields::{decode_graph_row, encode_graph_row};
+use crate::library_declaration_cells::{read_frame, read_length};
+
+pub mod archive;
 
 const LANGUAGE: &[u8] = b"lang__";
 const LIBRARY: &[u8] = b"lib___";
@@ -164,6 +168,100 @@ pub fn encode_library_declaration(key: &LibraryDeclarationKey, row: LibraryDecla
     let mut encoded = schema.hash.clone();
     encoded.extend(encode_graph_row(&schema.selector, &schema.description, fields)?);
     Ok(encoded)
+}
+
+/// Locate identity texts in one writer-produced row after its shared model prefix has been removed.
+/// Only the declaration key and reference keys are visited. The signature, storage and body stay opaque.
+fn emitted_declaration_identities(mut payload: &[u8]) -> Result<Vec<Range<usize>>, String> {
+    let length = payload.len();
+    if read_length(&mut payload)? != 1 || read_length(&mut payload)? != 0 {
+        return Err("invalid emitted library declaration envelope".into());
+    }
+    let row = read_frame(&mut payload)?;
+    if !payload.is_empty() {
+        return Err("trailing emitted library declaration bytes".into());
+    }
+    let row_origin = length - row.len();
+    // The declaration schema has nine required fields in identity order.
+    let fields = EmittedCells::new(row, 9)?;
+    let (own, own_start) = fields.cell(1)?;
+    let (mut references, refs_start) = fields.cell(5)?;
+    let refs_len = references.len();
+    let count = read_length(&mut references)?;
+    let refs_origin = row_origin + refs_start + refs_len - references.len();
+    let references = EmittedCells::new(references, count)?;
+    let mut identities = Vec::with_capacity(count + 1);
+    identities.push(text_range(own, row_origin + own_start)?);
+    for index in 0..count {
+        let (mut pair, start) = references.cell(index)?;
+        let pair_len = pair.len();
+        if read_length(&mut pair)? != 2 {
+            return Err("invalid emitted library declaration reference".into());
+        }
+        let pair_origin = refs_origin + start + pair_len - pair.len();
+        let (identity, start) = EmittedCells::new(pair, 2)?.cell(1)?;
+        identities.push(text_range(identity, pair_origin + start)?);
+    }
+    Ok(identities)
+}
+
+/// Select a text's bytes while leaving its original Crumb length in the row.
+fn text_range(mut cell: &[u8], origin: usize) -> Result<Range<usize>, String> {
+    let end = origin + cell.len();
+    let text = read_frame(&mut cell)?;
+    if !cell.is_empty() || text.is_empty() {
+        return Err("invalid emitted library declaration identity".into());
+    }
+    Ok(end - text.len()..end)
+}
+
+/// A borrowed Crumb cell table used only on producer bytes. Only the offsets of selected cells are read.
+struct EmittedCells<'a> {
+    offsets: &'a [u8],
+    data: &'a [u8],
+    width: usize,
+}
+
+impl<'a> EmittedCells<'a> {
+    /// Locate the offset table and bound its count before any lookup or allocation.
+    fn new(frame: &'a [u8], count: usize) -> Result<Self, String> {
+        let (&width, rest) = frame.split_first().ok_or("missing emitted declaration cell width")?;
+        let width = usize::from(width);
+        if !matches!(width, 1 | 2 | 4 | 8) {
+            return Err("invalid emitted declaration cell width".into());
+        }
+        let size = count.checked_add(1).and_then(|count| count.checked_mul(width));
+        let (offsets, data) = size
+            .and_then(|length| rest.split_at_checked(length))
+            .ok_or("truncated emitted declaration cell table")?;
+        Ok(Self { offsets, data, width })
+    }
+
+    /// Read two offsets and select their checked cell without decoding any value in it.
+    fn cell(&self, index: usize) -> Result<(&'a [u8], usize), String> {
+        let offset = index
+            .checked_mul(self.width)
+            .ok_or("declaration cell offset overflow")?;
+        let offsets = self.offsets.get(offset..).ok_or("missing declaration cell offsets")?;
+        let (start, remaining) = offsets
+            .split_at_checked(self.width)
+            .ok_or("missing declaration cell start")?;
+        let end = remaining.get(..self.width).ok_or("missing declaration cell end")?;
+        let start = cell_offset(start)?;
+        let end = cell_offset(end)?;
+        let cell = self
+            .data
+            .get(start..end)
+            .ok_or("invalid emitted declaration cell extent")?;
+        Ok((cell, 1 + self.offsets.len() + start))
+    }
+}
+
+/// Read a little-endian offset of the exact width already selected by the cell table.
+fn cell_offset(bytes: &[u8]) -> Result<usize, String> {
+    let mut expanded = [0; 8];
+    expanded[..bytes.len()].copy_from_slice(bytes);
+    usize::try_from(u64::from_le_bytes(expanded)).map_err(|error| error.to_string())
 }
 
 /// Admit one record only. Schema mismatch diagnostics carry both digests before its fields are decoded.
