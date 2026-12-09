@@ -15,11 +15,8 @@ pub fn project_context(modules: &[BodyIrModule], entry: usize) -> Result<(BodyIr
     let _stage = crate::trace_channel::planning_stage("join_checked_project");
     let mut context = selected_context(modules, entry);
     let traits = ProjectTraits::new(modules);
-    let mut projections = Vec::with_capacity(modules.len());
-    for module in modules {
-        projections.push(project_module(module, &traits)?);
-    }
-    let owners = merge_project_modules(&mut context, projections)?;
+    let projections = modules.iter().map(|module| project_module(module, &traits));
+    let owners = merge_project_modules(&mut context, projections, modules.len())?;
     Ok((context, owners))
 }
 
@@ -59,15 +56,12 @@ pub fn project_context_parallel(
             })
             .collect()
     });
-    // Workers are joined last range first, so the last failing range names the refusal.
+    // Preserve the last failing range as the refusal before transferring any projection.
     if let Some(Err(reason)) = results.iter().rev().find(|result| result.is_err()) {
         return Err(reason.clone());
     }
-    let mut projections = Vec::with_capacity(modules.len());
-    for result in results {
-        projections.extend(result?);
-    }
-    let owners = merge_project_modules(&mut context, projections)?;
+    let projections = results.into_iter().filter_map(Result::ok).flatten().map(Ok);
+    let owners = merge_project_modules(&mut context, projections, modules.len())?;
     Ok((context, owners))
 }
 
@@ -115,20 +109,52 @@ fn project_module(module: &BodyIrModule, traits: &ProjectTraits<'_>) -> Result<B
     Ok(projection)
 }
 
-/// Merge independently projected modules in source order under the existing collision rules.
-fn merge_project_modules(context: &mut BodyIrModule, projections: Vec<BodyIrModule>) -> Result<Vec<String>, String> {
-    let mut owners = Vec::with_capacity(projections.len());
-    let mut nominal_slots = DeclarationSlots::default();
-    let mut enum_slots = DeclarationSlots::default();
-    let mut callable_slots = HashMap::<String, Vec<usize>>::new();
+/// Join each module as soon as its projection is ready, giving any projection error priority over merge errors.
+fn merge_project_modules(
+    context: &mut BodyIrModule,
+    projections: impl Iterator<Item = Result<BodyIrModule, String>>,
+    modules: usize,
+) -> Result<Vec<String>, String> {
+    let mut joined = ProjectJoin {
+        context,
+        owners: Vec::with_capacity(modules),
+        nominal_slots: DeclarationSlots::default(),
+        enum_slots: DeclarationSlots::default(),
+        callable_slots: HashMap::new(),
+    };
+    let mut conflict = None;
     for projection in projections {
-        owners.push(projection.module_id.path().to_owned());
+        let projection = projection?;
+        if conflict.is_none() {
+            conflict = joined.merge(projection).err();
+        }
+    }
+    match conflict {
+        Some(reason) => Err(reason),
+        None => Ok(joined.owners),
+    }
+}
+
+/// The indexes that authenticate each projected module as it transfers its declarations to the joined context.
+struct ProjectJoin<'a> {
+    context: &'a mut BodyIrModule,
+    owners: Vec<String>,
+    nominal_slots: DeclarationSlots,
+    enum_slots: DeclarationSlots,
+    callable_slots: HashMap<String, Vec<usize>>,
+}
+
+impl ProjectJoin<'_> {
+    /// Move a module's checked declarations into their first source-order positions.
+    fn merge(&mut self, projection: BodyIrModule) -> Result<(), String> {
+        let context = &mut *self.context;
+        self.owners.push(projection.module_id.path().to_owned());
         context.bodies.extend(projection.bodies);
         context
             .inherited_receiver_bodies
             .extend(projection.inherited_receiver_bodies);
         for declaration in projection.nominal_declarations {
-            if !nominal_slots.previous(
+            if !self.nominal_slots.previous(
                 &declaration.canonical,
                 &declaration.name,
                 &declaration.name,
@@ -141,7 +167,7 @@ fn merge_project_modules(context: &mut BodyIrModule, projections: Vec<BodyIrModu
             }
         }
         for declaration in projection.enum_declarations {
-            if !enum_slots.previous(
+            if !self.enum_slots.previous(
                 &declaration.canonical,
                 &declaration.carrier_name(),
                 &declaration.name,
@@ -164,7 +190,7 @@ fn merge_project_modules(context: &mut BodyIrModule, projections: Vec<BodyIrModu
         context.static_declarations.extend(projection.static_declarations);
         context.decorated_bindings.extend(projection.decorated_bindings);
         for declaration in projection.loaf_callables {
-            let slots = callable_slots.entry(declaration.item.clone()).or_default();
+            let slots = self.callable_slots.entry(declaration.item.clone()).or_default();
             if !slots.iter().any(|&index| context.loaf_callables[index] == declaration) {
                 slots.push(context.loaf_callables.len());
                 context.loaf_callables.push(declaration);
@@ -173,8 +199,8 @@ fn merge_project_modules(context: &mut BodyIrModule, projections: Vec<BodyIrModu
         context
             .native_union_declarations
             .extend(projection.native_union_declarations);
+        Ok(())
     }
-    Ok(owners)
 }
 
 /// The current joined source order, addressed by the independent checked owner and native carrier name.
