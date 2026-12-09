@@ -1,12 +1,13 @@
 //! The two digests of a Loaf's installed compiler records (RFC 179).
 
-use super::{FactDigests, RecordFamily, sha256_hex};
+use super::{FactDigests, RecordContentVerification, RecordFamily, sha256_hex};
 use crate::api_metadata::{
     CHECKED_API_METADATA_SCHEMA_VERSION, CheckedApiMetadataPackage, CheckedApiPackageIdentity,
     collect_checked_api_metadata, materialize_checked_api_public_namespaces,
 };
 use crate::library_exports::collect_checked_public_exports;
 use crate::library_manifest::LibraryManifest;
+use crate::library_manifest::fact_set::{FACT_SET_EXTENSION, PublishedFactSet};
 use crate::library_manifest::install_record::read_published_install_record;
 use crate::loaf_index::LoafIndex;
 use crate::registry_metadata::{
@@ -92,7 +93,9 @@ fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std
     let revision = sha256_hex(&value);
     let encoded = manifest.to_json_string()?;
     fs::write(&path, &encoded)?;
-    let facts = manifest.encode_loaf_facts(&encoded, Some(record))?;
+    let prepared = manifest.prepare_loaf_facts(&encoded, Some(record))?;
+    fs::write(path.with_extension(FACT_SET_EXTENSION), &prepared.records)?;
+    let facts = prepared.receipt;
     fs::write(&sidecar, &facts)?;
 
     let manifest_digest = sha256_hex(encoded.as_bytes());
@@ -106,6 +109,20 @@ fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std
     assert_eq!(selected.key(), key);
     assert_eq!(selected.value, value);
     let published: serde_json::Value = serde_json::from_slice(&facts)?;
+    assert_eq!(published["record_set_payload"], sha256_hex(&prepared.records));
+    let mut baked = PublishedFactSet::open(&path)?;
+    assert_eq!(baked.keys().len(), converted.records.len());
+    for record in &converted.records {
+        assert_eq!(baked.read(&record.key())?.as_deref(), Some(record.value.as_slice()));
+    }
+    assert!(baked.read("absent")?.is_none());
+    let (baked, receipt) = PublishedFactSet::open_for_admission(&path, &manifest_digest)?;
+    let mut verification = RecordContentVerification::default();
+    for pair in baked.into_records() {
+        let (key, value) = pair?;
+        verification.record(&key, &value)?;
+    }
+    verification.verify(&receipt.record_content)?;
     assert_eq!(published["record_content"], converted.digests.record_content);
     assert_eq!(published["semantic_facts"], converted.digests.semantic_facts);
     let index = open()?;

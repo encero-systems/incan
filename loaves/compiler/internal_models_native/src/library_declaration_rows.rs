@@ -14,6 +14,7 @@ const LANGUAGE: &[u8] = b"lang__";
 const LIBRARY: &[u8] = b"lib___";
 const EXPORTED: &[u8] = b"pub___";
 const SIGNATURE: &[u8] = b"sig___";
+const POSITIONED_SIGNATURE: &[u8] = b"source";
 const REFERENCES: &[u8] = b"refs__";
 const BODY: &[u8] = b"body__";
 const IDENTITY: &[u8] = b"ident_";
@@ -54,6 +55,8 @@ pub struct LibraryDeclarationRow {
     pub library: String,
     pub exported: bool,
     pub signature: Vec<u8>,
+    /// Producer positions needed for a source projection when they differ from the checked signature.
+    pub positioned_signature: Option<Vec<u8>>,
     pub references: Vec<LibraryDeclarationKey>,
     /// Signature-side information about private or dependent layout slots.
     pub storage: Option<Vec<u8>>,
@@ -120,20 +123,21 @@ struct DeclarationSchema {
 
 static SCHEMAS: LazyLock<Result<BTreeMap<LibraryDeclarationKind, DeclarationSchema>, String>> = LazyLock::new(|| {
     let fields = [
-        ModelField::non_canonical(BODY, "body_digest", "option<binary>"),
+        ModelField::new(BODY, "body_digest", "option<binary>"),
         ModelField::new(IDENTITY, "identity", "string"),
         ModelField::new(LANGUAGE, "language", "string"),
         ModelField::new(LIBRARY, "defining_library", "string"),
         ModelField::new(EXPORTED, "exported", "boolean"),
         ModelField::new(REFERENCES, "references", "list<tuple<string,string>>"),
         ModelField::new(SIGNATURE, "signature", "binary"),
+        ModelField::non_canonical(POSITIONED_SIGNATURE, "positioned_signature", "option<binary>"),
         ModelField::new(STORAGE, "storage", "option<binary>"),
     ];
     LIBRARY_DECLARATION_KINDS
         .into_iter()
         .map(|kind| {
             let name = kind.name();
-            let path = format!("compiler.library.{name}");
+            let path = format!("compiler.library.{name}/2");
             let mut selector = [0; 7];
             selector[..6].copy_from_slice(&Sha256::digest(path.as_bytes())[..6]);
             let description = model_description(&selector, &path, &fields);
@@ -184,14 +188,36 @@ pub fn decode_library_declaration_kind(
     name: &str,
     encoded: &[u8],
 ) -> Result<(String, LibraryDeclarationRow), String> {
+    LibraryDeclarationRow::from_fields(declaration_fields(kind, name, encoded)?)
+}
+
+/// Hash one admitted declaration value under the exact shared description for either projection.
+pub fn library_declaration_hash(
+    kind: LibraryDeclarationKind,
+    name: &str,
+    encoded: &[u8],
+    canonical: bool,
+) -> Result<(&'static [u8], Vec<u8>), String> {
+    let fields = declaration_fields(kind, name, encoded)?;
+    let projection = if canonical {
+        Projection::Canonical
+    } else {
+        Projection::Object
+    };
+    let hash = value_hash(Value::Record(fields), &projection, &mut operation_budget(0)?, false)
+        .map_err(|error| internal_models_bindings::crumb_message(&error))?;
+    Ok((library_declaration_schema_hash(kind)?, hash.digest))
+}
+
+/// Validate the stored schema before reading any facts or moving any fields into compiler projections.
+fn declaration_fields(kind: LibraryDeclarationKind, name: &str, encoded: &[u8]) -> Result<Vec<ValueField>, String> {
     let schema = declaration_schema(kind)?;
     let expected = &schema.hash;
     let (actual, encoded) = encoded
         .split_at_checked(expected.len())
         .ok_or_else(|| format!("truncated schema hash for {} {name}", kind.name()))?;
     require_library_declaration_schema(kind, name, actual)?;
-    let fields = decode_graph_row(encoded, &schema.selector, &schema.description, 8)?;
-    LibraryDeclarationRow::from_fields(fields)
+    decode_graph_row(encoded, &schema.selector, &schema.description, 9)
 }
 
 /// Return the full description hash for a kind's shared logical declaration model.
@@ -218,7 +244,8 @@ pub fn require_library_declaration_schema(
     Ok(())
 }
 
-/// Bind the model description hash and the meaning of the signature, excluding consumer-observable body bytes.
+/// Bind the model description hash and compilation meaning of a declaration projection.
+/// Check-only callers supply their signature projection without body or storage facts.
 pub fn library_declaration_semantic_digest(
     key: &LibraryDeclarationKey,
     row: LibraryDeclarationRow,
@@ -260,11 +287,10 @@ impl LibraryDeclarationRow {
             ])
         });
         vec![
-            field_value(
+            required_value(
                 BODY,
                 self.body_digest
                     .map_or(Value::NoneValue, |digest| Value::Some(vec![Value::Binary(digest)])),
-                false,
             ),
             required_value(IDENTITY, Value::Text(identity.to_owned())),
             required_value(LANGUAGE, Value::Text(self.language)),
@@ -272,6 +298,12 @@ impl LibraryDeclarationRow {
             required_value(EXPORTED, Value::Boolean(self.exported)),
             required_value(REFERENCES, Value::List(references.collect())),
             required_value(SIGNATURE, Value::Binary(self.signature)),
+            field_value(
+                POSITIONED_SIGNATURE,
+                self.positioned_signature
+                    .map_or(Value::NoneValue, |bytes| Value::Some(vec![Value::Binary(bytes)])),
+                false,
+            ),
             required_value(
                 STORAGE,
                 self.storage
@@ -282,7 +314,7 @@ impl LibraryDeclarationRow {
 
     /// Project owned declaration fields once after Crumb admits the row under the shared model.
     fn from_fields(fields: Vec<ValueField>) -> Result<(String, Self), String> {
-        let fields: [Value; 8] = fields
+        let fields: [Value; 9] = fields
             .into_iter()
             .map(|field| field.value)
             .collect::<Vec<_>>()
@@ -296,12 +328,14 @@ impl LibraryDeclarationRow {
             Value::Boolean(exported),
             Value::List(references),
             Value::Binary(signature),
+            positioned_signature,
             storage,
         ] = fields
         else {
             return Err("invalid library declaration fields".to_owned());
         };
         let body_digest = optional_bytes(body)?;
+        let positioned_signature = optional_bytes(positioned_signature)?;
         let storage = optional_bytes(storage)?;
         let references = references
             .into_iter()
@@ -314,6 +348,7 @@ impl LibraryDeclarationRow {
                 library,
                 exported,
                 signature,
+                positioned_signature,
                 references,
                 storage,
                 body_digest,
@@ -355,7 +390,7 @@ mod tests {
         encode_library_declaration, library_declaration_semantic_digest,
     };
 
-    /// Schema errors identify the selected record, while body edits preserve its signature digest.
+    /// Schema errors identify the selected record, and complete declaration meaning includes its observable body.
     #[test]
     fn library_declaration_records_bind_schema_separately_from_body() -> Result<(), String> {
         let key = LibraryDeclarationKey {
@@ -367,6 +402,7 @@ mod tests {
             library: "facet".into(),
             exported: true,
             signature: b"fn(&str) -> i64".to_vec(),
+            positioned_signature: None,
             references: Vec::new(),
             storage: None,
             body_digest: Some(vec![body_digest; 32]),
@@ -378,7 +414,7 @@ mod tests {
             Some(vec![1; 32])
         );
         assert_ne!(encoded, encode_library_declaration(&key, row(2))?);
-        assert_eq!(
+        assert_ne!(
             library_declaration_semantic_digest(&key, row(1))?,
             library_declaration_semantic_digest(&key, row(2))?,
         );

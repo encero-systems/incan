@@ -11,7 +11,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use incan_frontend::library_manifest::{
-    LibraryManifest, capabilities::CapabilityCatalog, compiler_records::RecordFamily,
+    LibraryManifest,
+    capabilities::CapabilityCatalog,
+    compiler_records::{RecordContentVerification, RecordFamily},
+    fact_set::PublishedFactSet,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -53,25 +56,12 @@ pub(crate) fn export(arguments: &[String]) -> Result<(), Box<dyn std::error::Err
             .and_then(|name| name.to_str())
             .ok_or_else(|| format!("manifest has no UTF-8 profile directory: {}", path.display()))?;
         let catalog = matches!(profile, "debug" | "release").then(|| catalogs.entry(profile.to_owned()).or_default());
-        let install = manifest
-            .contract_metadata
-            .install_record_digest
-            .as_deref()
-            .map(|expected| {
-                incan_frontend::library_manifest::install_record::read_published_install_record(
-                    &path,
-                    &manifest.name,
-                    &manifest_digest,
-                    expected,
-                )
-            })
-            .transpose()?;
         export_manifest(
             output,
             profile,
+            &path,
             &manifest_digest,
             &manifest,
-            install,
             &mut records,
             catalog,
         )?;
@@ -137,28 +127,30 @@ fn manifest_paths(root: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(manifests)
 }
 
-/// Write one validated manifest's compiler records as content-named objects and list their keys.
+/// Copy the verified values of one baked Loaf as content-named objects and list their keys.
 fn export_manifest(
     output: &Path,
     profile: &str,
+    path: &Path,
     manifest_digest: &str,
     manifest: &LibraryManifest,
-    install: Option<incan_frontend::library_manifest::compiler_records::CompilerRecord>,
     records: &mut Vec<ExportedRecord>,
     mut catalog: Option<&mut CapabilityCatalog>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let prefix = format!("loaf/{profile}/{}", manifest.name);
-    for record in manifest
-        .compiler_records_with_install(manifest_digest, install)?
-        .records
-    {
-        if record.family == RecordFamily::Metadata
+    let (baked, receipt) = PublishedFactSet::open_for_admission(path, manifest_digest)?;
+    let mut verification = RecordContentVerification::default();
+    for pair in baked.into_records() {
+        let (key, value) = pair?;
+        verification.record(&key, &value)?;
+        if key.split('/').next() == Some(RecordFamily::Metadata.as_str())
             && let Some(catalog) = catalog.as_deref_mut()
         {
-            catalog.insert(&manifest.name, &record.value)?;
+            catalog.insert(&manifest.name, &value)?;
         }
-        write_object(output, format!("{prefix}/{}", record.key()), record.value, records)?;
+        write_object(output, format!("{prefix}/{key}"), value, records)?;
     }
+    verification.verify(&receipt.record_content)?;
     Ok(())
 }
 

@@ -38,6 +38,8 @@ mod runtime_bindings;
 mod thread_selection;
 use declaration_records::NAMED_FAMILIES;
 pub(super) use declaration_records::{names_record, read_declaration};
+use internal_models_native::library_documentation::decode_library_documentation;
+use internal_models_native::library_metadata::decode_library_metadata;
 use inventory::{Metadata, read_summary};
 pub(super) use inventory::{admit_capabilities, summary};
 pub(super) use runtime_bindings::read_runtime_bindings;
@@ -366,7 +368,10 @@ fn read_surface_in(
             .map_err(|reason| unreadable(dir, name, record_failure(&entry.key, reason)))?;
         let invalid = |error| unreadable(dir, name, format!("invalid compiler-record family `{family}`: {error}"));
         match family {
-            "metadata" => metadata = Some(LibraryManifest::decode_compiler_record_value(&bytes).map_err(invalid)?),
+            "metadata" => {
+                metadata =
+                    Some(decode_library_metadata(&bytes, &entry.key).map_err(|error| unreadable(dir, name, error))?)
+            }
             EXECUTABLE_DESCRIPTOR => {
                 surface.descriptor = Some(LibraryManifest::decode_compiler_record_value(&bytes).map_err(invalid)?)
             }
@@ -627,7 +632,8 @@ fn decode_manifest(
     dir: &Path,
     name: &str,
 ) -> Result<(LibraryManifest, String), LoafIndexError> {
-    let metadata: Metadata = decode_single(&mut families, "metadata", name, dir)?;
+    let metadata = decode_library_metadata(&single_value(&mut families, "metadata", name, dir)?, name)
+        .map_err(|error| unreadable(dir, name, error))?;
     if metadata.name != name {
         return Err(unreadable(
             dir,
@@ -642,8 +648,27 @@ fn decode_manifest(
         .map_err(|error| unreadable(dir, name, format!("invalid compiler-record vocabulary: {error}")))?;
     let mut contract_metadata =
         decode_single::<LibraryContractMetadata>(&mut families, "contract-metadata", name, dir)?;
-    // Only a documented read selects the documentation record; a compile's projections never open it.
-    if let Some(documentation) = decode_optional::<Vec<ApiDocumentation>>(&mut families, DOCUMENTATION, name, dir)? {
+    // Compilation projections exclude documentation values entirely.
+    let documentation = values(&mut families, DOCUMENTATION);
+    if !documentation.is_empty() {
+        let documentation = documentation
+            .iter()
+            .map(|bytes| {
+                let item = decode_library_documentation(bytes, name).map_err(|error| unreadable(dir, name, error))?;
+                let docstring_sections = item
+                    .sections
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()
+                    .map_err(|error| unreadable(dir, name, format!("invalid checked docstring sections: {error}")))?;
+                Ok(ApiDocumentation {
+                    position: item.position,
+                    anchor: item.anchor,
+                    docstring: item.text,
+                    docstring_sections,
+                })
+            })
+            .collect::<Result<Vec<_>, LoafIndexError>>()?;
         contract_metadata
             .restore_documentation(documentation)
             .map_err(|reason| unreadable(dir, name, format!("invalid compiler-record documentation: {reason}")))?;

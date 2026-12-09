@@ -10,6 +10,15 @@ use super::{
 };
 
 impl LibraryManifest {
+    /// The published format includes the version gate for explicit ownership declarations.
+    pub(crate) fn publication_format(&self) -> u32 {
+        if self.manifest_format == LIBRARY_MANIFEST_FORMAT && self.has_explicit_ownership_contracts() {
+            super::OWNERSHIP_MANIFEST_FORMAT
+        } else {
+            self.manifest_format
+        }
+    }
+
     /// Encode one independently addressed compiler-record value through the generation-bound compact transport.
     ///
     /// Installation first validates the complete ordinary manifest with this compiler. The sealed record profile then

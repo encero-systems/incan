@@ -915,10 +915,7 @@ mod tests {
         let install = manifest.prepare_install_record(&install, false)?;
         let encoded = manifest.to_json_string()?;
         fs::write(&manifest_path, &encoded)?;
-        fs::write(
-            manifest_path.with_extension("incnfacts"),
-            manifest.encode_loaf_facts(&encoded, Some(install))?,
-        )?;
+        manifest.write_test_loaf_facts(&manifest_path.with_extension("incnfacts"), &encoded, Some(install))?;
         let expected = ExecutableSurface::of(&manifest);
         let selected = IndexedLoaf::open(
             name.to_owned(),

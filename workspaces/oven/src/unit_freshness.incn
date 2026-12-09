@@ -79,11 +79,12 @@ pub def artifact_available(path: Path) -> bool:
 
 
 pub def published_artifact_files(directory: Path, package: str) -> Result[list[Path], str]:
-    """Include the checked body archive when recording a completed producer's output."""
+    """Include the checked body archive and baked record set in a completed producer's output inventory."""
     mut files = artifact_files(directory, package)?
-    checked = directory.joinpath(f"{artifact_stem(package)}.incnchecked")
-    if checked.is_file():
-        files.append(checked)
+    for extension in ["incnchecked", "incnrecords"]:
+        published = directory.joinpath(f"{artifact_stem(package)}.{extension}")
+        if published.is_file():
+            files.append(published)
     return Ok(files)
 
 
