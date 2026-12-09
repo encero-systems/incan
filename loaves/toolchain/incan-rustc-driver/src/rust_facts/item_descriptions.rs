@@ -441,7 +441,8 @@ pub(super) fn trait_bounds(tcx: TyCtxt<'_>, def: DefId, named: &mut HashSet<DefI
     projected_bounds(tcx, def, named, true)
 }
 
-/// Project ordinary implementation clauses without substituting an erased form for their retained native predicates.
+/// Project the types needed to bind a callable or an implementation. The implementation's native predicate
+/// evidence separately retains region-sensitive equalities for obligation checking.
 fn projected_bounds(
     tcx: TyCtxt<'_>,
     def: DefId,
@@ -470,16 +471,23 @@ fn projected_bounds(
         });
     }
     for clause in &predicates {
-        if !retain_erased && !representable_predicate(clause.skip_normalization().kind()) {
-            continue;
-        }
         let Some(projection) = clause.skip_normalization().as_projection_clause() else {
             continue;
         };
+        let has_bound_vars = !projection.bound_vars().is_empty();
         let projection = projection.skip_binder();
         let Some(value) = projection.term.as_type() else {
             continue;
         };
+        // The trait reference must retain its argument identity. Regions in the value still leave its type
+        // structure available to infer binders, such as the referent in an associated type equal to &'a T.
+        if !retain_erased
+            && (has_bound_vars
+                || !projected_type_arguments(projection.projection_term.args)
+                || value.walk().any(|arg| arg.as_const().is_some()))
+        {
+            continue;
+        }
         named.insert(projection.trait_def_id(tcx));
         note_named(value, named);
         let Some(name) = tcx.opt_item_name(projection.def_id()) else {
