@@ -4,8 +4,10 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use incan_semantics_core::CanonicalSymbolId;
-use incan_semantics_core::body_ir::BodyIrModule;
+use incan_semantics_core::body_ir::{Body, BodyIrModule};
 use incan_semantics_core::stable_identity::StableDeclarationId;
+
+use crate::classes::body_module_identity;
 
 /// Shared immutable candidate positions across ordinary, instantiated, and lifted frames; duplicates keep source
 /// order.
@@ -13,6 +15,8 @@ use incan_semantics_core::stable_identity::StableDeclarationId;
 pub struct BodyIndex {
     pub entries: Arc<BTreeMap<CanonicalSymbolId, Vec<usize>>>,
     pub count: usize,
+    modules: Arc<BTreeMap<String, Vec<usize>>>,
+    unavailable_owner: Option<Arc<str>>,
     templates: Arc<OnceLock<BTreeMap<String, Vec<usize>>>>,
 }
 
@@ -35,6 +39,33 @@ impl BodyIndex {
         }
     }
 
+    /// Borrow the authored frame positions by declaring module, keeping the first invalid owner's refusal.
+    pub(crate) fn modules(&self) -> Result<&BTreeMap<String, Vec<usize>>, String> {
+        if let Some(reason) = &self.unavailable_owner {
+            return Err(reason.to_string());
+        }
+        Ok(&self.modules)
+    }
+
+    /// Bind one appended frame to both its callable and declaring module in body table order.
+    fn add(&mut self, position: usize, body: &Body) {
+        if let Some(identity) = &body.canonical {
+            Arc::make_mut(&mut self.entries)
+                .entry(identity.clone())
+                .or_default()
+                .push(position);
+        }
+        match body_module_identity(body) {
+            Ok(owner) => Arc::make_mut(&mut self.modules)
+                .entry(owner)
+                .or_default()
+                .push(position),
+            Err(reason) => {
+                self.unavailable_owner.get_or_insert_with(|| Arc::from(reason));
+            }
+        }
+    }
+
     /// Limit a retained generic request to the current declaration's overload group.
     ///
     /// The stable names omit source positions. Signature comparison still uses the checked candidate bodies.
@@ -54,17 +85,12 @@ impl BodyIndex {
 
 /// Read bodies by reference once after specialization, keeping canonical keys without copying statements.
 pub fn body_index(module: &BodyIrModule) -> BodyIndex {
-    let mut entries: BTreeMap<CanonicalSymbolId, Vec<usize>> = BTreeMap::new();
-    for (index, body) in module.bodies.iter().enumerate() {
-        if let Some(identity) = &body.canonical {
-            entries.entry(identity.clone()).or_default().push(index);
-        }
+    let mut index = BodyIndex::default();
+    for (position, body) in module.bodies.iter().enumerate() {
+        index.add(position, body);
     }
-    BodyIndex {
-        entries: Arc::new(entries),
-        count: module.bodies.len(),
-        templates: Arc::default(),
-    }
+    index.count = module.bodies.len();
+    index
 }
 
 /// Index bodies appended since the retained context generation without revisiting earlier executable frames.
@@ -76,12 +102,7 @@ pub fn extend_body_index(index: &mut BodyIndex, module: &BodyIrModule) -> Result
         index.templates = Arc::default();
     }
     for position in index.count..module.bodies.len() {
-        if let Some(identity) = &module.bodies[position].canonical {
-            Arc::make_mut(&mut index.entries)
-                .entry(identity.clone())
-                .or_default()
-                .push(position);
-        }
+        index.add(position, &module.bodies[position]);
     }
     index.count = module.bodies.len();
     Ok(())

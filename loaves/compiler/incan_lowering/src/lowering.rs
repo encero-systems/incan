@@ -11,8 +11,7 @@ use std::sync::Arc;
 
 use incan_mir_plan_native::{
     Callee, EnumDeclaration, ExternalFunction, FunctionSlot, GenericEnumDeclaration, GenericModelDeclaration,
-    ModelDeclaration, Plan, PlanExport, StaticCell, ZipCarrier, fold_carrier_positions, fold_function_slots,
-    source_span,
+    ModelDeclaration, Plan, PlanExport, StaticCell, ZipCarrier, fold_carrier_positions, source_span,
 };
 use incan_semantics_core::body_ir::{BodyIrModule, LinkedStaticAccessors, NativeUnionDeclaration};
 use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, IncanType};
@@ -708,7 +707,7 @@ fn resume_plan_roots(
         previous_nominal_count,
         &unions,
     )?;
-    let facts = LayoutFacts::from_module(context, &unions)?;
+    let facts = LayoutFacts::from_module(context, &constructors, &unions)?;
     let new_models = lower_model_declarations(
         &constructors,
         context,
@@ -749,7 +748,7 @@ fn initial_plan_layouts(
     overflow_checks: bool,
     trace: bool,
 ) -> Result<(Vec<ModelDeclaration>, Vec<EnumDeclaration>, ProgramContext), String> {
-    let facts = LayoutFacts::from_module(context, unions)?;
+    let facts = LayoutFacts::from_module(context, &constructors, unions)?;
     trace_lowering(trace, "model declarations");
     let models = lower_model_declarations(
         &constructors,
@@ -869,20 +868,9 @@ fn completed_plan(
         generic_models: templates,
         generic_enums: enum_templates,
     };
-    // The inventories were folded when the last carrier was appended; storage and templates are folded here.
+    // Library publication can still add static accessors and alias arguments. Close the complete tables once.
+    let _folding = planning_stage("fold_native_layouts");
     fold_carrier_positions(planned, plan_index(sources))
-}
-
-/// Fold the closed inventories, retaining fold refusals ahead of the coroutine and entry selection results.
-fn fold_completed_inventories(inventories: &mut Inventories, sources: usize) -> Result<(), String> {
-    // No carrier is appended after this point, so each carrier position takes its place in the plan's enum table.
-    fold_function_slots(
-        &mut inventories.functions,
-        &mut inventories.models,
-        &mut inventories.enums,
-        &mut inventories.externals,
-        plan_index(sources),
-    )
 }
 
 /// The immutable source context with its matching constructor index, module provenance and specialized layouts.

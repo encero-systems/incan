@@ -34,8 +34,7 @@ use super::{
 /// Layout and linking inputs fixed while ordinary modules contribute to this Plan.
 pub(crate) struct ModuleContext {
     fixed: String,
-    carrier_count: usize,
-    carriers: String,
+    carrier_prefixes: Vec<String>,
 }
 
 impl ModuleContext {
@@ -73,20 +72,25 @@ impl ModuleContext {
             arithmetic,
         ))
         .ok()?;
+        let empty: [EnumDeclaration; 0] = [];
         Some(Self {
             fixed,
-            carrier_count: usize::MAX,
-            carriers: String::new(),
+            carrier_prefixes: vec![semantic_digest(&empty).ok()?],
         })
     }
 
-    /// Check the current intrinsic layout prefix. Ordinary lowering only appends to this inventory.
+    /// Name the current carrier prefix by folding in only the newly admitted layouts, in slot order.
+    ///
+    /// A failed attempt can withdraw a suffix. The remaining prefix retains the same positions and witness.
     pub(crate) fn witness(&mut self, carriers: &[EnumDeclaration]) -> Option<(&str, &str)> {
-        if self.carrier_count != carriers.len() {
-            self.carriers = semantic_digest(&carriers).ok()?;
-            self.carrier_count = carriers.len();
+        self.carrier_prefixes.truncate(carriers.len() + 1);
+        let described = self.carrier_prefixes.len() - 1;
+        for carrier in &carriers[described..] {
+            let previous = self.carrier_prefixes.last()?;
+            let digest = semantic_digest(&(previous, carrier)).ok()?;
+            self.carrier_prefixes.push(digest);
         }
-        Some((&self.fixed, &self.carriers))
+        Some((&self.fixed, self.carrier_prefixes.last()?))
     }
 }
 
