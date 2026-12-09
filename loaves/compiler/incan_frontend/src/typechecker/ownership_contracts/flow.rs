@@ -528,6 +528,8 @@ pub(in crate::typechecker) struct Analysis {
     pub live_before: Vec<BTreeSet<LoanId>>,
     pub live_after: Vec<BTreeSet<LoanId>>,
     pub conflicts: Vec<Conflict>,
+    /// Read-only environments that copy their source once at creation.
+    pub snapshot_captures: BTreeSet<LoanId>,
 }
 
 /// Refuse a malformed checker graph instead of treating missing identities or edges as safe.
@@ -569,6 +571,13 @@ impl Graph {
 pub(in crate::typechecker) fn analyze(graph: &Graph) -> Result<Analysis, InvalidGraph> {
     if graph.ordinary_place_aliases {
         validate_local_destinations(graph)?;
+        if graph
+            .closures
+            .values()
+            .any(|capture| !capture.snapshot_candidates.is_empty())
+        {
+            validate_closures(graph)?;
+        }
         return analyze_alias_accesses(graph, &BTreeSet::new());
     }
     let validated = validate(graph)?;
@@ -614,7 +623,7 @@ fn analyze_validated(
     first_place_binding: usize,
     moves: &BTreeSet<usize>,
 ) -> Result<Analysis, InvalidGraph> {
-    let (live_before, live_after) = liveness(graph, validated);
+    let (mut live_before, mut live_after) = liveness(graph, validated);
     let states = incoming_states(graph, &live_before, &live_after, moves);
     let dominance = Dominance::build(graph);
     let mut conflicts = BTreeSet::new();
@@ -633,10 +642,13 @@ fn analyze_validated(
             &mut conflicts,
         )?;
     }
+    let snapshot_captures =
+        closure_captures::settle_snapshots(graph, &mut conflicts, &mut live_before, &mut live_after);
     Ok(Analysis {
         live_before,
         live_after,
         conflicts: conflicts.into_iter().collect(),
+        snapshot_captures,
     })
 }
 

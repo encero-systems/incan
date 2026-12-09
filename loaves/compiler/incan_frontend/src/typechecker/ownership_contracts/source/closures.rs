@@ -22,6 +22,7 @@ struct EvaluatedCaptures {
     borrowed: Vec<Path>,
     loans: Vec<(CanonicalSymbolId, LoanId)>,
     reads: Vec<(CanonicalSymbolId, usize)>,
+    snapshot_candidates: Vec<LoanId>,
     consumes_environment: bool,
 }
 
@@ -39,6 +40,7 @@ impl Builder<'_> {
             captures: captured.identities,
             loans: captured.loans,
             reads: captured.reads,
+            snapshot_candidates: captured.snapshot_candidates,
         };
         self.graph.closures.insert(closure.span, record);
         if captured.consumes_environment {
@@ -76,6 +78,7 @@ impl Builder<'_> {
                     captures: captured.identities,
                     loans: captured.loans,
                     reads: captured.reads,
+                    snapshot_candidates: Vec::new(),
                 },
             );
         }
@@ -123,6 +126,7 @@ impl Builder<'_> {
         let mut borrowed = Vec::new();
         let mut loans = Vec::new();
         let mut reads = Vec::new();
+        let mut snapshot_candidates = Vec::new();
         let transfers = self
             .checker
             .type_info
@@ -157,12 +161,12 @@ impl Builder<'_> {
                 },
             };
             let retained_place = path.through.is_some() || self.borrowed_inputs.contains(&path.place.root);
-            let copies_value = self.copy_value(&capture.ty)
-                || (project_owned_captures
-                    && !capture.writes
-                    && self.checker.is_clone_type(&capture.ty)
-                    && !self.checker.type_holds_borrow(&capture.ty)
-                    && !self.checker.type_holds_native_loan(&capture.ty));
+            let can_snapshot = !retained_place
+                && !capture.writes
+                && self.checker.is_clone_type(&capture.ty)
+                && !self.checker.type_holds_borrow(&capture.ty)
+                && !self.checker.type_holds_native_loan(&capture.ty);
+            let copies_value = self.copy_value(&capture.ty) || (project_owned_captures && can_snapshot);
             let transfers_capture = transfers.contains(&identity);
             if transfers_capture && retained_place {
                 return Err(refuse(
@@ -211,6 +215,9 @@ impl Builder<'_> {
                 });
                 incoming = self.event(incoming, Event::Borrow(loan), closure.span);
                 loans.push((identity.clone(), loan));
+                if can_snapshot {
+                    snapshot_candidates.push(loan);
+                }
                 borrowed.push(Path {
                     place: path.place,
                     through: Some(loan),
@@ -224,6 +231,7 @@ impl Builder<'_> {
             borrowed,
             loans,
             reads,
+            snapshot_candidates,
             consumes_environment,
         })
     }

@@ -27,6 +27,7 @@ pub(crate) struct CheckedInputBody<'a> {
     owner: CanonicalSymbolId,
     pub(super) facts: &'a TypeCheckInfo,
     pub(super) graph: &'a flow::Graph,
+    snapshot_captures: &'a BTreeSet<flow::LoanId>,
     /// Reads whose owner remains visible through a local alias after the read.
     aliased_reads: BTreeSet<HirSourceSpan>,
 }
@@ -694,6 +695,7 @@ impl TypeCheckInfo {
             owner: owner.clone(),
             facts: self,
             graph,
+            snapshot_captures: &analysis.snapshot_captures,
             aliased_reads: aliased_reads(graph, analysis),
         }))
     }
