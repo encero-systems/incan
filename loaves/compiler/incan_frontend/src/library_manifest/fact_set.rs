@@ -17,6 +17,8 @@ use super::LibraryManifestError;
 use super::compiler_records::CompilerRecord;
 use super::install_record::LOAF_FACTS_SCHEMA;
 
+pub use super::publication_marker::PublishedLibraryMarker;
+
 /// Extension of a baked compiler record set next to the library artifact.
 pub const FACT_SET_EXTENSION: &str = "incnrecords";
 
@@ -78,6 +80,18 @@ pub struct FactSetReceipt {
 }
 
 impl PublishedFactSet {
+    /// Open an inspection's named publication, using its small marker to identify the baked record set.
+    pub fn from_marker(manifest: &Path) -> Result<(Self, PublishedLibraryMarker), LibraryManifestError> {
+        let content = std::fs::read(manifest).map_err(|source| LibraryManifestError::Read {
+            path: manifest.to_owned(),
+            source,
+        })?;
+        let marker = PublishedLibraryMarker::decode(&content)?;
+        let manifest_digest = format!("{:x}", Sha256::digest(content));
+        let (set, _) = Self::open_for_admission(manifest, &manifest_digest)?;
+        Ok((set, marker))
+    }
+
     /// Open the fact set beside `manifest`, admitting its complete index without reading any record payloads.
     pub fn open(manifest: &Path) -> Result<Self, LibraryManifestError> {
         let path = manifest.with_extension(FACT_SET_EXTENSION);

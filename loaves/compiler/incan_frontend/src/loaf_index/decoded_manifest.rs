@@ -4,11 +4,11 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
-use super::manifest_input::{self, Generation, generation};
+use super::manifest_input::{self, Generation, compiler_generation, generation};
 use crate::library_manifest::LibraryManifest;
 
 const LIMIT: u64 = 128 * 1024 * 1024;
@@ -41,18 +41,6 @@ pub(super) fn read(path: &Path) -> Result<(Arc<LibraryManifest>, String), String
         }
     }
     Ok((Arc::new(manifest), digest))
-}
-
-/// Bind the private encoding and admission rules to this exact running compiler, once per process.
-pub(super) fn compiler_generation() -> Option<&'static (PathBuf, Generation)> {
-    static COMPILER: OnceLock<Option<(PathBuf, Generation)>> = OnceLock::new();
-    COMPILER
-        .get_or_init(|| {
-            let path = std::env::current_exe().ok()?.canonicalize().ok()?;
-            let state = generation(&fs::metadata(&path).ok()?)?;
-            Some((path, state))
-        })
-        .as_ref()
 }
 
 /// Refuse an altered record or source path before decoding retained semantic facts; corruption is a cache miss.

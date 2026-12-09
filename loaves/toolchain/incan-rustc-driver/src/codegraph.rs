@@ -39,7 +39,7 @@ fn export(unit_path: &str, output: &str, interface_path: Option<&String>) -> Res
     let note = unchecked_note(&records, &unit.project_root);
     if let Some(path) = interface_path {
         match (interface, &note) {
-            (Some(manifest), _) => std::fs::write(path, manifest.to_json_string()?)?,
+            (Some(manifest), _) => manifest.write_checked_interface(Path::new(path))?,
             (None, Some(_)) => {}
             (None, None) => return Err("a checked interface requires a library unit".into()),
         }
