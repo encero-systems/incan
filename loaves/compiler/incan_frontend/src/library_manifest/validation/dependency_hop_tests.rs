@@ -54,10 +54,7 @@ fn published(package: &str, module: &str, source: &str, loaves: LoafIndex) -> Te
 fn installed(root: &Path, manifest: &LibraryManifest) -> TestResult<LoafEntry> {
     let directory = root.join(&manifest.name);
     std::fs::create_dir(&directory)?;
-    std::fs::write(
-        directory.join(format!("{}.incnlib", manifest.name)),
-        manifest.to_json_string()?,
-    )?;
+    manifest.write_checked_interface(&directory.join(format!("{}.incnlib", manifest.name)))?;
     Ok(LoafIndex::dependency(&manifest.name, &manifest.name, &directory)?)
 }
 
@@ -88,7 +85,7 @@ fn a_loaf_republishes_a_dependency_rename_under_a_new_name_at_its_root_and_in_a_
     .iter()
     .map(|(module, source)| {
         published("relay", module, source, LoafIndex::new([calc.clone(), mid.clone()])?)
-            .and_then(|manifest| Ok(manifest.to_json_string()?))
+            .and_then(|manifest| manifest.validate_contract().map_err(Into::into))
     })
     .collect::<Vec<_>>();
     let refusals = republished
@@ -126,6 +123,6 @@ fn a_loaf_module_republishes_a_dependency_overload_set_with_one_entry_per_overlo
         .filter(|entry| entry.public_path == ["bridge", "relayed", "choose"])
         .count();
     assert_eq!(entries, 2);
-    bridge.to_json_string()?;
+    bridge.validate_contract()?;
     Ok(())
 }

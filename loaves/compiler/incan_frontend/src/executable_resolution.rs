@@ -458,19 +458,29 @@ fn resolve_from_catalog(
             }));
             let declaration = surface.read_selected(package, &identity, (*offset, *length), earlier, &mut resolved)?;
             queue_lazy_defaults(&mut pending, &mut parents, required, &declaration, &identity);
-            let owner = canonical_module_identity(&identity)
-                .ok_or_else(|| package.unusable(malformed("declaration has no module owner")))?;
-            let module = modules
-                .entry(owner.clone())
-                .or_insert_with(|| BodyIrModule::declarations_only(owner));
-            retain_declaration(module, declaration);
-            Ok(())
+            retain_selected_declaration(&mut modules, package, &identity, declaration)
         })();
         step.map_err(|source| required_refusal(identity, &parents, source))?;
     }
     resolved.entries = package_entries(&resolved.package_versions, &visited, &parents);
     resolved.modules = published_modules(modules);
     Ok(resolved)
+}
+
+/// Move an admitted declaration into its canonical module after the caller queues its requirements.
+fn retain_selected_declaration(
+    modules: &mut BTreeMap<String, BodyIrModule>,
+    package: &PackageArtifact,
+    identity: &CanonicalSymbolId,
+    declaration: ExecutableDeclaration,
+) -> Result<(), ExecutableResolutionError> {
+    let owner = canonical_module_identity(identity)
+        .ok_or_else(|| package.unusable(malformed("declaration has no module owner")))?;
+    let module = modules
+        .entry(owner.clone())
+        .or_insert_with(|| BodyIrModule::declarations_only(owner));
+    retain_declaration(module, declaration);
+    Ok(())
 }
 
 /// Carry only the failing declaration and its checked source requirement across the diagnostic boundary.

@@ -65,8 +65,8 @@ const PRICE_AS_TEXT: &str = "pub def price() -> str:\n    \"\"\"The list price.\
 const FIRST_FILE: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 const SECOND_FILE: &str = "2222222222222222222222222222222222222222222222222222222222222222";
 
-/// A compiled path Loaf and its converter use the same named bytes. Old manifests keep the legacy path, while a
-/// declared record that fails authentication refuses the consumer's demand.
+/// A checked interface can omit install facts. A compiled Loaf publishes the same named bytes the consumer admits,
+/// and refuses a declared record that fails authentication.
 #[test]
 fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std::error::Error>> {
     let root = tempfile::tempdir()?;
@@ -74,10 +74,10 @@ fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std
     let sidecar = path.with_extension("incnfacts");
     let open = || LoafIndex::deferred([("pricing".into(), "prices".into(), root.path().to_owned(), false)]);
     let mut manifest = namespaced("pub model Price:\n    pub cents: int\n")?;
-    fs::write(&path, manifest.to_json_string()?)?;
+    manifest.write_checked_interface(&path)?;
     assert!(
         open()?.install_record("pricing")?.is_none(),
-        "legacy artifact without a sidecar"
+        "checked interface without an install record"
     );
     let without_install = manifest.encode_publication_marker()?;
 
@@ -380,7 +380,7 @@ fn signatures_layouts_and_defaults_are_their_own_records() -> Result<(), String>
     }
     let signature = named_records(PRICED, "declaration-signature", "prices::total")?;
     let value: serde_json::Value =
-        LibraryManifest::decode_compiler_record_value(&signature[0].value).map_err(|error| error.to_string())?;
+        crate::library_manifest::fact_value::decode(&signature[0].value).map_err(|error| error.to_string())?;
     let text = value.to_string();
     assert!(
         !text.contains("has_default") && !text.contains("docstring"),
@@ -437,7 +437,7 @@ fn each_public_namespace_is_a_record_of_its_own() -> Result<(), String> {
         "one `public-namespace` record, named by the namespace's path"
     );
     let value: serde_json::Value =
-        LibraryManifest::decode_compiler_record_value(&before[0].value).map_err(|error| error.to_string())?;
+        crate::library_manifest::fact_value::decode(&before[0].value).map_err(|error| error.to_string())?;
     let mut members = value["members"]
         .as_array()
         .ok_or("the record lists the namespace's members")?

@@ -129,10 +129,7 @@ pub(super) fn published_root(package: &str, source: &str, loaves: LoafIndex) -> 
 pub(super) fn installed(root: &Path, manifest: &LibraryManifest) -> TestResult<LoafEntry> {
     let directory = root.join(&manifest.name);
     std::fs::create_dir(&directory)?;
-    std::fs::write(
-        directory.join(format!("{}.incnlib", manifest.name)),
-        manifest.to_json_string()?,
-    )?;
+    manifest.write_checked_interface(&directory.join(format!("{}.incnlib", manifest.name)))?;
     Ok(LoafIndex::dependency(&manifest.name, &manifest.name, &directory)?)
 }
 

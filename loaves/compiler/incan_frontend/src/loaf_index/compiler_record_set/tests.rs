@@ -24,11 +24,9 @@ use super::{
 use crate::api_metadata::{
     CHECKED_API_METADATA_SCHEMA_VERSION, CheckedApiMetadataPackage, collect_checked_api_metadata,
 };
-use crate::library_manifest::compiler_records::{CompilerRecord, RecordFamily, documentation_record};
+use crate::library_manifest::compiler_records::documentation_record;
 use crate::library_manifest::executable_surface::{ExecutableSurface, runtime_bindings};
-use crate::library_manifest::install_record::{
-    INSTALL_RECORD_SCHEMA, LOAF_FACTS_SCHEMA, LoafInstallRecord, PublishedInstallRecord,
-};
+use crate::library_manifest::install_record::{INSTALL_RECORD_SCHEMA, LoafInstallRecord};
 use crate::library_manifest::{ExecutableRepresentationExport, LibraryContractMetadata, LibraryManifest};
 use crate::test_rows::{MutRow, run_rows};
 
@@ -102,7 +100,7 @@ fn documented_set(
     let original = documented_contract()?;
     let (facts, documentation) = original.split_documentation();
     let metadata = probe_metadata()?;
-    let contract = LibraryManifest::encode_compiler_record_value(&facts)?;
+    let contract = crate::library_manifest::fact_value::encode(&facts)?;
     let [documentation] = <[_; 1]>::try_from(documentation).map_err(|_| "probe requires one documented declaration")?;
     let documentation = documentation_record(documentation)?.value;
     let facts_read = RecordReads {
@@ -314,7 +312,7 @@ fn runtime_planning_reads_only_the_individually_requested_facade() -> Result<(),
     assert_eq!(read.records - baseline.records, 1);
     assert_eq!(
         read.bytes - baseline.bytes,
-        LibraryManifest::encode_compiler_record_value(&binding)?.len()
+        crate::library_manifest::fact_value::encode(&binding)?.len()
     );
     assert!(
         !thread_selection::read_keys()
@@ -385,7 +383,7 @@ const TESTS_TEMPDIR_CASES: &[MutRow<tempfile::TempDir, Box<dyn std::error::Error
                 rust_abi_cache_declared: false,
                 rust_abi_cache_digest: None,
             })?;
-            let contract = LibraryManifest::encode_compiler_record_value(&LibraryContractMetadata::default())?;
+            let contract = crate::library_manifest::fact_value::encode(&LibraryContractMetadata::default())?;
             let expected = RecordReads {
                 records: 2,
                 bytes: metadata.len() + contract.len(),
@@ -576,10 +574,7 @@ const TESTS_TEMPDIR_CASES: &[MutRow<tempfile::TempDir, Box<dyn std::error::Error
             second.validate_demands()?;
             let after = selected.0.reads();
             assert_eq!(after.records - before.records, 1);
-            assert_eq!(
-                after.bytes - before.bytes,
-                registration.encode_compiler_record_value()?.len()
-            );
+            assert_eq!(after.bytes - before.bytes, registration.encode_fact_value()?.len());
             assert!(
                 !thread_selection::read_keys()
                     .iter()
@@ -587,13 +582,7 @@ const TESTS_TEMPDIR_CASES: &[MutRow<tempfile::TempDir, Box<dyn std::error::Error
             );
             let mut unsupported = registration;
             unsupported.metadata_version += 1;
-            assert!(
-                super::VocabExports::decode_compiler_record_value(
-                    &unsupported.encode_compiler_record_value()?,
-                    &manifest.name
-                )
-                .is_err()
-            );
+            assert!(super::VocabExports::decode_fact_value(&unsupported.encode_fact_value()?, &manifest.name).is_err());
             Ok(())
         },
     },
@@ -612,7 +601,7 @@ const TESTS_TEMPDIR_CASES: &[MutRow<tempfile::TempDir, Box<dyn std::error::Error
             let mut other = original.clone();
             other.canonical.declaration_name = "distinct_declaration".to_owned();
             bindings.push(other);
-            let bytes = LibraryManifest::encode_compiler_record_value(&bindings)?;
+            let bytes = crate::library_manifest::fact_value::encode(&bindings)?;
             let digest = content_name(&bytes);
             fs::write(root.path().join("payloads").join(&digest), bytes)?;
             let aggregate = set
@@ -665,7 +654,7 @@ const TESTS_TEMPDIR_CASES: &[MutRow<tempfile::TempDir, Box<dyn std::error::Error
         },
     },
     // A path Loaf outside the installed set reuses its admitted inventory. An executable projection can reopen
-    // after settlement, while a preceding publisher keeps its generation-guarded manifest and surface behavior.
+    // after settlement, while a Loaf with no public declarations still has a generation-guarded surface.
     MutRow {
         name: "a_dependency_outside_the_installed_set_opens_from_its_retained_inventory",
         check: |root| {
@@ -676,9 +665,9 @@ const TESTS_TEMPDIR_CASES: &[MutRow<tempfile::TempDir, Box<dyn std::error::Error
                 schema: INSTALL_RECORD_SCHEMA,
                 ..Default::default()
             };
-            let preceding = root.path().join("preceding");
-            fs::create_dir(&preceding)?;
-            check_preceding_path_install(&preceding, &project_record)?;
+            let empty = root.path().join("empty");
+            fs::create_dir(&empty)?;
+            check_empty_path_install(&empty, &project_record)?;
             let projected = root.path().join("projected");
             fs::create_dir(&projected)?;
             check_released_path_install(&projected, &project_record)
@@ -703,7 +692,7 @@ const TESTS_TEMPDIR_CASES: &[MutRow<tempfile::TempDir, Box<dyn std::error::Error
                 rust_abi_cache_declared: false,
                 rust_abi_cache_digest: None,
             })?;
-            let contract = LibraryManifest::encode_compiler_record_value(&LibraryContractMetadata::default())?;
+            let contract = crate::library_manifest::fact_value::encode(&LibraryContractMetadata::default())?;
             let expected = RecordReads {
                 records: 2,
                 bytes: metadata.len() + contract.len(),
@@ -744,45 +733,27 @@ fn open_path_dependency(directory: &Path) -> Result<IndexedLoaf, crate::loaf_ind
     )
 }
 
-/// Reproduce the preceding no-API install value and sidecar. The current publisher also emits executable records.
-fn write_preceding_path_install(
+/// Publish the checked install and indexed facts selected by a test Loaf's marker.
+fn write_path_install(
     path: &Path,
     manifest: &mut LibraryManifest,
     project_record: &LoafInstallRecord,
 ) -> Result<usize, Box<dyn std::error::Error>> {
-    let record = CompilerRecord {
-        family: RecordFamily::InstallRecord,
-        index: 0,
-        name: manifest.name.clone(),
-        value: LibraryManifest::encode_compiler_record_value(project_record)?,
-    };
-    manifest.contract_metadata.install_record_digest = Some(content_name(&record.value));
-    let encoded = manifest.to_json_string()?;
-    let manifest_digest = content_name(encoded.as_bytes());
-    let published = PublishedInstallRecord::new(&record);
-    let digests = manifest
-        .compiler_records_with_install(&manifest_digest, Some(record))?
-        .digests;
-    let facts = serde_json::json!({
-        "schema": LOAF_FACTS_SCHEMA,
-        "manifest_digest": manifest_digest,
-        "semantic_facts": digests.semantic_facts,
-        "record_content": digests.record_content,
-        "install_record": published,
-    });
+    let install = manifest.prepare_install_record(project_record, false)?;
+    let encoded = manifest.encode_publication_marker()?;
+    manifest.write_test_loaf_facts(&path.with_extension("incnfacts"), &encoded, Some(install))?;
     fs::write(path, &encoded)?;
-    fs::write(path.with_extension("incnfacts"), serde_json::to_vec(&facts)?)?;
     Ok(encoded.len())
 }
 
-/// Keep the preceding publisher's surface and manifest identities on the same generation and refuse a stale lease.
-fn check_preceding_path_install(
+/// Keep an empty Loaf's surface and manifest identities on the same generation and refuse a stale lease.
+fn check_empty_path_install(
     directory: &Path,
     project_record: &LoafInstallRecord,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let path = directory.join("dependency.incnlib");
     let mut manifest = LibraryManifest::new("dependency", "1.0.0");
-    let encoded_len = write_preceding_path_install(&path, &mut manifest, project_record)?;
+    let encoded_len = write_path_install(&path, &mut manifest, project_record)?;
     let first = open_path_dependency(directory)?;
     assert!(
         first.was_demanded(),
@@ -797,9 +768,7 @@ fn check_preceding_path_install(
     );
     assert!(!later.globals.vocabulary);
     assert_eq!(later.summary()?.identity, first.summary()?.identity);
-    let selected = later
-        .install_record()?
-        .ok_or("the preceding Loaf has an install record")?;
+    let selected = later.install_record()?.ok_or("the empty Loaf has an install record")?;
     assert_eq!(selected.as_ref(), project_record);
     assert!(
         !later.was_demanded(),
@@ -828,10 +797,7 @@ fn check_preceding_path_install(
     assert!(!old_selection.was_demanded());
     let modified = fs::metadata(&path)?.modified()?;
     manifest.version = "1.0.1".to_owned();
-    assert_eq!(
-        write_preceding_path_install(&path, &mut manifest, project_record)?,
-        encoded_len
-    );
+    assert_eq!(write_path_install(&path, &mut manifest, project_record)?, encoded_len);
     fs::File::options()
         .write(true)
         .open(&path)?
@@ -859,13 +825,7 @@ fn check_released_path_install(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let path = directory.join("dependency.incnlib");
     let facts_path = path.with_extension("incnfacts");
-    let publish = |manifest: &mut LibraryManifest| -> Result<usize, Box<dyn std::error::Error>> {
-        let install = manifest.prepare_install_record(project_record, false)?;
-        let encoded = manifest.to_json_string()?;
-        fs::write(&path, &encoded)?;
-        manifest.write_test_loaf_facts(&facts_path, &encoded, Some(install))?;
-        Ok(encoded.len())
-    };
+    let publish = |manifest: &mut LibraryManifest| write_path_install(&path, manifest, project_record);
     let mut manifest = surfaced_library_for("dependency", "pub def price() -> int:\n    return 1999\n")?;
     manifest.contract_metadata.api = None;
     let encoded_len = publish(&mut manifest)?;
@@ -943,7 +903,7 @@ fn check_released_path_install(
     assert_ne!(changed.summary()?.identity.digest, identity.digest);
 
     manifest.contract_metadata.install_record_digest = None;
-    fs::write(&path, manifest.to_json_string()?)?;
+    manifest.write_checked_interface(&path)?;
     let no_install = open_path_dependency(directory)?;
     assert!(no_install.install_record()?.is_none());
     assert_eq!(*no_install.executable_surface()?, ExecutableSurface::of(&manifest));
