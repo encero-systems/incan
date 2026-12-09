@@ -1,4 +1,4 @@
-# behavior: Callable aliases, defaults, partials, and read-only capture snapshots (#2831).
+# behavior: Callable aliases, stored and mixed-mode inputs, defaults, partials, and capture snapshots (#2831, #3895).
 # expect-stdout:
 #  10
 #  5
@@ -58,6 +58,8 @@
 #  done
 #  31
 #  47
+#  true
+#  true
 
 """Run the program of each former case in order."""
 
@@ -75,6 +77,8 @@ import result_map_err_closures
 import trait_method_alias_adopts_required_method
 import unused_declarations_run
 import stored_capture_snapshot
+import mixed_callable_inputs
+import matched_callable
 
 
 def main() -> None:
@@ -93,3 +97,5 @@ def main() -> None:
     trait_method_alias_adopts_required_method.main()
     unused_declarations_run.main()
     stored_capture_snapshot.main()
+    mixed_callable_inputs.main()
+    matched_callable.main()
