@@ -28,6 +28,8 @@ pub from std.primitives.crumb.errors import CrumbError
 pub from std.fs import Path
 pub from std.json import JsonValue
 from pub::incan_platform.error_text import io_result
+pub from library_fact_text import render_compiler_facts
+pub from executable_publication import decode_executable_publication, encode_executable_publication
 
 
 pub def create_budget(octets: int, elements: int, depth: int) -> Result[Budget, CrumbError]:
