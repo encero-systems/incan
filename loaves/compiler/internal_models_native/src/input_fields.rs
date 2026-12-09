@@ -340,11 +340,11 @@ pub(crate) fn input_field_end(field: &CanonicalField) -> Checked<usize> {
         max_node: 0,
         tuple_slots: false,
     };
-    let version = r.tag(&["1", "2", "5", "6", "7", "8", "9", "12"])?;
+    let version = r.tag(&["1", "2", "5", "6", "7", "8", "9", "10", "12"])?;
     let family = (field.family.as_str(), field.selector.as_str());
     let input_flow = family == ("input-flow", "graph");
     let input_copy = family == ("input-copy", "types");
-    if (input_copy && version != "2") || (input_flow && !matches!(version, "5" | "6" | "7" | "8" | "9" | "12")) {
+    if (input_copy && version != "2") || (input_flow && !matches!(version, "5" | "6" | "7" | "8" | "9" | "10" | "12")) {
         return Err(Malformed);
     }
     if !input_copy && !input_flow && version != "1" {
