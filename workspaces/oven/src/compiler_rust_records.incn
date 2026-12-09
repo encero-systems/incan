@@ -90,7 +90,9 @@ pub def bind_request_rust_records(
                 return bind_program_rust_records(bakery()?, ready, toolchain, graph, produce=produce)
             # The checker reports the failed collection with its original diagnostics.
             return Ok(unit)
-    paths = rust_record_demand(unit, toolchain)?
+    paths = match rust_record_demand(unit, toolchain)?:
+        Some(collected) => collected
+        None => return Ok(unit)
     requested = [path for path in paths if path.split("::")[0] not in ["std", "core", "alloc"]]
     if len(requested) == 0 and not unit.rust_public_records:
         return Ok(unit)
@@ -156,7 +158,9 @@ pub def bind_provider_rust_records(
     """Prepare a missed library's native declarations and admit own-facet reuse from their winners."""
     if not supports_rust_records(toolchain) or unit.own_rust_facade == "" or unit.checked_context is None:
         return Ok(unit)
-    paths = rust_record_demand(unit, toolchain)?
+    paths = match rust_record_demand(unit, toolchain)?:
+        Some(collected) => collected
+        None => return Ok(unit)
     selection = match prepare_rust_records(store, unit, toolchain, paths, exact=true)?:
         Some(records) => records
         None => return Ok(unit)
@@ -168,8 +172,8 @@ pub def bind_provider_rust_records(
     return Ok(prepared)
 
 
-def rust_record_demand(unit: UnitDescription, toolchain: Toolchain) -> Result[list[str], str]:
-    """Collect import paths from a unit whose native key uses its whole source listing."""
+def rust_record_demand(unit: UnitDescription, toolchain: Toolchain) -> Result[Option[list[str]], str]:
+    """Collect import paths, deferring source diagnostics to the checker or unchecked graph export."""
     held = io_result(TemporaryDirectory.try_new())?
     description = descriptor_path(held.path(), "demand", toolchain.typed_unit_descriptions())
     publish_unit_document(description, unit, toolchain.typed_unit_descriptions())?
@@ -179,7 +183,9 @@ def rust_record_demand(unit: UnitDescription, toolchain: Toolchain) -> Result[li
     if not output.status.success():
         return Err(str(from_utf8(output.stderr).map_err((error) => str(error))?))
     demand = parse_json(str(from_utf8(output.stdout).map_err((error) => str(error))?))?
-    return Ok([string_value(path)? for path in array_value(demand)?])
+    if demand.is_null():
+        return Ok(None)
+    return Ok(Some([string_value(path)? for path in array_value(demand)?]))
 
 
 def extract_records(
