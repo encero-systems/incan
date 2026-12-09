@@ -17,6 +17,7 @@ use crate::library_manifest::capabilities::Contributions;
 use crate::library_manifest::compiler_records::RecordFamily;
 use crate::library_manifest::declaration_records::{DeclarationFacet, declaration_facts};
 use crate::library_manifest::executable_surface::{ExecutableSurface, runtime_bindings};
+use crate::library_manifest::fact_set::FACT_SET_EXTENSION;
 use crate::library_manifest::install_record::{
     INSTALL_RECORD_SCHEMA, LoafInstallRecord, PathExecutableValues, PathInstallFacts,
 };
@@ -818,15 +819,41 @@ fn isolate_pending<T>(value: &mut Arc<OnceLock<T>>) {
 struct Observation {
     path: PathBuf,
     source: Generation,
+    receipt: Option<Generation>,
+    records: Option<Generation>,
     compiler: (PathBuf, Generation),
+}
+
+impl Observation {
+    /// Keep a private inventory valid only for the marker and the two exact inputs that supply its checked facts.
+    fn guard(&self) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(manifest_input::checked_guard(&self.path, self.source, &self.compiler));
+        for (extension, generation) in [("incnfacts", self.receipt), (FACT_SET_EXTENSION, self.records)] {
+            if let Some(generation) = generation {
+                hash.update([1]);
+                hash.update(generation.guard(extension.as_bytes()));
+            } else {
+                hash.update([0]);
+            }
+        }
+        hash.finalize().into()
+    }
 }
 
 /// Observe the exact file and running compiler; unsupported filesystems keep full admission.
 fn observation(path: &Path) -> Option<Observation> {
     let compiler = compiler_generation()?;
+    let optional = |extension| match fs::metadata(path.with_extension(extension)) {
+        Ok(metadata) => generation(&metadata).map(Some),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(None),
+        Err(_) => None,
+    };
     Some(Observation {
         path: path.canonicalize().ok()?,
         source: generation(&fs::metadata(path).ok()?)?,
+        receipt: optional("incnfacts")?,
+        records: optional(FACT_SET_EXTENSION)?,
         compiler: compiler.clone(),
     })
 }
@@ -842,7 +869,7 @@ fn record_path(path: &Path) -> Option<PathBuf> {
 fn retained(path: &Path) -> Option<(Summary, Observation)> {
     let observed = observation(path)?;
     let cache = record_path(path)?;
-    let guard = manifest_input::checked_guard(&observed.path, observed.source, &observed.compiler);
+    let guard = observed.guard();
     let (digest, payload) = manifest_input::read_cache(&cache, "inventory", guard, MAX_INVENTORY_RECORD_BYTES)?;
     let row = internal_models::decode_manifest_inventory(&payload).ok()?;
     if observation(path).as_ref() != Some(&observed) {
@@ -872,7 +899,7 @@ fn retained(path: &Path) -> Option<(Summary, Observation)> {
 /// Atomically publish an optional inventory only after ordinary manifest admission has succeeded.
 fn retain(path: &Path, observation: &Observation, summary: &Summary) -> std::io::Result<()> {
     let Some(cache) = record_path(path) else { return Ok(()) };
-    let guard = manifest_input::checked_guard(&observation.path, observation.source, &observation.compiler);
+    let guard = observation.guard();
     let row = internal_models::ManifestInventory {
         name: summary.identity.name.clone(),
         version: summary.identity.version.clone(),
