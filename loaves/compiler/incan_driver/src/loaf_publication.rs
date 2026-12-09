@@ -31,6 +31,7 @@ use incan_frontend::diagnostics;
 use incan_frontend::library_exports::{
     CheckedNamedExport, checked_exports_by_name, collect_checked_made_private_types, collect_checked_public_exports,
 };
+use incan_frontend::library_manifest::fact_set::FACT_SET_EXTENSION;
 use incan_frontend::library_manifest::install_record::LoafInstallRecord;
 use incan_frontend::library_manifest::public_identities::public_executable_identities;
 use incan_frontend::library_manifest::{
@@ -70,6 +71,7 @@ pub struct PreparedLoafPublication {
     /// The semantic facts consumers that only compile against this library are keyed on (RFC 179), bound to the
     /// manifest bytes by their digest.
     facts: Vec<u8>,
+    fact_set: Vec<u8>,
     manifest: String,
 }
 
@@ -108,6 +110,10 @@ impl PreparedLoafPublication {
             write(format!("{}.rustabi", artifact_stem(&self.name)), &rust_abi)?;
         }
         write(format!("{}.native.json", artifact_stem(&self.name)), &self.closure)?;
+        write(
+            format!("{}.{FACT_SET_EXTENSION}", artifact_stem(&self.name)),
+            &self.fact_set,
+        )?;
         write(format!("{}.incnfacts", artifact_stem(&self.name)), &self.facts)?;
         write(
             format!("{}.incnlib", artifact_stem(&self.name)),
@@ -616,7 +622,7 @@ pub fn prepare_loaf_publication(
         .to_json_string()
         .map_err(|error| CliError::failure(format!("invalid library manifest for {name}: {error}")))?;
     let facts = manifest
-        .encode_loaf_facts(&encoded, install)
+        .prepare_loaf_facts(&encoded, install)
         .map_err(|error| CliError::failure(format!("cannot encode the facts of {name}: {error}")))?;
     Ok(PreparedLoafPublication {
         name,
@@ -626,7 +632,8 @@ pub fn prepare_loaf_publication(
         rust_abi,
         closure,
         manifest: encoded,
-        facts,
+        facts: facts.receipt,
+        fact_set: facts.records,
     })
 }
 
