@@ -5,6 +5,7 @@ use super::{
     derives, hir_span, intersect_local_states, match_pattern_is_supported, parameter_types, storage_names_reference,
     without_payload_binding,
 };
+use incan_lang::lang::types::ownership::{self, OwnershipMode};
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Lower a match expression into one structured [`bir::Rvalue::Match`] with arm-scoped bindings and results.
@@ -341,7 +342,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     }
 
     /// Select how a pattern accesses its checked subject. A checked change reaches the writable place through
-    /// the binding. Unions select narrowed members and do not use that in-place pattern path.
+    /// the binding. A stored shared reference lends the referent's payload even when the containing field
+    /// belongs to an owned holder. Unions do not use the in-place pattern path.
     pub(in crate::body_ir) fn match_access(
         &self,
         subject: &ast::Spanned<ast::Expr>,
@@ -349,7 +351,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     ) -> PatternAccess {
         if scrutinee_ty.union_members().is_none() && self.type_info.match_scrutinee_is_changed_in_place(subject.span) {
             PatternAccess::InPlace
-        } else if matches!(self.input_alias_source(subject), Some(Ok(_))) {
+        } else if shared_subject_storage(scrutinee_ty) || matches!(self.input_alias_source(subject), Some(Ok(_))) {
             PatternAccess::SharedAlias
         } else {
             PatternAccess::Ordinary
@@ -412,5 +414,16 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             // A statement-block arm produces no value, exactly as a `match` arm with a block body does.
             result: bir::Operand::Constant(bir::Constant::Unit),
         }
+    }
+}
+
+/// A checked generic field may still spell its ownership mode before native layout substitutes its physical type.
+fn shared_subject_storage(ty: &IncanType) -> bool {
+    match ty {
+        IncanType::Ref(_) => true,
+        IncanType::Generic { base, args } => {
+            args.len() == 1 && ownership::from_str(base) == Some(OwnershipMode::Borrowed)
+        }
+        _ => false,
     }
 }
