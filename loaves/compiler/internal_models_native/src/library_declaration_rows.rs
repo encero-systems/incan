@@ -137,7 +137,7 @@ static SCHEMAS: LazyLock<Result<BTreeMap<LibraryDeclarationKind, DeclarationSche
         .into_iter()
         .map(|kind| {
             let name = kind.name();
-            let path = format!("compiler.library.{name}/3");
+            let path = format!("compiler.library.{name}/4");
             let mut selector = [0; 7];
             selector[..6].copy_from_slice(&Sha256::digest(path.as_bytes())[..6]);
             let description = model_description(&selector, &path, &fields);

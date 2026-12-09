@@ -17,7 +17,6 @@ use super::{LoafArtifact, LoafEntry, LoafIdentity, LoafIndexError, LoafNamespace
 use crate::api_metadata::ApiDeclaration;
 use crate::library_manifest::capabilities::Contributions;
 use crate::library_manifest::compiler_records::RecordFamily;
-use crate::library_manifest::declaration_records::DeclarationFacet;
 use crate::library_manifest::executable_surface::{ExecutableSurface, runtime_bindings};
 use crate::library_manifest::fact_set::FACT_SET_EXTENSION;
 use crate::library_manifest::install_record::{
@@ -529,22 +528,6 @@ impl IndexedLoaf {
             self.validate_path_generation(&path)?;
         }
         Ok(value)
-    }
-
-    /// Share a declaration's selected signature, layout, or defaults across the compilation's readers.
-    /// An overloaded name has one value per overload.
-    ///
-    /// An admitted named directory can report an absent facet without materializing the library's checked API.
-    /// A path publication carries this directory even when the toolchain has no global compiler record catalog.
-    pub fn declaration_facts(
-        &self,
-        facet: DeclarationFacet,
-        declaration: &str,
-    ) -> Result<Arc<Vec<serde_json::Value>>, LoafIndexError> {
-        let family = RecordFamily::of_declaration(facet).as_str();
-        Ok(self
-            .named_records(family, declaration)?
-            .unwrap_or_else(|| Arc::new(Vec::new())))
     }
 
     /// One public namespace by its path in the selected Loaf's authenticated directory.

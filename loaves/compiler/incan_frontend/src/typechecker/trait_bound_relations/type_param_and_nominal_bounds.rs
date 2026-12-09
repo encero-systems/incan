@@ -4,9 +4,8 @@ use super::{
     DeriveId, HashMap, ResolvedType, SymbolKind, TraitId, TypeBoundInfo, TypeChecker, TypeInfo, builtin_traits,
     derives, numerics, substitute_resolved_type,
 };
-use crate::api_metadata::ApiDeclaration;
 use crate::ast::BinaryOp;
-use crate::library_manifest::declaration_records::DeclarationFacet;
+use crate::library_manifest::declaration_records::qualified_name;
 use crate::typechecker::check_expr::binary_operator_dunder;
 use incan_lang::lang::stdlib;
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOrigin};
@@ -164,28 +163,14 @@ impl TypeChecker {
         }
 
         let (loaf, module) = self.loaf_module(module_path)?;
-        let declaration = module
-            .iter()
-            .map(String::as_str)
-            .chain(std::iter::once(name))
-            .collect::<Vec<_>>()
-            .join("::");
-        let Ok(Some(facts)) = self
-            .loaves
-            .declaration_facts(&loaf, DeclarationFacet::Signature, &declaration)
-        else {
+        let declaration = qualified_name(&module, name);
+        let SymbolKind::Trait(info) = self.build_authored_layout(&loaf, &declaration)? else {
             return None;
         };
-        let [signature] = facts.as_slice() else {
+        if info.type_params.len() != 2 || info.methods.len() != 1 {
             return None;
-        };
-        let Ok(ApiDeclaration::Trait(trait_decl)) = serde::Deserialize::deserialize(signature) else {
-            return None;
-        };
-        match trait_decl.methods.as_slice() {
-            [method] if trait_decl.type_params.len() == 2 => operator(&method.name),
-            _ => None,
         }
+        info.methods.keys().next().and_then(|method| operator(method))
     }
 
     /// An executable's modules and a library's own source share requirements through their checked declarations.

@@ -168,7 +168,10 @@ impl PathInstallFacts {
         };
         values
             .iter()
-            .map(|&slot| self.decode_lookup_value(slot))
+            .map(|&slot| {
+                let bytes = self.read_lookup_value(slot)?;
+                super::fact_value::decode_named(family, name, &bytes)
+            })
             .collect::<Result<Vec<_>, _>>()
             .map(Some)
     }
@@ -224,11 +227,14 @@ impl PathInstallFacts {
 
     /// Load and authenticate exactly one requested value before decoding its compiler projection.
     fn decode_lookup_value<T: DeserializeOwned>(&self, slot: usize) -> Result<T, LibraryManifestError> {
+        super::fact_value::decode(&self.read_lookup_value(slot)?)
+    }
+
+    /// Fetch one checked directory range without holding the archive lock across value decoding.
+    fn read_lookup_value(&self, slot: usize) -> Result<Vec<u8>, LibraryManifestError> {
         let invalid = |reason: &str| LibraryManifestError::Invalid(reason.to_owned());
         let mut set = self.set.lock().map_err(|_| invalid("record directory lock failed"))?;
-        let bytes = set.read_slot(slot).map_err(|error| invalid(&error.to_string()))?;
-        drop(set);
-        crate::library_manifest::fact_value::decode(&bytes)
+        set.read_slot(slot).map_err(|error| invalid(&error.to_string()))
     }
 
     /// Check a complete named API family without opening any value. Other families still use their prior authority.
@@ -246,10 +252,8 @@ impl PathInstallFacts {
 
     /// Whether this producer publishes an exhaustive index for the named API family.
     pub(crate) fn supports(family: &str) -> bool {
-        matches!(
-            family,
-            "public-namespace" | "declaration-signature" | "layout" | "default" | "type-scope"
-        )
+        internal_models_native::library_declaration_rows::LibraryDeclarationKind::from_name(family).is_some()
+            || matches!(family, "public-namespace" | "declaration-source" | "type-scope")
     }
 }
 

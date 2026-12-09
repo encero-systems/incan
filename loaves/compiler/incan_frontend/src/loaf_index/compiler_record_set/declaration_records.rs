@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::sync::PoisonError;
 
-use internal_models_native::library_declaration_rows::LibraryDeclarationKey;
+use internal_models_native::library_declaration_rows::{LibraryDeclarationKey, LibraryDeclarationKind};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -17,10 +17,8 @@ use super::{
 
 /// The record families a consumer reads by name: a declaration's own facts, a public namespace, the names an enum
 /// publishes at the package root and a module's type scope. A manifest projection never selects them.
-pub(super) const NAMED_FAMILIES: [&str; 8] = [
-    "declaration-signature",
-    "layout",
-    "default",
+pub(super) const NAMED_FAMILIES: [&str; 6] = [
+    "declaration-source",
     "public-namespace",
     "enum-variant",
     "type-scope",
@@ -94,7 +92,7 @@ pub(super) fn read_declaration_in(
     declaration: &str,
 ) -> Result<Option<(Vec<Value>, String)>, LoafIndexError> {
     // Root exports also remain members of the complete manifest projection.
-    if !NAMED_FAMILIES.contains(&family) && !matches!(family, "model" | "class" | "enum" | "newtype" | "trait") {
+    if !NAMED_FAMILIES.contains(&family) && LibraryDeclarationKind::from_name(family).is_none() {
         return Err(unreadable(
             dir,
             name,

@@ -1,6 +1,6 @@
 //! The two digests of a Loaf's installed compiler records (RFC 179).
 
-use super::{DeclarationFacet, FactDigests, RecordContentVerification, RecordFamily, sha256_hex};
+use super::{FactDigests, RecordContentVerification, RecordFamily, sha256_hex};
 use crate::api_metadata::{
     CHECKED_API_METADATA_SCHEMA_VERSION, CheckedApiMetadataPackage, CheckedApiPackageIdentity,
     collect_checked_api_metadata, materialize_checked_api_public_namespaces,
@@ -21,6 +21,8 @@ fn manifest(source: &str, version: &str) -> Result<LibraryManifest, String> {
     let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let program = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut checker = typechecker::TypeChecker::new();
+    checker.set_current_package_identity(Some("prices".to_owned()));
+    checker.set_current_module_path(Some(vec!["prices".to_owned()]));
     checker
         .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
@@ -80,11 +82,15 @@ fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std
         checking.install_record("pricing")?.is_none(),
         "checked interface without an install record"
     );
-    let signature = checking
-        .declaration_facts("pricing", DeclarationFacet::Signature, "money::Price")?
-        .ok_or("missing checking interface")?;
-    assert_eq!(signature.len(), 1);
-    assert_eq!(signature[0]["name"], "Price");
+    let sources = checking
+        .declaration_sources("pricing", "money::Price")?
+        .ok_or("missing declaration source")?;
+    assert!(matches!(
+        sources.as_slice(),
+        [crate::library_manifest::declaration_records::DeclarationSource::Scoped(
+            _
+        )]
+    ));
     let without_install = manifest.publication_header()?;
 
     let checked = typechecker::TypeChecker::new().loaf_install_record("prices", &manifest);
@@ -145,15 +151,16 @@ fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std
         .install_record("pricing")?
         .ok_or("indexed path lost its admitted row")?;
     assert!(Arc::ptr_eq(&read, &repeated));
-    let signature = index
-        .declaration_facts("pricing", DeclarationFacet::Signature, "money::Price")?
-        .ok_or("missing selected path dependency")?;
-    assert_eq!(signature.len(), 1);
-    assert_eq!(signature[0]["name"], "Price");
-    let missing = index
-        .declaration_facts("pricing", DeclarationFacet::Defaults, "money::Unpublished")?
-        .ok_or("missing selected path dependency")?;
-    assert!(missing.is_empty());
+    let sources = index
+        .declaration_sources("pricing", "money::Price")?
+        .ok_or("missing declaration source")?;
+    assert!(matches!(
+        sources.as_slice(),
+        [crate::library_manifest::declaration_records::DeclarationSource::Scoped(
+            _
+        )]
+    ));
+    assert!(index.declaration_sources("pricing", "money::Unpublished")?.is_none());
     assert!(index.public_namespace("pricing", &["money".into()])?.is_some());
     let canonical = manifest
         .contract_metadata
@@ -179,7 +186,7 @@ fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std
         &sidecar,
         &converted.records,
         &published,
-        RecordFamily::DeclarationSignature,
+        RecordFamily::DeclarationSource,
     )?;
     let fresh = open()?;
     assert!(
@@ -322,7 +329,7 @@ fn equal_manifests_give_equal_records_and_digests() -> Result<(), String> {
             RecordFamily::Metadata,
             RecordFamily::Function,
             RecordFamily::ContractMetadata,
-            RecordFamily::DeclarationSignature,
+            RecordFamily::DeclarationSource,
             RecordFamily::TypeScope,
             RecordFamily::Documentation,
             RecordFamily::PublicIdentities,
@@ -385,12 +392,7 @@ fn check_shared_generic_archive_schema() -> Result<(), Box<dyn std::error::Error
     let values = set
         .records
         .into_iter()
-        .filter(|record| {
-            matches!(
-                record.family,
-                RecordFamily::DeclarationSignature | RecordFamily::TypeScope
-            )
-        })
+        .filter(|record| matches!(record.family, RecordFamily::DeclarationSource | RecordFamily::TypeScope))
         .collect::<Vec<_>>();
     assert_eq!(values.len(), 3);
     let (schema, _) = internal_models_native::library_fact_values::library_fact_value_schema()?;
@@ -441,7 +443,7 @@ fn a_decorator_anchor_is_a_source_position() -> Result<(), Box<dyn std::error::E
         "anchor": {"id": "probe::traced", "span": {"start": 0, "end": 40, "expansion": null}},
     });
     let encoded = crate::library_manifest::fact_value::encode(&value)?;
-    let canonical = super::canonical_value(super::RecordFamily::DeclarationSignature, &encoded)?;
+    let canonical = super::canonical_value(super::RecordFamily::DeclarationSource, &encoded)?;
     let normalized: serde_json::Value = crate::library_manifest::fact_value::decode(&canonical)?;
     assert_eq!(
         normalized,
@@ -496,45 +498,58 @@ const PRICED: &str = "pub model Price:\n    \"\"\"A price.\"\"\"\n    pub cents:
 // A longer docstring on each declaration moves every later span.
 const PRICED_LONGER_DOCUMENTATION: &str = "pub model Price:\n    \"\"\"A price, in cents.\"\"\"\n    pub cents: int = 0\n\npub def total(price: Price, count: int = 1) -> int:\n    \"\"\"The total of `count` prices.\"\"\"\n    return price.cents * count\n";
 
-/// The records of `source` whose family is spelled `family` and whose name is `name`.
-fn named_records(source: &str, family: &str, name: &str) -> Result<Vec<super::CompilerRecord>, String> {
-    let set = manifest(source, "0.1.0")?
-        .compiler_records(FIRST_FILE)
-        .map_err(|error| error.to_string())?;
-    Ok(set
-        .records
-        .into_iter()
-        .filter(|record| record.family.as_str() == family && record.name == name)
-        .collect())
-}
-
+/// One typed declaration carries its signature, layout, and defaults while its declaration digest excludes docs.
 #[test]
-fn signatures_layouts_and_defaults_are_their_own_records() -> Result<(), String> {
-    for (family, name) in [
-        ("declaration-signature", "prices::total"),
-        ("declaration-signature", "prices::Price"),
-        ("layout", "prices::Price"),
-        ("default", "prices::total"),
-        ("default", "prices::Price"),
-    ] {
-        let before = named_records(PRICED, family, name)?;
-        assert_eq!(before.len(), 1, "one `{family}` record for `{name}`");
-        let after = named_records(PRICED_LONGER_DOCUMENTATION, family, name)?;
-        assert_eq!(after.len(), 1, "one `{family}` record for `{name}` after the edit");
+fn declaration_rows_keep_defaults_and_layout_with_the_signature() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::api_metadata::ApiDeclaration;
+    use crate::library_manifest::declaration_records::DeclarationSource;
+    use crate::library_manifest::fact_value::{decode, decode_scoped};
+
+    let before = namespaced(PRICED)?.compiler_records(FIRST_FILE)?;
+    let after = namespaced(PRICED_LONGER_DOCUMENTATION)?.compiler_records(FIRST_FILE)?;
+    for name in ["Price", "total"] {
+        let qualified = format!("money::{name}");
+        let source = before
+            .records
+            .iter()
+            .find(|row| row.family == RecordFamily::DeclarationSource && row.name == qualified)
+            .ok_or("missing declaration address")?;
+        let addresses: Vec<DeclarationSource> = decode(&source.value)?;
+        let [DeclarationSource::Scoped(key)] = addresses.as_slice() else {
+            return Err("ambiguous scoped declaration".into());
+        };
+        let address = super::scoped_record_address(key);
+        let left = before
+            .records
+            .iter()
+            .find(|row| row.key() == address)
+            .ok_or("missing checked row")?;
+        let right = after
+            .records
+            .iter()
+            .find(|row| row.key() == address)
+            .ok_or("changed declaration address")?;
+        use internal_models_native::library_declaration_rows::library_declaration_hash;
         assert_eq!(
-            super::canonical_value(before[0].family, &before[0].value).map_err(|error| error.to_string())?,
-            super::canonical_value(after[0].family, &after[0].value).map_err(|error| error.to_string())?,
-            "the `{family}` record of `{name}` is digested without documentation or positions"
+            library_declaration_hash(key.kind, name, &left.value, true)?,
+            library_declaration_hash(key.kind, name, &right.value, true)?,
         );
+        match decode_scoped(key, &left.value)? {
+            ApiDeclaration::Model(model) => {
+                assert_eq!(model.name, "Price");
+                assert_eq!(model.fields[0].name, "cents");
+                assert!(model.fields[0].has_default);
+                assert!(model.docstring.is_none());
+            }
+            ApiDeclaration::Function(function) => {
+                assert_eq!(function.name, "total");
+                assert_eq!(function.params[1].name, "count");
+                assert!(function.params[1].has_default);
+                assert!(function.docstring.is_none());
+            }
+            _ => return Err("unexpected checked declaration".into()),
+        }
     }
-    let signature = named_records(PRICED, "declaration-signature", "prices::total")?;
-    let value: serde_json::Value =
-        crate::library_manifest::fact_value::decode(&signature[0].value).map_err(|error| error.to_string())?;
-    let text = value.to_string();
-    assert!(
-        !text.contains("has_default") && !text.contains("docstring"),
-        "a signature carries neither defaults nor documentation: {text}"
-    );
     Ok(())
 }
 
@@ -607,7 +622,7 @@ fn each_public_namespace_is_a_record_of_its_own() -> Result<(), String> {
             .ok_or("missing source locations")?
             .len();
         let declaration: crate::api_metadata::ApiDeclaration =
-            crate::library_manifest::signature_positions::decode(&row.signature, row.signature_positions.as_deref())?;
+            crate::library_manifest::signature_positions::decode(row.signature, row.signature_positions)?;
         let expected = api
             .modules
             .iter()

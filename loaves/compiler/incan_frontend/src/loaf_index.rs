@@ -654,23 +654,31 @@ impl LoafIndex {
         indexed.runtime_binding(path)
     }
 
-    /// Read one declaration's signature, layout or defaults in one Loaf by its module-qualified name, without the rest
-    /// of its checked API.
-    pub fn declaration_facts(
+    /// Resolve an authored spelling to the published declaration rows it names.
+    pub(crate) fn declaration_sources(
         &self,
-        key: &str,
-        facet: crate::library_manifest::declaration_records::DeclarationFacet,
-        declaration: &str,
-    ) -> Result<Option<Arc<Vec<serde_json::Value>>>, LoafIndexError> {
-        let Some(indexed) = self.entries.get(key) else {
+        library: &str,
+        name: &str,
+    ) -> Result<Option<Vec<crate::library_manifest::declaration_records::DeclarationSource>>, LoafIndexError> {
+        use crate::library_manifest::compiler_records::RecordFamily;
+        let Some(indexed) = self.entries.get(library) else {
             return Ok(None);
         };
-        tracing::trace!(
-            target: "incan::invocation", phase = "dependency_fact", loaf = %indexed.name,
-            family = crate::library_manifest::compiler_records::RecordFamily::of_declaration(facet).as_str(),
-            name = declaration,
-        );
-        Ok(Some(indexed.declaration_facts(facet, declaration)?))
+        let Some(values) = indexed.named_records(RecordFamily::DeclarationSource.as_str(), name)? else {
+            return Ok(None);
+        };
+        let [value] = values.as_slice() else {
+            return Err(LoafIndexError::Unreadable {
+                path: indexed.dir.clone(),
+                reason: format!("ambiguous declaration source `{name}`"),
+            });
+        };
+        serde::Deserialize::deserialize(value)
+            .map(Some)
+            .map_err(|error| LoafIndexError::Unreadable {
+                path: indexed.dir.clone(),
+                reason: format!("invalid declaration source `{name}`: {error}"),
+            })
     }
 
     /// Borrow the authored declaration selected by its stable kind and identity.
@@ -748,9 +756,8 @@ impl LoafIndex {
         indexed.names_record(&exports, Some(name))
     }
 
-    /// The admitted records of a root export or authored layout addressed by `family` and `name`. A Loaf without
-    /// the named records returns `None`. An unreadable admitted record is an error.
-    pub(crate) fn named_layout_records(
+    /// The typed declaration records selected by a root export's family and spelling.
+    pub(crate) fn root_declaration_records(
         &self,
         key: &str,
         family: crate::library_manifest::compiler_records::RecordFamily,

@@ -7,6 +7,7 @@ use incan_semantics_core::stable_identity::{DeclarationSignature, StableDeclarat
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind, SymbolOrigin};
 use internal_models_native::library_declaration_rows::{LibraryDeclarationKey, LibraryDeclarationKind};
 
+use super::declaration_records::{DeclarationSource, qualified_name};
 use super::{ExportIdentityKind, LibraryManifest};
 use crate::api_metadata::{ApiDeclaration, CheckedApiMetadataPackage};
 
@@ -137,6 +138,88 @@ impl<'a> DeclarationFacts<'a> {
                 identity.declaration_span,
             ))
             .copied()
+    }
+
+    /// Connect authored spellings to the existing root and scoped rows. Non-exported declarations already kept
+    /// in the checked API receive a stable module-local address for deferred type and alias reads.
+    pub(super) fn sources(
+        &self,
+    ) -> (
+        BTreeMap<String, Vec<DeclarationSource>>,
+        Vec<(LibraryDeclarationKey, &'a ApiDeclaration)>,
+    ) {
+        let authored = self
+            .keys
+            .iter()
+            .filter_map(|(identity, key)| {
+                let SymbolOrigin::Package { library, module_path } = &identity.origin else {
+                    return None;
+                };
+                (library == self.library).then_some((
+                    (
+                        module_path.as_slice(),
+                        identity.declaration_name.as_str(),
+                        identity.declaration_span,
+                    ),
+                    (identity, key),
+                ))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let roots = self
+            .roots
+            .iter()
+            .flat_map(|(kind, names)| {
+                names.iter().filter_map(move |(&name, identities)| {
+                    let [identity] = identities.as_slice() else { return None };
+                    Some((identity, (*kind, name)))
+                })
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut sources = BTreeMap::<String, Vec<DeclarationSource>>::new();
+        let mut additional = Vec::new();
+        for (&(module, name, span), &declaration) in &self.api {
+            let qualified = qualified_name(module, name);
+            let ordinal = sources.entry(qualified.clone()).or_default();
+            let kind = api_kind(declaration);
+            let source = if let Some((identity, key)) = authored.get(&(module, name, span)) {
+                if let Some(&(root_kind, root_name)) = roots.get(identity)
+                    && root_kind == kind
+                {
+                    DeclarationSource::Root {
+                        kind,
+                        name: root_name.to_owned(),
+                    }
+                } else {
+                    DeclarationSource::Scoped((*key).clone())
+                }
+            } else {
+                let key = LibraryDeclarationKey {
+                    kind,
+                    identity: format!("{}::{qualified}|source:{}", self.library, ordinal.len()),
+                };
+                additional.push((key.clone(), declaration));
+                DeclarationSource::Scoped(key)
+            };
+            ordinal.push(source);
+        }
+        (sources, additional)
+    }
+}
+
+/// Select the matching language-neutral model for an authored checked declaration.
+fn api_kind(declaration: &ApiDeclaration) -> LibraryDeclarationKind {
+    match declaration {
+        ApiDeclaration::Alias(_) => LibraryDeclarationKind::Alias,
+        ApiDeclaration::Class(_) => LibraryDeclarationKind::Class,
+        ApiDeclaration::Const(_) => LibraryDeclarationKind::Const,
+        ApiDeclaration::Enum(_) => LibraryDeclarationKind::Enum,
+        ApiDeclaration::Function(_) => LibraryDeclarationKind::Function,
+        ApiDeclaration::Model(_) => LibraryDeclarationKind::Model,
+        ApiDeclaration::Newtype(_) => LibraryDeclarationKind::Newtype,
+        ApiDeclaration::Partial(_) => LibraryDeclarationKind::Partial,
+        ApiDeclaration::Static(_) => LibraryDeclarationKind::Static,
+        ApiDeclaration::Trait(_) => LibraryDeclarationKind::Trait,
+        ApiDeclaration::TypeAlias(_) => LibraryDeclarationKind::TypeAlias,
     }
 }
 
