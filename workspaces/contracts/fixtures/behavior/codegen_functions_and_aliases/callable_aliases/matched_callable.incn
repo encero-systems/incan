@@ -1,0 +1,27 @@
+"""A matched callable uses the signature of the payload its model stores."""
+
+from std.fs import Path
+
+
+model Request:
+    compile: Option[(Path) -> bool]
+
+
+def evaluate(request: Request) -> bool:
+    """Call the extracted function while keeping its argument available."""
+    match request.compile:
+        Some(compile) =>
+            path = Path("release")
+            result = compile(path)
+            return result and path.name() == "release"
+        None => return false
+
+
+def load(path: Path) -> bool:
+    """Read the path passed through the request's callable."""
+    return path.name() == "release"
+
+
+pub def main() -> None:
+    """Call a function extracted from a present request field."""
+    println(evaluate(Request(compile=Some(load))))

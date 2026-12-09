@@ -305,7 +305,9 @@ pub(super) fn retain_function_item_adapter(
         && inputs.iter().any(|slot| {
             matches!(
                 slot.input_access,
-                incan_semantics_core::IncanInputAccess::Shared | incan_semantics_core::IncanInputAccess::Owned
+                incan_semantics_core::IncanInputAccess::Shared
+                    | incan_semantics_core::IncanInputAccess::InferredShared
+                    | incan_semantics_core::IncanInputAccess::Owned
             )
         })
     {

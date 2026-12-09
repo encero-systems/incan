@@ -45,7 +45,7 @@ pub(crate) fn adapt_item(
     if !params.iter().any(|parameter| {
         matches!(
             parameter.input_access,
-            IncanInputAccess::Owned | IncanInputAccess::Shared
+            IncanInputAccess::Owned | IncanInputAccess::Shared | IncanInputAccess::InferredShared
         )
     }) {
         return Ok(item);
@@ -93,7 +93,7 @@ pub(crate) fn adapt_held(
     if !params.iter().any(|parameter| {
         matches!(
             parameter.input_access,
-            IncanInputAccess::Owned | IncanInputAccess::Shared
+            IncanInputAccess::Owned | IncanInputAccess::Shared | IncanInputAccess::InferredShared
         )
     }) {
         return Ok(false);
@@ -310,7 +310,9 @@ fn forward_input(
     {
         return crate::slice_inputs::shared_list_view(builder, source, span).map(|(operand, _)| operand);
     }
-    if access == IncanInputAccess::Owned && reference_contract(required).is_ok_and(|(_, writable)| !writable) {
+    if matches!(access, IncanInputAccess::Inferred | IncanInputAccess::Owned)
+        && reference_contract(required).is_ok_and(|(referent, writable)| referent == *provided && !writable)
+    {
         return explicit_place_argument(
             builder,
             source,
@@ -320,7 +322,7 @@ fn forward_input(
             span,
         );
     }
-    if access == IncanInputAccess::Shared
+    if access.is_shared()
         && source_access.is_inferred()
         && reference_contract(provided).is_ok_and(|(referent, writable)| referent == *required && !writable)
     {
@@ -333,5 +335,7 @@ fn forward_input(
             return Ok(operand);
         }
     }
-    Err("The function cannot accept the callable type's input access".into())
+    Err(format!(
+        "The function cannot accept the callable type's input access: {access:?} {provided:?}, requires {source_access:?} {required:?}"
+    ))
 }
