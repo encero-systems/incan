@@ -2,12 +2,13 @@
 
 use super::{
     CallArg, CallableParam, CompileError, ParamKind, ResolvedType, Span, Spanned, TraitId, Type, TypeArgumentOrigin,
-    TypeChecker, builtin_traits, callables, derives, errors, is_hash_key_bound, substitute_resolved_type,
+    TypeChecker, builtin_traits, derives, errors, is_hash_key_bound, substitute_resolved_type,
 };
 use crate::typechecker::hash_key_inference::{comparison_requirement, inferred_operator, operator_requirement_refusal};
+use incan_lang::interop::capabilities::is_rust_callable_capability_bound;
 
 impl TypeChecker {
-    /// Project a generic `CallableN` bound into the contextual function type used to check a callback argument.
+    /// Project a callable bound into the contextual function type used to check a callback argument.
     pub(super) fn contextualize_source_callable_params(
         &mut self,
         params: &[CallableParam],
@@ -126,31 +127,22 @@ impl TypeChecker {
         bound_details: &std::collections::HashMap<String, Vec<crate::symbols::TypeBoundInfo>>,
         bindings: &std::collections::HashMap<String, ResolvedType>,
     ) -> Option<ResolvedType> {
-        let bound = bound_details
-            .get(type_param)?
-            .iter()
-            .find(|bound| self.callable_trait_for_bound(bound).is_some())?;
-        let callable = self.callable_trait_for_bound(bound)?;
-        let Some(arity) = callables::info_for(callable).arity else {
+        let bounds = bound_details.get(type_param)?;
+        if let Some(bound) = bounds.iter().find(|bound| self.is_callable_bound(bound)) {
             let [signature @ ResolvedType::Function(..)] = bound.type_args.as_slice() else {
                 return None;
             };
             return Some(substitute_resolved_type(signature, bindings));
-        };
-        if bound.type_args.len() != arity + 1 {
-            return None;
         }
-        let resolved = bound
+        let marker = bounds
+            .iter()
+            .find(|bound| is_rust_callable_capability_bound(&bound.name))?;
+        let parameters = marker
             .type_args
             .iter()
-            .map(|ty| substitute_resolved_type(ty, bindings))
-            .collect::<Vec<_>>();
-        let params = resolved[..arity]
-            .iter()
-            .enumerate()
-            .map(|(index, ty)| CallableParam::named(format!("arg{index}"), ty.clone(), ParamKind::Normal))
+            .map(|ty| CallableParam::positional(substitute_resolved_type(ty, bindings)))
             .collect();
-        Some(ResolvedType::Function(params, Box::new(resolved[arity].clone())))
+        Some(ResolvedType::Function(parameters, Box::new(ResolvedType::Unknown)))
     }
 
     /// Return the concrete callable signature arguments represented by one function or nominal callable object.
@@ -159,25 +151,18 @@ impl TypeChecker {
         actual: &ResolvedType,
         bound: &crate::symbols::TypeBoundInfo,
     ) -> Option<Vec<ResolvedType>> {
-        let callable = self.callable_trait_for_bound(bound)?;
-        let arity = callables::info_for(callable).arity;
         let args = match actual {
-            ResolvedType::Function(..) if arity.is_none() => vec![actual.clone()],
-            ResolvedType::Function(params, return_type) if arity == Some(params.len()) => params
-                .iter()
-                .map(|param| param.ty.clone())
-                .chain(std::iter::once(return_type.as_ref().clone()))
-                .collect(),
-            ResolvedType::Named(type_name) => self.instantiated_trait_args_for_type(type_name, &[], &bound.name)?,
+            ResolvedType::Function(..) => vec![actual.clone()],
+            ResolvedType::Named(type_name) => self.unique_nominal_trait_arguments(type_name, &[], bound)?,
             ResolvedType::Generic(type_name, type_args) => {
-                self.instantiated_trait_args_for_type(type_name, type_args, &bound.name)?
+                self.unique_nominal_trait_arguments(type_name, type_args, bound)?
             }
             ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) => {
                 return self.source_callable_signature_args(inner, bound);
             }
             _ => return None,
         };
-        (args.len() == arity.map_or(1, |count| count + 1)).then_some(args)
+        matches!(args.as_slice(), [ResolvedType::Function(..)]).then_some(args)
     }
 
     /// Close dependent binders from checked callable signatures, iterable elements and nominal trait adoptions.
@@ -236,7 +221,7 @@ impl TypeChecker {
         {
             return Some(arguments);
         }
-        if self.callable_trait_for_bound(bound).is_some() {
+        if self.is_callable_bound(bound) {
             return self.source_callable_signature_args(actual, bound);
         }
         if self.bound_is_builtin_trait(bound, TraitId::Iterable) {

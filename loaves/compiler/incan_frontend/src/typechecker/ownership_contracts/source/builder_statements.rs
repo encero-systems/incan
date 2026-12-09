@@ -949,7 +949,7 @@ impl Builder<'_> {
                 Some(view) => Ok(self.evaluate_view_source(value, view, incoming)?.0),
                 None => match self.call_relation(value)?.filter(|relation| relation.carried.is_some()) {
                     Some(relation) => Ok(self.evaluate_view_call(value, relation, incoming)?.0),
-                    None => self.expression(value, incoming, false),
+                    None => self.discard_expression_result(value, incoming),
                 },
             },
             Statement::Assert(assertion) => self.assert_statement(statement.span, assertion, incoming),
@@ -1010,6 +1010,27 @@ impl Builder<'_> {
                 reason: "statement needs additional checked dependency facts".into(),
             }),
         }
+    }
+
+    /// Keep a consuming invocation's source effects while discarding its abstract return value. The statement
+    /// retains no loan from that result after the invocation completes.
+    fn discard_expression_result(
+        &mut self,
+        expression: &Spanned<Expr>,
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        let consumes = self
+            .checker
+            .type_info
+            .resolved_operator_call(expression.span)
+            .is_some_and(|call| call.kind == crate::typechecker::ResolvedOperatorKind::ConsumingCall);
+        if !consumes {
+            return self.expression(expression, incoming, false);
+        }
+        self.independent_call_results.insert(expression.span);
+        let result = self.expression(expression, incoming, false);
+        self.independent_call_results.remove(&expression.span);
+        result
     }
 
     /// Evaluate a checked assertion with no payload bindings. The text message is read only on the failure path, so the

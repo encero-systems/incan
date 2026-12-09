@@ -327,10 +327,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             }
         };
 
-        // Calling a value whose type adopts `__call__` (a `Callable1` adopter, or a type parameter bounded by one) is a
-        // call of that method, as the checker resolved it; the value is the receiver, borrowed like any receiver.
+        // A selected `__call__` uses the ordinary method receiver and its checked argument slots.
         if let Some(dispatch) = self.type_info.resolved_operator_call(span)
-            && dispatch.kind == ResolvedOperatorKind::Call
+            && dispatch.kind.is_callable()
         {
             return self.lower_call_operator_value(
                 callee,
@@ -369,7 +368,12 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     ) -> bir::Operand {
         let (args, span, scope, hir_span_value) = (call.args, call.span, call.scope, call.hir_span);
         let receiver_place = self.lower_expr_to_place(callee, scope, out);
-        let receiver = bir::Operand::place(receiver_place, bir::OwnershipFact::Borrow, false);
+        let (fact, last_use) = match self.type_info.resolved_operator_call(span).map(|call| call.kind) {
+            Some(ResolvedOperatorKind::ConsumingCall) => (bir::OwnershipFact::Move, true),
+            Some(ResolvedOperatorKind::MutableCall) => (bir::OwnershipFact::MutBorrow, false),
+            _ => (bir::OwnershipFact::Borrow, false),
+        };
+        let receiver = bir::Operand::place(receiver_place, fact, last_use);
         let declared: Option<Vec<DeclaredSlot>> = self
             .type_info
             .body_ir_call_site_callable_params(span)

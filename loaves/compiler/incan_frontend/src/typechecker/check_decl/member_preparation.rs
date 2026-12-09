@@ -1,10 +1,10 @@
 //! Property and method declaration preparation and checking.
 
 use super::{
-    CallableMarkerOwner, CallableParam, DecoratorId, Expr, FunctionBindingInfo, MethodDecl, PreparedMethodCheck,
-    PreparedPropertyCheck, Program, PropertyDecl, Receiver, ResolvedType, ScopeKind, SemanticSourceTargetKind, Span,
-    Spanned, Symbol, SymbolKind, TypeChecker, TypeInfo, TypeParam, VariableInfo, YieldContext, any_expr_in_body,
-    body_has_return_value, errors,
+    CallableParam, DecoratorId, Expr, FunctionBindingInfo, MethodDecl, PreparedMethodCheck, PreparedPropertyCheck,
+    Program, PropertyDecl, Receiver, ResolvedType, ScopeKind, SemanticSourceTargetKind, Span, Spanned, Symbol,
+    SymbolKind, TypeChecker, TypeInfo, TypeParam, VariableInfo, YieldContext, any_expr_in_body, body_has_return_value,
+    errors,
 };
 
 impl TypeChecker {
@@ -353,7 +353,6 @@ impl TypeChecker {
                 SemanticSourceTargetKind::GenericBinder,
             );
         }
-        self.refuse_unsupported_callable_markers(&method.type_params, CallableMarkerOwner::Callable);
         if let Some(target) = &method.trait_target {
             let trait_name = target.node.name.as_str();
             if self.lookup_trait_info(trait_name).is_some() {

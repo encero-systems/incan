@@ -83,7 +83,6 @@ from release_registry_supply import complete_registry_supply, refresh_registry_p
 from rust_std_dispatch import build_rust_std_dispatch
 from relink_source import record_oven_source, require_oven_sources
 from release_helpers import (
-    SEED_GENERATION_SOURCES,
     command_text,
     host_target,
     install_program,
@@ -93,6 +92,7 @@ from release_helpers import (
     record_release_tree_bytes,
     release_tree_bytes_json,
     replace_json,
+    seed_tool_source_overlays,
     require_commit,
     set_manifest_string,
     write_difference,
@@ -649,7 +649,7 @@ def seed_tool_source(run: ReleaseRun) -> Result[Path, str]:
     checkout = ["-C", root.0, "checkout", "--detach", selected_source]
     require_release_step(run, release_step(run, "seed-tool-checkout", "git", checkout, run.root, {}))?
     mut restore = ["-C", root.0, "restore", f"--source={run.options.seed_source}", "--staged", "--worktree", "--"]
-    for path in SEED_GENERATION_SOURCES:
+    for path in seed_tool_source_overlays():
         restore.append(path)
     require_release_step(run, release_step(run, "seed-tool-generation", "git", restore, run.root, {}))?
     return Ok(root)

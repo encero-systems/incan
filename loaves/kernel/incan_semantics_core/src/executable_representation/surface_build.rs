@@ -581,7 +581,7 @@ fn owned_trait_implementations(
         }
         for required in [&implementation.method, &implementation.implementation] {
             if !matches!(required.origin, crate::SymbolOrigin::RustCrate(_)) {
-                requirements.insert(required.clone());
+                requirements.insert(crate::body_ir::callable_slot_owner(required).unwrap_or_else(|| required.clone()));
             }
         }
     }

@@ -30,7 +30,7 @@ impl TypeChecker {
         self.enter_owner_bound_scope(&class.type_params);
         self.refuse_unsupported_callable_markers(
             &class.type_params,
-            CallableMarkerOwner::Nominal {
+            CallableMarkerOwner {
                 kind: "class",
                 name: &class.name,
             },

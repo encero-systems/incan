@@ -326,6 +326,11 @@ impl PlanReader {
         Ok(inputs)
     }
 
+    /// The active plan, for the decisions that must be made before the session's first query.
+    pub(super) fn plan(&self) -> &Plan {
+        &self.plan
+    }
+
     /// Find one active function by its indexed name and borrow the existing slot's value.
     pub(super) fn function(&self, name: &str) -> Option<&crate::plan::Function> {
         self.by_name.get(name).map(|position| &*self.plan.functions[*position])

@@ -9,6 +9,8 @@ use super::{
 use crate::ast::BinaryOp;
 use crate::typechecker::check_decl::TraitMethodEntry;
 use crate::typechecker::check_expr::ops::binary_operator_dunder;
+use incan_lang::interop::capabilities::{CallableReceiver, callable_receiver};
+use incan_lang::lang::callables;
 
 impl TypeChecker {
     /// Resolve a method on a type's own methods or trait-adopted methods.
@@ -752,6 +754,9 @@ impl TypeChecker {
             });
         let mut projected = false;
         let mut candidates = Vec::new();
+        let use_callable_marker = operator_syntax
+            && method == callables::METHOD_NAME
+            && !active_bounds.iter().any(|bound| self.is_callable_bound(bound));
         for (position, bound) in active_bounds.iter().enumerate() {
             // PartialEq has no source method inventory. Equality syntax uses the shared comparison slot while
             // explicit method calls still see only the members their written bounds declare.
@@ -769,6 +774,8 @@ impl TypeChecker {
                     implementation_type_params: Vec::new(),
                     info,
                 })
+            } else if use_callable_marker && let Some(access) = callable_receiver(&bound.name) {
+                self.marker_callable_slot(placeholder_name, bound, access)
             } else {
                 self.trait_method_entry_resolved_for_adoption(bound, method, call_site_span)
             };
@@ -776,8 +783,7 @@ impl TypeChecker {
                 if shared && entry.info.receiver == Some(Receiver::Mutable) {
                     continue;
                 }
-                if bound.type_args.iter().any(|ty| self.function_input_mode(ty).is_some())
-                    && self.callable_trait_for_bound(bound).is_some()
+                if self.is_callable_bound(bound)
                     && let std::borrow::Cow::Owned(values) = self.function_value_parameters(&entry.info.params)
                 {
                     entry.info.params = values;
@@ -799,7 +805,7 @@ impl TypeChecker {
         if candidates.is_empty() {
             return None;
         }
-        self.resolve_method_overload(
+        let result = self.resolve_method_overload(
             method,
             &candidates,
             explicit_type_args,
@@ -808,7 +814,39 @@ impl TypeChecker {
             call_site_span,
             receiver,
             expected_return_ty,
-        )
+        );
+        if let Some(slot) = self.type_info.resolved_identity(call_site_span)
+            && let Some(owner) = incan_semantics_core::body_ir::callable_slot_owner(slot)
+        {
+            self.type_info
+                .record_compiler_generated_member_identity(slot.clone(), owner);
+        }
+        result
+    }
+
+    /// Project a marker onto the same checked slot used by a written callable bound. The marker supplies the
+    /// input types and invocation permission. The closed receiver supplies the otherwise abstract result.
+    fn marker_callable_slot(
+        &self,
+        placeholder: &str,
+        bound: &TypeBoundInfo,
+        access: CallableReceiver,
+    ) -> Option<TraitMethodEntry> {
+        let parameters = bound.type_args.iter().cloned().map(CallableParam::positional).collect();
+        let result = ResolvedType::Generic(
+            callables::RESULT_PROJECTION.to_owned(),
+            vec![ResolvedType::TypeVar(placeholder.to_owned())],
+        );
+        let signature = ResolvedType::Function(parameters, Box::new(result));
+        let module = callables::MODULE_PATH
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>();
+        let mut slot = self.derive_callable_slot(callables::NAME, &[signature], Some(&module))?;
+        if access == CallableReceiver::Mutable {
+            slot.info.receiver = Some(Receiver::Mutable);
+        }
+        Some(slot)
     }
 
     /// Resolve a method call whose receiver is explicitly typed as a trait.

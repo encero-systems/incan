@@ -512,7 +512,7 @@ impl TypeChecker {
                 let arg_types = self.check_call_arg_types(args);
                 let first_error = self.errors.len();
                 let result = self
-                    .resolve_call_dunder(&ty, args, &arg_types, span)
+                    .resolve_call_dunder(callee, &ty, args, &arg_types, span)
                     .unwrap_or(ResolvedType::Unknown);
                 if self.errors.len() == first_error {
                     self.retain_callable_bound_input_call(callee, span);

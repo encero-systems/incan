@@ -779,7 +779,12 @@ impl<'a> PublicationAudit<'a> {
                 for ty in &target.type_args {
                     self.ty(ty)?;
                 }
-                if let Some(identity) = &mut target.canonical {
+                if let Some(mut owner) = target.callable_trait_owner() {
+                    self.identity(&mut owner, true)?;
+                    if let Some(identity) = &mut target.canonical {
+                        identity.origin = owner.origin;
+                    }
+                } else if let Some(identity) = &mut target.canonical {
                     self.identity(identity, true)?;
                 }
             }

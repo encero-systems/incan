@@ -493,7 +493,67 @@ pub struct MethodTarget {
     pub binding: ArgumentBinding,
 }
 
+/// Recover a derived callable slot's unique standard declaration identity from its authenticated origin.
+pub fn callable_slot_owner(slot: &CanonicalSymbolId) -> Option<CanonicalSymbolId> {
+    use crate::{SemanticSourceTargetKind, SymbolNamespace};
+    use incan_lang::lang::callables;
+
+    if slot.kind != SemanticSourceTargetKind::Method
+        || slot.namespace != SymbolNamespace::Member
+        || slot.declaration_name != callables::METHOD_NAME
+        || slot.scope_discriminant.is_some()
+    {
+        return None;
+    }
+    standard_callable_origin(&slot.origin).then(|| CanonicalSymbolId {
+        namespace: SymbolNamespace::OrdinaryLexical,
+        origin: slot.origin.clone(),
+        declaration_name: callables::NAME.to_owned(),
+        kind: SemanticSourceTargetKind::Trait,
+        scope_discriminant: None,
+        declaration_span: slot.declaration_span,
+    })
+}
+
+/// Identify the checked standard callable declaration regardless of its source or admitted package origin.
+pub fn is_callable_trait_identity(identity: &CanonicalSymbolId) -> bool {
+    identity.kind == crate::SemanticSourceTargetKind::Trait
+        && identity.namespace == crate::SymbolNamespace::OrdinaryLexical
+        && identity.declaration_name == incan_lang::lang::callables::NAME
+        && identity.scope_discriminant.is_none()
+        && standard_callable_origin(&identity.origin)
+}
+
+/// Check the one module and package allowed to declare the source capability.
+fn standard_callable_origin(origin: &crate::SymbolOrigin) -> bool {
+    use crate::SymbolOrigin;
+    use incan_lang::lang::callables;
+
+    match origin {
+        SymbolOrigin::Module(path) => callables::module_path_matches(path),
+        SymbolOrigin::Package { library, module_path } => {
+            library == callables::PACKAGE
+                && module_path
+                    .iter()
+                    .map(String::as_str)
+                    .eq(callables::MODULE_PATH[1..].iter().copied())
+        }
+        _ => false,
+    }
+}
+
 impl MethodTarget {
+    /// Return the standard trait declaration behind a compiler-derived callable method slot.
+    ///
+    /// The slot takes its origin and complete declaration span from its owner. The dependency is the trait's
+    /// contract. A function value supplies executable behavior itself, and an adopter supplies its own method body.
+    pub fn callable_trait_owner(&self) -> Option<CanonicalSymbolId> {
+        let [IncanType::Function { .. }] = self.trait_arguments.as_deref()? else {
+            return None;
+        };
+        callable_slot_owner(self.canonical.as_ref()?)
+    }
+
     /// Return the checker-selected builtin operation, separate from its canonical provenance.
     pub fn builtin_operation(&self) -> Option<BuiltinMethodId> {
         match self.operation {

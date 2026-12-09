@@ -17,6 +17,7 @@ use crate::async_::construct_future;
 use crate::builtin_methods::lower_builtin_method;
 use crate::call_arguments::{SlotPolicy, call_parameter_type, has_defaulted_slots, ordered_slot_operands};
 use crate::callable_calls::{checked_type_arguments, emit_selected_body_call};
+use crate::callable_values::consumed_nominal_callable;
 use crate::checked_values::scalar_place;
 use crate::classes::{frame_type, function_name, receiver_mode};
 use crate::comparison_methods::standard_comparison_slot;
@@ -26,7 +27,7 @@ use crate::derived_methods::is_derived_display;
 use crate::element_borrows::{element_method_owner, element_method_receiver};
 use crate::element_places::{element_place_type, is_element_place};
 use crate::explicit_arguments::parameter_accesses;
-use crate::frame::{Builder, dereferenced_place, place_type, read_place, temporary, terminate_call};
+use crate::frame::{Builder, dereferenced_place, drop_owned, place_type, read_place, temporary, terminate_call};
 use crate::generic_callables::owned_callable_slots;
 use crate::iterator_methods::{
     is_iterator_adapter, retain_adapter_result, standard_protocol as standard_iterator_protocol,
@@ -64,7 +65,12 @@ pub fn lower_method_call(
     if let Some(trait_arguments) = &target.trait_arguments {
         selected.trait_arguments = Some(checked_type_arguments(builder, trait_arguments)?);
     }
-    lower_checked_method_call(module, builder, &selected, arguments, destination, span)
+    let consumed = consumed_nominal_callable(module, builder, &selected, arguments, span)?;
+    lower_checked_method_call(module, builder, &selected, arguments, destination, span)?;
+    if let Some(receiver) = consumed {
+        drop_owned(builder, receiver, span);
+    }
+    Ok(())
 }
 
 /// Borrow the proven receiver and call its canonical method body with bound ordinary arguments.
@@ -534,7 +540,7 @@ fn lower_retained_method_call(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let index = method_index(module, target, builder, &arguments[0], span)?;
-    let (receiver_type, borrow) = method_receiver(module, builder, index, &arguments[0], span)?;
+    let (receiver_type, borrow) = method_receiver(module, builder, index, &arguments[0], target, span)?;
     let reference = temporary(builder, receiver_type, span);
     builder.emit(plan_assign(reference.clone(), borrow, span));
     call_method_body(module, builder, target, index, reference, arguments, destination, span)
@@ -632,6 +638,7 @@ fn method_receiver(
     builder: &Builder,
     index: usize,
     argument: &ArgumentElement,
+    target: &MethodTarget,
     span: &SourceSpan,
 ) -> Result<(PlanType, RvalueKind), String> {
     let Some(value) = argument.as_one() else {
@@ -649,7 +656,9 @@ fn method_receiver(
     let SourceOperand::Place(read) = value else {
         return Err("unsupported Body IR Method nonplace receiver".into());
     };
-    if !matches!(read.fact, OwnershipFact::Borrow | OwnershipFact::MutBorrow) {
+    if !matches!(read.fact, OwnershipFact::Borrow | OwnershipFact::MutBorrow)
+        && !(read.fact == OwnershipFact::Move && read.last_use && target.callable_trait_owner().is_some())
+    {
         return Err("unsupported Body IR Method receiver ownership".into());
     }
     let mut receiver = model_place(
@@ -804,20 +813,57 @@ pub fn method_ordinary_operands(
     if let Some(values) = method_partial_arguments(module, builder, target, arguments, body, &types, span)? {
         return Ok(values);
     }
-    if matches!(target.binding, ArgumentBinding::Resolved { .. }) && has_defaulted_slots(&target.binding) {
+    let narrowed = callable_adopter_binding(target, types.len());
+    let binding = narrowed.as_ref().unwrap_or(&target.binding);
+    if matches!(binding, ArgumentBinding::Resolved { .. }) && has_defaulted_slots(binding) {
         let call = DefaultCall {
             body,
             parameter_offset: 1,
             owned: false,
         };
-        return default_arguments(module, builder, &target.binding, &arguments[1..], &types, &call, span);
+        return default_arguments(module, builder, binding, &arguments[1..], &types, &call, span);
     }
     let policy = SlotPolicy {
         offset: 1,
         accesses: parameter_accesses(&body.params, 1)?,
         ..SlotPolicy::default()
     };
-    ordered_slot_operands(builder, &target.binding, arguments, &types, span, &policy)
+    ordered_slot_operands(builder, binding, arguments, &types, span, &policy)
+}
+
+/// Complete a bound call's slot map with the selected implementation's additional defaulted parameters.
+///
+/// The source call can mention only the signature it checked. The selected body owns all extra default
+/// computations, which the ordinary default evaluator will verify before using them.
+fn callable_adopter_binding(target: &MethodTarget, implementation_arity: usize) -> Option<ArgumentBinding> {
+    use incan_lang::lang::callables;
+
+    let [signature] = target.trait_arguments.as_deref()? else {
+        return None;
+    };
+    let IncanType::Function { params, .. } = signature else {
+        return None;
+    };
+    if implementation_arity <= params.len()
+        || !is_std_primitives_method(target, "traits", "callable", callables::METHOD_NAME)
+    {
+        return None;
+    }
+    let ArgumentBinding::Resolved {
+        arguments,
+        defaulted_slots,
+    } = &target.binding
+    else {
+        return None;
+    };
+    Some(ArgumentBinding::Resolved {
+        arguments: arguments.clone(),
+        defaulted_slots: defaulted_slots
+            .iter()
+            .copied()
+            .chain(params.len()..implementation_arity)
+            .collect(),
+    })
 }
 
 /// A builtin registry member: a model-collecting iterator calls its retained default, a Result combinator lowers its

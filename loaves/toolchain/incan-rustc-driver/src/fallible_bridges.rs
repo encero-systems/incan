@@ -242,12 +242,10 @@ fn parameter(name: &str, callable: Option<Vec<Box<ast::Ty>>>, span: Span) -> ast
         global_path(&["std", "clone", RUST_CLONE_SYMBOL], span),
         span,
     )];
-    if let Some(arguments) = callable {
-        let kind = if arguments.len() == 3 { "Callable2" } else { "Callable1" };
-        bounds.push(trait_bound(
-            applied(&["incan_stdlib_primitives", "traits", kind], arguments, span),
-            span,
-        ));
+    if let Some(mut inputs) = callable
+        && let Some(output) = inputs.pop()
+    {
+        bounds.push(crate::native_callable_traits::read_only_bound(inputs, output, span));
     }
     ast::GenericParam {
         id: ast::DUMMY_NODE_ID,

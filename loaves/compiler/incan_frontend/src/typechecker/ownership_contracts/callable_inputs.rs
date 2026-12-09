@@ -181,51 +181,40 @@ impl TypeChecker {
             trait_name,
             module_path,
             type_args,
-            receiver_is_mutable: false,
             ..
         }) = self.type_info.resolved_method_call(span).map(|call| &call.dispatch)
         else {
             return;
         };
-        let Some(values) = self.type_info.body_ir_call_site_callable_params(span) else {
-            return;
-        };
         let callable = module_path
             .as_deref()
-            .and_then(|module| self.callable_trait_for_identity(module, trait_name))
-            .or_else(|| {
-                let selected = self.type_info.resolved_identity(span)?;
-                let path = self.standard_declaring_module(selected)?;
-                (selected.kind == SemanticSourceTargetKind::Method
-                    && callables::METHOD_NAMES.contains(&selected.declaration_name.as_str())
-                    && callables::module_path_matches(&path))
-                .then(|| callables::for_arity(values.len()))
-                .flatten()
+            .is_some_and(|module| self.is_callable_trait(module, trait_name))
+            || self.type_info.resolved_identity(span).is_some_and(|selected| {
+                selected.kind == SemanticSourceTargetKind::Method
+                    && selected.declaration_name == callables::METHOD_NAME
+                    && self
+                        .standard_declaring_module(selected)
+                        .is_some_and(|path| callables::module_path_matches(&path))
             });
-        let Some(callable) = callable else {
+        if !callable {
             return;
-        };
-        let parameters = match callables::info_for(callable).arity {
-            Some(arity) if values.len() == arity && type_args.len() == arity + 1 => {
-                let mut parameters = values.to_vec();
-                for (parameter, written) in parameters.iter_mut().zip(type_args) {
-                    parameter.ty = written.clone();
-                }
-                parameters
-            }
-            None => {
-                let [ResolvedType::Function(parameters, _)] = type_args.as_slice() else {
-                    return;
-                };
-                parameters.to_vec()
-            }
-            _ => return,
+        }
+        let [ResolvedType::Function(parameters, _)] = type_args.as_slice() else {
+            return;
         };
         let explicit = parameters
             .iter()
             .any(|parameter| self.function_input_mode(&parameter.ty).is_some());
+        let parameters = parameters.clone();
         self.record_indirect_input_call(Some(callee), callee.span, &parameters, span);
-        if !explicit && let Some(call) = self.type_info.protocols.explicit_input_calls.get_mut(&span) {
+        let consumes = self
+            .type_info
+            .resolved_operator_call(span)
+            .is_some_and(|operation| operation.kind == crate::typechecker::ResolvedOperatorKind::ConsumingCall);
+        if !explicit
+            && !consumes
+            && let Some(call) = self.type_info.protocols.explicit_input_calls.get_mut(&span)
+        {
             call.prospective_only = true;
         }
     }

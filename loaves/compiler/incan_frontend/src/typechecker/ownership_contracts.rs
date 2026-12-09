@@ -39,10 +39,19 @@ pub(super) use admission::{direct_function_boundary, method_input_header};
 pub(crate) use builtins::carried_view_binding;
 pub(super) use source::{CallableSource, Unavailable};
 
-use super::{TypeCheckInfo, TypeChecker};
+use super::{ResolvedOperatorKind, TypeCheckInfo, TypeChecker};
 use crate::ast::{AssertKind, Expr, Pattern, PatternArg, Span, Spanned, Statement, Type};
 use crate::diagnostics::CompileError;
 use crate::symbols::ResolvedType;
+
+/// Decouple the receiver access of a checked callable invocation from its ordinary argument slots.
+fn callable_receiver_access(kind: ResolvedOperatorKind) -> Option<flow::Access> {
+    match kind {
+        ResolvedOperatorKind::ConsumingCall => Some(flow::Access::Move),
+        ResolvedOperatorKind::MutableCall => Some(flow::Access::Write),
+        _ => None,
+    }
+}
 
 /// Return an assertion's one observed operand when success introduces no stored binding.
 fn assertion_observation(kind: &AssertKind) -> Option<&Spanned<Expr>> {
@@ -360,10 +369,15 @@ impl TypeChecker {
                     && ((call.kind == InputCallKind::Explicit
                         && !self.refused_ownership_authorities.contains(&call.callee))
                         || (call.kind == InputCallKind::Indirect
-                            && call.parameters.iter().any(|parameter| {
-                                self.function_input_mode(&parameter.ty)
-                                    .is_some_and(|(access, _)| access == incan_semantics_core::IncanInputAccess::Owned)
-                            })))
+                            && (self
+                                .type_info
+                                .resolved_operator_call(call.site)
+                                .is_some_and(|operation| operation.kind == ResolvedOperatorKind::ConsumingCall)
+                                || call.parameters.iter().any(|parameter| {
+                                    self.function_input_mode(&parameter.ty).is_some_and(|(access, _)| {
+                                        access == incan_semantics_core::IncanInputAccess::Owned
+                                    })
+                                }))))
             });
         let may_retain_lazy_result = self.lazy_result_bodies.remove(&identity);
         let may_replace_borrowed_iteration = self.iteration_replacement_bodies.remove(&identity);

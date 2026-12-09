@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use super::TypeChecker;
 use super::derive_requirements::DeriveSupport;
 use crate::ast::{Receiver, Type, TypeParam};
-use crate::diagnostics::errors::{self, CallableMarkerRefusal, GenericBoundTarget};
+use crate::diagnostics::errors::{self, GenericBoundTarget};
 use crate::resolved_type_subst::substitute_resolved_type;
 use crate::symbols::{ResolvedType, SymbolKind, TypeBoundInfo, TypeInfo, resolve_type};
 use crate::typechecker::helpers::collection_type_id;
@@ -30,14 +30,9 @@ mod type_param_and_nominal_bounds;
 
 /// Which declaration's type parameters [`TypeChecker::refuse_unsupported_callable_markers`] is reading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::typechecker) enum CallableMarkerOwner<'a> {
-    /// A function or method: a call site exists to determine a marker's return type.
-    Callable,
-    /// A model, class, enum, trait, newtype or type alias, named by its declaration keyword and name.
-    Nominal {
-        /// The declaration keyword as the source spells it.
-        kind: &'a str,
-        /// The declaration's name.
-        name: &'a str,
-    },
+pub(in crate::typechecker) struct CallableMarkerOwner<'a> {
+    /// The declaration keyword as the source spells it.
+    pub kind: &'a str,
+    /// The declaration's name.
+    pub name: &'a str,
 }

@@ -29,7 +29,7 @@ mod rust_module;
 mod syntax;
 mod types;
 
-pub use types::invalid_callable_signature;
+pub use types::{duplicate_callable_adoption, invalid_callable_signature, removed_callable_trait};
 
 pub use assignments::{chained_assignment_value_has_no_one_type, iterated_place_replacement};
 pub use c_abi::{public_checked_c_call_requires_private_bridge, scoped_c_string_view_escapes};
@@ -104,10 +104,10 @@ pub use syntax::{
 pub use types::module_used_as_value;
 pub use types::unsliceable_type;
 pub use types::{
-    AmbiguousMethodBound, AmbiguousMethodFixes, CallableMarkerRefusal, DisplayPosition, GenericBoundTarget,
-    MutArgumentPlace, MutParameterChange, MutParameterCopy, MutParameterLabel, NativeCalleeGap, ReadOnlyScrutinee,
-    SelfMutation, StoredTypeParamOwner, TakenListReuse, TypeArgumentOrigin, UndebuggableValue, UnprintableValue,
-    UntakeableIterable, alias_collides_with_builtin, alias_collides_with_canonical, alias_collides_with_method,
+    AmbiguousMethodBound, AmbiguousMethodFixes, DisplayPosition, GenericBoundTarget, MutArgumentPlace,
+    MutParameterChange, MutParameterCopy, MutParameterLabel, NativeCalleeGap, ReadOnlyScrutinee, SelfMutation,
+    StoredTypeParamOwner, TakenListReuse, TypeArgumentOrigin, UndebuggableValue, UnprintableValue, UntakeableIterable,
+    alias_collides_with_builtin, alias_collides_with_canonical, alias_collides_with_method,
     alias_not_supported_on_class, ambiguous_import_binding, ambiguous_interop_adapter_short_name,
     ambiguous_trait_method_call, assignment_type_mismatch, async_call_without_await, async_fixture_invalid_yield_shape,
     async_fixture_requires_yield, async_fixture_yield_requires_value, await_outside_async,

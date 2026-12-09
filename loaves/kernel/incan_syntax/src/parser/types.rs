@@ -105,6 +105,8 @@ impl<'a> Parser<'a> {
         } else {
             Vec::new()
         };
+        let end = self.tokens[self.pos - 1].span.end;
+        self.refuse_retired_callable_spelling(&name, &type_args, Span::new(start, end));
         Ok(TraitBound {
             name,
             name_span,
@@ -279,8 +281,8 @@ impl<'a> Parser<'a> {
                 "Expected ']' after type arguments",
             )?;
             let end = self.tokens[self.pos - 1].span.end;
-            if !dotted && type_name == incan_lang::lang::callables::NAME && args.len() == 2 {
-                return self.desugar_callable_type(args, start, end);
+            if let Some(name) = path.last() {
+                self.refuse_retired_callable_spelling(name, &args, Span::new(start, end));
             }
             if dotted {
                 Ok(Spanned::new(Type::DottedGeneric(path, args), Span::new(start, end)))
@@ -289,9 +291,13 @@ impl<'a> Parser<'a> {
             }
         } else if path.len() == 1 {
             let end = self.tokens[self.pos - 1].span.end;
+            self.refuse_retired_callable_spelling(&path[0], &[], Span::new(start, end));
             Ok(Spanned::new(Type::Simple(path[0].clone()), Span::new(start, end)))
         } else if dotted {
             let end = self.tokens[self.pos - 1].span.end;
+            if let Some(name) = path.last() {
+                self.refuse_retired_callable_spelling(name, &[], Span::new(start, end));
+            }
             Ok(Spanned::new(Type::Dotted(path), Span::new(start, end)))
         } else {
             let end = self.tokens[self.pos - 1].span.end;
@@ -385,33 +391,13 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// RFC 035: desugar `Callable[Params, R]` into `Type::Function`.
-    ///
-    /// - `Callable[(), R]` => `() -> R`
-    /// - `Callable[A, R]` => `(A) -> R`
-    /// - `Callable[(A, B), R]` => `(A, B) -> R`
-    fn desugar_callable_type(
-        &mut self,
-        mut args: Vec<Spanned<Type>>,
-        start: usize,
-        end: usize,
-    ) -> Result<Spanned<Type>, CompileError> {
-        if args.len() != 2 {
-            return Err(CompileError::new(
-                "Callable[...] expects exactly 2 type arguments: Callable[Params, Return]".to_string(),
-                Span::new(start, end),
-            ));
+    /// Report retired trait names consistently in annotations, adoptions, bounds and imports.
+    fn refuse_retired_callable_spelling(&mut self, spelling: &str, args: &[Spanned<Type>], span: Span) {
+        let name = spelling.rsplit('.').next().unwrap_or(spelling);
+        if let Some(arity) = incan_lang::lang::callables::retired_arity(name) {
+            self.errors
+                .push(errors::removed_callable_trait(name, arity, args, span));
         }
-
-        let params_arg = args.remove(0);
-        let ret = Box::new(args.remove(0));
-        let params = match params_arg.node {
-            Type::Tuple(types) => types,
-            Type::Unit => Vec::new(),
-            other => vec![Spanned::new(other, params_arg.span)],
-        };
-
-        Ok(Spanned::new(Type::Function(params, ret), Span::new(start, end)))
     }
 
     /// Parse the comma-separated contents of an RFC 017 constrained primitive bracket block.

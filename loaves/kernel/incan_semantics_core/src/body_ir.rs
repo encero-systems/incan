@@ -85,7 +85,7 @@ pub use callees::{
     CallableTarget, Callee, CheckedBridgeCall, CheckedBridgeOperation, CheckedForeignCall, ConstructorTarget,
     LoafTraitCall, LocalCallableTarget, MethodTarget, NamedCallableTarget, ProviderActivation, ProviderActivationState,
     ProviderOperationInput, ProviderOperationPlan, RaceArm, ReflectionOperation, TypeMetadataOperation,
-    TypeMetadataTarget,
+    TypeMetadataTarget, callable_slot_owner, is_callable_trait_identity,
 };
 pub use enum_declarations::{
     CallableRepresentation, ClassMethodImplementation, EnumDeclaration, EnumVariantDeclaration,

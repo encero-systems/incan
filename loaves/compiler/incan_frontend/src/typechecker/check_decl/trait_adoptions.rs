@@ -7,7 +7,7 @@ use super::{
     TypeInfo, decorators, derives, errors, magic_methods, register_binding, substitute_method_info,
     substitute_property_info, substitute_resolved_type, type_param_subst_map,
 };
-use incan_lang::lang::callables::{self, CallableTraitId};
+use incan_lang::lang::callables;
 
 impl TypeChecker {
     /// Replace every nested `Self` occurrence in an annotation with the concrete owner type used for this method body.
@@ -487,7 +487,7 @@ impl TypeChecker {
     ) -> Option<(TraitInfo, Vec<ResolvedType>)> {
         let trait_name = bound.name.as_str();
         let trait_info = self.lookup_trait_info(trait_name)?.clone();
-        if self.written_callable_bound(trait_name, bound) == Some(CallableTraitId::Callable) {
+        if self.is_written_callable_bound(trait_name, bound) {
             let args = self.resolve_trait_application_arguments(trait_name, bound, adoption_span);
             let [ResolvedType::Function(..)] = args.as_slice() else {
                 return None;
@@ -584,11 +584,12 @@ impl TypeChecker {
             let Some(trait_identity) = self.body_ir_trait_adoption_identity(adoption) else {
                 continue;
             };
+            let methods = self.body_ir_adoption_method_identities(adoption);
             let fact = super::type_info::BodyIrCheckedTraitAdoption {
                 fields: self.body_ir_required_fields(owner, adoption, &trait_identity),
                 trait_identity,
                 arguments: adoption.args.clone(),
-                methods: self.body_ir_adoption_method_identities(adoption),
+                methods,
                 span: adoption.span,
             };
             if !retained.contains(&fact) {
@@ -834,7 +835,7 @@ impl TypeChecker {
     }
 
     /// Project the authenticated standard trait application to its one checker-defined member.
-    fn derive_callable_slot(
+    pub(in crate::typechecker) fn derive_callable_slot(
         &self,
         trait_name: &str,
         args: &[ResolvedType],
@@ -843,10 +844,18 @@ impl TypeChecker {
         let [ResolvedType::Function(params, result)] = args else {
             return None;
         };
-        let owner = self.symbols.module_type_identity(trait_name).cloned().or_else(|| {
-            let (path, name) = self.resolve_bound_trait_path(trait_name)?;
-            self.package_trait_declaration(module_path.unwrap_or(&path), &name)
-        })?;
+        let owner = self
+            .symbols
+            .module_type_identity(trait_name)
+            .cloned()
+            .or_else(|| {
+                let (path, name) = self.resolve_bound_trait_path(trait_name)?;
+                self.package_trait_declaration(module_path.unwrap_or(&path), &name)
+            })
+            .or_else(|| {
+                let module_path = module_path.filter(|path| callables::module_path_matches(path))?;
+                self.package_trait_declaration(module_path, callables::NAME)
+            })?;
         if owner.kind != SemanticSourceTargetKind::Trait
             || owner.declaration_name != callables::NAME
             || !self
@@ -855,7 +864,7 @@ impl TypeChecker {
         {
             return None;
         }
-        let method_name = callables::METHOD_NAMES[0];
+        let method_name = callables::METHOD_NAME;
         let identity = Self::synthetic_member_identity(&owner, method_name, SemanticSourceTargetKind::Method);
         Some(TraitMethodEntry {
             method_name: method_name.to_owned(),
@@ -883,20 +892,22 @@ impl TypeChecker {
     }
 
     /// Identify the generated method through its canonical standard owner scope.
-    fn derived_callable_slot(&self, identity: &CanonicalSymbolId) -> bool {
+    pub(super) fn derived_callable_slot(&self, identity: &CanonicalSymbolId) -> bool {
         let Some(path) = self.standard_declaring_module(identity) else {
             return false;
         };
-        callables::module_path_matches(&path)
-            && self
+        if !callables::module_path_matches(&path) {
+            return false;
+        }
+        let derived = |owner: &CanonicalSymbolId| {
+            Self::synthetic_member_identity(owner, callables::METHOD_NAME, SemanticSourceTargetKind::Method)
+                == *identity
+        };
+        self.symbols.module_type_identity(callables::NAME).is_some_and(derived)
+            || self
                 .package_trait_declaration(&path, callables::NAME)
-                .is_some_and(|owner| {
-                    Self::synthetic_member_identity(
-                        &owner,
-                        callables::METHOD_NAMES[0],
-                        SemanticSourceTargetKind::Method,
-                    ) == *identity
-                })
+                .as_ref()
+                .is_some_and(derived)
     }
 
     /// Return the declaration a supertrait name gives method lookup: its visible or semantic declaration, or, when

@@ -5,7 +5,7 @@ use super::{
     RustImportBindingKind, Span, Spanned, SymbolKind, Type, TypeChecker, TypeParam, c_abi, errors, numerics,
     resolve_type, resolve_type_with_rust_arg_renderer, runtime_errors, written_tuple_elements,
 };
-use incan_lang::lang::callables::CallableTraitId;
+use incan_lang::lang::callables;
 
 impl TypeChecker {
     /// Resolve a type annotation and emit diagnostics for reserved or invalid type spellings.
@@ -358,9 +358,21 @@ impl TypeChecker {
 
     /// Authenticate a callable annotation through the same trait declaration as a generic bound.
     fn is_std_callable_annotation(&self, name: &str) -> bool {
-        self.resolve_bound_trait_path(name)
-            .and_then(|(path, name)| self.callable_trait_for_identity(&path, &name))
-            == Some(CallableTraitId::Callable)
+        if let Some(identity) = self.symbols.module_type_identity(name) {
+            return identity.kind == incan_semantics_core::SemanticSourceTargetKind::Trait
+                && identity.declaration_name == callables::NAME
+                && self
+                    .standard_declaring_module(identity)
+                    .is_some_and(|path| callables::module_path_matches(&path));
+        }
+        if name.contains('.') {
+            return self
+                .resolve_bound_trait_path(name)
+                .is_some_and(|(path, name)| self.is_callable_trait(&path, &name));
+        }
+        name == callables::NAME
+            && self.lookup_symbol(name).is_none()
+            && self.is_callable_trait(&["std".to_owned(), "prelude".to_owned()], name)
     }
 
     /// Defer the first supported result mode at any aggregate depth while refusing every other ownership wrapper.
@@ -497,13 +509,15 @@ impl TypeChecker {
                 }
             }
             Type::Generic(name, args) => {
-                if self.is_std_callable_annotation(name)
-                    && !matches!(args.as_slice(), [signature] if
-                    matches!(self.resolve_unexpanded_annotation(&signature.node), ResolvedType::Function(..)))
-                {
-                    self.errors.push(errors::invalid_callable_signature(args, span));
+                if self.is_std_callable_annotation(name) {
+                    if !matches!(args.as_slice(), [signature] if
+                        matches!(self.resolve_known_annotation(&signature.node), ResolvedType::Function(..)))
+                    {
+                        self.errors.push(errors::invalid_callable_signature(args, span));
+                    }
+                } else {
+                    self.validate_source_type_annotation_name(name, span);
                 }
-                self.validate_source_type_annotation_name(name, span);
                 for arg in args {
                     self.validate_source_type_annotation_names(&arg.node, arg.span);
                 }
@@ -518,7 +532,7 @@ impl TypeChecker {
             Type::DottedGeneric(segments, args) => {
                 if self.is_std_callable_annotation(&segments.join("."))
                     && !matches!(args.as_slice(), [signature] if
-                    matches!(self.resolve_unexpanded_annotation(&signature.node), ResolvedType::Function(..)))
+                    matches!(self.resolve_known_annotation(&signature.node), ResolvedType::Function(..)))
                 {
                     self.errors.push(errors::invalid_callable_signature(args, span));
                 }

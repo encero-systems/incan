@@ -4,8 +4,8 @@ use incan_mir_plan_native::{
     CalleeKind, Constant, Operand, Place, PlanType, RvalueKind, SourceSpan, TerminatorKind, assign as plan_assign,
 };
 use incan_semantics_core::body_ir::{
-    ArgumentBinding, ArgumentElement, LocalCallableTarget, MethodTarget, Operand as SourceOperand, OwnershipFact,
-    Place as SourcePlace, PlaceOperand,
+    ArgumentBinding, ArgumentElement, BodyIrModule, LocalCallableTarget, MethodTarget, Operand as SourceOperand,
+    OwnershipFact, Place as SourcePlace, PlaceOperand,
 };
 
 use crate::call_arguments::{SlotPolicy, ordered_slot_operands};
@@ -23,7 +23,7 @@ use crate::frame::{
 };
 use crate::list_methods::call_destination;
 use crate::list_values::value_operand;
-use crate::method_calls::is_std_primitives_method;
+use crate::method_calls::{is_std_primitives_method, nominal_owner};
 use crate::partial_callables::partial_call_operands;
 use crate::text_plan::owned_literal;
 use sha2::{Digest, Sha256};
@@ -75,6 +75,31 @@ pub fn lower_callable_bound_call(
     }
     call_callable_place(builder, read, &target.binding, arguments, 1, destination, span)?;
     Ok(true)
+}
+
+/// Keep an owned nominal alive until its checked hook finishes, then let its caller discharge the ownership.
+/// Function values and closure environments use their own checked move path.
+pub fn consumed_nominal_callable(
+    module: &BodyIrModule,
+    builder: &mut Builder,
+    target: &MethodTarget,
+    arguments: &[ArgumentElement],
+    span: &SourceSpan,
+) -> Result<Option<i64>, String> {
+    let Some(SourceOperand::Place(read)) = arguments.first().and_then(ArgumentElement::as_one) else {
+        return Ok(None);
+    };
+    if read.fact != OwnershipFact::Move || !read.last_use || target.callable_trait_owner().is_none() {
+        return Ok(None);
+    }
+    let receiver = scalar_place(builder, &read.place, span)?;
+    if nominal_owner(module, &place_type(&builder.locals, &receiver)).is_none() {
+        return Ok(None);
+    }
+    if receiver.projection != incan_mir_plan_native::Projection::Whole || !builder.owned.contains(&receiver.local) {
+        return Err("unsupported Body IR consuming nominal callable without whole owned storage".into());
+    }
+    Ok(Some(receiver.local))
 }
 
 /// Call the function item, pointer or closure a local holds, binding the arguments from position `first` on.
@@ -135,7 +160,13 @@ pub fn call_callable_place(
         }
         _ => {}
     }
-    let value = place_read(builder, &held.place, held.fact, span)?;
+    // An exclusive invocation permission also permits invoking a read-only function pointer or item.
+    let fact = if held.fact == OwnershipFact::MutBorrow && callable_copy_type(&place_type(&builder.locals, &callable)) {
+        OwnershipFact::Borrow
+    } else {
+        held.fact
+    };
+    let value = place_read(builder, &held.place, fact, span)?;
     lower_callable_result(builder, CalleeKind::Value(value), operands, output, result, span)
 }
 

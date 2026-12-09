@@ -17,6 +17,11 @@ from check_support import io_result, json_result, write
 pub const SEED_GENERATION_SOURCES: FrozenList[str] = ["loaves/kernel/incan_lang"]
 
 
+pub def seed_tool_source_overlays() -> list[str]:
+    """Keep the seed's installed registry and its Rust kernel consumer compatible while bootstrapping the helper."""
+    return [project for project in SEED_GENERATION_SOURCES] + ["loaves/kernel/incan_semantics_core"]
+
+
 pub model ReleaseTreeBytes:
     """Logical regular-file bytes retained in each release-owned output tree and their sum."""
 

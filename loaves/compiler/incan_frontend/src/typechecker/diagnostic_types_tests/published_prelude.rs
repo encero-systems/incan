@@ -109,48 +109,44 @@ fn check_prelude_bound(
 #[test]
 fn prelude_callable_traits_as_bare_bounds() -> Result<(), Box<dyn std::error::Error>> {
     let protocols = r#"
-pub trait Callable0[R]:
-    def __call__(self) -> R
-pub trait Callable1[A, R]:
-    def __call__(self, value: A) -> R
-pub trait Callable2[A, B, R]:
-    def __call__(self, a: A, b: B) -> R
+pub trait Callable[Signature]:
+    pass
 "#;
     check_prelude_bound(
         "std.traits.callable",
         protocols,
         "calls",
         r#"
-from std.traits.callable import Callable0, Callable1, Callable2
+from std.traits.callable import Callable
 
 
-pub model Seven with Callable0[int]:
+pub model Seven with Callable[() -> int]:
     def __call__(self) -> int:
         return 7
 
 
-pub model Double with Callable1[int, int]:
+pub model Double with Callable[(int) -> int]:
     def __call__(self, value: int) -> int:
         return value * 2
 
 
-pub model Sum2 with Callable2[int, int, int]:
+pub model Sum2 with Callable[(int, int) -> int]:
     def __call__(self, a: int, b: int) -> int:
         return a + b
 "#,
         r#"
-"""Generic functions bounded by the prelude's callable traits, with no import: the prelude makes them ambient."""
+"""Generic functions use the prelude's Callable trait without an explicit import."""
 
 
-pub def call0[F with Callable0[int]](f: F) -> int:
+pub def call0[F with Callable[() -> int]](f: F) -> int:
     return f()
 
 
-pub def call1[F with Callable1[int, int]](f: F, x: int) -> int:
+pub def call1[F with Callable[(int) -> int]](f: F, x: int) -> int:
     return f(x)
 
 
-pub def call2[F with Callable2[int, int, int]](f: F, x: int, y: int) -> int:
+pub def call2[F with Callable[(int, int) -> int]](f: F, x: int, y: int) -> int:
     return f(x, y)
 "#,
         r#"
@@ -167,14 +163,14 @@ def main() -> None:
         protocols,
         "calls",
         r#"
-pub model Seven with Callable0[int]:
+pub model Seven with Callable[() -> int]:
     def __call__(self) -> int:
         return 7
 "#,
         r#"
-from std.traits.callable import Callable0 as Zero
+from std.traits.callable import Callable as Zero
 
-pub def invoke[F with Zero[int]](function: F) -> int:
+pub def invoke[F with Zero[() -> int]](function: F) -> int:
     return function()
 "#,
         r#"

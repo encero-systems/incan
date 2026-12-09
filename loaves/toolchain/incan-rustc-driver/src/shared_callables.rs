@@ -40,7 +40,7 @@ pub fn validate(function: &Function) -> Result<(), PlanError> {
         function: function.name.clone(),
         reason: "shared callable constructor requires one boxed input and one owned result".into(),
     };
-    if signature.len() != 2
+    if signature.is_empty()
         || function.return_type != PlanType::SharedCallable(signature.to_vec())
         || function.parameters.len() != 1
         || function.parameters[0].ty != PlanType::Closure(signature.to_vec())
@@ -76,7 +76,7 @@ pub fn items(plan: &Plan, span: Span) -> Vec<Box<ast::Item>> {
         }
         result.push(carrier(signature, span));
         result.push(clone_impl(signature, span));
-        result.push(callable_impl(signature, span));
+        result.extend(callable_impls(signature, span));
     }
     result
 }
@@ -163,31 +163,26 @@ fn clone_impl(signature: &[PlanType], span: Span) -> Box<ast::Item> {
     )
 }
 
-/// Forward the SDK's nominal Callable1 slot to the existing boxed callback; rustc performs Rc and Box
-/// autodereferencing.
-fn callable_impl(signature: &[PlanType], span: Span) -> Box<ast::Item> {
-    let mut path = global_path(&["incan_stdlib_primitives", "traits", "callable", "Callable1"], span);
-    type_arguments(
-        &mut path,
-        signature.iter().map(|ty| crate::declarations::ty(ty, span)).collect(),
-        span,
-    );
-    let body = expression(
-        ast::ExprKind::Call(environment(span), thin_vec![local("argument", span)]),
-        span,
-    );
-    implementation(
-        signature,
-        path,
-        method(
-            "__call__",
-            Some(crate::declarations::ty(&signature[0], span)),
-            crate::declarations::ty(&signature[1], span),
-            body,
-            span,
-        ),
-        span,
-    )
+/// Forward every available Rust invocation mode to the same boxed callback.
+fn callable_impls(signature: &[PlanType], span: Span) -> Vec<Box<ast::Item>> {
+    use crate::native_callable_traits::{Access, implementation};
+
+    let Some((output, inputs)) = signature.split_last() else {
+        return Vec::new();
+    };
+    [Access::Consume, Access::Mutate, Access::Read]
+        .into_iter()
+        .map(|access| {
+            implementation(
+                path_ty(ast::Path::from_ident(ident(&name(signature), span)), span),
+                inputs,
+                output,
+                access,
+                |arguments| expression(ast::ExprKind::Call(environment(span), arguments), span),
+                span,
+            )
+        })
+        .collect()
 }
 
 /// Build an immutable trait method with an optional single checked input.

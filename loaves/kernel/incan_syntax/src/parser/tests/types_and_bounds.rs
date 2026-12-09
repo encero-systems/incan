@@ -1,5 +1,5 @@
-//! Type syntax: module-qualified trait bounds, decimal type arguments, constrained primitives, type aliases, RFC 035
-//! `Callable[...]` desugaring and RFC 029 union pipe normalization.
+//! Type syntax: module-qualified trait bounds, decimal type arguments, constrained primitives, type aliases, RFC 128
+//! `Callable[...]` signatures and RFC 029 union pipe normalization.
 
 use super::{
     Declaration, ParseCase, RefusalCase, Type, TypeConstraintKey, Visibility, parse_str, require_function_decl,
@@ -8,7 +8,7 @@ use super::{
 
 // ---- Type alias tests ----
 
-// ---- RFC 035: Callable[...] parser desugaring ----
+// ---- RFC 128: Callable signature applications ----
 
 /// Issue #1790: the `mut` marker belongs to a callable type's parameters, so a tuple or a parenthesized type refuses
 /// it instead of dropping it.
@@ -17,7 +17,7 @@ fn test_mut_marker_outside_callable_params_is_parse_error() -> Result<(), String
     for source in [
         "def bad(pair: (mut int, str)) -> None:\n  pass\n",
         "def bad(value: (mut int)) -> None:\n  pass\n",
-        "def bad(func: Callable[(mut int, str), int]) -> None:\n  pass\n",
+        "def bad(func: Callable[(mut int, str)]) -> None:\n  pass\n",
     ] {
         let Err(errs) = parse_str(source) else {
             return Err(format!(
@@ -170,9 +170,9 @@ const PRICE: decimal[10, 2] = 19.99d
         },
     },
     ParseCase {
-        name: "test_callable_single_param_desugars_to_function_type",
+        name: "test_callable_single_param_retains_function_type",
         source: r#"
-def apply(f: Callable[int, int], x: int) -> int:
+def apply(f: Callable[(int) -> int], x: int) -> int:
   return f(x)
 "#,
         check: |_source, program| {
@@ -180,20 +180,26 @@ def apply(f: Callable[int, int], x: int) -> int:
                 Declaration::Function(function) => function,
                 _ => return Err(test_failure("Expected function declaration")),
             };
-            let first_param = &function.params[0].node;
-            match &first_param.ty.node {
+            let Type::Generic(name, arguments) = &function.params[0].node.ty.node else {
+                return Err(test_failure("Expected a callable trait application"));
+            };
+            assert_eq!(name, incan_lang::lang::callables::NAME);
+            let [signature] = arguments.as_slice() else {
+                return Err(test_failure("Expected exactly one signature argument"));
+            };
+            match &signature.node {
                 Type::Function(params, ret) => {
                     assert_eq!(
                         params.len(),
                         1,
-                        "Callable[int, int] should desugar to one-arg function type"
+                        "Callable[(int) -> int] should contain one-arg function type"
                     );
                     assert!(matches!(params[0].node, Type::Simple(ref name) if name == "int"));
                     assert!(matches!(ret.node, Type::Simple(ref name) if name == "int"));
                 }
                 other => {
                     return Err(test_failure(format!(
-                        "Expected desugared function type, got: {other:?}"
+                        "Expected a function-type argument, got: {other:?}"
                     )));
                 }
             }
@@ -201,9 +207,9 @@ def apply(f: Callable[int, int], x: int) -> int:
         },
     },
     ParseCase {
-        name: "test_callable_zero_param_desugars_to_function_type",
+        name: "test_callable_zero_param_retains_function_type",
         source: r#"
-def invoke(f: Callable[(), int]) -> int:
+def invoke(f: Callable[() -> int]) -> int:
   return f()
 "#,
         check: |_source, program| {
@@ -211,18 +217,24 @@ def invoke(f: Callable[(), int]) -> int:
                 Declaration::Function(function) => function,
                 _ => return Err(test_failure("Expected function declaration")),
             };
-            let first_param = &function.params[0].node;
-            match &first_param.ty.node {
+            let Type::Generic(name, arguments) = &function.params[0].node.ty.node else {
+                return Err(test_failure("Expected a callable trait application"));
+            };
+            assert_eq!(name, incan_lang::lang::callables::NAME);
+            let [signature] = arguments.as_slice() else {
+                return Err(test_failure("Expected exactly one signature argument"));
+            };
+            match &signature.node {
                 Type::Function(params, ret) => {
                     assert!(
                         params.is_empty(),
-                        "Callable[(), int] should desugar to zero-arg function type"
+                        "Callable[() -> int] should contain zero-arg function type"
                     );
                     assert!(matches!(ret.node, Type::Simple(ref name) if name == "int"));
                 }
                 other => {
                     return Err(test_failure(format!(
-                        "Expected desugared function type, got: {other:?}"
+                        "Expected a function-type argument, got: {other:?}"
                     )));
                 }
             }
@@ -230,9 +242,9 @@ def invoke(f: Callable[(), int]) -> int:
         },
     },
     ParseCase {
-        name: "test_callable_multi_param_desugars_to_function_type",
+        name: "test_callable_multi_param_retains_function_type",
         source: r#"
-def check(f: Callable[(int, str), bool]) -> None:
+def check(f: Callable[(int, str) -> bool]) -> None:
   pass
 "#,
         check: |_source, program| {
@@ -240,13 +252,19 @@ def check(f: Callable[(int, str), bool]) -> None:
                 Declaration::Function(function) => function,
                 _ => return Err(test_failure("Expected function declaration")),
             };
-            let first_param = &function.params[0].node;
-            match &first_param.ty.node {
+            let Type::Generic(name, arguments) = &function.params[0].node.ty.node else {
+                return Err(test_failure("Expected a callable trait application"));
+            };
+            assert_eq!(name, incan_lang::lang::callables::NAME);
+            let [signature] = arguments.as_slice() else {
+                return Err(test_failure("Expected exactly one signature argument"));
+            };
+            match &signature.node {
                 Type::Function(params, ret) => {
                     assert_eq!(
                         params.len(),
                         2,
-                        "Callable[(int, str), bool] should desugar to two-arg function type"
+                        "Callable[(int, str) -> bool] should contain two-arg function type"
                     );
                     assert!(matches!(params[0].node, Type::Simple(ref name) if name == "int"));
                     assert!(matches!(params[1].node, Type::Simple(ref name) if name == "str"));
@@ -254,7 +272,7 @@ def check(f: Callable[(int, str), bool]) -> None:
                 }
                 other => {
                     return Err(test_failure(format!(
-                        "Expected desugared function type, got: {other:?}"
+                        "Expected a function-type argument, got: {other:?}"
                     )));
                 }
             }
@@ -490,15 +508,14 @@ const TYPE_BOUND_REFUSAL_CASES: &[RefusalCase] = &[
         },
     },
     RefusalCase {
-        name: "test_callable_invalid_arity_is_parse_error",
+        name: "test_retired_callable_spelling_carries_migration_code",
         source: r#"
-def bad(f: Callable[int]) -> None:
+def bad(f: Callable1[int, str]) -> None:
   pass
 "#,
         check: |_source, errs| {
             assert!(
-                errs.iter()
-                    .any(|err| err.message.contains("Callable[...] expects exactly 2 type arguments")),
+                errs.iter().any(|err| err.stable_code() == Some("INCAN-T0146")),
                 "Expected Callable arity error, got: {:?}",
                 errs.iter().map(|err| &err.message).collect::<Vec<_>>()
             );

@@ -37,7 +37,7 @@ from native_build import (
 )
 from oven_tests import default_jobs, host_memory, shared_memory
 from registry_checksums import prepare_seed_registry, read_registry_supply
-from release_helpers import SEED_GENERATION_SOURCES, command_text, host_target
+from release_helpers import command_text, host_target, seed_tool_source_overlays
 from release_registry_supply import clear_relink_registry_scratch, complete_registry_supply
 from release_residents import ReleaseResidents
 from rust_std_dispatch import build_rust_std_dispatch
@@ -584,7 +584,7 @@ pub def standard_context(relink: Relink) -> Result[NativeContext, str]:
 
 def seed_tool_source(relink: Relink, seed: str) -> Result[Path, str]:
     """
-    Check out the candidate's commit with the seed generation's sources for the native crates the seed installs.
+    Check out the candidate's commit with the seed generation's registry and its compatible kernel consumer.
 
     The seed refuses a build whose sources for such a crate differ from those it was built from, so the helper takes
     them from the seed's commit, as a release's seed tool source does. Each relink checks the source out again.
@@ -595,7 +595,7 @@ def seed_tool_source(relink: Relink, seed: str) -> Result[Path, str]:
         io_result(root.remove_tree())?
     clone_relink_source(relink.repo, root, candidate)?
     mut restore = ["-C", root.0, "restore", f"--source={seed}", "--staged", "--worktree", "--"]
-    for path in SEED_GENERATION_SOURCES:
+    for path in seed_tool_source_overlays():
         restore.append(path)
     _ = command_text("git", restore)?
     return Ok(root)

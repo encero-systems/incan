@@ -188,20 +188,23 @@ fn substitute_implementation_type_params(
 #[cfg(test)]
 mod tests {
     use super::{HashMap, MethodInfo, ResolvedType, TypeBoundInfo, substitute_method_info};
+    use crate::symbols::CallableParam;
+    use incan_lang::lang::callables;
 
+    /// Outer substitutions reach both the parameter types and the result of a callable bound.
     #[test]
     fn method_substitution_rewrites_generic_bound_arguments() {
         let mut type_param_bound_details = HashMap::new();
         type_param_bound_details.insert(
             "Mapper".to_string(),
             vec![TypeBoundInfo {
-                name: "Callable1".to_string(),
-                source_name: Some("Callable1".to_string()),
-                type_args: vec![
-                    ResolvedType::TypeVar("E".to_string()),
-                    ResolvedType::TypeVar("F".to_string()),
-                ],
-                module_path: Some(vec!["std".to_string(), "traits".to_string(), "callable".to_string()]),
+                name: callables::NAME.to_string(),
+                source_name: Some(callables::NAME.to_string()),
+                type_args: vec![ResolvedType::Function(
+                    vec![CallableParam::positional(ResolvedType::TypeVar("E".to_string()))],
+                    Box::new(ResolvedType::TypeVar("F".to_string())),
+                )],
+                module_path: Some(callables::MODULE_PATH.iter().map(|name| (*name).to_string()).collect()),
                 implementation_type_params: Vec::new(),
                 inferred: false,
             }],
@@ -227,10 +230,10 @@ mod tests {
         let substituted = substitute_method_info(&method, &substitutions);
         assert_eq!(
             substituted.type_param_bound_details["Mapper"][0].type_args,
-            vec![
-                ResolvedType::Named("IoError".to_string()),
-                ResolvedType::TypeVar("F".to_string())
-            ]
+            vec![ResolvedType::Function(
+                vec![CallableParam::positional(ResolvedType::Named("IoError".to_string()))],
+                Box::new(ResolvedType::TypeVar("F".to_string())),
+            )]
         );
     }
 }

@@ -427,26 +427,12 @@ impl TypeChecker {
         bound: &TraitBound,
         span: Span,
     ) -> Vec<ResolvedType> {
-        let callable = self.written_callable_bound(name, bound);
-        let input_count = self.written_callable_bound_inputs(name, bound);
         let resolved = bound
             .type_args
             .iter()
-            .enumerate()
-            .map(|(slot, arg)| {
-                if slot < input_count {
-                    use incan_lang::lang::types::ownership::OwnershipMode;
-                    self.resolve_type_checked_deferring(
-                        arg,
-                        |mode| matches!(mode, OwnershipMode::Owned | OwnershipMode::Borrowed),
-                        false,
-                    )
-                } else {
-                    self.resolve_type_checked(arg)
-                }
-            })
+            .map(|arg| self.resolve_type_checked(arg))
             .collect::<Vec<_>>();
-        if callable == Some(incan_lang::lang::callables::CallableTraitId::Callable) {
+        if self.is_written_callable_bound(name, bound) {
             if !matches!(resolved.as_slice(), [ResolvedType::Function(..)]) {
                 self.errors
                     .push(errors::invalid_callable_signature(&bound.type_args, span));
@@ -457,26 +443,9 @@ impl TypeChecker {
         resolved
     }
 
-    /// Ownership modes in a trait application are callable inputs only when the bound selects a canonical
-    /// callable trait. Its final type argument remains the result.
-    fn written_callable_bound_inputs(&self, name: &str, bound: &TraitBound) -> usize {
-        if !bound.type_args.iter().any(|argument| {
-            matches!(&argument.node, Type::Generic(name, _) if incan_lang::lang::types::ownership::from_str(name).is_some())
-        }) {
-            return 0;
-        }
-        self.written_callable_bound(name, bound)
-            .and_then(|id| incan_lang::lang::callables::info_for(id).arity)
-            .unwrap_or(0)
-    }
-
     /// Authenticate a callable application before assigning its arguments callable semantics.
-    pub(super) fn written_callable_bound(
-        &self,
-        name: &str,
-        bound: &TraitBound,
-    ) -> Option<incan_lang::lang::callables::CallableTraitId> {
-        self.callable_trait_for_bound(&TypeBoundInfo {
+    pub(super) fn is_written_callable_bound(&self, name: &str, bound: &TraitBound) -> bool {
+        self.is_callable_bound(&TypeBoundInfo {
             name: name.to_owned(),
             source_name: self.trait_bound_source_name(&bound.name),
             module_path: self.trait_bound_module_path(&bound.name),

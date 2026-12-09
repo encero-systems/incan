@@ -16,9 +16,48 @@ pub const RUST_CAPABILITY_BOUNDS: &[&str] = &[
 /// The capability markers that describe a callable: `Fn[Args...]`, `FnMut[Args...]` and `FnOnce[Args...]`.
 ///
 /// Their type arguments are the callable's parameter list; the return type is whatever the value passed at the call
-/// site returns. Rust spells that requirement only in its parenthesized form (`Fn(A) -> R`), so lowering gives these
-/// markers the canonical `std.traits.callable.CallableN[Args..., R]` shape rather than a plain trait path (#1716).
+/// site returns. Rust spells this requirement in its parenthesized form (`Fn(A) -> R`).
 pub const RUST_CALLABLE_CAPABILITY_BOUNDS: &[&str] = &["Fn", "FnMut", "FnOnce"];
+
+/// Receiver access that a callable marker permits at each invocation.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum CallableReceiver {
+    /// The callable can be invoked repeatedly through shared access.
+    Shared,
+    /// The callable may mutate its receiver and can be invoked repeatedly.
+    Mutable,
+    /// The callable must be relinquished at invocation.
+    Consuming,
+}
+
+/// Read the receiver contract of a source callable marker.
+#[must_use]
+pub fn callable_receiver(marker: &str) -> Option<CallableReceiver> {
+    match marker {
+        "Fn" => Some(CallableReceiver::Shared),
+        "FnMut" => Some(CallableReceiver::Mutable),
+        "FnOnce" => Some(CallableReceiver::Consuming),
+        _ => None,
+    }
+}
+
+impl CallableReceiver {
+    /// Return the internal bound key without adding a source spelling for inferred receiver access.
+    pub fn requirement(self) -> &'static str {
+        match self {
+            Self::Shared => "<callable-shared>",
+            Self::Mutable => "<callable-mutable>",
+            Self::Consuming => "<callable-consuming>",
+        }
+    }
+
+    /// Read an access-only bound retained from a checked generic body.
+    pub fn from_requirement(requirement: &str) -> Option<Self> {
+        [Self::Shared, Self::Mutable, Self::Consuming]
+            .into_iter()
+            .find(|receiver| receiver.requirement() == requirement)
+    }
+}
 
 /// The capability markers that require a future: a value the async runtime polls to completion.
 ///

@@ -24,6 +24,8 @@ pub(super) fn operator_kind(kind: ResolvedOperatorKind) -> &'static str {
         ResolvedOperatorKind::Len => "len",
         ResolvedOperatorKind::Contains => "contains",
         ResolvedOperatorKind::Call => "call",
+        ResolvedOperatorKind::ConsumingCall => "consuming-call",
+        ResolvedOperatorKind::MutableCall => "mutable-call",
     }
 }
 
@@ -39,6 +41,8 @@ pub(super) fn read_operator_kind(value: &str) -> Result<ResolvedOperatorKind, No
         "len" => ResolvedOperatorKind::Len,
         "contains" => ResolvedOperatorKind::Contains,
         "call" => ResolvedOperatorKind::Call,
+        "consuming-call" => ResolvedOperatorKind::ConsumingCall,
+        "mutable-call" => ResolvedOperatorKind::MutableCall,
         _ => return Err(NodeBindingError::MissingNode),
     })
 }

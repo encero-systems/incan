@@ -436,6 +436,17 @@ pub enum ResolvedOperatorKind {
     Len,
     Contains,
     Call,
+    /// Invocation through a marker that consumes the callable.
+    ConsumingCall,
+    /// Invocation through a checked mutable callable receiver.
+    MutableCall,
+}
+
+impl ResolvedOperatorKind {
+    /// A resolved operator replacing the direct invocation of a value.
+    pub(crate) fn is_callable(self) -> bool {
+        matches!(self, Self::Call | Self::MutableCall | Self::ConsumingCall)
+    }
 }
 
 /// Typechecker-proven call-unpack shape consumed by IR lowering.

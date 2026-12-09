@@ -10,7 +10,7 @@ use incan_frontend::body_ir::{
 use incan_frontend::loaf_index::LoafIndex;
 use incan_frontend::parsed_module::ParsedModule;
 use incan_frontend::typechecker::TypeCheckInfo;
-use incan_semantics_core::body_ir::BodyIrModule;
+use incan_semantics_core::body_ir::{BodyIrModule, callable_slot_owner};
 use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -741,7 +741,13 @@ pub fn checked_package_roots(
                 .copied()
                 .flat_map(|info| info.declarations.body_ir_trait_adoptions.values())
                 .flatten()
-                .flat_map(|adoption| adoption.methods.iter().flatten().cloned()),
+                .flat_map(|adoption| {
+                    adoption
+                        .methods
+                        .iter()
+                        .flatten()
+                        .map(|method| callable_slot_owner(method).unwrap_or_else(|| method.clone()))
+                }),
         )
         .chain(
             infos

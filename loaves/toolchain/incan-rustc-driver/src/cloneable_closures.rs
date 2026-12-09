@@ -1,7 +1,7 @@
 //! Native cloning for erased captured environments, preserving the checked `Fn` input and output ABI.
 //!
 //! Each exact signature has a compiler-owned object-safe clone operation. The blanket implementation clones the
-//! concrete environment, and `Box` implements `Clone` by dispatching through its pointee, so SDK `Clone + Callable1`
+//! concrete environment, and `Box` implements `Clone` by dispatching through its pointee, so SDK `Clone + Fn`
 //! bounds retain their ordinary native meaning. AST construction is structural; no Rust source is generated or parsed.
 
 use crate::ast_build::{RUST_CLONE_SYMBOL, ident};

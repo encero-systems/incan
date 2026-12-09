@@ -1,9 +1,9 @@
 //! Testing fixtures, callable parameter and return rules, function preparation, and callable check frames.
 
 use super::{
-    AsyncFixtureYieldShape, CallableCheckRestore, CallableMarkerOwner, Declaration, Decorator, DecoratorId, Expr,
-    FieldDecl, FunctionBindingInfo, FunctionDecl, HashMap, HashSet, MethodDecl, Param, ParamKind,
-    PreparedCallableCheck, PreparedFunctionCheck, PreparedMethodCheck, Program, Receiver, ResolvedType, ScopeKind,
+    AsyncFixtureYieldShape, CallableCheckRestore, Declaration, Decorator, DecoratorId, Expr, FieldDecl,
+    FunctionBindingInfo, FunctionDecl, HashMap, HashSet, MethodDecl, Param, ParamKind, PreparedCallableCheck,
+    PreparedFunctionCheck, PreparedMethodCheck, Program, Receiver, ResolvedType, ScopeKind,
     SemanticRegistrySubjectKind, SemanticSourceTargetKind, Span, Spanned, Statement, SurfaceModifier,
     SurfaceModifierTypeCheck, Symbol, SymbolKind, TestingFixtureMarkerArgs, TestingMarkerSemantics, Type,
     TypeBoundInfo, TypeChecker, TypeInfo, TypeParam, VariableInfo, YieldContext, any_expr_in_body,
@@ -381,7 +381,6 @@ impl TypeChecker {
                 SemanticSourceTargetKind::GenericBinder,
             );
         }
-        self.refuse_unsupported_callable_markers(&func.type_params, CallableMarkerOwner::Callable);
         let mut active_bounds = self.type_param_bound_details_from_type_params(&func.type_params);
         self.activate_signature_bounds(span, &mut active_bounds);
         self.current_type_param_bound_details.push(active_bounds);

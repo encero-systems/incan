@@ -6,6 +6,8 @@ use super::{
     ResolvedType, Span, Spanned, TypeChecker, UnaryOp, errors, inherit_same_trait_dispatch_module, magic_methods,
     numeric_ty_from_resolved, numerics,
 };
+use incan_lang::interop::capabilities::{CallableReceiver, callable_receiver};
+use incan_lang::lang::callables;
 
 impl TypeChecker {
     /// Type-check a unary operation and return its result type.
@@ -294,23 +296,66 @@ impl TypeChecker {
     /// Resolve `receiver(...)` for callable user-defined objects through `__call__`.
     pub(in crate::typechecker) fn resolve_call_dunder(
         &mut self,
+        receiver: &Spanned<Expr>,
         receiver_ty: &ResolvedType,
         args: &[CallArg],
         arg_types: &[ResolvedType],
         span: Span,
     ) -> Option<ResolvedType> {
-        let method = "__call__";
+        let method = callables::METHOD_NAME;
         let ret = self.resolve_operator_dunder(receiver_ty, method, args, arg_types, span, None);
         match ret {
             Some(ret) => {
-                self.type_info
-                    .record_resolved_operator_call(span, method, ResolvedOperatorKind::Call);
+                let kind = self.call_dunder_access(receiver, receiver_ty, span);
+                self.type_info.record_resolved_operator_call(span, method, kind);
                 Some(ret)
             }
             None => {
                 self.errors
                     .push(errors::missing_method(&self.diagnostic_type(receiver_ty), method, span));
                 None
+            }
+        }
+    }
+
+    /// Apply the strongest callable marker on an open receiver, or honor the concrete hook's declared receiver.
+    fn call_dunder_access(&mut self, receiver: &Spanned<Expr>, ty: &ResolvedType, span: Span) -> ResolvedOperatorKind {
+        let marker = self
+            .generic_placeholder_name(ty)
+            .and_then(|name| self.innermost_type_param_bounds(name))
+            .into_iter()
+            .flatten()
+            .filter_map(|bound| {
+                callable_receiver(&bound.name).or_else(|| CallableReceiver::from_requirement(&bound.name))
+            })
+            .min();
+        let access = marker.unwrap_or_else(|| {
+            use crate::typechecker::receiver_change::ReceiverChange;
+            if self.method_receiver_change(ty, callables::METHOD_NAME, span) == ReceiverChange::Changes {
+                CallableReceiver::Mutable
+            } else {
+                CallableReceiver::Shared
+            }
+        });
+        match access {
+            CallableReceiver::Shared => ResolvedOperatorKind::Call,
+            CallableReceiver::Consuming => {
+                self.note_native_borrow_body();
+                ResolvedOperatorKind::ConsumingCall
+            }
+            CallableReceiver::Mutable => {
+                self.refuse_write_through_read_only_binding(receiver, span);
+                self.note_mut_param_write(receiver);
+                if let Some(place) = Self::self_rooted_place(receiver) {
+                    self.reject_write_through_immutable_self(
+                        &place,
+                        errors::SelfMutation::MutatingCall {
+                            callee: callables::METHOD_NAME,
+                        },
+                        span,
+                    );
+                }
+                ResolvedOperatorKind::MutableCall
             }
         }
     }

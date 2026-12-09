@@ -1,8 +1,8 @@
 //! Resolve complete checked carrier and collection types against one retained native layout context.
 
-use incan_lang::lang::derives::DeriveId;
 use incan_lang::lang::types::collections::{CollectionTypeId, as_str as collection_name, from_str as collection_type};
 use incan_lang::lang::types::ownership::{OwnershipMode, from_str as ownership_mode};
+use incan_lang::lang::{callables, derives::DeriveId};
 use incan_mir_plan_native::{
     Carrier, EnumDeclaration, ListLeaf, PlanType, TupleElement, carrier_index, carrier_position, is_carrier_index,
     tuple_element_type,
@@ -183,6 +183,11 @@ fn generic_source_type(
             _ => Err("invalid owned callable storage signature".into()),
         };
     }
+    if base == callables::RESULT_PROJECTION
+        && let [receiver] = arguments
+    {
+        return resolve(&callable_result(constructors, nominals, receiver)?).map(Some);
+    }
     if base == "[]" && arguments.len() == 1 {
         return Ok(Some(PlanType::NativeSlice(vec![resolve(&arguments[0])?])));
     }
@@ -238,6 +243,41 @@ fn generic_source_type(
         return layout_tuple_type(constructors, nominals, enums, unions, arguments, intrinsics).map(Some);
     }
     Ok(None)
+}
+
+/// Read a closed marker's result from the actual callable signature or its one authenticated nominal adoption.
+fn callable_result(
+    constructors: &ConstructorIndex,
+    declarations: &[NominalDeclaration],
+    receiver: &IncanType,
+) -> Result<IncanType, String> {
+    let (name, arguments) = match receiver {
+        IncanType::Function { return_type, .. } => return Ok(return_type.as_ref().clone()),
+        IncanType::Ref(inner) | IncanType::RefMut(inner) => return callable_result(constructors, declarations, inner),
+        IncanType::Generic { base, args } if base == OWNED_CALLABLE_STORAGE && args.len() == 1 => {
+            return callable_result(constructors, declarations, &args[0]);
+        }
+        IncanType::Named(name) => (name, &[][..]),
+        IncanType::Generic { base, args } => (base, args.as_slice()),
+        _ => return Err(format!("invalid Body IR callable result receiver {receiver}")),
+    };
+    let declaration = constructors
+        .owners
+        .get(name)
+        .and_then(|position| declarations.get(*position))
+        .ok_or_else(|| format!("unsupported Body IR unretained callable result receiver {receiver}"))?;
+    let result = declaration
+        .trait_adoptions
+        .iter()
+        .find_map(|adoption| {
+            let [IncanType::Function { return_type, .. }] = adoption.arguments.as_slice() else {
+                return None;
+            };
+            incan_semantics_core::body_ir::is_callable_trait_identity(&adoption.trait_identity)
+                .then_some(return_type.as_ref())
+        })
+        .ok_or_else(|| format!("unsupported Body IR callable result without checked adoption on {receiver}"))?;
+    crate::type_parameters::substitute(result, &declaration.type_parameters, arguments)
 }
 
 /// Lower one complete callable signature through the same retained nominal and input-access context.

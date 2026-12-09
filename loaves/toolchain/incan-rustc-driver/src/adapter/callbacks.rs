@@ -161,6 +161,10 @@ impl rustc_driver::Callbacks for Callbacks {
             rustc_session::EarlyDiagCtxt::new(config.opts.error_format)
                 .early_fatal("Incan requires a serial native front end (-Z threads above 1 is unsupported)");
         }
+        let callable_bridge = self
+            .reader
+            .as_ref()
+            .is_some_and(|reader| crate::native_callable_traits::needed(reader.plan()));
         let reader = self.reader.take();
         config.psess_created = Some(Box::new(move |session| {
             let Some(reader) = reader else {
@@ -178,8 +182,8 @@ impl rustc_driver::Callbacks for Callbacks {
             .retain(|path| !search.iter().any(|held| held.kind == path.kind && held.dir == path.dir));
         search.append(&mut config.opts.search_paths);
         config.opts.search_paths = search;
-        if !self.features.is_empty() {
-            // Only a unit whose description declares unstable features may enable them, and only the declared ones.
+        if !self.features.is_empty() || callable_bridge {
+            // Written features come from the unit. A checked callable bridge can also authorize its generated ABI.
             config.opts.unstable_features = rustc_feature::UnstableFeatures::Allow;
         }
         self.timing.configure(config);
@@ -208,8 +212,18 @@ impl rustc_driver::Callbacks for Callbacks {
         let sources = Sources::new(compiler.sess.source_map());
         let plan = active_plan().unwrap_or_else(|error| compiler.sess.dcx().fatal(error.to_string()));
 
-        // ---- Declared unstable features ----
-        for feature in std::mem::take(&mut self.features) {
+        // ---- Declared and generated unstable features ----
+        let callable_features = if crate::native_callable_traits::needed(plan.plan()) {
+            crate::native_callable_traits::FEATURES
+        } else {
+            &[]
+        };
+        let features = std::mem::take(&mut self.features);
+        for feature in features
+            .iter()
+            .map(String::as_str)
+            .chain(callable_features.iter().copied())
+        {
             krate.attrs.push(ast::attr::mk_attr_nested_word(
                 &compiler.sess.psess.attr_id_generator,
                 ast::AttrStyle::Inner,
