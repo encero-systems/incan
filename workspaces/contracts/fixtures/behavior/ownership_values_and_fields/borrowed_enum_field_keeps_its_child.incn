@@ -1,0 +1,26 @@
+# behavior: A child selected through a borrowed enum field stays borrowed from the original owner after replacing its holder (#4292)
+# expect-stdout:
+#   true
+
+enum Item:
+    Integer(int)
+    Table(list[Item])
+
+model Cursor[T]:
+    item: T
+
+def first(item: Borrowed[Item]) -> bool:
+    """Replace the cursor with a borrow of the same enum owner's first child."""
+    mut cursor = Cursor[Borrowed[Item]](item=item)
+    match cursor.item:
+        Item.Table(children) =>
+            child: Borrowed[Item] = children[0]
+            cursor = Cursor[Borrowed[Item]](item=child)
+        _ => return false
+    match cursor.item:
+        Item.Integer(_) => return true
+        _ => return false
+
+def main() -> None:
+    """Select an integer child through two borrowed enum matches."""
+    println(first(Item.Table([Item.Integer(4)])))
