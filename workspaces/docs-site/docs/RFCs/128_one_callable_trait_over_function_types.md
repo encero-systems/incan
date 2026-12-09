@@ -317,6 +317,35 @@ def main() -> None:
 
 The same works for classes, enums, traits, newtypes, and type aliases.
 
+Without such a type parameter, a field, list element or dictionary value written `Callable[...]` holds any matching callable, so one field or list can hold a named function, a closure and a callable object side by side. Whether it may hold a callable that changes its own state, such as an object whose `__call__` takes `mut self`, follows from how the library that declares it calls it:
+
+```incan
+from std.traits.callable import Callable
+
+
+model Counter with Callable[() -> int]:
+    total: int
+
+    def __call__(mut self) -> int:
+        self.total += 1
+        return self.total
+
+
+model Button:
+    on_click: Callable[() -> int]
+
+    def click(mut self) -> int:
+        return self.on_click()
+
+
+def main() -> None:
+    mut button = Button(on_click=Counter(total=0))
+    println(button.click())    # 1
+    println(button.click())    # 2
+```
+
+Every call to `on_click` is made through `mut self`, so the field may hold a `Counter`. If `Button` also declared `def preview(self) -> int: return self.on_click()`, the field could hold only callables that keep their state, and `Button(on_click=Counter(total=0))` would be refused. The diagnostic names `preview` and points to `model Button[F with Callable[() -> int]]`, which keeps the concrete callable and its receiver. A function that returns `Callable[...]` follows what it returns: when it may return a `Counter`, its caller holds the result in a `mut` binding.
+
 ### Rust interop markers
 
 The `std.rust` markers keep their spelling. They name parameters only and take the return type from the value passed, which a function or method call supplies:
@@ -399,6 +428,17 @@ Receiver access and invocation multiplicity must also be checked. `mut` is requi
 - The member must be visible where the call is written (RFC 176), and the call needs the access its callable requires: a callable that changes its own state needs a mutable receiver, such as `mut self` or a `mut` binding.
 - Calling a member that is not callable is refused, as calling any other non-callable value is.
 
+### Stored callable values
+
+A field, container element or return annotated `Callable[S]`, where the declaring item does not bound a type parameter for it, holds one value of any callable that satisfies `S`. Its invocation guarantee is inferred and recorded, not written:
+
+- A field or container element may hold a callable that mutates its receiver only when every call to it within the declaring library is made where it is reachable mutably: through `mut self`, a `mut` binding or a `mut` parameter. Reach decides, not the borrow a call site would otherwise take, so a loop whose body calls such an element iterates its container mutably. If any call is read-only, or the library never calls it, the slot holds only callables with a read-only repeatable guarantee.
+- The declaring library is the compiled unit that publishes the slot: a Loaf's library, or a program that has none. A project's entry scripts and tests are compiled apart from its library and are checked against the published guarantee like any other consumer, so they never change the library they use. A read-only call from a consumer to a slot that may hold a callable that mutates its receiver is refused at that call, and the diagnostic names the library call that fixed the guarantee.
+- A return's guarantee is the weakest among the callables the function may return. A caller invokes a returned value that may mutate its receiver only through a `mut` binding.
+- A callable that consumes its receiver is not held in such a slot; a nominal owner holds it by bounding a type parameter.
+- A callable whose requirement exceeds the slot's guarantee is refused at the construction, assignment, insertion or return that supplies it. The diagnostic names the slot, a call that fixed its guarantee, and the generic owner form.
+- The inferred guarantee is part of the declaring library's checked metadata. Consumers are checked against it, and tooling shows it, so a change in the declaring library that narrows it is visible as a change to that library's API.
+
 ### Adoption
 
 - A declaration that adopts `Callable[G]` must define `__call__` with a signature compatible with `G` under the shared signature rules. It must accept every call promised by `G`; additional optional parameters are permitted. A missing `__call__` or an incompatible parameter contract, mutation marker, or return type must be refused at the declaration, and the diagnostic must show the required signature. A different parameter count alone is not a mismatch.
@@ -433,7 +473,7 @@ A decorator of a `self` method that is generic over the whole callable and retur
 
 ### Library metadata
 
-A library's checked metadata must preserve the complete signature, receiver requirements, invocation guarantees, and generic invocation requirements so consumers check the same contract. Original nominal type identity and other trait bounds must survive export, import, and forwarding.
+A library's checked metadata must preserve the complete signature, receiver requirements, invocation guarantees (including the inferred guarantee of each stored callable value), and generic invocation requirements so consumers check the same contract. Original nominal type identity and other trait bounds must survive export, import, and forwarding.
 
 ### `__signature__`
 
@@ -563,7 +603,8 @@ This RFC is done when:
 - `__signature__()` reflects parameter kinds, omission support, return types, generic substitutions, and receiver binding without invoking the callable or evaluating defaults; a value seen through a narrower `Callable` type reports that type's contract; assigning to it is refused; and hover and signature help show the same facts for a local, an imported, and a generic callable;
 - the reference pages for callable objects, traits, and collection protocols, the Rust interop how-to, the CLI reference, and the release notes describe `Callable[(A, B) -> R]` and the removal;
 - legacy `Callable[A, R]` and bare-arrow callable-value annotations are refused with the exact wrapped replacement; parameters, returns, fields, containers, aliases, nested callable results, and async annotations are covered, while ordinary function declarations and RFC 141 signature-component operations remain valid;
-- the same annotated API accepts a compatible named function, closure, callable model, and callable class without losing concrete identity or bypassing receiver and invocation restrictions.
+- the same annotated API accepts a compatible named function, closure, callable model, and callable class without losing concrete identity or bypassing receiver and invocation restrictions;
+- stored callable values infer their guarantee: a field called only through `mut self` holds a state-changing object and a named function; adding a read-only call refuses the object at its construction, naming that call; a list holds a state-changing object beside a named function and a loop calls each; a field its library never calls refuses a state-changing object; a project's test that calls a field read-only is checked against its library's guarantee and does not change it; a returned callable that may change state is called through a `mut` binding and refused through a read-only one; a consumer in another package is checked against the published guarantee; a stateless callable held in a stored value needs no allocation.
 
 ## Design Decisions
 
@@ -571,6 +612,7 @@ This RFC is done when:
 - **One trait, one argument.** `Callable` takes exactly one type argument, an ordinary function type written with `->`. `=>` stays closure-only.
 - **No arity limit.** Neither the language nor the generated code imposes one.
 - **The return type is spelled.** Nominal owners can bound a type parameter with `Callable[...]` and hold the value in a field.
+- **Stored callable values infer their guarantee.** Without a type parameter, a field, element or return holds any matching callable. Whether it may hold one that changes its own state follows from where the declaring library calls it (by mutable reach) or from what a function returns, and is published with the library. No marker is written, and plain code that stores a stateful callback keeps working.
 - **Adoption is checked.** `__call__` is derived from the argument and checked at the declaration.
 - **A trait around a function type, not a bare function type.** The arrow component describes a signature; `Callable[...]` names its callable capability in bounds, adoption, and value annotations.
 - **The old names are removed.** `Callable0`, `Callable1`, and `Callable2` get no aliases; diagnostics carry the replacement, and every use in the standard library and documentation is migrated.
