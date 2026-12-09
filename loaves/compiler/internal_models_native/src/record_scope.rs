@@ -159,9 +159,10 @@ pub enum ReadFault {
     SelectionMismatch,
     InvalidEvidence,
     UnfinishedSupplier,
-    /// The store found the record's frame or index damaged, or the segment its index names gone.
+    /// The store found the record's frame or index damaged, or a segment or index page its index names gone.
     DamagedRecord,
-    /// The store could not open or map a segment that is there, as when the host's address space runs out.
+    /// The store could not open or map a segment or index page that is there, as when the host's address space runs
+    /// out.
     UnreadableStore,
     WitnessUnavailable,
     ClosedScope,

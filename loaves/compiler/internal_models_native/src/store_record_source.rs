@@ -76,8 +76,8 @@ fn selection_digest(parts: &[&str], value: &[u8]) -> String {
 }
 
 /// The read fault of the store's failure kind. Read faults are a closed set the Incan record model shares, so the
-/// kind is kept and the store's free text stays out. A lookup meets damage, a segment it cannot open or map, and a
-/// request shape the store refuses; the store's other kinds refuse writes and collection.
+/// kind is kept and the store's free text stays out. A lookup meets damage, a segment or index page it cannot open or
+/// map, and a request shape the store refuses; the store's other kinds refuse writes and collection.
 fn store_fault(kind: &str) -> ReadFault {
     match kind {
         "io" => ReadFault::UnreadableStore,

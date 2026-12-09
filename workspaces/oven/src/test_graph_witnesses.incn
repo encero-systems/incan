@@ -1,12 +1,14 @@
 """
 A witness whose record cannot be read is refused with the record it names and the store's reason, so damage is told
-apart from a segment that is there but could not be opened or mapped.
+apart from a segment or index page that is there but could not be opened or mapped.
 """
 
 from std.fs import Path
 from scratch import scratch_directory
 from segment_store_fixtures import write_one
 from pub::incan_platform.store import Snapshot, locate_value
+from pub::incan_platform.store.files import index_failure
+from pub::incan_platform.store.index import page_file
 from pub::internal_models.checker_records import CHECKER_PROFILE
 from pub::internal_models.records import (
     PreparationEvidence, ReadReceipt, ReadScope, RecordKey, RecordRead, RecordReads, RecordRequest, RecordSelection,
@@ -38,6 +40,22 @@ pub def test_a_witness_segment_that_cannot_be_mapped_is_named_with_the_store_rea
     receipt = witness_receipt(view)?
     unmappable_segment(view)?
     reason = refusal(view, receipt)?
+    assert named() in reason, reason
+    assert "could not open or map" in reason, reason
+    assert "damaged" not in reason, reason
+    return Ok(None)
+
+
+pub def test_a_witness_index_page_that_cannot_be_mapped_is_named_with_the_store_reason() -> Result[None, str]:
+    """
+    A witness record whose index page is there but cannot be mapped is named, and the store does not call it damage.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("store")
+    view = witnessed_view(root)?
+    receipt = witness_receipt(view)?
+    later = unmappable_index_page(root)?
+    reason = refusal(later, receipt)?
     assert named() in reason, reason
     assert "could not open or map" in reason, reason
     assert "damaged" not in reason, reason
@@ -87,6 +105,19 @@ def unmappable_segment(view: Snapshot) -> Result[None, str]:
     store_io_result(segment.store_unlink())?
     store_io_result(segment.store_mkdir(false, false))?
     return Ok(None)
+
+
+def unmappable_index_page(root: Path) -> Result[Snapshot, str]:
+    """
+    A later view of the store whose root index page lies in a pack that is there but cannot be mapped: a directory in
+    its place. This process checked the earlier view's page when it read the witness, and never maps a checked page
+    again, so the later view adds a record no other test writes: its page is one this process has not read.
+    """
+    later = store_result(write_one(root, "a record beside the witness", "value"))?
+    pack = page_file(later.root, later.index).map_err((error) => index_failure(error).message())?
+    store_io_result(pack.store_unlink())?
+    store_io_result(pack.store_mkdir(false, false))?
+    return Ok(later)
 
 
 def refusal(view: Snapshot, receipt: ReadReceipt) -> Result[str, str]:

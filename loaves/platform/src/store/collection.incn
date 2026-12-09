@@ -20,7 +20,7 @@ from crate.store import (
     sync_durable,
 )
 from crate.store.files import StoreError, ensure_directory, failure, index_failure, io_failure, natural, place_synced
-from crate.store.files import publication_boundary, remove_tree, sync_directory
+from crate.store.files import publication_boundary, remove_tree, sync_directory, unreadable_failure
 from crate.store.index import PageWriter, install_pack, installed_reference, pack_path, pack_usage, page_directory
 from crate.store.index import page_file, read_page, repacked
 from crate.store.path import StorePath as Path
@@ -136,7 +136,7 @@ def compacted_packs(root: Path, latest: Snapshot) -> Result[Snapshot, StoreError
     mut moving: set[str] = set()
     for pack in usage.keys():
         path = pack_path(root, pack)
-        size = path.store_stat().map_err((error) => io_failure(path, error))?.store_size().map_err(
+        size = path.store_stat().map_err((error) => unreadable_failure(path, error))?.store_size().map_err(
             (error) => io_failure(path, error),
         )?
         if usage[pack] * 2 < size:

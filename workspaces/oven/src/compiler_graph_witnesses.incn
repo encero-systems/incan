@@ -82,8 +82,8 @@ pub def witnesses_validate(
 def fault_reason(fault: ReadFault) -> str:
     """Why a witness record could not be read, in the words of its closed fault kind."""
     match fault:
-        ReadFault.DamagedRecord => return "the store found its frame or index damaged, or its segment gone"
-        ReadFault.UnreadableStore => return "the store could not open or map the segment that holds it"
+        ReadFault.DamagedRecord => return "the store found its frame or index damaged, or its segment or index gone"
+        ReadFault.UnreadableStore => return "the store could not open or map its segment or its index"
         ReadFault.InvalidEvidence => return "the store refused the shape of the read"
         ReadFault.SnapshotMismatch => return "the read names another snapshot"
         ReadFault.ProfileMismatch => return "the read names another producer profile"

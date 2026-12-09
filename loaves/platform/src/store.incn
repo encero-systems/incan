@@ -65,15 +65,17 @@ from crate.store.files import (
     place_selection,
     place_synced,
     publication_boundary,
+    read_text,
     record_work,
     remove_tree,
     sync_directory,
+    unreadable_failure,
 )
 from crate.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, encoded_frames, leaf_entries
 pub from crate.store.codec import EXPECT_ABSENT, EXPECT_ABSENT_OR_DAMAGED, EXPECT_ANY, EXPECT_REPAIR
 from crate.store.manifest import MANIFEST_SCHEMA, VIEW_KEY_WORD, VIEW_ROOT_WORD, check_view_key
 pub from crate.store.manifest import manifest_path
-from crate.store.path import StoreIoError, StorePath as Path
+from crate.store.path import StorePath as Path
 from crate.store.pending import pending_writes
 from crate.store.request_reads import frame_address, observed_frame, requested_frame, retain_frame
 pub from crate.store.segment_reads import SegmentValue
@@ -222,7 +224,7 @@ pub def read_store_identity(root: Path) -> Result[str, StoreError]:
     identity = root.joinpath("STORE_ID")
     if not identity.is_file():
         return Err(failure("format", identity.value, "physical store has no persistent identity"))
-    value = identity.store_read_text("utf-8", "strict").map_err((error) => io_failure(identity, error))?.strip()
+    value = read_text(identity)?.strip()
     if len(value) != STORE_ID_LENGTH:
         return Err(failure("format", identity.value, "malformed physical store identity"))
     for character in value:
@@ -304,7 +306,7 @@ def registered_snapshot(root: Path, view: str, manifest: Option[Snapshot]) -> Re
         if root.joinpath("FORMAT").exists() and not root.joinpath("PENDING").exists():
             return Err(failure("integrity", pointer.value, "committed store has no CURRENT pointer"))
         return Ok(empty_snapshot(root, view))
-    text = pointer.store_read_text("utf-8", "strict").map_err((error) => io_failure(pointer, error))?
+    text = read_text(pointer)?
     fields = text.strip().split(" ")
     if len(fields) != 2 or len(fields[1]) != 64:
         return Err(failure("format", pointer.value, "malformed generation pointer"))
@@ -365,7 +367,7 @@ pub def current(view: Snapshot) -> Result[Snapshot, StoreError]:
         if view.generation == 0:
             return Ok(view)
         return snapshot(view.root, view.view)
-    text = pointer.store_read_text("utf-8", "strict").map_err((error) => io_failure(pointer, error))?
+    text = read_text(pointer)?
     if text.strip() == f"{view.generation} {view.digest}":
         return Ok(view)
     return snapshot(view.root, view.view)
@@ -378,7 +380,7 @@ pub def check_format(root: Path) -> Result[None, StoreError]:
         if root.joinpath("CURRENT").is_file():
             return Err(failure("format", marker.value, "a committed store has no format descriptor"))
         return Ok(None)
-    text = marker.store_read_text("utf-8", "strict").map_err((error) => io_failure(marker, error))?
+    text = read_text(marker)?
     if text.strip() != FORMAT and text.strip() != PAGE_FILE_FORMAT:
         detail = f"unsupported store format {text.strip()}; this version reads {FORMAT} and {PAGE_FILE_FORMAT}"
         return Err(failure("format", marker.value, f"{detail}: remove the store to have it rebuilt"))
@@ -390,7 +392,7 @@ def marked_current(root: Path) -> Result[bool, StoreError]:
     marker = root.joinpath("FORMAT")
     if not marker.is_file():
         return Ok(false)
-    text = marker.store_read_text("utf-8", "strict").map_err((error) => io_failure(marker, error))?
+    text = read_text(marker)?
     return Ok(text.strip() == FORMAT)
 
 
@@ -405,7 +407,7 @@ pub def read_manifest(root: Path, generation: int, digest: str, view: str) -> Re
 def checked_manifest(root: Path, generation: int, digest: str, view: str) -> Result[Snapshot, StoreError]:
     """Read, check and decode one committed generation's manifest."""
     path = manifest_path(root, generation, digest)
-    data = path.store_read_bytes().map_err((error) => failure("integrity", path.value, error.message()))?
+    data = path.store_read_bytes().map_err((error) => unreadable_failure(path, error))?
     if hexlify(sha256.digest(data)) != digest:
         return Err(failure("integrity", path.value, "manifest does not match its committed digest"))
     match decode_text(data):
@@ -594,21 +596,11 @@ pub def read_frame(root: Path, key: str, location: Location) -> Result[Lookup, S
     address = frame_address(path, key, location)
     if let Some(selected) = requested_frame(address):
         return Ok(selected)
-    mapped = open_segment(path, location.offset, location.length).map_err((error) => segment_failure(path, error))?
+    mapped = open_segment(path, location.offset, location.length).map_err((error) => unreadable_failure(path, error))?
     frame = part(path, mapped.as_ref().view(location.offset, location.length), "frame runs past its segment")?
     selected = read_placed_frame(path, frame, key, location, mapped)?
     retain_frame(address, selected)
     return Ok(selected)
-
-
-def segment_failure(path: Path, error: StoreIoError) -> StoreError:
-    """
-    A segment the index names that is gone is damage, which its owner repairs. One that is there but cannot be opened
-    or mapped, as when the host's address space runs out, is an I/O failure that leaves its records intact.
-    """
-    if path.exists():
-        return io_failure(path, error)
-    return failure("integrity", path.value, error.message())
 
 
 def read_placed_frame(
@@ -723,7 +715,10 @@ pub def segments(view: Snapshot) -> Result[list[str], StoreError]:
 
 
 pub def verify_segments(view: Snapshot) -> list[StoreError]:
-    """Read every byte of every segment the generation's views reach and report content-name damage."""
+    """
+    Read every byte of every segment the generation's views reach and report content-name damage, and each segment
+    that is there but could not be read.
+    """
     mut damaged: list[StoreError] = []
     mut reached: list[str] = []
     match segments(view):
@@ -732,7 +727,7 @@ pub def verify_segments(view: Snapshot) -> list[StoreError]:
     for digest in reached:
         path = view.root.joinpath("segments").joinpath(f"{digest}.seg")
         match file_digest(path, "sha256"):
-            Err(error) => damaged.append(failure("integrity", path.value, error.message()))
+            Err(error) => damaged.append(unreadable_failure(path, error))
             Ok(found) =>
                 if hexlify(found) != digest:
                     damaged.append(failure("integrity", path.value, "segment does not match its digest"))
@@ -1031,7 +1026,7 @@ pub def install_segment(root: Path, data: bytes, source: Path) -> Result[str, St
     target = root.joinpath("segments").joinpath(f"{name}.seg")
     ensure_directory(target.parent())?
     if target.is_file():
-        found = file_digest(target, "sha256").map_err((error) => failure("integrity", target.value, error.message()))?
+        found = file_digest(target, "sha256").map_err((error) => unreadable_failure(target, error))?
         if hexlify(found) != name:
             return Err(failure("integrity", target.value, "an installed segment does not match its name"))
         sync_directory(target.parent())?
@@ -1249,7 +1244,7 @@ pub def check_retained(view: Snapshot) -> Result[None, StoreError]:
     registry = view.root.joinpath("RETAINED")
     if not registry.exists() or view.generation == 0:
         return Ok(None)
-    text = registry.store_read_text("utf-8", "strict").map_err((error) => io_failure(registry, error))?
+    text = read_text(registry)?
     lines = text.strip().split("\n")
     if len(lines) == 0:
         return Err(failure("integrity", registry.value, "empty retention registry"))
