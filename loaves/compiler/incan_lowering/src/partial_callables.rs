@@ -18,6 +18,7 @@ use incan_semantics_core::body_ir::{
 use crate::builtins::list_call;
 use crate::call_arguments::call_argument_operand;
 use crate::frame::{Builder, drop_owned, forget_owned, literal, read_place, temporary, track_rvalue_moves};
+use crate::helper_sites::HelperSite;
 use crate::list_values::list_borrow;
 use crate::lists::{list_element, list_parameter_type};
 use crate::plan_indices::table_position;
@@ -87,14 +88,9 @@ pub fn partial_call_operands(
             return Err("unsupported Body IR named or spread ArgumentElement".into());
         };
         let ty = &signature[positions[slot]];
-        values[slot] = Some(call_argument_operand(
-            builder,
-            value,
-            ty,
-            span,
-            false,
-            IncanInputAccess::Inferred,
-        )?);
+        values[slot] = Some(builder.at_helper_site(HelperSite::Input(slot), |builder| {
+            call_argument_operand(builder, value, ty, span, false, IncanInputAccess::Inferred)
+        })?);
     }
     assemble_inputs(builder, values, signature, flags, &positions, span)
 }
@@ -229,7 +225,9 @@ pub fn bind_defaulted_parameter(
         lifted.owned.push(flag_slot + 1);
         drop_owned(lifted, flag_slot + 1, span);
     }
-    let value = default_value(module, lifted, parameter, &ty, span)?;
+    let value = lifted.at_helper_site(HelperSite::Default(parameter.local.index()), |lifted| {
+        default_value(module, lifted, parameter, &ty, span)
+    })?;
     // The preset's copy or the computed default moves into the parameter, so it needs no drop of its own.
     track_rvalue_moves(lifted, &RvalueKind::Use(value.clone()));
     if holder >= 0 {
@@ -303,8 +301,8 @@ fn default_value(
             Ok(read_place(source, false, span))
         }
         CallableParamDefault::Source(computation) => {
-            for statement in &computation.stmts {
-                lower_statement(module, lifted, statement)?;
+            for (index, statement) in computation.stmts.iter().enumerate() {
+                lower_statement(module, lifted, statement, index)?;
             }
             call_argument_operand(lifted, &computation.result, ty, span, false, IncanInputAccess::Inferred)
         }

@@ -23,29 +23,35 @@ pub fn lower_foreign_call(
     span: &SourceSpan,
 ) -> Result<(), String> {
     // 1. Physical names and carriers come only from the accepting frontend.
-    let mut parameters = Vec::with_capacity(target.parameters.len());
-    for parameter in &target.parameters {
-        parameters.push(builder_native_type(builder, parameter)?);
-    }
-    let output = builder_native_type(builder, &target.return_type)?;
-    let declared = ForeignFunction {
-        name: format!("{}__c_{}", encode_incan_symbol_identity(&target.binding), target.member),
-        symbol: target.symbol.clone(),
-        library: target.library.clone(),
-        clove: target.clove.clone(),
-        configuration: target.configuration.clone(),
-        framework: target.framework,
-        parameters: parameters.clone(),
-        return_type: output.clone(),
-    };
+    let declared = checked_foreign_declaration(builder, target)?;
     // 2. Source evaluation order was retained in Body IR; no foreign argument is reclassified here.
-    let operands = foreign_arguments(builder, arguments, &parameters, span)?;
+    let operands = foreign_arguments(builder, arguments, &declared.parameters, span)?;
+    let output = declared.return_type.clone();
     let mut result = temporary(builder, output.clone(), span);
     if let Some(place) = destination {
         result = scalar_place(builder, place, span)?;
     }
     // 3. Return replacement and cleanup use the same rule as other native calls.
     lower_callable_result(builder, CalleeKind::Foreign(declared), operands, result, output, span)
+}
+
+/// Project the verified symbol and its ABI using checked types and declaration tables alone.
+fn checked_foreign_declaration(builder: &Builder, target: &CheckedForeignCall) -> Result<ForeignFunction, String> {
+    let mut parameters = Vec::with_capacity(target.parameters.len());
+    for parameter in &target.parameters {
+        parameters.push(builder_native_type(builder, parameter)?);
+    }
+    let return_type = builder_native_type(builder, &target.return_type)?;
+    Ok(ForeignFunction {
+        name: format!("{}__c_{}", encode_incan_symbol_identity(&target.binding), target.member),
+        symbol: target.symbol.clone(),
+        library: target.library.clone(),
+        clove: target.clove.clone(),
+        configuration: target.configuration.clone(),
+        framework: target.framework,
+        parameters,
+        return_type,
+    })
 }
 
 /// The native carrier of one checked foreign parameter or result type.

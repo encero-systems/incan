@@ -30,6 +30,7 @@ use crate::generator_adapters::is_generator_adapter;
 use crate::generator_consumers::is_generator_consumer;
 use crate::generators::{generator_collect, generator_runtime_call, generator_shape};
 use crate::hashed_collections::collection_length;
+use crate::helper_sites::HelperSite;
 use crate::layout_types::shared_receiver_type;
 use crate::list_iteration::{list_root_place, shared_sequence_receiver};
 use crate::list_values::{
@@ -426,7 +427,9 @@ pub fn lower_list_method(
             operands.push(borrowed_list_argument(builder, arguments, index + 1, false, span)?);
         } else {
             match arguments[index + 1].as_one() {
-                Some(value) => operands.push(boundary_operand(builder, value, parameter, span)?),
+                Some(value) => operands.push(builder.at_helper_site(HelperSite::Input(index + 1), |builder| {
+                    boundary_operand(builder, value, parameter, span)
+                })?),
                 None => return Err("unsupported Body IR list method spread argument".into()),
             }
         }

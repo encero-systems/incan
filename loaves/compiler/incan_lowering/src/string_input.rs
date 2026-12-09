@@ -97,6 +97,8 @@ pub fn synthetic_builder(program: ProgramContext, frame: SyntheticFrame) -> Buil
         function_pointer_locals: Vec::new(),
         name: frame.name,
         synthesized: Vec::new(),
+        helper_sites: Vec::new(),
+        guarded_methods: Default::default(),
         materialized_closures: Vec::new(),
         step_element: None,
         anchor: None,

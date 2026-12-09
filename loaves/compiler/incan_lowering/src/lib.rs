@@ -85,6 +85,7 @@ mod generic_callables;
 mod generic_enums;
 mod generic_layouts;
 mod hashed_collections;
+mod helper_sites;
 mod instance_products;
 mod iterator_methods;
 mod json_builtins;

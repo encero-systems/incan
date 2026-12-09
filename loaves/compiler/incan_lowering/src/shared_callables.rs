@@ -39,12 +39,13 @@ pub fn shared_sdk_operands(
         return Err("invalid Body IR shared callable argument slots".into());
     }
     let mut result = Vec::with_capacity(values.len());
-    for (ty, value) in types.iter().zip(values) {
+    let site = builder.helper_site_suffix();
+    for (slot, (ty, value)) in types.iter().zip(values).enumerate() {
         let PlanType::SharedCallable(signature) = ty else {
             result.push(value);
             continue;
         };
-        let name = format!("__incan_shared_callable_{}_{}", builder.name, builder.synthesized.len());
+        let name = format!("__incan_shared_callable_{}{site}_a{slot}", builder.name);
         builder.synthesized.push(shared_constructor(&name, signature, span));
         let target = temporary(builder, ty.clone(), span);
         terminate_call(builder, CalleeKind::Planned(name), vec![value], target.clone(), span);

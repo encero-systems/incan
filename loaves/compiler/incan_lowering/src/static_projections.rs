@@ -104,7 +104,7 @@ pub(crate) fn write_projected_static(
     let global = destination.global().ok_or("missing Body IR static write identity")?;
     let ty = computed_static_type(builder, destination, global)?;
     let replacement = temporary(builder, ty, span);
-    lower_local_assignment(module, builder, replacement.clone(), value, span)?;
+    lower_local_assignment(module, builder, replacement.clone(), None, value, span)?;
     let owned = builder.owned.contains(&replacement.local);
     let output = temporary(builder, PlanType::Unit, span);
     let (callee, operands) = project_mutation(
@@ -154,7 +154,11 @@ fn project_mutation(
     let original_count = inputs.len();
     let mut operands = inputs;
     let place = projection_inputs(builder, source, root, &mut operands, span)?;
-    let name = format!("{}__incan_projected_write_{}", builder.name, builder.synthesized.len());
+    let name = format!(
+        "{}__incan_projected_write{}",
+        builder.name,
+        builder.static_helper_suffix(slot)
+    );
     let mut types = vec![root_parameter];
     for operand in &operands {
         types.push(value_type(builder, operand)?);
@@ -205,6 +209,7 @@ fn project_mutation(
     merge_instance_requests(&mut builder.instances, &frame.instances);
     builder.externals.extend(frame.externals);
     builder.synthesized.extend(frame.synthesized);
+    builder.guarded_methods.append(&mut frame.guarded_methods);
     synthesize(
         builder,
         Function::new(

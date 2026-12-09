@@ -172,16 +172,33 @@ async def tally(mut cart: Cart) -> int:
     return len(cart.items)
 
 async def observe(mut cart: Cart) -> int:
+    if true:
+        await pause()
     return await tally(cart)
 "#;
     let plans = planned(source)?;
     let tally = function(&plans, "__incan_async_body_tally")?;
     assert!(tally.contains("ModelMutRef(") && tally.contains("Await("), "{tally}");
-    let (_, future) = plans
+    let constructors: Vec<_> = plans
         .iter()
-        .find(|(name, _)| name.starts_with("__incan_future_ctor_") && name.contains("observe"))
+        .filter(|(name, _)| name.starts_with("__incan_future_ctor_") && name.contains("observe"))
+        .collect();
+    assert_eq!(constructors.len(), 2);
+    let (name, future) = constructors
+        .into_iter()
+        .find(|(_, plan)| plan.contains("ModelMutRef("))
         .ok_or("missing ordinary caller's tally future constructor")?;
-    assert!(future.contains("ModelMutRef("), "{future}");
+    let edited = planned(&source.replace("if true:", "if false:"))?;
+    assert_eq!(
+        edited
+            .iter()
+            .filter(|(name, _)| name.starts_with("__incan_future_ctor_") && name.contains("observe"))
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>(),
+        [name],
+        "folding away an earlier request changed the later checked helper identity"
+    );
+    assert_eq!(function(&edited, name)?, future);
     // The async runtime requirement is read off the bodies that need it: every async body records it, and an ordinary
     // function records none.
     let module = body_ir_module(&format!(

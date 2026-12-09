@@ -16,17 +16,16 @@ use incan_semantics_core::{
 };
 use internal_models_native::namespace_layout_records::PlanFrameWitness;
 
-use crate::async_::{async_entry, async_test_name, boxed_future_constructor, evaluator_name};
+use crate::async_::{AsyncEvaluator, async_entry, async_test_name, evaluator_name};
 use crate::body_index::BodyIndex;
 use crate::body_positions::indexed_body_positions;
 use crate::checked_values::{indexed_location, location};
 use crate::classes::{body_module_identity, function_name, is_program_entry};
-use crate::decorator_caches::DecoratorFrame;
 use crate::frame_instances::{
     ExternalIndex, FunctionNames, append_synthesized, external_index, frame_name_collision, function_names,
     merge_externals, merge_indexed, named_functions,
 };
-use crate::function_frames::{LoweredFrame, lower_function};
+use crate::function_frames::{LoweredFrame, lower_selected_ordinary_frame};
 use crate::generators::append_generator_constructor;
 use crate::instance_products::{encode_requests, restore_requests};
 use crate::lowering::Inventories;
@@ -247,9 +246,11 @@ fn lower_ordinary_module_frames(
         }
         ordinary += 1;
         let restored_before = admission.restored.len();
-        let (function, runtime, pending, synthesized) =
-            lower_ordinary_frame(context, program, body, unions, frame, intrinsics, keyed, admission)
-                .map_err(|refusal| refusal.in_frame(&body.name, frame.file))?;
+        let wrappers = AsyncWrapperSelection::new(context, body, kind, is_entry_module, tests);
+        let (function, runtime, pending, synthesized, prepared) = lower_ordinary_frame(
+            context, program, body, unions, frame, intrinsics, keyed, admission, &wrappers,
+        )
+        .map_err(|refusal| refusal.in_frame(&body.name, frame.file))?;
         // Only a body that took the keyed route was lowered or looked up; a restored body is not traced.
         if trace && admission.restored.len() == restored_before {
             emit(
@@ -262,37 +263,20 @@ fn lower_ordinary_module_frames(
         if let Some(&existing) = named_functions(names, &inventories.functions, &function.name).first() {
             return Err(frame_name_collision(&inventories.functions[existing], &function).into());
         }
-        let function_position = inventories.functions.len();
+        let wrappers = prepared.unwrap_or_else(|| wrappers.prepare(AsyncEvaluator::from(&*function), intrinsics));
         inventories.functions.push(function);
-        if kind == "library" && body.is_async {
-            let function = &inventories.functions[function_position];
-            inventories.functions.push(
-                boxed_future_constructor(
-                    function_name(context, body),
-                    incan_mir_plan_native::CalleeKind::Planned(function.name.clone()),
-                    function
-                        .parameters
-                        .iter()
-                        .map(|parameter| parameter.ty.clone())
-                        .collect(),
-                    function.return_type.clone(),
-                    function.span.clone(),
-                )?
-                .into(),
-            );
+        if let Some(constructor) = wrappers.export {
+            inventories.functions.push(constructor?.into());
         }
         emitted_frames.record(body, position);
         let helper_count = synthesized.len();
         append_synthesized(&mut inventories.functions, names, synthesized)?;
-        append_async_entry(
-            context,
-            body,
-            function_position,
-            is_entry_module,
-            tests,
-            intrinsics,
-            inventories,
-        )?;
+        if let Some(entry) = wrappers.entry {
+            let (runner, constructor, runtime) = entry?;
+            inventories.functions.push(runner.into());
+            inventories.functions.push(constructor.into());
+            merge_externals(&mut inventories.externals, vec![runtime])?;
+        }
         append_generator_constructor(
             &program.constructors,
             &mut inventories.functions,
@@ -397,7 +381,7 @@ impl ModuleAdmission<'_> {
         });
         self.products.push(member.product.clone());
         frame_product("direct", "ordinary", &frame_label(body));
-        Some((slot.clone(), runtime.clone(), Vec::new(), Vec::new()))
+        Some((slot.clone(), runtime.clone(), Vec::new(), Vec::new(), None))
     }
 
     /// Authorize compact publication only with a complete unplaced roster and authenticated backing bytes.
@@ -442,7 +426,13 @@ impl ModuleAdmission<'_> {
     }
 }
 
-type OrdinaryFrame = (FunctionSlot, Vec<ExternalFunction>, Vec<Instance>, Vec<Function>);
+type OrdinaryFrame = (
+    FunctionSlot,
+    Vec<ExternalFunction>,
+    Vec<Instance>,
+    Vec<Function>,
+    Option<AsyncWrappers>,
+);
 
 /// Lend positioned slots only after every current ordinary body matches the authenticated retained roster.
 fn positioned_slots(
@@ -534,6 +524,7 @@ fn lower_ordinary_frame(
     intrinsics: &mut Vec<EnumDeclaration>,
     keyed: &mut KeyedProducts<'_>,
     admission: &mut ModuleAdmission<'_>,
+    wrappers: &AsyncWrapperSelection,
 ) -> Result<OrdinaryFrame, FrameRefusal> {
     if let Some(lent) = admission.lend_positioned(body) {
         return Ok(lent);
@@ -602,7 +593,7 @@ fn lower_ordinary_frame(
                 ),
             )?;
             frame_product("reused", "ordinary", &frame_label(body));
-            return Ok((function.into(), runtime, requests, frames));
+            return Ok((function.into(), runtime, requests, frames, None));
         }
         // A witnessed body is lowered again although it may have a kept product: name why the product did not fit.
         if tracing_products() {
@@ -630,6 +621,7 @@ fn lower_ordinary_frame(
         inputs.as_ref(),
         NamespaceBodyDemand::OrdinaryFrame { page_miss },
         admission.module_effects.as_mut(),
+        wrappers,
     )
 }
 
@@ -647,24 +639,24 @@ fn lower_fresh_ordinary_frame(
     inputs: Option<&ProductInputs<'_>>,
     demand: NamespaceBodyDemand,
     effects: Option<&mut modules::ModuleEffects>,
+    wrappers: &AsyncWrapperSelection,
 ) -> Result<OrdinaryFrame, FrameRefusal> {
-    let executable = program.recorded.executable(body, demand)?;
     let attempt = enter_producer(
         "compiler",
         "plan-function",
         &owner.identity,
         &format!("body:{}", body.name),
     );
-    let lowered = lower_function(
+    let (lowered, prepared) = lower_selected_ordinary_frame(
         context,
         program,
-        &executable,
+        body,
         unions,
         frame.source,
         frame.file,
         intrinsics,
-        &[],
-        DecoratorFrame::Normal,
+        demand,
+        |evaluator, intrinsics| wrappers.prepare(evaluator, intrinsics),
     )?;
     finish_producer(attempt, "produced");
     record_lowered_ordinary(
@@ -678,7 +670,7 @@ fn lower_fresh_ordinary_frame(
         effects,
     )?;
     let (function, runtime, pending, synthesized) = lowered;
-    Ok((function.into(), runtime, pending, synthesized))
+    Ok((function.into(), runtime, pending, synthesized, prepared))
 }
 
 /// Retain the keyed product of a fresh ordinary frame and report its disposition.
@@ -951,7 +943,7 @@ fn restore_admitted(
         references,
         placement,
     });
-    Admission::Restored((restored.slot, restored.runtime, requests, restored.frames))
+    Admission::Restored((restored.slot, restored.runtime, requests, restored.frames, None))
 }
 
 /// The node positions the page event of `function` recorded, read from this request's page.
@@ -1048,25 +1040,39 @@ fn async_entry_name(context: &BodyIrModule, body: &Body, in_entry: bool, tests: 
     None
 }
 
-/// Add the native function that runs an async `main` or collected async test, when the body is one.
-fn append_async_entry(
-    context: &BodyIrModule,
-    body: &Body,
-    function_position: usize,
-    in_entry: bool,
-    tests: &[String],
-    intrinsics: &mut Vec<EnumDeclaration>,
-    inventories: &mut Inventories,
-) -> Result<(), String> {
-    if let Some(entry_name) = async_entry_name(context, body, in_entry, tests) {
-        let function = &inventories.functions[function_position];
-        let (entry_function, entry_constructor, entry_runtime) =
-            async_entry(context, function, intrinsics, &entry_name)?;
-        inventories.functions.push(entry_function.into());
-        inventories.functions.push(entry_constructor.into());
-        merge_externals(&mut inventories.externals, vec![entry_runtime])?;
+/// Checked roles that require an extra native declaration around an async evaluator.
+struct AsyncWrapperSelection {
+    export: Option<String>,
+    entry: Option<String>,
+}
+
+type AsyncEntry = (Function, Function, ExternalFunction);
+
+/// Entries are committed in their original positions, so an earlier frame refusal still wins.
+struct AsyncWrappers {
+    export: Option<Result<Function, String>>,
+    entry: Option<Result<AsyncEntry, String>>,
+}
+
+impl AsyncWrapperSelection {
+    /// Select wrapper names using the unit and checked source roles.
+    fn new(context: &BodyIrModule, body: &Body, kind: &str, in_entry: bool, tests: &[String]) -> Self {
+        Self {
+            export: (kind == "library" && body.is_async).then(|| function_name(context, body)),
+            entry: async_entry_name(context, body, in_entry, tests),
+        }
     }
-    Ok(())
+
+    /// Use one evaluator ABI for fresh or admitted frames. Helper generation never reads its locals or blocks.
+    fn prepare(&self, evaluator: AsyncEvaluator<'_>, intrinsics: &[EnumDeclaration]) -> AsyncWrappers {
+        AsyncWrappers {
+            export: self
+                .export
+                .as_ref()
+                .map(|name| evaluator.exported_constructor(name.clone())),
+            entry: self.entry.as_ref().map(|name| async_entry(evaluator, intrinsics, name)),
+        }
+    }
 }
 
 /// The few selected source names a complete native Plan needs after releasing its checked context.

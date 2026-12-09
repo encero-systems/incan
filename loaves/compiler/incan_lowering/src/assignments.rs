@@ -5,8 +5,8 @@ use incan_mir_plan_native::{
     assign as plan_assign, place as plan_place, sized_plan_type,
 };
 use incan_semantics_core::body_ir::{
-    AggregateKind, ArgumentElement, BinOp, BodyIrModule, Constant as SourceConstant, HelperOp,
-    Operand as SourceOperand, OwnershipFact, Place as SourcePlace, PlaceElem, Rvalue,
+    AggregateKind, ArgumentElement, BinOp, BodyIrModule, Constant as SourceConstant, HelperOp, LocalId,
+    Operand as SourceOperand, OwnershipFact, Place as SourcePlace, PlaceElem, PlaceRoot, Rvalue,
 };
 
 use crate::async_::is_future;
@@ -63,9 +63,10 @@ pub fn lower_assignment(
     value: &Rvalue,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    if let Some(global) = destination.global() {
-        return write_static(module, builder, destination, global, value, span);
-    }
+    let binding = match &destination.root {
+        PlaceRoot::Local(local) => *local,
+        PlaceRoot::Global(global) => return write_static(module, builder, destination, global, value, span),
+    };
     // RFC 164: a write through a whole exclusive reference (`*x = value`) replaces its referent; it is no element,
     // index or field write.
     let through_reference = matches!(destination.projection.as_slice(), [PlaceElem::Deref]);
@@ -115,7 +116,7 @@ pub fn lower_assignment(
         let arguments = [ArgumentElement::One(left.clone()), ArgumentElement::One(right.clone())];
         return lower_runtime_helper(builder, helper, &arguments, &Some(destination.clone()), span);
     }
-    lower_local_assignment(module, builder, target.clone(), value, span)?;
+    lower_local_assignment(module, builder, target.clone(), Some(binding), value, span)?;
     inherit_borrowed_item(builder, &target, value);
     Ok(())
 }
@@ -143,10 +144,13 @@ pub fn assignment_place(builder: &mut Builder, destination: &SourcePlace, span: 
 }
 
 /// Handle callable and iteration bindings before assigning an ordinary stored value with checked ownership.
+/// Closure construction requires the checked local that owns the expression. Synthetic replacement slots have
+/// no binding and only store already-evaluated values.
 pub fn lower_local_assignment(
     module: &BodyIrModule,
     builder: &mut Builder,
     target: Place,
+    binding: Option<LocalId>,
     value: &Rvalue,
     span: &SourceSpan,
 ) -> Result<(), String> {
@@ -168,7 +172,8 @@ pub fn lower_local_assignment(
     if let Rvalue::Closure { params, .. } = value
         && let Some(item) = source_function_item(module, builder, value, span)?
     {
-        let item = crate::callable_adapters::adapt_item(builder, &target, item, params, span)?;
+        let binding = binding.ok_or("invalid Body IR named callable without a checked expression binding")?;
+        let item = crate::callable_adapters::adapt_item(builder, &target, binding, item, params, span)?;
         return assign_function_item(builder, target, item, span);
     }
     match value {
@@ -178,6 +183,7 @@ pub fn lower_local_assignment(
             body,
         } => {
             let closure = ClosureExpression {
+                binding: binding.ok_or("invalid Body IR closure without a checked expression binding")?,
                 parameters: params,
                 captures: captured_operands,
                 capture_locals: &body.capture_locals,
@@ -524,7 +530,7 @@ fn element_assignment(
         return exclusive_view_element_assignment(module, builder, destination, value, &ty, span);
     }
     let replacement = temporary(builder, ty.clone(), span);
-    lower_local_assignment(module, builder, replacement.clone(), value, span)?;
+    lower_local_assignment(module, builder, replacement.clone(), None, value, span)?;
     let owned = builder.owned.contains(&replacement.local);
     let argument = element_plan_operand(builder, read_place(replacement, owned, span), &ty, span)?;
     let last = destination.projection.len() - 1;
@@ -587,7 +593,7 @@ fn exclusive_view_element_assignment(
         return Err("unsupported Body IR write through a shared stored view".into());
     }
     let replacement = temporary(builder, referent.clone(), span);
-    lower_local_assignment(module, builder, replacement.clone(), value, span)?;
+    lower_local_assignment(module, builder, replacement.clone(), None, value, span)?;
     let owned = builder.owned.contains(&replacement.local);
     let argument = element_plan_operand(builder, read_place(replacement, owned, span), &referent, span)?;
     let slot_reference = mutable_element_place(builder, destination, span)?;

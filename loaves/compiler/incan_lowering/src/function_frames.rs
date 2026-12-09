@@ -1,8 +1,8 @@
 //! Lower one function: its body builder, frame parameters, locals, scopes, and entrypoint effects.
 
 use incan_mir_plan_native::{
-    Constant, EnumDeclaration, ExternalFunction, Function, Local, Parameter, PlanType, RvalueKind, SourceSpan,
-    TerminatorKind, assign as plan_assign, place as plan_place,
+    Constant, EnumDeclaration, ExternalFunction, Function, GenericLoan, Local, NativeAttribute, Parameter, PlanType,
+    RvalueKind, SourceSpan, TerminatorKind, assign as plan_assign, place as plan_place,
 };
 use incan_semantics_core::body_ir::{
     Body, BodyIrModule, CallableParam, EntrypointEffect, EnumDeclaration as SourceEnumDeclaration, LocalDecl,
@@ -10,10 +10,10 @@ use incan_semantics_core::body_ir::{
 };
 use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess, IncanType};
 
-use crate::async_::{evaluator_name, future_type, integer_entry, is_future};
+use crate::async_::{AsyncEvaluator, evaluator_name, future_type, integer_entry, is_future};
 use crate::attributes::native_attributes;
 use crate::builtin_calls::validate_exact_float;
-use crate::call_arguments::{lacks_exclusive_parameter, owned_collection, stored_parameter_type};
+use crate::call_arguments::{lacks_exclusive_parameter, owned_collection, stored_parameter_type_for_frame};
 use crate::checked_values::{builder_location, indexed_location, line_starts, location};
 use crate::classes::{body_module_identity, body_type_bindings, frame_type, function_name, is_program_entry};
 use crate::closures::{
@@ -29,13 +29,14 @@ use crate::generators::{generator_shape, producer_frame, producer_name};
 use crate::layout_types::native_source_type;
 use crate::list_iteration::frozen_list_snapshot_type;
 use crate::lists::{list_iterator_locals, list_parameter_type, taking_iterator_locals};
+use crate::namespace_executable::NamespaceBodyDemand;
 use crate::native_type_identity::ConstructorIndex;
 use crate::pair_generators::{pair_generator_locals, pair_generator_type};
 use crate::plan_indices::plan_index;
 use crate::program_context::ProgramContext;
 use crate::redo_counts::record_lowering;
 use crate::result_requirements::validate_result_requirements;
-use crate::signature_lifetimes::{NominalSignatureKey, signature_lifetimes};
+use crate::signature_lifetimes::{NominalSignatureKey, SignatureLoans, signature_lifetimes};
 use crate::statements::{is_nominal_type, is_owned_callable, lower_block};
 use crate::text_plan::owned_literal;
 use crate::traits::append_default_type_bindings;
@@ -46,14 +47,45 @@ use crate::unions::retain_body_unions;
 /// A lowered frame with the runtime externals it calls, the instances it requests and the functions it lifted.
 pub type LoweredFrame = (Function, Vec<ExternalFunction>, Vec<Instance>, Vec<Function>);
 
-/// The checked frame storage a body's builder starts from.
-struct FrameStart<'a> {
-    parameters: &'a [Parameter],
+/// The checked callable's native ABI, source location, and decorator role. It owns no executable storage.
+pub(crate) struct FrameDeclaration {
+    parameters: Vec<Parameter>,
     return_type: PlanType,
+    producer: Result<Option<ProducerDeclaration>, String>,
     selected_name: String,
     cached_decorator: i64,
     initializing_decorator: Option<CanonicalSymbolId>,
     span: SourceSpan,
+    is_async: bool,
+    program_entry: bool,
+    integer_entry: Option<String>,
+    attributes: Vec<NativeAttribute>,
+    retained_result_source: i64,
+    signature_loans: Result<FrameSignatureLoans, String>,
+}
+
+/// The generator's checked native symbol and hidden yield input, shared by frame storage and the native signature.
+struct ProducerDeclaration {
+    name: String,
+    yield_parameter: Parameter,
+}
+
+/// Lifetime inputs of the frame's native declaration. They can be prepared from the checked signature alone.
+#[derive(Default)]
+struct FrameSignatureLoans {
+    lifetimes: SignatureLoans,
+    generic: Vec<GenericLoan>,
+}
+
+/// Inputs moved or borrowed from a declaration to open an executable builder.
+struct FrameStart<'a> {
+    parameters: &'a [Parameter],
+    return_type: &'a PlanType,
+    generator: bool,
+    selected_name: String,
+    cached_decorator: i64,
+    initializing_decorator: Option<CanonicalSymbolId>,
+    span: &'a SourceSpan,
 }
 
 /// Build a concrete frame and retain its instance requests and lifted functions.
@@ -73,7 +105,142 @@ pub fn lower_function(
     type_arguments: &[IncanType],
     role: DecoratorFrame,
 ) -> Result<LoweredFrame, crate::method_refusals::FrameRefusal> {
-    // 1. Validate the source role and declared ABI before creating executable storage.
+    let declaration = prepare_frame_declaration(
+        module,
+        program,
+        body,
+        unions,
+        source,
+        file,
+        intrinsics,
+        type_arguments,
+        role,
+        body.is_generator(),
+    )?;
+    lower_frame_body(
+        module,
+        program,
+        body,
+        unions,
+        source,
+        file,
+        intrinsics,
+        type_arguments,
+        declaration,
+    )
+}
+
+/// Prepare the ABI from the selected namespace's declaration and generator fact before opening its executable.
+/// Keep executable admission ahead of surfacing any declaration refusal, as on the already materialized route.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lower_selected_ordinary_frame<T>(
+    module: &BodyIrModule,
+    program: &ProgramContext,
+    body: &Body,
+    unions: &[IncanType],
+    source: &str,
+    file: &str,
+    intrinsics: &mut Vec<EnumDeclaration>,
+    demand: NamespaceBodyDemand,
+    prepare_wrappers: impl FnOnce(AsyncEvaluator<'_>, &[EnumDeclaration]) -> T,
+) -> Result<(LoweredFrame, Option<T>), crate::method_refusals::FrameRefusal> {
+    let declaration = prepare_selected_frame_declaration(
+        module,
+        program,
+        body,
+        unions,
+        source,
+        file,
+        intrinsics,
+        &[],
+        DecoratorFrame::Normal,
+    );
+    let wrappers = declaration
+        .as_ref()
+        .ok()
+        .and_then(FrameDeclaration::async_evaluator)
+        .map(|evaluator| prepare_wrappers(evaluator, intrinsics));
+    let executable = program.recorded.executable(body, demand)?;
+    let lowered = lower_frame_body(
+        module,
+        program,
+        &executable,
+        unions,
+        source,
+        file,
+        intrinsics,
+        &[],
+        declaration?,
+    )?;
+    Ok((lowered, wrappers))
+}
+
+/// Prepare the ABI for a selected ordinary or closed frame without opening the checked statements.
+/// The selected planning record authenticates generator ownership for a namespace restored as declarations.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_selected_frame_declaration(
+    module: &BodyIrModule,
+    program: &ProgramContext,
+    body: &Body,
+    unions: &[IncanType],
+    source: &str,
+    file: &str,
+    intrinsics: &[EnumDeclaration],
+    type_arguments: &[IncanType],
+    role: DecoratorFrame,
+) -> Result<FrameDeclaration, crate::method_refusals::FrameRefusal> {
+    let generator = program.recorded.is_generator(body)?;
+    prepare_frame_declaration(
+        module,
+        program,
+        body,
+        unions,
+        source,
+        file,
+        intrinsics,
+        type_arguments,
+        role,
+        generator,
+    )
+}
+
+impl FrameDeclaration {
+    /// Lend the checked location shared by a native frame and the storage it initializes.
+    pub(crate) fn span(&self) -> &SourceSpan {
+        &self.span
+    }
+
+    /// Lend the checked evaluator ABI, including the native symbol used by an entry wrapper.
+    fn async_evaluator(&self) -> Option<AsyncEvaluator<'_>> {
+        if !self.is_async {
+            return None;
+        }
+        let producer = self.producer.as_ref().ok()?.as_ref();
+        Some(AsyncEvaluator {
+            name: producer.map_or(&self.selected_name, |producer| &producer.name),
+            implicit_yield: producer.map(|producer| &producer.yield_parameter),
+            parameters: &self.parameters,
+            output: &self.return_type,
+            span: &self.span,
+        })
+    }
+}
+
+/// Determine an ordinary or instantiated frame's ABI from the checked callable facts and shared layouts.
+/// A generator producer's executable return slot is unit, independently of the declared generator type.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_frame_declaration(
+    module: &BodyIrModule,
+    program: &ProgramContext,
+    body: &Body,
+    unions: &[IncanType],
+    source: &str,
+    file: &str,
+    intrinsics: &[EnumDeclaration],
+    type_arguments: &[IncanType],
+    role: DecoratorFrame,
+    generator: bool,
+) -> Result<FrameDeclaration, crate::method_refusals::FrameRefusal> {
     let constructors: &ConstructorIndex = &program.constructors;
     let nominals = &module.nominal_declarations;
     let enums = &module.enum_declarations;
@@ -102,25 +269,92 @@ pub fn lower_function(
         }
     };
     let declared_type = return_representation(body, declared_carrier)?;
-    let return_type = producer_return_type(constructors, module, body, declared_type.clone(), intrinsics)?;
-    validate_entry_signature(module, body, &return_type, intrinsics)?;
-    let parameters = frame_parameters(
-        constructors,
-        module,
-        body,
-        source,
-        file,
-        intrinsics,
-        body.is_generator(),
-    )?;
-    // 2. Initialize storage and lower the checked executable body.
-    let start = FrameStart {
-        parameters: &parameters,
-        return_type: return_type.clone(),
+    let (return_type, producer) = if generator {
+        validate_producer_parameters(constructors, module, body, intrinsics)?;
+        (
+            PlanType::Unit,
+            producer_declaration(&selected_name, &declared_type, &span).map(Some),
+        )
+    } else {
+        (declared_type, Ok(None))
+    };
+    let program_entry = is_program_entry(module, body);
+    validate_entry_signature(module, body, &return_type, intrinsics, program_entry)?;
+    let parameters = frame_parameters(constructors, module, body, source, file, intrinsics, generator)?;
+    let integer_entry = (program_entry && return_type == PlanType::Int).then(|| function_name(module, body));
+    Ok(FrameDeclaration {
+        parameters,
+        return_type,
+        producer,
         selected_name,
         cached_decorator,
         initializing_decorator,
-        span: span.clone(),
+        span,
+        is_async: body.is_async,
+        program_entry,
+        integer_entry,
+        attributes: native_attributes(body),
+        retained_result_source: retained_result_source(body),
+        signature_loans: prepare_signature_loans(body, program, module, unions, intrinsics, file, type_arguments),
+    })
+}
+
+/// Declare the producer from the checked result carrier, before opening its lexical frame.
+fn producer_declaration(
+    name: &str,
+    declared_type: &PlanType,
+    span: &SourceSpan,
+) -> Result<ProducerDeclaration, String> {
+    let (leaf, depth) = generator_shape(declared_type).ok_or("unsupported Body IR generator return type")?;
+    Ok(ProducerDeclaration {
+        name: producer_name(name),
+        yield_parameter: Parameter {
+            name: "__incan_yield".into(),
+            ty: PlanType::GeneratorYield(leaf, depth),
+            span: span.clone(),
+        },
+    })
+}
+
+/// Emit one checked body against its prepared ABI. Source-order lowering still settles its helper and instance
+/// requests, and signature loan checks retain their original refusal precedence.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lower_frame_body(
+    module: &BodyIrModule,
+    program: &ProgramContext,
+    body: &Body,
+    unions: &[IncanType],
+    source: &str,
+    file: &str,
+    intrinsics: &[EnumDeclaration],
+    type_arguments: &[IncanType],
+    declaration: FrameDeclaration,
+) -> Result<LoweredFrame, crate::method_refusals::FrameRefusal> {
+    let FrameDeclaration {
+        parameters,
+        return_type,
+        producer,
+        selected_name,
+        cached_decorator,
+        initializing_decorator,
+        span,
+        is_async,
+        program_entry,
+        integer_entry: integer_entry_name,
+        attributes,
+        retained_result_source,
+        signature_loans,
+    } = declaration;
+    // ---- Executable locals and blocks ----
+    let generator = !matches!(&producer, Ok(None));
+    let start = FrameStart {
+        parameters: &parameters,
+        return_type: &return_type,
+        generator,
+        selected_name,
+        cached_decorator,
+        initializing_decorator,
+        span: &span,
     };
     let mut builder = body_builder(
         module,
@@ -134,7 +368,7 @@ pub fn lower_function(
         start,
     )?;
     if let Some(access) = direct_view_access(body) {
-        if body.is_generator() {
+        if generator {
             return Err("unsupported Body IR returned view in a generator frame".into());
         }
         // A carried view's carrier is an ordinary owned result whose carrying payload already holds the borrow.
@@ -144,40 +378,40 @@ pub fn lower_function(
         builder.carries_view =
             view.access != IncanInputAccess::Owned && (view.carried.is_some() || !view.component.is_empty());
     }
-    initialize_body_frame(module, body, &mut builder, &parameters, &declared_type, &span)?;
+    // Keep storage and direct-view refusals ahead of the producer's shape refusal.
+    let producer = producer?;
+    initialize_body_frame(
+        module,
+        body,
+        &mut builder,
+        &parameters,
+        producer.as_ref(),
+        program_entry,
+        &span,
+    )?;
     lower_frame_block(module, &mut builder, body)?;
     finish_body_frame(&mut builder, &return_type, &span)?;
-    // 3. Retain the completed frame and any producer or program entry wrappers.
+    // ---- Completed frame and entry wrappers ----
     let mut function = Function::new(
-        builder.name.clone(),
+        std::mem::take(&mut builder.name),
         parameters,
-        return_type.clone(),
+        return_type,
         std::mem::take(&mut builder.locals),
         std::mem::take(&mut builder.blocks),
         span,
     );
-    function.is_async = body.is_async;
-    function.attributes = native_attributes(body);
-    function.retained_result_source = retained_result_source(body);
-    attach_signature_loans(
-        &mut function,
-        body,
-        program,
-        module,
-        unions,
-        intrinsics,
-        file,
-        type_arguments,
-    )?;
-    if body.is_generator() {
-        let Some((leaf, depth)) = generator_shape(&declared_type) else {
-            return Err("unsupported Body IR generator return type".into());
-        };
-        producer_frame(&mut function, builder.generator_handle, &leaf, depth);
-        function.name = producer_name(&function.name);
+    function.is_async = is_async;
+    function.attributes = attributes;
+    function.retained_result_source = retained_result_source;
+    let loans = signature_loans?;
+    function.signature_lifetimes = loans.lifetimes;
+    function.generic_loans = loans.generic;
+    if let Some(producer) = producer {
+        producer_frame(&mut function, builder.generator_handle, producer.yield_parameter);
+        function.name = producer.name;
     }
-    if is_program_entry(module, body) && return_type == PlanType::Int {
-        let entry = integer_entry(&function, function_name(module, body));
+    if let Some(name) = integer_entry_name {
+        let entry = integer_entry(name, &function.name, &function.span);
         builder.synthesized.push(entry);
     }
     Ok((function, builder.externals, builder.instances, builder.synthesized))
@@ -205,29 +439,27 @@ fn finish_body_frame(
     Ok(())
 }
 
-/// Attach the checked return loan and resolve any linked nominal loans against this concrete frame's carriers.
-#[allow(clippy::too_many_arguments)]
-fn attach_signature_loans(
-    function: &mut Function,
+/// Resolve checked return and nominal loans before body demand. Preserve the refusal until body emission finishes.
+fn prepare_signature_loans(
     body: &Body,
     program: &ProgramContext,
     module: &BodyIrModule,
     unions: &[IncanType],
-    intrinsics: &mut Vec<EnumDeclaration>,
+    intrinsics: &[EnumDeclaration],
     file: &str,
     type_arguments: &[IncanType],
-) -> Result<(), crate::method_refusals::FrameRefusal> {
-    // A returned view's result shares its source parameter's loan; instances recompute the same relation.
+) -> Result<FrameSignatureLoans, String> {
+    let mut loans = FrameSignatureLoans::default();
     if let Some(view) = &body.returned_view
         && view.access != IncanInputAccess::Owned
     {
-        function.signature_lifetimes = signature_lifetimes(body, type_arguments)?;
+        loans.lifetimes = signature_lifetimes(body, type_arguments)?;
     }
     if let Some(key) = NominalSignatureKey::for_body(body)
         && let Some(signature) = program.nominal_signatures.get(&key)
     {
         if !signature.lifetimes.is_empty() {
-            function.signature_lifetimes.clone_from(&signature.lifetimes);
+            loans.lifetimes.clone_from(&signature.lifetimes);
         }
         if !signature.linked.is_empty() {
             let arguments = body
@@ -245,10 +477,10 @@ fn attach_signature_loans(
                     )
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            function.generic_loans = signature.linked.iter().map(|loan| loan.plan(&arguments)).collect();
+            loans.generic = signature.linked.iter().map(|loan| loan.plan(&arguments)).collect();
         }
     }
-    Ok(())
+    Ok(loans)
 }
 
 /// Keep the innermost refusing statement's original offset through the native-frame boundary.
@@ -271,8 +503,9 @@ fn validate_entry_signature(
     body: &Body,
     return_type: &PlanType,
     intrinsics: &[EnumDeclaration],
+    program_entry: bool,
 ) -> Result<(), String> {
-    if is_program_entry(module, body) && *return_type != PlanType::Unit {
+    if program_entry && *return_type != PlanType::Unit {
         if (body.is_async || *return_type != PlanType::Int) && !entry_result(module, return_type, intrinsics) {
             return Err("unsupported Body IR non-unit native main".into());
         }
@@ -280,7 +513,7 @@ fn validate_entry_signature(
             return Err("unsupported Body IR non-unit native main parameters".into());
         }
     }
-    if body.is_async && is_program_entry(module, body) && !body.params.is_empty() {
+    if body.is_async && program_entry && !body.params.is_empty() {
         return Err("unsupported Body IR async entry signature".into());
     }
     Ok(())
@@ -344,11 +577,12 @@ fn body_builder(
         &program.constructors,
         module,
         body,
-        &start.return_type,
-        &start.span,
+        start.return_type,
+        start.span,
         source,
         file,
         intrinsics,
+        start.generator,
     )?;
     let module_identity = body_module_identity(body)?;
     let reference_values = reference_value_storage(body, &names, &bindings)?;
@@ -393,6 +627,8 @@ fn body_builder(
         function_pointer_locals: function_pointer_storage(body),
         name: start.selected_name,
         synthesized: Vec::new(),
+        helper_sites: Vec::new(),
+        guarded_methods: Default::default(),
         materialized_closures: Vec::new(),
         step_element: None,
         anchor: None,
@@ -425,19 +661,15 @@ fn initialize_body_frame(
     body: &Body,
     builder: &mut Builder,
     parameters: &[Parameter],
-    declared_type: &PlanType,
+    producer: Option<&ProducerDeclaration>,
+    program_entry: bool,
     span: &SourceSpan,
 ) -> Result<(), String> {
     builder.new_block(span);
-    if body.is_generator() {
-        match generator_shape(declared_type) {
-            Some((leaf, depth)) => {
-                let handle = temporary(builder, PlanType::GeneratorYield(leaf, depth), span);
-                builder.generator_handle = handle.local;
-                builder.owned.push(handle.local);
-            }
-            None => return Err("unsupported Body IR generator return type".into()),
-        }
+    if let Some(producer) = producer {
+        let handle = temporary(builder, producer.yield_parameter.ty.clone(), span);
+        builder.generator_handle = handle.local;
+        builder.owned.push(handle.local);
     }
     for (index, parameter) in parameters.iter().enumerate() {
         let ty = &parameter.ty;
@@ -455,8 +687,7 @@ fn initialize_body_frame(
         initialize_module_statics(builder, &body_module_identity(body)?, span);
     }
     // Only the checked program entry requests panic initialization; other functions named main remain ordinary calls.
-    let entry = is_program_entry(module, body);
-    if entry {
+    if program_entry {
         let initialized = temporary(builder, PlanType::Unit, span);
         external_call(
             builder,
@@ -471,8 +702,8 @@ fn initialize_body_frame(
     for index in 0..parameters.len() {
         validate_exact_float(builder, &plan_place(plan_index(index) + 1, span), span);
     }
-    if entry {
-        if !module.entrypoint_effects.is_empty() && (body.is_async || body.is_generator()) {
+    if program_entry {
+        if !module.entrypoint_effects.is_empty() && (body.is_async || producer.is_some()) {
             return Err("unsupported Body IR producer entrypoint setup effects".into());
         }
         lower_entrypoint_effects(module, builder);
@@ -502,17 +733,13 @@ fn lower_entrypoint_effects(module: &BodyIrModule, builder: &mut Builder) {
     }
 }
 
-/// A generator producer returns unit and holds only owned parameters; ordinary functions retain their declared result.
-fn producer_return_type(
+/// Generator producer frames own the captured parameters that their constructor transfers into them.
+fn validate_producer_parameters(
     constructors: &ConstructorIndex,
     module: &BodyIrModule,
     body: &Body,
-    declared: PlanType,
     intrinsics: &[EnumDeclaration],
-) -> Result<PlanType, String> {
-    if !body.is_generator() {
-        return Ok(declared);
-    }
+) -> Result<(), String> {
     for parameter in &body.params {
         let capture = frame_type(
             constructors,
@@ -522,7 +749,7 @@ fn producer_return_type(
             intrinsics,
             "",
         )?;
-        if stored_parameter_type(body, parameter, capture.clone())? != capture {
+        if stored_parameter_type_for_frame(body, parameter, capture.clone(), true)? != capture {
             return Err(format!(
                 "unsupported Body IR borrowed generator parameter in {}",
                 body.name
@@ -532,7 +759,7 @@ fn producer_return_type(
             return Err("unsupported Body IR borrowed generator receiver".into());
         }
     }
-    Ok(PlanType::Unit)
+    Ok(())
 }
 
 /// Retain the checked reference-value slots after ordinary type substitution. Receiver origins and borrowed
@@ -581,6 +808,7 @@ fn frame_locals(
     source: &str,
     file: &str,
     intrinsics: &[EnumDeclaration],
+    generator: bool,
 ) -> Result<Vec<Local>, String> {
     let iterators = list_iterator_locals(&body.block);
     let taking = taking_iterator_locals(&body.block);
@@ -634,7 +862,7 @@ fn frame_locals(
         for parameter in &body.params {
             if parameter.local == local.id {
                 let represented = parameter_representation(body, local.id.index(), ty)?;
-                ty = stored_parameter_type(body, parameter, represented)?;
+                ty = stored_parameter_type_for_frame(body, parameter, represented, generator)?;
             }
         }
         locals.push(Local {

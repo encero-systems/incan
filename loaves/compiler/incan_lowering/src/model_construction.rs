@@ -21,6 +21,7 @@ use crate::frame::{
     Builder, cleanup_exit, forget_owned, place_type, read_place, temporary, terminate_call, track_rvalue_moves,
     value_type,
 };
+use crate::helper_sites::HelperSite;
 use crate::layout_types::{native_source_type, stored_field_type};
 use crate::list_values::value_operand;
 use crate::models::constructor_index;
@@ -48,7 +49,7 @@ pub fn checked_aggregate(
                 return Err("invalid Body IR enum constructor payload count".into());
             }
             let mut operands = Vec::with_capacity(elements.len());
-            for (element, field_type) in elements.iter().zip(&fields) {
+            for (slot, (element, field_type)) in elements.iter().zip(&fields).enumerate() {
                 let Some(value) = element.as_one() else {
                     return Err("unsupported Body IR spread enum payload".into());
                 };
@@ -67,7 +68,9 @@ pub fn checked_aggregate(
                 } else if ty == PlanType::FrozenStr {
                     operands.push(frozen_operand(builder, value, span)?);
                 } else {
-                    operands.push(boundary_operand(builder, value, &ty, span)?);
+                    operands.push(builder.at_helper_site(HelperSite::Input(slot), |builder| {
+                        boundary_operand(builder, value, &ty, span)
+                    })?);
                 }
             }
             Ok(RvalueKind::Enum(plan_index(owner), plan_index(variant), operands))
@@ -155,7 +158,9 @@ fn tuple_value(
         if let Some(field) = declared
             && (carrier_element(field) || matches!(field, TupleElement::FunctionPointer(_)))
         {
-            operands.push(boundary_operand(builder, value, &tuple_element_type(field), span)?);
+            operands.push(builder.at_helper_site(HelperSite::Input(slot), |builder| {
+                boundary_operand(builder, value, &tuple_element_type(field), span)
+            })?);
             continue;
         }
         if let Some(TupleElement::FrozenStr) = declared {
@@ -214,7 +219,9 @@ fn model_field_operands(
     let mut operands = Vec::with_capacity(elements.len());
     for (slot, element) in elements.iter().enumerate() {
         match element.as_one() {
-            Some(value) => operands.push(model_field_operand(builder, index, slot, value, span)?),
+            Some(value) => operands.push(builder.at_helper_site(HelperSite::Input(slot), |builder| {
+                model_field_operand(builder, index, slot, value, span)
+            })?),
             None => return Err("unsupported Body IR spread model field".into()),
         }
     }

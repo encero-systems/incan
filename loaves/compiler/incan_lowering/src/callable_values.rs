@@ -415,7 +415,11 @@ fn pointer_callable_owner(
     span: &SourceSpan,
 ) -> Result<Place, String> {
     closure_arguments(signature)?;
-    let name = format!("__incan_pointer_closure_{}_{}", builder.name, builder.synthesized.len());
+    let name = format!(
+        "__incan_pointer_closure_{}{}",
+        builder.name,
+        builder.helper_site_suffix()
+    );
     synthesize(builder, pointer_forwarder(&name, signature, span));
     let constructor = format!("{name}_new");
     let captures = [PlanType::FunctionPointer(signature.to_vec())];
@@ -455,9 +459,9 @@ fn borrowed_callable_argument(
     let source = callable_object(builder, callable, signature, span)?;
     let capture = value_type(builder, &source)?;
     let name = format!(
-        "__incan_borrowed_callable_{}_{}",
+        "__incan_borrowed_callable_{}{}",
         builder.name,
-        builder.synthesized.len()
+        builder.helper_site_suffix()
     );
     synthesize(
         builder,

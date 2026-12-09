@@ -1,5 +1,7 @@
 //! Shared native frame storage, ownership transfers, and unwinding calls.
 
+use std::collections::BTreeSet;
+
 use incan_mir_plan_native::{
     BasicBlock, Callee, CalleeKind, Constant, EnumDeclaration, ExternalFunction, FieldProjection, Function, Local,
     Operand, OperandKind, Place, PlanType, Projection, RvalueKind, SourceSpan, Statement, Terminator, TerminatorKind,
@@ -78,6 +80,10 @@ pub struct Builder {
     pub function_pointer_locals: Vec<i64>,
     pub name: String,
     pub synthesized: Vec<Function>,
+    /// Current path of checked positions inside this frame, used to identify its generated declarations.
+    pub(crate) helper_sites: Vec<crate::helper_sites::HelperSite>,
+    /// Methods selected from checked static storage and its guard policy in this frame and lifted children.
+    pub(crate) guarded_methods: BTreeSet<String>,
     pub materialized_closures: Vec<i64>,
     pub step_element: Option<PlanType>,
     pub anchor: Option<SourceSpan>,

@@ -135,7 +135,7 @@ pub fn construct_boxed_future(
     destination: Place,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let name = format!("__incan_future_ctor_{}_{}", builder.name, builder.synthesized.len());
+    let name = format!("__incan_future_ctor_{}{}", builder.name, builder.helper_site_suffix());
     let constructor = boxed_future_constructor(name.clone(), callee, types, output, span.clone())?;
     builder.synthesized.push(constructor);
     forget_moved_arguments(builder, &arguments);
@@ -259,27 +259,66 @@ pub fn await_future(builder: &mut Builder, future: Place, destination: Place, sp
     Ok(())
 }
 
+/// The part of an evaluator declaration needed by its constructor or executor wrapper.
+#[derive(Clone, Copy)]
+pub(crate) struct AsyncEvaluator<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) implicit_yield: Option<&'a Parameter>,
+    pub(crate) parameters: &'a [Parameter],
+    pub(crate) output: &'a PlanType,
+    pub(crate) span: &'a SourceSpan,
+}
+
+impl<'a> From<&'a Function> for AsyncEvaluator<'a> {
+    /// Lend the signature of an authenticated, already lowered record.
+    fn from(function: &'a Function) -> Self {
+        Self {
+            name: &function.name,
+            implicit_yield: None,
+            parameters: &function.parameters,
+            output: &function.return_type,
+            span: &function.span,
+        }
+    }
+}
+
+impl AsyncEvaluator<'_> {
+    /// Export the boxed-future ABI under the checked public name.
+    pub(crate) fn exported_constructor(self, name: String) -> Result<Function, String> {
+        boxed_future_constructor(
+            name,
+            CalleeKind::Planned(self.name.to_owned()),
+            self.implicit_yield
+                .into_iter()
+                .chain(self.parameters)
+                .map(|parameter| parameter.ty.clone())
+                .collect(),
+            self.output.clone(),
+            self.span.clone(),
+        )
+    }
+}
+
 /// Return the coroutine's checked output through the native function `entry_name`, preserving Result termination
 /// after executor setup: `main` for a program, the test wrapper for an async test.
-pub fn async_entry(
-    _module: &BodyIrModule,
-    body: &Function,
-    intrinsics: &mut Vec<EnumDeclaration>,
+pub(crate) fn async_entry(
+    evaluator: AsyncEvaluator<'_>,
+    intrinsics: &[EnumDeclaration],
     entry_name: &str,
 ) -> Result<(Function, Function, ExternalFunction), String> {
-    let span = &body.span;
-    let future = PlanType::Future(vec![body.return_type.clone()]);
+    let span = evaluator.span;
+    let future = PlanType::Future(vec![evaluator.output.clone()]);
     let constructor = boxed_future_constructor(
         format!("__incan_{entry_name}_future"),
-        CalleeKind::Planned(body.name.clone()),
+        CalleeKind::Planned(evaluator.name.to_owned()),
         Vec::new(),
-        body.return_type.clone(),
+        evaluator.output.clone(),
         span.clone(),
     )?;
     let mut path = "incan_native_runtime::run_future_entry";
     let mut arguments = vec![future.clone()];
-    if body.return_type != PlanType::Unit {
-        let PlanType::Enum(owner, _) = &body.return_type else {
+    if *evaluator.output != PlanType::Unit {
+        let PlanType::Enum(owner, _) = evaluator.output else {
             return Err("unsupported Body IR async main output".into());
         };
         let index = carrier_position(*owner);
@@ -328,7 +367,7 @@ pub fn async_entry(
     ];
     let locals = vec![
         Local {
-            ty: body.return_type.clone(),
+            ty: evaluator.output.clone(),
             span: span.clone(),
         },
         Local {
@@ -339,7 +378,7 @@ pub fn async_entry(
     let entry = Function::new(
         entry_name.to_string(),
         Vec::new(),
-        body.return_type.clone(),
+        evaluator.output.clone(),
         locals,
         blocks,
         span.clone(),
@@ -348,7 +387,7 @@ pub fn async_entry(
         path: path.into(),
         type_arguments: arguments,
         parameters: vec![future],
-        return_type: body.return_type.clone(),
+        return_type: evaluator.output.clone(),
         span: span.clone(),
     };
     Ok((entry, constructor, external))
@@ -388,12 +427,11 @@ pub fn is_future(ty: &PlanType) -> bool {
     matches!(ty, PlanType::Future(_))
 }
 
-/// Run the checked integer main for its effects; its value is program metadata, never the process exit code.
-pub fn integer_entry(body: &Function, entry_name: String) -> Function {
-    let span = &body.span;
+/// Emit the checked integer entry's wrapper. Its return value is program metadata rather than a process exit code.
+pub fn integer_entry(entry_name: String, evaluator: &str, span: &SourceSpan) -> Function {
     let call = TerminatorKind::Call(
         Callee {
-            kind: CalleeKind::Planned(body.name.clone()),
+            kind: CalleeKind::Planned(evaluator.to_owned()),
             span: span.clone(),
         },
         Vec::new(),
@@ -411,7 +449,7 @@ pub fn integer_entry(body: &Function, entry_name: String) -> Function {
                 span: span.clone(),
             },
             Local {
-                ty: body.return_type.clone(),
+                ty: PlanType::Int,
                 span: span.clone(),
             },
         ],

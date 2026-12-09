@@ -246,7 +246,7 @@ fn predicate_function(
     signature: &[PlanType],
     span: &SourceSpan,
 ) -> Result<String, String> {
-    let name = format!("{}__incan_frozen_key_{}", builder.name, builder.synthesized.len());
+    let name = format!("{}__incan_frozen_key{}", builder.name, builder.helper_site_suffix());
     let parameters = ["stored", "probe"]
         .into_iter()
         .zip(signature)

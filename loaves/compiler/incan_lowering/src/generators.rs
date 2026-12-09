@@ -89,8 +89,8 @@ pub fn generator_element(leaf: &ListLeaf, depth: i64) -> PlanType {
     PlanType::List(leaf.clone(), depth)
 }
 
-/// Move the implicit yield handle into parameter slot one after lowering the ordinary Body IR frame.
-pub fn producer_frame(function: &mut Function, handle: i64, leaf: &ListLeaf, depth: i64) {
+/// Move the implicit yield handle into slot one and attach its checked declaration.
+pub fn producer_frame(function: &mut Function, handle: i64, yield_parameter: Parameter) {
     // Body IR's local mapping remains unchanged during lowering. Only the completed plan is permuted, so the implicit
     // runtime argument never impersonates a checked source local or changes evaluation order.
     let handle_slot = table_position(handle);
@@ -99,14 +99,7 @@ pub fn producer_frame(function: &mut Function, handle: i64, leaf: &ListLeaf, dep
     } else {
         function.locals[1] = function.locals[handle_slot].clone();
     }
-    function.parameters.insert(
-        0,
-        Parameter {
-            name: "__incan_yield".into(),
-            ty: PlanType::GeneratorYield(leaf.clone(), depth),
-            span: function.span.clone(),
-        },
-    );
+    function.parameters.insert(0, yield_parameter);
     for block in &mut function.blocks {
         for statement in &mut block.statements {
             swap_statement(&mut statement.kind, handle);

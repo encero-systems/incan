@@ -24,6 +24,7 @@ use crate::frame::{
 use crate::frozen_equality::{borrow_frozen, frozen_place, frozen_reference_type};
 use crate::generators::is_generator_type;
 use crate::generators::{generator_reference, is_generator_reference};
+use crate::helper_sites::HelperSite;
 use crate::layout_types::native_source_type;
 use crate::list_iteration::list_root_place;
 use crate::list_methods::materialized_receiver;
@@ -238,14 +239,11 @@ pub fn ordered_slot_operands(
                 match &elements[index + policy.offset] {
                     ArgumentElement::One(value) => {
                         let access = argument_access(&policy.accesses, count, index)?;
-                        operands.push(call_argument_operand(
-                            builder,
-                            value,
-                            &types[index],
-                            span,
-                            policy.owned,
-                            access,
-                        )?);
+                        operands.push(
+                            builder.at_helper_site(HelperSite::Input(index + policy.offset), |builder| {
+                                call_argument_operand(builder, value, &types[index], span, policy.owned, access)
+                            })?,
+                        );
                     }
                     _ => return Err("unsupported Body IR named or spread ArgumentElement".into()),
                 }
@@ -280,7 +278,9 @@ fn resolved_slot_operands(
         match elements[index + policy.offset].as_one() {
             Some(value) => {
                 let access = argument_access(&policy.accesses, count, slot)?;
-                operands[slot] = call_argument_operand(builder, value, &types[slot], span, policy.owned, access)?;
+                operands[slot] = builder.at_helper_site(HelperSite::Input(slot + policy.offset), |builder| {
+                    call_argument_operand(builder, value, &types[slot], span, policy.owned, access)
+                })?;
             }
             None => return Err("unsupported Body IR named or spread ArgumentElement".into()),
         }

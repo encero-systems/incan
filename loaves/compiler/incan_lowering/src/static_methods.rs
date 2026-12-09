@@ -134,9 +134,9 @@ pub fn lower_static_sdk_method(
         ordered_slot_operands(builder, &target.binding, arguments, &ordinary_types, span, &policy)?
     };
     let name = format!(
-        "{}__incan_static_sdk_{slot}_{}",
+        "{}__incan_static_sdk{}",
         builder.name,
-        builder.synthesized.len()
+        builder.static_helper_suffix(slot)
     );
     let forwarder = static_sdk_forwarder(&name, &path, &type_arguments, &parameters, &result, span);
     builder.synthesized.push(forwarder);
@@ -398,9 +398,9 @@ pub fn lower_static_method_body(
         }
         let root_reference = shared_receiver_type(owner)?;
         let wrapper = format!(
-            "{}__incan_static_projection_{slot}_{}",
+            "{}__incan_static_projection{}",
             builder.name,
-            builder.synthesized.len()
+            builder.static_helper_suffix(slot)
         );
         let forwarder = static_projection_forwarder(&wrapper, &symbol, root_reference, fields, &inputs, &result, span);
         synthesize(builder, forwarder);

@@ -22,6 +22,7 @@ use crate::frame::{
     terminate_call, track_rvalue_moves,
 };
 use crate::hashed_collections::cloned_collection;
+use crate::helper_sites::HelperSite;
 use crate::layout_types::shared_receiver_type;
 use crate::list_values::{list_base_place, list_borrow, list_index_operand, value_operand};
 use crate::lists::{is_list, list_element, require_list_shape};
@@ -123,7 +124,7 @@ pub fn lower_enum_match(
     let mark = builder.released.len();
     let mut arm_ends: Vec<i64> = Vec::new();
     let mut arm_owners: Vec<Vec<i64>> = Vec::new();
-    for arm in arms {
+    for (index, arm) in arms.iter().enumerate() {
         let selected = builder.new_block(span);
         let missed = builder.new_block(span);
         let next_arm = builder.new_block(span);
@@ -143,7 +144,9 @@ pub fn lower_enum_match(
             owners: &owners,
             mark,
         };
-        let consumed = lower_matched_arm(module, builder, arm, &arm_target, source.local, next_arm, span)?;
+        let consumed = builder.at_helper_site(HelperSite::MatchArm(index), |builder| {
+            lower_matched_arm(module, builder, arm, &arm_target, source.local, next_arm, span)
+        })?;
         if let Some(owned) = consumed.ended {
             arm_ends.push(plan_index(builder.current));
             arm_owners.push(owned);
@@ -195,7 +198,9 @@ fn lower_selected_static_match(
             owners: &incoming,
             mark,
         };
-        let outcome = lower_matched_arm(module, builder, arm, &arm_target, selected.scratch(), missed, span)?;
+        let outcome = builder.at_helper_site(HelperSite::MatchArm(index), |builder| {
+            lower_matched_arm(module, builder, arm, &arm_target, selected.scratch(), missed, span)
+        })?;
         if let Some(owners) = outcome.ended {
             arm_ends.push(plan_index(builder.current));
             arm_owners.push(owners);
@@ -240,7 +245,9 @@ fn lower_matched_arm(
     next_arm: i64,
     span: &SourceSpan,
 ) -> Result<ArmOutcome, String> {
-    let guard = lower_arm_guard(module, builder, arm, destination.owners, scrutinee, next_arm, span)?;
+    let guard = builder.at_helper_site(HelperSite::MatchGuard, |builder| {
+        lower_arm_guard(module, builder, arm, destination.owners, scrutinee, next_arm, span)
+    })?;
     lower_enum_arm_body(module, builder, arm)?;
     if builder.closed[builder.current] {
         return Ok(ArmOutcome { guard, ended: None });
@@ -600,7 +607,7 @@ fn lower_structural_match(
     let mark = builder.released.len();
     let mut arm_ends: Vec<i64> = Vec::new();
     let mut arm_owners: Vec<Vec<i64>> = Vec::new();
-    for arm in arms {
+    for (index, arm) in arms.iter().enumerate() {
         let selected = builder.new_block(span);
         let missed = builder.new_block(span);
         let next_arm = builder.new_block(span);
@@ -618,7 +625,9 @@ fn lower_structural_match(
             owners: &owners,
             mark,
         };
-        let consumed = lower_matched_arm(module, builder, arm, &arm_target, source.local, next_arm, span)?;
+        let consumed = builder.at_helper_site(HelperSite::MatchArm(index), |builder| {
+            lower_matched_arm(module, builder, arm, &arm_target, source.local, next_arm, span)
+        })?;
         if let Some(owned) = consumed.ended {
             arm_ends.push(plan_index(builder.current));
             arm_owners.push(owned);
@@ -658,8 +667,8 @@ fn lower_arm_guard(
     let Some(guard) = &arm.guard else {
         return Ok(consumed);
     };
-    for statement in &arm.guard_stmts {
-        lower_statement(module, builder, statement)?;
+    for (index, statement) in arm.guard_stmts.iter().enumerate() {
+        lower_statement(module, builder, statement, index)?;
         if builder.closed[builder.current] {
             return Err("unsupported Body IR diverging match guard".into());
         }
@@ -916,8 +925,8 @@ fn structural_binding_carrier(ty: &PlanType) -> bool {
 
 /// Borrow the retained arm's statements and stop once its control flow terminates.
 fn lower_enum_arm_body(module: &BodyIrModule, builder: &mut Builder, arm: &MatchArm) -> Result<(), String> {
-    for statement in &arm.body_stmts {
-        lower_statement(module, builder, statement)?;
+    for (index, statement) in arm.body_stmts.iter().enumerate() {
+        lower_statement(module, builder, statement, index)?;
         if builder.closed[builder.current] {
             return Ok(());
         }

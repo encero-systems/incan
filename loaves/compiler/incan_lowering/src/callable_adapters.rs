@@ -1,7 +1,7 @@
 //! Native forwarding items for function values with authored input contracts.
 
 use incan_mir_plan_native::{CalleeKind, Function, Local, Parameter, PlanType, RvalueKind, SourceSpan, assign, place};
-use incan_semantics_core::body_ir::{CallableParam, Operand, OwnershipFact};
+use incan_semantics_core::body_ir::{CallableParam, LocalId, Operand, OwnershipFact};
 use incan_semantics_core::{IncanInputAccess, IncanType};
 
 use crate::call_arguments::owned_collection;
@@ -28,10 +28,11 @@ enum ForwardedCallable {
 }
 
 /// Forward a checked named item only when its native input frame differs from the explicit destination.
-/// A matching frame keeps the original function item, including its identity and every invocation.
+/// A matching frame keeps the original function item. The checked expression binding identifies any forwarder.
 pub(crate) fn adapt_item(
     builder: &mut Builder,
     destination: &incan_mir_plan_native::Place,
+    binding: LocalId,
     item: FunctionItem,
     source: &[CallableParam],
     span: &SourceSpan,
@@ -59,7 +60,7 @@ pub(crate) fn adapt_item(
         .iter()
         .map(|parameter| parameter.input_access)
         .collect::<Vec<_>>();
-    let name = format!("__incan_callable_inputs_{}_{}", builder.name, builder.synthesized.len());
+    let name = format!("__incan_callable_inputs_{}_{}", builder.name, binding.0);
     let target = function_item_callee(builder, &item.0, span).kind;
     let source = source.iter().map(|parameter| parameter.input_access);
     let forwarded = forward_callable(
@@ -129,9 +130,9 @@ pub(crate) fn adapt_held(
         (value_type(builder, &operand)?, operand, true)
     };
     let name = format!(
-        "__incan_held_callable_inputs_{}_{}",
+        "__incan_held_callable_inputs_{}{}",
         builder.name,
-        builder.synthesized.len()
+        builder.helper_site_suffix()
     );
     let forwarded = forward_callable(
         builder,

@@ -102,9 +102,9 @@ impl StaticObservation {
         observe: impl FnOnce(&mut Builder, Place) -> Result<Operand, String>,
     ) -> Result<Place, String> {
         let name = format!(
-            "{}__incan_static_observation_{}",
+            "{}__incan_static_observation{}",
             builder.name,
-            builder.synthesized.len()
+            builder.static_helper_suffix(self.slot)
         );
         let callee = guarded_static_call(builder, self.slot, name.clone(), false)?;
         let parameters: Vec<_> = std::iter::once(self.receiver)
@@ -144,6 +144,7 @@ impl StaticObservation {
         emitted?;
         builder.externals.append(&mut observer.externals);
         builder.synthesized.append(&mut observer.synthesized);
+        builder.guarded_methods.append(&mut observer.guarded_methods);
         builder.synthesized.push(Function::new(
             name,
             parameters,

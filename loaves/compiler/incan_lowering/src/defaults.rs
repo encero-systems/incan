@@ -13,6 +13,7 @@ use crate::explicit_arguments::{argument_access, parameter_accesses, reference_c
 use crate::frame::{
     Builder, drop_owned, forget_moved_arguments, lend_invocation_storage, literal, read_place, temporary,
 };
+use crate::helper_sites::HelperSite;
 use crate::layout_types::native_source_type;
 use crate::list_iteration::list_root_place;
 use crate::lists::is_list;
@@ -151,7 +152,9 @@ pub fn library_default_arguments(
     }
     let mut operands = written_operands(builder, binding, elements, types, span, true, &[])?;
     for index in omitted_slots(binding, types.len())? {
-        operands[index] = library_default(builder, &defaults[index + parameter_offset], &types[index], span)?;
+        operands[index] = builder.at_helper_site(HelperSite::Default(index + parameter_offset), |builder| {
+            library_default(builder, &defaults[index + parameter_offset], &types[index], span)
+        })?;
     }
     Ok(operands)
 }
@@ -200,7 +203,9 @@ fn written_operands(
             return Err("unsupported Body IR spread ArgumentElement".into());
         };
         let access = argument_access(accesses, types.len(), slot)?;
-        operands[slot] = call_argument_operand(builder, value, &types[slot], span, owned, access)?;
+        operands[slot] = builder.at_helper_site(HelperSite::Input(slot), |builder| {
+            call_argument_operand(builder, value, &types[slot], span, owned, access)
+        })?;
     }
     Ok(operands)
 }
@@ -275,6 +280,21 @@ pub fn evaluate_default(
     span: &SourceSpan,
     owned: bool,
 ) -> Result<Operand, String> {
+    builder.at_helper_site(HelperSite::Default(index), |builder| {
+        emit_default(module, builder, body, index, ty, span, owned)
+    })
+}
+
+/// Evaluate the selected default with the checked parameter slot in scope for any generated helpers.
+fn emit_default(
+    module: &BodyIrModule,
+    builder: &mut Builder,
+    body: &Body,
+    index: usize,
+    ty: &PlanType,
+    span: &SourceSpan,
+    owned: bool,
+) -> Result<Operand, String> {
     let access = body.params[index].input_access;
     if matches!(access, IncanInputAccess::Shared | IncanInputAccess::Exclusive) {
         return Err("unsupported Body IR borrowed default requires retained invocation owner".into());
@@ -310,8 +330,8 @@ pub fn evaluate_default(
     builder.local_offset = offset;
     // The computation runs for this construction or call, so its statements report that site.
     let anchor = builder.anchor.replace(span.clone());
-    for statement in &computation.stmts {
-        lower_statement(module, builder, statement)?;
+    for (index, statement) in computation.stmts.iter().enumerate() {
+        lower_statement(module, builder, statement, index)?;
         if builder.closed[builder.current] {
             builder.anchor = anchor;
             builder.local_offset = saved;

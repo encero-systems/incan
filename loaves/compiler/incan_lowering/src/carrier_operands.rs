@@ -25,6 +25,7 @@ use crate::frame::{
 };
 use crate::frozen_plan::frozen_bytes_literal;
 use crate::generators::generator_shape;
+use crate::helper_sites::HelperSite;
 use crate::layout_types::shared_receiver_type;
 use crate::layout_types::{native_alias_boundary, native_source_type};
 use crate::list_values::{cloned_list, sequence_read_storage};
@@ -379,12 +380,11 @@ fn converted_carrier_operand(
             // A carrier held in another carrier's payload is read through that payload, never as the outer carrier.
             let payload =
                 variant_payload_place(&source, plan_index(slot), plan_index(index), payload_type.clone(), span)?;
-            fields.push(boundary_plan_operand(
-                builder,
-                read_place(payload, true, span),
-                &to[index],
-                span,
-            )?);
+            fields.push(builder.at_helper_site(HelperSite::Variant(slot), |builder| {
+                builder.at_helper_site(HelperSite::Input(index), |builder| {
+                    boundary_plan_operand(builder, read_place(payload, true, span), &to[index], span)
+                })
+            })?);
         }
         assign_carrier(builder, output.clone(), *target_owner, plan_index(slot), fields, span);
         builder.finish(TerminatorKind::Goto(joined), span);
@@ -431,9 +431,11 @@ fn converted_tuple_operand(
         }
     };
     let mut fields = Vec::with_capacity(to.len());
-    for (field, element) in tuple_fields(&tuple, &source, span)?.into_iter().zip(to) {
+    for (slot, (field, element)) in tuple_fields(&tuple, &source, span)?.into_iter().zip(to).enumerate() {
         let read = read_place(field, moved, span);
-        fields.push(element_plan_operand(builder, read, &tuple_element_type(element), span)?);
+        fields.push(builder.at_helper_site(HelperSite::Input(slot), |builder| {
+            element_plan_operand(builder, read, &tuple_element_type(element), span)
+        })?);
     }
     let output = temporary(builder, target.clone(), span);
     let operation = RvalueKind::Tuple(fields);

@@ -285,10 +285,9 @@ pub fn guarded_collection_call(
     declared.extend(parameters.iter().cloned());
     let callee = declare_collection_runtime(builder, &receiver.collection, operation, declared, result.clone(), span)?;
     let name = format!(
-        "{}__incan_static_call_{}_{}",
+        "{}__incan_static_call{}",
         builder.name,
-        receiver.slot,
-        builder.synthesized.len()
+        builder.static_helper_suffix(receiver.slot)
     );
     let accessor = collection_accessor(&name, receiver, reference, callee, &parameters, &result, span);
     builder.synthesized.push(accessor);
@@ -427,9 +426,9 @@ pub fn guarded_dictionary_write(
     declared.extend(types.iter().cloned());
     let callee = declare_collection_runtime(builder, ty, operation, declared, PlanType::Unit, span)?;
     let name = format!(
-        "{}__incan_static_{operation}_{slot}_{}",
+        "{}__incan_static_{operation}{}",
         builder.name,
-        builder.synthesized.len()
+        builder.static_helper_suffix(slot)
     );
     builder
         .synthesized

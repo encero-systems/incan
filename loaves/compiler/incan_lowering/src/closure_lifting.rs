@@ -2,7 +2,7 @@
 
 use incan_mir_plan_native::{
     Callee, CalleeKind, Function, Local, Operand, OperandKind, Parameter, Place, PlanType, Projection, RvalueKind,
-    SourceSpan, TerminatorKind, assign as plan_assign, place as plan_place,
+    SourceSpan, assign as plan_assign, place as plan_place,
 };
 use incan_semantics_core::IncanInputAccess;
 use incan_semantics_core::body_ir::{
@@ -212,6 +212,8 @@ pub fn synthesize(builder: &mut Builder, function: Function) {
 
 /// The checked parts of one closure expression.
 pub struct ClosureExpression<'a> {
+    /// The checked temporary created for this expression, in the enclosing frame's local namespace.
+    pub binding: LocalId,
     pub parameters: &'a [CallableParam],
     pub captures: &'a [SourceOperand],
     pub capture_locals: &'a [LocalId],
@@ -252,8 +254,7 @@ pub fn lower_closure(
     let mut operands = Vec::with_capacity(closure.captures.len());
     let mut capture_types = Vec::with_capacity(closure.captures.len());
     for capture in closure.captures {
-        let operand = capture_operand(builder, capture, span)?;
-        let ty = value_type(builder, &operand)?;
+        let (operand, ty) = capture_operand(builder, capture, span)?;
         if let PlanType::ZipIterator(..) = ty
             && !closure.consumes_environment
         {
@@ -266,14 +267,17 @@ pub fn lower_closure(
         operands.push(operand);
         capture_types.push(ty);
     }
-    let name = format!("__incan_closure_{}_{}", builder.name, builder.synthesized.len());
+    let name = format!("__incan_closure_{}_{}", builder.name, closure.binding.0);
+    let boxed = !capture_types.is_empty() || is_owned_callable(&place_type(&builder.locals, &target));
+    let storage =
+        boxed.then(|| prepare_environment_storage(builder, &target, &capture_types, closure, &signature, &flags));
     let lifted = lift_closure(module, builder, &name, &capture_types, closure, &signature, span)?;
     synthesize(builder, lifted);
-    let item = RvalueKind::FunctionItem(Callee {
-        kind: CalleeKind::Planned(name.clone()),
-        span: span.clone(),
-    });
-    if capture_types.is_empty() && !is_owned_callable(&place_type(&builder.locals, &target)) {
+    let Some(storage) = storage else {
+        let item = RvalueKind::FunctionItem(Callee {
+            kind: CalleeKind::Planned(name.clone()),
+            span: span.clone(),
+        });
         let item_type = PlanType::FunctionItem(name, signature);
         if builder.function_pointer_locals.contains(&target.local) {
             let held = temporary(builder, item_type, span);
@@ -284,7 +288,7 @@ pub fn lower_closure(
         record_partial(builder, target.local, Vec::new());
         builder.emit(plan_assign(target, item, span));
         return Ok(());
-    }
+    };
     construct_environment(
         builder,
         target,
@@ -292,36 +296,33 @@ pub fn lower_closure(
         capture_types,
         operands,
         closure,
+        storage?,
         signature,
         flags,
         span,
     )
 }
 
-/// Box a capturing closure's environment through its synthesized constructor and bind the owned object.
-#[allow(clippy::too_many_arguments)] // The target, lifted name, captures with their values, closure, signature and flags.
-fn construct_environment(
-    builder: &mut Builder,
-    target: Place,
-    name: &str,
-    capture_types: Vec<PlanType>,
-    operands: Vec<Operand>,
+/// Select the boxed environment's native bounds before lowering its lifted evaluator.
+fn prepare_environment_storage(
+    builder: &Builder,
+    target: &Place,
+    captures: &[PlanType],
     closure: &ClosureExpression<'_>,
-    signature: Vec<PlanType>,
-    flags: Vec<bool>,
-    span: &SourceSpan,
-) -> Result<(), String> {
+    signature: &[PlanType],
+    flags: &[bool],
+) -> Result<(bool, bool), String> {
     if builder.function_pointer_locals.contains(&target.local) {
         return Err("unsupported Body IR capturing closure stored as a function pointer".into());
     }
-    closure_arguments(&signature)?;
+    closure_arguments(signature)?;
     // An environment holding references lives no longer than their shortest borrow, which checking keeps
     // alive. Its object takes that common bound while each capture retains its independent source lifetime.
-    let borrowing = capture_types.iter().any(borrowed_capture);
+    let borrowing = captures.iter().any(borrowed_capture);
     if borrowing && flags.contains(&true) {
         return Err("unsupported Body IR closure holding borrowed captures with default parameters".into());
     }
-    let (native_send, native_sync) = match closure.native_storage {
+    match closure.native_storage {
         Some(storage) => {
             if borrowing {
                 return Err("unsupported Body IR native callback holding borrowed captures".into());
@@ -329,10 +330,26 @@ fn construct_environment(
             if !storage.move_capture {
                 return Err("invalid Body IR native callback without owned capture storage".into());
             }
-            (storage.send, storage.sync)
+            Ok((storage.send, storage.sync))
         }
-        None => (false, false),
-    };
+        None => Ok((false, false)),
+    }
+}
+
+/// Box the selected environment through its synthesized constructor and bind the owned object.
+#[allow(clippy::too_many_arguments)] // The constructor uses its prepared storage, exact captures and signature.
+fn construct_environment(
+    builder: &mut Builder,
+    target: Place,
+    name: &str,
+    capture_types: Vec<PlanType>,
+    operands: Vec<Operand>,
+    closure: &ClosureExpression<'_>,
+    (native_send, native_sync): (bool, bool),
+    signature: Vec<PlanType>,
+    flags: Vec<bool>,
+    span: &SourceSpan,
+) -> Result<(), String> {
     let constructor_name = format!("{name}_new");
     let constructor = closure_constructor(
         &constructor_name,
@@ -364,8 +381,12 @@ fn construct_environment(
     Ok(())
 }
 
-/// Lend the exact checked capture place to its environment, reborrowing when the place already holds a loan.
-fn capture_operand(builder: &mut Builder, capture: &SourceOperand, span: &SourceSpan) -> Result<Operand, String> {
+/// Materialize a checked capture, retaining the selected carrier directly for shared and exclusive loans.
+fn capture_operand(
+    builder: &mut Builder,
+    capture: &SourceOperand,
+    span: &SourceSpan,
+) -> Result<(Operand, PlanType), String> {
     if let SourceOperand::Place(read) = capture
         && matches!(read.fact, OwnershipFact::Borrow | OwnershipFact::MutBorrow)
     {
@@ -376,7 +397,8 @@ fn capture_operand(builder: &mut Builder, capture: &SourceOperand, span: &Source
             && source.projection == Projection::Whole
             && builder.owned.contains(&source.local)
         {
-            return callable_object(builder, source, signature, span);
+            let callable = callable_object(builder, source, signature, span)?;
+            return Ok((callable, PlanType::ClosureRef(signature.clone())));
         }
         if read.fact == OwnershipFact::MutBorrow {
             let expected = if reference_contract(&ty).is_ok() {
@@ -384,14 +406,19 @@ fn capture_operand(builder: &mut Builder, capture: &SourceOperand, span: &Source
             } else {
                 crate::layout_types::mutable_receiver_type(ty)?
             };
-            return explicit_place_argument(builder, source, read.fact, &expected, IncanInputAccess::Exclusive, span);
+            let loan =
+                explicit_place_argument(builder, source, read.fact, &expected, IncanInputAccess::Exclusive, span)?;
+            return Ok((loan, expected));
         }
         if !reference_capture(&ty) {
             let expected = shared_receiver_type(ty)?;
-            return explicit_place_argument(builder, source, read.fact, &expected, IncanInputAccess::Shared, span);
+            let loan = explicit_place_argument(builder, source, read.fact, &expected, IncanInputAccess::Shared, span)?;
+            return Ok((loan, expected));
         }
     }
-    value_operand(builder, capture, span)
+    let operand = value_operand(builder, capture, span)?;
+    let carrier = value_type(builder, &operand)?;
+    Ok((operand, carrier))
 }
 
 /// Build a closure body as a planned function taking its captures, then its inputs, by value.
@@ -453,22 +480,21 @@ fn lift_closure(
         count,
         span,
     )?;
-    for statement in closure.statements {
-        lower_statement(module, &mut lifted, statement)?;
+    for (index, statement) in closure.statements.iter().enumerate() {
+        lower_statement(module, &mut lifted, statement, index)?;
     }
     if !lifted.closed[lifted.current] {
         let value = return_operand(&mut lifted, closure.result, span)?;
         finish_return(&mut lifted, value, span)?;
     }
     // Guarded helpers operate on their receiver directly. They do not create or capture a nested closure environment.
-    let guard_methods = guarded_methods(&lifted);
     for function in std::mem::take(&mut lifted.synthesized) {
-        if !function.name.starts_with("__incan_generator_step_") && !guard_methods.contains(&function.name) {
+        if !function.name.starts_with("__incan_generator_step_") && !lifted.guarded_methods.contains(&function.name) {
             return Err("unsupported Body IR closure nested in a closure".into());
         }
         synthesize(builder, function);
     }
-    adopt_lifted(builder, &lifted);
+    adopt_lifted(builder, &mut lifted);
     Ok(Function::new(
         name.to_owned(),
         lifted_parameters,
@@ -477,24 +503,6 @@ fn lift_closure(
         lifted.blocks,
         span.clone(),
     ))
-}
-
-/// Find the planned helpers selected as static operations by this closure or its synthesized functions.
-fn guarded_methods(lifted: &Builder) -> std::collections::BTreeSet<String> {
-    lifted
-        .blocks
-        .iter()
-        .chain(lifted.synthesized.iter().flat_map(|function| &function.blocks))
-        .filter_map(|block| {
-            let TerminatorKind::Call(callee, ..) = &block.terminator.kind else {
-                return None;
-            };
-            match &callee.kind {
-                CalleeKind::StaticMethod(_, method) | CalleeKind::LinkedStaticMethod(_, method) => Some(method.clone()),
-                _ => None,
-            }
-        })
-        .collect()
 }
 
 /// Bind each closure parameter from its argument, after the captures; a defaulted one reads its supplied flag first.
@@ -630,6 +638,8 @@ pub fn lifted_frame(
         function_pointer_locals: pointer_locals,
         name: name.to_owned(),
         synthesized: Vec::new(),
+        helper_sites: Vec::new(),
+        guarded_methods: Default::default(),
         materialized_closures: Vec::new(),
         step_element: None,
         anchor: None,
@@ -658,11 +668,11 @@ pub fn lifted_frame(
     lifted
 }
 
-/// Borrow a lifted frame while carrying only its runtime signatures and checked instantiations into the enclosing
-/// plan.
-pub fn adopt_lifted(builder: &mut Builder, lifted: &Builder) {
-    builder.externals.extend(lifted.externals.iter().cloned());
+/// Transfer a lifted frame's runtime signatures, checked instantiations and guard selections to its enclosing plan.
+pub fn adopt_lifted(builder: &mut Builder, lifted: &mut Builder) {
+    builder.externals.append(&mut lifted.externals);
     merge_instance_requests(&mut builder.instances, &lifted.instances);
+    builder.guarded_methods.append(&mut lifted.guarded_methods);
 }
 
 /// Build a generator expression as legacy's lazy adapter chain over its eagerly evaluated first source.
@@ -691,6 +701,7 @@ pub fn lower_generator_expression(
         return Err("invalid Body IR generator expression capture layout".into());
     }
     let item_local = first_clause_item(body)?;
+    let name = generator_step_name(&builder.name, item_local);
     let mut evaluated = generator_source_value(builder, source, span)?;
     if builder.consuming_closure_frame && !matches!(value_type(builder, &evaluated)?, PlanType::ZipIterator(..)) {
         return Err("unsupported Body IR consuming closure generator source outside canonical zip".into());
@@ -718,7 +729,6 @@ pub fn lower_generator_expression(
     }
     let bindings: Vec<i64> = body.capture_locals.iter().map(|local| i64::from(local.0)).collect();
     let item = source_item(builder, &first)?;
-    let name = format!("__incan_generator_step_{}_{}", builder.name, builder.synthesized.len());
     let StatementKind::Loop { body: block } = &body.stmts[1].kind else {
         return Err("unsupported Body IR generator expression body shape".into());
     };
@@ -838,8 +848,8 @@ fn lift_generator_step(
     bind_step_arguments(&mut lifted, &arguments, &bindings, capture_count, span)?;
     lifted.step_bindings = bindings;
     let parameters = argument_parameters(&arguments, span);
-    for statement in block.stmts.iter().skip(1) {
-        lower_statement(module, &mut lifted, statement)?;
+    for (index, statement) in block.stmts.iter().enumerate().skip(1) {
+        lower_statement(module, &mut lifted, statement, index)?;
         if lifted.closed[lifted.current] {
             break;
         }
@@ -852,7 +862,7 @@ fn lift_generator_step(
     for function in std::mem::take(&mut lifted.synthesized) {
         synthesize(builder, function);
     }
-    adopt_lifted(builder, &lifted);
+    adopt_lifted(builder, &mut lifted);
     Ok(Function::new(
         step.name.to_owned(),
         parameters,
@@ -891,6 +901,7 @@ pub fn lower_later_clause(
     if item_local < 0 {
         return Err("unsupported Body IR generator expression later for clause poll".into());
     }
+    let name = generator_step_name(&builder.name, item_local);
     let first = clause_source(builder, source + 1 + builder.local_offset, span)?;
     let item = source_item(builder, &first)?;
     let mut environment: Vec<i64> = Vec::new();
@@ -906,7 +917,6 @@ pub fn lower_later_clause(
         }
     }
     let result = builder.locals[0].ty.clone();
-    let name = format!("__incan_generator_step_{}_{}", builder.name, builder.synthesized.len());
     let step = GeneratorStep {
         name: &name,
         item: item.clone(),
@@ -922,6 +932,11 @@ pub fn lower_later_clause(
     let output = temporary(builder, result, span);
     construct_chain(builder, first, callable, output.clone(), span)?;
     finish_return(builder, read_place(output, true, span), span)
+}
+
+/// Use the clause's checked item binding to identify its step within the enclosing native frame.
+fn generator_step_name(owner: &str, item_local: i64) -> String {
+    format!("__incan_generator_step_{owner}_{item_local}")
 }
 
 /// Snapshot a list, set or zip source per item, or move a generator the step built.

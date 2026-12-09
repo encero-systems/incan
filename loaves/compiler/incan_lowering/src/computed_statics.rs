@@ -42,15 +42,16 @@ pub(crate) fn linked_static_item(declaration: &StaticDeclaration, item: &str) ->
     Some(format!("{}::{item}", loaf_crate_name(library)))
 }
 
-/// Select the actual guard for a synthesized method, either in this plan or in the static's declaring Loaf.
+/// Select the actual guard for a method and record that role directly for the enclosing declaration.
 pub(crate) fn guarded_static_call(
-    builder: &Builder,
+    builder: &mut Builder,
     slot: usize,
     method: String,
     mutable: bool,
 ) -> Result<CalleeKind, String> {
     let declaration = &builder.program.statics[slot];
     let Some(accessors) = linked_static(declaration) else {
+        builder.guarded_methods.insert(method.clone());
         return Ok(CalleeKind::StaticMethod(plan_index(slot), method));
     };
     let guard = accessors
@@ -66,6 +67,7 @@ pub(crate) fn guarded_static_call(
         guard.with_ref.as_str()
     };
     let item = linked_static_item(declaration, accessor).ok_or("linked static has no declaring Loaf")?;
+    builder.guarded_methods.insert(method.clone());
     Ok(CalleeKind::LinkedStaticMethod(item, method))
 }
 
@@ -200,9 +202,16 @@ pub fn has_native_static_cell(declaration: &StaticDeclaration) -> bool {
     }
 }
 
-/// Name the planned function computing computed static `slot`'s first value.
-pub fn static_initializer_name(slot: usize) -> String {
-    format!("__incan_static_init_{slot}")
+/// Identify a checked static binding without a source offset or a position in the joined storage table.
+pub(crate) fn static_binding_suffix(declaration: &StaticDeclaration) -> String {
+    let owner = hex::encode(static_owner(declaration));
+    let binding = hex::encode(&declaration.canonical.declaration_name);
+    format!("_{owner}_{binding}")
+}
+
+/// Name the planned function computing a checked static's first value, independently of cell placement.
+pub fn static_initializer_name(declaration: &StaticDeclaration) -> String {
+    format!("__incan_static_init{}", static_binding_suffix(declaration))
 }
 
 /// The runtime's module initialization claim and completion, which every module initializer calls.

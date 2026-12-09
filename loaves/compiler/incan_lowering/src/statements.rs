@@ -28,6 +28,7 @@ use crate::frame::{
 use crate::generator_clauses::{clause_iterator, whole_local};
 use crate::generator_expressions::step_result;
 use crate::generators::{generator_element, generator_yield};
+use crate::helper_sites::HelperSite;
 use crate::list_iteration::list_next;
 use crate::list_values::value_operand;
 use crate::loop_exits::exits_to;
@@ -124,8 +125,8 @@ pub fn lower_block(module: &BodyIrModule, builder: &mut Builder, block: &Block) 
         return Err("unsupported Body IR invalid unsafe acknowledgment receipt or enclosing scope".into());
     }
     // Borrow each statement: a copied statement would copy every block nested inside it.
-    for statement in &block.stmts {
-        if let Err(reason) = lower_statement(module, builder, statement) {
+    for (index, statement) in block.stmts.iter().enumerate() {
+        if let Err(reason) = lower_statement(module, builder, statement, index) {
             builder.refusal_span.get_or_insert(statement.span);
             return Err(reason);
         }
@@ -136,12 +137,20 @@ pub fn lower_block(module: &BodyIrModule, builder: &mut Builder, block: &Block) 
     Ok(())
 }
 
-/// Preserve statement order and refuse constructs outside the supported slice.
+/// Lower a statement at its original checked position, including when preceding statements were skipped.
 pub fn lower_statement(
     module: &BodyIrModule,
     builder: &mut Builder,
     statement: &SourceStatement,
+    index: usize,
 ) -> Result<(), String> {
+    builder.at_helper_site(HelperSite::Statement(index), |builder| {
+        emit_statement(module, builder, statement)
+    })
+}
+
+/// Dispatch a checked statement while keeping its checked identity separate from its native diagnostic position.
+fn emit_statement(module: &BodyIrModule, builder: &mut Builder, statement: &SourceStatement) -> Result<(), String> {
     let span = match &builder.anchor {
         Some(site) => site.clone(),
         None => builder_location(builder, &statement.span),
@@ -316,10 +325,10 @@ fn lower_if(
     let condition_value = value_operand(builder, condition, span)?;
     if let Some(selected) = constant_boolean(builder, &condition_value) {
         if selected {
-            return lower_block(module, builder, then_body);
+            return builder.at_helper_site(HelperSite::Then, |builder| lower_block(module, builder, then_body));
         }
         return match else_body {
-            Some(body) => lower_block(module, builder, body),
+            Some(body) => builder.at_helper_site(HelperSite::Else, |builder| lower_block(module, builder, body)),
             None => Ok(()),
         };
     }
@@ -335,7 +344,7 @@ fn lower_if(
     let mut branch_ends: Vec<i64> = Vec::new();
     let mut branch_owners: Vec<Vec<i64>> = Vec::new();
     builder.select(then_index);
-    lower_block(module, builder, then_body)?;
+    builder.at_helper_site(HelperSite::Then, |builder| lower_block(module, builder, then_body))?;
     if !builder.closed[builder.current] {
         branch_ends.push(plan_index(builder.current));
         branch_owners.push(builder.owned.clone());
@@ -344,7 +353,7 @@ fn lower_if(
     builder.owned = incoming.clone();
     builder.select(else_index);
     if let Some(body) = else_body {
-        lower_block(module, builder, body)?;
+        builder.at_helper_site(HelperSite::Else, |builder| lower_block(module, builder, body))?;
     }
     if !builder.closed[builder.current] {
         branch_ends.push(plan_index(builder.current));

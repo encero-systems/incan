@@ -304,7 +304,7 @@ pub fn vector_input_item(
             return Ok(value);
         }
     }
-    let name = format!("__incan_vector_inputs_{}_{}", builder.name, builder.synthesized.len());
+    let name = format!("__incan_vector_inputs_{}{}", builder.name, builder.helper_site_suffix());
     let forwarder = vector_input_forwarder(builder, &name, &item, &lent, wanted, span)?;
     builder.synthesized.push(forwarder);
     let held = temporary(builder, PlanType::FunctionItem(name.clone(), wanted.clone()), span);
