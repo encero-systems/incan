@@ -1,5 +1,5 @@
 //! Plan records: keyed function products, layouts, checked carrier types, instance requests and the native
-//! interface, each one Crumb row of the compiler-owned native-plan profile.
+//! interface of the compiler-owned native-plan profile. Positioned modules share fields within each published part.
 
 pub mod body;
 pub mod codec;
@@ -8,6 +8,9 @@ pub(crate) mod interface_parts;
 mod interface_tables;
 pub mod layout;
 pub mod lowering_events;
+mod module_bytes;
+mod module_codec;
+mod module_schema;
 pub mod plan_function;
 pub mod plan_module;
 pub(super) mod plan_module_reuse;

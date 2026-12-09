@@ -27,6 +27,7 @@ fn generator_calls_round_trip_with_other_revised_targets() -> Result<(), String>
         CalleeKind::YieldGenerator(leaf.clone(), 2),
         CalleeKind::CollectGenerator(leaf, 2),
         CalleeKind::CallExclusiveClosure(vec![PlanType::Unit]),
+        CalleeKind::CloneModel(4, "Item".into()),
     ] {
         let call = TerminatorKind::Call(
             Callee {
@@ -57,6 +58,34 @@ fn generator_calls_round_trip_with_other_revised_targets() -> Result<(), String>
     assert_eq!(references[0].index, 4);
     let product = encode_product(&function, &[], &names, &[])?;
     assert!(decode_product(&product, &references)?.0 == function);
+
+    let first = crate::FunctionSlot::from(function);
+    let mut second = first.clone();
+    let body = second.make_mut();
+    body.name = "body".into();
+    let TerminatorKind::Call(callee, ..) = &mut body.blocks.last_mut().ok_or("missing cloned model")?.terminator.kind
+    else {
+        return Err("missing clone call".into());
+    };
+    callee.kind = CalleeKind::CloneModel(4, "SecondName".into());
+    let expected = [first, second];
+    let members: Vec<_> = expected.iter().enumerate().collect();
+    let stored = crate::encode_interface_module(&members)?;
+    let prefix = b"incan.native-plan-module/3\0";
+    let compressed = stored
+        .strip_prefix(prefix)
+        .ok_or("unexpected positioned module version")?;
+    let raw = snap::raw::Decoder::new()
+        .decompress_vec(compressed)
+        .map_err(|error| error.to_string())?;
+    let path = span.file.as_str().as_bytes();
+    assert_eq!(raw.windows(path.len()).filter(|window| *window == path).count(), 1);
+    let restored = crate::decode_interface_module(&stored)?;
+    assert!(restored == expected);
+    assert!(restored[0].span.file.shares(&restored[1].span.file));
+
+    let old_header = [b"incan.native-plan-module/2\0".as_slice(), compressed].concat();
+    assert!(crate::decode_interface_module(&old_header).is_err());
     Ok(())
 }
 
