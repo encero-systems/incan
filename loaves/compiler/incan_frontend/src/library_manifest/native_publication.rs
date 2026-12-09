@@ -11,7 +11,9 @@ use internal_models_native::library_declaration_rows::{
     LibraryDeclarationKey, LibraryDeclarationKind, LibraryDeclarationRow, decode_library_declaration,
     encode_library_declaration,
 };
-use internal_models_native::library_fact_values::{read_embedded, restore, restore_projected};
+use internal_models_native::library_fact_values::{
+    Metadata, MetadataEntry, encode_embedded, project as project_metadata, read_embedded, restore, restore_projected,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -337,11 +339,19 @@ impl Definition<'_> {
             path: self.item.definition_path.as_deref(),
             kind: &self.item.kind,
         };
+        let mut signature = project_metadata(&signature).map_err(invalid)?;
         let storage = if self.declaration.definition.kind == LibraryDeclarationKind::TypeAlias {
-            let alias = RustTypeAliasLookup::from_item(self.item)
-                .into_alias()
+            let fields = type_signature_fields(&mut signature)?;
+            let mut alias = fields
+                .extract_if(.., |field| is_type_alias_field(&field.key))
+                .collect::<Vec<_>>();
+            let target = alias
+                .iter_mut()
+                .find(|field| field.key == "alias_target")
+                .filter(|field| matches!(&field.value, Metadata::Text(_)))
                 .ok_or_else(|| invalid("native type alias is missing its checked target"))?;
-            Some(fact_value::encode_embedded(&alias)?)
+            target.key = "target".into();
+            Some(encode_embedded(&Metadata::Map(alias)).map_err(invalid)?)
         } else {
             (!self.declaration.fields.is_empty())
                 .then(|| fact_value::encode_embedded(&self.declaration.fields))
@@ -351,7 +361,7 @@ impl Definition<'_> {
             language: "rust".into(),
             library: self.declaration.defining_library.clone(),
             exported: self.item.visibility == RustVisibility::Public,
-            signature: fact_value::encode_embedded(&signature)?,
+            signature: encode_embedded(&signature).map_err(invalid)?,
             signature_positions: None,
             references: self.declaration.references.clone(),
             storage,
@@ -377,6 +387,54 @@ impl Definition<'_> {
             body_digest: None,
         })
     }
+}
+
+/// Find the checked type payload without reconstructing the type's methods or implementations.
+fn type_signature_fields(signature: &mut Metadata) -> Result<&mut Vec<MetadataEntry>, LibraryManifestError> {
+    /// Borrow the named children of a checked record node.
+    fn fields(value: &mut Metadata) -> Option<&mut Vec<MetadataEntry>> {
+        match value {
+            Metadata::Map(fields) => Some(fields),
+            _ => None,
+        }
+    }
+
+    let kind = fields(signature)
+        .and_then(|signature| signature.iter_mut().find(|field| field.key == "kind"))
+        .and_then(|kind| fields(&mut kind.value));
+    kind.and_then(|kind| kind.iter_mut().find(|field| field.key == "Type"))
+        .and_then(|ty| fields(&mut ty.value))
+        .ok_or_else(|| invalid("native type alias has no checked type signature"))
+}
+
+/// Identify the fields alias-only readers read from the separate checked projection.
+fn is_type_alias_field(key: &str) -> bool {
+    matches!(key, "alias_target" | "type_params")
+}
+
+/// Attach the single checked alias projection before the ordinary signature decoder projects native names.
+fn attach_type_alias(signature: &mut Metadata, stored: Vec<u8>) -> Result<(), LibraryManifestError> {
+    let Metadata::Map(mut alias) = read_embedded(stored).map_err(invalid)? else {
+        return Err(invalid("native type alias has no substitution fields"));
+    };
+    if alias.len() != 2
+        || !alias
+            .iter()
+            .any(|field| field.key == "type_params" && matches!(&field.value, Metadata::List(_)))
+    {
+        return Err(invalid("native type alias has invalid substitution fields"));
+    }
+    let target = alias
+        .iter_mut()
+        .find(|field| field.key == "target")
+        .filter(|field| matches!(&field.value, Metadata::Text(_)))
+        .ok_or_else(|| invalid("native type alias has no checked target"))?;
+    target.key = "alias_target".into();
+    let fields = type_signature_fields(signature)?;
+    // Older rows repeated the two fields in the signature. Both layouts select the checked alias projection.
+    fields.retain(|field| !is_type_alias_field(&field.key));
+    fields.extend(alias);
+    Ok(())
 }
 
 /// Address the published declaration by its stable key in the common compiler record directory.
@@ -764,7 +822,16 @@ fn restore_native(
         changed.set(changed.get() || changed_text.is_some());
         changed_text
     };
-    let metadata = read_embedded(row.signature).map_err(invalid)?;
+    let mut metadata = read_embedded(row.signature).map_err(invalid)?;
+    let storage = if key.kind == LibraryDeclarationKind::TypeAlias {
+        let stored = row
+            .storage
+            .ok_or_else(|| invalid("native type alias has no target payload"))?;
+        attach_type_alias(&mut metadata, stored)?;
+        None
+    } else {
+        row.storage
+    };
     // The defining form is needed only for a checked publication that also projects consumer-visible names.
     let defining = (keep_signature && project.is_some()).then(|| metadata.clone());
     let signature: NativeSignature<Option<String>, RustItemKind> =
@@ -777,20 +844,16 @@ fn restore_native(
     } else {
         None
     };
-    let fields = if key.kind == LibraryDeclarationKind::TypeAlias {
-        Vec::new()
-    } else {
-        row.storage
-            .map(|bytes| {
-                if project.is_some() {
-                    restore_projected(read_embedded(bytes).map_err(invalid)?, &display).map_err(invalid)
-                } else {
-                    fact_value::decode_embedded(bytes)
-                }
-            })
-            .transpose()?
-            .unwrap_or_default()
-    };
+    let fields = storage
+        .map(|bytes| {
+            if project.is_some() {
+                restore_projected(read_embedded(bytes).map_err(invalid)?, &display).map_err(invalid)
+            } else {
+                fact_value::decode_embedded(bytes)
+            }
+        })
+        .transpose()?
+        .unwrap_or_default();
     let (alias, exporting_library, definition_path) = match alias {
         Some(alias) => (
             Some(alias.key),
