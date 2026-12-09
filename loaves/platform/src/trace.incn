@@ -98,7 +98,7 @@ pub model Emitter:
         ended = ORIGIN.now()
         if bytes < 0 or clock.span <= 0 or clock.start_ns < 0 or ended < clock.start_ns:
             return Err(TraceError.InvalidSpan)
-        mut run = self.run
+        mut run = self.run.clone()
         if run == "":
             run = clock.origin
         if not bounded(clock.origin):
@@ -280,7 +280,7 @@ pub def complete(
     outcome: str = "done",
 ) -> EngineSpan:
     """Complete a caller-correlated operation on the same monotonic origin as its start."""
-    mut run_id = run
+    mut run_id = run.clone()
     if run_id == "":
         run_id = clock.origin
     return EngineSpan(

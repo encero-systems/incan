@@ -281,7 +281,7 @@ def find_location(root: Path, top: str, key: str, record_path: bool, mut pages: 
     """Share the point lookup, retaining root-to-leaf evidence only for a caller that consumes it."""
     if top == "":
         return Ok(None)
-    mut name = top
+    mut name, _ = top, 0
     loop:
         if record_path:
             pages.append(page_digest(name))

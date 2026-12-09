@@ -224,7 +224,7 @@ pub def write_metadata_unit(
 ) -> Result[Path, str]:
     """Keep the request's unit description and the Rust facts admitted by a compatible build together."""
     name = crate_name(unit)
-    mut ready = unit
+    mut ready = unit.clone()
     graph_reader = supports_rust_records(toolchain)
     if reads_rust_facts and graph_reader:
         if let Some(cache) = admitted_record_set(unit)?:

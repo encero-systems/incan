@@ -627,8 +627,8 @@ pub def write_unit(
     path = descriptor_path(directory, name, typed)
     witness = Path(f"{path.0}.oven-description")
     # 2. The seed finds its index beside the description. Newer compilers read the selected set the unit names.
-    mut ready = unit
-    mut generation = described
+    mut ready = unit.clone()
+    mut generation = described.clone()
     if let Some(toolchain) = rust_reader:
         if supports_rust_records(toolchain):
             ready = bind_request_rust_records(ready, toolchain)?
