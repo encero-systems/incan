@@ -14,6 +14,7 @@ pub mod fact_set;
 pub(crate) mod fact_value;
 pub mod install_record;
 mod model;
+mod native_publication;
 pub(crate) mod ownership;
 pub mod package_internal;
 pub mod public_identities;
@@ -51,6 +52,8 @@ pub use model::{
     param_default_from_checked, params_from_checked,
 };
 pub(crate) use model::{function_export_from_checked, validate_source_signature};
+pub(crate) use native_publication::NativeLibraryReader;
+pub use native_publication::{select_rust_declaration, write_rust_library_records};
 pub use ownership::OwnershipExport;
 pub use package_internal::{MemberPartialExport, PackageInternalExports, SourceDefaultExport};
 pub use type_projection::{

@@ -19,6 +19,8 @@
 //!
 //! The digest fields themselves are left out of the metadata value both digests cover.
 
+use std::borrow::Cow;
+
 use internal_models_native::library_declaration_rows::{
     LibraryDeclarationKey, LibraryDeclarationKind, LibraryDeclarationRow, encode_library_declaration,
     library_declaration_hash,
@@ -26,6 +28,7 @@ use internal_models_native::library_declaration_rows::{
 use internal_models_native::library_documentation::{
     LibraryDocumentation, encode_library_documentation, library_documentation_hash,
 };
+use internal_models_native::library_fact_values::{Metadata, encode_value, project, read_value};
 use internal_models_native::library_metadata::{LibraryMetadata, encode_library_metadata, library_metadata_hash};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -264,13 +267,13 @@ pub struct CompilerRecord {
 impl CompilerRecord {
     /// The record's key below its Loaf: family, ordinal and the digest of its name.
     pub fn key(&self) -> String {
-        format!(
-            "{}/{:08}/{}",
-            self.family.as_str(),
-            self.index,
-            sha256_hex(self.name.as_bytes())
-        )
+        record_address(self.family, self.index, &self.name)
     }
+}
+
+/// Construct the archive address for a selected family and declared name.
+pub(super) fn record_address(family: RecordFamily, index: usize, name: &str) -> String {
+    format!("{}/{index:08}/{}", family.as_str(), sha256_hex(name.as_bytes()))
 }
 
 /// The two digests of one Loaf's compiler records.
@@ -319,6 +322,28 @@ impl LibraryManifest {
     pub fn write_checked_interface(&self, path: &std::path::Path) -> Result<(), LibraryManifestError> {
         let marker = self.encode_publication_marker()?;
         let facts = self.prepare_loaf_facts(&marker, None)?;
+        Self::write_prepared_interface(path, &marker, &facts)
+    }
+
+    /// Publish an extracted Rust library using the same metadata, declaration and admission models as an Incan Loaf.
+    pub(super) fn write_native_interface(
+        &self,
+        path: &std::path::Path,
+        declarations: Vec<CompilerRecord>,
+    ) -> Result<(), LibraryManifestError> {
+        let marker = self.encode_publication_marker()?;
+        let digest = sha256_hex(marker.as_bytes());
+        let records = self.compiler_records_with_named_install(&digest, None, None, declarations, None)?;
+        let facts = seal_loaf_facts(records, digest, None, None)?;
+        Self::write_prepared_interface(path, &marker, &facts)
+    }
+
+    /// Publish the selected records and their byte proof before the marker an opener reads.
+    fn write_prepared_interface(
+        path: &std::path::Path,
+        marker: &str,
+        facts: &PreparedLoafFacts,
+    ) -> Result<(), LibraryManifestError> {
         let write = |path: &std::path::Path, value: &[u8]| {
             std::fs::write(path, value).map_err(|source| LibraryManifestError::Read {
                 path: path.to_owned(),
@@ -459,23 +484,7 @@ impl LibraryManifest {
             .map_err(|error| LibraryManifestError::Serialize(error.to_string()))?
             .unwrap_or_default();
         let set = self.compiler_records_with_named_install(&manifest_digest, record, named, transport, reached)?;
-        let mut facts = Map::from_iter([
-            ("schema".to_owned(), LOAF_FACTS_SCHEMA.into()),
-            ("manifest_digest".to_owned(), manifest_digest.into()),
-            ("semantic_facts".to_owned(), json!(set.digests.semantic_facts)),
-            ("record_content".to_owned(), json!(set.digests.record_content)),
-        ]);
-        if let Some(record) = published {
-            facts.insert("install_record".to_owned(), json!(record));
-        }
-        if let Some(lookup) = lookup {
-            facts.insert("path_named_records".to_owned(), Value::String(lookup));
-        }
-        let (records, directory) = super::fact_set::encode(set.records)?;
-        facts.insert("record_directory".to_owned(), json!(directory));
-        facts.insert("record_set_payload".to_owned(), json!(sha256_hex(&records)));
-        let receipt = serde_json::to_vec(&facts).map_err(|error| LibraryManifestError::Serialize(error.to_string()))?;
-        Ok(PreparedLoafFacts { receipt, records })
+        seal_loaf_facts(set, manifest_digest, published, lookup)
     }
 
     /// Split this validated manifest into its installed compiler records; `manifest_digest` names the manifest file.
@@ -506,10 +515,10 @@ impl LibraryManifest {
             >,
         >,
     ) -> Result<CompilerRecordSet, LibraryManifestError> {
-        let facts = super::declaration_facts::DeclarationFacts::new(self, reached);
+        let (contract_facts, documentation) = self.contract_metadata.split_documentation();
+        let facts = super::declaration_facts::DeclarationFacts::new(self, contract_facts.api.as_ref(), reached);
         let mut records = self.declaration_records(&facts)?;
         append_reachable_records(&mut records, &self.name, &facts)?;
-        let (contract_facts, documentation) = self.contract_metadata.split_documentation();
         match (self.contract_metadata.install_record_digest.as_deref(), install) {
             (Some(expected), Some(record))
                 if record.family == RecordFamily::InstallRecord
@@ -751,6 +760,32 @@ impl LibraryManifest {
     }
 }
 
+/// Bind the publisher's record-content hashes, exact archive ranges and optional install inventory in one receipt.
+fn seal_loaf_facts(
+    set: CompilerRecordSet,
+    manifest_digest: String,
+    install: Option<PublishedInstallRecord>,
+    lookup: Option<String>,
+) -> Result<PreparedLoafFacts, LibraryManifestError> {
+    let mut facts = Map::from_iter([
+        ("schema".to_owned(), LOAF_FACTS_SCHEMA.into()),
+        ("manifest_digest".to_owned(), manifest_digest.into()),
+        ("semantic_facts".to_owned(), json!(set.digests.semantic_facts)),
+        ("record_content".to_owned(), json!(set.digests.record_content)),
+    ]);
+    if let Some(record) = install {
+        facts.insert("install_record".to_owned(), json!(record));
+    }
+    if let Some(lookup) = lookup {
+        facts.insert("path_named_records".to_owned(), Value::String(lookup));
+    }
+    let (records, directory) = super::fact_set::encode(set.records)?;
+    facts.insert("record_directory".to_owned(), json!(directory));
+    facts.insert("record_set_payload".to_owned(), json!(sha256_hex(&records)));
+    let receipt = serde_json::to_vec(&facts).map_err(|error| LibraryManifestError::Serialize(error.to_string()))?;
+    Ok(PreparedLoafFacts { receipt, records })
+}
+
 /// Keep package-only checked exports with the owning library's contract record.
 #[derive(Serialize)]
 struct PublishedContract<'a> {
@@ -771,27 +806,30 @@ fn named<T: Serialize>(
 ) -> Result<(), LibraryManifestError> {
     for (index, value) in values.iter().enumerate() {
         let name = name(value);
-        let mut entry = record(family, index, name, value)?;
-        if let Some(kind) = LibraryDeclarationKind::from_name(family.as_str()) {
-            entry.value = wrap_declaration(library, kind, name, entry.value, facts)?;
-        }
-        records.push(entry);
+        let value = match LibraryDeclarationKind::from_name(family.as_str()) {
+            Some(kind) => wrap_declaration(library, kind, name, value, facts)?,
+            None => crate::library_manifest::fact_value::encode(value)?,
+        };
+        records.push(CompilerRecord {
+            family,
+            index,
+            name: name.to_owned(),
+            value,
+        });
     }
     Ok(())
 }
 
 /// Store one Incan declaration in the shared language-neutral declaration model. Its checked projection still
 /// supplies the same Incan source contracts to manifest readers.
-fn wrap_declaration(
+fn wrap_declaration<T: Serialize>(
     library: &str,
     kind: LibraryDeclarationKind,
     name: &str,
-    signature: Vec<u8>,
+    signature: &T,
     facts: Option<&super::declaration_facts::DeclarationFacts<'_>>,
 ) -> Result<Vec<u8>, LibraryManifestError> {
-    let mut canonical: Value = crate::library_manifest::fact_value::decode(&signature)?;
-    without_positions(&mut canonical);
-    let canonical = crate::library_manifest::fact_value::encode(&canonical)?;
+    let (canonical, positioned_signature) = split_positioned_signature(signature)?;
     let mut key = LibraryDeclarationKey {
         kind,
         identity: format!("{library}::{name}|{}", sha256_hex(&canonical)),
@@ -810,7 +848,6 @@ fn wrap_declaration(
     } else {
         (Vec::new(), None)
     };
-    let positioned_signature = (signature != canonical).then_some(signature);
     encode_library_declaration(
         &key,
         LibraryDeclarationRow {
@@ -827,7 +864,19 @@ fn wrap_declaration(
     .map_err(LibraryManifestError::Serialize)
 }
 
-/// Publish executable closure declarations of the same kinds, with their checked body reference instead of a copy.
+/// Keep source positions available to editors without letting them change the declaration's semantic identity.
+fn split_positioned_signature<T: Serialize>(signature: &T) -> Result<(Vec<u8>, Option<Vec<u8>>), LibraryManifestError> {
+    let mut fields = project(signature).map_err(LibraryManifestError::Serialize)?;
+    let positioned = encode_value(&fields).map_err(LibraryManifestError::Serialize)?;
+    if without_positions(&mut fields) {
+        let canonical = encode_value(&fields).map_err(LibraryManifestError::Serialize)?;
+        return Ok((canonical, Some(positioned)));
+    }
+    Ok((positioned, None))
+}
+
+/// Publish namespaced definitions and reached private declarations under their own checked identities.
+/// Observable executable bodies keep their digest and separately addressed range.
 fn append_reachable_records(
     records: &mut Vec<CompilerRecord>,
     library: &str,
@@ -839,14 +888,18 @@ fn append_reachable_records(
             .find(|family| family.as_str() == key.kind.name())
             .ok_or_else(|| LibraryManifestError::Invalid("unregistered executable declaration kind".into()))?;
         let (references, body_digest) = facts.selected(identity);
+        let (signature, positioned_signature) = match facts.api_declaration(identity) {
+            Some(declaration) => split_positioned_signature(declaration)?,
+            None => (Vec::new(), None),
+        };
         let value = encode_library_declaration(
             &key,
             LibraryDeclarationRow {
                 language: "incan".to_owned(),
                 library: library.to_owned(),
                 exported,
-                signature: Vec::new(),
-                positioned_signature: None,
+                signature,
+                positioned_signature,
                 storage: None,
                 references,
                 body_digest,
@@ -1088,65 +1141,83 @@ fn digests(records: &[CompilerRecord]) -> Result<FactDigests, LibraryManifestErr
 /// stays what it was. The descriptor's representation version stays a compile fact; what the bodies execute is
 /// identified by the content of the native library compiled from the same checked bodies, which a consumer's unit
 /// identity folds beside these facts.
-fn canonical_value(family: RecordFamily, value: &[u8]) -> Result<Vec<u8>, LibraryManifestError> {
-    let mut decoded: Value = crate::library_manifest::fact_value::decode(value)?;
-    without_positions(&mut decoded);
+fn canonical_value(family: RecordFamily, value: &[u8]) -> Result<Cow<'_, [u8]>, LibraryManifestError> {
+    let mut decoded = read_value(value).map_err(LibraryManifestError::Parse)?;
+    let mut changed = without_positions(&mut decoded);
     let descriptor = match family {
         RecordFamily::ExecutableDescriptor => Some(&mut decoded),
         RecordFamily::ContractMetadata => {
             // The install record already contributes its normalized value. Its byte address can include positions.
-            if let Some(fields) = decoded.as_object_mut() {
-                fields.remove("install_record_digest");
-            }
+            changed |= remove_fields(&mut decoded, &["install_record_digest"]);
             // These are two views of the publishing package. Dependency versions elsewhere still identify the
             // selected dependencies that the checker observed.
-            for path in ["/api/package", "/registry/package"] {
-                if let Some(Value::Object(package)) = decoded.pointer_mut(path) {
-                    package.remove("version");
+            for name in ["api", "registry"] {
+                if let Some(package) = named_field(&mut decoded, name).and_then(|value| named_field(value, "package")) {
+                    changed |= remove_fields(package, &["version"]);
                 }
             }
-            decoded.get_mut("executable_representation")
+            named_field(&mut decoded, "executable_representation")
         }
         _ => None,
     };
-    if let Some(Value::Object(descriptor)) = descriptor {
-        descriptor.remove(BODIES_DIGEST_FIELD);
-        descriptor.remove("receiver_section");
+    if let Some(descriptor) = descriptor {
+        changed |= remove_fields(descriptor, &[BODIES_DIGEST_FIELD, "receiver_section"]);
     }
-    if family == RecordFamily::InstallRecord
-        && let Value::Object(fields) = &mut decoded
-    {
+    if family == RecordFamily::InstallRecord {
         // The exact lookup-byte receipt includes source positions. Its semantic rows each carry their own hash.
-        fields.remove("path_lookup_digest");
-        fields.remove("indexed_rust_reexports");
+        changed |= remove_fields(&mut decoded, &["path_lookup_digest", "indexed_rust_reexports"]);
     }
-    crate::library_manifest::fact_value::encode(&decoded)
+    if !changed {
+        return Ok(Cow::Borrowed(value));
+    }
+    encode_value(&decoded)
+        .map(Cow::Owned)
+        .map_err(LibraryManifestError::Serialize)
 }
 
-/// Remove every source position from a decoded record value: the `span` and `declaration_span` fields, and any field
-/// whose value is itself a source span, such as a decorator's `anchor`.
-fn without_positions(value: &mut Value) {
+/// Remove source locations in place while preserving all fields of the typed projection needed for semantics.
+fn without_positions(value: &mut Metadata) -> bool {
+    let mut changed = false;
     match value {
-        Value::Object(fields) => {
-            let positions = fields
-                .iter()
-                .filter(|(name, field)| POSITION_FIELDS.contains(&name.as_str()) || is_span(field))
-                .map(|(name, _)| name.clone())
-                .collect::<Vec<_>>();
-            for name in positions {
-                fields.remove(&name);
+        Metadata::Map(fields) => {
+            let original = fields.len();
+            fields.retain(|field| !POSITION_FIELDS.contains(&field.key.as_str()) && !is_span(&field.value));
+            changed = fields.len() != original;
+            for field in fields {
+                changed |= without_positions(&mut field.value);
             }
-            fields.values_mut().for_each(without_positions);
         }
-        Value::Array(items) => items.iter_mut().for_each(without_positions),
+        Metadata::List(items) => {
+            for item in items {
+                changed |= without_positions(item);
+            }
+        }
         _ => {}
     }
+    changed
 }
 
-/// Whether a decoded value is a source span: an object of exactly `start`, `end` and `expansion`.
-fn is_span(value: &Value) -> bool {
-    matches!(value, Value::Object(fields)
-        if fields.len() == 3 && ["start", "end", "expansion"].iter().all(|key| fields.contains_key(*key)))
+/// Whether a checked value is the compiler's exact three-field source-span model.
+fn is_span(value: &Metadata) -> bool {
+    matches!(value, Metadata::Map(fields) if fields.len() == 3
+        && ["start", "end", "expansion"].iter().all(|key| fields.iter().any(|field| field.key == *key)))
+}
+
+/// Select a named metadata child without copying its contents.
+fn named_field<'a>(value: &'a mut Metadata, name: &str) -> Option<&'a mut Metadata> {
+    let Metadata::Map(fields) = value else { return None };
+    fields
+        .iter_mut()
+        .find(|field| field.key == name)
+        .map(|field| &mut field.value)
+}
+
+/// Erase nonsemantic publication fields from one typed metadata map.
+fn remove_fields(value: &mut Metadata, names: &[&str]) -> bool {
+    let Metadata::Map(fields) = value else { return false };
+    let original = fields.len();
+    fields.retain(|field| !names.contains(&field.key.as_str()));
+    fields.len() != original
 }
 
 /// One predecessor projection's semantic facts entry: key, model description hash and canonical hash.

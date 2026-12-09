@@ -223,7 +223,11 @@ fn loaf_view<T>(
 pub(super) fn abi(path: &Path) -> Result<Arc<RustAbiCache>, String> {
     let canonical =
         fs::canonicalize(path).map_err(|error| format!("cannot resolve Rust ABI index {}: {error}", path.display()))?;
-    let paths = [canonical.clone()];
+    let mut paths = vec![canonical.clone()];
+    if canonical.extension().and_then(|value| value.to_str()) == Some("incnlib") {
+        paths.push(canonical.with_extension("incnfacts"));
+        paths.push(canonical.with_extension(crate::library_manifest::fact_set::FACT_SET_EXTENSION));
+    }
     let before = observe(&paths);
     let store = ABI.get_or_init(Mutex::default);
     if let Some(inputs) = &before
