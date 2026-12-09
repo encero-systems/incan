@@ -828,6 +828,7 @@ fn lift_generator_step(
     let Some((leaf, depth)) = generator_shape(&step.result) else {
         return Err("unsupported Body IR generator expression type".into());
     };
+    let capture_count = step.captures.len();
     let mut arguments = step.captures;
     arguments.push(step.item);
     let mut bindings = step.capture_locals;
@@ -835,7 +836,7 @@ fn lift_generator_step(
     let mut lifted = lifted_frame(builder, step.name, &arguments, step.result.clone(), span);
     lifted.step_element = Some(generator_element(&leaf, depth));
     lifted.step_clauses = later_clauses(block);
-    bind_step_arguments(&mut lifted, &arguments, &bindings, span)?;
+    bind_step_arguments(&mut lifted, &arguments, &bindings, capture_count, span)?;
     lifted.step_bindings = bindings;
     let parameters = argument_parameters(&arguments, span);
     for statement in block.stmts.iter().skip(1) {
@@ -993,17 +994,26 @@ fn environment_operand(builder: &mut Builder, slot: i64, span: &SourceSpan) -> R
 }
 
 /// Move each step argument into the Body IR local the deferred body reads; an owned one is the step's to drop.
+/// A capture local starts with the checked source type. The environment supplies its actual storage, so a matching
+/// function signature can bind the owned closure that carries it. The polled item still requires its exact layout.
 fn bind_step_arguments(
     lifted: &mut Builder,
     arguments: &[PlanType],
     bindings: &[i64],
+    capture_count: usize,
     span: &SourceSpan,
 ) -> Result<(), String> {
     let count = plan_index(arguments.len());
     for (index, (argument, binding)) in arguments.iter().zip(bindings).enumerate() {
         let destination = binding + 1 + count;
-        if lifted.locals[table_position(destination)].ty != *argument {
-            return Err("unsupported Body IR generator expression item binding".into());
+        let storage = &mut lifted.locals[table_position(destination)].ty;
+        if *storage != *argument {
+            if index >= capture_count
+                || !matches!((&*storage, argument), (PlanType::FunctionPointer(checked), PlanType::Closure(captured)) if checked == captured)
+            {
+                return Err("unsupported Body IR generator expression item binding".into());
+            }
+            storage.clone_from(argument);
         }
         // A tuple item holding text, such as an `enumerate` pair over strings, is owned like text.
         let owned = *argument == PlanType::String

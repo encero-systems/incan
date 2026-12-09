@@ -1,0 +1,22 @@
+# behavior: A nested generator and a later generator clause can both call a local capturing closure (#4294)
+# expect-stdout:
+#   [4, 5]
+#   [4, 5]
+
+
+def nested(values: list[int], offset: int) -> list[int]:
+    """Create and consume the inner generator while the outer generator is running."""
+    shift: (int) -> int = (value) => offset + value
+    return ((shift(other) for other in [value]).sum() for value in values).collect()
+
+
+def later_clause(values: list[int], offset: int) -> list[int]:
+    """Call the closure in the step for a later generator clause."""
+    shift: (int) -> int = (value) => offset + value
+    return (shift(value + inner) for value in values for inner in [0]).collect()
+
+
+def main() -> None:
+    """Print the results from both nested iteration forms."""
+    println(nested([1, 2], 3))
+    println(later_clause([1, 2], 3))
