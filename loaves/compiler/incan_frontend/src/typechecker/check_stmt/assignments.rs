@@ -788,6 +788,8 @@ impl TypeChecker {
         if !compatible {
             let error = self.reassignment_mismatch(name, declared, value, value_span);
             self.errors.push(error);
+        } else if is_mutable {
+            self.symbols.end_binding_refinements(name);
         }
         self.consumed_iterator_bindings.remove(name);
         self.transferred_c_resource_bindings.remove(name);
@@ -822,7 +824,7 @@ impl TypeChecker {
 
     /// Preserve the binding selected for a write at its exact authored target span.
     pub(in crate::typechecker) fn record_write_target_identity(&mut self, span: Span, name: &str) {
-        let resolved = self.symbols.lookup(name).and_then(|symbol_id| {
+        let resolved = self.symbols.lookup_declared(name).and_then(|symbol_id| {
             let identity = self.symbols.identity_of(symbol_id)?.clone();
             let ty = match &self.symbols.get(symbol_id)?.kind {
                 SymbolKind::Variable(info) => info.ty.clone(),

@@ -347,6 +347,8 @@ pub struct SymbolTable {
     /// placeholder whose defining site did not state its kind) deliberately has no entry — absent means unproven,
     /// never "rebuild it from the name".
     identities: HashMap<SymbolId, CanonicalSymbolId>,
+    /// Original storage declaration for each synthetic read refinement.
+    refinement_origins: HashMap<SymbolId, SymbolId>,
     /// Module path owning locally-declared symbols, used as the minted [`SymbolOrigin`].
     ///
     /// Empty until the typechecker learns the module path; identities minted before that carry an empty module
