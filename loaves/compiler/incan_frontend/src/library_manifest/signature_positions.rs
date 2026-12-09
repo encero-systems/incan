@@ -1,24 +1,42 @@
 //! Source locations beside a declaration's canonical checked signature.
 
 use internal_models_native::library_fact_values::{
-    Metadata, MetadataEntry, encode_value, project, read_value, restore,
+    Metadata, MetadataEntry, encode_embedded, project, read_embedded, restore,
 };
 use serde::{Serialize, de::DeserializeOwned};
 
 /// Store the signature once. A sparse overlay follows only branches with source locations.
 pub(super) fn split<T: Serialize>(signature: &T) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
     let mut fields = project(signature)?;
+    strip_documentation(&mut fields);
     let locations = take_positions(&mut fields)
-        .map(|value| encode_value(&value))
+        .map(|value| encode_embedded(&value))
         .transpose()?;
-    Ok((encode_value(&fields)?, locations))
+    Ok((encode_embedded(&fields)?, locations))
+}
+
+/// Keep authored documentation in its own records, including for declarations added to the install directory.
+fn strip_documentation(value: &mut Metadata) {
+    match value {
+        Metadata::Map(fields) => {
+            for field in fields {
+                if matches!(field.key.as_str(), "docstring" | "docstring_sections") {
+                    field.value = Metadata::Null;
+                } else {
+                    strip_documentation(&mut field.value);
+                }
+            }
+        }
+        Metadata::List(items) => items.iter_mut().for_each(strip_documentation),
+        _ => {}
+    }
 }
 
 /// Move the sparse source locations into their selected signature before restoring the checked type.
-pub(super) fn decode<T: DeserializeOwned>(signature: &[u8], locations: Option<&[u8]>) -> Result<T, String> {
-    let mut fields = read_value(signature)?;
+pub(super) fn decode<T: DeserializeOwned>(signature: Vec<u8>, locations: Option<Vec<u8>>) -> Result<T, String> {
+    let mut fields = read_embedded(signature)?;
     if let Some(locations) = locations {
-        apply_positions(&mut fields, read_value(locations)?)?;
+        apply_positions(&mut fields, read_embedded(locations)?)?;
     }
     restore(fields)
 }

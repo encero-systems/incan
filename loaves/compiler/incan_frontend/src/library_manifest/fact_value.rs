@@ -37,7 +37,7 @@ pub(crate) fn decode_named<T: serde::de::DeserializeOwned>(
 ) -> Result<T, LibraryManifestError> {
     if let Some(kind) = LibraryDeclarationKind::from_name(family) {
         let (_, row) = decode_library_declaration_kind(kind, name, bytes).map_err(LibraryManifestError::Parse)?;
-        return super::signature_positions::decode(&row.signature, row.signature_positions.as_deref())
+        return super::signature_positions::decode(row.signature, row.signature_positions)
             .map_err(LibraryManifestError::Parse);
     }
     decode(bytes)
@@ -49,6 +49,5 @@ pub(crate) fn decode_scoped<T: serde::de::DeserializeOwned>(
     bytes: &[u8],
 ) -> Result<T, LibraryManifestError> {
     let row = decode_library_declaration(key, bytes).map_err(LibraryManifestError::Parse)?;
-    super::signature_positions::decode(&row.signature, row.signature_positions.as_deref())
-        .map_err(LibraryManifestError::Parse)
+    super::signature_positions::decode(row.signature, row.signature_positions).map_err(LibraryManifestError::Parse)
 }

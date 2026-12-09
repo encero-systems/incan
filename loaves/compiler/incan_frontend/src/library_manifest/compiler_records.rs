@@ -34,7 +34,6 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use super::declaration_records::{DeclarationFacet, declaration_facts};
 use super::executable_surface::{own_public_identities, runtime_bindings};
 use super::fact_set::named_records_digest;
 use super::install_record::{LOAF_FACTS_SCHEMA, LoafInstallRecord};
@@ -79,12 +78,8 @@ pub enum RecordFamily {
     RuntimeBindings,
     /// One authenticated public runtime facade, addressed by the path selected by lowering.
     RuntimeBinding,
-    /// One declaration's signature: what a caller checks a use against.
-    DeclarationSignature,
-    /// One nominal declaration's fields or variants.
-    Layout,
-    /// Which parameters and fields of one declaration have a default, and the defaults.
-    Default,
+    /// Addresses of the existing declarations authored under a name, in declaration order.
+    DeclarationSource,
     /// One public namespace of the checked API: its members, child modules and the identities of its public paths, and
     /// what its parent namespace publishes under its name.
     PublicNamespace,
@@ -98,7 +93,7 @@ pub enum RecordFamily {
 
 impl RecordFamily {
     /// Families selected by a published compiler record directory.
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 28] = [
         Self::Metadata,
         Self::Alias,
         Self::Partial,
@@ -122,9 +117,7 @@ impl RecordFamily {
         Self::PublicIdentities,
         Self::RuntimeBindings,
         Self::RuntimeBinding,
-        Self::DeclarationSignature,
-        Self::Layout,
-        Self::Default,
+        Self::DeclarationSource,
         Self::PublicNamespace,
         Self::EnumVariant,
         Self::TypeScope,
@@ -157,22 +150,11 @@ impl RecordFamily {
             Self::PublicIdentities => "public-identities",
             Self::RuntimeBindings => "runtime-bindings",
             Self::RuntimeBinding => "runtime-binding",
-            Self::DeclarationSignature => "declaration-signature",
-            Self::Layout => "layout",
-            Self::Default => "default",
+            Self::DeclarationSource => "declaration-source",
             Self::PublicNamespace => "public-namespace",
             Self::EnumVariant => "enum-variant",
             Self::TypeScope => "type-scope",
             Self::InstallRecord => "install-record",
-        }
-    }
-
-    /// The family holding one declaration fact.
-    pub fn of_declaration(facet: DeclarationFacet) -> Self {
-        match facet {
-            DeclarationFacet::Signature => Self::DeclarationSignature,
-            DeclarationFacet::Layout => Self::Layout,
-            DeclarationFacet::Defaults => Self::Default,
         }
     }
 
@@ -417,7 +399,7 @@ impl LibraryManifest {
         }
 
         let named = PreparedNamedRecords {
-            api: api_records(&self.contract_metadata, &self.name)?,
+            api: api_records(self, &self.contract_metadata)?,
             executable: self.executable_records()?,
         };
         let path_lookup_digest = named_records_digest(named.api.iter().chain(&named.executable));
@@ -545,7 +527,7 @@ impl LibraryManifest {
         // A consumer reads one declaration's signature, layout or defaults by name, never the whole checked API.
         let (api, executable) = match prepared {
             Some(PreparedNamedRecords { api, executable }) => (api, executable),
-            None => (api_records(&contract_facts, &self.name)?, self.executable_records()?),
+            None => (api_records(self, &contract_facts)?, self.executable_records()?),
         };
         records.extend(api);
         records.extend(
@@ -598,83 +580,10 @@ impl LibraryManifest {
         &self,
         facts: &super::declaration_facts::DeclarationFacts<'_>,
     ) -> Result<Vec<CompilerRecord>, LibraryManifestError> {
-        let exports = &self.exports;
         let library = &self.name;
         let facts = Some(facts);
         let mut records = Vec::new();
-        named(
-            &mut records,
-            library,
-            facts,
-            RecordFamily::Alias,
-            &exports.aliases,
-            |item| &item.name,
-        )?;
-        named(
-            &mut records,
-            library,
-            facts,
-            RecordFamily::Partial,
-            &exports.partials,
-            |item| &item.name,
-        )?;
-        named(
-            &mut records,
-            library,
-            facts,
-            RecordFamily::Model,
-            &exports.models,
-            |item| &item.name,
-        )?;
-        named(
-            &mut records,
-            library,
-            facts,
-            RecordFamily::Class,
-            &exports.classes,
-            |item| &item.name,
-        )?;
-        named(
-            &mut records,
-            library,
-            facts,
-            RecordFamily::Function,
-            &exports.functions,
-            |item| &item.name,
-        )?;
-        named(
-            &mut records,
-            library,
-            facts,
-            RecordFamily::Trait,
-            &exports.traits,
-            |item| &item.name,
-        )?;
-        named(
-            &mut records,
-            library,
-            facts,
-            RecordFamily::Enum,
-            &exports.enums,
-            |item| &item.name,
-        )?;
-        enum_variant_records(&mut records, &exports.enums)?;
-        named(
-            &mut records,
-            library,
-            facts,
-            RecordFamily::TypeAlias,
-            &exports.type_aliases,
-            |item| &item.name,
-        )?;
-        named(
-            &mut records,
-            library,
-            facts,
-            RecordFamily::Newtype,
-            &exports.newtypes,
-            |item| &item.name,
-        )?;
+        self.append_export_records(&mut records, facts)?;
         self.append_value_declarations(&mut records, facts)?;
         if let Some(vocab) = &self.vocab {
             records.push(CompilerRecord {
@@ -693,6 +602,64 @@ impl LibraryManifest {
             |item| &item.keyword,
         )?;
         Ok(records)
+    }
+
+    /// Append the root aliases, callable signatures, and type declarations in projection order.
+    fn append_export_records(
+        &self,
+        records: &mut Vec<CompilerRecord>,
+        facts: Option<&super::declaration_facts::DeclarationFacts<'_>>,
+    ) -> Result<(), LibraryManifestError> {
+        let exports = &self.exports;
+        let library = &self.name;
+        named(records, library, facts, RecordFamily::Alias, &exports.aliases, |item| {
+            &item.name
+        })?;
+        named(
+            records,
+            library,
+            facts,
+            RecordFamily::Partial,
+            &exports.partials,
+            |item| &item.name,
+        )?;
+        named(records, library, facts, RecordFamily::Model, &exports.models, |item| {
+            &item.name
+        })?;
+        named(records, library, facts, RecordFamily::Class, &exports.classes, |item| {
+            &item.name
+        })?;
+        named(
+            records,
+            library,
+            facts,
+            RecordFamily::Function,
+            &exports.functions,
+            |item| &item.name,
+        )?;
+        named(records, library, facts, RecordFamily::Trait, &exports.traits, |item| {
+            &item.name
+        })?;
+        named(records, library, facts, RecordFamily::Enum, &exports.enums, |item| {
+            &item.name
+        })?;
+        enum_variant_records(records, &exports.enums)?;
+        named(
+            records,
+            library,
+            facts,
+            RecordFamily::TypeAlias,
+            &exports.type_aliases,
+            |item| &item.name,
+        )?;
+        named(
+            records,
+            library,
+            facts,
+            RecordFamily::Newtype,
+            &exports.newtypes,
+            |item| &item.name,
+        )
     }
 
     /// Append value declarations and private types used by the library's checked surface.
@@ -732,10 +699,9 @@ impl LibraryManifest {
     fn metadata_value(&self, manifest_digest: &str) -> LibraryMetadata {
         let rust_paths = self
             .rust_abi
-            .iter()
-            .flat_map(|abi| &abi.items)
-            .map(|item| item.canonical_path.clone())
-            .collect();
+            .as_ref()
+            .map(|abi| abi.binding_paths.clone())
+            .unwrap_or_default();
         let rust_abi_cache_digest = self.rust_abi.as_ref().and_then(|abi| abi.cache_digest.clone());
         LibraryMetadata {
             name: self.name.clone(),
@@ -861,39 +827,56 @@ fn append_reachable_records(
     facts: &super::declaration_facts::DeclarationFacts<'_>,
 ) -> Result<(), LibraryManifestError> {
     for (key, identity, exported) in facts.reached() {
-        let family = RecordFamily::ALL
-            .into_iter()
-            .find(|family| family.as_str() == key.kind.name())
-            .ok_or_else(|| LibraryManifestError::Invalid("unregistered executable declaration kind".into()))?;
         let (references, body_digest) = facts.selected(identity);
-        let (signature, signature_positions) = match facts.api_declaration(identity) {
-            Some(declaration) => {
-                super::signature_positions::split(declaration).map_err(LibraryManifestError::Serialize)?
-            }
-            None => (Vec::new(), None),
-        };
-        let value = encode_library_declaration(
-            &key,
-            LibraryDeclarationRow {
-                language: "incan".to_owned(),
-                library: library.to_owned(),
-                exported,
-                signature,
-                signature_positions,
-                storage: None,
-                references,
-                body_digest,
-            },
-        )
-        .map_err(LibraryManifestError::Serialize)?;
-        records.push(CompilerRecord {
-            family,
-            index: REACHABLE_DECLARATION_ORDINAL,
-            name: key.identity,
-            value,
-        });
+        records.push(authored_record(
+            library,
+            key,
+            facts.api_declaration(identity),
+            exported,
+            references,
+            body_digest,
+        )?);
     }
     Ok(())
+}
+
+/// Write one checked declaration under its owning key, with only the body facts consumers can observe.
+fn authored_record(
+    library: &str,
+    key: LibraryDeclarationKey,
+    declaration: Option<&crate::api_metadata::ApiDeclaration>,
+    exported: bool,
+    references: Vec<LibraryDeclarationKey>,
+    body_digest: Option<Vec<u8>>,
+) -> Result<CompilerRecord, LibraryManifestError> {
+    let family = RecordFamily::ALL
+        .into_iter()
+        .find(|family| family.as_str() == key.kind.name())
+        .ok_or_else(|| LibraryManifestError::Invalid("unregistered authored declaration kind".into()))?;
+    let (signature, signature_positions) = match declaration {
+        Some(declaration) => super::signature_positions::split(declaration).map_err(LibraryManifestError::Serialize)?,
+        None => (Vec::new(), None),
+    };
+    let value = encode_library_declaration(
+        &key,
+        LibraryDeclarationRow {
+            language: "incan".to_owned(),
+            library: library.to_owned(),
+            exported,
+            signature,
+            signature_positions,
+            storage: None,
+            references,
+            body_digest,
+        },
+    )
+    .map_err(LibraryManifestError::Serialize)?;
+    Ok(CompilerRecord {
+        family,
+        index: REACHABLE_DECLARATION_ORDINAL,
+        name: key.identity,
+        value,
+    })
 }
 
 /// One record per name an exported enum publishes at the package root beside its own: each variant and each variant
@@ -920,30 +903,38 @@ fn enum_variant_records(
 
 /// Project named declaration, namespace and type-scope values in the order their producer declares them.
 fn api_records(
+    manifest: &LibraryManifest,
     contract: &super::LibraryContractMetadata,
-    name: &str,
 ) -> Result<Vec<CompilerRecord>, LibraryManifestError> {
     let Some(api) = &contract.api else {
         return Ok(Vec::new());
     };
-    let mut records = declaration_fact_records(api)?;
-    records.extend(namespace_records(api, &contract.identity_graph, name)?);
-    records.extend(type_scope_records(api, &contract.identity_graph, name)?);
+    let mut records = source_records(manifest, api)?;
+    records.extend(namespace_records(api, &contract.identity_graph, &manifest.name)?);
+    records.extend(type_scope_records(api, &contract.identity_graph, &manifest.name)?);
     Ok(records)
 }
 
-/// One record per declaration fact of `api`, numbered within its family in declaration order.
-fn declaration_fact_records(
+/// Publish the source address directory and the declarations that the public identity graph has no key for.
+fn source_records(
+    manifest: &LibraryManifest,
     api: &crate::api_metadata::CheckedApiMetadataPackage,
 ) -> Result<Vec<CompilerRecord>, LibraryManifestError> {
-    let facts = declaration_facts(api).map_err(|error| LibraryManifestError::Serialize(error.to_string()))?;
-    let mut ordinals = std::collections::BTreeMap::new();
-    let mut records = Vec::with_capacity(facts.len());
-    for fact in facts {
-        let family = RecordFamily::of_declaration(fact.facet);
-        let ordinal = ordinals.entry(family.as_str()).or_insert(0usize);
-        records.push(record(family, *ordinal, &fact.name, &fact.value)?);
-        *ordinal += 1;
+    let facts = super::declaration_facts::DeclarationFacts::new(manifest, Some(api), None);
+    let (sources, additional) = facts.sources();
+    let mut records = Vec::with_capacity(sources.len() + additional.len());
+    for (index, (name, selection)) in sources.into_iter().enumerate() {
+        records.push(record(RecordFamily::DeclarationSource, index, &name, &selection)?);
+    }
+    for (key, declaration) in additional {
+        records.push(authored_record(
+            &manifest.name,
+            key,
+            Some(declaration),
+            false,
+            Vec::new(),
+            None,
+        )?);
     }
     Ok(records)
 }

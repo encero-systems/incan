@@ -395,20 +395,7 @@ fn resolve_from_catalog(
             if identity.kind == incan_semantics_core::SemanticSourceTargetKind::Module {
                 return Ok(());
             }
-            if !opened.contains_key(library) {
-                let surface = OpenSurface::open(package, &identity)?;
-                resolved.content_bytes_verified += surface.content_bytes_verified;
-                opened.insert(library.clone(), surface);
-            }
-            resolved
-                .package_versions
-                .insert(library.clone(), package.surface.version.clone());
-            let surface = opened
-                .get_mut(library)
-                .ok_or_else(|| package.unusable(malformed("opened surface missing")))?;
-            // Every incoming edge is authorized before deduplication. An explicit private root must refuse even if
-            // another public root already loaded that implementation through a same-package dependency.
-            surface.admit_range(loaves, package, &identity)?;
+            let surface = admit_catalog_surface(loaves, library, package, &identity, &mut opened, &mut resolved)?;
             let coverage = if implementation_allowed {
                 surface.index.execution_coverage(&identity)
             } else {
@@ -465,6 +452,31 @@ fn resolve_from_catalog(
     resolved.entries = package_entries(&resolved.package_versions, &visited, &parents);
     resolved.modules = published_modules(modules);
     Ok(resolved)
+}
+
+/// Open each selected package surface once. Authorize every incoming edge before deduplicating the declaration.
+fn admit_catalog_surface<'a>(
+    loaves: &LoafIndex,
+    library: &str,
+    package: &PackageArtifact,
+    identity: &CanonicalSymbolId,
+    opened: &'a mut BTreeMap<String, OpenSurface>,
+    resolved: &mut ResolvedExecutableModules,
+) -> Result<&'a mut OpenSurface, ExecutableResolutionError> {
+    if !opened.contains_key(library) {
+        let surface = OpenSurface::open(package, identity)?;
+        resolved.content_bytes_verified += surface.content_bytes_verified;
+        opened.insert(library.to_owned(), surface);
+        resolved
+            .package_versions
+            .insert(library.to_owned(), package.surface.version.clone());
+    }
+    let surface = opened
+        .get_mut(library)
+        .ok_or_else(|| package.unusable(malformed("opened surface missing")))?;
+    // An explicit private root must refuse even if a public root already loaded it through a same-package dependency.
+    surface.admit_range(loaves, package, identity)?;
+    Ok(surface)
 }
 
 /// Move an admitted declaration into its canonical module after the caller queues its requirements.
