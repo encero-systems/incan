@@ -549,7 +549,7 @@ impl Builder<'_> {
             self.read_ordinary_argument(expression, source, incoming, held && !read)?
         } else {
             let ordinary_argument = match call.kind {
-                InputCallKind::Ordinary => Some(OrdinaryArgumentKind::Direct),
+                InputCallKind::Ordinary | InputCallKind::Explicit => Some(OrdinaryArgumentKind::Direct),
                 InputCallKind::Indirect if call.indirect_text_slot(slot) => Some(OrdinaryArgumentKind::CallbackText),
                 _ => None,
             };

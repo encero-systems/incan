@@ -606,7 +606,7 @@ impl Builder<'_> {
                 reason: "selected receiver contract does not match call syntax".into(),
             });
         }
-        let declaration_order = receiver.is_none() && call.kind != super::super::InputCallKind::Indirect;
+        let declaration_order = call.evaluates_in_declaration_order();
         let paired = Self::ordered_call_inputs(call, arguments, right_operand, declaration_order)?;
         self.retain_alias_call_overlaps(call, receiver, &paired);
         if call.prospective_only && !self.prospective {
