@@ -45,13 +45,6 @@ impl Callbacks {
                 Ok(item) => item,
                 Err(error) => compiler.sess.dcx().fatal(error.to_string()),
             };
-            if let Some(input) = plan.function_input(&function.name) {
-                item.attrs.push(tracked_input_attribute(
-                    &compiler.sess.psess.attr_id_generator,
-                    input,
-                    span,
-                ));
-            }
             if !function.attributes.is_empty() {
                 item.attrs.extend(crate::native_attributes::attributes(
                     &compiler.sess.psess.attr_id_generator,
@@ -183,6 +176,9 @@ impl rustc_driver::Callbacks for Callbacks {
             config.opts.unstable_features = rustc_feature::UnstableFeatures::Allow;
         }
         self.timing.configure(config);
+        if config.opts.incremental.is_some() && super::query_report::requested().is_some() {
+            config.opts.unstable_opts.query_dep_graph = true;
+        }
         crate::cross_target::configure(config);
         completed_codegen::install(config, self.completed_objects.take(), self.development);
         config.input = Input::Str {
@@ -231,13 +227,17 @@ impl rustc_driver::Callbacks for Callbacks {
                 continue;
             };
             if let Some(input) = plan.alias_input(alias.ident.name.as_str()) {
-                item.attrs.push(tracked_input_attribute(
+                item.attrs.push(super::query_inputs::attribute(
                     &compiler.sess.psess.attr_id_generator,
-                    input,
+                    input.fingerprint(),
                     item.span,
                 ));
             }
         }
+        krate.items.extend(
+            plan.query_inputs
+                .declaration(&compiler.sess.psess.attr_id_generator, krate.spans.inner_span),
+        );
 
         // ---- Callable declarations and canonical entries ----
         self.declare_callables(compiler, krate, &sources, &plan);
@@ -310,6 +310,9 @@ impl rustc_driver::Callbacks for Callbacks {
         if let Err(error) = crate::native_plan_report::write(&plan, tcx) {
             tcx.dcx().fatal(error);
         }
+        if let Err(error) = super::query_report::write(tcx, &plan) {
+            tcx.dcx().fatal(format!("cannot write native query report: {error}"));
+        }
         if self.development {
             self.loaded = match crate::native_shared::loaded(tcx) {
                 Ok(loaded) => loaded,
@@ -321,14 +324,4 @@ impl rustc_driver::Callbacks for Callbacks {
         self.codegen_started = Some(std::time::Instant::now());
         rustc_driver::Compilation::Continue
     }
-}
-
-/// Carry a complete record fingerprint in the definition's HIR owner, where overridden queries can track it. The
-/// attribute has its tokens, so an attribute macro on the definition (a route, an async entry) passes it through.
-fn tracked_input_attribute(
-    generator: &ast::attr::AttrIdGenerator,
-    input: &super::active_plan::DefinitionInput,
-    span: rustc_span::Span,
-) -> ast::Attribute {
-    crate::native_attributes::doc_attribute(generator, &format!("incan-native-input:{}", input.fingerprint()), span)
 }
