@@ -665,6 +665,8 @@ pub struct TypeChecker {
     current_immutable_self_method: Option<String>,
     /// Iterator bindings consumed by terminal RFC 088 methods in the current local checking flow.
     pub consumed_iterator_bindings: HashMap<String, Span>,
+    /// Checked source adapter calls which supplied immutable iterator locals during this program's check.
+    source_iterator_initializers: HashMap<Span, Span>,
     /// `dict.get(key)` calls whose value type cannot be copied, with that type's name; refused at the end of checking
     /// unless the lookup turned out to be only read (see `check_expr/dict_lookups.rs`).
     pending_uncopyable_dict_lookups: Vec<(usize, Span, String)>,

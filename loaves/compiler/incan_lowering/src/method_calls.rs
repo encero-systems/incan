@@ -28,7 +28,9 @@ use crate::element_places::{element_place_type, is_element_place};
 use crate::explicit_arguments::parameter_accesses;
 use crate::frame::{Builder, dereferenced_place, place_type, read_place, temporary, terminate_call};
 use crate::generic_callables::owned_callable_slots;
-use crate::iterator_methods::standard_protocol as standard_iterator_protocol;
+use crate::iterator_methods::{
+    is_iterator_adapter, retain_adapter_result, standard_protocol as standard_iterator_protocol,
+};
 use crate::layout_types::native_source_type;
 use crate::library_methods::{lower_library_method, lower_standard_slot};
 use crate::list_methods::materialized_receiver;
@@ -701,7 +703,7 @@ fn call_method_body(
 ) -> Result<(), String> {
     let typed = instantiated_method_body(module, builder, target, index, arguments, span)?;
     let body = &typed;
-    retain_sdk_factory_result(module, builder, target, body, destination, span)?;
+    retain_method_factory_result(module, builder, target, body, destination, span)?;
     let ordinary = method_ordinary_operands(module, builder, target, arguments, body, span)?;
     let mut operands = vec![read_place(reference, true, span)];
     operands.extend(ordinary);
@@ -716,8 +718,8 @@ fn call_method_body(
     emit_selected_body_call(module, builder, body, callee, operands, destination, span)
 }
 
-/// Keep a selected SDK default's concrete result where its checked interface still uses a tuple iterator frame.
-fn retain_sdk_factory_result(
+/// Keep a selected SDK default's concrete adapter result through its abstract Iterator interface.
+fn retain_method_factory_result(
     module: &BodyIrModule,
     builder: &mut Builder,
     target: &MethodTarget,
@@ -725,13 +727,14 @@ fn retain_sdk_factory_result(
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    if target.loaf_trait.is_none() || body.canonical != target.canonical || !target.has_valid_native_trait_selection() {
+    if body.canonical != target.canonical || !target.has_valid_native_trait_selection() {
         return Ok(());
     }
-    let Some(delegation) = &target.native_trait_delegation else {
-        return Ok(());
-    };
-    if target.canonical.as_ref() != Some(&delegation.canonical) {
+    let selected_sdk = target
+        .native_trait_delegation
+        .as_ref()
+        .filter(|delegation| target.loaf_trait.is_some() && target.canonical.as_ref() == Some(&delegation.canonical));
+    if selected_sdk.is_none() && !is_iterator_adapter(module, target) {
         return Ok(());
     }
     let Some(place) = destination else {
@@ -741,7 +744,10 @@ fn retain_sdk_factory_result(
     if output.projection != Projection::Whole {
         return Ok(());
     }
-    if !matches!(place_type(&builder.locals, &output), PlanType::ZipIterator(..)) {
+    if !matches!(
+        place_type(&builder.locals, &output),
+        PlanType::ZipIterator(..) | PlanType::Generator(..)
+    ) {
         return Ok(());
     }
     let result = native_source_type(
@@ -753,29 +759,25 @@ fn retain_sdk_factory_result(
         &builder.intrinsics,
         "",
     )?;
-    let PlanType::Model(owner, _) = &result else {
-        return Ok(());
-    };
-    if library_item(&module.nominal_declarations[table_position(*owner)]).is_empty() {
-        return Ok(());
+    if let Some(delegation) = selected_sdk {
+        let declared = checked_type_arguments(builder, std::slice::from_ref(&delegation.return_type))?;
+        let Some(declared) = declared.first() else {
+            return Err("the standard library factory result differs from its destination type".into());
+        };
+        let expected = native_source_type(
+            builder.constructors(),
+            builder.nominals(),
+            builder.enums(),
+            &builder.unions,
+            declared,
+            &builder.intrinsics,
+            "",
+        )?;
+        if expected != place_type(&builder.locals, &output) {
+            return Err("the standard library factory result differs from its destination type".into());
+        }
     }
-    let declared = checked_type_arguments(builder, std::slice::from_ref(&delegation.return_type))?;
-    let Some(declared) = declared.first() else {
-        return Err("the standard library factory result differs from its destination type".into());
-    };
-    let expected = native_source_type(
-        builder.constructors(),
-        builder.nominals(),
-        builder.enums(),
-        &builder.unions,
-        declared,
-        &builder.intrinsics,
-        "",
-    )?;
-    if expected != place_type(&builder.locals, &output) {
-        return Err("the standard library factory result differs from its destination type".into());
-    }
-    builder.locals[table_position(output.local)].ty = result;
+    retain_adapter_result(builder, &output, &result);
     Ok(())
 }
 

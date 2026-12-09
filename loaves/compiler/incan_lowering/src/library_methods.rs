@@ -105,6 +105,11 @@ pub fn lower_library_method(
     operands.extend(ordinary);
     let type_arguments = sdk_callable_type_arguments(builder, delegation, &names, &closed, &owned)?;
     let output = call_destination(builder, destination, result.clone(), span)?;
+    if crate::iterator_methods::is_iterator_adapter(module, target)
+        && target.canonical.as_ref() == Some(&delegation.canonical)
+    {
+        crate::iterator_methods::retain_adapter_result(builder, &output, &result);
+    }
     // A published standard fallible-iterator default calls the standard primitives' factory on an owned copy of its
     // source, at the concrete carrier's checked type arguments.
     if let Some(factory) = fallible_factory(builder.constructors(), module, target, &result, &builder.intrinsics)? {
