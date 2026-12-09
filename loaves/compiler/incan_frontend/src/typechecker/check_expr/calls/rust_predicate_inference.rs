@@ -96,17 +96,7 @@ impl TypeChecker {
             {
                 continue;
             }
-            let Some(metadata) = self.rust_item_metadata_for_path(&predicate.path) else {
-                continue;
-            };
-            let RustItemKind::Trait(info) = &metadata.kind else {
-                continue;
-            };
-            if info.implementations.iter().any(|implementation| {
-                self.rust_impl_predicate_arguments(implementation, &subject, &expected, &[])
-                    .is_some()
-                    && self.rust_impl_may_apply(implementation, &subject)
-            }) {
+            if self.native_trait_reference_evidence(&subject, &predicate.path, &expected) != Some(false) {
                 continue;
             }
             let arguments = expected

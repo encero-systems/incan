@@ -409,6 +409,7 @@ impl TypeChecker {
         bounds_by_param: &std::collections::HashMap<String, Vec<String>>,
         bound_details_by_param: &std::collections::HashMap<String, Vec<crate::symbols::TypeBoundInfo>>,
         bindings: &std::collections::HashMap<String, ResolvedType>,
+        arguments: &[(&Spanned<crate::ast::Expr>, &ResolvedType)],
         actual_origin: TypeArgumentOrigin,
         call_span: Span,
     ) {
@@ -461,7 +462,11 @@ impl TypeChecker {
                         ));
                         continue;
                     }
-                    let satisfies = if project_source {
+                    let value_evidence =
+                        self.checked_native_bound_argument(type_param, actual_ty, bound, bindings, arguments);
+                    let satisfies = if let Some(satisfies) = value_evidence {
+                        satisfies
+                    } else if project_source {
                         self.type_satisfies_explicit_bound_info(actual_ty, bound, bindings)
                     } else {
                         self.type_argument_satisfies_declared_bound_info(actual_ty, bound, bindings)
@@ -524,5 +529,47 @@ impl TypeChecker {
                 }
             }
         }
+    }
+
+    /// Evaluate a native bound on the actual value at each direct parameter slot. A generic callable argument keeps
+    /// its own environment here, even when other arguments have the same source function type.
+    fn checked_native_bound_argument(
+        &self,
+        parameter: &str,
+        ty: &ResolvedType,
+        bound: &crate::symbols::TypeBoundInfo,
+        bindings: &std::collections::HashMap<String, ResolvedType>,
+        arguments: &[(&Spanned<crate::ast::Expr>, &ResolvedType)],
+    ) -> Option<bool> {
+        let (path, true) = self.imported_native_bound(&bound.name)? else {
+            return None;
+        };
+        let mut values = arguments.iter().filter_map(|(value, template)| {
+            let template = match *template {
+                ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) => inner.as_ref(),
+                other => other,
+            };
+            matches!(template, ResolvedType::TypeVar(name) | ResolvedType::Named(name) if name == parameter)
+                .then_some(*value)
+        });
+        let first = values.next()?;
+        let arguments = bound
+            .type_args
+            .iter()
+            .map(|arg| substitute_resolved_type(arg, bindings))
+            .collect::<Vec<_>>();
+        let mut proof = self.native_trait_value_evidence(ty, path, &arguments, Some(first));
+        for value in values {
+            if proof == Some(false) {
+                break;
+            }
+            let next = self.native_trait_value_evidence(ty, path, &arguments, Some(value));
+            proof = match (proof, next) {
+                (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            };
+        }
+        proof
     }
 }

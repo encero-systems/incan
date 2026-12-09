@@ -7,7 +7,7 @@ use incan_lang::lang::derives::{self, DeriveId};
 use incan_lang::lang::traits::{self, TraitId};
 
 use super::{ResolvedType, TypeChecker};
-use crate::ast::Span;
+use crate::ast::{Expr, Span, Spanned};
 use crate::diagnostics::errors::{self, GenericBoundTarget, TypeArgumentOrigin};
 use crate::resolved_type_subst::{substitute_resolved_type, type_param_subst_map};
 use crate::typechecker::derive_requirements::DeriveSupport;
@@ -26,6 +26,24 @@ impl TypeChecker {
         path: &str,
         arguments: &[ResolvedType],
     ) -> Option<bool> {
+        self.native_trait_value_evidence(ty, path, arguments, None)
+    }
+
+    /// Use the checked value's carrier when the same function signature can hold different environments.
+    pub(in crate::typechecker) fn native_trait_value_evidence(
+        &self,
+        ty: &ResolvedType,
+        path: &str,
+        arguments: &[ResolvedType],
+        value: Option<&Spanned<Expr>>,
+    ) -> Option<bool> {
+        if matches!(ty, ResolvedType::Function(..))
+            && arguments.is_empty()
+            && (self.rust_copy_trait(path) || self.rust_trait_matches(path, TraitId::Clone))
+            && let Some(value) = value
+        {
+            return Some(!self.callable_has_environment(value));
+        }
         TraitEvidence {
             checker: self,
             visiting: HashSet::new(),
@@ -55,10 +73,11 @@ impl TypeChecker {
         ty: &ResolvedType,
         path: &str,
         arguments: &[ResolvedType],
+        value: Option<&Spanned<Expr>>,
         callee: &str,
         span: Span,
     ) -> bool {
-        if self.native_trait_reference_evidence(ty, path, arguments) != Some(false) {
+        if self.native_trait_value_evidence(ty, path, arguments, value) != Some(false) {
             return false;
         }
         self.errors.push(errors::generic_bound_not_satisfied(
@@ -236,11 +255,11 @@ impl TraitEvidence<'_> {
         for (template, actual) in implementation.type_arguments.iter().zip(&query.arguments) {
             let template = self.impl_type(template, implementation);
             let known = substitute_resolved_type(&template, &bindings);
-            if closed_scalar(&known) && closed_scalar(actual) {
-                if !self.checker.rust_trait_carriers_match(&known, actual) {
-                    return Some(false);
-                }
+            if self.checker.rust_trait_carriers_match(&known, actual) {
                 continue;
+            }
+            if self.disjoint_scalar_argument(&known, actual) {
+                return Some(false);
             }
             self.checker.infer_type_param_bindings(&template, actual, &mut bindings);
             let expected = substitute_resolved_type(&template, &bindings);
@@ -262,6 +281,19 @@ impl TraitEvidence<'_> {
             }
         }
         self.prove_bounds(implementation, &bindings)
+    }
+
+    /// A native nominal constructor cannot become a scalar by substituting its payload. Aliases, projections,
+    /// and unclassified names need normalization before their shapes can disprove a match.
+    fn disjoint_scalar_argument(&self, left: &ResolvedType, right: &ResolvedType) -> bool {
+        let native_nominal = |ty: &ResolvedType| {
+            self.checker
+                .rust_identity_for_type(ty)
+                .and_then(|(owner, _, _, _)| self.checker.rust_item_metadata_for_path(&owner))
+                .is_some_and(|item| matches!(&item.kind, RustItemKind::Type(info) if info.alias_target.is_none()))
+        };
+        (closed_scalar(left) && (closed_scalar(right) || native_nominal(right)))
+            || (closed_scalar(right) && native_nominal(left))
     }
 
     /// Substitute the selected template before solving predicates and retained static outlives requirements.

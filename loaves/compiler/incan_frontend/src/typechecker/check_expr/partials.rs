@@ -221,6 +221,7 @@ impl TypeChecker {
             &target.bounds,
             &target.bound_details,
             bindings,
+            &[],
             Self::type_argument_origin(&partial.type_args),
             span,
         );

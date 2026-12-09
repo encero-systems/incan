@@ -183,7 +183,7 @@ impl TypeChecker {
         let owner = bindings.get("Self")?;
         let path = format!("{}::{}", call.rust_path, call.method);
         let trait_arguments = &inferred_arguments[1..1 + call.trait_info.type_params.len()];
-        if self.refuse_disproved_native_trait(owner, call.rust_path, trait_arguments, &path, call.span) {
+        if self.refuse_disproved_native_trait(owner, call.rust_path, trait_arguments, None, &path, call.span) {
             return Some(ResolvedType::Unknown);
         }
         let displays = bindings
@@ -356,7 +356,14 @@ impl TypeChecker {
             return None;
         }
         let path = format!("{}::{}", call.rust_path, call.method);
-        if self.refuse_disproved_native_trait(&owner, call.rust_path, &trait_arguments, &path, call.span) {
+        if self.refuse_disproved_native_trait(
+            &owner,
+            call.rust_path,
+            &trait_arguments,
+            Some(call.receiver_expr),
+            &path,
+            call.span,
+        ) {
             return Some(ResolvedType::Unknown);
         }
         let displays = bindings
@@ -440,7 +447,11 @@ impl TypeChecker {
         } else {
             matches!(
                 owner,
-                ResolvedType::Int | ResolvedType::Float | ResolvedType::Numeric(_) | ResolvedType::Bool
+                ResolvedType::Int
+                    | ResolvedType::Float
+                    | ResolvedType::Numeric(_)
+                    | ResolvedType::Bool
+                    | ResolvedType::Function(..)
             ) || matches!(owner, ResolvedType::Named(name) | ResolvedType::Generic(name, _)
                     if self.source_nominal_carrier_key(name).is_some())
         };
