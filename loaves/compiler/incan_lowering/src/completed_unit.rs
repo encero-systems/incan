@@ -111,7 +111,7 @@ impl ReadyUnit {
         let kind = kind.as_str();
         if context.nominal_declarations.len() != original_nominal_count {
             let unions = collect_unions(&context);
-            let facts = LayoutFacts::from_module(&context, &unions)?;
+            let facts = LayoutFacts::from_module(&context, &retained_constructors, &unions)?;
             inventories.models = lower_model_declarations(
                 &retained_constructors,
                 &context,
@@ -164,7 +164,6 @@ impl ReadyUnit {
                 CompletionSelection::Entries { futures, entries }
             }
         };
-        fold_completed_inventories(&mut inventories, sources_count)?;
 
         // ---- Completed publication ----
         let (exports, templates, enum_templates, entries) = match selection {
@@ -173,7 +172,7 @@ impl ReadyUnit {
                 validate_futures(&library.constructors, &library.context, &library.intrinsics, &recorded)?;
                 let context = Arc::clone(&library.context);
                 let (exports, templates, enum_templates) = library.publish(&mut inventories, published)?;
-                let entries = select_entries(&context, &entry_owner, kind, tests, &inventories, None)?;
+                let entries = select_entries(&context, &entry_owner, kind, tests, &inventories, Some(sources_count))?;
                 (exports, templates, enum_templates, entries)
             }
             CompletionSelection::Entries { futures, entries } => {
