@@ -11,6 +11,8 @@ from error_text import json_result
 pub const DESUGARER: str = "vocab.desugarer_artifact"
 # Every published vocabulary has a metadata version, including checked source grammar without a worker.
 pub const VOCABULARY: str = "vocab.metadata_version"
+pub const NATIVE_REVISION: str = "rust_abi.cache_digest"
+pub const PUBLIC_RUST_SURFACE: str = "public_rust_surface"
 # Where each field of a decoded reading sits: Crumb orders a record's fields by identity.
 const READING_SELECTION_FIELD: int = 0
 const READING_SOURCE_FIELD: int = 1
@@ -41,13 +43,14 @@ pub enum ReadingKind:
             ReadingKind.ProjectLock => return (b"lkroot\x00", "project-lock", "tuple<string,string>")
             ReadingKind.Vocabulary => return (
                 b"rvoart\x00", "manifest-vocabulary",
-                "tuple<string,list<tuple<list<string>,list<string>,list<i64>,list<string>,list<string>>>,list<i64>>",
+                "tuple<string,list<tuple<list<string>,list<string>,list<i64>,list<string>,list<string>>>," +
+                "list<i64>,list<string>,list<boolean>>",
             )
 
     def generation(self) -> int:
-        """The version of each retained reading family. Vocabulary version 3 retains the metadata version."""
+        """The version of each retained reading family."""
         match self:
-            ReadingKind.Vocabulary => return 3
+            ReadingKind.Vocabulary => return 4
             _ => return 1
 
     def contract(self) -> tuple[bytes, Description]:
@@ -96,7 +99,8 @@ pub enum ReadingKind:
                 fields = json_result(value.require("fields"))?
                 _ = json_result(fields.expect_object())?
                 for key in fields.keys():
-                    if key != DESUGARER and key != VOCABULARY:
+                    if (key != DESUGARER and key != VOCABULARY
+                        and key != NATIVE_REVISION and key != PUBLIC_RUST_SURFACE):
                         return Err("unrecognized manifest reading")
                 mut versions: list[Value] = []
                 if let Some(version) = fields.get(VOCABULARY):
@@ -114,7 +118,13 @@ pub enum ReadingKind:
                         optional_text(artifact, "unit_identity")?, optional_text(artifact, "artifact_kind")?,
                         Value.List(abi), optional_text(artifact, "relative_path")?, optional_text(artifact, "sha256")?,
                     ]))
-                return Ok(Value.Tuple([Value.Text(required_text(value, "digest")?), Value.List(artifacts), Value.List(versions)]))
+                mut public: list[Value] = []
+                if let Some(flag) = fields.get(PUBLIC_RUST_SURFACE):
+                    public.append(Value.Boolean(json_result(flag.expect_bool())?))
+                return Ok(Value.Tuple([
+                    Value.Text(required_text(value, "digest")?), Value.List(artifacts), Value.List(versions),
+                    optional_text(fields, NATIVE_REVISION)?, Value.List(public),
+                ]))
             _ => return Ok(Value.Text(string_value(value)?))
 
     def public_value(self, value: Value) -> Result[JsonValue, str]:
@@ -124,7 +134,7 @@ pub enum ReadingKind:
                 pair = tuple_items(value, 2)?
                 return Ok(JsonValue.object({"manifest": JsonValue.string(text(pair[0])?), "digest": JsonValue.string(text(pair[1])?)}))
             ReadingKind.Vocabulary =>
-                pair = tuple_items(value, 3)?
+                pair = tuple_items(value, 5)?
                 artifacts = items(pair[VOCABULARY_ARTIFACTS_PART])?
                 if len(artifacts) > 1:
                     return Err("multiple retained vocabulary workers")
@@ -148,6 +158,16 @@ pub enum ReadingKind:
                     return Err("multiple retained vocabulary metadata versions")
                 if len(versions) == 1:
                     fields[VOCABULARY] = JsonValue.int(number(versions[0])?)
+                revisions = items(pair[3])?
+                public = items(pair[4])?
+                if len(revisions) > 1 or len(public) > 1:
+                    return Err("multiple retained native publication fields")
+                if len(revisions) == 1:
+                    fields[NATIVE_REVISION] = JsonValue.string(text(revisions[0])?)
+                if len(public) == 1:
+                    match public[0]:
+                        Value.Boolean(flag) => fields[PUBLIC_RUST_SURFACE] = JsonValue.bool(flag)
+                        _ => return Err("invalid retained native publication visibility")
                 digest = text(pair[VOCABULARY_DIGEST_PART])?
                 return Ok(JsonValue.object({"digest": JsonValue.string(digest), "fields": JsonValue.object(fields)}))
             _ => return Ok(JsonValue.string(text(value)?))

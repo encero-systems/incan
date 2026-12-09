@@ -69,6 +69,8 @@ const NATIVE_LIBRARY_SUFFIXES: FrozenList[str] = [".rlib", ".dylib", ".so", ".a"
 const OBSERVATION_CACHES: FrozenList[str] = ["observations.crumb", "portable-observations.crumb", "observations.json", "portable-observations.json"]
 # The profile directories of a standard Loaf an archive keeps.
 const PACKED_PROFILES: FrozenList[str] = ["debug", "release"]
+# Independently authenticated Rust crate facts travel here under the toolchain's Rust ABI selection.
+const PACKED_RUST_FACTS: str = "rust-abi"
 # What a packed Loaf's native document is relative to: its profile directory, three levels below the archive root.
 const FROM_PROFILE: str = "../../../"
 # The producer record of a native document names the builder's bytes; the archive restates that document, so the
@@ -271,16 +273,18 @@ pub def shipped_manifests(stage: Path, view: Path) -> Result[None, str]:
 
     The compiler exports the records of each manifest below one directory and follows no link. The packing home may
     hold Loaves the archive leaves behind, such as a runtime an earlier compiler built, so the sealed set is exported
-    from what the stage ships, never from the home.
+    from what the stage ships. Standard Rust crate facts stay under the toolchain's separate admitted selection,
+    which already authenticates each record set's files.
     """
     mut pending = [stage]
     mut index = 0
+    rust_facts = stage.joinpath(PACKED_RUST_FACTS)
     while index < len(pending):
         directory = pending[index]
         index += 1
         for entry in directory.iterdir().map_err((error) => f"staged toolchain: cannot {error.message()}")?:
             if entry.is_dir():
-                if not entry.is_symlink():
+                if entry.0 != rust_facts.0 and not entry.is_symlink():
                     pending.append(entry)
             elif (
                 entry.name().endswith(".incnlib")
@@ -335,7 +339,7 @@ def stage_abi_caches(caches: list[str], stage: Path) -> Result[list[str], str]:
     mut relatives: list[str] = []
     for cache in caches:
         marker = Path(cache)
-        mut directory = "rust-abi"
+        mut directory = str(PACKED_RUST_FACTS)
         if marker.suffix() == ".incnlib":
             name = marker.parent().name()
             generation = marker.parent().parent().name()

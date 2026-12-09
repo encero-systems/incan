@@ -1,0 +1,46 @@
+"""Read the transport receipts of a compiled Loaf without opening its declarations."""
+
+from std.fs import Path
+from std.json import JsonValue, parse
+from std.primitives.crumb.values import Metadata
+from pub::internal_models_bindings import decode_library_header
+from pub::incan_platform.error_text import io_result
+from pub::incan_platform.trace import Operation
+from error_text import json_result
+from jec import begin, record
+
+
+pub def read_library_header(path: Path) -> Result[JsonValue, str]:
+    """Admit the selected file under the compiler's library publication model."""
+    return library_header_fields(path, io_result(path.read_bytes())?).map_err((error) => f"{path.0}: {error}")
+
+
+pub def library_header_fields(source: Path, content: bytes) -> Result[JsonValue, str]:
+    """
+    Project admitted transport fields into Oven's existing metadata lookup helpers, recording the decode of `source`'s
+    publication as work. A read that only hashes the bytes decodes nothing.
+    """
+    clock = begin()
+    fields = header_value(decode_library_header(content)?)?
+    record(Operation.PublicationDecode, source.0, clock, len(content))
+    return Ok(fields)
+
+
+def header_value(value: Metadata) -> Result[JsonValue, str]:
+    """Preserve the publication's field types and refuse values outside its transport contract."""
+    match value:
+        Metadata.Null => return Ok(JsonValue.null())
+        Metadata.Boolean(flag) => return Ok(JsonValue.bool(flag))
+        Metadata.Integer(number) => return json_result(parse(str(number)))
+        Metadata.Text(text) => return Ok(JsonValue.string(text))
+        Metadata.List(items) =>
+            mut result: list[JsonValue] = []
+            for item in items:
+                result.append(header_value(item)?)
+            return Ok(JsonValue.array(result))
+        Metadata.Map(fields) =>
+            mut result: Dict[str, JsonValue] = {}
+            for field in fields:
+                result[field.key] = header_value(field.value)?
+            return Ok(JsonValue.object(result))
+        _ => return Err("invalid compiled Loaf publication field")

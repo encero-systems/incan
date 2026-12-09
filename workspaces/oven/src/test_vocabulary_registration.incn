@@ -8,9 +8,10 @@ from std.fs import Path
 from std.json import JsonValue
 from api_markdown import api_markdown
 from error_text import json_result
-from files import json_text, make_directory, parse_json, read, read_json, write
+from files import json_text, make_directory, parse_json, read, write
 from graph_queries import text
 from json_fields import required_items
+from library_publication import read_library_header
 from lowering_record_fixtures import stop_example_engine
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from std.testing import fixture as test_fixture
@@ -156,12 +157,17 @@ def verify_registration_readers(sandbox: Path, variant: str) -> Result[None, str
     store = sandbox.joinpath("bakery")
     built = native_build(project, store)?
     assert built.succeeded, built.errors
-    native = vocabulary_of(project.joinpath("target/incan/loaves/queries/debug/queries.incnlib"))?
-    assert native.get("unit_identity") is not None, "published vocabulary omitted its native registration identity"
-    assert len(required_items(native, "dsl_surfaces")?) > 0, "published vocabulary omitted its surfaces"
-
+    # The library header declares the vocabulary and its worker. Its descriptors are the recorded registration's, which
+    # the compiler publishes as the Loaf's vocabulary record.
+    published = vocabulary_of(project.joinpath("target/incan/loaves/queries/debug/queries.incnlib"))?
+    assert published.get("metadata_version") is not None, "the library publication declared no vocabulary"
     recorded = project.joinpath("target/incan/vocabulary/registration.json")
     before = read(recorded)?
+    produced = parse_json(before)?
+    assert produced.get("unit_identity") is not None, "published vocabulary omitted its native registration identity"
+    native = produced.require("metadata").map_err((error) => f"{recorded.0}: {error.message()}")?
+    assert len(required_items(native, "dsl_surfaces")?) > 0, "published vocabulary omitted its surfaces"
+
     executable = recorded.parent().joinpath("register")
     io_result(executable.rename(sandbox.joinpath("first-registration")))?
     checked = provider_check(project, store)?
@@ -179,7 +185,7 @@ def verify_registration_readers(sandbox: Path, variant: str) -> Result[None, str
     dependent = metadata(consumer, store)?
     assert dependent.succeeded, dependent.errors
     checked_manifest = vocabulary_of(exported_interface(store, "queries.incnlib")?)?
-    assert json_text(native)? == json_text(checked_manifest)?, "source metadata changed the published registration"
+    assert json_text(published)? == json_text(checked_manifest)?, "source metadata changed the published registration"
     assert not executable.is_file(), "a metadata reader rebuilt the registration program"
     relocated = consumer.joinpath("deps/queries/target/incan/vocabulary/register")
     assert not relocated.is_file(), "the dependent built its own registration program"
@@ -271,8 +277,8 @@ def consumer_of(root: Path, variant: str, registration: str) -> Result[Path, str
 
 
 def vocabulary_of(manifest: Path) -> Result[JsonValue, str]:
-    """The registration a library manifest carries."""
-    return read_json(manifest)?.require("vocab").map_err((error) => f"{manifest.0}: {error.message()}")
+    """The vocabulary section of a library publication's header, read through the typed publication reader."""
+    return read_library_header(manifest)?.require("vocab").map_err((error) => f"{manifest.0}: {error.message()}")
 
 
 def exported_interface(directory: Path, name: str) -> Result[Path, str]:

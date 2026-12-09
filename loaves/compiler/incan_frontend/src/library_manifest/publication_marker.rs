@@ -1,16 +1,14 @@
-//! Publication identity and transport receipts for a baked compiler record set.
+//! Typed publication identity and transport receipts for a baked compiler record set.
 
+use internal_models_native::library_fact_values::{decode_library_header, encode_library_header, project, restore};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{LibraryManifest, LibraryManifestError};
 
-const SCHEMA: &str = "incan.library-publication/2";
-
 /// Identity needed to open the associated compiler record set, independent of every declaration's facts.
 #[derive(Deserialize)]
 pub struct LibraryPublicationHeader {
-    schema: String,
     /// Name of the defining Loaf.
     pub name: String,
     /// Exact selected compilation install record, when this publication carries one.
@@ -18,21 +16,19 @@ pub struct LibraryPublicationHeader {
 }
 
 impl LibraryPublicationHeader {
-    /// Admit the publication header before using its library identity.
+    /// Admit the typed header before using its library identity.
     pub fn decode(bytes: &[u8]) -> Result<Self, LibraryManifestError> {
-        let value: Self =
-            serde_json::from_slice(bytes).map_err(|error| LibraryManifestError::Parse(error.to_string()))?;
-        if value.schema != SCHEMA || value.name.is_empty() {
-            return Err(LibraryManifestError::Invalid(
-                "unsupported library publication marker".into(),
-            ));
+        let fields = decode_library_header(&bytes.to_vec()).map_err(LibraryManifestError::Parse)?;
+        let value: Self = restore(fields).map_err(LibraryManifestError::Parse)?;
+        if value.name.is_empty() {
+            return Err(LibraryManifestError::Invalid("library publication has no name".into()));
         }
         Ok(value)
     }
 }
 
 impl LibraryManifest {
-    /// Publish the new archive selections through the header format the installed Oven reads.
+    /// Write only package selection and worker logistics here. All checked type and contract facts live in records.
     pub fn publication_header(&self) -> Result<Vec<u8>, LibraryManifestError> {
         self.validate_contract()?;
         let surface = self.contract_metadata.api.is_none()
@@ -52,7 +48,6 @@ impl LibraryManifest {
             .as_ref()
             .map(|value| json!({"cache_digest": value.cache_digest}));
         let fields = json!({
-            "schema": SCHEMA,
             "name": self.name,
             "version": self.version,
             "install_record_digest": self.contract_metadata.install_record_digest,
@@ -62,7 +57,8 @@ impl LibraryManifest {
             "contract_metadata": {"provider": {"active_features": self.contract_metadata.provider.active_features}},
             "public_rust_surface": surface,
         });
-        serde_json::to_vec(&fields).map_err(serialization_error)
+        let value = project(&fields).map_err(LibraryManifestError::Serialize)?;
+        encode_library_header(&value).map_err(LibraryManifestError::Serialize)
     }
 }
 

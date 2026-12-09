@@ -1,25 +1,26 @@
 """
 What a command learns from an installed or published file, retained once per file generation.
 
-A Loaf's published manifest can be megabytes of JSON of which every command reads a few fields, and the pinned rustc is
-asked for its host and target configuration by every command that prepares a local dependency graph. A reading is retained in the home's cache beside the file's filesystem identity (see `observation`),
-so a command whose inputs are unchanged parses no such JSON and starts no such process. A replaced or rewritten file has
+A Loaf's publication header carries the receipts Oven needs before it starts a compiler. The pinned rustc also supplies
+host and target configuration needed for dependency preparation. A reading is retained beside the file's identity (see
+`observation`), so an unchanged request can reuse it without reopening the file. A replaced or rewritten file has
 another identity and is read again; a reading is retained only when the file kept one settled identity meanwhile.
 """
 
 from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import sha256
-from std.json import JsonValue, parse
+from std.json import JsonValue
 from files import read_json
 from graph_queries import nested, text
 from home_paths import home
 from json_fields import required_text
+from library_publication import library_header_fields
 from observation import PROVEN_STAMP_PREFIX, Observation, ObservationClock, file_digest, observe
 from publication import publish_binary
-from retained_reading_records import ReadingKind
+from retained_reading_records import DESUGARER, NATIVE_REVISION, PUBLIC_RUST_SURFACE, VOCABULARY, ReadingKind
 from pub::incan_platform.trace import Operation
-from jec import begin, record, text_size
+from jec import begin, record
 from frozen_inputs import observation as frozen_observation
 
 const SCHEMA: str = "incan.oven.retained-reading/2"
@@ -34,30 +35,29 @@ pub model Reading:
     pub digest: str
 
 
-pub def retained_reading(source: Path, selected: list[str]) -> Result[Reading, str]:
+pub def library_publication_reading(source: Path) -> Result[Reading, str]:
     """
-    The `selected` fields of the JSON file `source`, each a dotted path, read from the file only when it changed.
+    Read one compiled library's small publication header.
 
-    1. A retained reading of the file's current identity and of this selection answers without reading the file.
-    2. Otherwise read, digest and parse the file, keeping only the selected fields it has.
-    3. Retain that reading for the file's identity.
+    1. Reuse an observation of the exact selected generation when present.
+    2. Admit and digest the typed header.
+    3. Retain the checked fields for this generation.
     """
     # 1. The identity covers replacement, in-place rewrites and restored modification times.
-    mut receipt = file_reading(source, ",".join(selected), ReadingKind.Vocabulary)?
+    mut receipt = file_reading(source, "library-publication/3", ReadingKind.Vocabulary)?
     if let Some(value) = receipt.recalled():
         return Ok(Reading(fields=nested(value, "fields"), digest=text(value, "digest")))
-    # 2. The digest covers the exact bytes the JSON reading parsed.
+    # 2. The digest covers the exact bytes admitted under the publication model.
     receipt.before_read()
     mut clock = begin()
-    content = source.read_text("utf-8", "strict").map_err((error) => f"{source.0}: {error.message()}")?
-    record(Operation.FileRead, source.0, clock, text_size(content, clock))
+    content = source.read_bytes().map_err((error) => f"{source.0}: {error.message()}")?
+    record(Operation.FileRead, source.0, clock, len(content))
+    document = library_header_fields(source, content).map_err((error) => f"{source.0}: {error}")?
     clock = begin()
-    document = parse(content).map_err((error) => f"{source.0}: {error.message()}")?
-    record(Operation.JsonDecode, source.0, clock, text_size(content, clock))
-    clock = begin()
-    digest = hexlify(sha256.digest(content.encode("utf-8")))
-    record(Operation.FileHash, source.0, clock, text_size(content, clock))
-    reading = Reading(fields=selected_fields(document, selected), digest=digest)
+    digest = hexlify(sha256.digest(content))
+    record(Operation.FileHash, source.0, clock, len(content))
+    fields = selected_fields(document, [DESUGARER, VOCABULARY, NATIVE_REVISION, PUBLIC_RUST_SURFACE])
+    reading = Reading(fields=fields, digest=digest)
     # 3. The fields and the digest are retained together.
     mut value: Dict[str, JsonValue] = {}
     value["fields"] = reading.fields
