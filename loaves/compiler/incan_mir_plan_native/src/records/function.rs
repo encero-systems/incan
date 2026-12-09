@@ -125,6 +125,20 @@ pub(crate) fn encode_interface_function(
     Ok((encoded, remap.references))
 }
 
+/// Project a final function under its module's shared nominal ordinals.
+pub(super) fn project_positioned_function(function: &Function, remap: &mut NominalRemap) -> Result<Wire, String> {
+    wire_stored_function(&store_function(function, remap)?)
+}
+
+/// Restore the exact positioned function using its module's verified reference table and shared span files.
+pub(super) fn restore_positioned_function(
+    wire: &Wire,
+    positions: &WirePositions,
+    remap: &mut NominalRemap,
+) -> Result<Function, String> {
+    restore_function(&read_stored_function(wire, positions)?, remap)
+}
+
 /// Compare the whole plan's exact encoded function, helper frames and demand with an admitted capture.
 pub fn matches_product(
     encoded: &[u8],
