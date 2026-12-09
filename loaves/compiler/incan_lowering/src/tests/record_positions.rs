@@ -243,6 +243,7 @@ fn finalization_matches_every_carried_frame_before_reusing_capture() -> Result<(
     assert!(placed == positioned_product(&product, &nodes, "positions.incn", 10, &mut Vec::new())?);
     let finalize = |reused: bool, frames: &[Function]| {
         finalized_plan_product(&text, &key, &function, reused, Vec::new(), &nodes, frames, &captured)
+            .map(|product| product.encoded)
     };
     assert!(finalize(false, &[frame.clone()])? == captured);
     assert!(finalize(true, &[frame])? == captured);
