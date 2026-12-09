@@ -422,6 +422,24 @@ pub fn unit_product_nominals(program: &mut ProgramContext, intrinsics: &[EnumDec
     unit
 }
 
+/// Describe only the model suffix that governed frame preparation appended after product selection began.
+///
+/// The program's context and the product table use the same ordinal order. Earlier declarations keep their
+/// bindings while these newly closed layouts become available for both product lookup and capture.
+pub fn sync_product_models(program: &mut ProgramContext, unit: &mut UnitNominals) -> Result<(), String> {
+    describe_new_rows(program);
+    let start = unit.models.len();
+    let added = program
+        .described
+        .models
+        .get(start..)
+        .ok_or("governed model preparation withdrew existing product ordinals")?;
+    for (model, name) in added {
+        unit.append_model(model.clone(), name.clone());
+    }
+    Ok(())
+}
+
 /// Borrow the retained carrier prefix, forgetting withdrawn slots before describing the current suffix.
 fn describe_current_carriers(program: &mut ProgramContext, intrinsics: &[EnumDeclaration]) {
     let existing = &program.described.carriers;

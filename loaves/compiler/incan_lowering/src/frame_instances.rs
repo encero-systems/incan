@@ -26,7 +26,7 @@ use crate::namespace_executable::NamespaceBodyDemand;
 use crate::native_type_identity::ConstructorIndex;
 use crate::nominal_instances::NominalInstance;
 use crate::nominal_instances::retain_frame_nominals;
-use crate::nominal_records::{product_nominal_table, sync_carriers};
+use crate::nominal_records::{product_nominal_table, sync_carriers, sync_product_models};
 use crate::options::retain_body_carriers;
 use crate::plan_indices::{plan_index, table_position};
 use crate::program_context::ProgramContext;
@@ -230,7 +230,7 @@ struct InstanceFrame<'a> {
 #[allow(clippy::too_many_arguments)]
 fn lower_instance_frame(
     context: &BodyIrModule,
-    program: &ProgramContext,
+    program: &mut ProgramContext,
     frame: &InstanceFrame<'_>,
     unions: &[IncanType],
     runtime_unions: &[IncanType],
@@ -244,7 +244,11 @@ fn lower_instance_frame(
         file: frame.file,
     };
     let key = match products {
-        Some(transport) => Some(instance_key(transport, context, program, frame.request, &source)?),
+        Some(transport) => {
+            // Frame preparation admitted its closed models before this lookup. Lowering may still add carriers.
+            sync_product_models(program, nominals)?;
+            Some(instance_key(transport, context, program, frame.request, &source)?)
+        }
         None => None,
     };
     if let (Some(transport), Some(Ok(key))) = (products, &key) {
