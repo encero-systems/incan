@@ -44,10 +44,20 @@ pub struct PreparedSurface {
     pub receiver_bytes: Vec<u8>,
     /// Checked bodies that travel with the Loaf as an independently addressed archive.
     pub checked_bodies: Vec<u8>,
+    /// Consumer-visible declaration dependencies and body digests selected by this publication.
+    pub declaration_facts: BTreeMap<CanonicalSymbolId, ExecutableDeclarationFacts>,
     /// One native binding per selected static or decorated replacement, in canonical order.
     pub linked_statics: BTreeMap<CanonicalSymbolId, crate::body_ir::LinkedStaticAccessors>,
     /// Public declarations the publisher could not cover, with the original failing form when known.
     pub uncovered: Vec<PublicationRefusal>,
+}
+
+/// Semantic evidence collected before a consumer-visible implementation is separated into an addressed body.
+pub struct ExecutableDeclarationFacts {
+    /// Direct declarations required to check or execute this fragment.
+    pub requirements: BTreeSet<CanonicalSymbolId>,
+    /// Stable semantic digest when consumers compile the declaration's authored implementation.
+    pub body_digest: Option<[u8; 32]>,
 }
 
 /// One public declaration's recorded coverage reason and its producer-side diagnostic position.
@@ -87,6 +97,11 @@ impl SurfaceFragments {
         let mut bodies = compiled_modules
             .map(|modules| CheckedBodies::collect(modules, library))
             .transpose()?;
+        let declaration_facts = if bodies.is_some() {
+            declaration_facts(&mut self.admitted)?
+        } else {
+            BTreeMap::new()
+        };
         if let Some(bodies) = &mut bodies {
             address_implementations(bodies, &mut self.admitted, &mut self.receivers, sources)?;
         }
@@ -126,10 +141,43 @@ impl SurfaceFragments {
             bytes,
             receiver_bytes,
             checked_bodies,
+            declaration_facts,
             linked_statics: self.linked_statics,
             uncovered,
         })
     }
+}
+
+/// Take the existing portable closure as authority and bind its authored bodies without retaining a second frame.
+fn declaration_facts(
+    admitted: &mut BTreeMap<CanonicalSymbolId, AdmittedDeclaration>,
+) -> Result<BTreeMap<CanonicalSymbolId, ExecutableDeclarationFacts>, ExecutableRepresentationError> {
+    admitted
+        .iter_mut()
+        .map(|(identity, entry)| {
+            let body_digest = entry
+                .declaration
+                .portable_body_mut()
+                .map(|body| {
+                    let value = crate::semantic_digest::body_semantic_digest(body)
+                        .map_err(|error| malformed(error.to_string()))?;
+                    let value = value
+                        .strip_prefix("sha256:")
+                        .ok_or_else(|| malformed("invalid checked body digest"))?;
+                    let mut digest = [0; 32];
+                    hex::decode_to_slice(value, &mut digest).map_err(|error| malformed(error.to_string()))?;
+                    Ok::<_, ExecutableRepresentationError>(digest)
+                })
+                .transpose()?;
+            Ok((
+                identity.clone(),
+                ExecutableDeclarationFacts {
+                    requirements: entry.requirements.clone(),
+                    body_digest,
+                },
+            ))
+        })
+        .collect()
 }
 
 /// Prepare one producer surface. Source-only interfaces cannot promise native storage and keep the original

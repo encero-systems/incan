@@ -6,6 +6,7 @@
 pub mod capabilities;
 mod checked_replay;
 pub mod compiler_records;
+mod declaration_facts;
 pub mod declaration_records;
 pub mod executable_ranges;
 pub mod executable_surface;

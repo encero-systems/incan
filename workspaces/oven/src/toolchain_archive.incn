@@ -281,7 +281,12 @@ pub def shipped_manifests(stage: Path, view: Path) -> Result[None, str]:
             if entry.is_dir():
                 if not entry.is_symlink():
                     pending.append(entry)
-            elif any(entry.name().endswith(suffix) for suffix in [".incnlib", ".incnbody", ".incnfacts", ".incnrecords"]):
+            elif (
+                entry.name().endswith(".incnlib")
+                or entry.name().endswith(".incnbody")
+                or entry.name().endswith(".incnfacts")
+                or entry.name().endswith(".incnrecords")
+            ):
                 copy = view.joinpath(entry.0[len(stage.0) + 1:])
                 make_directory(copy.parent())?
                 contents = entry.read_bytes().map_err((error) => f"staged compiler artifact: cannot {error.message()}")?
