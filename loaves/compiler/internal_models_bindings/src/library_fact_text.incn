@@ -1,0 +1,46 @@
+"""Render admitted compiler facts through the standard COMIC printer."""
+
+from std.primitives.crumb import Budget
+from std.primitives.crumb.descriptions import Description, admit
+from std.primitives.crumb.metadata_values import get, text
+from std.primitives.crumb.records import RowRecord
+from std.primitives.crumb.text_printer import print_comic
+from std.primitives.crumb.text_types import TextContext, TextDescription, TextDocument, TextRootValue
+from std.primitives.crumb.types import NominalKind, TypeNode
+from std.primitives.text import decode_utf8
+
+
+pub def render_compiler_facts(rows: list[tuple[Description, RowRecord]]) -> Result[str, str]:
+    """
+    Print the compiler's checked rows using their own admitted field models.
+
+    1. Derive a text description once for each encountered model.
+    2. Associate each recorded value with that model's text path.
+    3. Print the descriptions and selected values as one COMIC document.
+    """
+    mut budget = Budget.create(268435456, 4194304, 128).map_err((error) => error.message())?
+    context = TextContext.core(budget).map_err((error) => error.message())?
+    mut descriptions: list[TextDescription] = []
+    mut values: list[TextRootValue] = []
+    mut paths: set[str] = set()
+    for description, row in rows:
+        model_name = get(description.metadata, "path", budget).map_err((error) => error.message())?
+        model_path = text(model_name).map_err((error) => error.message())?
+        path = model_path.replace("/", ".v")
+        if model_path not in paths:
+            checked = admit(description, context.kinds, budget).map_err((error) => error.message())?
+            properties = get(description.metadata, "properties", budget).map_err((error) => error.message())?
+            descriptions.append(TextDescription(
+                path=path, kind="Record", shape=NominalKind.Record, identity=Some(row.key[:6]),
+                properties=properties, fields=[field.shape for field in checked.fields], variants=[],
+            ))
+            paths.add(model_path)
+        values.append(TextRootValue(
+            storage_type=TypeNode.Nominal(NominalKind.Record, path, Some(row.key[:6]), []), value=row.value,
+        ))
+    document = TextDocument(descriptions=descriptions, values=values)
+    bytes = print_comic(document, context, budget).map_err((error) => error.message())?
+    valid, result = decode_utf8(bytes, false)
+    if not valid:
+        return Err("COMIC printer produced invalid UTF-8")
+    return Ok(result)

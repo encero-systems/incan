@@ -22,7 +22,7 @@ use incan_semantics_core::body_ir::{BodyIrModule, LoafCallable, StaticInitialize
 use incan_semantics_core::executable_representation::{
     AdmittedLayoutFrame, CoverageReason, DeclarationCoverage, ExecutableDeclaration, ExecutableDiagnosticFacts,
     ExecutableRepresentationError, LINKED_LAYOUT_DIGEST_BYTES, LINKED_LAYOUT_WITNESS_BYTES, PublishedDeclaration,
-    SurfaceIndex, require_supported_version,
+    SurfaceIndex, read_surface_index,
 };
 use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin, canonical_module_identity};
 
@@ -757,53 +757,17 @@ impl OpenSurface {
         if let Some(head) = &package.range_head {
             return Self::open_sealed_range(file, path, package, head);
         }
-        // The frame is written by `encode_surface` as a postcard-encoded `u32` version, then an 8-byte
-        // little-endian index length, then the index, then the payload. `SurfaceReader` parses that same frame
-        // from a slice with `postcard::take_from_bytes`; this reader cannot, because it streams from a file and
-        // must know where the version ends before it can seek.
-        //
-        // So this loop reimplements postcard's varint framing: continuation bit 0x80, at most five bytes for a
-        // `u32`. That is a coupling to a third-party wire format, and it is the reason the two readers are pinned
-        // against each other by test rather than left to drift -- see the paired test in the crate that owns the
-        // frame. If postcard ever changes its integer encoding, this loop is what breaks, and it breaks only on
-        // real artifacts, because every in-memory test goes through the other reader.
-        let mut version = Vec::new();
-        for _ in 0..5 {
-            let mut byte = [0u8; 1];
-            file.read_exact(&mut byte)
-                .map_err(|error| package.unreadable(path.clone(), error))?;
-            version.push(byte[0]);
-            if byte[0] & 128 == 0 {
-                break;
-            }
-        }
-        require_supported_version(&version).map_err(|error| package.unusable(error))?;
         let descriptor = package
             .surface
             .descriptor
             .as_ref()
-            .ok_or_else(|| package.unusable(malformed("manifest descriptor disappeared")))?;
+            .ok_or_else(|| package.unusable(malformed("library record descriptor disappeared")))?;
         if !incan_semantics_core::executable_representation::supports_version(descriptor.representation_version) {
             return Err(package.unusable(ExecutableRepresentationError::UnsupportedVersion {
                 found: descriptor.representation_version,
                 supported: incan_semantics_core::executable_representation::EXECUTABLE_REPRESENTATION_VERSION,
             }));
         }
-        let encoded_version = incan_semantics_core::executable_representation::representation_version(&version)
-            .map_err(|error| package.unusable(error))?;
-        if descriptor.representation_version != encoded_version {
-            return Err(package.unusable(malformed("manifest and executable representation versions differ")));
-        }
-        let mut length = [0u8; 8];
-        file.read_exact(&mut length)
-            .map_err(|error| package.unreadable(path.clone(), error))?;
-        let index_length = u64::from_le_bytes(length);
-        let prefix_length = u64::try_from(version.len())
-            .map_err(|_| package.unusable(malformed("version length exceeds host range")))?
-            + 8;
-        let payload_offset = prefix_length
-            .checked_add(index_length)
-            .ok_or_else(|| package.unusable(malformed("index length overflow")))?;
         let file_length = file
             .metadata()
             .map_err(|error| package.unreadable(path.clone(), error))?
@@ -811,20 +775,8 @@ impl OpenSurface {
         let (declaration_end, declaration_digest) = descriptor
             .declarations(file_length)
             .map_err(|error| package.unusable(malformed(error)))?;
-        if index_length > incan_semantics_core::executable_representation::MAX_SURFACE_INDEX_BYTES
-            || payload_offset > declaration_end
-        {
-            return Err(package.unusable(malformed("index length exceeds its bounded envelope")));
-        }
-        let mut bytes = vec![
-            0;
-            usize::try_from(index_length)
-                .map_err(|_| package.unusable(malformed("index exceeds host range")))?
-        ];
-        file.read_exact(&mut bytes)
-            .map_err(|error| package.unreadable(path.clone(), error))?;
-        let index =
-            SurfaceIndex::decode(&bytes, declaration_end - payload_offset).map_err(|error| package.unusable(error))?;
+        let (index, payload_offset) =
+            read_surface_index(&mut file, declaration_end).map_err(|error| package.unusable(error))?;
         if index.library != package.surface.name || index.package_version != package.surface.version {
             return Err(package.unusable(malformed(
                 "representation package identity/version differs from manifest",
