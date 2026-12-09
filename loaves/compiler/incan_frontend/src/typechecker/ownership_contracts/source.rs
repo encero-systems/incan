@@ -555,50 +555,8 @@ impl<'a> Builder<'a> {
                 self.scalar_list(entries, expression.span, incoming)
             }
             Expr::FString(parts) => self.formatted_text(parts, expression.span, incoming),
-            // A returned view, including one `?` takes out of its carrier, is a place, not a value: it may be bound,
-            // used as a receiver or returned as a view.
-            Expr::Call(..) | Expr::MethodCall(..) | Expr::Try(..) if self.view_source(expression)?.is_some() => {
-                Err(Unavailable {
-                    span: expression.span,
-                    reason: "a returned view needs a local binding, a receiver or a returned view position".into(),
-                })
-            }
-            // A carried view stays in its carrier until `?` or a match takes it out; the carrier holds a loan.
-            Expr::Call(..) | Expr::MethodCall(..)
-                if self
-                    .call_relation(expression)?
-                    .is_some_and(|relation| relation.carried.is_some()) =>
-            {
-                Err(Unavailable {
-                    span: expression.span,
-                    reason: "a carried view needs `?`, a match, unpacking or a returned carried view position".into(),
-                })
-            }
-            Expr::Call(callee, _, arguments) => match self.checker.type_info.checked_call_target(callee) {
-                CheckedCallTarget::Direct(callee) | CheckedCallTarget::Indexed(callee) => {
-                    self.call(callee, arguments, expression.span, incoming)
-                }
-                CheckedCallTarget::Method(receiver, method) => {
-                    self.method_call_expression(expression, receiver, method, arguments, incoming)
-                }
-            },
-            Expr::MethodCall(receiver, method, _, arguments) => {
-                self.method_call_expression(expression, receiver, method, arguments, incoming)
-            }
+            Expr::Call(..) | Expr::MethodCall(..) | Expr::Try(..) => self.invocation_expression(expression, incoming),
             Expr::Paren(inner) | Expr::Unary(_, inner) => self.expression(inner, incoming, consume),
-            // `?` consumes its carrier and continues with the success payload; the error path leaves the body as a
-            // `return` does, carrying only the carrier's own error value. Only a body without a returned view, or one
-            // whose view is carried in the success payload, has that exit; an error that carries the view must be the
-            // declared source's.
-            Expr::Try(inner)
-                if self.view.is_none() || self.view_carried == Some(0) || self.returned_payload_type.is_some() =>
-            {
-                if let Some((outgoing, _)) = self.try_payload_reference(expression, &incoming)? {
-                    return Ok(outgoing);
-                }
-                self.expression(inner, incoming, true)
-            }
-            Expr::Try(_) if self.view_carried == Some(1) => Err(error_view_try(expression.span)),
             Expr::Binary(left, operation, right) => {
                 self.binary_expression(expression, left, operation, right, incoming)
             }
@@ -666,6 +624,63 @@ impl<'a> Builder<'a> {
                 span: expression.span,
                 reason: "a closure needs a local binding before it is called".into(),
             }),
+            _ => Err(Unavailable {
+                span: expression.span,
+                reason: "expression needs checked call or dependency access facts".into(),
+            }),
+        }
+    }
+
+    /// Evaluate a selected invocation or its carrier extraction while enforcing the positions that may keep a loan.
+    fn invocation_expression(
+        &mut self,
+        expression: &Spanned<Expr>,
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        match &expression.node {
+            // A returned view, including one `?` takes out of its carrier, is a place, not a value: it may be bound,
+            // used as a receiver or returned as a view.
+            Expr::Call(..) | Expr::MethodCall(..) | Expr::Try(..) if self.view_source(expression)?.is_some() => {
+                Err(Unavailable {
+                    span: expression.span,
+                    reason: "a returned view needs a local binding, a receiver or a returned view position".into(),
+                })
+            }
+            // A carried view stays in its carrier until `?` or a match takes it out; the carrier holds a loan.
+            Expr::Call(..) | Expr::MethodCall(..)
+                if self
+                    .call_relation(expression)?
+                    .is_some_and(|relation| relation.carried.is_some()) =>
+            {
+                Err(Unavailable {
+                    span: expression.span,
+                    reason: "a carried view needs `?`, a match, unpacking or a returned carried view position".into(),
+                })
+            }
+            Expr::Call(callee, _, arguments) => match self.checker.type_info.checked_call_target(callee) {
+                CheckedCallTarget::Direct(callee) | CheckedCallTarget::Indexed(callee) => {
+                    self.call(callee, arguments, expression.span, incoming)
+                }
+                CheckedCallTarget::Method(receiver, method) => {
+                    self.method_call_expression(expression, receiver, method, arguments, incoming)
+                }
+            },
+            Expr::MethodCall(receiver, method, _, arguments) => {
+                self.method_call_expression(expression, receiver, method, arguments, incoming)
+            }
+            // `?` consumes its carrier and continues with the success payload; the error path leaves the body as a
+            // `return` does, carrying only the carrier's own error value. Only a body without a returned view, or one
+            // whose view is carried in the success payload, has that exit; an error that carries the view must be the
+            // declared source's.
+            Expr::Try(inner)
+                if self.view.is_none() || self.view_carried == Some(0) || self.returned_payload_type.is_some() =>
+            {
+                if let Some((outgoing, _)) = self.try_payload_reference(expression, &incoming)? {
+                    return Ok(outgoing);
+                }
+                self.expression(inner, incoming, true)
+            }
+            Expr::Try(_) if self.view_carried == Some(1) => Err(error_view_try(expression.span)),
             _ => Err(Unavailable {
                 span: expression.span,
                 reason: "expression needs checked call or dependency access facts".into(),
