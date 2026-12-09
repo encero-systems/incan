@@ -24,7 +24,8 @@ from pub::incan_platform.store import (
     owned,
     put,
 )
-from pub::incan_platform.store.files import StoreError
+from pub::incan_platform.store.failure_kind import StoreFailure
+from pub::incan_platform.store.files import StoreError, failure
 from pub::incan_platform.store.codec import KIND_VALUE, Write, encode_segment
 from pub::incan_platform.store.repair import quarantine_record
 from store_path_conversion import payload_path, pin_payload, put_payloads, readmit_payload, snapshot
@@ -81,8 +82,10 @@ pub def export_set(view: Snapshot, spec: SetSpec, directory: Path) -> Result[str
     # 1. The source lease spans every record and payload read.
     held = lease(view)?
     selected = canonical_spec(spec)?
-    directory.mkdir(true, false).map_err((error) => problem("io", directory.0, error.message()))?
-    directory.joinpath("payloads").mkdir(false, false).map_err((error) => problem("io", directory.0, error.message()))?
+    directory.mkdir(true, false).map_err((error) => failure(StoreFailure.Io, directory.0, error.message()))?
+    directory.joinpath("payloads").mkdir(false, false).map_err(
+        (error) => failure(StoreFailure.Io, directory.0, error.message()),
+    )?
     # 2. Equal contents are exported once, irrespective of record ownership.
     mut entries: list[Entry] = []
     mut objects: Dict[str, int] = {}
@@ -142,12 +145,20 @@ pub def admit_content_revisions(
     """Admit the exact producer's transport only when every revision names its own verified value bytes."""
     verified = verify_transport(directory, set_root, supported)?
     if verified.spec.origin != origin:
-        return Err(problem("integrity", set_root, "sealed record origin differs from the selected origin"))
+        return Err(failure(StoreFailure.Integrity, set_root, "sealed record origin differs from the selected origin"))
     if verified.spec.producer != producer:
-        return Err(problem("integrity", set_root, "sealed record producer differs from the selected producer"))
+        return Err(
+            failure(StoreFailure.Integrity, set_root, "sealed record producer differs from the selected producer"),
+        )
     for entry in verified.entries:
         if entry.record.revision != entry.value:
-            return Err(problem("integrity", entry.record.key, "sealed record revision differs from its value digest"))
+            return Err(
+                failure(
+                    StoreFailure.Integrity,
+                    entry.record.key,
+                    "sealed record revision differs from its value digest",
+                ),
+            )
     return publish_verified(root, directory, set_root, verified)
 
 
@@ -176,12 +187,19 @@ def publish_verified(
     match stored:
         Some(previous) =>
             if previous[:4] == b"CRMB":
-                receipt = local_receipt(set_root, verified).map_err((detail) => problem("format", receipt_key, detail))?
+                receipt = local_receipt(set_root, verified).map_err(
+                    (detail) => failure(StoreFailure.Format, receipt_key, detail),
+                )?
             else:
                 receipt = verified.document
             if previous != receipt:
-                return Err(problem("conflict", receipt_key, "immutable set receipt already names another value"))
-        None => receipt = local_receipt(set_root, verified).map_err((detail) => problem("format", receipt_key, detail))?
+                return Err(
+                    failure(StoreFailure.Conflict, receipt_key, "immutable set receipt already names another value"),
+                )
+        None =>
+            receipt = local_receipt(set_root, verified).map_err(
+                (detail) => failure(StoreFailure.Format, receipt_key, detail),
+            )?
     transaction = put(transaction, receipt_key, receipt, EXPECT_ABSENT)
     # 2. Content names are checked by both the transport verifier and the store's immutable installer.
     transaction.payloads = install_objects(root, directory, verified.objects, already)?
@@ -206,12 +224,12 @@ pub def mapped_value(view: Snapshot, spec: SetSpec, record: Record, digest: str)
     are errors, never absence. The returned view retains its immutable inode; no whole-value copy is made.
     """
     path = selected_value(view, spec, record, digest)?
-    mapped = path.map_read().map_err((error) => problem("integrity", path.0, error.message()))?
+    mapped = path.map_read().map_err((error) => failure(StoreFailure.Integrity, path.0, error.message()))?
     match mapped.view(0, mapped.len()):
-        None => return Err(problem("integrity", path.0, "value has no whole mapped range"))
+        None => return Err(failure(StoreFailure.Integrity, path.0, "value has no whole mapped range"))
         Some(value) =>
             if hexlify(view_digest(value)) != digest:
-                return Err(problem("integrity", path.0, "value differs from its content name"))
+                return Err(failure(StoreFailure.Integrity, path.0, "value differs from its content name"))
             return Ok(value)
 
 
@@ -222,7 +240,7 @@ pub def selected_value(view: Snapshot, spec: SetSpec, record: Record, digest: st
     _ = selected_envelope(view, key, spec, Entry(record=record, value=digest), true)?
     path = payload_path(view.root, digest)
     if path.is_symlink():
-        return Err(problem("integrity", path.0, "a canonical value is a symbolic link"))
+        return Err(failure(StoreFailure.Integrity, path.0, "a canonical value is a symbolic link"))
     return Ok(path)
 
 
@@ -233,25 +251,25 @@ def verify_transport(directory: Path, root: str, supported: Profile) -> Result[V
     manifest = transport_file(directory, "manifest.json")?
     document = read_file(manifest)?
     if content_digest(document) != root:
-        return Err(problem("integrity", manifest.0, "manifest differs from the pinned set root"))
+        return Err(failure(StoreFailure.Integrity, manifest.0, "manifest differs from the pinned set root"))
     verified = decode_manifest(document)?
     if profile_fields(verified.spec.profile) != profile_fields(supported):
-        return Err(problem("format", root, "unsupported identity, schema or codec profile"))
+        return Err(failure(StoreFailure.Format, root, "unsupported identity, schema or codec profile"))
     # 2. Re-encoding rejects alternate encodings, duplicate keys, unknown fields and unsorted inventories.
     canonical = canonical_spec(verified.spec)?
     entries = canonical_entries(canonical, verified.entries)
     if manifest_bytes(canonical, entries, verified.objects, verified.index)? != document:
-        return Err(problem("integrity", root, "noncanonical manifest"))
+        return Err(failure(StoreFailure.Integrity, root, "noncanonical manifest"))
     check_closure(verified)?
     # 3. Objects use digest-only names; paths and symlinks are never supplied by a record.
     index_path = transport_file(directory, "index.seg")?
     expected_index = index_bytes(canonical, verified.entries)?
     if content_digest(expected_index) != verified.index or read_file(index_path)? != expected_index:
-        return Err(problem("integrity", index_path.0, "index does not match its records"))
+        return Err(failure(StoreFailure.Integrity, index_path.0, "index does not match its records"))
     for object in verified.objects:
         path = transport_file(directory, f"payloads/{object.digest}")?
         if checked_length(path, object.digest)? != object.length:
-            return Err(problem("integrity", path.0, "object length differs from its manifest"))
+            return Err(failure(StoreFailure.Integrity, path.0, "object length differs from its manifest"))
     return Ok(verified)
 
 
@@ -259,11 +277,13 @@ def canonical_spec(spec: SetSpec) -> Result[SetSpec, StoreError]:
     """Validate the adapter's explicit identities and sort each unordered selection without silently merging keys."""
     for field in profile_fields(spec.profile) + [spec.origin, spec.producer, spec.receipt]:
         if field == "":
-            return Err(problem("format", "selection", "profile, origin, producer and receipt must be explicit"))
+            return Err(
+                failure(StoreFailure.Format, "selection", "profile, origin, producer and receipt must be explicit"),
+            )
     mut by_key: Dict[str, Record] = {}
     for record in spec.records:
         if record.key == "" or record.revision == "" or record.key in by_key:
-            return Err(problem("integrity", record.key, "empty identity or duplicate record key"))
+            return Err(failure(StoreFailure.Integrity, record.key, "empty identity or duplicate record key"))
         by_key[record.key] = Record(
             key=record.key,
             revision=record.revision,
@@ -289,7 +309,7 @@ def unique_sorted(values: list[str]) -> Result[list[str], StoreError]:
     ordered = sorted(values)
     for position in range(1, len(ordered)):
         if ordered[position] == ordered[position - 1]:
-            return Err(problem("integrity", ordered[position], "duplicate set member"))
+            return Err(failure(StoreFailure.Integrity, ordered[position], "duplicate set member"))
     return Ok(ordered)
 
 
@@ -304,26 +324,34 @@ def check_closure(verified: VerifiedSet) -> Result[None, StoreError]:
     records = [record.key for record in verified.spec.records]
     mut required: set[str] = set()
     if len(verified.entries) != len(records):
-        return Err(problem("integrity", "records", "record inventory differs from selection"))
+        return Err(failure(StoreFailure.Integrity, "records", "record inventory differs from selection"))
     for entry in verified.entries:
         required.add(entry.value)
         for payload in entry.record.payloads:
             required.add(payload)
         for reference in entry.record.references:
             if reference not in records:
-                return Err(problem("integrity", reference, "reference is outside the declared record closure"))
+                return Err(
+                    failure(StoreFailure.Integrity, reference, "reference is outside the declared record closure"),
+                )
     for record in verified.spec.records:
         for reference in record.external:
             check_digest(reference.set_root)?
             check_digest(reference.value)?
             if reference.set_root not in verified.spec.dependencies or reference.key == "" or reference.revision == "":
-                return Err(problem("integrity", reference.key, "external reference lacks exact declared membership"))
+                return Err(
+                    failure(
+                        StoreFailure.Integrity,
+                        reference.key,
+                        "external reference lacks exact declared membership",
+                    ),
+                )
     for namespace in verified.spec.namespaces:
         if namespace not in records:
-            return Err(problem("integrity", namespace, "namespace root is not an exported record"))
+            return Err(failure(StoreFailure.Integrity, namespace, "namespace root is not an exported record"))
     names = [object.digest for object in verified.objects]
     if names != sorted([digest for digest in required]):
-        return Err(problem("integrity", "payloads", "object inventory differs from the required closure"))
+        return Err(failure(StoreFailure.Integrity, "payloads", "object inventory differs from the required closure"))
     for digest in names + verified.spec.dependencies + [verified.index]:
         check_digest(digest)?
     return Ok(None)
@@ -339,7 +367,9 @@ def check_dependencies(view: Snapshot, dependencies: list[str]) -> Result[None, 
             _ = selected_envelope(view, key, admitted.spec, entry, true)?
         for object in admitted.objects:
             if checked_length(payload_path(view.root, object.digest), object.digest)? != object.length:
-                return Err(problem("integrity", dependency, "admitted dependency has an inconsistent payload"))
+                return Err(
+                    failure(StoreFailure.Integrity, dependency, "admitted dependency has an inconsistent payload"),
+                )
     return Ok(None)
 
 
@@ -362,31 +392,31 @@ def install_objects(
         target = payload_path(root, object.digest)
         if target.exists():
             if target.is_symlink() or checked_length(target, object.digest)? != object.length:
-                return Err(problem("integrity", target.0, "installed object differs from its identity"))
+                return Err(failure(StoreFailure.Integrity, target.0, "installed object differs from its identity"))
         else:
             if admitted:
-                return Err(problem("integrity", target.0, "admitted set is missing a required object"))
+                return Err(failure(StoreFailure.Integrity, target.0, "admitted set is missing a required object"))
             missing.append(object)
     if len(missing) == 0:
         return Ok(prepared)
     staging = root.joinpath("staging")
-    staging.mkdir(true, true).map_err((error) => problem("io", staging.0, error.message()))?
+    staging.mkdir(true, true).map_err((error) => failure(StoreFailure.Io, staging.0, error.message()))?
     private = TemporaryDirectory
         .try_new_with("sealed-", "", Some(staging))
-        .map_err((error) => problem("io", staging.0, error.message()))?
+        .map_err((error) => failure(StoreFailure.Io, staging.0, error.message()))?
     for object in missing:
         source = transport_file(directory, f"payloads/{object.digest}")?
         target = private.path().joinpath(object.digest)
         copy_file(source, target)?
         if checked_length(target, object.digest)? != object.length:
-            return Err(problem("integrity", target.0, "transport object changed during staging"))
+            return Err(failure(StoreFailure.Integrity, target.0, "transport object changed during staging"))
     # Every object is synced and renamed into place, and its directories ordered, before one drive flush covers them
     # all; the commit that names them follows.
     sources = [private.path().joinpath(object.digest) for object in missing]
     installed = put_payloads(root, sources)?
     for index in range(len(missing)):
         if installed[index].digest != missing[index].digest:
-            return Err(problem("integrity", sources[index].0, "private staged object changed"))
+            return Err(failure(StoreFailure.Integrity, sources[index].0, "private staged object changed"))
     return Ok(prepared)
 
 
@@ -397,9 +427,9 @@ pub def payload_references(key: str, value: bytes) -> Result[list[str], StoreErr
         return Ok([object.digest for object in verified.objects])
     if key.startswith("sealed/record/"):
         if value[:4] == b"CRMB":
-            return local_envelope_objects(value).map_err((detail) => problem("integrity", key, detail))
-        text = RustString.from_utf8(value).map_err((error) => problem("integrity", key, str(error)))?
-        parsed = JsonValue.parse(str(text)).map_err((error) => problem("integrity", key, error.message()))?
+            return local_envelope_objects(value).map_err((detail) => failure(StoreFailure.Integrity, key, detail))
+        text = RustString.from_utf8(value).map_err((error) => failure(StoreFailure.Integrity, key, str(error)))?
+        parsed = JsonValue.parse(str(text)).map_err((error) => failure(StoreFailure.Integrity, key, error.message()))?
         envelope = array(parsed, 3)?
         entry = array(envelope[ENVELOPE_ENTRY_PART], 6)?
         return Ok([string(entry[ENTRY_VALUE_PART])?] + string_list(entry[ENTRY_PAYLOADS_PART])?)
@@ -411,31 +441,33 @@ def selected_envelope(view: Snapshot, key: str, spec: SetSpec, entry: Entry, req
     match get(view, key)?:
         None =>
             if required:
-                return Err(problem("integrity", key, "required record is absent"))
-            return local_envelope(spec, entry).map_err((detail) => problem("format", key, detail))
+                return Err(failure(StoreFailure.Integrity, key, "required record is absent"))
+            return local_envelope(spec, entry).map_err((detail) => failure(StoreFailure.Format, key, detail))
         Some(previous) =>
             mut expected = b""
             if previous[:4] == b"CRMB":
-                expected = local_envelope(spec, entry).map_err((detail) => problem("format", key, detail))?
+                expected = local_envelope(spec, entry).map_err((detail) => failure(StoreFailure.Format, key, detail))?
             else:
                 expected = envelope_bytes(spec, entry)?
             if previous != expected:
                 if required:
-                    return Err(problem("integrity", key, "admitted revision differs from the selected contract"))
-                return Err(problem("conflict", key, "immutable identity already names another value"))
+                    return Err(
+                        failure(StoreFailure.Integrity, key, "admitted revision differs from the selected contract"),
+                    )
+                return Err(failure(StoreFailure.Conflict, key, "immutable identity already names another value"))
             return Ok(previous)
 
 
 def admitted_receipt(root: str, data: bytes) -> Result[VerifiedSet, StoreError]:
     """Authenticate retained facts against the pinned portable root, including receipts from previous installations."""
     if data[:4] == b"CRMB":
-        receipt = read_local_receipt(root, data).map_err((detail) => problem("integrity", root, detail))?
+        receipt = read_local_receipt(root, data).map_err((detail) => failure(StoreFailure.Integrity, root, detail))?
         transport = manifest_bytes(receipt.spec, receipt.entries, receipt.objects, receipt.index)?
         if content_digest(transport) != root:
-            return Err(problem("integrity", root, "admitted receipt differs from its transport root"))
+            return Err(failure(StoreFailure.Integrity, root, "admitted receipt differs from its transport root"))
         return Ok(receipt)
     if content_digest(data) != root:
-        return Err(problem("integrity", root, "admitted dependency receipt differs from its root"))
+        return Err(failure(StoreFailure.Integrity, root, "admitted dependency receipt differs from its root"))
     return decode_manifest(data)
 
 
@@ -443,7 +475,7 @@ def required_value(view: Snapshot, key: str) -> Result[bytes, StoreError]:
     """Read a required source record, preserving store integrity errors and refusing missing closure members."""
     match get(view, key)?:
         Some(value) => return Ok(value)
-        None => return Err(problem("integrity", key, "required record is absent"))
+        None => return Err(failure(StoreFailure.Integrity, key, "required record is absent"))
 
 
 def profile_fields(profile: Profile) -> list[str]:
@@ -513,14 +545,16 @@ def object_json(object: Object) -> JsonValue:
 
 def decode_manifest(document: bytes) -> Result[VerifiedSet, StoreError]:
     """Decode the versioned transport shape; canonical encoding and reference closure are checked separately."""
-    text = RustString.from_utf8(document).map_err((error) => problem("integrity", "manifest", str(error)))?
-    parsed = JsonValue.parse(str(text)).map_err((error) => problem("integrity", "manifest", error.message()))?
+    text = RustString.from_utf8(document).map_err((error) => failure(StoreFailure.Integrity, "manifest", str(error)))?
+    parsed = JsonValue.parse(str(text)).map_err(
+        (error) => failure(StoreFailure.Integrity, "manifest", error.message()),
+    )?
     fields = array(parsed, 10)?
     if string(fields[MANIFEST_FORMAT_PART])? != FORMAT:
-        return Err(problem("format", "manifest", "unsupported sealed-set format"))
+        return Err(failure(StoreFailure.Format, "manifest", "unsupported sealed-set format"))
     profile = string_list(fields[MANIFEST_PROFILE_PART])?
     if len(profile) != 3:
-        return Err(problem("format", "manifest", "profile requires identity, schema and codec"))
+        return Err(failure(StoreFailure.Format, "manifest", "profile requires identity, schema and codec"))
     mut entries: list[Entry] = []
     for value in array(fields[MANIFEST_ENTRIES_PART])?:
         item = array(value, 6)?
@@ -541,10 +575,10 @@ def decode_manifest(document: bytes) -> Result[VerifiedSet, StoreError]:
         item = array(value, 2)?
         length = match item[1].as_int():
             Some(number) => number
-            None => return Err(problem("integrity", "manifest", "object length must be an integer"))
+            None => return Err(failure(StoreFailure.Integrity, "manifest", "object length must be an integer"))
 
         if length < 0:
-            return Err(problem("integrity", "manifest", "negative object length"))
+            return Err(failure(StoreFailure.Integrity, "manifest", "negative object length"))
         objects.append(Object(digest=string(item[0])?, length=length))
     spec = SetSpec(
         profile=Profile(
@@ -568,16 +602,16 @@ def array(value: JsonValue, length: int = -1) -> Result[list[JsonValue], StoreEr
     match value.as_array():
         Some(items) =>
             if length >= 0 and len(items) != length:
-                return Err(problem("integrity", "manifest", "unexpected array length"))
+                return Err(failure(StoreFailure.Integrity, "manifest", "unexpected array length"))
             return Ok(items)
-        None => return Err(problem("integrity", "manifest", "expected array"))
+        None => return Err(failure(StoreFailure.Integrity, "manifest", "expected array"))
 
 
 def string(value: JsonValue) -> Result[str, StoreError]:
     """A strict JSON string, never a coerced integer or null."""
     match value.as_str():
         Some(text) => return Ok(text)
-        None => return Err(problem("integrity", "manifest", "expected string"))
+        None => return Err(failure(StoreFailure.Integrity, "manifest", "expected string"))
 
 
 def string_list(value: JsonValue) -> Result[list[str], StoreError]:
@@ -595,7 +629,9 @@ def strings(values: list[str]) -> JsonValue:
 
 def json_bytes(value: JsonValue) -> Result[bytes, StoreError]:
     """Serialize the portable wire value as compact UTF-8."""
-    return Ok(value.to_json().map_err((error) => problem("format", "manifest", error.message()))?.encode("utf-8"))
+    return Ok(
+        value.to_json().map_err((error) => failure(StoreFailure.Format, "manifest", error.message()))?.encode("utf-8"),
+    )
 
 
 def content_digest(data: bytes) -> str:
@@ -606,10 +642,10 @@ def content_digest(data: bytes) -> str:
 def check_digest(digest: str) -> Result[None, StoreError]:
     """Refuse abbreviated, noncanonical or path-bearing object names."""
     if len(digest) != 64:
-        return Err(problem("integrity", digest, "expected a full lowercase SHA-256 digest"))
+        return Err(failure(StoreFailure.Integrity, digest, "expected a full lowercase SHA-256 digest"))
     for character in digest:
         if character not in "0123456789abcdef":
-            return Err(problem("integrity", digest, "invalid digest character"))
+            return Err(failure(StoreFailure.Integrity, digest, "invalid digest character"))
     return Ok(None)
 
 
@@ -622,42 +658,37 @@ def transport_file(directory: Path, relative: str) -> Result[Path, StoreError]:
     """Refuse symlinked transport roots, subdirectories and files, including paths escaping the canonical root."""
     path = directory.joinpath(relative)
     if directory.is_symlink() or path.parent().is_symlink() or path.is_symlink():
-        return Err(problem("integrity", path.0, "symlinks are not transport objects"))
-    base = directory.resolve().map_err((error) => problem("integrity", directory.0, error.message()))?
-    resolved = path.resolve().map_err((error) => problem("integrity", path.0, error.message()))?
+        return Err(failure(StoreFailure.Integrity, path.0, "symlinks are not transport objects"))
+    base = directory.resolve().map_err((error) => failure(StoreFailure.Integrity, directory.0, error.message()))?
+    resolved = path.resolve().map_err((error) => failure(StoreFailure.Integrity, path.0, error.message()))?
     if resolved.0 != base.joinpath(relative).0 or not path.is_file():
-        return Err(problem("integrity", path.0, "object escapes its transport root or is not a file"))
+        return Err(failure(StoreFailure.Integrity, path.0, "object escapes its transport root or is not a file"))
     return Ok(path)
 
 
 def checked_length(path: Path, digest: str) -> Result[int, StoreError]:
     """Verify a complete object with a streaming file digest and return its exact byte length."""
-    actual = file_digest(path, "sha256").map_err((error) => problem("integrity", path.0, error.message()))?
+    actual = file_digest(path, "sha256").map_err((error) => failure(StoreFailure.Integrity, path.0, error.message()))?
     if hexlify(actual) != digest:
-        return Err(problem("integrity", path.0, "object does not match its content name"))
-    info = path.stat().map_err((error) => problem("integrity", path.0, error.message()))?
-    return info.size().map_err((error) => problem("integrity", path.0, error.message()))
+        return Err(failure(StoreFailure.Integrity, path.0, "object does not match its content name"))
+    info = path.stat().map_err((error) => failure(StoreFailure.Integrity, path.0, error.message()))?
+    return info.size().map_err((error) => failure(StoreFailure.Integrity, path.0, error.message()))
 
 
 def read_file(path: Path) -> Result[bytes, StoreError]:
     """Read transport metadata, preserving damage as an explicit error."""
-    return path.read_bytes().map_err((error) => problem("integrity", path.0, error.message()))
+    return path.read_bytes().map_err((error) => failure(StoreFailure.Integrity, path.0, error.message()))
 
 
 def write_file(path: Path, data: bytes) -> Result[None, StoreError]:
     """Write one file in the caller's new private export directory."""
-    return path.write_bytes(data).map_err((error) => problem("io", path.0, error.message()))
+    return path.write_bytes(data).map_err((error) => failure(StoreFailure.Io, path.0, error.message()))
 
 
 def copy_file(source: Path, target: Path) -> Result[None, StoreError]:
     """Copy an immutable payload to a transport without embedding a local source path."""
-    source.copy(target, true, true).map_err((error) => problem("io", target.0, error.message()))?
+    source.copy(target, true, true).map_err((error) => failure(StoreFailure.Io, target.0, error.message()))?
     return Ok(None)
-
-
-def problem(kind: str, object: str, detail: str) -> StoreError:
-    """A named store-boundary failure, retaining the substrate's error categories."""
-    return StoreError(kind=kind, object=object, detail=detail)
 
 
 def external_json(reference: ExternalReference) -> JsonValue:
@@ -669,9 +700,11 @@ def canonical_external(references: list[ExternalReference]) -> Result[list[Exter
     """Sort exact references by unambiguous canonical fields, refusing duplicate membership claims."""
     mut ordered: Dict[str, ExternalReference] = {}
     for reference in references:
-        key = external_json(reference).to_json().map_err((error) => problem("format", reference.key, error.message()))?
+        key = external_json(reference).to_json().map_err(
+            (error) => failure(StoreFailure.Format, reference.key, error.message()),
+        )?
         if key in ordered:
-            return Err(problem("integrity", reference.key, "duplicate external reference"))
+            return Err(failure(StoreFailure.Integrity, reference.key, "duplicate external reference"))
         ordered[key] = reference
     return Ok([ordered[key] for key in sorted([key for key in ordered.keys()])])
 
@@ -704,10 +737,12 @@ def check_external(view: Snapshot, records: list[Record]) -> Result[None, StoreE
                     and entry.record.revision == reference.revision
                 ):
                     if entry.value != reference.value:
-                        return Err(problem("integrity", reference.key, "dependency supplies another value"))
+                        return Err(failure(StoreFailure.Integrity, reference.key, "dependency supplies another value"))
                     supplied = true
             if not supplied:
-                return Err(problem("integrity", reference.key, "dependency does not supply the exact revision"))
+                return Err(
+                    failure(StoreFailure.Integrity, reference.key, "dependency does not supply the exact revision"),
+                )
     return Ok(None)
 
 
@@ -718,7 +753,7 @@ def external_fields(references: list[ExternalReference], membership: bool) -> Re
     mut targets: Dict[str, JsonValue] = {}
     for reference in references:
         value = strings([reference.key, reference.revision, reference.value])
-        encoded = value.to_json().map_err((error) => problem("format", reference.key, error.message()))?
+        encoded = value.to_json().map_err((error) => failure(StoreFailure.Format, reference.key, error.message()))?
         targets[encoded] = value
     return Ok(JsonValue.array([targets[key] for key in sorted([key for key in targets.keys()])]))
 
@@ -744,10 +779,10 @@ pub def readmit(root: Path, directory: Path, set_root: str, supported: Profile) 
     mut transaction = begin(view)
     for entry in verified.entries:
         key = record_key(verified.spec, entry.record)?
-        encoded = local_envelope(verified.spec, entry).map_err((detail) => problem("format", key, detail))?
+        encoded = local_envelope(verified.spec, entry).map_err((detail) => failure(StoreFailure.Format, key, detail))?
         transaction = restored_frame(transaction, view, key, encoded, envelope_bytes(verified.spec, entry)?)?
     receipt_key = SET_PREFIX + set_root
-    receipt = local_receipt(set_root, verified).map_err((detail) => problem("format", receipt_key, detail))?
+    receipt = local_receipt(set_root, verified).map_err((detail) => failure(StoreFailure.Format, receipt_key, detail))?
     transaction = restored_frame(transaction, view, receipt_key, receipt, verified.document)?
     # 3. Payload identities remain pinned while replacement frames become visible atomically.
     for object in verified.objects:
@@ -760,7 +795,7 @@ def restored_frame(transaction: Transaction, view: Snapshot, key: str, value: by
     """Guard equal frozen frames, quarantine physical damage, and refuse intact revision disagreement."""
     match lookup(view, key):
         Err(error) =>
-            if error.kind != "integrity":
+            if error.kind != StoreFailure.Integrity:
                 return Err(error)
             quarantine_record(view, key)?
             return Ok(put(transaction, key, value, EXPECT_REPAIR))
@@ -771,7 +806,13 @@ def restored_frame(transaction: Transaction, view: Snapshot, key: str, value: by
                     if current == predecessor:
                         return Ok(put(transaction, key, current, EXPECT_ABSENT))
                     if current != value:
-                        return Err(problem("conflict", key, "intact frozen revision differs from verified transport"))
+                        return Err(
+                            failure(
+                                StoreFailure.Conflict,
+                                key,
+                                "intact frozen revision differs from verified transport",
+                            ),
+                        )
                 Lookup.Deleted => pass
                 Lookup.Absent => pass
     return Ok(put(transaction, key, value, EXPECT_ABSENT))

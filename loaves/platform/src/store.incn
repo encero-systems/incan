@@ -71,6 +71,7 @@ from crate.store.files import (
     sync_directory,
     unreadable_failure,
 )
+from crate.store.failure_kind import StoreFailure
 from crate.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, encoded_frames, leaf_entries
 pub from crate.store.codec import EXPECT_ABSENT, EXPECT_ABSENT_OR_DAMAGED, EXPECT_ANY, EXPECT_REPAIR
 from crate.store.manifest import MANIFEST_SCHEMA, VIEW_KEY_WORD, VIEW_ROOT_WORD, check_view_key
@@ -213,7 +214,7 @@ pub def store_identity(root: Path) -> Result[str, StoreError]:
         Err(error) =>
             if identity.exists():
                 return Err(error)
-    generated = hexlify(session_id().map_err((detail) => failure("io", identity.value, detail))?)
+    generated = hexlify(session_id().map_err((detail) => failure(StoreFailure.Io, identity.value, detail))?)
     place_synced(identity, (generated + "\n").encode("utf-8"))?
     sync_directory(root)?
     return Ok(generated)
@@ -223,13 +224,13 @@ pub def read_store_identity(root: Path) -> Result[str, StoreError]:
     """Read an already-provisioned physical store identity without creating or selecting another store."""
     identity = root.joinpath("STORE_ID")
     if not identity.is_file():
-        return Err(failure("format", identity.value, "physical store has no persistent identity"))
+        return Err(failure(StoreFailure.Format, identity.value, "physical store has no persistent identity"))
     value = read_text(identity)?.strip()
     if len(value) != STORE_ID_LENGTH:
-        return Err(failure("format", identity.value, "malformed physical store identity"))
+        return Err(failure(StoreFailure.Format, identity.value, "malformed physical store identity"))
     for character in value:
         if character not in "0123456789abcdef":
-            return Err(failure("format", identity.value, "malformed physical store identity"))
+            return Err(failure(StoreFailure.Format, identity.value, "malformed physical store identity"))
     return Ok(value)
 
 
@@ -304,14 +305,14 @@ def registered_snapshot(root: Path, view: str, manifest: Option[Snapshot]) -> Re
     pointer = root.joinpath("CURRENT")
     if not pointer.exists() and not pointer.is_symlink():
         if root.joinpath("FORMAT").exists() and not root.joinpath("PENDING").exists():
-            return Err(failure("integrity", pointer.value, "committed store has no CURRENT pointer"))
+            return Err(failure(StoreFailure.Integrity, pointer.value, "committed store has no CURRENT pointer"))
         return Ok(empty_snapshot(root, view))
     text = read_text(pointer)?
     fields = text.strip().split(" ")
     if len(fields) != 2 or len(fields[1]) != 64:
-        return Err(failure("format", pointer.value, "malformed generation pointer"))
+        return Err(failure(StoreFailure.Format, pointer.value, "malformed generation pointer"))
     match natural(fields[0]):
-        None => return Err(failure("format", pointer.value, "malformed generation"))
+        None => return Err(failure(StoreFailure.Format, pointer.value, "malformed generation"))
         Some(generation) =>
             mut selected = admit_manifest(root, generation, fields[1], view, manifest)?
             if selected.index != "":
@@ -378,12 +379,12 @@ pub def check_format(root: Path) -> Result[None, StoreError]:
     marker = root.joinpath("FORMAT")
     if not marker.is_file():
         if root.joinpath("CURRENT").is_file():
-            return Err(failure("format", marker.value, "a committed store has no format descriptor"))
+            return Err(failure(StoreFailure.Format, marker.value, "a committed store has no format descriptor"))
         return Ok(None)
     text = read_text(marker)?
     if text.strip() != FORMAT and text.strip() != PAGE_FILE_FORMAT:
         detail = f"unsupported store format {text.strip()}; this version reads {FORMAT} and {PAGE_FILE_FORMAT}"
-        return Err(failure("format", marker.value, f"{detail}: remove the store to have it rebuilt"))
+        return Err(failure(StoreFailure.Format, marker.value, f"{detail}: remove the store to have it rebuilt"))
     return Ok(None)
 
 
@@ -409,13 +410,13 @@ def checked_manifest(root: Path, generation: int, digest: str, view: str) -> Res
     path = manifest_path(root, generation, digest)
     data = path.store_read_bytes().map_err((error) => unreadable_failure(path, error))?
     if hexlify(sha256.digest(data)) != digest:
-        return Err(failure("integrity", path.value, "manifest does not match its committed digest"))
+        return Err(failure(StoreFailure.Integrity, path.value, "manifest does not match its committed digest"))
     match decode_text(data):
-        None => return Err(failure("integrity", path.value, "manifest is not text"))
+        None => return Err(failure(StoreFailure.Integrity, path.value, "manifest is not text"))
         Some(text) =>
             lines = text.strip().split("\n")
             if len(lines) < 4 or lines[0] != MANIFEST_SCHEMA or lines[1] != f"generation {generation}":
-                return Err(failure("integrity", path.value, "malformed manifest"))
+                return Err(failure(StoreFailure.Integrity, path.value, "malformed manifest"))
             mut views: list[ViewRoot] = []
             mut index = ""
             for line in lines[4:]:
@@ -433,7 +434,7 @@ def checked_manifest(root: Path, generation: int, digest: str, view: str) -> Res
                     check_view_key(fields[VIEW_KEY_WORD])?
                     views.append(ViewRoot(view=fields[VIEW_KEY_WORD], root=""))
                 else:
-                    return Err(failure("integrity", path.value, f"malformed manifest line {line}"))
+                    return Err(failure(StoreFailure.Integrity, path.value, f"malformed manifest line {line}"))
             return Ok(
                 Snapshot(
                     root=root,
@@ -508,7 +509,8 @@ def select_binding(view: Snapshot, key: str, materialize: bool) -> Result[Bindin
                         ),
                     )
                 Lookup.Deleted => return Ok(BindingLookup.Deleted(DeletedBinding(revision=revision)))
-                Lookup.Absent => return Err(failure("integrity", key, "an indexed frame disappeared during lookup"))
+                Lookup.Absent =>
+                    return Err(failure(StoreFailure.Integrity, key, "an indexed frame disappeared during lookup"))
 
 
 pub def lookup_members(
@@ -531,7 +533,7 @@ def select_members(
 ) -> Result[MemberBindings, StoreError]:
     """Authenticate matching members with one shared mapping per selected segment."""
     if limit <= 0:
-        return Err(failure("format", prefix, "member lookup limit must be positive"))
+        return Err(failure(StoreFailure.Format, prefix, "member lookup limit must be positive"))
     mut members: list[MemberBinding] = []
     mut next = "end"
     start = prefix + "\t"
@@ -562,7 +564,9 @@ def select_members(
                         )
                     Lookup.Deleted => pass
                     Lookup.Absent =>
-                        return Err(failure("integrity", entry.key, "an indexed member disappeared during lookup"))
+                        return Err(
+                            failure(StoreFailure.Integrity, entry.key, "an indexed member disappeared during lookup"),
+                        )
     mut evidence = [view.index, prefix, lower, upper, continuation, next]
     for member in members:
         evidence.append(member.key)
@@ -610,17 +614,17 @@ def read_placed_frame(
     counted["records"] = counted.get("records", 0) + 1
     counted["bytes"] = counted.get("bytes", 0) + location.length
     if view_digest(frame) != location.digest:
-        return Err(failure("integrity", path.value, "frame does not match its digest"))
+        return Err(failure(StoreFailure.Integrity, path.value, "frame does not match its digest"))
     size = match frame.read_u64_le(0):
         Some(width) => int(width)
-        None => return Err(failure("integrity", path.value, "malformed frame"))
+        None => return Err(failure(StoreFailure.Integrity, path.value, "malformed frame"))
 
     stored = part(path, frame.slice(8, size), "frame key runs past the frame")?
     match from_utf8(stored.0.as_bytes()):
-        Err(_) => return Err(failure("integrity", path.value, "frame key is not text"))
+        Err(_) => return Err(failure(StoreFailure.Integrity, path.value, "frame key is not text"))
         Ok(found) =>
             if found != key:
-                return Err(failure("integrity", path.value, "frame holds another key"))
+                return Err(failure(StoreFailure.Integrity, path.value, "frame holds another key"))
     if location.tombstone:
         observed_frame(key, location, 0)
         return Ok(Lookup.Deleted)
@@ -633,7 +637,7 @@ def part(path: Path, found: Option[MappedView], detail: str) -> Result[MappedVie
     """A bounded view inside a segment, or an integrity error naming the segment when the range does not fit."""
     match found:
         Some(view) => return Ok(view)
-        None => return Err(failure("integrity", path.value, detail))
+        None => return Err(failure(StoreFailure.Integrity, path.value, detail))
 
 
 pub def keys(view: Snapshot) -> Result[list[str], StoreError]:
@@ -730,7 +734,7 @@ pub def verify_segments(view: Snapshot) -> list[StoreError]:
             Err(error) => damaged.append(unreadable_failure(path, error))
             Ok(found) =>
                 if hexlify(found) != digest:
-                    damaged.append(failure("integrity", path.value, "segment does not match its digest"))
+                    damaged.append(failure(StoreFailure.Integrity, path.value, "segment does not match its digest"))
     return damaged
 
 
@@ -801,7 +805,9 @@ pub def commit(transaction: Transaction) -> Result[Snapshot, StoreError]:
 pub def commit_strict(transaction: Transaction) -> Result[Snapshot, StoreError]:
     """Publish a compared write only while its starting revision is current, including equal writes."""
     if transaction.compared is None or transaction.fork != "":
-        return Err(failure("format", "transaction", "strict publication requires a compared write transaction"))
+        return Err(
+            failure(StoreFailure.Format, "transaction", "strict publication requires a compared write transaction"),
+        )
     return publish_group([transaction], "", require_unchanged=true).map((published) => published.snapshot)
 
 pub model Publication:
@@ -834,7 +840,7 @@ pub class PublicationOrder:
     pub def home(mut self) -> Result[Snapshot, StoreError]:
         """Use one authenticated home view for reconciliation and the commit under this lock."""
         if self.held is None:
-            return Err(failure("format", "publication", "this publication has already finished"))
+            return Err(failure(StoreFailure.Format, "publication", "this publication has already finished"))
         if let Some(selected) = self.shared:
             return Ok(selected)
         selected = self.admission.open()?
@@ -846,7 +852,7 @@ pub class PublicationOrder:
     ) -> Result[Publication, StoreError]:
         """Commit and release the lock, pinning the execution view before the switch when named."""
         if self.held is None:
-            return Err(failure("format", "publication", "this publication has already finished"))
+            return Err(failure(StoreFailure.Format, "publication", "this publication has already finished"))
         published = self.publish_ordered(transactions, view, require_unchanged)
         self.release()
         return published
@@ -867,11 +873,11 @@ pub class PublicationOrder:
     ) -> Result[Publication, StoreError]:
         """Validate and stage all writes under the writer lock before switching the manifest."""
         if len(transactions) == 0:
-            return Err(failure("format", "transaction", "an empty group has no selected view"))
+            return Err(failure(StoreFailure.Format, "transaction", "an empty group has no selected view"))
         transaction_id = transactions[0].id
         root = self.root.clone()
         if transactions[0].root.placement != root.placement or transactions[0].root.value != root.value:
-            return Err(failure("format", "transaction", "a group needs the publication's store"))
+            return Err(failure(StoreFailure.Format, "transaction", "a group needs the publication's store"))
         mut selected_view = transactions[0].view.clone()
         if execution_view != "":
             selected_view = execution_view
@@ -879,7 +885,7 @@ pub class PublicationOrder:
         staged = root.joinpath("staging").joinpath(transaction_id)
         if len(transactions) == 1 and transactions[0].fork != "":
             if execution_view != "":
-                return Err(failure("format", "transaction", "a fork does not select an execution view"))
+                return Err(failure(StoreFailure.Format, "transaction", "a fork does not select an execution view"))
             return publish_fork(root, latest, transactions[0], staged).map((view) => Publication(snapshot=view))
         # 1. Duplicate views are combined before their preconditions are checked.
         mut writes: Dict[str, list[Rc[Write]]] = {}
@@ -890,7 +896,7 @@ pub class PublicationOrder:
                 or transaction.root.value != root.value
                 or transaction.fork != ""
             ):
-                return Err(failure("format", "transaction", "a group needs one store and no forks"))
+                return Err(failure(StoreFailure.Format, "transaction", "a group needs one store and no forks"))
             check_view_key(transaction.view)?
             if transaction.view not in writes:
                 writes[transaction.view] = []
@@ -952,14 +958,14 @@ def publish_group(
 ) -> Result[Publication, StoreError]:
     """Enter the same publication order for a group that needs no caller reconciliation."""
     if len(transactions) == 0:
-        return Err(failure("format", "transaction", "an empty group has no selected view"))
+        return Err(failure(StoreFailure.Format, "transaction", "an empty group has no selected view"))
     mut order = PublicationOrder.acquire(SnapshotAdmission.for_store(transactions[0].root))?
     return order.commit(transactions, execution_view, require_unchanged)
 
 
 def revision_conflict(view: str) -> StoreError:
     """Report that the base of a compared publication is no longer current."""
-    return failure("conflict", view, "the view moved on since this transaction read it")
+    return failure(StoreFailure.Conflict, view, "the view moved on since this transaction read it")
 
 pub def durable_commits() -> int:
     """Successful durable generation switches in this process; no-op commits add zero."""
@@ -997,7 +1003,7 @@ def publish_fork(root: Path, latest: Snapshot, transaction: Transaction, staged:
     for existing in latest.views.as_ref():
         if existing.view == transaction.fork:
             remove_tree(staged)
-            return Err(failure("conflict", transaction.fork, "a view of this name already exists"))
+            return Err(failure(StoreFailure.Conflict, transaction.fork, "a view of this name already exists"))
     published = switch(
         root,
         latest,
@@ -1028,7 +1034,7 @@ pub def install_segment(root: Path, data: bytes, source: Path) -> Result[str, St
     if target.is_file():
         found = file_digest(target, "sha256").map_err((error) => unreadable_failure(target, error))?
         if hexlify(found) != name:
-            return Err(failure("integrity", target.value, "an installed segment does not match its name"))
+            return Err(failure(StoreFailure.Integrity, target.value, "an installed segment does not match its name"))
         sync_directory(target.parent())?
         return Ok(name)
     source.store_replace(target).map_err((error) => io_failure(target, error))?
@@ -1134,7 +1140,7 @@ def pinned_publication(view: Snapshot, name: str) -> Result[Publication, StoreEr
             selected.pin = Some(Rc.new(lease(selected)?))
         return Ok(Publication(snapshot=selected))
     if view.view != name:
-        return Err(failure("format", name, "execution pin must name the returned view"))
+        return Err(failure(StoreFailure.Format, name, "execution pin must name the returned view"))
     if selected.pin is None:
         selected.pin = Some(Rc.new(lease(selected)?))
     publication_boundary("pin-acquired")
@@ -1162,7 +1168,9 @@ def lease_registered(view: Snapshot) -> Result[LockGuard, StoreError]:
     if view.generation > 0:
         checked = read_manifest(view.root, view.generation, view.digest, view.view)?
         if checked.index != view.index:
-            return Err(failure("integrity", lease_path(view).value, "lease disagrees with its immutable manifest"))
+            return Err(
+                failure(StoreFailure.Integrity, lease_path(view).value, "lease disagrees with its immutable manifest"),
+            )
     return Ok(held)
 
 
@@ -1247,11 +1255,11 @@ pub def check_retained(view: Snapshot) -> Result[None, StoreError]:
     text = read_text(registry)?
     lines = text.strip().split("\n")
     if len(lines) == 0:
-        return Err(failure("integrity", registry.value, "empty retention registry"))
+        return Err(failure(StoreFailure.Integrity, registry.value, "empty retention registry"))
     boundary = natural(lines[0])
     match boundary:
-        None => return Err(failure("integrity", registry.value, "malformed retention generation"))
+        None => return Err(failure(StoreFailure.Integrity, registry.value, "malformed retention generation"))
         Some(generation) =>
             if view.generation > generation or lease_token(view) in lines[1:]:
                 return Ok(None)
-    return Err(failure("expired", lease_token(view), "snapshot view was not retained by collection"))
+    return Err(failure(StoreFailure.Expired, lease_token(view), "snapshot view was not retained by collection"))

@@ -4,6 +4,7 @@ from rust::std::fs import Permissions, set_permissions
 from rust::std::os::unix::fs import PermissionsExt
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.store.disk import root as disk_root
+from pub::incan_platform.store.failure_kind import StoreFailure
 from pub::incan_platform.store.payloads import checked_payload, payload_intact, payload_path, put_payload
 from pub::incan_platform.store.repair import quarantine_payload
 from pub::incan_platform.error_text import io_result, store_result
@@ -27,12 +28,12 @@ pub def test_an_unreadable_payload_is_an_io_failure_and_stays_in_place() -> Resu
     set_permissions(stored.value, Permissions.from_mode(0)).map_err((error) => str(error))?
     match put_payload(root, disk_root(source.0)):
         Ok(_) => return Err("an unreadable payload was accepted as stored")
-        Err(error) => assert error.kind == "io" and error.object == stored.value, error.message()
+        Err(error) => assert error.kind == StoreFailure.Io and error.object == stored.value, error.message()
     # Repair locks publication, whose lock directory a committing store creates.
     io_result(temporary.path().joinpath("store/locks").mkdir(true, true))?
     match quarantine_payload(root, digest):
         Ok(_) => return Err("an unreadable payload was quarantined as damaged")
-        Err(error) => assert error.kind == "io" and error.object == stored.value, error.message()
+        Err(error) => assert error.kind == StoreFailure.Io and error.object == stored.value, error.message()
     assert stored.is_file() and not payload_intact(root, digest)
     set_permissions(stored.value, Permissions.from_mode(STORED_MODE)).map_err((error) => str(error))?
     assert store_result(checked_payload(root, digest))?
