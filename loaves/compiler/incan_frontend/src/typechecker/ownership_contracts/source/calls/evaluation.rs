@@ -413,7 +413,7 @@ impl Builder<'_> {
             })?;
         // An independent closure uses the selected ordinary slot just like other stored callable values.
         if let Some(closure) = self.closure_local(expression)
-            && (!self.closures[&closure].is_empty()
+            && (!self.closures[&closure].borrowed.is_empty()
                 || self.checker.closure_parameter_only_called(&site.call.callee, slot))
         {
             let (outgoing, argument) = self.closure_argument(
@@ -545,6 +545,8 @@ impl Builder<'_> {
             result
         } else if (projecting || computed_dependency) && source.is_none() {
             self.evaluate_input_value(expression, incoming, true)?
+        } else if source.is_none() && Self::ordinary_held_input(access, call, slot) {
+            self.evaluate_independent_callable_argument(expression, incoming)?
         } else if ordinary || held {
             self.read_ordinary_argument(expression, source, incoming, held && !read)?
         } else {

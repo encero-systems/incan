@@ -194,7 +194,7 @@ impl TypeChecker {
     /// independently established an explicit obligation. Canonical ordinary functions and methods retain their
     /// selected fixed header; noncanonical and incomplete headers stay staged.
     fn explicit_input_call_fact(
-        &self,
+        &mut self,
         identity: Option<&CanonicalSymbolId>,
         parameters: &[CallableParam],
         receiver: Option<Receiver>,
@@ -217,6 +217,7 @@ impl TypeChecker {
             self.current_body_identity()?;
             super::InputCallKind::Ordinary
         };
+
         let mut call = super::InputCall {
             site,
             kind,

@@ -74,6 +74,28 @@ pub(in crate::typechecker) fn retain_native_input_calls(
     }
 }
 
+/// Restore the checked native calls of each invocation frame from that frame's retained graph.
+pub(in crate::typechecker) fn restore_native_input_calls(
+    protocols: &mut ProtocolArtifacts,
+    rust: &RustInteropArtifacts,
+) {
+    for (owner, flow) in &protocols.explicit_input_flow {
+        let graph = match flow {
+            super::InputFlow::Checked { graph, .. } | super::InputFlow::Invalid { graph, .. } => graph,
+            super::InputFlow::Unavailable(_) => continue,
+        };
+        for &span in graph.invocations.keys() {
+            if !protocols.explicit_input_calls.contains_key(&span)
+                && let Some(checked) = rust.checked_calls.get(&span)
+                && let Some((call, contract)) = native_input_call(owner, span, checked)
+            {
+                protocols.native_input_contracts.insert(call.callee.clone(), contract);
+                protocols.explicit_input_calls.insert(span, call);
+            }
+        }
+    }
+}
+
 /// The input call and contract a native call's checked signature gives it.
 fn native_input_call(
     owner: &CanonicalSymbolId,

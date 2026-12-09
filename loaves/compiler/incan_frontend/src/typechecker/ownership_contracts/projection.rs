@@ -651,7 +651,13 @@ impl TypeCheckInfo {
                     .get(&owner.declaration_span)
                     .map(|property| &property.callable),
             )
-            .any(|binding| binding.identity.as_ref() == Some(owner));
+            .any(|binding| binding.identity.as_ref() == Some(owner))
+            || (crate::closure_body::is_closure(owner)
+                && self
+                    .declarations
+                    .nested_declaration_identities
+                    .get(&owner.declaration_span)
+                    == Some(owner));
         if !declaration {
             return Err("explicit input proof has no matching callable declaration");
         }
@@ -742,8 +748,15 @@ impl TypeCheckInfo {
                     // where its callee calls it and keeps it no longer.
                     let closure = matches!(parameter.ty, crate::symbols::ResolvedType::Function(..))
                         && argument.is_some_and(|argument| closure_argument(graph, argument));
+                    let independent = argument.is_some_and(|argument| {
+                        argument.access == IncanInputAccess::Inferred
+                            && argument.source.is_none()
+                            && argument.loan.is_none()
+                            && argument.dependencies.is_empty()
+                    });
                     if parameter.is_mut
                         || !(closure
+                            || independent
                             || self.checked_function_input(&parameter.ty).is_some()
                             || self.checked_input_copy_value(owner, &parameter.ty)?
                             || (call.indirect_text_slot(slot)
