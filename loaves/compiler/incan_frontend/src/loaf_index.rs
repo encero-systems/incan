@@ -24,10 +24,13 @@ use crate::rust_abi_cache::{RustAbiCache, RustAbiCacheError, RustTypeAliasLookup
 mod compiler_record_set;
 pub use compiler_record_set::InstalledRecordReads;
 pub use compiler_record_set::install_directory_reader;
+#[cfg(test)]
 mod decoded_manifest;
 mod lazy_entry;
 mod manifest_input;
 mod native_reference;
+mod published_artifact;
+pub(crate) use published_artifact::read_fact_manifest;
 mod retained;
 mod rust_facts;
 
@@ -151,6 +154,9 @@ impl LoafArtifact {
         {
             return Self::from_records(dir, name, manifest, digest);
         }
+        if let Some(artifact) = Self::read_path_records(dir, name, true)? {
+            return Ok(artifact);
+        }
         Self::read(dir, name)
     }
 
@@ -161,37 +167,6 @@ impl LoafArtifact {
         manifest: Arc<LibraryManifest>,
         digest: String,
     ) -> Result<Self, LoafIndexError> {
-        let identity = LoafIdentity {
-            name: manifest.name.clone(),
-            version: manifest.version.clone(),
-            digest,
-            feature_projection: BTreeSet::new(),
-        };
-        let (rust_abi_cache, stale_rust_paths) = Self::read_rust_abi_cache(dir, name, &manifest)?;
-        Ok(Self {
-            identity,
-            name: name.to_owned(),
-            dir: dir.to_path_buf(),
-            manifest,
-            rust_abi_cache,
-            stale_rust_paths,
-        })
-    }
-
-    /// Read and validate an artifact's current filesystem generation on a path cache miss.
-    fn read_path_manifest(dir: &Path, name: &str) -> Result<Self, LoafIndexError> {
-        let _invocation =
-            tracing::trace_span!(target: "incan::invocation", "incan_frontend::read_loaf_manifest", loaf = name)
-                .entered();
-        let path = dir.join(format!("{}.{LIBRARY_MANIFEST_EXTENSION}", artifact_stem(name)));
-        let unreadable = |reason: String| LoafIndexError::Unreadable {
-            path: path.clone(),
-            reason,
-        };
-        let (manifest, digest) = decoded_manifest::read(&path).map_err(unreadable)?;
-        if manifest.name != name {
-            return Err(unreadable(format!("the manifest names the Loaf `{}`", manifest.name)));
-        }
         let identity = LoafIdentity {
             name: manifest.name.clone(),
             version: manifest.version.clone(),

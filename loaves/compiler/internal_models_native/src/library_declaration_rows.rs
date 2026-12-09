@@ -128,7 +128,7 @@ static SCHEMAS: LazyLock<Result<BTreeMap<LibraryDeclarationKind, DeclarationSche
         ModelField::new(LANGUAGE, "language", "string"),
         ModelField::new(LIBRARY, "defining_library", "string"),
         ModelField::new(EXPORTED, "exported", "boolean"),
-        ModelField::new(REFERENCES, "references", "list<tuple<string,string>>"),
+        ModelField::new(REFERENCES, "references", "list<list<string>>"),
         ModelField::new(SIGNATURE, "signature", "binary"),
         ModelField::non_canonical(POSITIONED_SIGNATURE, "positioned_signature", "option<binary>"),
         ModelField::new(STORAGE, "storage", "option<binary>"),
@@ -209,6 +209,22 @@ pub fn library_declaration_hash(
     Ok((library_declaration_schema_hash(kind)?, hash.digest))
 }
 
+/// Return the exact admitted declaration fields and model to the COMIC view.
+pub fn inspect_library_declaration(
+    kind: LibraryDeclarationKind,
+    name: &str,
+    encoded: &[u8],
+) -> Result<(Description, internal_models_bindings::RowRecord), String> {
+    let schema = declaration_schema(kind)?;
+    Ok((
+        schema.description.clone(),
+        internal_models_bindings::RowRecord {
+            key: schema.selector.to_vec(),
+            value: Value::Record(declaration_fields(kind, name, encoded)?),
+        },
+    ))
+}
+
 /// Validate the stored schema before reading any facts or moving any fields into compiler projections.
 fn declaration_fields(kind: LibraryDeclarationKind, name: &str, encoded: &[u8]) -> Result<Vec<ValueField>, String> {
     let schema = declaration_schema(kind)?;
@@ -281,7 +297,7 @@ impl LibraryDeclarationRow {
         self.references.sort_unstable();
         self.references.dedup();
         let references = self.references.into_iter().map(|reference| {
-            Value::Tuple(vec![
+            Value::List(vec![
                 Value::Text(reference.kind.name().into()),
                 Value::Text(reference.identity),
             ])
@@ -372,7 +388,7 @@ fn optional_bytes(value: Value) -> Result<Option<Vec<u8>>, String> {
 
 /// Project a reference key, checking its kind without demanding the referenced value.
 fn decode_reference(value: Value) -> Result<LibraryDeclarationKey, String> {
-    let Value::Tuple(parts) = value else {
+    let Value::List(parts) = value else {
         return Err("invalid library declaration reference".to_owned());
     };
     let Ok([Value::Text(kind), Value::Text(identity)]) = <[Value; 2]>::try_from(parts) else {

@@ -68,6 +68,10 @@ pub enum RecordFamily {
     Documentation,
     /// The executable descriptor executable resolution checks a reached Loaf against.
     ExecutableDescriptor,
+    /// Physical authority over a library's executable declaration ranges.
+    ExecutableRangeSet,
+    /// Exact byte extent and authorization of one executable declaration.
+    ExecutableRange,
     /// The public executable identities a Loaf declares itself.
     PublicIdentities,
     /// The runtime callables native lowering binds by their public path.
@@ -94,7 +98,7 @@ pub enum RecordFamily {
 
 impl RecordFamily {
     /// Families selected by a published compiler record directory.
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 31] = [
         Self::Metadata,
         Self::Alias,
         Self::Partial,
@@ -113,6 +117,8 @@ impl RecordFamily {
         Self::ContractMetadata,
         Self::Documentation,
         Self::ExecutableDescriptor,
+        Self::ExecutableRangeSet,
+        Self::ExecutableRange,
         Self::PublicIdentities,
         Self::RuntimeBindings,
         Self::RuntimeBinding,
@@ -147,6 +153,8 @@ impl RecordFamily {
             Self::ContractMetadata => "contract-metadata",
             Self::Documentation => "documentation",
             Self::ExecutableDescriptor => "executable-descriptor",
+            Self::ExecutableRangeSet => super::executable_ranges::HEAD,
+            Self::ExecutableRange => super::executable_ranges::RANGE,
             Self::PublicIdentities => "public-identities",
             Self::RuntimeBindings => "runtime-bindings",
             Self::RuntimeBinding => "runtime-binding",
@@ -176,6 +184,31 @@ impl RecordFamily {
     }
 }
 
+/// Read the checked registry projection alone from a compiled library's contract record.
+pub fn read_registry_metadata(
+    path: &std::path::Path,
+) -> Result<Option<crate::registry_metadata::CheckedRegistryMetadataPackage>, LibraryManifestError> {
+    let (mut set, marker) = super::fact_set::PublishedFactSet::from_marker(path)?;
+    let key = format!(
+        "{}/00000000/{}",
+        RecordFamily::ContractMetadata.as_str(),
+        sha256_hex(marker.name.as_bytes())
+    );
+    let bytes = set
+        .read(&key)
+        .map_err(|source| LibraryManifestError::Read {
+            path: path.to_owned(),
+            source,
+        })?
+        .ok_or_else(|| LibraryManifestError::Invalid(format!("missing library contract record `{key}`")))?;
+    #[derive(serde::Deserialize)]
+    struct RegistryView {
+        registry: Option<crate::registry_metadata::CheckedRegistryMetadataPackage>,
+    }
+    let view: RegistryView = LibraryManifest::decode_compiler_record_value(&bytes)?;
+    Ok(view.registry)
+}
+
 /// Verify the same value roster the producer digested, while handing the caller each exact encoded record.
 #[derive(Default)]
 pub struct RecordContentVerification {
@@ -190,7 +223,14 @@ impl RecordContentVerification {
             .into_iter()
             .find(|candidate| candidate.as_str() == family)
             .ok_or_else(|| {
-                LibraryManifestError::Invalid(format!("unknown kind `{family}` for compiler record `{key}`"))
+                let schema = if value.get(32..36) == Some(b"CRMB") {
+                    hex::encode(&value[..32])
+                } else {
+                    String::from("absent")
+                };
+                LibraryManifestError::Invalid(format!(
+                    "compiler record `{key}` has unknown kind `{family}` and schema {schema}; expected schema is unregistered"
+                ))
             })?;
         self.entries.push(content_member(key.to_owned(), family, value)?);
         Ok(())
@@ -271,6 +311,42 @@ struct PreparedNamedRecords {
 }
 
 impl LibraryManifest {
+    /// Publish a checked interface for tooling without claiming native code was emitted.
+    pub fn write_checked_interface(&self, path: &std::path::Path) -> Result<(), LibraryManifestError> {
+        let marker = self.encode_publication_marker()?;
+        let facts = self.prepare_loaf_facts(&marker, None)?;
+        let write = |path: &std::path::Path, value: &[u8]| {
+            std::fs::write(path, value).map_err(|source| LibraryManifestError::Read {
+                path: path.to_owned(),
+                source,
+            })
+        };
+        write(
+            &path.with_extension(super::fact_set::FACT_SET_EXTENSION),
+            &facts.records,
+        )?;
+        write(&path.with_extension("incnfacts"), &facts.receipt)?;
+        write(path, marker.as_bytes())
+    }
+
+    /// Project the checked source tool's metadata and parser registration without writing a library type manifest.
+    pub fn source_metadata_json(&self) -> Result<Vec<u8>, LibraryManifestError> {
+        let mut data = Map::new();
+        data.insert(
+            "contract_metadata".into(),
+            serde_json::to_value(&self.contract_metadata)
+                .map_err(|error| LibraryManifestError::Serialize(error.to_string()))?,
+        );
+        if let Some(vocab) = &self.vocab {
+            data.insert(
+                "vocab".into(),
+                serde_json::to_value(super::wire::RawVocabExports::from_semantic(vocab))
+                    .map_err(|error| LibraryManifestError::Serialize(error.to_string()))?,
+            );
+        }
+        serde_json::to_vec(&data).map_err(|error| LibraryManifestError::Serialize(error.to_string()))
+    }
+
     /// Bind the checked install value and named record receipt to the manifest. The ABI flag records that this
     /// producer included its explicit Rust re-exports in the manifest-selected ABI index.
     pub fn prepare_install_record(
@@ -335,6 +411,16 @@ impl LibraryManifest {
         encoded: &str,
         install: Option<PreparedInstallRecord>,
     ) -> Result<PreparedLoafFacts, LibraryManifestError> {
+        self.prepare_loaf_publication_facts(encoded, install, None)
+    }
+
+    /// Prepare a compiled Loaf's checked records and the exact executable range receipts in the same publication.
+    pub fn prepare_loaf_publication_facts(
+        &self,
+        encoded: &str,
+        install: Option<PreparedInstallRecord>,
+        surface: Option<&[u8]>,
+    ) -> Result<PreparedLoafFacts, LibraryManifestError> {
         let manifest_digest = sha256_hex(encoded.as_bytes());
         let (record, published, named, lookup) = match install {
             Some(install) => {
@@ -348,7 +434,12 @@ impl LibraryManifest {
             }
             None => (None, None, None, None),
         };
-        let set = self.compiler_records_with_named_install(&manifest_digest, record, named)?;
+        let transport = surface
+            .map(|surface| super::executable_ranges::prepare_ranges(self, &manifest_digest, surface))
+            .transpose()
+            .map_err(|error| LibraryManifestError::Serialize(error.to_string()))?
+            .unwrap_or_default();
+        let set = self.compiler_records_with_named_install(&manifest_digest, record, named, transport)?;
         let mut facts = Map::from_iter([
             ("schema".to_owned(), LOAF_FACTS_SCHEMA.into()),
             ("manifest_digest".to_owned(), manifest_digest.into()),
@@ -378,7 +469,7 @@ impl LibraryManifest {
         manifest_digest: &str,
         install: Option<CompilerRecord>,
     ) -> Result<CompilerRecordSet, LibraryManifestError> {
-        self.compiler_records_with_named_install(manifest_digest, install, None)
+        self.compiler_records_with_named_install(manifest_digest, install, None, Vec::new())
     }
 
     /// Reuse the producer's API and executable rows when this publication already projected them.
@@ -387,12 +478,10 @@ impl LibraryManifest {
         manifest_digest: &str,
         install: Option<CompilerRecord>,
         prepared: Option<PreparedNamedRecords>,
+        transport: Vec<CompilerRecord>,
     ) -> Result<CompilerRecordSet, LibraryManifestError> {
         let mut records = self.declaration_records()?;
-        let (mut contract_facts, documentation) = self.contract_metadata.split_documentation();
-        // The row itself carries the install semantics. The descriptor binds the transport and includes source
-        // positions, so carrying it again would rekey consumers for documentation-only changes.
-        contract_facts.install_record_digest = None;
+        let (contract_facts, documentation) = self.contract_metadata.split_documentation();
         match (self.contract_metadata.install_record_digest.as_deref(), install) {
             (Some(expected), Some(record))
                 if record.family == RecordFamily::InstallRecord
@@ -409,7 +498,11 @@ impl LibraryManifest {
                 ));
             }
         }
-        records.push(record(RecordFamily::ContractMetadata, 0, &self.name, &contract_facts)?);
+        let contract = PublishedContract {
+            metadata: &contract_facts,
+            package_internal: self.package_internal.as_ref(),
+        };
+        records.push(record(RecordFamily::ContractMetadata, 0, &self.name, &contract)?);
         // A consumer reads one declaration's signature, layout or defaults by name, never the whole checked API.
         let (api, executable) = match prepared {
             Some(PreparedNamedRecords { api, executable }) => (api, executable),
@@ -423,6 +516,7 @@ impl LibraryManifest {
                 .collect::<Result<Vec<_>, _>>()?,
         );
         records.extend(executable);
+        records.extend(transport);
         if let Some(rust_abi) = &self.rust_abi {
             records.push(record(RecordFamily::RustAbi, 0, &self.name, rust_abi)?);
         }
@@ -565,6 +659,15 @@ impl LibraryManifest {
             rust_abi_cache_digest,
         }
     }
+}
+
+/// Keep package-only checked exports with the owning library's contract record.
+#[derive(Serialize)]
+struct PublishedContract<'a> {
+    #[serde(flatten)]
+    metadata: &'a super::LibraryContractMetadata,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    package_internal: Option<&'a super::PackageInternalExports>,
 }
 
 /// Add one record per value of a repeatable family, in declaration order.
@@ -814,7 +917,10 @@ fn digests(records: &[CompilerRecord]) -> Result<FactDigests, LibraryManifestErr
     let mut semantic = Vec::new();
     for record in records {
         content.push(content_member(record.key(), record.family, &record.value)?);
-        if record.family == RecordFamily::Documentation {
+        if matches!(
+            record.family,
+            RecordFamily::Documentation | RecordFamily::ExecutableRangeSet | RecordFamily::ExecutableRange
+        ) {
             continue;
         }
         if record.family == RecordFamily::Metadata {
@@ -859,6 +965,10 @@ fn canonical_value(family: RecordFamily, value: &[u8]) -> Result<Vec<u8>, Librar
     let descriptor = match family {
         RecordFamily::ExecutableDescriptor => Some(&mut decoded),
         RecordFamily::ContractMetadata => {
+            // The install record already contributes its normalized value. Its byte address can include positions.
+            if let Some(fields) = decoded.as_object_mut() {
+                fields.remove("install_record_digest");
+            }
             // These are two views of the publishing package. Dependency versions elsewhere still identify the
             // selected dependencies that the checker observed.
             for path in ["/api/package", "/registry/package"] {

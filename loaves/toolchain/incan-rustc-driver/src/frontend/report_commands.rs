@@ -236,9 +236,12 @@ fn write_checked_source_interface(
     report: checked_program::CheckedSourceMetadata,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let stem = incan_loaf_names::artifact_stem(&report.manifest.name);
-    let manifest = report.manifest.to_json_string()?;
+    let metadata = report.manifest.source_metadata_json()?;
     std::fs::create_dir_all(directory)?;
     std::fs::write(directory.join(format!("{stem}.incngraph")), report.graph)?;
-    std::fs::write(directory.join(format!("{stem}.incnlib")), manifest)?;
+    std::fs::write(directory.join(format!("{stem}.metadata.json")), metadata)?;
+    report
+        .manifest
+        .write_checked_interface(&directory.join(format!("{stem}.incnlib")))?;
     Ok(())
 }

@@ -1,9 +1,6 @@
-//! One-time conversion of installed Loaf manifests into validated compiler-record values (#2946).
+//! Copy compiler record values from verified baked Loaf publications (RFC 179).
 //!
-//! This command is an installation boundary, not a compilation fallback. It is the only records-mode path that
-//! opens `.incnlib` artifacts: the candidate compiler validates the manifest with its owning semantic model, then
-//! writes independently content-named values for Oven to admit through the sealed-set path. Which records a Loaf has,
-//! and their two digests, are the front end's (`LibraryManifest::compiler_records`); this module only writes them.
+//! The frontend owns the record models and digests. This module copies the publisher's exact values.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -11,16 +8,87 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use incan_frontend::library_manifest::{
-    LibraryManifest,
     capabilities::CapabilityCatalog,
     compiler_records::{RecordContentVerification, RecordFamily},
-    fact_set::PublishedFactSet,
+    fact_set::{PublishedFactSet, PublishedLibraryMarker},
 };
 use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
 const EXPORT_SCHEMA: &str = "incan.compiler-record-export/2";
+
+/// Return the checked registry projection to the Oven inspection command that selected its library.
+pub(crate) fn registry(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let [path] = arguments else {
+        return Err("usage: incan-rustc-driver --library-registry PATH".into());
+    };
+    let registry = incan_frontend::library_manifest::compiler_records::read_registry_metadata(Path::new(path))?;
+    println!("{}", serde_json::to_string(&registry)?);
+    Ok(())
+}
+
+/// Print the actual admitted library, declaration and optional documentation records in COMIC.
+pub(crate) fn facts(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use internal_models_native::library_declaration_rows::{LibraryDeclarationKind, inspect_library_declaration};
+    use internal_models_native::library_documentation::{decode_library_documentation, inspect_library_documentation};
+    use internal_models_native::library_metadata::inspect_library_metadata;
+
+    let docs = arguments.last().is_some_and(|argument| argument == "--docs");
+    let operands = &arguments[..arguments.len() - usize::from(docs)];
+    let (path, selected) = match operands {
+        [path] => (path, None),
+        [path, name] => (path, Some(name.as_str())),
+        _ => return Err("usage: incan-rustc-driver --library-facts PATH [DECLARATION] [--docs]".into()),
+    };
+    let (mut set, marker) = PublishedFactSet::from_marker(Path::new(path))?;
+    let address = selected.map(|name| format!("{:x}", Sha256::digest(name.as_bytes())));
+    let keys = set
+        .keys()
+        .filter(|key| {
+            let family = key.split('/').next().unwrap_or_default();
+            (selected.is_none() && family == RecordFamily::Metadata.as_str())
+                || (docs && family == RecordFamily::Documentation.as_str())
+                || (LibraryDeclarationKind::from_name(family).is_some()
+                    && address
+                        .as_deref()
+                        .is_none_or(|address| key.rsplit('/').next() == Some(address)))
+        })
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let mut records = Vec::new();
+    let mut found = false;
+    for key in keys {
+        let value = set
+            .read(&key)?
+            .ok_or_else(|| format!("missing library record `{key}`"))?;
+        let family = key
+            .split('/')
+            .next()
+            .ok_or_else(|| format!("malformed library record `{key}`"))?;
+        if family == RecordFamily::Metadata.as_str() {
+            records.insert(0, inspect_library_metadata(&value, &key)?);
+        } else if family == RecordFamily::Documentation.as_str() {
+            if let Some(selected) = selected {
+                let documentation = decode_library_documentation(&value, &key)?;
+                if documentation.anchor != selected && documentation.anchor.rsplit("::").next() != Some(selected) {
+                    continue;
+                }
+            }
+            records.push(inspect_library_documentation(&value, &key)?);
+        } else if let Some(kind) = LibraryDeclarationKind::from_name(family) {
+            records.push(inspect_library_declaration(kind, &key, &value)?);
+            found = true;
+        }
+    }
+    if let Some(selected) = selected
+        && !found
+    {
+        return Err(format!("library `{}` has no declaration named `{selected}`", marker.name).into());
+    }
+    print!("{}", internal_models_native::render_compiler_facts(&records)?);
+    Ok(())
+}
 
 /// One value the compiler validated and Oven will place in the sealed set.
 #[derive(Serialize)]
@@ -30,7 +98,7 @@ struct ExportedRecord {
     object: String,
 }
 
-/// Convert every installed standard Loaf manifest below `loaves` into independently addressed record values.
+/// Copy the exact baked records of every standard Loaf below `loaves` into the portable record export.
 pub(crate) fn export(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let (installed, output, typed) = match arguments {
         [installed, output] => (installed, output, false),
@@ -48,40 +116,16 @@ pub(crate) fn export(arguments: &[String]) -> Result<(), Box<dyn std::error::Err
     let mut records = Vec::new();
     let mut catalogs = BTreeMap::<String, CapabilityCatalog>::new();
     for path in manifests {
-        let manifest_digest = format!("{:x}", Sha256::digest(fs::read(&path)?));
-        let manifest = LibraryManifest::read_from_path(&path)?;
+        let marker = fs::read(&path)?;
+        let manifest_digest = format!("{:x}", Sha256::digest(&marker));
+        let name = PublishedLibraryMarker::decode(&marker)?.name;
         let profile = path
             .parent()
             .and_then(Path::file_name)
             .and_then(|name| name.to_str())
             .ok_or_else(|| format!("manifest has no UTF-8 profile directory: {}", path.display()))?;
         let catalog = matches!(profile, "debug" | "release").then(|| catalogs.entry(profile.to_owned()).or_default());
-        export_manifest(
-            output,
-            profile,
-            &path,
-            &manifest_digest,
-            &manifest,
-            &mut records,
-            catalog,
-        )?;
-        if manifest.contract_metadata.executable_representation.is_some() {
-            let sidecar = path.with_extension("incnbody");
-            match fs::read(&sidecar) {
-                Ok(bytes) => {
-                    let prefix = format!("loaf/{profile}/{}", manifest.name);
-                    for (key, value) in incan_frontend::library_manifest::executable_ranges::export_ranges(
-                        &manifest,
-                        &manifest_digest,
-                        &bytes,
-                    )? {
-                        write_object(output, format!("{prefix}/{key}"), value, &mut records)?;
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
+        export_manifest(output, profile, &path, &manifest_digest, &name, &mut records, catalog)?;
     }
     for (profile, catalog) in catalogs {
         let (key, value) = catalog.encode(&profile)?;
@@ -133,11 +177,11 @@ fn export_manifest(
     profile: &str,
     path: &Path,
     manifest_digest: &str,
-    manifest: &LibraryManifest,
+    name: &str,
     records: &mut Vec<ExportedRecord>,
     mut catalog: Option<&mut CapabilityCatalog>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let prefix = format!("loaf/{profile}/{}", manifest.name);
+    let prefix = format!("loaf/{profile}/{name}");
     let (baked, receipt) = PublishedFactSet::open_for_admission(path, manifest_digest)?;
     let mut verification = RecordContentVerification::default();
     for pair in baked.into_records() {
@@ -146,7 +190,7 @@ fn export_manifest(
         if key.split('/').next() == Some(RecordFamily::Metadata.as_str())
             && let Some(catalog) = catalog.as_deref_mut()
         {
-            catalog.insert(&manifest.name, &value)?;
+            catalog.insert(name, &value)?;
         }
         write_object(output, format!("{prefix}/{key}"), value, records)?;
     }

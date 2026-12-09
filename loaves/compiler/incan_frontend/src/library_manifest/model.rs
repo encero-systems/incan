@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -123,7 +122,7 @@ pub struct LibraryManifest {
 }
 
 /// Public library exports grouped by declaration kind.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 pub struct LibraryExports {
     pub aliases: Vec<AliasExport>,
     pub partials: Vec<PartialExport>,

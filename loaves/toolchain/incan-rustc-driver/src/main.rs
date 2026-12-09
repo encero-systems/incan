@@ -188,6 +188,8 @@ fn command() -> Result<(), Box<dyn std::error::Error>> {
         Some("--source-interface") => frontend::source_interface(&args[1..]),
         Some("--dependencies") => frontend::dependency_report(&args[1..]),
         Some("--compiler-records") => compiler_records::export(&args[1..]),
+        Some("--library-registry") => compiler_records::registry(&args[1..]),
+        Some("--library-facts") => compiler_records::facts(&args[1..]),
         Some("--check") => exit_with(check(&args[1..], false)?),
         Some("--check-ranked-reader") => frontend::check_ranked_reader(&args[1..]),
         Some("--explain") => exit_with(command_diagnostics::explain(&args[1..])?),

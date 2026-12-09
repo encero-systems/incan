@@ -87,6 +87,20 @@ pub fn decode_library_documentation(data: &[u8], key: &str) -> Result<LibraryDoc
     })
 }
 
+/// Return the exact admitted documentation fields and model to the COMIC view.
+pub fn inspect_library_documentation(
+    data: &[u8],
+    key: &str,
+) -> Result<(Description, internal_models_bindings::RowRecord), String> {
+    Ok((
+        DESCRIPTION.clone(),
+        internal_models_bindings::RowRecord {
+            key: ROOT.to_vec(),
+            value: Value::Record(fields(data, key)?),
+        },
+    ))
+}
+
 /// Bind the documentation's model and object hash without adding it to the semantic facts digest.
 pub fn library_documentation_hash(data: &[u8], key: &str) -> Result<(&'static [u8], Vec<u8>), String> {
     let hash = value_hash(

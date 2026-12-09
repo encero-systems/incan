@@ -9,6 +9,7 @@ use std::io::{self, Read};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use sha2::{Digest, Sha256};
 
@@ -16,6 +17,18 @@ use crate::numeric_conversions::recorded_length;
 
 /// Maximum encoded digest proof size; oversized optional records never bypass the full content hash.
 const MAX_DIGEST_RECORD_BYTES: u64 = 8192;
+
+/// Bind retained compiler-specific interpretations to this exact executable generation once per process.
+pub(super) fn compiler_generation() -> Option<&'static (PathBuf, Generation)> {
+    static COMPILER: OnceLock<Option<(PathBuf, Generation)>> = OnceLock::new();
+    COMPILER
+        .get_or_init(|| {
+            let path = std::env::current_exe().ok()?.canonicalize().ok()?;
+            let state = generation(&fs::metadata(&path).ok()?)?;
+            Some((path, state))
+        })
+        .as_ref()
+}
 
 /// The generation guards used for a digest, including ctime so restored-mtime edits invalidate it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

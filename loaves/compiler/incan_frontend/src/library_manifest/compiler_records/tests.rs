@@ -125,6 +125,7 @@ fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std
     verification.verify(&receipt.record_content)?;
     assert_eq!(published["record_content"], converted.digests.record_content);
     assert_eq!(published["semantic_facts"], converted.digests.semantic_facts);
+    check_schema_refusals(&converted.records)?;
     let index = open()?;
     let read = index
         .install_record("pricing")?
@@ -158,6 +159,37 @@ fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std
         open()?.install_record("pricing").is_err(),
         "declared but missing sidecar was admitted"
     );
+    Ok(())
+}
+
+/// A wrong schema or an unregistered kind is refused with the exact selected address and the observed schema.
+fn check_schema_refusals(records: &[super::CompilerRecord]) -> Result<(), Box<dyn std::error::Error>> {
+    let record = records
+        .iter()
+        .find(|record| record.family == RecordFamily::Model)
+        .ok_or("missing model record")?;
+    let expected = hex::encode(&record.value[..32]);
+    let mut changed = record.value.clone();
+    changed[..32].fill(42);
+    let observed = "2a".repeat(32);
+    let key = record.key();
+    let error = RecordContentVerification::default()
+        .record(&key, &changed)
+        .err()
+        .ok_or("accepted wrong model schema")?
+        .to_string();
+    for detail in [key.as_str(), expected.as_str(), observed.as_str()] {
+        assert!(error.contains(detail), "{error}");
+    }
+    let unknown = format!("unknown{}", &key[RecordFamily::Model.as_str().len()..]);
+    let error = RecordContentVerification::default()
+        .record(&unknown, &changed)
+        .err()
+        .ok_or("accepted unknown record kind")?
+        .to_string();
+    for detail in [unknown.as_str(), observed.as_str(), "unregistered"] {
+        assert!(error.contains(detail), "{error}");
+    }
     Ok(())
 }
 
