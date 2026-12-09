@@ -338,6 +338,7 @@ fn equal_manifests_give_equal_records_and_digests() -> Result<(), String> {
         "one metadata record, one record per declaration, the contract facts, the declaration's signature, its module's type scope, their documentation, the public identities and the runtime bindings"
     );
     check_shared_archive_schema().map_err(|error| error.to_string())?;
+    check_shared_archive_identities().map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -383,6 +384,62 @@ fn check_shared_archive_schema() -> Result<(), Box<dyn std::error::Error>> {
     );
     assert!(error.to_string().contains(&hex::encode(schema)));
     check_shared_generic_archive_schema()?;
+    Ok(())
+}
+
+/// One definition and two references share one archive symbol while selected readers receive the original bytes.
+fn check_shared_archive_identities() -> Result<(), Box<dyn std::error::Error>> {
+    use super::CompilerRecord;
+    use internal_models_native::library_declaration_rows::{
+        LibraryDeclarationKey, LibraryDeclarationKind, LibraryDeclarationRow, encode_library_declaration,
+    };
+
+    let target = LibraryDeclarationKey {
+        kind: LibraryDeclarationKind::Function,
+        identity: "prices::rates::shared_rate|fn()".into(),
+    };
+    let mut records = Vec::new();
+    for (index, name) in [target.identity.as_str(), "gross", "net"].into_iter().enumerate() {
+        let key = LibraryDeclarationKey {
+            kind: LibraryDeclarationKind::Function,
+            identity: name.to_owned(),
+        };
+        let references = if key == target {
+            Vec::new()
+        } else {
+            vec![target.clone()]
+        };
+        let row = LibraryDeclarationRow {
+            language: "incan".into(),
+            library: "prices".into(),
+            exported: true,
+            signature: vec![1; 600],
+            signature_positions: None,
+            references,
+            storage: None,
+            body_digest: None,
+        };
+        records.push(CompilerRecord {
+            family: RecordFamily::Function,
+            index,
+            name: name.to_owned(),
+            value: encode_library_declaration(&key, row)?,
+        });
+    }
+
+    let (archive, _) = crate::library_manifest::fact_set::encode(records.clone())?;
+    let symbol = target.identity.as_bytes();
+    assert_eq!(
+        archive.windows(symbol.len()).filter(|window| *window == symbol).count(),
+        1
+    );
+    let temp = tempfile::tempdir()?;
+    let marker = temp.path().join("prices.incnlib");
+    fs::write(marker.with_extension(FACT_SET_EXTENSION), archive)?;
+    let mut published = PublishedFactSet::open(&marker)?;
+    for record in records.into_iter().rev() {
+        assert_eq!(published.read(&record.key())?, Some(record.value));
+    }
     Ok(())
 }
 

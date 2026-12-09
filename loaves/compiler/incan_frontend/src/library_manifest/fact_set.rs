@@ -3,7 +3,7 @@
 //! The native publication boundary owns the byte ranges. The shared Crumb library index encodes their keys and
 //! extents. A caller seeking one value reads the index and the selected range.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -11,6 +11,7 @@ use std::path::Path;
 use internal_models_native::library_declaration_index::{
     FactRange, decode_fact_ranges, decode_library_symbols, encode_fact_ranges, encode_library_symbols,
 };
+use internal_models_native::library_declaration_rows::archive::{ArchivedDeclaration, DeclarationIdentities};
 use internal_models_native::library_declaration_rows::{
     LibraryDeclarationKind, library_declaration_schema_hash, library_declaration_schema_selector,
 };
@@ -33,7 +34,7 @@ pub const FACT_SET_EXTENSION: &str = "incnrecords";
 
 const INDEX_LENGTH_BYTES: u64 = 8;
 const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
-const DIRECTORY_VERSION: &[u8] = b"CRMBfact\x04";
+const DIRECTORY_VERSION: &[u8] = b"CRMBfact\x05";
 const NAMED_RECORDS_DOMAIN: &[u8] = b"incan.library.named-records/2\0";
 const CRUMB_REFERENCE_ROW: &[u8] = b"CRMB\x01\x01\x00";
 const MAX_PREFIX: usize = 96;
@@ -44,6 +45,7 @@ struct SharedSchema {
     digest: &'static [u8],
     selector: &'static [u8],
     external_hash: bool,
+    declaration: bool,
 }
 
 /// Selected archive slots grouped by family and source spelling digest.
@@ -97,6 +99,7 @@ pub(super) fn encode(records: Vec<CompilerRecord>) -> Result<(Vec<u8>, String), 
     let mut kinds = Vec::new();
     let mut ranges: Vec<FactRange> = Vec::with_capacity(records.len());
     let mut output = Vec::new();
+    let mut identities = DeclarationIdentities::default();
     let mut previous = None;
     let mut schema = SharedSchema::default();
     for (key, family, bytes) in records {
@@ -118,18 +121,25 @@ pub(super) fn encode(records: Vec<CompilerRecord>) -> Result<(Vec<u8>, String), 
             .ok_or_else(|| {
                 LibraryManifestError::Invalid(format!("empty or invalid schema for compiler record `{key}`"))
             })?;
-        // Keep the logical revision shared with the Bakery and restore its schema prefix on a selected read.
+        // Keep the logical revision shared with the Bakery. Only the transport uses archive-local identity slots.
+        let start = output.len();
+        if schema.declaration {
+            identities
+                .write_row(payload, &mut output)
+                .map_err(LibraryManifestError::Serialize)?;
+        } else {
+            output.extend_from_slice(payload);
+        }
         ranges.push((
             slot,
             index,
             name,
             Sha256::digest(&bytes).into(),
-            wire_length(payload.len())?,
+            wire_length(output.len() - start)?,
         ));
         previous = Some(key);
-        output.extend_from_slice(payload);
     }
-    let index = encode_directory(kinds, ranges).map_err(LibraryManifestError::Serialize)?;
+    let index = encode_directory(kinds, ranges, identities.into_symbols()).map_err(LibraryManifestError::Serialize)?;
     let length = wire_length(index.len())?;
     if length > MAX_INDEX_BYTES {
         return Err(LibraryManifestError::Invalid(
@@ -142,13 +152,18 @@ pub(super) fn encode(records: Vec<CompilerRecord>) -> Result<(Vec<u8>, String), 
     Ok((output, directory_digest))
 }
 
-/// Store kind names and their external schema hashes once, then encode the ranges using their kind slots.
-fn encode_directory(kinds: Vec<RecordFamily>, ranges: Vec<FactRange>) -> Result<Vec<u8>, String> {
-    let names = encode_library_symbols(kinds.iter().map(|family| family.as_str().to_owned()).collect())?;
-    let length = u64::try_from(names.len()).map_err(|error| error.to_string())?;
+/// Store kind names, schema hashes and declaration identities once, then encode the ranges using their kind slots.
+fn encode_directory(
+    kinds: Vec<RecordFamily>,
+    ranges: Vec<FactRange>,
+    identities: Vec<String>,
+) -> Result<Vec<u8>, String> {
     let mut index = DIRECTORY_VERSION.to_vec();
-    index.extend(length.to_le_bytes());
-    index.extend(names);
+    append_symbols(
+        &mut index,
+        kinds.iter().map(|family| family.as_str().to_owned()).collect(),
+    )?;
+    append_symbols(&mut index, identities)?;
     let mut generic_seen = false;
     for family in kinds {
         let schema = shared_schema(family)?;
@@ -160,13 +175,27 @@ fn encode_directory(kinds: Vec<RecordFamily>, ranges: Vec<FactRange>) -> Result<
     Ok(index)
 }
 
+/// Append one bounded Crumb symbol table with its byte extent.
+fn append_symbols(index: &mut Vec<u8>, symbols: Vec<String>) -> Result<(), String> {
+    let bytes = encode_library_symbols(symbols)?;
+    let length = u64::try_from(bytes.len()).map_err(|error| error.to_string())?;
+    index.extend(length.to_le_bytes());
+    index.extend(bytes);
+    Ok(())
+}
+
 /// Select the registered reference schema of each typed kind or the common model for generic checked values.
 fn shared_schema(family: RecordFamily) -> Result<SharedSchema, String> {
-    let (digest, selector) = match family {
-        RecordFamily::Metadata => (library_metadata_schema_hash()?, library_metadata_schema_selector()),
+    let (digest, selector, declaration) = match family {
+        RecordFamily::Metadata => (
+            library_metadata_schema_hash()?,
+            library_metadata_schema_selector(),
+            false,
+        ),
         RecordFamily::Documentation => (
             library_documentation_schema_hash()?,
             library_documentation_schema_selector(),
+            false,
         ),
         other => {
             let Some(kind) = LibraryDeclarationKind::from_name(other.as_str()) else {
@@ -175,11 +204,13 @@ fn shared_schema(family: RecordFamily) -> Result<SharedSchema, String> {
                     digest,
                     selector,
                     external_hash: false,
+                    declaration: false,
                 });
             };
             (
                 library_declaration_schema_hash(kind)?,
                 library_declaration_schema_selector(kind)?,
+                true,
             )
         }
     };
@@ -187,6 +218,7 @@ fn shared_schema(family: RecordFamily) -> Result<SharedSchema, String> {
         digest,
         selector,
         external_hash: true,
+        declaration,
     })
 }
 
@@ -266,6 +298,7 @@ fn split_address(key: &str) -> Result<(&str, u64, [u8; 32]), String> {
 pub struct PublishedFactSet {
     file: File,
     entries: Vec<PublishedEntry>,
+    identities: Vec<String>,
     directory_digest: String,
 }
 
@@ -327,10 +360,11 @@ impl PublishedFactSet {
             .ok_or_else(|| invalid(&path, "invalid index extent"))?;
         let bytes = read_range(&mut file, start, length, &[]).map_err(read)?;
         let directory_digest = format!("{:x}", Sha256::digest(&bytes));
-        let entries = decode_directory(&bytes, start).map_err(|error| invalid(&path, &error))?;
+        let (entries, identities) = decode_directory(&bytes, start).map_err(|error| invalid(&path, &error))?;
         Ok(Self {
             file,
             entries,
+            identities,
             directory_digest,
         })
     }
@@ -421,7 +455,7 @@ impl PublishedFactSet {
             .entries
             .get(slot)
             .ok_or_else(|| io::Error::other("missing selected compiler record"))?;
-        entry.read(&mut self.file)
+        entry.read(&mut self.file, &self.identities)
     }
 
     /// Read the exact encoded record selected by `key`, leaving unrelated values unread.
@@ -460,21 +494,30 @@ impl PublishedFactSet {
 
     /// Consume every range in physical order at the admission boundary, transferring each value to its owner.
     pub fn into_records(mut self) -> impl Iterator<Item = io::Result<(String, Vec<u8>)>> {
-        self.entries
-            .into_iter()
-            .map(move |entry| entry.read(&mut self.file).map(|value| (entry.key, value)))
+        self.entries.into_iter().map(move |entry| {
+            entry
+                .read(&mut self.file, &self.identities)
+                .map(|value| (entry.key, value))
+        })
     }
 }
 
 impl PublishedEntry {
     /// Match the exact fetched bytes against the admitted directory before any reader interprets the value.
-    fn read(&self, file: &mut File) -> io::Result<Vec<u8>> {
+    fn read(&self, file: &mut File, identities: &[String]) -> io::Result<Vec<u8>> {
         let mut header = [0; MAX_PREFIX];
-        let prefix = self
-            .schema
-            .prefix(self.length, &mut header)
-            .ok_or_else(|| io::Error::other("invalid compiler record frame length"))?;
-        let bytes = read_range(file, self.start, self.length, prefix)?;
+        let bytes = if self.schema.declaration {
+            let physical = read_range(file, self.start, self.length, &[])?;
+            let row = ArchivedDeclaration::read(&physical, identities).map_err(io::Error::other)?;
+            let prefix = self.prefix(u64::try_from(row.payload_len()).map_err(io::Error::other)?, &mut header)?;
+            let mut logical = Vec::with_capacity(prefix.len() + row.payload_len());
+            logical.extend_from_slice(prefix);
+            row.append_to(&mut logical);
+            logical
+        } else {
+            let prefix = self.prefix(self.length, &mut header)?;
+            read_range(file, self.start, self.length, prefix)?
+        };
         if <[u8; 32]>::from(Sha256::digest(&bytes)) != self.digest {
             return Err(io::Error::other(format!(
                 "compiler record `{}` differs from its byte digest",
@@ -483,18 +526,26 @@ impl PublishedEntry {
         }
         Ok(bytes)
     }
+
+    /// Restore the admitted row schema and its exact logical length before verifying the row revision.
+    fn prefix<'a>(&self, length: u64, header: &'a mut [u8; MAX_PREFIX]) -> io::Result<&'a [u8]> {
+        self.schema
+            .prefix(length, header)
+            .ok_or_else(|| io::Error::other("invalid compiler record frame length"))
+    }
 }
 
 /// Restore the logical key order and contiguous ranges without touching any record payloads.
-fn decode_directory(bytes: &[u8], end: u64) -> Result<Vec<PublishedEntry>, String> {
+fn decode_directory(bytes: &[u8], end: u64) -> Result<(Vec<PublishedEntry>, Vec<String>), String> {
     let data = bytes
         .strip_prefix(DIRECTORY_VERSION)
         .ok_or("unsupported library fact directory")?;
-    let (length, data) = data.split_at_checked(8).ok_or("missing library kind table extent")?;
-    let length = u64::from_le_bytes(length.try_into().map_err(|_| "invalid library kind table extent")?);
-    let length = usize::try_from(length).map_err(|error| error.to_string())?;
-    let (kinds, schemas_and_ranges) = data.split_at_checked(length).ok_or("incomplete library kind table")?;
-    let kinds = decode_library_symbols(kinds)?;
+    let (kinds, data) = read_symbols(data)?;
+    let (identities, schemas_and_ranges) = read_symbols(data)?;
+    let mut unique = BTreeSet::new();
+    if identities.iter().any(|name| name.is_empty() || !unique.insert(name)) {
+        return Err("invalid library declaration identity table".into());
+    }
     if kinds
         .windows(2)
         .any(|pair| pair[0].bytes().chain([b'/']).cmp(pair[1].bytes().chain([b'/'])).is_ge())
@@ -533,7 +584,16 @@ fn decode_directory(bytes: &[u8], end: u64) -> Result<Vec<PublishedEntry>, Strin
     if used.contains(&false) {
         return Err("unaddressed kind in the compiler record set".into());
     }
-    Ok(checked)
+    Ok((checked, identities))
+}
+
+/// Admit the bytes of a single symbol table before looking at any subsequent directory field.
+fn read_symbols(data: &[u8]) -> Result<(Vec<String>, &[u8]), String> {
+    let (length, data) = data.split_at_checked(8).ok_or("missing library symbol table extent")?;
+    let length = u64::from_le_bytes(length.try_into().map_err(|_| "invalid library symbol table extent")?);
+    let length = usize::try_from(length).map_err(|error| error.to_string())?;
+    let (table, data) = data.split_at_checked(length).ok_or("incomplete library symbol table")?;
+    Ok((decode_library_symbols(table)?, data))
 }
 
 /// Authenticate the stored typed and generic schemas against their registered hashes before admitting any ranges.
