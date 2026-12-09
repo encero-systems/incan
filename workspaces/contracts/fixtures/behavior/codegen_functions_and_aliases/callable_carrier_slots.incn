@@ -1,0 +1,67 @@
+# behavior: callable signatures retain matching named functions, closures and adopting models at concrete carrier boundaries
+# expect-stdout:
+#   19
+#   19
+#   19
+
+from std.traits.callable import Callable
+
+
+model Holder[F with Callable[(int) -> int]]:
+    callback: F
+
+    def apply(mut self, value: int) -> int:
+        return self.callback(value)
+
+
+model Offset with Callable[(int) -> int]:
+    amount: int
+
+    def __call__(self, value: int) -> int:
+        return value + self.amount
+
+
+def double(value: int) -> int:
+    return value * 2
+
+
+def apply[F with Callable[(int) -> int]](mut callback: F, value: int) -> int:
+    return callback(value)
+
+
+def named() -> Callable[(int) -> int]:
+    return double
+
+
+def plain() -> Callable[(int) -> int]:
+    return (value) => value + 1
+
+
+def captured(factor: int) -> Callable[(int) -> int]:
+    return (value) => value * factor
+
+
+def adopter(amount: int) -> Callable[(int) -> int]:
+    return Offset(amount=amount)
+
+
+def main() -> None:
+    factor = 2
+    mut a = Holder(callback=double)
+    mut b = Holder(callback=(value) => value + 1)
+    mut c = Holder(callback=(value) => value * factor)
+    mut d = Holder(callback=Offset(amount=5))
+    println(a.apply(3) + b.apply(3) + c.apply(2) + d.apply(0))
+
+    println(
+        apply(double, 3)
+        + apply((value) => value + 1, 3)
+        + apply((value) => value * factor, 2)
+        + apply(Offset(amount=5), 0)
+    )
+
+    first = named()
+    second = plain()
+    third = captured(factor)
+    fourth = adopter(5)
+    println(first(3) + second(3) + third(2) + fourth(0))

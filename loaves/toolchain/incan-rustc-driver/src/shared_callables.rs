@@ -81,17 +81,17 @@ pub fn items(plan: &Plan, span: Span) -> Vec<Box<ast::Item>> {
     result
 }
 
-/// Build a concrete `Rc<Box<dyn Fn(A) -> R>>` carrier; the environment remains owned and never executes during
-/// wrapping.
+/// Build a reference-counted owner of the standard callable view. Wrapping never invokes the environment.
 fn carrier(signature: &[PlanType], span: Span) -> Box<ast::Item> {
-    let mut boxed = global_path(&["std", "boxed", "Box"], span);
-    type_arguments(
-        &mut boxed,
-        thin_vec![crate::declarations::callable_object_ast(signature, span, false)],
+    let object = crate::declarations::callable_object_ast(signature, span, false);
+    let view = Box::new(ast::Ty {
+        id: ast::DUMMY_NODE_ID,
+        kind: crate::cloneable_closures::view_ast(object, span),
         span,
-    );
+        tokens: None,
+    });
     let mut shared = global_path(&["std", "rc", "Rc"], span);
-    type_arguments(&mut shared, thin_vec![path_ty(boxed, span)], span);
+    type_arguments(&mut shared, thin_vec![view], span);
     let field = ast::FieldDef {
         attrs: ThinVec::new(),
         id: ast::DUMMY_NODE_ID,

@@ -13,14 +13,14 @@ use crate::explicit_arguments::{argument_access, parameter_accesses, reference_c
 use crate::frame::{
     Builder, drop_owned, forget_moved_arguments, lend_invocation_storage, literal, read_place, temporary,
 };
-use crate::layout_types::native_source_type;
+use crate::layout_types::{native_source_type, stored_field_type};
 use crate::list_iteration::list_root_place;
 use crate::lists::is_list;
 use crate::mutable_parameters::exclusive_referent;
 use crate::plan_indices::plan_index;
 use crate::statements::lower_statement;
 
-/// Evaluate each omitted field in the frame that declares it. Parent-first layout preserves the slot on that frame.
+/// Evaluate each omitted field in its declaring frame, transporting the result into the owner's exact storage.
 pub fn model_default_arguments(
     module: &BodyIrModule,
     builder: &mut Builder,
@@ -32,15 +32,15 @@ pub fn model_default_arguments(
     let program = builder.program.clone();
     let declaration = &program.nominals[index];
     let mut types = Vec::with_capacity(declaration.field_types.len());
-    for ty in &declaration.field_types {
-        types.push(native_source_type(
+    for (slot, _) in declaration.field_types.iter().enumerate() {
+        types.push(stored_field_type(
             builder.constructors(),
             builder.nominals(),
             builder.enums(),
             &builder.unions,
-            ty,
+            declaration,
+            slot,
             &builder.intrinsics,
-            "",
         )?);
     }
     let mut operands = written_operands(builder, binding, elements, &types, span, true, &[])?;

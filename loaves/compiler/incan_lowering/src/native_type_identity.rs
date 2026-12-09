@@ -8,8 +8,7 @@ use incan_semantics_core::{
     CanonicalSymbolId, IncanCallableParam, IncanType, SymbolOrigin, function_type, generic, native_array_type,
 };
 
-/// A representation wrapper retained through generic substitution; it is not a source type constructor.
-pub const OWNED_CALLABLE_STORAGE: &str = "<owned-callable>";
+pub use incan_semantics_core::OWNED_CALLABLE_STORAGE;
 
 /// Declaration positions for one nominal inventory, without copied declaration facts.
 ///
@@ -246,7 +245,10 @@ fn retains_source_arguments(declarations: &[NominalDeclaration], constructors: &
     if let Some(position) = constructors.owners.get(base) {
         return !native_owner(&declarations[*position]);
     }
-    if base == OWNED_CALLABLE_STORAGE {
+    if matches!(
+        base,
+        OWNED_CALLABLE_STORAGE | incan_semantics_core::MUTABLE_CALLABLE_STORAGE
+    ) {
         return false;
     }
     collection_type(base).is_none()

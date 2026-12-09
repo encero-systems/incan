@@ -118,8 +118,7 @@ fn block(stmts: ThinVec<ast::Stmt>, span: Span) -> Box<ast::Block> {
     })
 }
 
-/// Declare `::std::boxed::Box::new(move |_: A, ...| -> R { let _ = (&capture, ...); loop {} })` as the constructor's
-/// tail, spelled from the crate root so a source declaration named `Box` cannot shadow it.
+/// Box a generated closure and wrap it in the SDK view for canonical shared or exclusive invocation.
 ///
 /// The placeholder selects closure access from the captures. It never runs because [`callback`] replaces its MIR.
 /// Preflight proves the constructor's object kind and exact capture parameters.
@@ -218,10 +217,20 @@ pub fn declaration_body(function: &Function, span: Span) -> Option<Box<ast::Bloc
     boxing
         .segments
         .push(ast::PathSegment::from_ident(identifier("new", span)));
-    let boxed = expression(
+    let mut boxed = expression(
         ast::ExprKind::Call(expression(ast::ExprKind::Path(None, boxing), span), thin_vec![closure]),
         span,
     );
+    if matches!(
+        function.return_type,
+        PlanType::Closure(_) | PlanType::ExclusiveClosure(_)
+    ) {
+        let wrapper = crate::cloneable_closures::sdk_path("View", span);
+        boxed = expression(
+            ast::ExprKind::Call(expression(ast::ExprKind::Path(None, wrapper), span), thin_vec![boxed]),
+            span,
+        );
+    }
     Some(block(
         thin_vec![ast::Stmt {
             id: ast::DUMMY_NODE_ID,

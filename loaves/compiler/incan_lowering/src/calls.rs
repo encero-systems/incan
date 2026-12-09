@@ -62,7 +62,7 @@ fn lower_checked_call(
             lower_named_target(module, builder, target, args, destination, span)
         }
         Callee::Function(CallableTarget::Local(target)) => {
-            lower_callable_value(builder, target, args, destination, span)
+            lower_callable_value(module, builder, target, args, destination, span)
         }
         Callee::Method(target) => lower_method_call(module, builder, target, args, destination, span),
         Callee::Helper(helper) => lower_runtime_helper(builder, *helper, args, destination, span),

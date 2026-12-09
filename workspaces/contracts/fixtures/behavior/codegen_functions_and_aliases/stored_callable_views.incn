@@ -1,0 +1,100 @@
+# behavior: stored fields, lists, dictionaries and mixed returns invoke matching read-only callable carriers
+# expect-stdout:
+#   19
+#   19
+#   19
+#   19
+
+from std.traits.callable import Callable
+
+type Signature = (int) -> int
+
+
+model Holder:
+    callback: Callable[(int) -> int]
+
+
+model ArrowHolder:
+    callback: (int) -> int
+
+
+model Offset with Callable[(int) -> int]:
+    amount: int
+
+    def __call__(self, value: int) -> int:
+        return value + self.amount
+
+
+model DefaultCallback:
+    callback: Callable[Signature] = Offset(amount=2)
+
+
+def double(value: int) -> int:
+    return value * 2
+
+
+def field_values(factor: int) -> int:
+    named = Holder(callback=double)
+    plain = Holder(callback=(value) => value + 1)
+    captured = Holder(callback=(value) => value * factor)
+    adopter = Holder(callback=Offset(amount=5))
+    return named.callback(3) + plain.callback(3) + (captured.callback)(2) + adopter.callback(0)
+
+
+def list_values(factor: int) -> int:
+    callbacks: list[Callable[(int) -> int]] = [
+        double,
+        (value) => value + 1,
+        (value) => value * factor,
+        Offset(amount=5),
+    ]
+    return callbacks[0](3) + callbacks[1](3) + callbacks[2](2) + callbacks[3](0)
+
+
+def dict_values(factor: int) -> int:
+    callbacks: dict[int, Callable[(int) -> int]] = {
+        0: double,
+        1: (value) => value + 1,
+        2: (value) => value * factor,
+        3: Offset(amount=5),
+    }
+    return callbacks[0](3) + callbacks[1](3) + callbacks[2](2) + callbacks[3](0)
+
+
+def choose(kind: int, factor: int) -> Callable[(int) -> int]:
+    if kind == 0:
+        return double
+    if kind == 1:
+        return (value) => value + 1
+    if kind == 2:
+        return (value) => value * factor
+    return Offset(amount=5)
+
+
+def check_writes(factor: int) -> None:
+    mut callbacks: list[Callable[Signature]] = []
+    callbacks.append(Offset(amount=5))
+    callbacks[0] = (value) => value * factor
+    callback = callbacks[0]
+    assert callback(3) == 6
+    mut mapping: dict[int, Callable[Signature]] = {}
+    mapping.insert(0, Offset(amount=4))
+    assert mapping[0](3) == 7
+    mapping[0] = double
+    assert mapping[0](3) == 6
+
+
+def main() -> None:
+    arrows: list[(int) -> int] = [double]
+    legacy = ArrowHolder(callback=arrows[0])
+    assert legacy.callback(3) == 6
+    assert DefaultCallback().callback(3) == 5
+    check_writes(2)
+    println(field_values(2))
+    println(list_values(2))
+    println(dict_values(2))
+    a = choose(0, 2)
+    b = choose(1, 2)
+    c = choose(2, 2)
+    d = choose(3, 2)
+    println(a(3) + b(3) + c(2) + d(0))

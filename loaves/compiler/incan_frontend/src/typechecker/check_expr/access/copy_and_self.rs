@@ -29,8 +29,12 @@ impl TypeChecker {
     ///
     /// The derive relation answers wherever it knows the type, including every stdlib surface type the registry
     /// records (so `Mutex[T]` clones and `JoinHandle[T]` does not). An unknown answer keeps this check's own policy:
-    /// a type parameter by its active bounds, a Rust-origin type refused, an unresolved type admitted.
+    /// a type parameter by its active bounds, a Rust-origin type refused, an unresolved type admitted. A stored
+    /// callable view carries an object-safe clone operation for its concrete environment.
     pub(in crate::typechecker) fn is_clone_type(&self, ty: &ResolvedType) -> bool {
+        if ty.stored_callable_signature().is_some() {
+            return true;
+        }
         match self.derive_support(ty, DeriveId::Clone) {
             DeriveSupport::Supported => return true,
             DeriveSupport::Missing(_) => return false,

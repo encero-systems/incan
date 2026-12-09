@@ -1,0 +1,46 @@
+# behavior: shared callable views refuse a closure that mutates its environment at each storage boundary
+# expect-exit: 1
+# expect-stderr-contains:
+#   Callable field 'callback' requires a read-only receiver
+#   Callable list element requires a read-only receiver
+#   Callable dict value requires a read-only receiver
+#   Callable return requires a read-only receiver
+#   model Holder[F with Callable[
+
+from std.traits.callable import Callable
+
+
+model Holder:
+    callback: Callable[(int) -> int]
+
+
+model Counter:
+    total: int
+
+    def add(mut self, value: int) -> int:
+        self.total += value
+        return self.total
+
+
+model State:
+    counter: Counter
+
+
+def mixed(use_counter: bool) -> Callable[(int) -> int]:
+    mut state = State(counter=Counter(total=0))
+    mut counter: BorrowedMut[Counter] = state.counter
+    if use_counter:
+        return (value) => counter.add(value)
+    return (value) => value
+
+
+def main() -> None:
+    mut field_state = State(counter=Counter(total=0))
+    mut list_state = State(counter=Counter(total=0))
+    mut dict_state = State(counter=Counter(total=0))
+    mut field_counter: BorrowedMut[Counter] = field_state.counter
+    mut list_counter: BorrowedMut[Counter] = list_state.counter
+    mut dict_counter: BorrowedMut[Counter] = dict_state.counter
+    field = Holder(callback=(value) => field_counter.add(value))
+    items: list[Callable[(int) -> int]] = [(value) => list_counter.add(value)]
+    entries: dict[int, Callable[(int) -> int]] = {0: (value) => dict_counter.add(value)}

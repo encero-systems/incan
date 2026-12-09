@@ -165,7 +165,10 @@ impl Builder<'_> {
     /// observes its argument under either settled passing mode. Explicit or noncopyable slots need a selected
     /// input contract and cannot use this projection.
     fn checked_copy_callable(&self, callee: &Spanned<Expr>) -> bool {
-        let Some(ResolvedType::Function(parameters, _)) = self.checker.type_info.expr_type(callee.span) else {
+        let Some(ty) = self.checker.type_info.expr_type(callee.span) else {
+            return false;
+        };
+        let ResolvedType::Function(parameters, _) = ty.stored_callable_signature().unwrap_or(ty) else {
             return false;
         };
         parameters.iter().all(|parameter| {

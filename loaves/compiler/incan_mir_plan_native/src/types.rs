@@ -90,6 +90,10 @@ pub enum ListLeaf {
     Reference(Vec<PlanType>),
     /// An uninhabited element type still gives an empty collection an exact layout.
     Never,
+    /// An owned, read-only callable view stored as a collection element or dictionary value.
+    Closure(Vec<PlanType>),
+    /// An owned callable view invoked through exclusive access to its collection element.
+    ExclusiveClosure(Vec<PlanType>),
 }
 
 /// Exact sized carrier retained by an overflow pair.
@@ -280,6 +284,8 @@ pub fn list_leaf_type(leaf: &ListLeaf) -> PlanType {
         ListLeaf::FrozenBytes => PlanType::FrozenBytes,
         ListLeaf::FrozenCollection(name, elements) => PlanType::FrozenCollection(name.clone(), elements.clone()),
         ListLeaf::FunctionPointer(signature) => PlanType::FunctionPointer(signature.clone()),
+        ListLeaf::Closure(signature) => PlanType::Closure(signature.clone()),
+        ListLeaf::ExclusiveClosure(signature) => PlanType::ExclusiveClosure(signature.clone()),
         ListLeaf::TypeToken(represented) => PlanType::TypeToken(represented.clone()),
         ListLeaf::List(element, depth) => match element.first() {
             Some(first) => PlanType::List(first.clone(), *depth),

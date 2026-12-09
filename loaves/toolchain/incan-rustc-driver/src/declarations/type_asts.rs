@@ -224,7 +224,7 @@ pub(super) fn admitted_value_ty_kind(kind: &PlanType, span: Span) -> ast::TyKind
             matches!(kind, PlanType::SliceMutRef(_)),
         ),
         PlanType::ExclusiveClosure(signature) => {
-            boxed_object_ast(borrowing_callable_object_ast(signature, true, span), span)
+            crate::cloneable_closures::view_ast(borrowing_callable_object_ast(signature, true, span), span)
         }
         PlanType::ExclusiveClosureRef(signature) => {
             reference_ast(borrowing_callable_object_ast(signature, true, span), true)
@@ -277,10 +277,10 @@ pub(super) fn admitted_value_ty_kind(kind: &PlanType, span: Span) -> ast::TyKind
                 .unwrap_or_else(|| ty(&PlanType::Unit, span)),
             span,
         ),
-        PlanType::Closure(signature) | PlanType::ClosureOnce(signature) => boxed_object_ast(
-            callable_object_ast(signature, span, matches!(kind, PlanType::ClosureOnce(_))),
-            span,
-        ),
+        PlanType::Closure(signature) => {
+            crate::cloneable_closures::view_ast(callable_object_ast(signature, span, false), span)
+        }
+        PlanType::ClosureOnce(signature) => boxed_object_ast(callable_object_ast(signature, span, true), span),
         PlanType::NativeClosure(signature, send, sync) => {
             boxed_object_ast(native_callable_object_ast(signature, span, "Fn", *send, *sync), span)
         }
@@ -616,9 +616,8 @@ pub(super) fn native_object_ast(path: &str, send: bool, sync: bool, span: Span) 
     ast::TyKind::TraitObject(bounds, ast::TraitObjectSyntax::Dyn)
 }
 
-/// Select the private reusable Fn alias or construct the distinct consuming FnOnce object structurally.
-/// The reusable alias retains rustc-owned bound-input lifetimes and is rooted at the crate so fields inside concrete
-/// layout namespaces see the same object type. Consuming environments never acquire its clone ABI.
+/// Select the standard reusable object through its transparent alias, or construct the consuming object.
+/// The reusable alias lets rustc lower bound-input lifetimes. Consuming environments never acquire its clone ABI.
 pub(crate) fn callable_object_ast(signature: &[PlanType], span: Span, consumes_environment: bool) -> Box<ast::Ty> {
     if !consumes_environment {
         let mut path = ast::Path::from_ident(ident("crate", span));
@@ -707,7 +706,11 @@ fn borrowing_callable_object_ast_with_lifetime(
     lifetime: Option<&str>,
     span: Span,
 ) -> Box<ast::Ty> {
-    let mut object = native_callable_object_ast(signature, span, if exclusive { "FnMut" } else { "Fn" }, false, false);
+    let mut object = if exclusive {
+        crate::cloneable_closures::object_ty(signature, true, span)
+    } else {
+        native_callable_object_ast(signature, span, "Fn", false, false)
+    };
     if let ast::TyKind::TraitObject(bounds, _) = &mut object.kind {
         bounds.push(ast::GenericBound::Outlives(ast::Lifetime {
             id: ast::DUMMY_NODE_ID,
@@ -720,19 +723,21 @@ fn borrowing_callable_object_ast_with_lifetime(
     object
 }
 
-/// Build the boxed borrowing closure result of a constructor with one explicit common capture lifetime.
+/// Build the owning result of a borrowing constructor with one explicit common capture lifetime.
 pub(crate) fn borrowing_closure_ast(
     signature: &[PlanType],
     exclusive: bool,
     lifetime: &str,
     span: Span,
 ) -> Box<ast::Ty> {
+    let object = borrowing_callable_object_ast_with_lifetime(signature, exclusive, Some(lifetime), span);
     Box::new(ast::Ty {
         id: ast::DUMMY_NODE_ID,
-        kind: boxed_object_ast(
-            borrowing_callable_object_ast_with_lifetime(signature, exclusive, Some(lifetime), span),
-            span,
-        ),
+        kind: if exclusive {
+            crate::cloneable_closures::view_ast(object, span)
+        } else {
+            boxed_object_ast(object, span)
+        },
         span,
         tokens: None,
     })

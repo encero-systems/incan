@@ -324,6 +324,12 @@ pub fn lower_callable_result(
         }
         builder.locals[table_position(output.local)].ty = result_type.clone();
         owned_closure = true;
+    } else if matches!(result_type, PlanType::Model(..))
+        && matches!(place_type(&builder.locals, &output), PlanType::FunctionPointer(_))
+        && output.projection == incan_mir_plan_native::Projection::Whole
+    {
+        // The selected body returns the same checked adopter on every path. Keep that carrier in the call temporary.
+        builder.locals[table_position(output.local)].ty = result_type.clone();
     }
     if result_type == PlanType::String
         || is_nominal_type(&result_type)

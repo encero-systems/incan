@@ -9,6 +9,8 @@ use super::{
 /// Declaration-level binding rewrites and visibility facts consumed by lowering.
 #[derive(Debug, Default, Clone)]
 pub struct DeclarationArtifacts {
+    /// Checked declaration identities for fields whose annotation gives them callable-view storage.
+    pub(crate) callable_view_fields: HashSet<CanonicalSymbolId>,
     /// The producing package's declared namespace for persistent record identity, absent for unscoped sources.
     pub record_package_identity: Option<incan_semantics_core::record_identity::RecordPackageIdentity>,
     /// Explicit callable contracts keyed by the checked declaring identity, including refused executable declarations.

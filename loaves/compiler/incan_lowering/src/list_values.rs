@@ -656,6 +656,12 @@ fn materialize_element_field(builder: &mut Builder, field: Place, span: &SourceS
     if ty == PlanType::String {
         return clone_text(builder, field, span);
     }
+    if let PlanType::Closure(signature) = &ty
+        && let OperandKind::Move(cloned) =
+            crate::callable_values::cloned_closure(builder, field.clone(), signature, span)?.kind
+    {
+        return Ok(cloned);
+    }
     if is_nominal_type(&ty) {
         return match clone_nominal_operand(builder, field, span)?.kind {
             OperandKind::Move(cloned) => Ok(cloned),
@@ -707,7 +713,11 @@ fn materialize_element_field(builder: &mut Builder, field: Place, span: &SourceS
 /// Whether a materialized field result transfers its independent storage to the consuming expression.
 fn element_field_is_owned(builder: &Builder, field: &Place) -> bool {
     let ty = place_type(&builder.locals, field);
-    ty == PlanType::String || is_owned_list(&ty) || is_nominal_type(&ty) || is_owned_collection(&ty)
+    ty == PlanType::String
+        || is_owned_list(&ty)
+        || is_nominal_type(&ty)
+        || is_owned_collection(&ty)
+        || matches!(ty, PlanType::Closure(_))
 }
 
 /// Pass a written slice bound or step as a present int component, presence flag first as `slice_list` takes it.

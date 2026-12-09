@@ -165,10 +165,21 @@ impl TypeChecker {
             self.infer_type_param_bindings(&field_info.ty, &value_ty, &mut type_bindings);
             field_arguments.push((expr, field_info.ty.clone()));
             if callable.is_some() && matches!(value_ty, ResolvedType::Function(..)) {
-                self.capturing_callables.owning_field_arguments.insert(expr.span);
+                self.capturing_callables.checked_storage_inputs.insert(expr.span);
             }
 
-            if !self.types_compatible(&value_ty, &field_value_ty)
+            let stored_callable = field_info
+                .identity
+                .as_ref()
+                .is_some_and(|identity| self.type_info.declarations.callable_view_fields.contains(identity))
+                && self.check_stored_callable(
+                    expr,
+                    &value_ty,
+                    &field_value_ty,
+                    format_args!("field '{canonical_name}'"),
+                );
+            if !stored_callable
+                && !self.types_compatible(&value_ty, &field_value_ty)
                 && !self.record_validated_newtype_field_coercion_if_possible(
                     &value_ty,
                     &field_value_ty,

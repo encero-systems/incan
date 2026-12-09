@@ -45,9 +45,10 @@
 pub(crate) mod body_check;
 mod body_ir_classes;
 mod borrowed_results;
-mod capturing_callables;
+pub(crate) mod capturing_callables;
 mod check_decl;
 mod check_work;
+mod stored_callables;
 pub(crate) use body_check::BodyIrBaselineInputs;
 #[cfg(test)]
 pub(crate) use body_check::CheckedBodyInputError;

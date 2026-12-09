@@ -203,9 +203,8 @@ pub struct NominalDeclaration {
     pub field_identities: Vec<CanonicalSymbolId>,
     /// Checked field types in the same canonical order, including private layout dependencies.
     pub field_types: Vec<IncanType>,
-    /// Derived closed field slots that substituted a declared generic value with an environment-capable callable.
-    /// Publications retain the original templates instead; specializing a loaded template recreates these facts.
-    /// Explicit function fields remain function pointers; construction and projection use this same owning ABI.
+    /// Specialized field slots whose generic value binder closes to a callable. An authored callable view carries its
+    /// storage in `field_types`, which is retained for consumers of a published layout.
     #[serde(skip)]
     pub owned_callable_fields: Vec<usize>,
     /// Checker-resolved public visibility, in the same order as the fields.
@@ -706,7 +705,7 @@ impl NominalDeclaration {
 
     /// Preserve the generic value category when closing a nominal's field types. A callable substituted for a
     /// declared value binder owns its captured environment, even though its checked signature is a function type.
-    /// This boundary does not authorize a borrowed or consuming callable, or alter explicitly written function fields.
+    /// Explicitly checked callable views remain owned when a nominal layout is specialized.
     pub fn retain_owned_callable_fields(&mut self, template: &Self) {
         self.owned_callable_fields.clear();
         if matches!(template.canonical.origin, crate::SymbolOrigin::RustCrate(_)) {
@@ -718,16 +717,20 @@ impl NominalDeclaration {
             .zip(&self.field_types)
             .enumerate()
             .filter_map(|(slot, (original, closed))| {
-                let IncanType::TypeVar(name) = original else {
-                    return None;
-                };
-                (template.type_parameters.contains(name) && matches!(closed, IncanType::Function { .. }))
-                    .then_some(slot)
+                let substituted =
+                    matches!(original, IncanType::TypeVar(name) if template.type_parameters.contains(name));
+                ((substituted || template.owned_callable_fields.contains(&slot))
+                    && matches!(closed, IncanType::Function { .. }))
+                .then_some(slot)
             })
             .collect();
         // A generic template's automatic Debug is conditional on its actual field types. Owning an erased
         // callable preserves invocation and cloning, but grants no Debug implementation for the function value.
-        if !self.owned_callable_fields.is_empty() {
+        if self
+            .owned_callable_fields
+            .iter()
+            .any(|slot| !template.owned_callable_fields.contains(slot))
+        {
             self.derives.retain(|derive| derive != "Debug");
         }
     }

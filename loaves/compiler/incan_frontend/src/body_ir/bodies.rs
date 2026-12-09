@@ -296,6 +296,7 @@ pub(super) fn lower_function_body(
     let owner_return_type = function_return_type(binding, &type_parameters, shared_method_chain, lowering_facts);
 
     let mut builder = BodyBuilder::new(lowering_facts, owner_return_type.clone());
+    let returned_carrier = retained_nominal_callable_result(&builder, &owner_return_type, &function.body);
     if let Some(owner) = binding.and_then(|binding| binding.identity.as_ref()) {
         builder.input_body = lowering_facts.type_info.checked_input_body(owner);
         builder.retain_input_transfer_subjects(function);
@@ -355,7 +356,7 @@ pub(super) fn lower_function_body(
         implements: Vec::new(),
         name: function.name.clone(),
         span: hir_span(decl_span),
-        return_type: owner_return_type,
+        return_type: returned_carrier.unwrap_or(owner_return_type),
         checked_input_profile,
         explicit_input_bindings: std::mem::take(&mut builder.input_local_bindings),
         returned_view,
@@ -443,6 +444,7 @@ pub(super) fn lower_method_body(
     let return_template = method_return_type(binding, &type_parameters, lowering_facts);
     let owner_return_type = close_self_type(return_template.clone(), receiver_ty);
     let mut builder = BodyBuilder::new(lowering_facts, owner_return_type.clone());
+    let returned_carrier = retained_nominal_callable_result(&builder, &owner_return_type, body_stmts);
     if let Some(owner) = binding.and_then(|binding| binding.identity.as_ref()) {
         builder.input_body = lowering_facts.type_info.checked_input_body(owner);
         builder.retain_method_transfer_subjects(method);
@@ -506,7 +508,9 @@ pub(super) fn lower_method_body(
         implements: implemented_traits(binding, lowering_facts),
         name: method.name.clone(),
         span: hir_span(decl_span),
-        return_type: if class_receiver && !views_receiver {
+        return_type: if let Some(carrier) = returned_carrier {
+            carrier
+        } else if class_receiver && !views_receiver {
             return_template
         } else {
             owner_return_type
@@ -530,6 +534,29 @@ pub(super) fn lower_method_body(
         retired_rust_facade_wire: None,
         native_attributes: Vec::new(),
     })
+}
+
+/// Keep the concrete adopter when each checked return path supplies the same nominal type.
+/// The source signature remains the interface seen by all callers.
+fn retained_nominal_callable_result(
+    builder: &BodyBuilder<'_, '_>,
+    annotation: &IncanType,
+    statements: &[ast::Spanned<ast::Statement>],
+) -> Option<IncanType> {
+    if !matches!(annotation, IncanType::Function { .. }) {
+        return None;
+    }
+    let values = crate::typechecker::capturing_callables::returned_values(statements);
+    let (first, rest) = values.split_first()?;
+    let ty = builder.type_info.expr_type(first.span)?;
+    if !matches!(ty, ResolvedType::Named(_) | ResolvedType::Generic(..))
+        || !rest
+            .iter()
+            .all(|value| builder.type_info.expr_type(value.span) == Some(ty))
+    {
+        return None;
+    }
+    Some(builder.checked_type(ty))
 }
 
 /// Publish checked closure storage for authored parameters, pairing them by span because the frame can also hold a

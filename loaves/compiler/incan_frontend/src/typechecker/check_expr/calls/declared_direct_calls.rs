@@ -491,6 +491,11 @@ impl TypeChecker {
             return never;
         }
 
+        let callee_ty = if let Some(signature) = callee_ty.stored_callable_signature() {
+            signature.clone()
+        } else {
+            callee_ty
+        };
         match callee_ty {
             ResolvedType::Function(params, ret) => {
                 let mut value = callee;

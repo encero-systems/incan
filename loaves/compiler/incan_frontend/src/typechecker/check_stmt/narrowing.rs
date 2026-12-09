@@ -36,7 +36,18 @@ impl TypeChecker {
             ResolvedType::Unit
         };
 
-        if let Some(expected) = self.symbols.current_return_type().cloned()
+        let retained = match (expr, self.symbols.current_return_type().cloned()) {
+            (Some(value), Some(expected))
+                if self.returns_stored_callable()
+                    || (self.returns_callable_annotation()
+                        && matches!(return_ty, ResolvedType::Named(_) | ResolvedType::Generic(..))) =>
+            {
+                self.check_stored_callable(value, &return_ty, &expected, "return")
+            }
+            _ => false,
+        };
+        if !retained
+            && let Some(expected) = self.symbols.current_return_type().cloned()
             && !self.types_compatible(&return_ty, &expected)
             && !self.record_native_usize_return(expr, &return_ty, &expected)
         {

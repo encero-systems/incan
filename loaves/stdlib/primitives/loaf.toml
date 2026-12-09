@@ -9,6 +9,9 @@ name = "incan_std_primitives"
 type = "lib"
 edition = "2024"
 
+[rust.lib]
+unstable_features = ["fn_traits", "ptr_metadata", "rustc_attrs", "tuple_trait", "unboxed_closures"]
+
 [rust.source]
 root = "rust"
 

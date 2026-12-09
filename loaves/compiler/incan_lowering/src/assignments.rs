@@ -162,6 +162,15 @@ pub fn lower_local_assignment(
     if builder.borrowed_items.contains(&target.local) {
         return Err("unsupported Body IR mutation of borrowed list iteration item".into());
     }
+    if target.projection != Projection::Whole
+        && let PlanType::Closure(_) = &place_type(&builder.locals, &target)
+        && let Rvalue::Use(operand) = value
+    {
+        let expected = place_type(&builder.locals, &target);
+        let replacement = crate::carrier_operands::boundary_operand(builder, operand, &expected, span)?;
+        replace_owned_destination(builder, target, RvalueKind::Use(replacement), span);
+        return Ok(());
+    }
     if in_place_iteration_binding(builder, &target, value, span)? {
         return Ok(());
     }
@@ -195,6 +204,11 @@ pub fn lower_local_assignment(
         } => return lower_generator_expression(module, builder, target, source, captured_operands, body, span),
         Rvalue::Use(operand) => {
             let ty = place_type(&builder.locals, &target);
+            if matches!(ty, PlanType::FunctionPointer(_))
+                && let Some(carrier) = retained_callable_adopter(builder, operand)
+            {
+                return bind_retained_callable_adopter(builder, target, operand, carrier, span);
+            }
             if callable_copy_type(&ty) || is_owned_callable(&ty) {
                 if crate::callable_adapters::adapt_held(builder, &target, operand, span)? {
                     return Ok(());
@@ -223,6 +237,49 @@ pub fn lower_local_assignment(
         _ => {}
     }
     assign_stored_value(module, builder, target, value, span)
+}
+
+/// An abstract callable result can keep an owned adopter through a whole-local binding.
+fn retained_callable_adopter(builder: &Builder, operand: &SourceOperand) -> Option<PlanType> {
+    let SourceOperand::Place(read) = operand else {
+        return None;
+    };
+    if !read.place.projection.is_empty() {
+        return None;
+    }
+    let local = read.place.local_id()?;
+    let checked = builder.checked_local_types.get(local.index())?;
+    let ty = &builder.locals[table_position(builder.plan_local(local))].ty;
+    matches!(
+        (checked, ty),
+        (incan_semantics_core::IncanType::Function { .. }, PlanType::Model(..))
+    )
+    .then(|| ty.clone())
+}
+
+/// Transfer the concrete result at its last use or copy a binding that keeps its current owner.
+fn bind_retained_callable_adopter(
+    builder: &mut Builder,
+    target: Place,
+    operand: &SourceOperand,
+    carrier: PlanType,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    let SourceOperand::Place(read) = operand else {
+        return Err("invalid retained callable adopter without a source place".into());
+    };
+    if target.projection != Projection::Whole {
+        return Err("invalid retained callable adopter in a projected binding".into());
+    }
+    let source = scalar_place(builder, &read.place, span)?;
+    let value = if read.last_use {
+        read_place(source, true, span)
+    } else {
+        crate::checked_values::clone_nominal_operand(builder, source, span)?
+    };
+    builder.locals[table_position(target.local)].ty = carrier;
+    replace_owned_destination(builder, target, RvalueKind::Use(value), span);
+    Ok(())
 }
 
 /// Assign an ordinary stored value after callable construction and iteration-binding admission.

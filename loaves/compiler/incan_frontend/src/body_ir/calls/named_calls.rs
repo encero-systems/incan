@@ -460,7 +460,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         } else {
             storage.clone()
         };
-        let IncanType::Function { params, return_type: _ } = local_ty else {
+        let IncanType::Function { params, .. } = local_ty.callable_view_signature() else {
             return self.unsupported_operand(
                 format!("call to non-callable local `{name}`"),
                 scope,
@@ -889,7 +889,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     ) -> bir::Operand {
         let ty = self.resolve_ty(expression.span);
         if call.type_args.is_empty()
-            && let IncanType::Function { params, .. } = ty
+            && let IncanType::Function { params, .. } = ty.callable_view_signature()
         {
             let slots = params.iter().map(DeclaredSlot::from_semantic_param).collect();
             return self.call_stored_callable(place, slots, call.args, call.span, call.scope, out);

@@ -230,6 +230,25 @@ pub enum ResolvedType {
 }
 
 impl ResolvedType {
+    /// Return the signature retained for an explicitly annotated callable storage slot.
+    pub(crate) fn stored_callable_signature(&self) -> Option<&Self> {
+        if let Self::Generic(base, arguments) = self
+            && matches!(
+                base.as_str(),
+                incan_semantics_core::OWNED_CALLABLE_STORAGE | incan_semantics_core::MUTABLE_CALLABLE_STORAGE
+            )
+            && let [signature] = arguments.as_slice()
+        {
+            return Some(signature);
+        }
+        None
+    }
+
+    /// Whether this stored callable can be invoked only with mutable access.
+    pub(crate) fn stored_callable_requires_mut(&self) -> bool {
+        matches!(self, Self::Generic(base, _) if base == incan_semantics_core::MUTABLE_CALLABLE_STORAGE)
+    }
+
     /// Borrow a checked type and resolve each private provider key through the caller's checked naming scope.
     pub(crate) fn for_diagnostic<'a>(
         &'a self,
@@ -508,6 +527,9 @@ impl std::fmt::Display for DisplayType<'_> {
                 f.write_str(constructors::as_str(constructors::ConstructorId::None))
             }
             ResolvedType::Generic(name, args) => {
+                if let Some(signature) = self.ty.stored_callable_signature() {
+                    return write!(f, "{}[{}]", incan_lang::lang::callables::NAME, self.nested(signature));
+                }
                 write_type_name(f, name, self.style)?;
                 write!(f, "[")?;
                 for (i, arg) in args.iter().enumerate() {

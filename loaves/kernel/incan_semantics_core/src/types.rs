@@ -13,6 +13,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::facts::CanonicalSymbolId;
 
+/// Compiler-only generic wrapper that retains a signature in owned, read-only callable storage.
+pub const OWNED_CALLABLE_STORAGE: &str = "<owned-callable>";
+
+/// A checked stored callable whose invocation requires mutable access.
+pub const MUTABLE_CALLABLE_STORAGE: &str = "<mutable-callable>";
+
 /// Read the arity of a Rust tuple type spelling, or `None` when the shape cannot be established.
 ///
 /// This is the single place the compiler decides whether an interop value is destructurable, shared by the
@@ -119,6 +125,19 @@ pub enum IncanType {
     ///
     /// Appended so every earlier serialized discriminant remains unchanged.
     Trait(CanonicalSymbolId),
+}
+
+impl IncanType {
+    /// Read the signature of a stored callable without replacing the type of its place.
+    pub fn callable_view_signature(&self) -> &Self {
+        if let Self::Generic { base, args } = self
+            && matches!(base.as_str(), OWNED_CALLABLE_STORAGE | MUTABLE_CALLABLE_STORAGE)
+            && let [signature] = args.as_slice()
+        {
+            return signature;
+        }
+        self
+    }
 }
 
 /// Physical Rust storage of compiler-owned builtin values. These paths identify the existing native ABI, not a

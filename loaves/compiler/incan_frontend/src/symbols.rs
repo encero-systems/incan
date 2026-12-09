@@ -49,7 +49,7 @@ pub use type_infos::{
     field_record_canonical, field_record_identity, field_renamed_from, field_renamed_from_lifecycle,
     field_surface_type_name, made_private_from_decorators, members_are_type_private,
 };
-pub(crate) use type_resolution::render_rust_arg_with_nominal_names;
+pub(crate) use type_resolution::{is_callable_view_annotation, render_rust_arg_with_nominal_names};
 pub use type_resolution::{render_resolved_type_as_rust_arg, resolve_type, resolve_type_with_rust_arg_renderer};
 
 /// Unique identifier for symbols

@@ -1028,8 +1028,8 @@ fn bind_step_arguments(
     Ok(())
 }
 
-/// Move one closure argument into the capture or parameter local the body reads, which stores it as `storage`: a
-/// capture by value, a parameter as a function frame stores it (a list as a view, a `mut` value as its borrow).
+/// Bind a closure input in the lifted frame using its exact storage. Callable owners move like other owned values,
+/// while borrowed callable inputs retain the supplied loan.
 pub fn bind_closure_input(
     lifted: &mut Builder,
     destination: i64,
@@ -1047,6 +1047,7 @@ pub fn bind_closure_input(
     let owned = *ty == PlanType::String
         || is_nominal_type(ty)
         || is_owned_collection(ty)
+        || is_owned_callable(ty)
         || matches!(ty, PlanType::ZipIterator(..));
     let value = read_place(
         plan_place(argument, span),

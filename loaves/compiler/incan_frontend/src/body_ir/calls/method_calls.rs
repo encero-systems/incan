@@ -606,7 +606,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     ) -> bir::Operand {
         let (type_args, args, span, scope, hir_span_value) =
             (call.type_args, call.args, call.span, call.scope, call.hir_span);
-        let IncanType::Function { params, .. } = &ty else {
+        let IncanType::Function { params, .. } = ty.callable_view_signature() else {
             return self.unsupported_operand(
                 "callable expression without a checked function signature".to_string(),
                 scope,

@@ -469,6 +469,8 @@ pub(crate) fn wire_list_leaf(value: &ListLeaf) -> Result<Wire, String> {
             vec![Wire::Text(field0.clone()), list(field1, wire_plan_type)?],
         ),
         ListLeaf::FunctionPointer(field0) => alternative(b"\xa7\x0a\xca\xf0X`", vec![list(field0, wire_plan_type)?]),
+        ListLeaf::Closure(signature) => alternative(b"\xe9\x0da}+U", vec![list(signature, wire_plan_type)?]),
+        ListLeaf::ExclusiveClosure(signature) => alternative(EXCLUSIVE_CLOSURE, vec![list(signature, wire_plan_type)?]),
         ListLeaf::TypeToken(field0) => alternative(b"\xeb\x90\x0dwd\xd0", vec![list(field0, wire_plan_type)?]),
         ListLeaf::List(field0, field1) => alternative(
             b"o /T\xa7\xb2",
@@ -518,6 +520,12 @@ fn read_list_leaf_alternative(
         ),
         b"\xa7\x0a\xca\xf0X`" if fields.len() == 1 => {
             ListLeaf::FunctionPointer(read_list(&fields[0].value, |item0| read_plan_type(item0, positions))?)
+        }
+        b"\xe9\x0da}+U" if fields.len() == 1 => {
+            ListLeaf::Closure(read_list(&fields[0].value, |item| read_plan_type(item, positions))?)
+        }
+        EXCLUSIVE_CLOSURE if fields.len() == 1 => {
+            ListLeaf::ExclusiveClosure(read_list(&fields[0].value, |item| read_plan_type(item, positions))?)
         }
         b"\xeb\x90\x0dwd\xd0" if fields.len() == 1 => {
             ListLeaf::TypeToken(read_list(&fields[0].value, |item0| read_plan_type(item0, positions))?)

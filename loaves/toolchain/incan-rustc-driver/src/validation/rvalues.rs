@@ -445,8 +445,8 @@ pub(super) fn pointer_cast_result(
     Ok(scalar(target))
 }
 
-/// Admit a trait-object conversion only from the operand's own reference type to an object reference of the same
-/// mutability. Whether the referent implements the object is rustc's to prove when it builds the conversion.
+/// Admit reference conversions with unchanged access and owned conversions that transfer a callable's storage.
+/// Rustc proves the complete trait obligation before building the conversion.
 pub(super) fn trait_object_result(
     plan: &Plan,
     function: &Function,
@@ -466,12 +466,18 @@ pub(super) fn trait_object_result(
         | (Scalar::ScalarMutRef(inner), Scalar::ModelMutRef(_) | Scalar::ScalarMutRef(_)) => {
             matches!(inner.as_slice(), [Scalar::NativeTraitObject(..)])
         }
+        (Scalar::Closure(_) | Scalar::ExclusiveClosure(_), Scalar::Boxed(inner)) => {
+            matches!(inner.as_slice(), [Scalar::Model(_)]) && matches!(value.kind, OperandKind::Move(_))
+        }
+        (Scalar::ExclusiveClosure(target), Scalar::Closure(source)) => {
+            target == &source && matches!(value.kind, OperandKind::Move(_))
+        }
         _ => false,
     };
     if !preserved {
         return Err(invalid(
             function,
-            "a trait object conversion keeps its reference's mutability",
+            "a trait object conversion must preserve reference access or transfer a boxed callable adopter",
         ));
     }
     Ok(target)

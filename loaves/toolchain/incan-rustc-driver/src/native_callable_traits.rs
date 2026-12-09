@@ -39,6 +39,7 @@ pub enum Access {
     Read,
     Mutate,
     Consume,
+    ConsumeMut,
 }
 
 impl Access {
@@ -48,6 +49,7 @@ impl Access {
             Self::Read => ("Fn", "call", ast::SelfKind::Region(None, ast::Mutability::Not)),
             Self::Mutate => ("FnMut", "call_mut", ast::SelfKind::Region(None, ast::Mutability::Mut)),
             Self::Consume => ("FnOnce", "call_once", ast::SelfKind::Value(ast::Mutability::Not)),
+            Self::ConsumeMut => ("FnOnce", "call_once", ast::SelfKind::Value(ast::Mutability::Mut)),
         }
     }
 }
@@ -87,7 +89,7 @@ pub fn implementation(
         span,
     );
     let mut methods = ThinVec::new();
-    if matches!(access, Access::Consume) {
+    if matches!(access, Access::Consume | Access::ConsumeMut) {
         methods.push(output_type(output, span));
     }
     methods.push(method);
@@ -196,13 +198,15 @@ fn method(
     })
 }
 
-/// Borrow an owned or exclusively borrowed adapter receiver for a checked read-only implementation.
+/// Borrow the consumed owner with the access used by its checked method.
 pub fn borrow_receiver(receiver: Box<ast::Expr>, access: Access, span: Span) -> Box<ast::Expr> {
-    if matches!(access, Access::Consume) {
-        expression(
-            ast::ExprKind::AddrOf(ast::BorrowKind::Ref, ast::Mutability::Not, receiver),
-            span,
-        )
+    if matches!(access, Access::Consume | Access::ConsumeMut) {
+        let mutable = if matches!(access, Access::ConsumeMut) {
+            ast::Mutability::Mut
+        } else {
+            ast::Mutability::Not
+        };
+        expression(ast::ExprKind::AddrOf(ast::BorrowKind::Ref, mutable, receiver), span)
     } else {
         receiver
     }

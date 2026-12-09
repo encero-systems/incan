@@ -200,8 +200,11 @@ fn lower_model_declaration(
             });
         }
     }
-    let (callable_name, callable_signature) =
-        callable_methods(constructors, module, owner, native_names, intrinsics, unions)?;
+    let (callable_name, callable_signature, _) = if native_names.contains(&declaration.name) {
+        callable_methods(constructors, module, owner, intrinsics, unions)?
+    } else {
+        (String::new(), Vec::new(), false)
+    };
     let mut view_lifetime_count = 0;
     if item.is_empty() {
         validate_marker_traits(declaration)?;

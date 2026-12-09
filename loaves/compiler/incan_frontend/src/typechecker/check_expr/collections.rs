@@ -344,6 +344,11 @@ impl TypeChecker {
                 ListEntry::Element(value) => {
                     let value_ty = self.check_expr_with_expected(value, hinted_elem_ty.as_ref());
                     member_types.push(value_ty.clone());
+                    if let Some(expected) = &hinted_elem_ty
+                        && self.check_stored_collection_callable(value, &value_ty, expected, "list element")
+                    {
+                        continue;
+                    }
                     if hinted_elem_ty.is_none()
                         && let Some(seed) = first_member
                         && self.types_compatible(&value_ty, &elem_ty)
@@ -487,12 +492,16 @@ impl TypeChecker {
                     let observed_value_ty = self.check_expr_with_expected(value, hinted_value_ty.as_ref());
                     member_types.extend([observed_key_ty.clone(), observed_value_ty.clone()]);
                     self.check_collection_member_type(hinted_key_ty.as_ref(), &mut key_ty, observed_key_ty, key.span);
-                    self.check_collection_member_type(
-                        hinted_value_ty.as_ref(),
-                        &mut val_ty,
-                        observed_value_ty,
-                        value.span,
-                    );
+                    if !hinted_value_ty.as_ref().is_some_and(|expected| {
+                        self.check_stored_collection_callable(value, &observed_value_ty, expected, "dict value")
+                    }) {
+                        self.check_collection_member_type(
+                            hinted_value_ty.as_ref(),
+                            &mut val_ty,
+                            observed_value_ty,
+                            value.span,
+                        );
+                    }
                 }
                 DictEntry::Spread(value) => {
                     let expected_spread = match (hinted_key_ty.clone(), hinted_value_ty.clone()) {

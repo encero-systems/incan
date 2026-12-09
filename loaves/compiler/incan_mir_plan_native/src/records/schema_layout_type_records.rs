@@ -267,6 +267,16 @@ pub(crate) static SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_LIST_LEAF: Shape = Sha
             &[field(b"_\xec\xebf\xff\xc8", "0", "list<enum@bf18bf9e46ed>")],
         ),
         variant(
+            b"\xe9\x0da}+U",
+            "Closure",
+            &[field(b"_\xec\xebf\xff\xc8", "0", "list<enum@bf18bf9e46ed>")],
+        ),
+        variant(
+            EXCLUSIVE_CLOSURE,
+            "ExclusiveClosure",
+            &[field(b"_\xec\xebf\xff\xc8", "0", "list<enum@bf18bf9e46ed>")],
+        ),
+        variant(
             b"\xeb\x90\x0dwd\xd0",
             "TypeToken",
             &[field(b"_\xec\xebf\xff\xc8", "0", "list<enum@bf18bf9e46ed>")],

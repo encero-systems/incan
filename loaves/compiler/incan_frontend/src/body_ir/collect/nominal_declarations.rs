@@ -147,6 +147,7 @@ pub(in crate::body_ir) fn collect_local_nominal_declarations(
                 })
                 .collect::<Option<Vec<_>>>()?;
             let validated_constructor = validated_constructor(&declaration.node, &canonical, type_info);
+            let field_types = nominal_field_types(fields, class_layout, &type_parameters, type_info);
             let retained = bir::NominalDeclaration {
                 linked_layout_witness: None,
                 record_package_identity: if matches!(&declaration.node, ast::Declaration::Model(_)) {
@@ -184,16 +185,31 @@ pub(in crate::body_ir) fn collect_local_nominal_declarations(
                 derives: nominal_derives(name, class_layout.is_some(), type_info)?,
                 newtype_deserialize: bir::NewtypeDeserialize::Unselected,
                 newtype_string_conversion: bir::NewtypeStringConversion::Unselected,
-                field_types: nominal_field_types(fields, class_layout, &type_parameters, type_info),
+                field_types,
                 named_type_identities: std::sync::Arc::clone(parameter_types::shared_retained_type_identities(
                     type_info,
                 )),
                 type_parameter_count: type_parameters.len(),
                 type_parameters,
             };
-            retain_inherited_layout(retained, type_info)
+            let mut retained = retain_inherited_layout(retained, type_info)?;
+            retain_callable_view_types(&mut retained, type_info);
+            Some(retained)
         })
         .collect()
+}
+
+/// Carry authored callable views in the checked field types so published Loaves and local users lower the same
+/// layout. The transient callable-slot list remains for physical specialization of generic value binders.
+fn retain_callable_view_types(declaration: &mut bir::NominalDeclaration, type_info: &TypeCheckInfo) {
+    for (field, identity) in declaration.field_types.iter_mut().zip(&declaration.field_identities) {
+        if matches!(field, IncanType::Function { .. }) && type_info.declarations.callable_view_fields.contains(identity)
+        {
+            let signature = std::mem::replace(field, IncanType::Unknown);
+            *field =
+                incan_semantics_core::generic(incan_semantics_core::OWNED_CALLABLE_STORAGE.to_owned(), vec![signature]);
+        }
+    }
 }
 
 /// Whether each field of the nominal `name` is public, from its checked class layout or its model's checked field

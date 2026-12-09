@@ -453,7 +453,15 @@ impl TypeChecker {
                 let field_ty = self.resolve_stored_type_checked(&field.node.ty);
                 self.check_work.field_defaults += 1;
                 let default_ty = self.check_expr_with_expected(default, Some(&field_ty));
-                if !self.types_compatible(&default_ty, &field_ty)
+                let accepted_callable = self.is_callable_view_annotation(&field.node.ty.node)
+                    && self.check_stored_callable(
+                        default,
+                        &default_ty,
+                        &field_ty,
+                        format_args!("field '{}'", field.node.name),
+                    );
+                if !accepted_callable
+                    && !self.types_compatible(&default_ty, &field_ty)
                     && !self.record_validated_newtype_coercion_if_possible(&default_ty, &field_ty, default.span)
                 {
                     self.errors.push(errors::type_mismatch(

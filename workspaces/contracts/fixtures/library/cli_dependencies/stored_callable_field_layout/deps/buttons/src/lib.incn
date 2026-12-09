@@ -1,0 +1,13 @@
+"""A button with a callable in its published layout."""
+
+from std.traits.callable import Callable
+
+
+pub model Button:
+    """A button that invokes a stored callback."""
+
+    pub callback: Callable[(int) -> int]
+
+    pub def click(self, value: int) -> int:
+        """Invoke the stored callback with the supplied value."""
+        return self.callback(value)

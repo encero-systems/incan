@@ -238,7 +238,18 @@ impl TypeChecker {
     fn check_field_assignment_value(&mut self, field_assign: &FieldAssignmentStmt, expected_ty: ResolvedType) {
         self.record_expr_type(field_assign.target_span, expected_ty.clone());
         let value_ty = self.check_expr_with_expected(&field_assign.value, Some(&expected_ty));
-        if !self.types_compatible(&value_ty, &expected_ty) {
+        let declared_view = self
+            .type_info
+            .resolved_identity(field_assign.target_span)
+            .is_some_and(|identity| self.type_info.declarations.callable_view_fields.contains(identity));
+        let stored_callable = declared_view
+            && self.check_stored_callable(
+                &field_assign.value,
+                &value_ty,
+                &expected_ty,
+                format_args!("field '{}'", field_assign.field),
+            );
+        if !stored_callable && !self.types_compatible(&value_ty, &expected_ty) {
             self.errors.push(errors::field_type_mismatch(
                 &field_assign.field,
                 &self.diagnostic_type(&expected_ty),
@@ -306,6 +317,7 @@ impl TypeChecker {
                     ));
                 }
                 if let Some(elem_ty) = args.first()
+                    && !self.check_stored_collection_callable(&index_assign.value, &value_ty, elem_ty, "list element")
                     && !self.types_compatible(&value_ty, elem_ty)
                 {
                     self.errors.push(errors::index_value_type_mismatch(
@@ -327,6 +339,7 @@ impl TypeChecker {
                     ));
                 }
                 if let Some(val_ty) = args.get(1)
+                    && !self.check_stored_collection_callable(&index_assign.value, &value_ty, val_ty, "dict value")
                     && !self.types_compatible(&value_ty, val_ty)
                 {
                     self.errors.push(errors::index_value_type_mismatch(

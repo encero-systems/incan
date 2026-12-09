@@ -192,7 +192,9 @@ pub fn native_type<'tcx>(tcx: TyCtxt<'tcx>, ty: &PlanType) -> Result<Ty<'tcx>, P
 fn native_callable_type<'tcx>(tcx: TyCtxt<'tcx>, ty: &PlanType) -> Result<Ty<'tcx>, PlanError> {
     Ok(match ty {
         PlanType::FunctionPointer(signature) => function_pointer_type(tcx, signature)?,
-        PlanType::Closure(signature) => Ty::new_box(tcx, callable_object_type(tcx, signature)?),
+        PlanType::Closure(signature) => {
+            crate::cloneable_closures::native_view(tcx, callable_object_type(tcx, signature)?)?
+        }
         PlanType::NativeClosure(signature, send, sync) => {
             Ty::new_box(tcx, native_callable_object_type(tcx, signature, *send, *sync)?)
         }
@@ -211,7 +213,7 @@ fn native_callable_type<'tcx>(tcx: TyCtxt<'tcx>, ty: &PlanType) -> Result<Ty<'tc
         ),
         PlanType::FunctionItem(name, _) => function_item_type(tcx, name)?,
         PlanType::ExclusiveClosure(signature) => {
-            Ty::new_box(tcx, borrowing_callable_object_type(tcx, signature, true)?)
+            crate::cloneable_closures::native_view(tcx, borrowing_callable_object_type(tcx, signature, true)?)?
         }
         PlanType::ExclusiveClosureRef(signature) => Ty::new_mut_ref(
             tcx,
@@ -520,7 +522,7 @@ fn bound_callable_inputs<'tcx>(
     Ok(crate::native_loans::inputs(tcx, &inputs))
 }
 
-/// Recover the exact injected dyn alias, including rustc's Fn supertrait and bound-input lifetime lowering.
+/// Recover the standard callable object through rustc's higher-ranked signature lowering.
 pub fn callable_object_type<'tcx>(tcx: TyCtxt<'tcx>, signature: &[PlanType]) -> Result<Ty<'tcx>, PlanError> {
     model_type(tcx, &crate::cloneable_closures::alias_name(signature))
 }
@@ -584,7 +586,7 @@ fn bounded_callable_object_type<'tcx>(
     let fn_trait = if consumes_environment {
         tcx.lang_items().fn_once_trait().ok_or_else(|| missing("FnOnce"))?
     } else if exclusive {
-        tcx.lang_items().fn_mut_trait().ok_or_else(|| missing("FnMut"))?
+        crate::cloneable_closures::mutable_trait(tcx)?
     } else {
         tcx.lang_items().fn_trait().ok_or_else(|| missing("Fn"))?
     };

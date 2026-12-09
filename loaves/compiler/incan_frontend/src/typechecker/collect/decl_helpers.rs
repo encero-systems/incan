@@ -429,14 +429,21 @@ pub(super) fn collect_fields(
                 Some(owner),
                 Some(&owner_self_ty),
             );
+            let identity =
+                checker
+                    .symbols
+                    .member_declaration_identity(&f.node.name, SemanticSourceTargetKind::Field, f.span);
+            if checker.is_callable_view_annotation(&f.node.ty.node) {
+                checker
+                    .type_info
+                    .declarations
+                    .callable_view_fields
+                    .insert(identity.clone());
+            }
             (
                 f.node.name.clone(),
                 FieldInfo {
-                    identity: Some(checker.symbols.member_declaration_identity(
-                        &f.node.name,
-                        SemanticSourceTargetKind::Field,
-                        f.span,
-                    )),
+                    identity: Some(identity),
                     record_identity: crate::symbols::field_record_identity(&f.node),
                     record_canonical: crate::symbols::field_record_canonical(&f.node),
                     renamed_from: crate::symbols::field_renamed_from(&f.node),

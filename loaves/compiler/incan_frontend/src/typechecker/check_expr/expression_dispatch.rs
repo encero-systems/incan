@@ -196,6 +196,7 @@ impl TypeChecker {
     /// Option literal meaning. Calls record their `mut` arguments as [`Self::check_expr`] does.
     pub fn check_expr_with_expected(&mut self, expr: &Spanned<Expr>, expected: Option<&ResolvedType>) -> ResolvedType {
         let errors_before = self.errors.len();
+        let expected = expected.map(|ty| ty.stored_callable_signature().unwrap_or(ty));
         self.refuse_mut_params_held_in(expr);
         let literal_destination = self.contextual_literal_destination(expr, expected);
         let expected = literal_destination.as_ref().or(expected);

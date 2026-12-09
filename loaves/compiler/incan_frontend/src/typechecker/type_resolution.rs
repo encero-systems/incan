@@ -356,6 +356,11 @@ impl TypeChecker {
         self.retain_qualified_annotation_nominals(annotation, resolved)
     }
 
+    /// Identify a source slot written with the canonical callable trait constructor.
+    pub(super) fn is_callable_view_annotation(&self, annotation: &Type) -> bool {
+        crate::symbols::is_callable_view_annotation(annotation, &|name| self.is_std_callable_annotation(name))
+    }
+
     /// Authenticate a callable annotation through the same trait declaration as a generic bound.
     fn is_std_callable_annotation(&self, name: &str) -> bool {
         if let Some(identity) = self.symbols.module_type_identity(name) {

@@ -9,7 +9,8 @@ use incan_mir_plan_native::{
 };
 use incan_semantics_core::body_ir::{EnumDeclaration as SourceEnumDeclaration, NominalDeclaration};
 use incan_semantics_core::{
-    IncanCallableParam, IncanCallableParamKind, IncanType, RuntimeBuiltinType, SemanticSourceTargetKind,
+    IncanCallableParam, IncanCallableParamKind, IncanType, MUTABLE_CALLABLE_STORAGE, RuntimeBuiltinType,
+    SemanticSourceTargetKind,
 };
 
 use crate::closures::semantic_input;
@@ -177,8 +178,13 @@ fn generic_source_type(
     if let Some(value) = explicit_ownership_type(constructors, nominals, enums, unions, base, arguments, intrinsics)? {
         return Ok(Some(value));
     }
-    if base == OWNED_CALLABLE_STORAGE && arguments.len() == 1 {
-        return match resolve(&arguments[0])? {
+    if matches!(base, OWNED_CALLABLE_STORAGE | MUTABLE_CALLABLE_STORAGE)
+        && let [contract] = arguments
+    {
+        return match resolve(contract)? {
+            PlanType::FunctionPointer(signature) if base == MUTABLE_CALLABLE_STORAGE => {
+                Ok(Some(PlanType::ExclusiveClosure(signature)))
+            }
             PlanType::FunctionPointer(signature) => Ok(Some(PlanType::Closure(signature))),
             _ => Err("invalid owned callable storage signature".into()),
         };
@@ -254,7 +260,9 @@ fn callable_result(
     let (name, arguments) = match receiver {
         IncanType::Function { return_type, .. } => return Ok(return_type.as_ref().clone()),
         IncanType::Ref(inner) | IncanType::RefMut(inner) => return callable_result(constructors, declarations, inner),
-        IncanType::Generic { base, args } if base == OWNED_CALLABLE_STORAGE && args.len() == 1 => {
+        IncanType::Generic { base, args }
+            if matches!(base.as_str(), OWNED_CALLABLE_STORAGE | MUTABLE_CALLABLE_STORAGE) && args.len() == 1 =>
+        {
             return callable_result(constructors, declarations, &args[0]);
         }
         IncanType::Named(name) => (name, &[][..]),
@@ -489,7 +497,10 @@ pub fn shared_receiver_type(ty: PlanType) -> Result<PlanType, String> {
         PlanType::SliceRef(_) => return Ok(PlanType::ScalarRef(vec![ty])),
         PlanType::StrArray(count) => return Ok(PlanType::StrArrayRef(*count)),
         PlanType::NativeSlice(elements) => return Ok(PlanType::SliceRef(elements.clone())),
-        PlanType::FunctionPointer(_) | PlanType::NativeTraitObject(..) | PlanType::TypeToken(_) => {
+        PlanType::FunctionPointer(_)
+        | PlanType::Closure(_)
+        | PlanType::NativeTraitObject(..)
+        | PlanType::TypeToken(_) => {
             return Ok(PlanType::ScalarRef(vec![ty]));
         }
         PlanType::Model(index, name) => return Ok(PlanType::ModelRef(*index, name.clone())),
@@ -755,6 +766,8 @@ pub fn collection_leaf(ty: &PlanType) -> Result<ListLeaf, String> {
         | PlanType::ModelRef(..)
         | PlanType::ModelMutRef(..) => ListLeaf::Reference(vec![ty.clone()]),
         PlanType::FunctionPointer(signature) => ListLeaf::FunctionPointer(signature.clone()),
+        PlanType::Closure(signature) => ListLeaf::Closure(signature.clone()),
+        PlanType::ExclusiveClosure(signature) => ListLeaf::ExclusiveClosure(signature.clone()),
         PlanType::TypeToken(represented) => ListLeaf::TypeToken(represented.clone()),
         PlanType::List(leaf, depth) => ListLeaf::List(vec![leaf.clone()], *depth),
         PlanType::Dict(key, value) => ListLeaf::Dict(vec![key.clone(), value.clone()]),

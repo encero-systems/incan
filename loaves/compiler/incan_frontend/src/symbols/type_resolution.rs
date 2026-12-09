@@ -88,13 +88,31 @@ where
                 return resolve(&argument.node);
             }
             let resolved_args = args.iter().map(|arg| resolve(&arg.node)).collect();
-            resolve_generic_type(
+            let mut resolved = resolve_generic_type(
                 name,
                 resolved_args,
                 symbols,
                 render_rust_arg,
                 qualify_structured_rust_arg,
-            )
+            );
+            if let ResolvedType::Generic(base, resolved_args) = &mut resolved {
+                let slot = match collections::from_str(base) {
+                    Some(CollectionTypeId::List) => Some(0),
+                    Some(CollectionTypeId::Dict) => Some(1),
+                    _ => None,
+                };
+                if let Some(slot) = slot
+                    && let (Some(written), Some(signature)) = (args.get(slot), resolved_args.get_mut(slot))
+                    && is_callable_view_annotation(&written.node, is_callable_annotation)
+                {
+                    let signature_type = std::mem::replace(signature, ResolvedType::Unknown);
+                    *signature = ResolvedType::Generic(
+                        incan_semantics_core::OWNED_CALLABLE_STORAGE.to_owned(),
+                        vec![signature_type],
+                    );
+                }
+            }
+            resolved
         }
         Type::DottedGeneric(segments, args) => {
             if let [argument] = args.as_slice()
@@ -138,6 +156,15 @@ where
         }
         Type::SelfType => ResolvedType::SelfType,
         Type::Infer => ResolvedType::CallSiteInfer,
+    }
+}
+
+/// Authenticate the trait constructor at a stored slot; a bare arrow retains its existing pointer representation.
+pub(crate) fn is_callable_view_annotation(annotation: &Type, is_callable: &impl Fn(&str) -> bool) -> bool {
+    match annotation {
+        Type::Generic(name, args) if args.len() == 1 => is_callable(name),
+        Type::DottedGeneric(path, args) if args.len() == 1 => is_callable(&path.join(".")),
+        _ => false,
     }
 }
 
