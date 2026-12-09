@@ -51,12 +51,10 @@ pub(super) type PathLookup = BTreeMap<&'static str, BTreeMap<[u8; 32], Vec<usize
 
 /// The installed named selectors that the checked install row authorizes.
 fn named_family(kind: &str) -> Option<&'static str> {
-    use RecordFamily::{DeclarationSignature, Default, ExecutableDescriptor, Layout, PublicIdentities};
+    use RecordFamily::{DeclarationSource, ExecutableDescriptor, PublicIdentities};
     use RecordFamily::{PublicNamespace, RuntimeBindings, TypeScope};
     [
-        DeclarationSignature,
-        Default,
-        Layout,
+        DeclarationSource,
         PublicNamespace,
         TypeScope,
         ExecutableDescriptor,
@@ -392,17 +390,27 @@ impl PublishedFactSet {
         let mut lookup = PathLookup::new();
         let mut hash = Sha256::new_with_prefix(NAMED_RECORDS_DOMAIN);
         for (index, entry) in self.entries.iter().enumerate() {
-            let Some(family) = entry.key.split_once('/').and_then(|(kind, _)| named_family(kind)) else {
+            let Some((kind, _)) = entry.key.split_once('/') else {
                 continue;
             };
-            let (_, _, identity) = split_address(&entry.key).map_err(LibraryManifestError::Invalid)?;
+            let named = named_family(kind);
+            let root = LibraryDeclarationKind::from_name(kind);
+            let Some(family) = named.or_else(|| root.map(LibraryDeclarationKind::name)) else {
+                continue;
+            };
+            let (_, ordinal, identity) = split_address(&entry.key).map_err(LibraryManifestError::Invalid)?;
+            if named.is_none() && ordinal >= super::compiler_records::REACHABLE_DECLARATION_ORDINAL as u64 {
+                continue;
+            }
             lookup
                 .entry(family)
                 .or_default()
                 .entry(identity)
                 .or_default()
                 .push(index);
-            hash_named_record(&mut hash, &entry.key, &entry.digest);
+            if named.is_some() {
+                hash_named_record(&mut hash, &entry.key, &entry.digest);
+            }
         }
         Ok((lookup, format!("{:x}", hash.finalize())))
     }

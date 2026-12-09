@@ -675,7 +675,6 @@ fn compare_authored_layouts(
     differences: &mut Vec<String>,
 ) -> TestResult<usize> {
     use crate::api_metadata::ApiDeclaration;
-    use crate::library_manifest::LibraryManifest;
     use crate::library_manifest::compiler_records::RecordFamily;
     use crate::library_manifest::declaration_records::qualified_name;
 
@@ -696,24 +695,44 @@ fn compare_authored_layouts(
                 continue;
             }
             let name = qualified_name(&module.module_path, declaration.name());
-            let read = |family| {
-                records
-                    .records
-                    .iter()
-                    .filter(|record| record.family == family && record.name == name)
-                    .map(|record| crate::library_manifest::fact_value::decode::<serde_json::Value>(&record.value))
-                    .collect::<Result<Vec<_>, _>>()
+            use crate::library_manifest::declaration_records::DeclarationSource;
+            use crate::library_manifest::fact_value::{decode, decode_named, decode_scoped};
+            let row = records
+                .records
+                .iter()
+                .find(|row| row.family == RecordFamily::DeclarationSource && row.name == name)
+                .ok_or_else(|| format!("missing source {name}"))?;
+            let address: Vec<DeclarationSource> = decode(&row.value)?;
+            let [address] = address.as_slice() else {
+                return Err(format!("ambiguous layout {name}").into());
             };
-            let signatures = read(RecordFamily::DeclarationSignature)?;
-            let layouts = read(RecordFamily::Layout)?;
-            let defaults = read(RecordFamily::Default)?;
-            let Some(actual) = checker.layout_from_declaration_records(&signatures, &layouts, &defaults) else {
-                differences.push(format!(
+            let actual = match address {
+                DeclarationSource::Scoped(key) => {
+                    let address = crate::library_manifest::compiler_records::scoped_record_address(key);
+                    let value = records
+                        .records
+                        .iter()
+                        .find(|row| row.key() == address)
+                        .ok_or("missing scoped row")?;
+                    let decoded = decode_scoped(key, &value.value)?;
+                    checker.symbol_kind_from_api_declaration(None, &decoded)
+                }
+                DeclarationSource::Root { kind, name } => {
+                    let value = records
+                        .records
+                        .iter()
+                        .find(|row| row.family.as_str() == kind.name() && &row.name == name)
+                        .ok_or("missing root row")?;
+                    let decoded = decode_named(kind.name(), name, &value.value)?;
+                    checker.layout_from_root_record(value.family, &decoded)
+                }
+            }
+            .ok_or_else(|| {
+                format!(
                     "{}::{name} ({digest}): could not restore the declaration",
                     manifest.name
-                ));
-                continue;
-            };
+                )
+            })?;
             let expected = checker
                 .symbol_kind_from_api_declaration(Some(api), declaration)
                 .ok_or_else(|| format!("{}::{name} has no manifest layout", manifest.name))?;
