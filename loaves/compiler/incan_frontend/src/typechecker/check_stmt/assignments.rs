@@ -564,6 +564,9 @@ impl TypeChecker {
         span: Span,
     ) {
         let target_span = assign.name_span;
+        if !is_mutable {
+            self.retain_source_iterator_initializer(target_span, &assign.value, &ty);
+        }
         self.record_assignment_binding_type(span, ty.clone());
         self.validate_protected_builtin_binding(&assign.name, span);
         let symbol = Symbol {
