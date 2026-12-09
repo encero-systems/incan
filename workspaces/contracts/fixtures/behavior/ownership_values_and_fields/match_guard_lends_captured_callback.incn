@@ -1,0 +1,41 @@
+# behavior: Pattern misses skip the guard, and each evaluated guard lends the captured callback once (#4297).
+# expect-stdout:
+#   selected ["guard-1"]
+#   fallback ["guard-1"]
+#   fallback []
+
+
+class Cart:
+    """Own the items updated by the callback."""
+
+    pub items: list[str]
+
+
+def make_transform() -> (str) -> str:
+    """Return a callable with an owned capture."""
+    suffix = 1
+    return (item) => f"{item}-{suffix}"
+
+
+def admit(callback: (str) -> None, accept: bool) -> bool:
+    """Invoke the callback even when the guard declines the arm."""
+    callback("guard")
+    return accept
+
+
+def show(matches: bool, accept: bool, checked: Owned[int]) -> None:
+    """Read the owner after either guarded path or a pattern miss."""
+    mut cart = Cart(items=[])
+    transform = make_transform()
+    mut items = cart.items
+    add: (str) -> None = (item) => items.append(transform(item))
+    match matches:
+        true if admit(add, accept) => println("selected", cart.items)
+        _ => println("fallback", cart.items)
+
+
+def main() -> None:
+    """Observe guard success, guard failure, and a skipped guard."""
+    show(true, true, 0)
+    show(true, false, 0)
+    show(false, false, 0)
