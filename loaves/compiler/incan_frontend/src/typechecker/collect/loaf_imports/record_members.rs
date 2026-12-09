@@ -1,16 +1,19 @@
 //! Imports from an installed Loaf settled from its own records (RFC 179): a public namespace by its path and a
-//! member by its module-qualified name, so checking a program reads the declarations it uses. The manifest settles
-//! imports outside the named records' contract.
+//! member through the stable identities its namespace publishes.
 
 use serde_json::Value;
+use std::sync::Arc;
 
 use super::record_types::RecordSpellings;
 use super::{
     ApiDeclaration, CanonicalSymbolId, FunctionOverloadInfo, HashMap, ImportItem, LoafImport, PublicModuleMember,
     ResolvedPublicModuleSymbol, SemanticSourceTargetKind, Span, Symbol, SymbolKind, SymbolOrigin, TypeChecker,
 };
-use crate::library_manifest::declaration_records::{DeclarationFacet, OVERLOAD_FIELD, restored_declaration};
-use crate::library_manifest::{CanonicalIdentityExport, ExportIdentity, LibraryIdentityGraph, PackageInternalExports};
+use crate::library_manifest::declaration_records::DeclarationFacet;
+use crate::library_manifest::{
+    CanonicalIdentityExport, ExportIdentity, ExportIdentityKind, LibraryIdentityGraph, PackageInternalExports,
+    declaration_key,
+};
 
 impl TypeChecker {
     /// Bind `from <loaf>[.<path>] import <namespace>, …` from the Loaf's namespace records when every item names one of
@@ -268,31 +271,29 @@ impl TypeChecker {
             return None;
         }
         let (source_name, source_module) = source_path.split_last()?;
-        let qualified = source_path.join("::");
-        let signatures = self
-            .loaves
-            .declaration_facts(library, DeclarationFacet::Signature, &qualified)
-            .ok()??;
-        let defaults = self
-            .loaves
-            .declaration_facts(library, DeclarationFacet::Defaults, &qualified)
-            .ok()??;
-        let declarations = restored_declarations(&signatures, &defaults)?;
+        let public_path = std::iter::once(admitted.name.clone())
+            .chain(module_path.iter().cloned())
+            .chain(std::iter::once(member.to_owned()))
+            .collect::<Vec<_>>();
+        let namespace = self.loaves.public_namespace(library, module_path).ok()??;
+        let exports: Vec<ExportIdentity> = serde_json::from_value(namespace.get("identities")?.clone()).ok()?;
+        let declarations = self.record_member_declarations(library, &public_path, &source_path, &exports)?;
         let mut remapping = HashMap::new();
-        let alias = match declarations.as_slice() {
-            [ApiDeclaration::Alias(alias)] => {
-                if alias.projected_function.is_some() || alias.projected_type.is_some() {
-                    return None;
-                }
-                let [root, rust_path @ ..] = alias.target_path.as_slice() else {
-                    return None;
-                };
-                if root != "rust" {
-                    return None;
-                }
-                Some((&alias.target_path, rust_path))
+        let alias = if let [declaration] = declarations.as_slice()
+            && let ApiDeclaration::Alias(alias) = declaration.as_ref()
+        {
+            if alias.projected_function.is_some() || alias.projected_type.is_some() {
+                return None;
             }
-            _ => None,
+            let [root, rust_path @ ..] = alias.target_path.as_slice() else {
+                return None;
+            };
+            if root != "rust" {
+                return None;
+            }
+            Some((&alias.target_path, rust_path))
+        } else {
+            None
         };
         if alias.is_none() {
             for declaration in &declarations {
@@ -300,12 +301,6 @@ impl TypeChecker {
                 remapping.extend(self.record_type_remapping(library, source_module, &spellings, &mut Vec::new())?);
             }
         }
-        let public_path = std::iter::once(admitted.name.clone())
-            .chain(module_path.iter().cloned())
-            .chain(std::iter::once(member.to_owned()))
-            .collect::<Vec<_>>();
-        let namespace = self.loaves.public_namespace(library, module_path).ok()??;
-        let exports: Vec<ExportIdentity> = serde_json::from_value(namespace.get("identities")?.clone()).ok()?;
         let (mut kind, canonical) = match declarations.as_slice() {
             [declaration] => {
                 let matching = exports
@@ -352,12 +347,48 @@ impl TypeChecker {
         })
     }
 
+    /// Fetch authored overloads in the namespace's declaration order, with defaults in their own checked values.
+    fn record_member_declarations(
+        &self,
+        library: &str,
+        public_path: &[String],
+        source_path: &[String],
+        exports: &[ExportIdentity],
+    ) -> Option<Vec<Arc<ApiDeclaration>>> {
+        let mut selected = exports
+            .iter()
+            .filter(|export| export.public_path == public_path)
+            .peekable();
+        if selected
+            .peek()
+            .is_some_and(|export| export.kind == ExportIdentityKind::Alias)
+        {
+            let qualified = source_path.join("::");
+            let signatures = self
+                .loaves
+                .declaration_facts(library, DeclarationFacet::Signature, &qualified)
+                .ok()??;
+            let [value] = signatures.as_slice() else { return None };
+            let declaration = serde::Deserialize::deserialize(value).ok()?;
+            return Some(vec![Arc::new(declaration)]);
+        }
+        selected
+            .filter(|export| export.source_path == source_path)
+            .map(|export| {
+                let canonical = export.canonical.as_ref()?.hydrate()?;
+                let key = declaration_key(&canonical, export.source_signature.clone())?;
+                self.loaves.scoped_declaration(library, &key).ok()?
+            })
+            .collect::<Option<Vec<_>>>()
+            .filter(|declarations| !declarations.is_empty())
+    }
+
     /// The overload set the function declarations `overloads` publish at `public_path`, each candidate with its own
     /// identity among `exports`, the namespace's identities, in declaration order, and the set's one identity when
     /// every candidate shares it, as the manifest route selects them. `None` when a declaration is no function.
     fn record_overloads(
         &self,
-        overloads: &[ApiDeclaration],
+        overloads: &[Arc<ApiDeclaration>],
         exports: Vec<ExportIdentity>,
         public_path: &[String],
         source_path: &[String],
@@ -369,7 +400,7 @@ impl TypeChecker {
         let identities = graph.identities_for_public_source_path(public_path, source_path);
         let mut candidates = Vec::with_capacity(overloads.len());
         for (index, declaration) in overloads.iter().enumerate() {
-            if !matches!(declaration, ApiDeclaration::Function(_)) {
+            if !matches!(declaration.as_ref(), ApiDeclaration::Function(_)) {
                 return None;
             }
             let SymbolKind::Function(info) = self.symbol_kind_from_api_declaration(None, declaration)? else {
@@ -389,43 +420,6 @@ impl TypeChecker {
             .or_else(|| graph.canonical_for_public_path(public_path));
         Some((SymbolKind::FunctionOverloads(candidates), canonical))
     }
-}
-
-/// The declarations the `signatures` records of one name describe, in declaration order, each with the defaults of its
-/// own `defaults` record put back. An overload's default record names the overload it belongs to; `None` when one
-/// names none, as in a set converted before it did, or when a record does not decode.
-fn restored_declarations(signatures: &[Value], defaults: &[Value]) -> Option<Vec<ApiDeclaration>> {
-    if let [signature] = signatures {
-        if defaults.len() > 1 {
-            return None;
-        }
-        let declaration = serde_json::from_value(restored_declaration(signature.clone(), defaults.first())).ok()?;
-        return Some(vec![declaration]);
-    }
-    let mut by_overload = std::collections::BTreeMap::new();
-    for record in defaults {
-        let entries = record.as_array()?;
-        let overload = entries.first()?.get(OVERLOAD_FIELD)?.as_u64()?;
-        if entries
-            .iter()
-            .any(|entry| entry.get(OVERLOAD_FIELD).and_then(Value::as_u64) != Some(overload))
-            || !usize::try_from(overload).is_ok_and(|overload| overload < signatures.len())
-            || by_overload.insert(overload, record).is_some()
-        {
-            return None;
-        }
-    }
-    signatures
-        .iter()
-        .zip(0u64..)
-        .map(|(signature, overload)| {
-            serde_json::from_value(restored_declaration(
-                signature.clone(),
-                by_overload.get(&overload).copied(),
-            ))
-            .ok()
-        })
-        .collect()
 }
 
 /// The members a namespace record publishes under `name`.

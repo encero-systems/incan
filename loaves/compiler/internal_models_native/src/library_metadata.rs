@@ -76,7 +76,7 @@ pub struct LibraryMetadata {
 
 /// Write the typed library record, binding it to the full description hash used by admission.
 pub fn encode_library_metadata(value: LibraryMetadata) -> Result<Vec<u8>, String> {
-    let mut encoded = schema()?.to_vec();
+    let mut encoded = library_metadata_schema_hash()?.to_vec();
     encoded.extend(encode_graph_row(ROOT, &DESCRIPTION, value.into_fields())?);
     Ok(encoded)
 }
@@ -110,12 +110,12 @@ pub fn library_metadata_hash(encoded: &[u8], key: &str, canonical: bool) -> Resu
     };
     let hash = value_hash(Value::Record(fields), &projection, &mut operation_budget(0)?, false)
         .map_err(|error| internal_models_bindings::crumb_message(&error))?;
-    Ok((schema()?, hash.digest))
+    Ok((library_metadata_schema_hash()?, hash.digest))
 }
 
 /// Authenticate the full declared shape before projecting any library fields.
 fn admitted_fields(encoded: &[u8], key: &str) -> Result<Vec<ValueField>, String> {
-    let expected = schema()?;
+    let expected = library_metadata_schema_hash()?;
     let (actual, encoded) = encoded.split_at_checked(expected.len()).ok_or_else(|| {
         format!(
             "truncated schema for record `{key}` (library), expected {}",
@@ -133,8 +133,13 @@ fn admitted_fields(encoded: &[u8], key: &str) -> Result<Vec<ValueField>, String>
 }
 
 /// Reuse the registered library description hash across all publications and lookups.
-fn schema() -> Result<&'static [u8], String> {
+pub fn library_metadata_schema_hash() -> Result<&'static [u8], String> {
     SCHEMA.as_ref().map(Vec::as_slice).map_err(Clone::clone)
+}
+
+/// Return the selector of the library metadata description used in a Crumb reference envelope.
+pub fn library_metadata_schema_selector() -> &'static [u8] {
+    ROOT
 }
 
 impl LibraryMetadata {

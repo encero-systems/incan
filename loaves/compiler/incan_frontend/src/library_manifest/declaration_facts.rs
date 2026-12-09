@@ -17,6 +17,7 @@ pub(super) struct DeclarationFacts<'a> {
     library: &'a str,
     keys: BTreeMap<CanonicalSymbolId, LibraryDeclarationKey>,
     roots: BTreeMap<LibraryDeclarationKind, BTreeMap<&'a str, Vec<CanonicalSymbolId>>>,
+    rust_aliases: BTreeMap<&'a str, &'a LibraryDeclarationKey>,
     api: BTreeMap<ApiSource<'a>, &'a ApiDeclaration>,
     executable: Option<&'a BTreeMap<CanonicalSymbolId, ExecutableDeclarationFacts>>,
 }
@@ -50,6 +51,7 @@ impl<'a> DeclarationFacts<'a> {
             library: &manifest.name,
             keys,
             roots,
+            rust_aliases: rust_alias_targets(manifest),
             api: api_source_index(api),
             executable,
         }
@@ -61,6 +63,11 @@ impl<'a> DeclarationFacts<'a> {
             return None;
         };
         Some(identity)
+    }
+
+    /// Resolve a checked Incan re-export to the exact Rust definition that won its original lookup.
+    pub(super) fn rust_alias(&self, name: &str) -> Option<&LibraryDeclarationKey> {
+        self.rust_aliases.get(name).copied()
     }
 
     /// Derive the stable key used by both a declaration and the references to it.
@@ -133,6 +140,26 @@ impl<'a> DeclarationFacts<'a> {
     }
 }
 
+/// Borrow the rustc declaration witnesses already selected during checking for authored Rust re-exports.
+fn rust_alias_targets(manifest: &LibraryManifest) -> BTreeMap<&str, &LibraryDeclarationKey> {
+    let Some(abi) = &manifest.rust_abi else {
+        return BTreeMap::new();
+    };
+    manifest
+        .exports
+        .aliases
+        .iter()
+        .filter_map(|alias| {
+            let (root, path) = alias.target_path.split_first()?;
+            if root != "rust" {
+                return None;
+            }
+            let definition = &abi.declarations.get(&path.join("::"))?.definition;
+            Some((alias.name.as_str(), definition))
+        })
+        .collect()
+}
+
 /// Index the documentation-free checked declarations once so a scoped export opens only its original shape.
 fn api_source_index(api: Option<&CheckedApiMetadataPackage>) -> BTreeMap<ApiSource<'_>, &ApiDeclaration> {
     api.into_iter()
@@ -170,7 +197,7 @@ fn declaration_span(declaration: &ApiDeclaration) -> HirSourceSpan {
 }
 
 /// Only compiler-owned library declarations produce Incan record identities.
-fn declaration_key(
+pub(crate) fn declaration_key(
     identity: &CanonicalSymbolId,
     signature: Option<DeclarationSignature>,
 ) -> Option<LibraryDeclarationKey> {

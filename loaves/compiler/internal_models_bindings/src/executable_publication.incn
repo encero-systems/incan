@@ -13,6 +13,18 @@ from std.primitives.crumb.values import Metadata, MetadataEntry, Value, ValueFie
 from std.primitives.views import MappedFile
 
 const VALUE_FIELD: bytes = b"value_"
+const LOAF_PUBLICATION: bytes = b"libpub\x00"
+const LOAF_PUBLICATION_MODEL: str = "compiler.library.publication/3"
+
+
+pub def encode_library_header(value: Metadata) -> Result[bytes, str]:
+    """Write the selected library's transport identity and content receipts under the publication model."""
+    return encode_executable_publication(LOAF_PUBLICATION, LOAF_PUBLICATION_MODEL, value)
+
+
+pub def decode_library_header(data: bytes) -> Result[Metadata, str]:
+    """Read the typed publication header without opening declarations or bodies."""
+    return decode_executable_publication(LOAF_PUBLICATION, LOAF_PUBLICATION_MODEL, data)
 
 
 pub def encode_executable_publication(selector: bytes, path: str, value: Metadata) -> Result[bytes, str]:
@@ -45,8 +57,8 @@ pub def decode_executable_publication(selector: bytes, path: str, bytes: bytes) 
             return read_metadata(value, 0, budget).map_err((error) => error.message())
 
 
-def publication_description(selector: bytes, path: str) -> Description:
-    """Define the compiler's nominal envelope around one checked projection."""
+pub def publication_description(selector: bytes, path: str) -> Description:
+    """Describe the nominal envelope shared by the checked projection writer and reader."""
     field = Metadata.Map([
         MetadataEntry(key="id", value=Metadata.Binary(VALUE_FIELD)),
         MetadataEntry(key="name", value=Metadata.Text("value")),

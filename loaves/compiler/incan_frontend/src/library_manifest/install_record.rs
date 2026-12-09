@@ -15,7 +15,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::compiler_records::{CompilerRecord, RecordFamily, record_address};
+use super::compiler_records::{CompilerRecord, RecordFamily, record_address, scoped_record_address};
 use super::executable_surface::ExecutableSurface;
 use super::fact_set::{PathLookup, PublishedFactSet};
 use super::{
@@ -60,10 +60,10 @@ fn open_install(
     Ok((record, set))
 }
 
-/// A path Loaf's checked install record and the exact named lookups it authorizes.
+/// A checked path publication's named values and optional compilation install record.
 #[derive(Debug)]
 pub(crate) struct PathInstallFacts {
-    pub(crate) record: Arc<LoafInstallRecord>,
+    pub(crate) record: Option<Arc<LoafInstallRecord>>,
     /// The producer's authenticated ABI index also answers explicit Rust re-exports.
     pub(crate) indexed_rust_reexports: bool,
     /// The manifest format covered by the Rust re-export index and a complete public namespace directory.
@@ -101,12 +101,12 @@ impl PathExecutableValues<'_> {
 }
 
 impl PathInstallFacts {
-    /// Open the exact install row and derive the checked lookup from the admitted directory.
+    /// Derive the checked lookup from its directory. Compiled publications additionally bind it to their install row.
     pub(crate) fn read(
         manifest_path: &Path,
         name: &str,
         manifest_digest: &str,
-        expected_digest: &str,
+        expected_digest: Option<&str>,
     ) -> Result<Self, LibraryManifestError> {
         #[derive(Deserialize)]
         struct InstallValue {
@@ -117,20 +117,41 @@ impl PathInstallFacts {
             indexed_rust_reexports: bool,
             rust_reexport_manifest_format: Option<u32>,
         }
-        let (value, set) = open_install(manifest_path, name, manifest_digest, expected_digest)?;
-        let install: InstallValue = crate::library_manifest::fact_value::decode(&value.value)?;
+        let (install, set): (Option<InstallValue>, _) = if let Some(expected_digest) = expected_digest {
+            let (value, set) = open_install(manifest_path, name, manifest_digest, expected_digest)?;
+            tracing::trace!(target: "incan::invocation", phase = "path_install_record",
+                loaf = name, key = %value.key(), revision = expected_digest, bytes = value.value.len());
+            (Some(crate::library_manifest::fact_value::decode(&value.value)?), set)
+        } else {
+            let digest = manifest_digest.strip_prefix("sha256:").unwrap_or(manifest_digest);
+            let (set, _) = PublishedFactSet::open_for_read(manifest_path, digest)?;
+            (None, set)
+        };
         let (lookup, digest) = set.named_lookup()?;
-        if digest != install.path_lookup_digest {
-            return Err(LibraryManifestError::Invalid(format!(
-                "named records of `{name}` disagree with their selected content identity"
-            )));
-        }
-        tracing::trace!(target: "incan::invocation", phase = "path_install_record",
-            loaf = name, key = %value.key(), revision = expected_digest, bytes = value.value.len());
+        let (record, indexed_rust_reexports, rust_reexport_manifest_format) = match install {
+            Some(install) if install.path_lookup_digest == digest => {
+                if install.record.schema != INSTALL_RECORD_SCHEMA {
+                    return Err(LibraryManifestError::Invalid(
+                        "unsupported install record schema".into(),
+                    ));
+                }
+                (
+                    Some(Arc::new(install.record)),
+                    install.indexed_rust_reexports,
+                    install.rust_reexport_manifest_format,
+                )
+            }
+            Some(_) => {
+                return Err(LibraryManifestError::Invalid(format!(
+                    "named records of `{name}` disagree with their selected content identity"
+                )));
+            }
+            None => (None, false, None),
+        };
         Ok(Self {
-            record: Arc::new(install.record),
-            indexed_rust_reexports: install.indexed_rust_reexports,
-            rust_reexport_manifest_format: install.rust_reexport_manifest_format,
+            record,
+            indexed_rust_reexports,
+            rust_reexport_manifest_format,
             lookup,
             set: Mutex::new(set),
         })
@@ -150,6 +171,25 @@ impl PathInstallFacts {
             .map(|&slot| self.decode_lookup_value(slot))
             .collect::<Result<Vec<_>, _>>()
             .map(Some)
+    }
+
+    /// Fetch only the authenticated scoped declaration named by the checked consumer.
+    pub(crate) fn scoped_declaration(
+        &self,
+        key: &internal_models_native::library_declaration_rows::LibraryDeclarationKey,
+    ) -> Result<Option<crate::api_metadata::ApiDeclaration>, LibraryManifestError> {
+        let address = scoped_record_address(key);
+        let mut set = self
+            .set
+            .lock()
+            .map_err(|_| LibraryManifestError::Invalid("record directory lock failed".into()))?;
+        let bytes = set
+            .read(&address)
+            .map_err(|error| LibraryManifestError::Invalid(error.to_string()))?;
+        drop(set);
+        bytes
+            .map(|value| super::fact_value::decode_scoped(key, &value))
+            .transpose()
     }
 
     /// Select the complete path executable product, or recognize a preceding publisher that supplied none of it.
