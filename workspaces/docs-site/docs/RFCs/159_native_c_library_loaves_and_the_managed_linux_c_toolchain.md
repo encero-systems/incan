@@ -93,6 +93,7 @@ defines = { ZSTD_MULTITHREAD = "1" }
 [c.configurations.legacy-dictbuilder]
 extends = "default"
 sources = ["lib/legacy/*.c", "lib/dictBuilder/*.c"]
+include = ["lib/legacy"]
 defines = { ZSTD_LEGACY_SUPPORT = "1" }
 ```
 
@@ -153,7 +154,7 @@ Units for Apple and Windows targets are built by registry builders (RFC 125's `r
 1. A Loaf with a `[c]` table carries a C facet. A C facet must name exactly one `library` (the archive's link name), its `public-headers`, and at least one `[[c.compile]]` entry. A Loaf may carry a C facet alongside other facets under RFC 117's rules for non-overlapping source roots.
 2. Each `[[c.compile]]` entry names source files or globs relative to the Loaf root, an optional `target` predicate in RFC 119's predicate grammar, and optional per-entry `include` and `defines`. Globs are expanded once, at publication, into the exact file list the source Loaf records; a consumer never expands a glob.
 3. Source files are C (`.c`), assembly (`.S`, `.s`) or C++ (`.cc`, `.cpp`, `.cxx`) compiled into an archive with a C interface. Any other file kind in a compile entry is refused.
-4. A **configuration** is a named set of preprocessor definitions and additional sources. `default` must exist. A configuration may `extend` exactly one other configuration; the result is that configuration's definitions and sources plus its own, and redefining an inherited definition is refused rather than overridden.
+4. A **configuration** is a named set of preprocessor definitions, additional include roots and additional sources. `default` must exist. A configuration may `extend` exactly one other configuration; the result is that configuration's definitions, include roots and sources plus its own, and redefining an inherited definition is refused rather than overridden. A configuration's include roots apply to every source compiled in it, after the facet's roots and the roots it inherits, in that order; this is how two configurations of one library differ in include structure, which binding matching compares.
 5. A C facet must not declare compiler flags beyond definitions, include roots, the language standard (`std = "c11"` and its kind) and target predicates. Optimization level and debug information follow the plan's profile, and code-generation options follow the toolchain release and target; a facet cannot change them.
 6. A C facet must not name an absolute path, an environment variable, a host tool, or a library outside the Loaf. A compile that reads a file outside the Loaf root, the facet's declared include roots, the toolchain release or the target's platform files is refused.
 
