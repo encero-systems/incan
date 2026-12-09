@@ -19,7 +19,7 @@ from intake import ManifestReader, load_project
 from installation_codec import PROFILE, Installation, StandardManifest, decode, encode, readable_profiles
 from jec import begin as begin_work, record as record_work
 from observation import observe
-from compiler_facts import fact_identity
+from compiler_facts import fact_identity, rust_fact_files, rust_fact_identity
 from apple_sdk import selected_sdk
 from files import json_text
 from unit_publication import published_identity
@@ -372,12 +372,16 @@ def capture(
     captured = capture_documents(directory, toolchain)?
     paths.extend(captured.paths)
     stamps.extend(captured.stamps)
+    # A cached installation page certifies the exact members of each selected Rust record set.
+    for file in rust_fact_files([path for path in toolchain.rust_abi if Path(path).suffix() == ".incnlib"]):
+        paths.append(file)
+        stamps.append(observe(Path(file))?.stamp)
     # 3. A page whose inputs changed while it was read describes no single generation.
     observations = one_stamp_per_path(paths, stamps)?
     ordered = sorted([path for path in observations.keys()])
     mut installed = toolchain.installed()
     installed.compiler_facts = [fact_identity(Path(toolchain.driver))?]
-    installed.compiler_facts.extend([fact_identity(Path(path))? for path in toolchain.rust_abi])
+    installed.compiler_facts.extend([rust_fact_identity(Path(path))? for path in toolchain.rust_abi])
     installed.driver_observation = observe(Path(toolchain.driver))?.stamp
     mut documents = captured.documents.clone()
     if driver_profiles(installed, documents)?.plan_selection:

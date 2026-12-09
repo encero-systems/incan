@@ -22,6 +22,7 @@ from home_paths import qualify_generation
 from pub::incan_platform.toolchain_location import active_generation
 from json_fields import array_value, required_items, required_text, string_value
 from toolchain_types import GRAPH_EXECUTABLE_FIELD
+from compiler_facts import rust_fact_files, rust_fact_members
 from toolchain import (
     NativeCrate,
     TOOLCHAIN_SCHEMA,
@@ -330,12 +331,18 @@ def stage_c_toolchain(toolchain: Toolchain, stage: Path) -> Result[list[Tuple[st
 
 
 def stage_abi_caches(caches: list[str], stage: Path) -> Result[list[str], str]:
-    """Link each Rust ABI cache into the stage's `rust-abi` directory; the toolchain-relative paths."""
+    """Stage complete record sets with sibling crate directories so re-exports keep their definition references."""
     mut relatives: list[str] = []
-    for path in caches:
-        relative = "rust-abi/" + Path(path).name()
-        link_file(Path(path), stage.joinpath(relative))?
-        relatives.append(relative)
+    for cache in caches:
+        marker = Path(cache)
+        mut directory = "rust-abi"
+        if marker.suffix() == ".incnlib":
+            name = marker.parent().name()
+            generation = marker.parent().parent().name()
+            directory = f"{directory}/{generation}/{name}"
+        for member in rust_fact_members(marker):
+            link_file(member, stage.joinpath(f"{directory}/{member.name()}"))?
+        relatives.append(f"{directory}/{marker.name()}")
     return Ok(relatives)
 
 
@@ -1030,7 +1037,7 @@ pub def admit_archive_member(path: str) -> Result[None, str]:
 
 def verify_contents(toolchain: Toolchain) -> Result[None, str]:
     """Refuse incomplete archives before invoking the driver or replacing an installed closure."""
-    mut files = [toolchain.driver, toolchain.registry_units] + toolchain.rust_abi
+    mut files = [toolchain.driver, toolchain.registry_units] + rust_fact_files(toolchain.rust_abi)
     if toolchain.registry_lock != "":
         files.append(toolchain.registry_lock)
     if toolchain.c_compiler != "":

@@ -282,7 +282,7 @@ pub def run(relink: Relink) -> Result[DriverBuild, str]:
         relink_installed_home(relink, relinked)?
     else:
         # A release relinks into its own candidate home, which it finishes itself.
-        driver = install_driver(toolchain, built.executable, built.companion, sysroot, standard_abi, schema)?
+        driver = install_driver(toolchain, built.executable, built.companion, sysroot, standard_rust_records, schema)?
         println(f"{relink.profile} driver installed: {driver.0}")
         finish_relink(relink, helper, compiler_home)?
     ended = started.elapsed().as_secs_f64()
@@ -431,7 +431,12 @@ def build_candidate(building: Relink, relinked: InstalledRelink) -> Result[Path,
     supply = read_registry_supply(building.repo, building.repo)?
     prepare_seed_registry(toolchain, supply.pins, supply.offers, target)?
     driver = install_driver(
-        toolchain, relinked.built.executable, relinked.built.companion, relinked.sysroot, standard_abi, relinked.schema,
+        toolchain,
+        relinked.built.executable,
+        relinked.built.companion,
+        relinked.sysroot,
+        standard_rust_records,
+        relinked.schema,
     )?
     println(f"{building.profile} driver installed in the candidate: {driver.0}")
     if building.readmit:
@@ -901,13 +906,13 @@ pub def install_driver(
     built: Path,
     companion: Path,
     sysroot: str,
-    extract_abi: (Path, str, Path) -> Result[None, str],
+    extract_records: (Path, str, Path) -> Result[None, str],
     schema: str = "",
 ) -> Result[Path, str]:
     """
     Materialize one immutable driver generation before selecting it in the toolchain manifest.
 
-    A new development linker makes a new generation, including when the driver bytes agree. Select ABI bytes
+    A new development linker makes a new generation, including when the driver bytes agree. Select the Rust facts
     extracted from the current sysroot before changing the manifest. Earlier selected outputs stay reachable. The
     manifest names the unit schema the driver reads, `schema`, so Oven writes it Crumb unit descriptions only when it
     writes that schema itself.
@@ -932,11 +937,11 @@ pub def install_driver(
         place_pair_member(companion, linker, companion_digest)?
     if not driver_present:
         place_pair_member(built, driver, driver_digest)?
-    abi = publish_standard_abi(toolchain.joinpath("rust-abi"), driver, sysroot, extract_abi)?
+    abi = publish_standard_records(toolchain.joinpath("rust-abi"), driver, sysroot, extract_records)?
     # Manifest paths stay relative so a copied or moved home still selects both installed siblings.
     mut fields = json_result(manifest.expect_object())?
     fields["driver"] = JsonValue.string(f"bin/{driver.name()}")
-    fields["rust_abi"] = JsonValue.array([JsonValue.string(f"rust-abi/{abi.name()}")])
+    fields["rust_abi"] = JsonValue.array([JsonValue.string(f"rust-abi/{path}") for path in abi])
     fields["codegraph_on_request"] = JsonValue.bool(true)
     fields["closure_anchors"] = JsonValue.bool(true)
     fields["search_index_crumb"] = JsonValue.bool(true)
@@ -987,27 +992,51 @@ def place_pair_member(source: Path, destination: Path, expected: str) -> Result[
     return io_result(destination.hardlink_to(staged))
 
 
-def publish_standard_abi(
-    directory: Path, driver: Path, sysroot: str, extract: (Path, str, Path) -> Result[None, str],
-) -> Result[Path, str]:
-    """
-    Extract one fresh standard ABI for the selected sysroot and publish it by its complete content digest.
+const STANDARD_RUST_LIBRARIES: FrozenList[str] = ["alloc", "core", "std"]
 
-    A sysroot's location and the driver pair cannot certify the metadata read by the extractor.
+
+def publish_standard_records(
+    directory: Path, driver: Path, sysroot: str, extract: (Path, str, Path) -> Result[None, str],
+) -> Result[list[str], str]:
+    """
+    Publish one immutable group of Rust library record sets for the selected sysroot.
+
+    Aliases can reach another crate in this group. Keep those crate directories together and identify the group
+    by the complete membership and content of its files.
     """
     selected = io_result(Path(sysroot).resolve())?
     make_directory(directory)?
-    temporary = io_result(TemporaryDirectory.try_new_with(".relink-abi-", "", Some(directory)))?
-    staged = temporary.path().joinpath("std.rustabi")
+    temporary = io_result(TemporaryDirectory.try_new_with(".relink-rust-records-", "", Some(directory)))?
+    staged = temporary.path().joinpath("records")
     extract(driver, selected.0, staged)?
-    expected = digest(staged)?
-    installed = directory.joinpath(f"std-{expected}.rustabi")
-    if installed.exists() or installed.is_symlink():
-        if installed.is_symlink() or not installed.is_file() or digest(installed)? != expected:
-            return Err(f"standard Rust ABI conflicts with an installed generation: {installed.0}")
-    else:
-        io_result(installed.hardlink_to(staged))?
-    return Ok(installed)
+    libraries = sorted([entry.name() for entry in io_result(staged.iterdir())?])
+    if libraries != [library for library in STANDARD_RUST_LIBRARIES]:
+        return Err(f"standard Rust extraction must publish alloc, core and std: {libraries}")
+    members = standard_record_members(staged, libraries)?
+    inventory = "\n".join([f"{member} {expected}" for member, expected in members])
+    generation = "records-" + hexlify(sha256.digest(inventory.encode("utf-8")))
+    for member, expected in members:
+        installed = directory.joinpath(generation).joinpath(member)
+        if installed.exists() or installed.is_symlink():
+            if installed.is_symlink() or not installed.is_file() or digest(installed)? != expected:
+                return Err(f"standard Rust ABI conflicts with installed records: {installed.0}")
+        else:
+            make_directory(installed.parent())?
+            io_result(installed.hardlink_to(staged.joinpath(member)))?
+    return Ok([f"{generation}/{name}/{name}.incnlib" for name in libraries])
+
+
+def standard_record_members(staged: Path, libraries: list[str]) -> Result[list[tuple[str, str]], str]:
+    """Bind all members of each published Rust record set before making any installed reference visible."""
+    mut members: list[tuple[str, str]] = []
+    for name in libraries:
+        for extension in ["incnlib", "incnfacts", "incnrecords"]:
+            member = f"{name}/{name}.{extension}"
+            path = staged.joinpath(member)
+            if not path.is_file() or path.is_symlink():
+                return Err(f"standard Rust extraction omitted file `{member}`")
+            members.append((member, digest(path)?))
+    return Ok(members)
 
 
 pub def driver_unit_schema(driver: Path) -> Result[str, str]:
@@ -1022,8 +1051,8 @@ pub def driver_unit_schema(driver: Path) -> Result[str, str]:
     return Err(f"the built driver does not name the unit schema it reads: {driver.0}: {detail}")
 
 
-def standard_abi(driver: Path, sysroot: str, abi: Path) -> Result[None, str]:
-    """Verify the installed driver against its selected sysroot before extracting the standard Rust ABI."""
+def standard_rust_records(driver: Path, sysroot: str, directory: Path) -> Result[None, str]:
+    """Verify the installed driver against its selected sysroot before extracting its Rust library records."""
     mut identity = Command.new(driver.0)
     identity.arg("--identity").arg(sysroot).env_remove("RUSTC_BOOTSTRAP")
     verified = identity.output().map_err((error) => f"cannot run {driver.0}: {error.to_string()}")?
@@ -1031,7 +1060,10 @@ def standard_abi(driver: Path, sysroot: str, abi: Path) -> Result[None, str]:
         detail = RustString.from_utf8_lossy(verified.stderr).into_owned()
         return Err(f"standard Rust ABI driver identity failed: {detail}")
     mut command = Command.new(driver.0)
-    command.arg("--rust-abi").arg(sysroot).arg(abi.0).arg("std").arg("core").arg("alloc").env_remove("RUSTC_BOOTSTRAP")
+    command.arg("--rust-library-records").arg(sysroot).arg(directory.0)
+    for name in STANDARD_RUST_LIBRARIES:
+        command.arg(name)
+    command.env_remove("RUSTC_BOOTSTRAP")
     output = command.output().map_err((error) => f"cannot run {driver.0}: {error.to_string()}")?
     if output.status.success():
         return Ok(None)

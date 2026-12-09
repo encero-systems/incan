@@ -38,7 +38,7 @@ from frozen_inputs import observation as frozen_observation
 from source_identity import absent_inputs, entry_scope, source_inputs
 from standard_producers import stale_standard_refusal
 from unit_sources import SourceGraph, recorded_imports, source_graph
-from compiler_facts import admit_fact, fact_identity
+from compiler_facts import admit_fact, fact_identity, rust_fact_identity
 from compiler_observations import CompilerObservations
 from rust_target import compiler_version, deployment_target, inherited_deployment_selection
 from apple_sdk import selected_sdk
@@ -436,7 +436,7 @@ pub def cache_identities(caches: list[str]) -> Result[list[str], str]:
     """Read admitted Rust-fact digests in canonical order, independently of their installation paths."""
     mut inputs: list[str] = []
     for path in caches:
-        inputs.append(fact_identity(Path(path))?)
+        inputs.append(rust_fact_identity(Path(path))?)
     return Ok(sorted(inputs))
 
 

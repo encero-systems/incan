@@ -15,6 +15,9 @@ const PATHS: &[u8] = b"libidx\0";
 const INTERNED_PATHS: &[u8] = b"libkey\0";
 const SYMBOLS: &[u8] = b"libsym\0";
 const BLOCKS: &[u8] = b"libblk\0";
+const FACT_RANGES: &[u8] = b"libfac\0";
+const FACT_RANGE_MODEL: &str = "incan.library.fact_ranges/1";
+const FACT_RANGE_LAYOUT: &str = "list<tuple<u32,u64,binary,binary,u64>>";
 const VALUES: &[u8] = b"values";
 const PAGE_INDEX: &[u8] = b"CRMBidx\x01";
 // At 2,048 compact index cells, the page's cell offsets fit in two bytes. Continue accepting the earlier pages.
@@ -23,6 +26,47 @@ const PAGE_ENTRIES: usize = 4096;
 
 /// A kind slot, identity symbol, block, offset and byte length. Source path projections use kind slot zero.
 pub type InternedIndexEntry = (u32, u32, u32, u32, u32);
+
+/// One archive address and its byte proof. The two fixed-size digests are binary, and extents are contiguous.
+pub type FactRange = (u32, u64, [u8; 32], [u8; 32], u64);
+
+/// Store one kind slot, ordinal, identity, revision and extent for each member.
+pub fn encode_fact_ranges(ranges: Vec<FactRange>) -> Result<Vec<u8>, String> {
+    let rows = ranges
+        .into_iter()
+        .map(|(kind, index, name, revision, length)| {
+            Value::Tuple(vec![
+                unsigned(u64::from(kind)),
+                unsigned(index),
+                Value::Binary(name.to_vec()),
+                Value::Binary(revision.to_vec()),
+                unsigned(length),
+            ])
+        })
+        .collect();
+    write(FACT_RANGES, FACT_RANGE_MODEL, FACT_RANGE_LAYOUT, rows)
+}
+
+/// Decode directory coordinates without interpreting the records they describe.
+pub fn decode_fact_ranges(encoded: &[u8]) -> Result<Vec<FactRange>, String> {
+    read(FACT_RANGES, FACT_RANGE_MODEL, FACT_RANGE_LAYOUT, encoded)?
+        .into_iter()
+        .map(|row| {
+            let Value::Tuple(fields) = row else {
+                return Err("invalid library fact range".into());
+            };
+            let Ok([kind, index, Value::Binary(name), Value::Binary(revision), length]) =
+                <[Value; 5]>::try_from(fields)
+            else {
+                return Err("invalid library fact range fields".into());
+            };
+            let kind = u32::try_from(decode_unsigned(kind)?).map_err(|error| error.to_string())?;
+            let name = name.try_into().map_err(|_| "invalid library fact name digest")?;
+            let revision = revision.try_into().map_err(|_| "invalid library fact revision")?;
+            Ok((kind, decode_unsigned(index)?, name, revision, decode_unsigned(length)?))
+        })
+        .collect()
+}
 
 /// Encode compact key slots and their byte ranges in bounded Crumb index pages.
 pub fn encode_interned_library_index(entries: Vec<InternedIndexEntry>) -> Result<Vec<u8>, String> {

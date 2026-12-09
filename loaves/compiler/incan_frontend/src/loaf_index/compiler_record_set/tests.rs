@@ -869,15 +869,15 @@ fn check_released_path_install(
 
     let facts = fs::read(&facts_path)?;
     let mut corrupt: serde_json::Value = serde_json::from_slice(&facts)?;
-    corrupt["path_named_records"] = "{}".into();
+    corrupt["record_directory"] = "invalid".into();
     fs::write(&facts_path, serde_json::to_vec(&corrupt)?)?;
     assert!(
-        open_path_dependency(directory)?
-            .executable_surface()
+        open_path_dependency(directory)
+            .and_then(|dependency| dependency.executable_surface())
             .is_err_and(|error| {
                 error
                     .to_string()
-                    .contains("disagree with their selected content identity")
+                    .contains("record directory digest differs from its publication receipt")
             })
     );
     fs::write(&facts_path, facts)?;
