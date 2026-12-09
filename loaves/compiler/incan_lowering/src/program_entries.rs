@@ -6,9 +6,9 @@ use std::sync::Arc;
 
 use incan_mir_plan_native::{
     AdmittedFunction, AdmittedPlacement, Carrier, EnumDeclaration, EventPosition, EventReference, ExternalFunction,
-    Function, FunctionSlot, GenericEnumDeclaration, GenericModelDeclaration, ModelDeclaration, NominalReference,
-    PlanExport, PlanType, SourceSpan, UnitNominals, carrier_position, is_carrier_index, open_lowering_event,
-    resolve_nominals, source_span, unresolved_nominal,
+    Function, FunctionSlot, GenericEnumDeclaration, GenericModelDeclaration, ModelDeclaration, NominalReference, Plan,
+    PlanExport, PlanType, SourceSpan, UnitNominals, open_lowering_event, resolve_nominals, source_span,
+    unresolved_nominal,
 };
 use incan_semantics_core::body_ir::{Body, BodyIrModule};
 use incan_semantics_core::{
@@ -17,6 +17,7 @@ use incan_semantics_core::{
 use internal_models_native::namespace_layout_records::PlanFrameWitness;
 
 use crate::async_::{async_entry, async_test_name, boxed_future_constructor, evaluator_name};
+use crate::body_index::BodyIndex;
 use crate::body_positions::indexed_body_positions;
 use crate::checked_values::{indexed_location, location};
 use crate::classes::{body_module_identity, function_name, is_program_entry};
@@ -1017,13 +1018,13 @@ fn validate_retained_entry_body(context: &BodyIrModule, identity: &CanonicalSymb
 }
 
 /// Keep the unit's checked selector order while resolving canonical entries to their native wrappers.
-pub fn selected_program_entries(context: &BodyIrModule) -> Result<Vec<String>, String> {
+fn selected_program_entries(context: &BodyIrModule, bodies: &BodyIndex) -> Result<Vec<String>, String> {
     let mut entries = Vec::new();
     for identity in &context.program_entrypoints {
-        match context
-            .bodies
-            .iter()
-            .find(|body| body.canonical.as_ref() == Some(identity))
+        match bodies
+            .positions(identity)
+            .first()
+            .and_then(|position| context.bodies.get(*position))
         {
             Some(body) => entries.push(function_name(context, body)),
             None => return Err("selected program entry has no retained body".into()),
@@ -1068,36 +1069,84 @@ fn append_async_entry(
     Ok(())
 }
 
+/// The few selected source names a complete native Plan needs after releasing its checked context.
+pub(crate) struct PlanEntries<'a> {
+    tests: Vec<SelectedTest<'a>>,
+    programs: Result<Option<Vec<String>>, String>,
+}
+
+/// One requested test name and the ordered authored frames under that name in its declaring module.
+struct SelectedTest<'a> {
+    name: &'a str,
+    frames: Vec<(String, String)>,
+}
+
+impl<'a> PlanEntries<'a> {
+    /// Select entry frames by checked owner and keep only their native names across the Plan fold.
+    pub(crate) fn select(
+        context: &BodyIrModule,
+        bodies: &BodyIndex,
+        entry_owner: &str,
+        kind: &str,
+        tests: &'a [String],
+    ) -> Result<Self, String> {
+        let positions = bodies.modules()?.get(entry_owner).map_or(&[][..], Vec::as_slice);
+        let frames = positions.iter().map(|position| &context.bodies[*position]);
+        let tests = tests
+            .iter()
+            .map(|name| SelectedTest {
+                name,
+                frames: frames
+                    .clone()
+                    .filter(|body| body.name == *name)
+                    .map(|body| (function_name(context, body), evaluator_name(context, body)))
+                    .collect(),
+            })
+            .collect();
+        let programs = if kind != "program" {
+            Ok(Some(Vec::new()))
+        } else if frames.clone().any(|body| is_program_entry(context, body)) {
+            selected_program_entries(context, bodies).map(Some)
+        } else if frames.clone().any(|body| body.name == "main") {
+            Err("unsupported Body IR selected main representation".into())
+        } else {
+            Ok(None)
+        };
+        Ok(Self { tests, programs })
+    }
+
+    /// Bind the selected names to their finalized native signatures and retain a complete program when present.
+    pub(crate) fn apply(self, mut plan: Plan) -> Result<Option<Plan>, String> {
+        plan.tests = collected_test_entries(&self.tests, &plan.functions, &plan.enums)?;
+        let Some(programs) = self.programs? else {
+            return Ok(None);
+        };
+        plan.programs = programs;
+        Ok(Some(plan))
+    }
+}
+
 /// Resolve zero-argument tests returning None or Result[None, E]; rustc's test harness reports Err as failure.
-pub fn collected_test_entries(
-    context: &BodyIrModule,
-    entry_owner: &str,
-    tests: &[String],
+fn collected_test_entries(
+    tests: &[SelectedTest<'_>],
     functions: &[FunctionSlot],
     enums: &[EnumDeclaration],
-    unfolded_sources: Option<usize>,
 ) -> Result<Vec<String>, String> {
     let mut entries = Vec::new();
-    for name in tests {
+    for SelectedTest { name, frames } in tests {
         let mut found = false;
-        for body in &context.bodies {
-            if body_module_identity(body)? != entry_owner || body.name != *name {
-                continue;
-            }
-            let native = function_name(context, body);
-            let evaluator = evaluator_name(context, body);
+        for (native, evaluator) in frames {
             for function in functions {
-                if function.name != evaluator {
+                if function.name != *evaluator {
                     continue;
                 }
-                if !function.parameters.is_empty() || !test_return_type(&function.return_type, enums, unfolded_sources)
-                {
+                if !function.parameters.is_empty() || !test_return_type(&function.return_type, enums) {
                     return Err(format!(
                         "unsupported test signature for {name}: requires () -> None or Result[None, E]"
                     ));
                 }
                 if function.is_async {
-                    entries.push(async_test_name(&native));
+                    entries.push(async_test_name(native));
                 } else {
                     entries.push(native.clone());
                 }
@@ -1111,19 +1160,15 @@ pub fn collected_test_entries(
     Ok(entries)
 }
 
-/// Admit unit success values, resolving a carrier against the same table before or after its position is folded.
-fn test_return_type(ty: &PlanType, enums: &[EnumDeclaration], unfolded_sources: Option<usize>) -> bool {
+/// Admit unit success values against the final native enum table.
+fn test_return_type(ty: &PlanType, enums: &[EnumDeclaration]) -> bool {
     if *ty == PlanType::Unit {
         return true;
     }
     let PlanType::Enum(owner, _) = ty else {
         return false;
     };
-    let position = match unfolded_sources {
-        Some(sources) if is_carrier_index(*owner) => sources.saturating_add(table_position(carrier_position(*owner))),
-        _ => table_position(*owner),
-    };
-    let Some(declaration) = enums.get(position) else {
+    let Some(declaration) = enums.get(table_position(*owner)) else {
         return false;
     };
     if declaration.carrier != Carrier::Result || declaration.variants.len() != 2 {
