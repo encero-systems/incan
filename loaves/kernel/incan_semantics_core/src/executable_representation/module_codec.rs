@@ -1,122 +1,96 @@
-//! Module encoding and decoding, representation versions, and trait field bindings.
+//! Whole-module projection, representation versions, and checked trait field bindings.
 
+use super::crumb_projection::{self, Kind};
 use super::{
-    BTreeSet, BodyIrModule, EXECUTABLE_REPRESENTATION_VERSION, EncodedModuleRepresentation,
-    ExecutableRepresentationError, NominalDeclaration, OLDEST_SUPPORTED_VERSION, Serialize, TraitFieldBindings,
-    malformed,
+    BTreeSet, BodyIrModule, CanonicalSymbolId, EXECUTABLE_REPRESENTATION_VERSION, ExecutableRepresentationError,
+    NominalDeclaration, Serialize, TraitFieldBindings, malformed,
 };
 
-/// Encode an entire checked module for internal round-trip diagnostics.
-///
-/// Package publication uses [`build_surface`], which projects public coverage and its required execution closure.
-/// This whole-module codec deliberately retains every checked fact for compiler regression tests.
+/// Encode an entire checked module for internal round-trip diagnostics through the same Crumb codec as Loaf facts.
 pub fn encode_module(module: &BodyIrModule) -> Result<Vec<u8>, ExecutableRepresentationError> {
-    /// The borrowed twin of [`EncodedModuleRepresentation`]: postcard encodes a struct field by field, so this
-    /// serializes byte-for-byte like the owned frame without copying the module first.
-    #[derive(Serialize)]
-    struct BorrowedFrame<'module> {
-        version: u32,
-        module: &'module BodyIrModule,
-    }
-    let framed = BorrowedFrame {
-        version: EXECUTABLE_REPRESENTATION_VERSION,
-        module,
-    };
-    let mut bytes = postcard::to_allocvec(&framed).map_err(|error| ExecutableRepresentationError::Malformed {
-        reason: format!("could not encode the checked module: {error}"),
-    })?;
-    append_trait_fields(&mut bytes, &module.nominal_declarations)?;
-    Ok(bytes)
+    let fields = trait_fields(&module.nominal_declarations);
+    crumb_projection::write(Kind::Module, &(module, fields))
 }
 
-/// Decode an internal whole-module snapshot, refusing an unfamiliar version before decoding its contents.
-///
-/// The version is checked before the module is used, so an unfamiliar representation is refused rather than
-/// partially interpreted. A decode that succeeds has produced the same checked module the declaring compilation
-/// encoded; there is no reconstruction step in which a consumer could arrive at a different answer.
+/// Restore the checked module and the ownership witnesses for any adopted trait fields.
 pub fn decode_module(bytes: &[u8]) -> Result<BodyIrModule, ExecutableRepresentationError> {
     require_supported_version(bytes)?;
-    let (mut framed, remainder): (EncodedModuleRepresentation, _) =
-        postcard::take_from_bytes(bytes).map_err(|error| ExecutableRepresentationError::Malformed {
-            reason: format!("could not decode the framed representation: {error}"),
-        })?;
-    restore_trait_fields(&mut framed.module.nominal_declarations, remainder)?;
-    Ok(framed.module)
+    let (mut module, fields): (BodyIrModule, Vec<TraitFieldBindings>) = crumb_projection::read(Kind::Module, bytes)?;
+    restore_trait_fields(&mut module.nominal_declarations, fields)?;
+    Ok(module)
 }
 
-/// Read the version a representation declares without interpreting the module it carries.
-///
-/// A consumer resolving dependencies needs to know whether it can execute a package before it commits to using it.
-/// RFC 123 requires that requirement to be settled at resolution time rather than at the first call, and settling it
-/// must not mean decoding a surface the consumer may then refuse.
+/// Identify the current executable record format without reading the first record's contents.
+/// A former positional version number is recovered only to explain the refusal to rebuild that artifact.
 pub fn representation_version(bytes: &[u8]) -> Result<u32, ExecutableRepresentationError> {
-    // Postcard encodes struct fields in declaration order, so the leading varint is the version and reading it does
-    // not require the module behind it to be interpretable by this consumer — which is the whole point.
-    let (version, _) =
-        postcard::take_from_bytes::<u32>(bytes).map_err(|error| ExecutableRepresentationError::Malformed {
-            reason: format!("could not read the representation version: {error}"),
-        })?;
-    Ok(version)
-}
-
-/// Reject an unfamiliar encoding from its stable leading version, before decoding any version-specific fields.
-pub fn require_supported_version(bytes: &[u8]) -> Result<(), ExecutableRepresentationError> {
-    let found = representation_version(bytes)?;
-    if !supports_version(found) {
-        return Err(ExecutableRepresentationError::UnsupportedVersion {
-            found,
-            supported: EXECUTABLE_REPRESENTATION_VERSION,
-        });
+    if crumb_projection::is_crumb(bytes) {
+        return Ok(EXECUTABLE_REPRESENTATION_VERSION);
     }
-    Ok(())
+    let mut version = 0_u32;
+    for (index, octet) in bytes.iter().copied().take(5).enumerate() {
+        let bits = u32::from(octet & 127);
+        if index == 4 && bits > 15 {
+            break;
+        }
+        version |= bits << (7 * index);
+        if octet < 128 {
+            return Ok(version);
+        }
+    }
+    Err(malformed("invalid executable representation version"))
 }
 
-/// Accept the current positional schema and the oldest version whose layout it still decodes unchanged.
+/// Refuse preceding and unknown representations before reading a checked model.
+pub fn require_supported_version(bytes: &[u8]) -> Result<(), ExecutableRepresentationError> {
+    if crumb_projection::is_crumb(bytes) {
+        return Ok(());
+    }
+    Err(ExecutableRepresentationError::UnsupportedVersion {
+        found: representation_version(bytes)?,
+        supported: EXECUTABLE_REPRESENTATION_VERSION,
+    })
+}
+
+/// Only an executable record publication from the current compiler is admitted.
 pub fn supports_version(version: u32) -> bool {
-    (OLDEST_SUPPORTED_VERSION..=EXECUTABLE_REPRESENTATION_VERSION).contains(&version)
+    version == EXECUTABLE_REPRESENTATION_VERSION
 }
 
-/// Append canonical required-field witnesses without changing any positional nominal or adoption field.
-pub(super) fn append_trait_fields(
-    bytes: &mut Vec<u8>,
-    nominals: &[NominalDeclaration],
-) -> Result<(), ExecutableRepresentationError> {
+/// Borrow the original witnesses instead of copying a nominal layout into its encoded projection.
+#[derive(Serialize)]
+pub(super) struct TraitFieldBindingRef<'a> {
+    owner: &'a CanonicalSymbolId,
+    trait_owner: &'a CanonicalSymbolId,
+    fields: &'a [crate::body_ir::TraitFieldImplementation],
+}
+
+/// Extract the canonical field witness order from the already checked nominal layouts.
+pub(super) fn trait_fields(nominals: &[NominalDeclaration]) -> Vec<TraitFieldBindingRef<'_>> {
     let mut bindings = Vec::new();
     for nominal in nominals {
         for adoption in &nominal.trait_adoptions {
             if !adoption.fields.is_empty() {
-                bindings.push(TraitFieldBindings {
-                    owner: nominal.canonical.clone(),
-                    trait_owner: adoption.trait_identity.clone(),
-                    fields: adoption.fields.clone(),
+                bindings.push(TraitFieldBindingRef {
+                    owner: &nominal.canonical,
+                    trait_owner: &adoption.trait_identity,
+                    fields: &adoption.fields,
                 });
             }
         }
     }
-    if !bindings.is_empty() {
-        bindings.sort_by(|left, right| {
-            left.owner
-                .cmp(&right.owner)
-                .then_with(|| left.trait_owner.cmp(&right.trait_owner))
-        });
-        bytes.extend(postcard::to_allocvec(&bindings).map_err(|error| malformed(error.to_string()))?);
-    }
-    Ok(())
+    bindings.sort_by(|left, right| {
+        left.owner
+            .cmp(right.owner)
+            .then_with(|| left.trait_owner.cmp(right.trait_owner))
+    });
+    bindings
 }
 
-/// Restore only fully bounded, owner-matched field witnesses; legacy fragments retain no such authority.
+/// Restore only fully bounded, owner-matched field witnesses from the selected record.
 pub(super) fn restore_trait_fields(
     nominals: &mut [NominalDeclaration],
-    bytes: &[u8],
+    bindings: Vec<TraitFieldBindings>,
 ) -> Result<(), ExecutableRepresentationError> {
-    if bytes.is_empty() {
-        return Ok(());
-    }
-    let (bindings, remainder): (Vec<TraitFieldBindings>, _) =
-        postcard::take_from_bytes(bytes).map_err(|error| malformed(error.to_string()))?;
-    if bindings.is_empty() || !remainder.is_empty() {
-        return Err(malformed("invalid required-field witness trailer"));
-    }
     for binding in bindings {
         let nominal = nominals
             .iter_mut()

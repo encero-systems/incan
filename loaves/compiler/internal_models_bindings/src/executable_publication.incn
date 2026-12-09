@@ -1,0 +1,64 @@
+"""Standard Crumb storage for one checked executable publication record."""
+
+from std.primitives.crumb import Budget
+from std.primitives.crumb.descriptions import Description, DescriptionMode
+from std.primitives.crumb.metadata_read import read_metadata
+from std.primitives.crumb.metadata_values import encode
+from std.primitives.crumb.records import RowRecord
+from std.primitives.crumb.registrations import KindRegistry
+from std.primitives.crumb.row_reader import read_rows
+from std.primitives.crumb.row_writer import write_rows
+from std.primitives.crumb.types import AbsentPolicy
+from std.primitives.crumb.values import Metadata, MetadataEntry, Value, ValueField
+from std.primitives.views import MappedFile
+
+const VALUE_FIELD: bytes = b"value_"
+
+
+pub def encode_executable_publication(selector: bytes, path: str, value: Metadata) -> Result[bytes, str]:
+    """Store a checked native projection under one authenticated model and the standard Crumb envelope."""
+    mut budget = Budget.create(1073741824, 16777216, 512).map_err((error) => error.message())?
+    registry = KindRegistry.create([], budget).map_err((error) => error.message())?
+    payload = encode(value, budget).map_err((error) => error.message())?
+    row = RowRecord(key=selector, value=Value.Record([
+        ValueField(identity=VALUE_FIELD, canonical=true, absent=AbsentPolicy.Required, value=Value.Binary(payload)),
+    ]))
+    return write_rows(
+        [publication_description(selector, path)], [row], registry, false, budget,
+    ).map_err((error) => error.message())
+
+
+pub def decode_executable_publication(selector: bytes, path: str, bytes: bytes) -> Result[Metadata, str]:
+    """Refuse another model before opening the selected record's checked native projection."""
+    mut budget = Budget.create(1073741824, 16777216, 512).map_err((error) => error.message())?
+    registry = KindRegistry.create([], budget).map_err((error) => error.message())?
+    owner = MappedFile.owned(bytes)?
+    match owner.view(0, owner.len()):
+        None => return Err("executable publication has no complete view")
+        Some(view) =>
+            rows = read_rows(
+                view, [publication_description(selector, path)], registry, false, budget,
+            ).map_err((error) => error.message())?
+            if rows.len() != 1 or rows.key(0) != selector:
+                return Err(f"invalid executable publication record {path}")
+            value = rows.binary_field_view(0, VALUE_FIELD, budget).map_err((error) => error.message())?
+            return read_metadata(value, 0, budget).map_err((error) => error.message())
+
+
+def publication_description(selector: bytes, path: str) -> Description:
+    """Define the compiler's nominal envelope around one checked projection."""
+    field = Metadata.Map([
+        MetadataEntry(key="id", value=Metadata.Binary(VALUE_FIELD)),
+        MetadataEntry(key="name", value=Metadata.Text("value")),
+        MetadataEntry(key="type", value=Metadata.Text("binary")),
+        MetadataEntry(key="canonical", value=Metadata.Boolean(true)),
+        MetadataEntry(key="absent", value=Metadata.Text("required")),
+        MetadataEntry(key="properties", value=Metadata.Map([])),
+    ])
+    return Description(mode=DescriptionMode.Reference, metadata=Metadata.Map([
+        MetadataEntry(key="kind", value=Metadata.Text("Record")),
+        MetadataEntry(key="nominal", value=Metadata.Binary(selector)),
+        MetadataEntry(key="path", value=Metadata.Text(path)),
+        MetadataEntry(key="properties", value=Metadata.Map([])),
+        MetadataEntry(key="fields", value=Metadata.List([field])),
+    ]))
