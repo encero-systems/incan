@@ -32,6 +32,7 @@ pub mod library_declaration_cells;
 pub mod library_declaration_index;
 pub mod library_declaration_rows;
 pub mod library_documentation;
+pub mod library_fact_values;
 pub mod library_metadata;
 pub use internal_models_bindings::render_compiler_facts;
 pub mod manifest_cache;

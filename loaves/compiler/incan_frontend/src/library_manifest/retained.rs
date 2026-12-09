@@ -1,14 +1,10 @@
-//! Private decoded-manifest transport. Its self-describing values preserve serde's optional and tagged fields;
-//! the public JSON schema is unchanged. Only generation-bound local caches may bypass semantic admission.
+//! The retained Rust ABI value codec used until native declarations replace that aggregate.
 
 use std::collections::BTreeMap;
 
 use serde::de::DeserializeOwned;
 use serde::de::{DeserializeSeed, EnumAccess, IntoDeserializer, MapAccess, SeqAccess, VariantAccess, Visitor, value};
 use serde::{Deserialize, Serialize};
-
-use super::LibraryManifest;
-use super::wire::RawLibraryManifest;
 
 /// An internal binary value preserves map keys and variant tags that the JSON model's serde attributes require.
 #[derive(Serialize)]
@@ -72,17 +68,6 @@ impl<'de> VariantAccess<'de> for &mut FactsReader<'de> {
     }
 }
 
-/// Encode admitted facts without applying a positional encoding to JSON structs with omitted fields.
-pub(super) fn encode(manifest: &LibraryManifest) -> Result<Vec<u8>, String> {
-    encode_value(&RawLibraryManifest::from_semantic(manifest))
-}
-
-/// Reconstitute already admitted facts. The caller must authenticate the source generation and compiler identity.
-pub(super) fn decode(bytes: &[u8]) -> Result<LibraryManifest, String> {
-    let raw: RawLibraryManifest = decode_value(bytes)?;
-    raw.into_semantic().map_err(|error| error.to_string())
-}
-
 /// Encode one named serde value through the same self-describing compact transport as retained manifest facts.
 pub(super) fn encode_value<T: Serialize>(value: &T) -> Result<Vec<u8>, String> {
     let value =
@@ -92,7 +77,7 @@ pub(super) fn encode_value<T: Serialize>(value: &T) -> Result<Vec<u8>, String> {
 }
 
 /// Decode one complete compact value into its selected compiler-record family type.
-pub(super) fn decode_value<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
+pub(crate) fn decode_value<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
     let mut reader = FactsReader { remaining: bytes };
     let value =
         T::deserialize(&mut reader).map_err(|error| format!("cannot decode retained manifest facts: {error}"))?;

@@ -24,8 +24,6 @@ use crate::rust_abi_cache::{RustAbiCache, RustAbiCacheError, RustTypeAliasLookup
 mod compiler_record_set;
 pub use compiler_record_set::InstalledRecordReads;
 pub use compiler_record_set::install_directory_reader;
-#[cfg(test)]
-mod decoded_manifest;
 mod lazy_entry;
 mod manifest_input;
 mod native_reference;
@@ -654,7 +652,7 @@ impl LoafIndex {
         key: &str,
         facet: crate::library_manifest::declaration_records::DeclarationFacet,
         declaration: &str,
-    ) -> Result<Option<Vec<serde_json::Value>>, LoafIndexError> {
+    ) -> Result<Option<Arc<Vec<serde_json::Value>>>, LoafIndexError> {
         let Some(indexed) = self.entries.get(key) else {
             return Ok(None);
         };

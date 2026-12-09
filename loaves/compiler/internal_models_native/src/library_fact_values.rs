@@ -1,0 +1,157 @@
+//! Crumb values for compiler-owned library facts with named, versioned fields.
+
+use incan_semantics_core::executable_representation::project_named_record;
+use internal_models_bindings::{Metadata, MetadataEntry, decode_executable_publication, encode_executable_publication};
+use serde::Serialize;
+use serde::de::value::{Error, MapDeserializer, SeqDeserializer, StringDeserializer};
+use serde::de::{DeserializeOwned, DeserializeSeed, EnumAccess, IntoDeserializer, VariantAccess, Visitor};
+
+const SELECTOR: &[u8] = b"libval\0";
+const MODEL: &str = "compiler.library.fact-value/1";
+
+/// Write named checked fields through Crumb's metadata value grammar.
+/// The existing field contract supplies the names and alternatives used by the compiler's semantic types.
+pub fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, String> {
+    let value = project_named_record(value)?;
+    encode_executable_publication(&SELECTOR.to_vec(), MODEL.to_owned(), &value)
+}
+
+/// Restore the selected record's typed fields after the outer family and value schemas have been admitted.
+pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
+    let value = decode_executable_publication(&SELECTOR.to_vec(), &MODEL.to_owned(), &bytes.to_vec())?;
+    T::deserialize(Facts(value)).map_err(|error| error.to_string())
+}
+
+/// A checked value selected from one record. Deserialization moves its fields into their semantic owners.
+struct Facts(Metadata);
+
+impl<'de> IntoDeserializer<'de, Error> for Facts {
+    type Deserializer = Self;
+
+    /// Pass a selected field to the existing typed serde visitor.
+    fn into_deserializer(self) -> Self {
+        self
+    }
+}
+
+impl<'de> serde::Deserializer<'de> for Facts {
+    type Error = Error;
+
+    /// Decode scalar domains and visit the children of only this selected record.
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        match self.0 {
+            Metadata::Null => visitor.visit_unit(),
+            Metadata::Boolean(value) => visitor.visit_bool(value),
+            Metadata::Integer(value) => {
+                if let Ok(value) = i64::try_from(value) {
+                    visitor.visit_i64(value)
+                } else if let Ok(value) = u64::try_from(value) {
+                    visitor.visit_u64(value)
+                } else {
+                    Err(invalid("integer is outside the fact schema"))
+                }
+            }
+            Metadata::Text(value) => visitor.visit_string(value),
+            Metadata::Binary(value) => {
+                let bytes = <[u8; 8]>::try_from(value).map_err(|_| invalid("invalid float width"))?;
+                let value = f64::from_le_bytes(bytes);
+                if !value.is_finite() {
+                    return Err(invalid("non-finite fact number"));
+                }
+                visitor.visit_f64(value)
+            }
+            Metadata::List(values) => visitor.visit_seq(SeqDeserializer::new(values.into_iter().map(Facts))),
+            Metadata::Map(fields) => visitor.visit_map(MapDeserializer::new(
+                fields.into_iter().map(|field| (field.key, Facts(field.value))),
+            )),
+            Metadata::Symbol(_) => Err(invalid("unresolved fact symbol")),
+        }
+    }
+
+    /// A null field carries no value. Absent named fields are handled by the selected type's defaults.
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        if matches!(self.0, Metadata::Null) {
+            visitor.visit_none()
+        } else {
+            visitor.visit_some(self)
+        }
+    }
+
+    /// Use the declared alternative name, preserving the selected variant's payload.
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        match self.0 {
+            Metadata::Text(name) => visitor.visit_enum(Alternative {
+                name,
+                value: Metadata::Null,
+            }),
+            Metadata::Map(fields) => {
+                let Ok([MetadataEntry { key: name, value }]) = <[MetadataEntry; 1]>::try_from(fields) else {
+                    return Err(invalid("expected one named fact alternative"));
+                };
+                visitor.visit_enum(Alternative { name, value })
+            }
+            _ => Err(invalid("expected a named fact alternative")),
+        }
+    }
+
+    /// Admit a nominal wrapper through the selected type's ordinary newtype visitor.
+    fn deserialize_newtype_struct<V: Visitor<'de>>(self, _name: &'static str, visitor: V) -> Result<V::Value, Error> {
+        visitor.visit_newtype_struct(self)
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf unit unit_struct
+        seq tuple tuple_struct map struct identifier ignored_any
+    }
+}
+
+/// The selected enum alternative and its owned checked fields.
+struct Alternative {
+    name: String,
+    value: Metadata,
+}
+
+impl<'de> EnumAccess<'de> for Alternative {
+    type Error = Error;
+    type Variant = Facts;
+
+    /// Let the checked type validate the alternative name before it uses the fields.
+    fn variant_seed<S: DeserializeSeed<'de>>(self, seed: S) -> Result<(S::Value, Facts), Error> {
+        let variant = seed.deserialize(StringDeserializer::<Error>::new(self.name))?;
+        Ok((variant, Facts(self.value)))
+    }
+}
+
+impl<'de> VariantAccess<'de> for Facts {
+    type Error = Error;
+
+    /// A fieldless alternative must have an empty payload.
+    fn unit_variant(self) -> Result<(), Error> {
+        serde::Deserialize::deserialize(self)
+    }
+
+    /// Move one selected alternative into its typed value.
+    fn newtype_variant_seed<S: DeserializeSeed<'de>>(self, seed: S) -> Result<S::Value, Error> {
+        seed.deserialize(self)
+    }
+
+    /// Visit the alternative's ordered payload fields.
+    fn tuple_variant<V: Visitor<'de>>(self, length: usize, visitor: V) -> Result<V::Value, Error> {
+        serde::Deserializer::deserialize_tuple(self, length, visitor)
+    }
+
+    /// Visit the alternative's named payload fields.
+    fn struct_variant<V: Visitor<'de>>(self, fields: &'static [&'static str], visitor: V) -> Result<V::Value, Error> {
+        serde::Deserializer::deserialize_struct(self, "", fields, visitor)
+    }
+}
+
+/// Describe a refused field without printing the payload.
+fn invalid(message: &str) -> Error {
+    serde::de::Error::custom(message)
+}

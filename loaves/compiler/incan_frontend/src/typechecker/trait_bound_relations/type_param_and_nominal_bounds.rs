@@ -170,16 +170,16 @@ impl TypeChecker {
             .chain(std::iter::once(name))
             .collect::<Vec<_>>()
             .join("::");
-        let Ok(Some(mut facts)) = self
+        let Ok(Some(facts)) = self
             .loaves
             .declaration_facts(&loaf, DeclarationFacet::Signature, &declaration)
         else {
             return None;
         };
-        if facts.len() != 1 {
+        let [signature] = facts.as_slice() else {
             return None;
-        }
-        let Some(Ok(ApiDeclaration::Trait(trait_decl))) = facts.pop().map(serde_json::from_value) else {
+        };
+        let Ok(ApiDeclaration::Trait(trait_decl)) = serde::Deserialize::deserialize(signature) else {
             return None;
         };
         match trait_decl.methods.as_slice() {

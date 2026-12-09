@@ -568,7 +568,7 @@ mod tests {
             crate::ownership_metadata::SourceSlot::Parameter(0)
         );
         let manifest = LibraryManifest::from_checked_exports("facade", "1.0.0", &[recovered]);
-        let restored = LibraryManifest::from_json_str(&manifest.to_json_string()?)?;
+        let restored = manifest.round_trip_checked_interface()?;
         assert!(restored.has_explicit_ownership_contracts());
         assert_eq!(restored.exports.functions[0].params[0].name, "renamed_input");
         Ok(())
@@ -609,7 +609,7 @@ mod tests {
             modules: vec![api],
             public_namespaces: Vec::new(),
         });
-        LibraryManifest::from_json_str(&manifest.to_json_string()?)?;
+        manifest.round_trip_checked_interface()?;
         Ok(())
     }
 
@@ -628,10 +628,10 @@ mod tests {
         );
         assert_eq!(contracts[0].0.declaration_name, "view");
 
-        let restored = LibraryManifest::from_json_str(&manifest.to_json_string()?)?;
+        let restored = manifest.round_trip_checked_interface()?;
         assert_eq!(exported_contracts(&restored)?, contracts);
         let directory = tempfile::tempdir()?;
-        std::fs::write(directory.path().join("provider.incnlib"), restored.to_json_string()?)?;
+        restored.write_checked_interface(&directory.path().join("provider.incnlib"))?;
         let entry = crate::loaf_index::LoafIndex::dependency("provider", "provider", directory.path())?;
         let mut consumer = TypeChecker::new();
         consumer.set_loaves(std::sync::Arc::new(crate::loaf_index::LoafIndex::new([entry])?));
@@ -856,11 +856,11 @@ mod tests {
         function.return_type = crate::symbols::ResolvedType::Str;
         function.ownership.as_mut().ok_or("missing contract")?.modes.clear();
         let manifest = LibraryManifest::from_checked_exports("provider", "1.0.0", &[export]);
-        let text = manifest.to_json_string()?;
-        assert!(text.contains("\"manifest_format\": 7"));
-        assert!(
-            LibraryManifest::from_json_str(&text.replace("\"manifest_format\": 7", "\"manifest_format\": 6")).is_err()
-        );
+        let restored = manifest.round_trip_checked_interface()?;
+        assert_eq!(restored.manifest_format, super::super::OWNERSHIP_MANIFEST_FORMAT);
+        let mut raw = super::super::wire::RawLibraryManifest::from_semantic(&manifest);
+        raw.manifest_format = super::super::LIBRARY_MANIFEST_FORMAT;
+        assert!(super::super::validation::validate_raw_manifest(&raw).is_err());
         Ok(())
     }
 
@@ -891,7 +891,7 @@ mod tests {
         manifest.contract_metadata.api = Some(api);
         assert!(manifest.has_explicit_ownership_contracts());
         let directory = tempfile::tempdir()?;
-        std::fs::write(directory.path().join("provider.incnlib"), manifest.to_json_string()?)?;
+        manifest.write_checked_interface(&directory.path().join("provider.incnlib"))?;
         let entry = crate::loaf_index::LoafIndex::dependency("provider", "provider", directory.path())?;
         let mut consumer = TypeChecker::new();
         consumer.set_loaves(std::sync::Arc::new(crate::loaf_index::LoafIndex::new([entry])?));
@@ -919,7 +919,7 @@ mod tests {
         assert!(checker.check_test_program(&program).is_err());
         let exports = collect_checked_public_exports(&program, &checker);
         let manifest = LibraryManifest::from_checked_exports("provider", "1.0.0", &exports);
-        let restored = LibraryManifest::from_json_str(&manifest.to_json_string()?)?;
+        let restored = manifest.round_trip_checked_interface()?;
         assert!(restored.has_explicit_ownership_contracts());
         Ok(())
     }
@@ -960,7 +960,7 @@ mod tests {
         assert!(checker.check_test_program(&program).is_err());
         let exports = collect_checked_public_exports(&program, &checker);
         let manifest = LibraryManifest::from_checked_exports("provider", "1.0.0", &exports);
-        let restored = LibraryManifest::from_json_str(&manifest.to_json_string()?)?;
+        let restored = manifest.round_trip_checked_interface()?;
         let contract = restored
             .exports
             .functions
@@ -983,7 +983,7 @@ mod tests {
             .ownership
             .take()
             .ok_or("missing published contract")?;
-        assert!(manifest.to_json_string().is_err());
+        assert!(manifest.validate_contract().is_err());
         manifest.exports.functions[0].ownership = Some(contract);
         let Some(OwnershipExport::Checked(contract)) = &mut manifest.exports.functions[0].ownership else {
             return Err("unsupported projection".into());
@@ -992,12 +992,12 @@ mod tests {
             name: "int".into(),
             origin: None,
         };
-        assert!(manifest.to_json_string().is_err());
+        assert!(manifest.validate_contract().is_err());
         let Some(OwnershipExport::Checked(contract)) = &mut manifest.exports.functions[0].ownership else {
             return Err("unsupported projection".into());
         };
         contract.schema_version = 99;
-        assert!(manifest.to_json_string().is_err());
+        assert!(manifest.validate_contract().is_err());
         Ok(())
     }
 }
