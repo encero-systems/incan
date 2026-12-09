@@ -55,9 +55,7 @@ mod tests {
     use crate::ownership_metadata::{AccessMode, OwnershipContract, TypeComponent};
     use crate::symbols::ResolvedType;
     use incan_lang::lang::types::ownership::OwnershipMode;
-    use incan_semantics_core::executable_representation::{
-        EXECUTABLE_REPRESENTATION_VERSION, require_supported_version,
-    };
+    use incan_semantics_core::executable_representation::require_supported_version;
     use incan_semantics_core::semantic_digest::semantic_digest;
     use incan_semantics_core::stable_identity::source_signature::SourceSignatureContext;
     use incan_semantics_core::{
@@ -193,7 +191,7 @@ mod tests {
         for obsolete in [35_u32, 36] {
             assert!(require_supported_version(&postcard::to_allocvec(&obsolete)?).is_err());
         }
-        assert!(require_supported_version(&postcard::to_allocvec(&EXECUTABLE_REPRESENTATION_VERSION)?).is_ok());
+        assert!(require_supported_version(b"CRMB\x01\x01\x00").is_ok());
         Ok(())
     }
 

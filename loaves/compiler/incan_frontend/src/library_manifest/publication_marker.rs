@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use super::{LibraryManifest, LibraryManifestError};
 
-const SCHEMA: &str = "incan.library-publication/1";
+const SCHEMA: &str = "incan.library-publication/2";
 
 /// Identity needed to open the associated compiler record set, independent of every declaration's facts.
 #[derive(Deserialize)]
@@ -53,6 +53,8 @@ impl LibraryManifest {
             "schema": SCHEMA,
             "name": self.name,
             "version": self.version,
+            "install_record_digest": self.contract_metadata.install_record_digest,
+            "executable_digest": self.contract_metadata.executable_representation.as_ref().map(|value| &value.content_digest),
             "vocab": vocabulary,
             "rust_abi": rust_abi,
             "contract_metadata": {"provider": {"active_features": self.contract_metadata.provider.active_features}},

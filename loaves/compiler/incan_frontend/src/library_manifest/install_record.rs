@@ -91,8 +91,18 @@ fn read_facts(
         value,
     };
     let revision = format!("{:x}", Sha256::digest(&record.value));
-    if stored.key != record.key() || stored.revision != revision || revision != expected_digest {
-        return Err(invalid("named value disagrees with its selected content identity"));
+    let key = record.key();
+    if stored.key != key {
+        return Err(invalid(&format!(
+            "selected install record `{key}`, receipt names `{}`",
+            stored.key
+        )));
+    }
+    if stored.revision != revision || revision != expected_digest {
+        return Err(invalid(&format!(
+            "install record `{key}` has byte digest {revision}, receipt records {}, expected {expected_digest}",
+            stored.revision,
+        )));
     }
     Ok((record, facts.path_named_records))
 }
@@ -262,13 +272,10 @@ impl PathInstallFacts {
             .ok_or_else(|| invalid("missing record directory"))?;
         let mut set = set.lock().map_err(|_| invalid("record directory lock failed"))?;
         let bytes = set
-            .read(&record.key)
+            .read_at_revision(&record.key, &record.revision)
             .map_err(|error| invalid(&error.to_string()))?
             .ok_or_else(|| invalid("missing selected record"))?;
         drop(set);
-        if format!("{:x}", Sha256::digest(&bytes)) != record.revision {
-            return Err(invalid("payload differs from its address"));
-        }
         LibraryManifest::decode_compiler_record_value(&bytes)
     }
 

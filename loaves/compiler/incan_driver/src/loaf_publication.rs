@@ -584,6 +584,7 @@ pub fn prepare_loaf_publication(
         mut bytes,
         receiver_bytes,
         checked_bodies,
+        declaration_facts,
         ..
     } = prepared_surface;
     let receiver_section = if receiver_bytes.is_empty() {
@@ -622,7 +623,7 @@ pub fn prepare_loaf_publication(
         .encode_publication_marker()
         .map_err(|error| CliError::failure(format!("invalid library publication for {name}: {error}")))?;
     let facts = manifest
-        .prepare_loaf_publication_facts(&encoded, install, Some(&surface))
+        .prepare_loaf_publication_facts(&encoded, install, Some(&surface), Some(&declaration_facts))
         .map_err(|error| CliError::failure(format!("cannot encode the facts of {name}: {error}")))?;
     Ok(PreparedLoafPublication {
         name,

@@ -8,6 +8,8 @@ use incan_loaf_names::artifact_stem;
 use super::LoafIdentity;
 use super::{LIBRARY_MANIFEST_EXTENSION, LoafArtifact, LoafIndexError, compiler_record_set, manifest_input};
 use crate::library_manifest::{LibraryManifest, fact_set::FACT_SET_EXTENSION};
+#[cfg(test)]
+use std::collections::BTreeSet;
 
 /// Open the compiler facts selected by a library publication marker for a file-oriented tool.
 pub(crate) fn read_fact_manifest(

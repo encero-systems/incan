@@ -154,10 +154,7 @@ fn a_loaf_index_lists_public_modules_with_their_members() -> Result<(), Box<dyn 
         .extend_checked_api_exports(package, &api, &[(path, exports)])?;
     manifest.contract_metadata.api = Some(api);
     let directory = tempfile::tempdir()?;
-    std::fs::write(
-        directory.path().join(format!("{package}.incnlib")),
-        manifest.to_json_string()?,
-    )?;
+    manifest.write_checked_interface(&directory.path().join(format!("{package}.incnlib")))?;
     let index = LoafIndex::new([LoafIndex::dependency("words", package, directory.path())?])?;
 
     let loaves = editor_loaves(&index);

@@ -158,7 +158,12 @@ pub(super) fn executable_surface(
     identity: &LoafIdentity,
     read: impl FnOnce() -> Result<Arc<ExecutableSurface>, LoafIndexError>,
 ) -> Result<Arc<ExecutableSurface>, LoafIndexError> {
-    let paths = [path.to_owned(), path.with_extension("rustabi")];
+    let paths = [
+        path.to_owned(),
+        path.with_extension("rustabi"),
+        path.with_extension("incnfacts"),
+        path.with_extension(crate::library_manifest::fact_set::FACT_SET_EXTENSION),
+    ];
     loaf_view(&SURFACES, &paths, identity, "executable surface", read)
 }
 

@@ -79,6 +79,7 @@ fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std
         open()?.install_record("pricing")?.is_none(),
         "legacy artifact without a sidecar"
     );
+    let without_install = manifest.encode_publication_marker()?;
 
     let checked = typechecker::TypeChecker::new().loaf_install_record("prices", &manifest);
     assert!(checked.modules.iter().any(|module| {
@@ -91,7 +92,10 @@ fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std
     let value = record.record.value.clone();
     let key = record.record.key();
     let revision = sha256_hex(&value);
-    let encoded = manifest.to_json_string()?;
+    let encoded = manifest.encode_publication_marker()?;
+    assert_ne!(without_install, encoded);
+    let marker: serde_json::Value = serde_json::from_str(&encoded)?;
+    assert_eq!(marker["install_record_digest"], revision);
     fs::write(&path, &encoded)?;
     let prepared = manifest.prepare_loaf_facts(&encoded, Some(record))?;
     fs::write(path.with_extension(FACT_SET_EXTENSION), &prepared.records)?;
@@ -156,7 +160,7 @@ fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std
     assert!(fresh.validate_demands().is_err(), "the refusal was not retained");
     fs::remove_file(sidecar)?;
     assert!(
-        open()?.install_record("pricing").is_err(),
+        open().and_then(|index| index.install_record("pricing")).is_err(),
         "declared but missing sidecar was admitted"
     );
     Ok(())
@@ -166,8 +170,8 @@ fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std
 fn check_schema_refusals(records: &[super::CompilerRecord]) -> Result<(), Box<dyn std::error::Error>> {
     let record = records
         .iter()
-        .find(|record| record.family == RecordFamily::Model)
-        .ok_or("missing model record")?;
+        .find(|record| record.family == RecordFamily::Metadata)
+        .ok_or("missing library record")?;
     let expected = hex::encode(&record.value[..32]);
     let mut changed = record.value.clone();
     changed[..32].fill(42);
@@ -176,12 +180,12 @@ fn check_schema_refusals(records: &[super::CompilerRecord]) -> Result<(), Box<dy
     let error = RecordContentVerification::default()
         .record(&key, &changed)
         .err()
-        .ok_or("accepted wrong model schema")?
+        .ok_or("accepted wrong library schema")?
         .to_string();
     for detail in [key.as_str(), expected.as_str(), observed.as_str()] {
         assert!(error.contains(detail), "{error}");
     }
-    let unknown = format!("unknown{}", &key[RecordFamily::Model.as_str().len()..]);
+    let unknown = format!("unknown{}", &key[record.family.as_str().len()..]);
     let error = RecordContentVerification::default()
         .record(&unknown, &changed)
         .err()
