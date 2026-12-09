@@ -134,7 +134,7 @@ fn signature_row(
         library: declaration.defining_library.clone(),
         exported: item.visibility == RustVisibility::Public,
         signature: serde_json::to_vec(kind)?,
-        positioned_signature: None,
+        signature_positions: None,
         references: Vec::new(),
         storage: None,
         body_digest: None,

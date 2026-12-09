@@ -208,11 +208,12 @@ const TYPE_SCOPES_TEMPDIR_CASES: &[MutRow<tempfile::TempDir, Box<dyn std::error:
     },
     // A program that calls a function returning a model its module re-exports through another module is checked from
     // the function's records, the type scopes of the modules on the way and the model's own records: it reads the
-    // model's layout by its declaring module's name and never the Loaf's contract metadata.
+    // function and model by their stable declaration keys without opening the Loaf's contract metadata.
     MutRow {
         name: "a_program_checks_a_function_naming_a_reexported_model_from_its_records",
         check: |root| {
-            let _selection = thread_selection::select(installed_library(root.path(), &reexporting(CODECS, &["std"])?)?);
+            let manifest = reexporting(CODECS, &["std"])?;
+            let _selection = thread_selection::select(installed_library(root.path(), &manifest)?);
             let index = LoafIndex::deferred([(CODECS.to_owned(), CODECS.to_owned(), root.path().join("debug"), true)])?;
             let source = "from std.encoding import hex\n\ndef main() -> str:\n    match hex.unhexlify(\"00\"):\n        Ok(data) => return \"\"\n        Err(error) => return error.detail\n";
             let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
@@ -226,12 +227,26 @@ const TYPE_SCOPES_TEMPDIR_CASES: &[MutRow<tempfile::TempDir, Box<dyn std::error:
                 .map_err(|errors| format!("{errors:?}"))?;
             checker.seal_current_module_dependency_interface("main", &program, exports, true);
             let read = thread_selection::read_keys();
-            let layout = format!("/{}/", RecordFamily::Layout.as_str());
-            let named = format!("/{}", content_name(b"encoding::_shared::EncodingError"));
-            assert!(
-                read.iter().any(|key| key.contains(&layout) && key.ends_with(&named)),
-                "checking reads `EncodingError`'s layout by its declaring module's name; it read {read:?}"
-            );
+            for name in ["EncodingError", "unhexlify"] {
+                let expected = manifest
+                    .contract_metadata
+                    .identity_graph
+                    .exports
+                    .iter()
+                    .find_map(|export| {
+                        if export.source_path.last().is_none_or(|source| source != name) {
+                            return None;
+                        }
+                        let identity = export.canonical.as_ref()?.hydrate()?;
+                        crate::library_manifest::declaration_key(&identity, export.source_signature.clone())
+                    })
+                    .ok_or_else(|| format!("missing checked key for {name}"))?;
+                let address = crate::library_manifest::compiler_records::scoped_record_address(&expected);
+                assert!(
+                    read.iter().any(|key| key.ends_with(&address)),
+                    "checking did not read {name} by {address}: {read:?}"
+                );
+            }
             let contract = format!("/{}/", RecordFamily::ContractMetadata.as_str());
             let whole = read.iter().filter(|key| key.contains(&contract)).collect::<Vec<_>>();
             assert!(

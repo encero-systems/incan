@@ -1,6 +1,6 @@
 //! The two digests of a Loaf's installed compiler records (RFC 179).
 
-use super::{FactDigests, RecordContentVerification, RecordFamily, sha256_hex};
+use super::{DeclarationFacet, FactDigests, RecordContentVerification, RecordFamily, sha256_hex};
 use crate::api_metadata::{
     CHECKED_API_METADATA_SCHEMA_VERSION, CheckedApiMetadataPackage, CheckedApiPackageIdentity,
     collect_checked_api_metadata, materialize_checked_api_public_namespaces,
@@ -75,10 +75,16 @@ fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std
     let open = || LoafIndex::deferred([("pricing".into(), "prices".into(), root.path().to_owned(), false)]);
     let mut manifest = namespaced("pub model Price:\n    pub cents: int\n")?;
     manifest.write_checked_interface(&path)?;
+    let checking = open()?;
     assert!(
-        open()?.install_record("pricing")?.is_none(),
+        checking.install_record("pricing")?.is_none(),
         "checked interface without an install record"
     );
+    let signature = checking
+        .declaration_facts("pricing", DeclarationFacet::Signature, "money::Price")?
+        .ok_or("missing checking interface")?;
+    assert_eq!(signature.len(), 1);
+    assert_eq!(signature[0]["name"], "Price");
     let without_install = manifest.encode_publication_marker()?;
 
     let checked = typechecker::TypeChecker::new().loaf_install_record("prices", &manifest);
@@ -139,6 +145,33 @@ fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std
         .install_record("pricing")?
         .ok_or("indexed path lost its admitted row")?;
     assert!(Arc::ptr_eq(&read, &repeated));
+    let signature = index
+        .declaration_facts("pricing", DeclarationFacet::Signature, "money::Price")?
+        .ok_or("missing selected path dependency")?;
+    assert_eq!(signature.len(), 1);
+    assert_eq!(signature[0]["name"], "Price");
+    let missing = index
+        .declaration_facts("pricing", DeclarationFacet::Defaults, "money::Unpublished")?
+        .ok_or("missing selected path dependency")?;
+    assert!(missing.is_empty());
+    assert!(index.public_namespace("pricing", &["money".into()])?.is_some());
+    let canonical = manifest
+        .contract_metadata
+        .identity_graph
+        .canonical_for_public_path(&["prices".into(), "money".into(), "Price".into()])
+        .ok_or("missing model identity")?;
+    let key = crate::library_manifest::declaration_key(&canonical, None).ok_or("missing stable declaration key")?;
+    let model = index
+        .scoped_declaration("pricing", &key)?
+        .ok_or("missing keyed model record")?;
+    let same = index
+        .scoped_declaration("pricing", &key)?
+        .ok_or("missing retained model record")?;
+    assert!(Arc::ptr_eq(&model, &same));
+    let crate::api_metadata::ApiDeclaration::Model(model) = model.as_ref() else {
+        return Err("scoped record restored another declaration kind".into());
+    };
+    assert_eq!(model.name, "Price");
 
     let archive_path = path.with_extension(FACT_SET_EXTENSION);
     replace_record_set(
@@ -297,6 +330,87 @@ fn equal_manifests_give_equal_records_and_digests() -> Result<(), String> {
         ],
         "one metadata record, one record per declaration, the contract facts, the declaration's signature, its module's type scope, their documentation, the public identities and the runtime bindings"
     );
+    check_shared_archive_schema().map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// Two functions share one archive schema. An altered directory hash must refuse before admitting a row.
+fn check_shared_archive_schema() -> Result<(), Box<dyn std::error::Error>> {
+    let set = manifest(PRICES, "0.1.0")?.compiler_records(FIRST_FILE)?;
+    let functions = set
+        .records
+        .iter()
+        .filter(|record| record.family == RecordFamily::Function)
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(functions.len(), 2);
+    let kind = internal_models_native::library_declaration_rows::LibraryDeclarationKind::Function;
+    let schema = internal_models_native::library_declaration_rows::library_declaration_schema_hash(kind)?;
+    assert!(functions.iter().all(|record| record.value.starts_with(schema)));
+    let (mut bytes, _) = crate::library_manifest::fact_set::encode(set.records)?;
+    let schema_slots = bytes
+        .windows(schema.len())
+        .enumerate()
+        .filter_map(|(offset, window)| (window == schema).then_some(offset))
+        .collect::<Vec<_>>();
+    let &[schema_slot] = schema_slots.as_slice() else {
+        return Err(format!("expected one stored function schema, found {}", schema_slots.len()).into());
+    };
+    let temp = tempfile::tempdir()?;
+    let marker = temp.path().join("prices.incnlib");
+    let archive = marker.with_extension(FACT_SET_EXTENSION);
+    fs::write(&archive, &bytes)?;
+    let mut published = PublishedFactSet::open(&marker)?;
+    for record in functions {
+        assert_eq!(published.read(&record.key())?, Some(record.value));
+    }
+    bytes[schema_slot] ^= 1;
+    fs::write(&archive, bytes)?;
+    let error = PublishedFactSet::open(&marker)
+        .err()
+        .ok_or("admitted an unknown function schema")?;
+    assert!(
+        error
+            .to_string()
+            .contains("unknown schema for library fact kind `function`")
+    );
+    assert!(error.to_string().contains(&hex::encode(schema)));
+    check_shared_generic_archive_schema()?;
+    Ok(())
+}
+
+/// Two different generic families use the same reference model. Recover both logical rows from its one hash.
+fn check_shared_generic_archive_schema() -> Result<(), Box<dyn std::error::Error>> {
+    let set = manifest(PRICES, "0.1.0")?.compiler_records(FIRST_FILE)?;
+    let values = set
+        .records
+        .into_iter()
+        .filter(|record| {
+            matches!(
+                record.family,
+                RecordFamily::DeclarationSignature | RecordFamily::TypeScope
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(values.len(), 3);
+    let (schema, _) = internal_models_native::library_fact_values::library_fact_value_schema()?;
+    assert!(
+        values
+            .iter()
+            .all(|record| record.value.windows(schema.len()).any(|window| window == schema))
+    );
+    let (archive, _) = crate::library_manifest::fact_set::encode(values.clone())?;
+    assert_eq!(
+        archive.windows(schema.len()).filter(|window| *window == schema).count(),
+        1
+    );
+    let temp = tempfile::tempdir()?;
+    let marker = temp.path().join("prices.incnlib");
+    fs::write(marker.with_extension(FACT_SET_EXTENSION), archive)?;
+    let mut published = PublishedFactSet::open(&marker)?;
+    for record in values {
+        assert_eq!(published.read(&record.key())?, Some(record.value));
+    }
     Ok(())
 }
 
@@ -457,9 +571,14 @@ fn namespaced(source: &str) -> Result<LibraryManifest, String> {
 /// A namespace locates independently published declarations, and its own value excludes source positions.
 #[test]
 fn each_public_namespace_is_a_record_of_its_own() -> Result<(), String> {
-    let set = namespaced(PRICED)?
+    let manifest = namespaced(PRICED)?;
+    let set = manifest
         .compiler_records(FIRST_FILE)
         .map_err(|error| error.to_string())?;
+    let contract = manifest.contract_metadata.split_documentation().0;
+    let api = contract.api.as_ref().ok_or("missing checked declarations")?;
+    let mut locations_bytes = 0;
+    let mut full_signature_bytes = 0;
     for (kind, name) in [
         (
             internal_models_native::library_declaration_rows::LibraryDeclarationKind::Model,
@@ -482,11 +601,28 @@ fn each_public_namespace_is_a_record_of_its_own() -> Result<(), String> {
         )?;
         assert_eq!(record.name, identity);
         assert!(row.exported);
+        locations_bytes += row
+            .signature_positions
+            .as_ref()
+            .ok_or("missing source locations")?
+            .len();
         let declaration: crate::api_metadata::ApiDeclaration =
-            crate::library_manifest::fact_value::decode(row.positioned_signature.as_deref().unwrap_or(&row.signature))
-                .map_err(|error| error.to_string())?;
-        assert_eq!(declaration.name(), name);
+            crate::library_manifest::signature_positions::decode(&row.signature, row.signature_positions.as_deref())?;
+        let expected = api
+            .modules
+            .iter()
+            .flat_map(|module| &module.declarations)
+            .find(|declaration| declaration.name() == name)
+            .ok_or("missing checked declaration")?;
+        assert_eq!(&declaration, expected);
+        full_signature_bytes += crate::library_manifest::fact_value::encode(expected)
+            .map_err(|error| error.to_string())?
+            .len();
     }
+    assert!(
+        locations_bytes < full_signature_bytes,
+        "{locations_bytes} location bytes against {full_signature_bytes} repeated signature bytes"
+    );
     let records = |source: &str| -> Result<Vec<super::CompilerRecord>, String> {
         Ok(namespaced(source)?
             .compiler_records(FIRST_FILE)

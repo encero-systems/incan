@@ -4,8 +4,12 @@
 use std::path::Path;
 use std::sync::PoisonError;
 
+use internal_models_native::library_declaration_rows::LibraryDeclarationKey;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+
+use crate::api_metadata::ApiDeclaration;
+use crate::library_manifest::compiler_records::scoped_record_address;
 
 use super::{
     LoafIndexError, RecordSet, installed, read_summary, record_failure, unreadable, validate_payload_directory,
@@ -23,6 +27,45 @@ pub(super) const NAMED_FAMILIES: [&str; 8] = [
     "runtime-binding",
     "install-record",
 ];
+
+/// Load one complete authored declaration by its stable key from an installed publication.
+pub(in crate::loaf_index) fn read_scoped(
+    dir: &Path,
+    name: &str,
+    declaration: &LibraryDeclarationKey,
+) -> Result<Option<(ApiDeclaration, String)>, LoafIndexError> {
+    let Some(set) = installed().map_err(|reason| unreadable(dir, name, reason))? else {
+        return Ok(None);
+    };
+    let profile = dir
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| unreadable(dir, name, "Loaf profile directory is not UTF-8".to_owned()))?;
+    let kind = declaration.kind.name();
+    let leaf = scoped_record_address(declaration);
+    let key = format!("loaf/{profile}/{name}/{leaf}");
+    let prefix = format!("loaf/{profile}/{name}/{kind}/");
+    let hash = format!("{:x}", Sha256::digest(declaration.identity.as_bytes()));
+    let fail = |reason| unreadable(dir, name, record_failure(&key, reason));
+    let rows = set.members(&prefix, Some(&hash), 0).map_err(&fail)?;
+    let Some(entry) = rows.first() else {
+        return Ok(None);
+    };
+    if rows.len() != 1 || entry.key != key {
+        return Err(fail("ambiguous or invalid scoped declaration".into()));
+    }
+    let Some(summary) = read_summary(set, dir, name)? else {
+        return Err(fail("scoped declaration has no library metadata".into()));
+    };
+    if entry.revision != entry.value {
+        return Err(fail("distinct revision and content identities".into()));
+    }
+    validate_payload_directory(&set.root).map_err(&fail)?;
+    let bytes = set.read_record(entry).map_err(&fail)?;
+    let value = crate::library_manifest::fact_value::decode_scoped(declaration, &bytes)
+        .map_err(|error| fail(error.to_string()))?;
+    Ok(Some((value, summary.identity.digest)))
+}
 
 /// Read the `family` records named `declaration` (a declaration, or a public namespace by its path) in one installed
 /// Loaf.

@@ -1,15 +1,35 @@
 //! Crumb values for compiler-owned library facts with named, versioned fields.
 
-use internal_models_bindings::{MetadataEntry, decode_executable_publication, encode_executable_publication};
+use std::sync::LazyLock;
+
+use internal_models_bindings::{
+    binary_message, complete_view, crumb_message, decode_executable_publication, description_hash,
+    encode_executable_publication, encode_metadata, publication_description, read_metadata, take_mapped_bytes,
+};
 use serde::Serialize;
 use serde::de::value::{Error, MapDeserializer, SeqDeserializer, StringDeserializer};
 use serde::de::{DeserializeOwned, DeserializeSeed, EnumAccess, IntoDeserializer, VariantAccess, Visitor};
 
 const SELECTOR: &[u8] = b"libval\0";
 const MODEL: &str = "compiler.library.fact-value/1";
+static SCHEMA: LazyLock<Result<Vec<u8>, String>> = LazyLock::new(|| {
+    let model = publication_description(&SELECTOR.to_vec(), MODEL.to_owned());
+    description_hash(&model.metadata, &mut crate::crumb_rows::operation_budget(0)?, false)
+        .map(|hash| hash.digest)
+        .map_err(|error| crumb_message(&error))
+});
 
 pub use incan_semantics_core::executable_representation::project_named_record as project;
-pub use internal_models_bindings::Metadata;
+pub use internal_models_bindings::{Metadata, MetadataEntry};
+pub use internal_models_bindings::{decode_library_header, encode_library_header};
+
+/// Return the registered reference schema used for the generic checked facts in a library archive.
+pub fn library_fact_value_schema() -> Result<(&'static [u8], &'static [u8]), String> {
+    SCHEMA
+        .as_ref()
+        .map(|digest| (digest.as_slice(), SELECTOR))
+        .map_err(Clone::clone)
+}
 
 /// Write named checked fields through Crumb's metadata value grammar.
 /// The existing field contract supplies the names and alternatives used by the compiler's semantic types.
@@ -19,7 +39,35 @@ pub fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, String> {
 
 /// Restore the selected record's typed fields after the outer family and value schemas have been admitted.
 pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
-    T::deserialize(Facts(read_value(bytes)?)).map_err(|error| error.to_string())
+    restore(read_value(bytes)?)
+}
+
+/// Move already admitted metadata into its typed compiler fields.
+pub fn restore<T: DeserializeOwned>(value: Metadata) -> Result<T, String> {
+    T::deserialize(Facts(value)).map_err(|error| error.to_string())
+}
+
+/// Write metadata whose enclosing declaration row already authenticates the model and byte extent.
+pub fn encode_embedded(value: &Metadata) -> Result<Vec<u8>, String> {
+    let mut budget = crate::crumb_rows::operation_budget(0)?;
+    encode_metadata(value, &mut budget).map_err(|error| crumb_message(&error))
+}
+
+/// Admit the whole metadata value carried by an already checked declaration cell.
+pub fn read_embedded(mut bytes: Vec<u8>) -> Result<Metadata, String> {
+    let mut budget = crate::crumb_rows::operation_budget(0)?;
+    let owner = take_mapped_bytes(&mut bytes)?;
+    let view = complete_view(&owner).ok_or("declaration metadata has no complete view")?;
+    read_metadata(view, 0, &mut budget).map_err(|error| binary_message(&error))
+}
+
+/// Apply the native display-name projection to fields already read from the selected declaration.
+pub fn restore_projected<T: DeserializeOwned>(
+    mut value: Metadata,
+    project: &impl Fn(&str) -> Option<String>,
+) -> Result<T, String> {
+    project_text(&mut value, project);
+    restore(value)
 }
 
 /// Apply a checked display-name projection to the selected record before restoring its typed value.
@@ -28,9 +76,7 @@ pub fn decode_projected<T: DeserializeOwned>(
     bytes: &[u8],
     project: &impl Fn(&str) -> Option<String>,
 ) -> Result<T, String> {
-    let mut value = read_value(bytes)?;
-    project_text(&mut value, project);
-    T::deserialize(Facts(value)).map_err(|error| error.to_string())
+    restore_projected(read_value(bytes)?, project)
 }
 
 /// Replace only text for which the semantic name resolver has a validated alternative.

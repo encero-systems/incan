@@ -39,7 +39,7 @@ mod thread_selection;
 use crate::library_manifest::compiler_records::REACHABLE_DECLARATION_ORDINAL;
 use crate::library_manifest::fact_set::PublishedFactSet;
 use declaration_records::NAMED_FAMILIES;
-pub(super) use declaration_records::{names_record, read_declaration};
+pub(super) use declaration_records::{names_record, read_declaration, read_scoped};
 use internal_models_native::library_documentation::decode_library_documentation;
 use internal_models_native::library_metadata::decode_library_metadata;
 use inventory::{Metadata, read_summary};
