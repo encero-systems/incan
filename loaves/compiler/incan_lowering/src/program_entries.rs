@@ -283,6 +283,7 @@ fn lower_ordinary_module_frames(
             frame.source,
             frame.file,
             intrinsics,
+            body.is_generator(),
         )?;
         merge_indexed(&mut inventories.externals, signatures, runtime)?;
     }

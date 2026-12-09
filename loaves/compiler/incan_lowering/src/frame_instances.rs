@@ -219,6 +219,7 @@ fn lower_instance_frame(
                 frame.source,
                 frame.file,
                 intrinsics,
+                frame.body.is_generator(),
             )?;
             merge_externals(&mut inventories.externals, product.runtime)?;
             return Ok(product.requests);
@@ -282,6 +283,7 @@ fn lower_instance_frame(
         frame.source,
         frame.file,
         intrinsics,
+        frame.body.is_generator(),
     )?;
     merge_externals(&mut inventories.externals, runtime)?;
     Ok(pending)

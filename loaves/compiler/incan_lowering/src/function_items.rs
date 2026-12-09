@@ -330,7 +330,7 @@ fn item_signature(
             parameter.input_access,
         )?;
         // The item names the frame itself, which lends a read-only list as a slice.
-        if lends_list_slice(body, declared) {
+        if lends_list_slice(body, declared, body.is_generator()) {
             input = read_only_list_slot(input);
         }
         if body.is_generator() && parameter.input_access != IncanInputAccess::Inferred {
