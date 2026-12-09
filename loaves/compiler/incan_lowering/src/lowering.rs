@@ -19,7 +19,6 @@ use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, IncanType};
 use crate::async_::validate_futures;
 use crate::body_index::{BodyIndex, body_index, extend_body_index};
 use crate::checked_json::lower_checked_deserialize;
-use crate::classes::{body_module_identity, is_program_entry};
 use crate::comparison_methods::{attach_enum_comparisons, comparison_functions};
 use crate::continuation_context::{
     RuntimeModule, continuation_inputs, extend_continuation_context, refresh_entry_context,
@@ -43,8 +42,8 @@ use crate::plan_indices::plan_index;
 use crate::plan_modules::PlanAdmissions;
 use crate::program_context::{ProgramContext, extend_program_context};
 use crate::program_entries::{
-    EmittedFrames, collected_test_entries, comparison_bridge_instances, loaf_exports, lower_ordinary_bodies,
-    no_emitted_frames, selected_program_entries, validate_program_entry_selection,
+    EmittedFrames, PlanEntries, comparison_bridge_instances, loaf_exports, lower_ordinary_bodies, no_emitted_frames,
+    validate_program_entry_selection,
 };
 use crate::project::{project_context, project_context_parallel};
 use crate::runtime_calls::selected_runtime_requirements;
@@ -553,10 +552,12 @@ fn finish_unit_plan(
 ) -> Result<UnitPlanning, crate::LoweringError> {
     let original_nominal_count = finishing.context.nominal_declarations.len();
     trace_lowering(trace, "generic instances");
+    let instance_work = planning_stage("settle_governed_instances");
     let (finishing, instance_cells) = match finishing.lower_generic_instances(original_nominal_count)? {
         Ok(lowered) => lowered,
         Err((retry, requests)) => return Ok(UnitPlanning::NeedsRuntime(retry, requests)),
     };
+    drop(instance_work);
     let Finishing {
         template_constructors,
         constructors,
@@ -575,10 +576,13 @@ fn finish_unit_plan(
         ..
     } = finishing;
     // The completed attempt needs no carrier signatures to assemble the published plan.
+    let signatures = planning_stage("release_closed_carrier_signatures");
     drop(closed_carrier_signatures);
+    drop(signatures);
     statics.extend(instance_cells);
     let retained_constructors = retained_program.constructors.clone();
     if context.nominal_declarations.len() != original_nominal_count {
+        let _layouts = planning_stage("join_late_model_layouts");
         let unions = collect_unions(&context);
         let facts = LayoutFacts::from_module(&context, &retained_constructors, &unions)?;
         inventories.models = lower_model_declarations(
@@ -597,13 +601,12 @@ fn finish_unit_plan(
         &retained_constructors,
         Arc::make_mut(&mut context),
         original_nominal_count,
-        &mut inventories,
-        &mut intrinsics,
-        kind,
+        &intrinsics,
         &retained_program.recorded,
     )?;
     // ---- Completed publication ----
     let (exports, templates, enum_templates) = if kind == "library" {
+        publish_local_layouts(&mut inventories.models, &mut inventories.enums);
         LibraryPublication {
             template_constructors: &template_constructors,
             constructors: &constructors,
@@ -621,12 +624,30 @@ fn finish_unit_plan(
     } else {
         (Vec::new(), Vec::new(), Vec::new())
     };
-    let sources_count = inventories.enums.len() - intrinsics.len();
+    let entries = PlanEntries::select(&context, &retained_program.body_indices, &entry_owner, kind, tests)?;
+    let declarations = planning_stage("release_layout_templates");
+    drop(source_context);
+    drop(template_constructors);
+    drop(template_references);
+    drop(retained_nominals);
+    drop(declarations);
+    let membership = planning_stage("release_program_indexes");
+    drop(constructors);
+    drop(retained_constructors);
+    drop(retained_program);
+    drop(emitted_frames);
+    drop(membership);
+    let joined = planning_stage("release_joined_checked_context");
+    drop(context);
+    drop(joined);
+
+    let sources_count = inventories.enums.len();
+    if kind == "library" {
+        publish_local_layouts(&mut [], &mut intrinsics);
+    }
+    inventories.enums.extend(intrinsics);
     let planned = completed_plan(
-        &context,
-        &entry_owner,
-        kind,
-        tests,
+        entries,
         &entry_file,
         inventories,
         statics,
@@ -985,13 +1006,10 @@ pub(crate) fn layout_tables(
     Ok((constructors, body_indices, unions, intrinsics))
 }
 
-/// Admit the completed unit's test and program entries, then transfer its owned native inventories into the plan.
+/// Transfer the final native inventories into the plan, fold once, and bind the selected entry names.
 #[allow(clippy::too_many_arguments)]
 fn completed_plan(
-    context: &BodyIrModule,
-    entry_owner: &str,
-    kind: &str,
-    tests: &[String],
+    entries: PlanEntries<'_>,
     file: &str,
     inventories: Inventories,
     statics: Vec<StaticCell>,
@@ -1017,63 +1035,25 @@ fn completed_plan(
     };
     // Library publication can still add static accessors and alias arguments. Close the complete tables once.
     let folding = planning_stage("fold_native_layouts");
-    let mut planned = fold_carrier_positions(unfolded, plan_index(sources))?;
+    let planned = fold_carrier_positions(unfolded, plan_index(sources))?;
     drop(folding);
-    let (has_main, declares_main) = main_selection(context, entry_owner);
-    planned.tests = collected_test_entries(context, entry_owner, tests, &planned.functions, &planned.enums)?;
-    if kind == "program" && !has_main {
-        if declares_main {
-            return Err("unsupported Body IR selected main representation".into());
-        }
-        return Ok(None);
-    }
-    if kind == "program" {
-        planned.programs = selected_program_entries(context)?;
-    }
-    Ok(Some(planned))
+    entries.apply(planned)
 }
 
-/// Retain closed storage, restore the source inventory, then finalize with its paired index.
+/// Select closed storage, restore the source inventory and validate futures against its paired index.
 fn finish_instance_layouts(
     original_constructors: &ConstructorIndex,
     retained_constructors: &ConstructorIndex,
     context: &mut BodyIrModule,
     original_nominal_count: usize,
-    inventories: &mut Inventories,
-    intrinsics: &mut Vec<EnumDeclaration>,
-    kind: &str,
+    intrinsics: &[EnumDeclaration],
     recorded: &crate::RecordedLayouts,
 ) -> Result<Vec<ZipCarrier>, String> {
     let zip_carriers = runtime_zip_carriers(retained_constructors, context, intrinsics)?;
     // Closed frames keep their native layouts; source exports retain the original declaration inventory.
     context.nominal_declarations.truncate(original_nominal_count);
-    finalize_plan_layouts(
-        original_constructors,
-        context,
-        inventories,
-        intrinsics,
-        kind == "library",
-        recorded,
-    )?;
+    validate_futures(original_constructors, context, intrinsics, recorded)?;
     Ok(zip_carriers)
-}
-
-/// Append the final carrier suffix and validate coroutine storage before completing the native Plan.
-fn finalize_plan_layouts(
-    constructors: &ConstructorIndex,
-    context: &BodyIrModule,
-    inventories: &mut Inventories,
-    intrinsics: &mut Vec<EnumDeclaration>,
-    publish: bool,
-    recorded: &crate::RecordedLayouts,
-) -> Result<(), String> {
-    // Instance lowering can append carriers needed by a callable or coroutine capture.
-    inventories.enums.extend(intrinsics.iter().cloned());
-    if publish {
-        publish_local_layouts(&mut inventories.models, &mut inventories.enums);
-    }
-    validate_futures(constructors, context, intrinsics, recorded)?;
-    Ok(())
 }
 
 /// The immutable source context with its matching constructor index, module provenance and specialized layouts.
@@ -1254,23 +1234,4 @@ pub fn validate_plan_inputs(
         validate_project_module(module, modules, retained)?;
     }
     Ok(entry)
-}
-
-/// Separate the checked program entry from an ordinary declaration merely spelled main.
-fn main_selection(context: &BodyIrModule, entry_owner: &str) -> (bool, bool) {
-    let mut selected = false;
-    let mut declared = false;
-    for body in &context.bodies {
-        match body_module_identity(body) {
-            Ok(owner) if owner == entry_owner => {}
-            _ => continue,
-        }
-        if body.name == "main" {
-            declared = true;
-        }
-        if is_program_entry(context, body) {
-            selected = true;
-        }
-    }
-    (selected, declared)
 }
