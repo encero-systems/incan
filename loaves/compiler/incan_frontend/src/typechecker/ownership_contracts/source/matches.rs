@@ -148,7 +148,7 @@ impl Builder<'_> {
                     let part = source.projected(Projection::TupleSlot(index));
                     self.project_pattern(item, part, fresh, arm, incoming)
                 }),
-            Pattern::Constructor(_, arguments) => {
+            Pattern::Constructor(constructor, arguments) => {
                 arguments
                     .iter()
                     .enumerate()
@@ -156,13 +156,15 @@ impl Builder<'_> {
                         let (projection, item) = match argument {
                             PatternArg::Positional(item) => (Projection::TupleSlot(index), item),
                             PatternArg::Named(name, item) => {
-                                let Some(field) = self.checker.type_info.resolved_identity(name.span).cloned() else {
-                                    return Err(Unavailable {
+                                let field = self
+                                    .checker
+                                    .type_info
+                                    .pattern_field_projection(constructor.span, name)
+                                    .ok_or(Unavailable {
                                         span: name.span,
                                         reason: "pattern field lacks checked stored identity".into(),
-                                    });
-                                };
-                                (Projection::Field(field), item)
+                                    })?;
+                                (field, item)
                             }
                         };
                         self.project_pattern(item, source.projected(projection), fresh, arm, incoming)

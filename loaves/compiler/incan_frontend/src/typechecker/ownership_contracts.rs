@@ -68,6 +68,19 @@ pub(super) struct LocalMode {
     pub annotation: Span,
 }
 
+impl TypeCheckInfo {
+    /// Resolve a checked record field to its declaration or a native variant payload to its exact storage slot.
+    fn pattern_field_projection(&self, constructor: Span, field: &Spanned<String>) -> Option<flow::Projection> {
+        if let Some(identity) = self.resolved_identity(field.span) {
+            return Some(flow::Projection::Field(identity.clone()));
+        }
+        let (_, names) = self.checked_rust_variant_payload(self.resolved_identity(constructor)?)?;
+        let slot = names.iter().position(|name| name == &field.node)?;
+        Some(flow::Projection::TupleSlot(slot))
+    }
+
+}
+
 /// An indexed local must have the permission to take its loan even in a body checked with ordinary native ownership.
 fn native_borrow_conflict(graph: &flow::Graph, conflict: &flow::Conflict) -> bool {
     match conflict.kind {
