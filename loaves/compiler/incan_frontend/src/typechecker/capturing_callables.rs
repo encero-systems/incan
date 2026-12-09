@@ -423,6 +423,11 @@ impl TypeChecker {
         }
     }
 
+    /// A checked source callable with a held environment uses callable-object storage instead of a function pointer.
+    pub(super) fn callable_has_environment(&self, expression: &Spanned<Expr>) -> bool {
+        self.capturing_callable_description(expression).is_some()
+    }
+
     /// Refuse `expr` when it is a capturing callable held where a function type is a function pointer, described by
     /// `slot` ("stored in a collection").
     pub(super) fn refuse_capturing_callable(&mut self, expr: &Spanned<Expr>, slot: &str) {

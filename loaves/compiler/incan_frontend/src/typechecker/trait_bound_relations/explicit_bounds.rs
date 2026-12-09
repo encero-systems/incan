@@ -679,7 +679,10 @@ impl TypeChecker {
 
     /// Resolve an imported bound to its retained Rust path and whether it names a trait. The checker uses that
     /// identity for available proof and preserves undecided obligations for native validation.
-    fn imported_native_bound<'scope>(&'scope self, bound: &'scope str) -> Option<(&'scope str, bool)> {
+    pub(in crate::typechecker) fn imported_native_bound<'scope>(
+        &'scope self,
+        bound: &'scope str,
+    ) -> Option<(&'scope str, bool)> {
         // Absolute Rust paths are produced from resolved imports and retained in checked provider signatures.
         // Native Incan module paths use dot notation, so this does not bypass nominal source-trait validation.
         if let Some(path) = bound.strip_prefix("::") {

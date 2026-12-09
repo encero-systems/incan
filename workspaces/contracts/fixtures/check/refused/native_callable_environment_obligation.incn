@@ -1,0 +1,21 @@
+# behavior: A capturing callable's boxed environment is refused by both imported and qualified ownership bounds (#4177).
+# expect-diagnostic: INCAN-T0001
+
+from rust::std::clone import Clone as RustClone
+from rust::std::marker import Copy as RustCopy
+
+
+def needs_copy[T with RustCopy](value: T) -> bool:
+    """Require the executable callable carrier to be Copy."""
+    return true
+
+
+def main() -> None:
+    """Distinguish two equal signatures by the environments that they carry."""
+    offset = 2
+    pointer = () => 2
+    held = () => offset
+    println(needs_copy(pointer))
+    println(needs_copy(held))
+    duplicate = RustClone.clone(held)
+    println(duplicate())

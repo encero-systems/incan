@@ -826,3 +826,5 @@ check/refused/native_closed_trait_arguments
 check/refused/native_sized_nominal_obligation
 interop/calls/native_closed_trait_arguments
 check/refused/native_nested_clone_obligation
+check/refused/native_from_bound_requires_exact_argument
+check/refused/native_callable_environment_obligation

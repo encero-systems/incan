@@ -450,6 +450,7 @@ impl TypeChecker {
             &method_info.type_param_bounds,
             &method_info.type_param_bound_details,
             &instantiation,
+            &arguments,
             Self::type_argument_origin(explicit_type_args),
             call_site_span,
         );
