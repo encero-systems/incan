@@ -8,6 +8,7 @@ use crate::diagnostics::errors;
 use crate::resolved_type_subst::map_resolved_type_leaves;
 use crate::symbols::{CallableParam, ResolvedType};
 use incan_lang::interop::{RustFunctionSig, rust_auto_trait, rust_callable_trait};
+use incan_lang::lang::traits::TraitId;
 use incan_semantics_core::body_ir::NativeClosureStorage;
 
 impl TypeChecker {
@@ -150,7 +151,7 @@ impl TypeChecker {
                 } else {
                     ty.clone()
                 };
-                self.check_rust_callback_storage(signature, &parameter.type_display, expression);
+                self.check_rust_callback_storage(signature, owner_path, &parameter.type_display, expression, &checked);
                 checked
             })
             .collect()
@@ -196,13 +197,15 @@ impl TypeChecker {
         true
     }
 
-    /// Retain owned environments only after each requested auto trait is proved for every captured value.
+    /// Validate the selected callable storage before retaining the environment's native admission.
     /// Unbounded native binders still have no callable storage contract; missing evidence names the capture.
     fn check_rust_callback_storage(
         &mut self,
         signature: &RustFunctionSig,
+        callee: &str,
         parameter: &str,
         expression: &Spanned<Expr>,
+        checked: &ResolvedType,
     ) {
         if signature.type_params.iter().any(|declared| declared == parameter)
             && self.rust_bound_callable_type(signature, parameter).is_none()
@@ -229,7 +232,10 @@ impl TypeChecker {
             }
             return;
         };
-        let Some(captures) = self.capturing_callables.captures.get(&origin).cloned() else {
+        if self.refuse_owned_callback_duplication(signature, callee, parameter, expression, origin, checked) {
+            return;
+        }
+        let Some(captures) = self.capturing_callables.captures.get(&origin) else {
             return;
         };
         let mut storage = NativeClosureStorage {
@@ -248,7 +254,7 @@ impl TypeChecker {
                 }
                 _ => continue,
             };
-            for capture in &captures {
+            for capture in captures {
                 let borrowed = matches!(capture.ty, ResolvedType::Ref(_) | ResolvedType::RefMut(_));
                 let proven = if borrowed {
                     Some(false)
@@ -282,6 +288,42 @@ impl TypeChecker {
         retained.sync |= storage.sync;
     }
 
+    /// Native callback lowering passes capture-free functions as pointers and owns capturing environments in a box.
+    /// The box's callable interface does not supply Copy or Clone, even if its hidden fields satisfy the bound.
+    fn refuse_owned_callback_duplication(
+        &mut self,
+        signature: &RustFunctionSig,
+        callee: &str,
+        parameter: &str,
+        expression: &Spanned<Expr>,
+        origin: crate::ast::Span,
+        checked: &ResolvedType,
+    ) -> bool {
+        if self.closure_has_capture_environment(origin) != Some(true)
+            || self.rust_bound_callable_type(signature, parameter).is_none()
+        {
+            return false;
+        }
+        let Some(bound) = signature.bounds.iter().find(|bound| {
+            bound.self_type == parameter
+                && bound.type_arguments.is_empty()
+                && bound.associated_type_bindings.is_empty()
+                && (self.rust_copy_trait(&bound.path) || self.rust_trait_matches(&bound.path, TraitId::Clone))
+        }) else {
+            return false;
+        };
+        self.errors.push(errors::generic_bound_not_satisfied(
+            callee,
+            parameter,
+            &bound.path,
+            errors::GenericBoundTarget::Trait,
+            &self.diagnostic_source_type(checked),
+            errors::TypeArgumentOrigin::Inferred,
+            expression.span,
+        ));
+        true
+    }
+
     /// Find the originating closure behind parentheses and immutable local aliases, preserving lexical identity.
     pub(in crate::typechecker) fn native_closure_origin(&self, expression: &Spanned<Expr>) -> Option<crate::ast::Span> {
         match &expression.node {
@@ -293,5 +335,74 @@ impl TypeChecker {
             }
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Expr, TypeChecker};
+    use crate::ast::{Declaration, Statement};
+    use incan_lang::interop::{RustAssociatedTypeBinding, RustFunctionSig, RustTraitBound};
+
+    /// Equal call signatures use different ownership evidence when one callback carries an environment.
+    #[test]
+    fn native_callback_ownership_checks_the_selected_environment() -> Result<(), Box<dyn std::error::Error>> {
+        let source = "def read(value: int) -> int:\n    plain = () => 11\n    captured = () => value\n    return plain() + captured()\n";
+        let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+        let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+        let mut checker = TypeChecker::new();
+        checker
+            .check_test_program(&program)
+            .map_err(|errors| format!("{errors:?}"))?;
+        let Declaration::Function(function) = &program.declarations.first().ok_or("missing read")?.node else {
+            return Err("expected function".into());
+        };
+        let mut closures = function.body.iter().filter_map(|statement| {
+            let Statement::Assignment(assignment) = &statement.node else {
+                return None;
+            };
+            matches!(assignment.value.node, Expr::Closure(..)).then_some(&assignment.value)
+        });
+        let plain = closures.next().ok_or("missing capture-free callback")?;
+        let captured = closures.next().ok_or("missing capturing callback")?;
+        assert!(closures.next().is_none());
+        for (expression, expected) in [(plain, 0), (captured, 1)] {
+            let checked = checker
+                .type_info
+                .expr_type(expression.span)
+                .cloned()
+                .ok_or("missing callback type")?;
+            for ownership in ["core::marker::Copy", "core::clone::Clone"] {
+                let signature = RustFunctionSig {
+                    receiver_contract: None,
+                    type_params: vec!["F".into()],
+                    bounds: vec![
+                        RustTraitBound {
+                            self_type: "F".into(),
+                            path: "core::ops::Fn".into(),
+                            type_arguments: vec!["()".into()],
+                            associated_type_bindings: vec![RustAssociatedTypeBinding {
+                                name: "Output".into(),
+                                value_path: "i64".into(),
+                            }],
+                        },
+                        RustTraitBound {
+                            self_type: "F".into(),
+                            path: ownership.into(),
+                            type_arguments: Vec::new(),
+                            associated_type_bindings: Vec::new(),
+                        },
+                    ],
+                    params: Vec::new(),
+                    return_type: "i64".into(),
+                    is_async: false,
+                    is_unsafe: false,
+                };
+                let checkpoint = checker.errors.len();
+                checker.check_rust_callback_storage(&signature, "demo::callback", "F", expression, &checked);
+                assert_eq!(checker.errors.len() - checkpoint, expected, "{ownership}");
+            }
+        }
+        Ok(())
     }
 }
