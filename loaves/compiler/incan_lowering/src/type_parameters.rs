@@ -478,11 +478,7 @@ fn retain_owned_callable_storage(original: &Body, slots: &[i64], arguments: &[In
     }
     let mut names = Vec::new();
     for slot in slots {
-        let Some(parameter) = original
-            .params
-            .get(table_position(*slot))
-            .filter(|parameter| !parameter.mutable)
-        else {
+        let Some(parameter) = original.params.get(table_position(*slot)) else {
             return Err("unsupported Body IR owned generic callable parameter".into());
         };
         match &parameter.ty {

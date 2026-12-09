@@ -263,6 +263,7 @@ pub(crate) struct CallSiteFacts {
     checked_rust_function_value: Option<RustCheckedCall>,
     body_ir_reexport_call: Option<BodyIrReexportCallInfo>,
     body_ir_string_slice_member: Option<CanonicalSymbolId>,
+    body_ir_stored_callable_field: Option<CanonicalSymbolId>,
     inferred_constructor_type: Option<ResolvedType>,
     inferred_call_result_type: Option<ResolvedType>,
     method_call: Option<ResolvedMethodCall>,

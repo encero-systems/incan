@@ -542,9 +542,8 @@ impl TypeChecker {
 }
 
 impl TypeChecker {
-    /// Call the callable a nominal receiver stores in a field named like the call, when its type declares no method of
-    /// that name: `self.callback(value)` reads the field and calls the value, as `(self.callback)(value)` does (#2948).
-    /// The field's identity at the call marks it, so Body IR calls the stored value rather than selecting a method.
+    /// Resolve a field call as a call of the checked field value. A function signature uses the held-value binder.
+    /// A generic or nominal callable uses the same invocation hook and receiver access as a parenthesized field.
     pub(super) fn check_stored_callable_call(
         &mut self,
         call: &MethodCallSite<'_>,
@@ -566,7 +565,7 @@ impl TypeChecker {
             Some(TypeInfo::Class(class)) => class.fields.get(call.method).map(|field| field.ty.clone()),
             _ => None,
         }?;
-        if !matches!(stored, ResolvedType::Function(..)) {
+        if !matches!(stored, ResolvedType::Function(..)) && !self.is_user_operator_receiver(&stored) {
             // A field whose type cannot be called is refused as a call of that field (#3847).
             let field = callee_spelling(&call.base.node).map(|base| format!("{base}.{}", call.method));
             return self
@@ -576,9 +575,26 @@ impl TypeChecker {
         if !call.type_args.is_empty() {
             return None;
         }
-        let ResolvedType::Function(params, result) =
-            self.resolve_nominal_field_type(&type_name, Some(&type_args), call.method, call.span)?
-        else {
+        let stored = self.resolve_nominal_field_type(&type_name, Some(&type_args), call.method, call.span)?;
+        let ResolvedType::Function(params, result) = stored else {
+            if self.is_user_operator_receiver(&stored) {
+                let field = self.type_info.references.resolved_identities.remove(&call.span)?;
+                self.type_info.references.stable_declaration_contexts.remove(&call.span);
+                let receiver = Spanned::new(
+                    Expr::Field(Box::new(call.base.clone()), call.method.to_owned()),
+                    call.span,
+                );
+                let first_error = self.errors.len();
+                let result = self.resolve_call_dunder(&receiver, &stored, call.args, arg_types, call.span);
+                if self.errors.len() == first_error {
+                    self.type_info
+                        .calls
+                        .body_ir_stored_callable_fields
+                        .insert(call.span, field);
+                    self.retain_callable_bound_input_call(&receiver, call.span);
+                }
+                return Some(result.unwrap_or(ResolvedType::Unknown));
+            }
             return None;
         };
         let mut type_bindings = std::collections::HashMap::new();

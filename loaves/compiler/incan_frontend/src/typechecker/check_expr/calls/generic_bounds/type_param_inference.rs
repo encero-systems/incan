@@ -27,7 +27,8 @@ impl TypeChecker {
                 };
                 let ty = if closure_params.contains_key(&index)
                     && let Some(signature) = generic_name
-                        .and_then(|name| self.source_callable_signature_for_param(name, bound_details, bindings))
+                        .and_then(|name| bound_details.get(name))
+                        .and_then(|bounds| self.source_callable_signature(bounds, bindings))
                 {
                     signature
                 } else {
@@ -120,14 +121,12 @@ impl TypeChecker {
         }
     }
 
-    /// Resolve one type parameter's callable bound to its checked function signature.
-    pub(super) fn source_callable_signature_for_param(
+    /// Resolve a binder's callable bound to the contextual signature for checking a supplied value.
+    pub(in crate::typechecker::check_expr) fn source_callable_signature(
         &self,
-        type_param: &str,
-        bound_details: &std::collections::HashMap<String, Vec<crate::symbols::TypeBoundInfo>>,
+        bounds: &[crate::symbols::TypeBoundInfo],
         bindings: &std::collections::HashMap<String, ResolvedType>,
     ) -> Option<ResolvedType> {
-        let bounds = bound_details.get(type_param)?;
         if let Some(bound) = bounds.iter().find(|bound| self.is_callable_bound(bound)) {
             let [signature @ ResolvedType::Function(..)] = bound.type_args.as_slice() else {
                 return None;

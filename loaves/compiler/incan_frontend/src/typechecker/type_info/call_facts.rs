@@ -19,6 +19,8 @@ pub struct CallArtifacts {
     /// Primitive string slice members selected from checked receiver and int bounds. Only Body IR consumes these
     /// identities; legacy retains its unknown method result and ordinary reference tables.
     pub body_ir_string_slice_members: HashMap<crate::ast::Span, CanonicalSymbolId>,
+    /// The checked field read by method-shaped call syntax when invocation selects a separate call hook.
+    pub(crate) body_ir_stored_callable_fields: HashMap<Span, CanonicalSymbolId>,
     /// Body IR-only calls whose selected instance method declares an exact Self result, keyed by call span.
     /// The retained canonical method prevents a speculative or subsequently replaced overload from authorizing
     /// receiver-carrier propagation; legacy keeps its existing substituted expression result unchanged.

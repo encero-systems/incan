@@ -59,9 +59,6 @@ fn owned_slots_for_bindings(
             }
             match argument_storage(builder, &arguments[index + receiver_slots]) {
                 Some(PlanType::Closure(signature)) => {
-                    if parameter.mutable {
-                        return Err("unsupported Body IR mutable generic callable storage".into());
-                    }
                     let expected = native_source_type(
                         builder.constructors(),
                         builder.nominals(),
@@ -111,5 +108,11 @@ pub fn argument_storage(builder: &Builder, argument: &ArgumentElement) -> Option
         return None;
     }
     let local = read.place.local_id()?;
-    Some(builder.locals[table_position(builder.plan_local(local))].ty.clone())
+    let storage = &builder.locals[table_position(builder.plan_local(local))].ty;
+    if let PlanType::ScalarMutRef(referent) = storage
+        && let [owner @ PlanType::Closure(_)] = referent.as_slice()
+    {
+        return Some(owner.clone());
+    }
+    Some(storage.clone())
 }

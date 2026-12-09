@@ -193,7 +193,7 @@ pub(super) fn external_signature_type(ty: &Scalar) -> bool {
         )
 }
 
-/// The scalar reference carrier borrows primitive storage, a checked tuple, a function pointer, a Rust trait object or
+/// The scalar reference carrier borrows primitive storage, a checked tuple, a callable owner, a Rust trait object or
 /// a sized reference value. Borrowing an exclusive reference's slot does not copy its access or independently borrow
 /// its referent; the outer reference's mutability still decides whether the stored reference can be reborrowed.
 pub(super) fn scalar_referent(ty: &Scalar) -> bool {
@@ -210,7 +210,10 @@ pub(super) fn scalar_referent(ty: &Scalar) -> bool {
     {
         return true;
     }
-    if matches!(ty, Scalar::FunctionPointer(_) | Scalar::Tuple(_) | Scalar::TypeToken(_)) {
+    if matches!(
+        ty,
+        Scalar::FunctionPointer(_) | Scalar::Closure(_) | Scalar::Tuple(_) | Scalar::TypeToken(_)
+    ) {
         return source_signature_type(ty);
     }
     sized_numeric(ty).is_some()

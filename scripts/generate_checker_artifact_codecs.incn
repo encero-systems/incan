@@ -20,6 +20,7 @@ def call_fields() -> list[ArtifactField]:
         ArtifactField(name="body_ir_constructor_field_requirements", codec="legacy"),
         ArtifactField(name="body_ir_reexport_calls", codec="manual"),
         ArtifactField(name="body_ir_string_slice_members", codec="span-identity"),
+        ArtifactField(name="body_ir_stored_callable_fields", codec="span-identity"),
         ArtifactField(name="body_ir_self_result_methods", codec="span-identity"),
         ArtifactField(name="body_ir_async_call_targets", codec="span-identity"),
         ArtifactField(name="body_ir_native_constructor_bindings", codec="manual"),

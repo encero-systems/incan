@@ -609,6 +609,7 @@ impl TypeCheckInfo {
             checked_rust_function_value: self.rust.checked_function_values.remove(&key),
             body_ir_reexport_call: self.calls.body_ir_reexport_calls.remove(&key),
             body_ir_string_slice_member: self.calls.body_ir_string_slice_members.remove(&key),
+            body_ir_stored_callable_field: self.calls.body_ir_stored_callable_fields.remove(&key),
             inferred_constructor_type: self.calls.inferred_constructor_types.remove(&key),
             inferred_call_result_type: self.calls.inferred_call_result_types.remove(&key),
             method_call: self.calls.resolved_method_calls.remove(&key),
@@ -640,6 +641,7 @@ impl TypeCheckInfo {
         self.rust.checked_function_values.remove(&key);
         self.calls.body_ir_reexport_calls.remove(&key);
         self.calls.body_ir_string_slice_members.remove(&key);
+        self.calls.body_ir_stored_callable_fields.remove(&key);
         self.calls.membership_operand_checks.remove(&key);
         self.calls.body_ir_constructor_types.remove(&key);
         self.calls.body_ir_generic_newtype_constructors.remove(&key);
@@ -690,6 +692,11 @@ impl TypeCheckInfo {
             &mut self.calls.body_ir_string_slice_members,
             key,
             facts.body_ir_string_slice_member,
+        );
+        put(
+            &mut self.calls.body_ir_stored_callable_fields,
+            key,
+            facts.body_ir_stored_callable_field,
         );
         put(
             &mut self.calls.body_ir_self_result_methods,

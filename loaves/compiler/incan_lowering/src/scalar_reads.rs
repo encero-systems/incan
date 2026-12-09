@@ -1,11 +1,11 @@
-//! Borrowed Copy scalars read through their actual storage.
+//! Borrowed scalars and callable owners read through their actual storage.
 
 use incan_mir_plan_native::{Local, Place, PlanType, Projection};
 
 use crate::numerics::numeric_carrier;
 use crate::plan_indices::table_position;
 
-/// Read a borrowed Copy scalar through its actual storage without allocating, cloning or consuming a reference value.
+/// Read a borrowed Copy scalar or owned callable through its storage without taking ownership of the referent.
 pub fn scalar_storage_place(locals: &[Local], reference_values: &[i64], source: Place) -> Result<Place, String> {
     if source.projection != Projection::Whole || reference_values.contains(&source.local) {
         return Ok(source);
@@ -25,6 +25,7 @@ pub fn scalar_storage_place(locals: &[Local], reference_values: &[i64], source: 
                     | PlanType::FrozenBytes
                     | PlanType::StaticText
                     | PlanType::StaticBytes
+                    | PlanType::Closure(_)
             )
         {
             return Ok(Place {

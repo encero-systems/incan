@@ -53,6 +53,8 @@ pub(super) struct CapturingCallables {
     capturing_closures: HashSet<crate::ast::Span>,
     /// Declaration spans of the locals bound to a capturing callable.
     capturing_bindings: HashSet<crate::ast::Span>,
+    /// Constructor arguments whose checked generic field retains the supplied callable.
+    pub(super) owning_field_arguments: HashSet<Span>,
     /// Captured names, checked value types and declarations, frozen before a closure shadows its enclosing scope.
     pub(super) captures: HashMap<crate::ast::Span, Vec<Capture>>,
     /// Closures whose checked bodies are currently being visited, innermost last.
@@ -506,10 +508,12 @@ impl TypeChecker {
         }
     }
 
-    /// Refuse each capturing callable passed in `args` to a construction.
+    /// Refuse a capturing callable where construction would force it into function-pointer storage.
     fn refuse_capturing_arguments(&mut self, args: &[CallArg], slot: &str) {
         for arg in args {
-            if let CallArg::Positional(value) | CallArg::Named(_, value) = arg {
+            if let CallArg::Positional(value) | CallArg::Named(_, value) = arg
+                && !self.capturing_callables.owning_field_arguments.contains(&value.span)
+            {
                 self.refuse_capturing_callable(value, slot);
             }
         }

@@ -135,7 +135,7 @@ pub fn list_parameter_type(ty: &PlanType, mutable: bool) -> PlanType {
 }
 
 /// A source parameter's frame storage: the collection and iterable references above, and for a `mut` text, model,
-/// enum or tuple parameter the exclusive borrow of the caller's value, which is how legacy passes it.
+/// enum, tuple or owned callable parameter the exclusive borrow of the caller's value.
 pub fn parameter_storage_type(ty: &PlanType, mutable: bool) -> PlanType {
     if is_exclusive_borrow(ty) {
         return ty.clone();
@@ -146,6 +146,7 @@ pub fn parameter_storage_type(ty: &PlanType, mutable: bool) -> PlanType {
             PlanType::Model(owner, name) => return PlanType::ModelMutRef(*owner, name.clone()),
             PlanType::Enum(owner, name) => return PlanType::EnumMutRef(*owner, name.clone()),
             PlanType::Tuple(elements) => return PlanType::TupleMutRef(elements.clone()),
+            PlanType::Closure(_) => return PlanType::ScalarMutRef(vec![ty.clone()]),
             _ => {}
         }
     }

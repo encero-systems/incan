@@ -134,7 +134,13 @@ impl TypeChecker {
             let field_value_ty = self
                 .explicit_ownership_value_type(&field_info.ty)
                 .unwrap_or_else(|| field_info.ty.clone());
-            let value_ty = self.check_expr_with_expected(expr, Some(&field_value_ty));
+            let callable = self.constructor_field_callable(type_name, &canonical_name, &type_bindings);
+            let expected = if matches!(field_value_ty, ResolvedType::TypeVar(_)) {
+                callable.as_ref().unwrap_or(&field_value_ty)
+            } else {
+                &field_value_ty
+            };
+            let value_ty = self.check_expr_with_expected(expr, Some(expected));
             self.record_value_destination_if_compatible(expr.span, &value_ty, &field_info.ty);
 
             if provided.contains_key(&canonical_name) {
@@ -158,6 +164,9 @@ impl TypeChecker {
 
             self.infer_type_param_bindings(&field_info.ty, &value_ty, &mut type_bindings);
             field_arguments.push((expr, field_info.ty.clone()));
+            if callable.is_some() && matches!(value_ty, ResolvedType::Function(..)) {
+                self.capturing_callables.owning_field_arguments.insert(expr.span);
+            }
 
             if !self.types_compatible(&value_ty, &field_value_ty)
                 && !self.record_validated_newtype_field_coercion_if_possible(
@@ -190,6 +199,26 @@ impl TypeChecker {
             errors_before_fields,
             call_span,
         )
+    }
+
+    /// Recover the callable obligation of the field's own binder, even when constructor context closed its type.
+    fn constructor_field_callable(
+        &self,
+        owner: &str,
+        name: &str,
+        bindings: &std::collections::HashMap<String, ResolvedType>,
+    ) -> Option<ResolvedType> {
+        let declared = self.declared_nominal_bounds(owner)?;
+        let field = match self.lookup_semantic_type_info(owner)? {
+            TypeInfo::Model(model) => model.fields.get(name),
+            TypeInfo::Class(class) => class.fields.get(name),
+            _ => None,
+        }?;
+        let ResolvedType::TypeVar(binder) = &field.ty else {
+            return None;
+        };
+        let (_, bounds) = declared.iter().find(|(name, _)| name == binder)?;
+        self.source_callable_signature(bounds, bindings)
     }
 
     /// The refusal of a written field the constructor's caller cannot see: a class names the field's declaring owner,

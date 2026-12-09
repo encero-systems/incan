@@ -848,3 +848,5 @@ testing/std/test_bytes_io
 testing/std/test_file_lock
 testing/std/test_file_mapping
 check/accepted/rust_std_methods_beside_a_native_library_import
+behavior/codegen_functions_and_aliases/callable_generic_storage
+check/refused/callable_generic_field_signature

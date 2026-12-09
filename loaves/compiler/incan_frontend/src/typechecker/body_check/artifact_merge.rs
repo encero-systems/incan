@@ -103,6 +103,7 @@ pub(super) fn append_calls(target: &mut CallArtifacts, local: CallArtifacts) {
         body_ir_constructor_field_requirements,
         body_ir_reexport_calls,
         body_ir_string_slice_members,
+        body_ir_stored_callable_fields,
         body_ir_self_result_methods,
         body_ir_async_call_targets,
         body_ir_native_constructor_bindings,
@@ -144,6 +145,9 @@ pub(super) fn append_calls(target: &mut CallArtifacts, local: CallArtifacts) {
         .extend(body_ir_constructor_field_requirements);
     target.body_ir_reexport_calls.extend(body_ir_reexport_calls);
     target.body_ir_string_slice_members.extend(body_ir_string_slice_members);
+    target
+        .body_ir_stored_callable_fields
+        .extend(body_ir_stored_callable_fields);
     target.body_ir_self_result_methods.extend(body_ir_self_result_methods);
     target.body_ir_async_call_targets.extend(body_ir_async_call_targets);
     target

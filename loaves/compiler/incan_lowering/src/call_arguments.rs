@@ -327,6 +327,9 @@ pub fn call_argument_operand(
                 span,
             );
         }
+        PlanType::ScalarMutRef(referent) if matches!(referent.as_slice(), [PlanType::Closure(_)]) => {
+            return mutable_argument(builder, value, ty, span);
+        }
         PlanType::ScalarRef(_) | PlanType::ScalarMutRef(_) => {
             return borrow_scalar_operand(
                 builder,

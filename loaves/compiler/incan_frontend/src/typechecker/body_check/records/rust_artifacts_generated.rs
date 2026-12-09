@@ -149,7 +149,7 @@ const RUST_ARTIFACT_SCHEMA: &[ArtifactFieldSchema] = &[
     },
 ];
 
-const GENERATOR_SHA256: &str = "10ea39507062d742f05a8c6fadca81c35a1a1aa77a9e7c84831f2807861a136c";
+const GENERATOR_SHA256: &str = "4e82b7f6e2bbdc75d2ab75a9e230c6d5dd3cc25c2ed11f91b984cfc056e5dc95";
 
 /// Project the Rust-interop artifact collections this codec owns into their `artifact-rust` rows; checked calls and
 /// iteration hooks are encoded by `rust_artifact_admission`.

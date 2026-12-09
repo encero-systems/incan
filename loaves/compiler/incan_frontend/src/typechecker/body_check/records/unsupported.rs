@@ -85,6 +85,7 @@ pub(super) fn call_artifacts(value: &CallArtifacts) -> Result<(), NodeBindingErr
         body_ir_constructor_field_requirements: _,
         body_ir_reexport_calls: _,
         body_ir_string_slice_members: _,
+        body_ir_stored_callable_fields: _,
         body_ir_self_result_methods: _,
         body_ir_async_call_targets: _,
         body_ir_native_constructor_bindings: _,

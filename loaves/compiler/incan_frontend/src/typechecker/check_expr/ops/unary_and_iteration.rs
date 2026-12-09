@@ -318,7 +318,8 @@ impl TypeChecker {
         }
     }
 
-    /// Apply the strongest callable marker on an open receiver, or honor the concrete hook's declared receiver.
+    /// Apply the checked callable marker or the concrete hook's access. An open stored field with only a signature
+    /// must permit mutation because the signature alone supplies no shared invocation proof.
     fn call_dunder_access(&mut self, receiver: &Spanned<Expr>, ty: &ResolvedType, span: Span) -> ResolvedOperatorKind {
         let marker = self
             .generic_placeholder_name(ty)
@@ -331,7 +332,13 @@ impl TypeChecker {
             .min();
         let access = marker.unwrap_or_else(|| {
             use crate::typechecker::receiver_change::ReceiverChange;
-            if self.method_receiver_change(ty, callables::METHOD_NAME, span) == ReceiverChange::Changes {
+            let mut place = receiver;
+            while let Expr::Paren(inner) = &place.node {
+                place = inner;
+            }
+            if (matches!(place.node, Expr::Field(..)) && self.is_generic_placeholder_type(ty))
+                || self.method_receiver_change(ty, callables::METHOD_NAME, span) == ReceiverChange::Changes
+            {
                 CallableReceiver::Mutable
             } else {
                 CallableReceiver::Shared
