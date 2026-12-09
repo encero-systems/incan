@@ -25,6 +25,7 @@ from bakery_views import LEGACY_VIEW, VIEW_RECORD, ViewSelection, read_view
 from view_lock import write_project_view_lock
 from home import dependency_artifact_dir
 from intake import ManifestReader, library_source, read_project
+from library_publication import read_library_header
 from loaf_local_graph import LocalDemand, LocalFacet, local_facets, root_purpose
 from publication import publish
 from observation import file_metadata, note_variable, trace
@@ -616,7 +617,7 @@ def verify_compiled_loaf(directory: Path, package: str, version: str, features: 
     Refuse a compiled Loaf that is incomplete, is not the selected dependency, or was built for other features.
 
     1. The native artifact set is complete, with or without a graph.
-    2. Its manifest names this package and version, and has its native ABI cache when it declares one.
+    2. Its header names this package and version, and its compiler record set is present.
     3. Its active features are the ones selected.
     """
     # 1. A partial native artifact set grants neither declarations nor executable vocabulary workers.
@@ -627,13 +628,12 @@ def verify_compiled_loaf(directory: Path, package: str, version: str, features: 
     ]:
         if not directory.joinpath(name).is_file():
             return Err(f"{package}: incomplete compiled Loaf")
-    # 2. The Loaf is the package and version selected, and carries the native ABI cache it declares.
-    manifest = parse_json(read(directory.joinpath(f"{artifact_stem(package)}.incnlib"))?)?
+    # 2. The selected package names the same declaration set for its Incan and native facets.
+    manifest = read_library_header(directory.joinpath(f"{artifact_stem(package)}.incnlib"))?
     if text(manifest, "name") != package or text(manifest, "version") != version:
         return Err(f"{package}: compiled Loaf identity differs from the selected dependency")
-    declares_cache = text(nested(manifest, "rust_abi"), "cache_digest") != ""
-    if declares_cache and not directory.joinpath(f"{artifact_stem(package)}.rustabi").is_file():
-        return Err(f"{package}: missing native ABI cache beside its manifest")
+    if not directory.joinpath(f"{artifact_stem(package)}.incnrecords").is_file():
+        return Err(f"{package}: missing declaration set beside its publication header")
     # 3. The Loaf was built for the features this consumer selects.
     if sorted(active_features(manifest)?) != sorted(features):
         return Err(f"{package}: compiled Loaf has a different feature projection")
