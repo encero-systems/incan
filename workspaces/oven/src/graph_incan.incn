@@ -399,7 +399,7 @@ def publish_export(
     Publish what the compiler exported, and remove its pending files.
 
     1. A unit that failed checking leaves a note, which is published beside the entry before the entry itself.
-    2. Otherwise a library's interface is published.
+    2. Otherwise a library's interface is published with the compiler's exact bytes.
     3. The graph is published when the compiler wrote one; an export without a graph and without a note is an error.
     """
     note = Path(f"{output.0}.unchecked")
@@ -418,7 +418,7 @@ def publish_export(
             selected = interface.parent().joinpath(f"{interface.stem()}.{extension}")
             publish_binary(selected, record.read_bytes().map_err((error) => f"cannot {error.message()}")?)?
             remove(record)?
-        publish(interface, read(pending)?)?
+        publish_binary(interface, read_bytes(pending)?)?
         remove(pending)?
     # 3. The graph the compiler wrote becomes the entry; an export with neither a graph nor a note is an error.
     if output.is_file():
