@@ -11,6 +11,7 @@ from store_path_conversion import collect_layouts, snapshot
 from pub::incan_platform.store import (
     EXPECT_ABSENT_OR_DAMAGED, Snapshot, lookup, manifest_path, segments, verify_segments,
 )
+from pub::incan_platform.store.failure_kind import StoreFailure
 from pub::incan_platform.store.files import StoreError, index_failure
 from pub::incan_platform.store.index import page_file
 from pub::incan_platform.store.path import StorePath
@@ -36,7 +37,7 @@ pub def test_an_index_page_that_cannot_be_mapped_is_an_io_failure_and_a_gone_one
     store_io_result(pack.store_unlink())?
     store_io_result(pack.store_mkdir(false, false))?
     assert text(lookup(view, key)) == "<io>"
-    assert error_kind(write_one(root, key, "replaced", EXPECT_ABSENT_OR_DAMAGED)) == "io"
+    assert error_kind(write_one(root, key, "replaced", EXPECT_ABSENT_OR_DAMAGED)) == Some(StoreFailure.Io)
     store_io_result(pack.store_remove_tree())?
     assert text(lookup(view, key)) == "<integrity>"
     return Ok(None)
@@ -49,9 +50,9 @@ pub def test_a_manifest_that_cannot_be_read_is_an_io_failure_and_a_gone_one_is_d
     view = store_result(write_one(root, "a", "one"))?
     manifest = manifest_path(view.root, view.generation, view.digest)
     permit(manifest.value, UNREADABLE_MODE)?
-    assert error_kind(snapshot(root)) == "io"
+    assert error_kind(snapshot(root)) == Some(StoreFailure.Io)
     store_io_result(manifest.store_unlink())?
-    assert error_kind(snapshot(root)) == "integrity"
+    assert error_kind(snapshot(root)) == Some(StoreFailure.Integrity)
     return Ok(None)
 
 
@@ -66,10 +67,10 @@ pub def test_a_segment_that_cannot_be_read_is_an_io_failure_to_verification_and_
     _ = store_result(write_one(root, "a", "two"))?
     segment = only_segment(first)?
     permit(segment.value, UNREADABLE_MODE)?
-    assert kinds(verify_segments(first)) == ["io"]
-    assert error_kind(write_one(root, "a", "one")) == "io"
+    assert kinds(verify_segments(first)) == [StoreFailure.Io]
+    assert error_kind(write_one(root, "a", "one")) == Some(StoreFailure.Io)
     store_io_result(segment.store_unlink())?
-    assert kinds(verify_segments(first)) == ["integrity"]
+    assert kinds(verify_segments(first)) == [StoreFailure.Integrity]
     return Ok(None)
 
 
@@ -86,7 +87,7 @@ pub def test_a_pack_the_index_names_that_is_gone_is_damage_to_collection() -> Re
     store_io_result(index_pack(view)?.store_unlink())?
     match collect_layouts(root):
         Ok(_) => return Err("collection measured a pack that is gone")
-        Err(error) => assert error.kind == "integrity", error.message()
+        Err(error) => assert error.kind == StoreFailure.Integrity, error.message()
     return Ok(None)
 
 
@@ -100,9 +101,9 @@ pub def test_a_pointer_whose_bytes_are_not_text_is_a_format_failure() -> Result[
     _ = store_result(write_one(root, "a", "one"))?
     pointer = root.joinpath("CURRENT")
     io_result(pointer.write_bytes(b"\xff\xfe"))?
-    assert error_kind(snapshot(root)) == "format"
+    assert error_kind(snapshot(root)) == Some(StoreFailure.Format)
     permit(pointer.0, UNREADABLE_MODE)?
-    assert error_kind(snapshot(root)) == "io"
+    assert error_kind(snapshot(root)) == Some(StoreFailure.Io)
     return Ok(None)
 
 
@@ -115,18 +116,18 @@ pub def test_a_pack_that_cannot_be_installed_is_an_io_failure() -> Result[None, 
     permit(indexes.0, READ_ONLY_DIRECTORY_MODE)?
     kind = error_kind(write_one(root, "b", "two"))
     permit(indexes.0, DIRECTORY_MODE)?
-    assert kind == "io", kind
+    assert kind == Some(StoreFailure.Io)
     return Ok(None)
 
 
-def error_kind(result: Result[Snapshot, StoreError]) -> str:
-    """The kind of a store error, or `ok`."""
+def error_kind(result: Result[Snapshot, StoreError]) -> Option[StoreFailure]:
+    """The kind of a store error, or `None` when there is none."""
     match result:
-        Ok(_) => return "ok"
-        Err(error) => return error.kind
+        Ok(_) => return None
+        Err(error) => return Some(error.kind)
 
 
-def kinds(errors: list[StoreError]) -> list[str]:
+def kinds(errors: list[StoreError]) -> list[StoreFailure]:
     """The kind of each store error, in order."""
     return [error.kind for error in errors]
 

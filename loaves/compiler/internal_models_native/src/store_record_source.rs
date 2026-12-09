@@ -8,7 +8,9 @@ use crate::record_scope::{
     RecordSelection, RecordSource, RevisionEvidence, SelectedFact,
 };
 use crate::source_value_records::{SOURCE_PROFILE, source_value};
-use internal_models_bindings::{BindingLookup, Snapshot, lookup_binding, lookup_binding_metadata, lookup_members};
+use internal_models_bindings::{
+    BindingLookup, Snapshot, StoreFailure, lookup_binding, lookup_binding_metadata, lookup_members,
+};
 use sha2::{Digest, Sha256};
 
 /// Encode the full compiler identity once for store keys and in-memory indexes, refusing delimiters.
@@ -78,11 +80,13 @@ fn selection_digest(parts: &[&str], value: &[u8]) -> String {
 /// The read fault of the store's failure kind. Read faults are a closed set the Incan record model shares, so the
 /// kind is kept and the store's free text stays out. A lookup meets damage, a segment or index page it cannot open or
 /// map, and a request shape the store refuses; the store's other kinds refuse writes and collection.
-fn store_fault(kind: &str) -> ReadFault {
+fn store_fault(kind: &StoreFailure) -> ReadFault {
     match kind {
-        "io" => ReadFault::UnreadableStore,
-        "format" => ReadFault::InvalidEvidence,
-        _ => ReadFault::DamagedRecord,
+        StoreFailure::Io => ReadFault::UnreadableStore,
+        StoreFailure::Format => ReadFault::InvalidEvidence,
+        StoreFailure::Integrity | StoreFailure::Conflict | StoreFailure::Expired | StoreFailure::Busy => {
+            ReadFault::DamagedRecord
+        }
     }
 }
 

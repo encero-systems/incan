@@ -7,6 +7,7 @@ from std.json import JsonValue
 from std.io import BytesIO, Endian, IoError
 from scratch import scratch_directory
 from pub::incan_platform.store import EXPECT_ABSENT, Snapshot, begin, commit, durable_syncs, get, put, read_counts, segments
+from pub::incan_platform.store.failure_kind import StoreFailure
 from store_path_conversion import oven_path, payload_path, put_payload, snapshot
 from sealed_set import (
     MANIFEST_ENTRIES_PART,
@@ -170,7 +171,7 @@ def prove_refusals(
         Ok(_) =>
             assert false, "a damaged manifest was admitted"
         Err(error) =>
-            assert error.kind == "integrity", error.message()
+            assert error.kind == StoreFailure.Integrity, error.message()
     assert inventory(home)? == before
     io_result(manifest.write_bytes(original))?
     payload_file = left.joinpath("payloads").joinpath(payload)
@@ -181,7 +182,7 @@ def prove_refusals(
         Ok(_) =>
             assert false, "a damaged payload was admitted"
         Err(error) =>
-            assert error.kind == "integrity", error.message()
+            assert error.kind == StoreFailure.Integrity, error.message()
     assert inventory(home)? == before
     io_result(payload_file.write_bytes(payload_bytes))?
     prove_manifest_length(left, root, profile, payload, len(payload_bytes))?
@@ -191,7 +192,7 @@ def prove_refusals(
         Ok(_) =>
             assert false, "a symlinked payload was accepted"
         Err(error) =>
-            assert error.kind == "integrity", error.message()
+            assert error.kind == StoreFailure.Integrity, error.message()
     io_result(payload_file.unlink())?
     io_result(payload_file.write_bytes(payload_bytes))?
     incompatible = Profile(identity=profile.identity, schema=profile.schema, codec="unsupported/2")
@@ -199,7 +200,7 @@ def prove_refusals(
         Ok(_) =>
             assert false, "an unsupported required codec was accepted"
         Err(error) =>
-            assert error.kind == "format", error.message()
+            assert error.kind == StoreFailure.Format, error.message()
     changed = write_value(source, "entry", b"conflicting bytes")?
     conflict = base.joinpath("conflict")
     conflict_root = store_result(export_set(changed, spec, conflict))?
@@ -207,7 +208,7 @@ def prove_refusals(
         Ok(_) =>
             assert false, "one immutable revision accepted different values"
         Err(error) =>
-            assert error.kind == "conflict", error.message()
+            assert error.kind == StoreFailure.Conflict, error.message()
     assert inventory(home)? == before
     prove_dependencies(base, view, spec, left, root)?
     prove_invalid_selections(base, view, spec)?
@@ -220,7 +221,7 @@ def prove_refusals(
         Ok(_) =>
             assert false, "a repeated import hid installed payload damage"
         Err(error) =>
-            assert error.kind == "integrity", error.message()
+            assert error.kind == StoreFailure.Integrity, error.message()
     assert inventory(home)? == damaged
     io_result(installed.write_bytes(saved))?
     io_result(installed.chmod(true))?
@@ -230,7 +231,7 @@ def prove_refusals(
         Ok(_) =>
             assert false, "a damaged index was accepted"
         Err(error) =>
-            assert error.kind == "integrity", error.message()
+            assert error.kind == StoreFailure.Integrity, error.message()
     return Ok(None)
 
 
@@ -246,7 +247,7 @@ def prove_dependencies(base: Path, view: Snapshot, spec: SetSpec, original: Path
         Ok(_) =>
             assert false, "a missing external set was accepted"
         Err(error) =>
-            assert error.kind == "integrity", error.message()
+            assert error.kind == StoreFailure.Integrity, error.message()
     assert not empty.exists(), "missing-dependency refusal created an empty store"
     home = base.joinpath("dependencies-home")
     store_result(admit(home, original, root, spec.profile))?
@@ -293,7 +294,7 @@ def prove_manifest_length(directory: Path, root: str, profile: Profile, payload:
         Ok(_) =>
             assert false, "an inconsistent object length was accepted"
         Err(error) =>
-            assert error.kind == "integrity", error.message()
+            assert error.kind == StoreFailure.Integrity, error.message()
     io_result(path.write_bytes(original.encode("utf-8")))?
     store_result(verify(directory, root, profile))?
     return Ok(None)
@@ -307,21 +308,21 @@ def prove_invalid_selections(base: Path, view: Snapshot, spec: SetSpec) -> Resul
         Ok(_) =>
             assert false, "a duplicate record key was exported"
         Err(error) =>
-            assert error.kind == "integrity", error.message()
+            assert error.kind == StoreFailure.Integrity, error.message()
     mut escaped = spec.clone()
     escaped.records = [Record(key="entry", revision="one", payloads=["../outside"], references=[])]
     match export_set(view, escaped, base.joinpath("escaped")):
         Ok(_) =>
             assert false, "a path-bearing payload name was exported"
         Err(error) =>
-            assert error.kind == "integrity", error.message()
+            assert error.kind == StoreFailure.Integrity, error.message()
     mut incomplete = spec.clone()
     incomplete.records = [Record(key="entry", revision="one", payloads=[], references=["missing"])]
     match export_set(view, incomplete, base.joinpath("incomplete")):
         Ok(_) =>
             assert false, "a missing record reference was exported"
         Err(error) =>
-            assert error.kind == "integrity", error.message()
+            assert error.kind == StoreFailure.Integrity, error.message()
     return Ok(None)
 
 
@@ -410,7 +411,7 @@ def prove_external_membership(
         Ok(_) =>
             assert false, "an unadmitted dependency was accepted"
         Err(error) =>
-            assert error.kind == "integrity", error.message()
+            assert error.kind == StoreFailure.Integrity, error.message()
     store_result(admit(home, original, root, profile))?
     admitted = store_result(admit(home, directory, selected, profile))?
     before = inventory(home)?
@@ -448,7 +449,7 @@ def prove_external_membership(
         Ok(_) =>
             assert false, "global availability replaced exact external membership"
         Err(error) =>
-            assert error.kind == "integrity", error.message()
+            assert error.kind == StoreFailure.Integrity, error.message()
     assert inventory(home)? == before_failure
     return Ok(None)
 
@@ -482,7 +483,7 @@ def prove_frozen_readmission(
         Ok(_) =>
             assert false, "normal import silently repaired frozen damage"
         Err(error) =>
-            assert error.kind == "integrity", error.message()
+            assert error.kind == StoreFailure.Integrity, error.message()
     assert inventory(home)? == before
     restored = store_result(readmit(home, directory, root, profile))?
     assert restored.digest == original.digest
@@ -497,7 +498,7 @@ def prove_frozen_readmission(
         Ok(_) =>
             assert false, "a damaged mapped value was accepted"
         Err(error) =>
-            assert error.kind == "integrity", error.message()
+            assert error.kind == StoreFailure.Integrity, error.message()
     store_result(readmit(home, directory, root, profile))?
     reached = store_result(segments(restored))?
     assert len(reached) == 1, f"the restored set reached {len(reached)} segments"
@@ -508,7 +509,7 @@ def prove_frozen_readmission(
         Ok(_) =>
             assert false, "a damaged frozen frame was accepted"
         Err(error) =>
-            assert error.kind == "integrity", error.message()
+            assert error.kind == StoreFailure.Integrity, error.message()
     repaired_records = store_result(readmit(home, directory, root, profile))?
     assert repaired_records.generation > restored.generation
     store_result(admit(home, directory, root, profile))?

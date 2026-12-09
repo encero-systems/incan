@@ -30,6 +30,7 @@ from incan_units import ProgramLaunch
 from json_fields import required_text
 from observation import file_metadata, trace
 from pub::incan_platform.store import HOME_VIEW, Snapshot, SnapshotAdmission, begin, commit, fork, get, put, view_snapshot
+from pub::incan_platform.store.failure_kind import StoreFailure
 from store_path_conversion import ClientStoreAdmission, claim, payload_path, snapshot, store_path
 from view_directory import clone as clone_view
 from view_lock import write_view_lock
@@ -340,7 +341,7 @@ pub def fork_project_view(store: Path, home_view: str, view: str) -> Result[None
     match fork(store_result(snapshot(store, home_view))?, view):
         Ok(_) => return Ok(None)
         Err(error) =>
-            if error.kind == "conflict":
+            if error.kind == StoreFailure.Conflict:
                 return Ok(None)
             return Err(error.message())
 
