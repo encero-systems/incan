@@ -86,6 +86,20 @@ pub fn decode_library_metadata(encoded: &[u8], key: &str) -> Result<LibraryMetad
     LibraryMetadata::from_fields(admitted_fields(encoded, key)?)
 }
 
+/// Return the library's exact admitted fields and model to the COMIC view.
+pub fn inspect_library_metadata(
+    encoded: &[u8],
+    key: &str,
+) -> Result<(Description, internal_models_bindings::RowRecord), String> {
+    Ok((
+        DESCRIPTION.clone(),
+        internal_models_bindings::RowRecord {
+            key: ROOT.to_vec(),
+            value: Value::Record(admitted_fields(encoded, key)?),
+        },
+    ))
+}
+
 /// Hash the actual typed library value, separately binding its model description for both projections.
 pub fn library_metadata_hash(encoded: &[u8], key: &str, canonical: bool) -> Result<(&'static [u8], Vec<u8>), String> {
     let fields = admitted_fields(encoded, key)?;

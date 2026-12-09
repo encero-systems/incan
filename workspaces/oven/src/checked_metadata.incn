@@ -244,7 +244,7 @@ def checked_source(path: Path, include_vocabulary: bool) -> Result[CheckedSource
     if code != 0:
         return Err(f"{unit.source}: the compiler could not check the source interface (exit {code})")
     # 3. Native publication and source metadata use the same validated descriptor record.
-    manifest_path = directory.joinpath(f"{artifact_stem(ready.package)}.incnlib")
+    manifest_path = directory.joinpath(f"{artifact_stem(ready.package)}.metadata.json")
     manifest = read_json(manifest_path)?
     return Ok(CheckedSource(
         metadata=contract_metadata(manifest, manifest_path)?,

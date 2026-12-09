@@ -62,6 +62,7 @@ from observation import trace_boundary
 from installation_page import begin_command as begin_installation_command
 from home_views import selected_home_view
 from graph_inspection import inspect_codegraph, options as graph_options
+from library_facts_inspection import inspect_facts, parse_facts
 from interop_plan import inspect_interop_plan, plan_options
 from interop_stage import stage_interop, stage_options
 from binding_inspection import binding_options, inspect_bindings
@@ -378,6 +379,11 @@ def dispatch_inspection_or_maintenance(command: str, rest: list[str]) -> bool:
             Err(reason) => syntax_error("inspect", reason)
             Ok(options) => finish("inspect", inspect_interop_plan(options))
         return true
+    if command == "inspect" and invoked() == OVEN and len(rest) > 0 and rest[0] == "facts":
+        match parse_facts(rest[1:]):
+            Err(reason) => argument_error("inspect", reason)
+            Ok(request) => finish("inspect", inspect_facts(request))
+        return true
     if command == "inspect" and invoked() == OVEN:
         if len(rest) > 0 and rest[0] == "oven":
             syntax_error("inspect", f"`{OVEN} {INSPECT_OVEN_MOVED}")
@@ -385,7 +391,7 @@ def dispatch_inspection_or_maintenance(command: str, rest: list[str]) -> bool:
             syntax_error("inspect", f"unknown command `{rest[0]}`")
         syntax_error(
             "inspect",
-            "inspects `dependencies PATH`, `interop-plan [--target TRIPLE] [PATH]`, or `run ID --proofs`",
+            "inspects `dependencies PATH`, `facts LIBRARY`, `interop-plan [--target TRIPLE] [PATH]`, or `run ID --proofs`",
         )
     if command == "inspect" and len(rest) > 0 and rest[0] == "bindings":
         match binding_options(rest[1:]):

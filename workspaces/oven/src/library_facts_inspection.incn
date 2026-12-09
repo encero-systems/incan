@@ -1,0 +1,67 @@
+"""Select and print a previously compiled library's facts through its compiler."""
+
+from rust::incan_loaf_names import artifact_stem
+from std.fs import Path
+from home import dependency_artifact_dir, standard_artifact_dir
+from toolchain import load_toolchain
+from unit_compiler import run_compiler
+
+pub const FACTS_USAGE: str = "oven inspect facts LIBRARY [DECLARATION] [--docs]"
+
+
+pub model FactsInspection:
+    """One compiled library, optionally narrowed to a named declaration and its documentation."""
+
+    pub library: str
+    pub declaration: Option[str] = None
+    pub docs: bool = false
+
+
+pub def parse_facts(arguments: list[str]) -> Result[FactsInspection, str]:
+    """Accept a library, an optional declaration, and at most one documentation flag."""
+    mut operands: list[str] = []
+    mut docs = false
+    for argument in arguments:
+        if argument == "--docs" and not docs:
+            docs = true
+        elif argument.startswith("-"):
+            return Err(f"unexpected facts option `{argument}`. Usage: {FACTS_USAGE}")
+        else:
+            operands.append(argument)
+    if len(operands) < 1 or len(operands) > 2:
+        return Err(f"Usage: {FACTS_USAGE}")
+    if len(operands) == 1:
+        return Ok(FactsInspection(library=operands[0], docs=docs))
+    return Ok(FactsInspection(library=operands[0], declaration=Some(operands[1]), docs=docs))
+
+
+pub def inspect_facts(request: FactsInspection) -> Result[i32, str]:
+    """Print the compiler's COMIC view without checking or building a source project."""
+    library = library_marker(request.library)?
+    mut arguments = ["--library-facts", library.0]
+    if let Some(declaration) = request.declaration:
+        arguments.append(declaration)
+    if request.docs:
+        arguments.append("--docs")
+    return run_compiler(load_toolchain()?, arguments)
+
+
+def library_marker(library: str) -> Result[Path, str]:
+    """Select an explicit compiled interface, a local build, or the installed standard Loaf by name."""
+    explicit = Path(library)
+    if explicit.is_file():
+        if not explicit.name().endswith(".incnlib"):
+            return Err(f"{library} is not a compiled library publication")
+        return Ok(explicit)
+    if explicit.name() != library or library in ["", ".", ".."]:
+        return Err(f"compiled library `{library}` was not found")
+    marker = f"{artifact_stem(library)}.incnlib"
+    root = Path(".").resolve().map_err((error) => f"cannot {error.message()}")?
+    for profile in ["debug", "release"]:
+        local = dependency_artifact_dir(root.0, library, profile).joinpath(marker)
+        if local.is_file():
+            return Ok(local)
+        installed = standard_artifact_dir(library, profile)?.joinpath(marker)
+        if installed.is_file():
+            return Ok(installed)
+    return Err(f"compiled library `{library}` was not found")
