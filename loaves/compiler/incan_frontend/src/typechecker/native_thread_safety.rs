@@ -572,6 +572,7 @@ mod tests {
             kind: RustItemKind::Trait(RustTraitInfo {
                 implementation_templates_complete: false,
                 is_auto_trait: None,
+                compiler_provided: false,
                 is_in_prelude: true,
                 type_params: Vec::new(),
                 bounds: Vec::new(),

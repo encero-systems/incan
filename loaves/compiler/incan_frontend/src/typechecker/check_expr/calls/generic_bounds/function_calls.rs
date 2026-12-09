@@ -383,12 +383,14 @@ impl TypeChecker {
         let project_source = callee_identity
             .as_ref()
             .is_some_and(|identity| self.callable_source_is_in_current_project(identity));
+        let written_arguments =
+            (!explicit_type_args.is_empty()).then(|| Self::arguments_with_parameter_types(&info.params, args));
         self.emit_explicit_bound_errors(
             (func_name, project_source),
             &info.type_param_bounds,
             &info.type_param_bound_details,
             &instantiation,
-            &arguments,
+            written_arguments.as_deref().unwrap_or(&arguments),
             Self::type_argument_origin(explicit_type_args),
             call_span,
         );

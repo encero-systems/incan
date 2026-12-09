@@ -463,7 +463,18 @@ impl TypeChecker {
                         continue;
                     }
                     let value_evidence =
-                        self.checked_native_bound_argument(type_param, actual_ty, bound, bindings, arguments);
+                        match self.checked_native_bound_argument(type_param, actual_ty, bound, bindings, arguments) {
+                            Ok(proof) => proof,
+                            Err(missing) => {
+                                self.errors.push(errors::rust_trait_evidence_missing(
+                                    &self.diagnostic_source_type(actual_ty),
+                                    &self.type_bound_display(bound, bindings),
+                                    &missing,
+                                    call_span,
+                                ));
+                                continue;
+                            }
+                        };
                     let satisfies = if let Some(satisfies) = value_evidence {
                         satisfies
                     } else if project_source {
@@ -540,9 +551,9 @@ impl TypeChecker {
         bound: &crate::symbols::TypeBoundInfo,
         bindings: &std::collections::HashMap<String, ResolvedType>,
         arguments: &[(&Spanned<crate::ast::Expr>, &ResolvedType)],
-    ) -> Option<bool> {
-        let (path, true) = self.imported_native_bound(&bound.name)? else {
-            return None;
+    ) -> Result<Option<bool>, String> {
+        let Some((path, true)) = self.imported_native_bound(&bound.name) else {
+            return Ok(None);
         };
         let mut values = arguments.iter().filter_map(|(value, template)| {
             let template = match *template {
@@ -552,22 +563,23 @@ impl TypeChecker {
             matches!(template, ResolvedType::TypeVar(name) | ResolvedType::Named(name) if name == parameter)
                 .then_some(*value)
         });
-        let first = values.next()?;
         let arguments = bound
             .type_args
             .iter()
             .map(|arg| substitute_resolved_type(arg, bindings))
             .collect::<Vec<_>>();
-        let mut proof = self.native_trait_value_evidence(ty, path, &arguments, Some(first));
+        let first = values.next();
+        let mut proof = self.native_trait_value_proof(ty, path, &arguments, first);
         for value in values {
-            if proof == Some(false) {
+            if proof == Ok(Some(false)) {
                 break;
             }
-            let next = self.native_trait_value_evidence(ty, path, &arguments, Some(value));
+            let next = self.native_trait_value_proof(ty, path, &arguments, Some(value));
             proof = match (proof, next) {
-                (_, Some(false)) => Some(false),
-                (Some(true), Some(true)) => Some(true),
-                _ => None,
+                (_, Ok(Some(false))) => Ok(Some(false)),
+                (Err(missing), _) | (_, Err(missing)) => Err(missing),
+                (Ok(Some(true)), Ok(Some(true))) => Ok(Some(true)),
+                _ => Ok(None),
             };
         }
         proof
