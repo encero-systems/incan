@@ -6,6 +6,8 @@
 /// Stable identifier for a source callable trait.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CallableTraitId {
+    /// The callable capability over one ordinary function type.
+    Callable,
     Callable0,
     Callable1,
     Callable2,
@@ -19,24 +21,32 @@ pub struct CallableTraitInfo {
     /// Canonical source declaration name.
     pub name: &'static str,
     /// Number of input parameters before the final return-type argument.
-    pub arity: usize,
+    pub arity: Option<usize>,
 }
+
+/// The source declaration shared by all packages.
+pub const NAME: &str = "Callable";
 
 const CALLABLE_TRAITS: &[CallableTraitInfo] = &[
     CallableTraitInfo {
         id: CallableTraitId::Callable0,
         name: "Callable0",
-        arity: 0,
+        arity: Some(0),
     },
     CallableTraitInfo {
         id: CallableTraitId::Callable1,
         name: "Callable1",
-        arity: 1,
+        arity: Some(1),
     },
     CallableTraitInfo {
         id: CallableTraitId::Callable2,
         name: "Callable2",
-        arity: 2,
+        arity: Some(2),
+    },
+    CallableTraitInfo {
+        id: CallableTraitId::Callable,
+        name: NAME,
+        arity: None,
     },
 ];
 
@@ -60,6 +70,7 @@ pub fn info_for(id: CallableTraitId) -> &'static CallableTraitInfo {
         CallableTraitId::Callable0 => &CALLABLE_TRAITS[0],
         CallableTraitId::Callable1 => &CALLABLE_TRAITS[1],
         CallableTraitId::Callable2 => &CALLABLE_TRAITS[2],
+        CallableTraitId::Callable => &CALLABLE_TRAITS[3],
     }
 }
 
@@ -72,7 +83,7 @@ pub fn info_for(id: CallableTraitId) -> &'static CallableTraitInfo {
 pub fn for_arity(arity: usize) -> Option<CallableTraitId> {
     CALLABLE_TRAITS
         .iter()
-        .find(|info| info.arity == arity)
+        .find(|info| info.arity == Some(arity))
         .map(|info| info.id)
 }
 
@@ -82,7 +93,7 @@ pub fn for_arity(arity: usize) -> Option<CallableTraitId> {
 /// checker refuses it at its declaration with this number in the message (#1716).
 #[must_use]
 pub fn max_arity() -> usize {
-    CALLABLE_TRAITS.iter().map(|info| info.arity).max().unwrap_or(0)
+    CALLABLE_TRAITS.iter().filter_map(|info| info.arity).max().unwrap_or(0)
 }
 
 /// Return the generated-provider module that owns the callable traits, relative to the compiler's stdlib namespace.
@@ -110,9 +121,9 @@ mod tests {
 
     #[test]
     fn registry_preserves_callable_arity() {
-        assert_eq!(info_for(CallableTraitId::Callable0).arity, 0);
-        assert_eq!(info_for(CallableTraitId::Callable1).arity, 1);
-        assert_eq!(info_for(CallableTraitId::Callable2).arity, 2);
+        assert_eq!(info_for(CallableTraitId::Callable0).arity, Some(0));
+        assert_eq!(info_for(CallableTraitId::Callable1).arity, Some(1));
+        assert_eq!(info_for(CallableTraitId::Callable2).arity, Some(2));
         assert_eq!(from_str("Callable1"), Some(CallableTraitId::Callable1));
         assert_eq!(from_str("Callable3"), None);
         assert_eq!(METHOD_NAMES, ["__call__"]);

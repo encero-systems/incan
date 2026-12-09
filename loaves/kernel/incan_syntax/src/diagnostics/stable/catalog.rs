@@ -1020,7 +1020,21 @@ const LOCAL_BINDING_SHADOWED: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
     docs_url: Some("https://encero-systems.github.io/incan/language/reference/assignments/"),
 };
 
+const INVALID_CALLABLE_SIGNATURE: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
+    code: "INCAN-T0146",
+    title: "Callable requires one function type",
+    severity: "error",
+    phase: "typecheck",
+    summary: "A Callable application has missing, extra, or non-function-type arguments.",
+    explanation: "Callable takes an ordinary function type as its sole argument. Named functions, closures, and objects that explicitly adopt the trait can satisfy its call contract.",
+    examples: &["def render[F with Callable[int, str]](formatter: F) -> str:\n    return formatter(1)"],
+    common_causes: &["Using the former two-argument shorthand or omitting the signature."],
+    fixes: &["Wrap the signature in Callable, for example `Callable[(int) -> str]` or `Callable[() -> str]`."],
+    docs_url: None,
+};
+
 pub(super) const CATALOG: &[DiagnosticCatalogEntry] = &[
+    INVALID_CALLABLE_SIGNATURE,
     OWNERSHIP_BOUNDARY_UNPROVABLE,
     RESULT_SOURCE_INVALID,
     EXPLICIT_OWNERSHIP_CONFLICT,

@@ -9,6 +9,23 @@ diagnostics need a named callable-object capability.
 """
 
 
+pub trait Callable[Signature]:
+    """
+    A value that can be invoked with the parameters and return type described by its signature.
+
+    The compiler derives the required `__call__` from the signature. A matching named function,
+    a closure, or a declaration that adopts the trait can satisfy a `Callable` bound.
+
+    ```incan
+    def render[Formatter with Callable[(str, int, float) -> str]](mut format: Formatter) -> str:
+        return format("widget", 3, 9.5)
+
+    model Validator[Check with Callable[(str) -> bool]]:
+        check: Check
+    ```
+    """
+
+
 pub trait Callable0[R]:
     """
     Callable trait for zero-argument callables

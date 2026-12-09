@@ -619,6 +619,40 @@ pub fn trait_not_implemented(type_name: &str, trait_name: &str, span: Span) -> C
     error
 }
 
+/// Refuse an invalid application of the standard callable trait and show how to write its signature.
+pub fn invalid_callable_signature(arguments: &[crate::ast::Spanned<crate::ast::Type>], span: Span) -> CompileError {
+    use crate::ast::Type;
+    use incan_lang::lang::callables::NAME;
+
+    let hint = match arguments {
+        [] => format!("Write '{NAME}[() -> R]' for a zero-argument callable, with 'R' the result type"),
+        [argument] => format!(
+            "Write '{NAME}[({}) -> R]' for one parameter or '{NAME}[() -> {}]' for a zero-argument callable",
+            argument.node, argument.node
+        ),
+        [params, result] => {
+            let parameters = match &params.node {
+                Type::Unit => "()".to_owned(),
+                Type::Tuple(_) => params.node.to_string(),
+                other => format!("({other})"),
+            };
+            format!("Write '{NAME}[{parameters} -> {}]'", result.node)
+        }
+        [parameters @ .., result] => {
+            let parameters = parameters
+                .iter()
+                .map(|arg| arg.node.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("Write '{NAME}[({parameters}) -> {}]'", result.node)
+        }
+    };
+    CompileError::type_error(format!("'{NAME}' requires exactly one function-type argument"), span)
+        .with_stable_code("INCAN-T0146")
+        .with_hint(hint)
+        .with_note("Matching functions, closures, and objects that explicitly adopt the trait satisfy the contract")
+}
+
 /// Why an `Fn`-family capability marker cannot stand where it was written (#1716).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallableMarkerRefusal<'a> {

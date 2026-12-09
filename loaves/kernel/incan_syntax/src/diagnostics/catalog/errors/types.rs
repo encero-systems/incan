@@ -19,6 +19,8 @@ mod mutability;
 mod symbols_and_decorators;
 mod trait_errors;
 
+pub use trait_errors::invalid_callable_signature;
+
 pub use constructors_and_collections::{
     TakenListReuse, UntakeableIterable, collection_annotation_requires_type_arguments,
     collection_literal_has_no_one_member, duplicate_constructor_field, duplicate_field_in_call,

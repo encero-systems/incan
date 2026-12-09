@@ -5,6 +5,7 @@ use super::{
     RustImportBindingKind, Span, Spanned, SymbolKind, Type, TypeChecker, TypeParam, c_abi, errors, numerics,
     resolve_type, resolve_type_with_rust_arg_renderer, runtime_errors, written_tuple_elements,
 };
+use incan_lang::lang::callables::CallableTraitId;
 
 impl TypeChecker {
     /// Resolve a type annotation and emit diagnostics for reserved or invalid type spellings.
@@ -349,9 +350,17 @@ impl TypeChecker {
             &|arg| self.render_provider_aware_rust_arg(arg),
             &|arg| self.qualify_native_source_argument(arg),
             &|segments| self.qualified_type_annotation_resolved_type(segments),
+            &|name| self.is_std_callable_annotation(name),
         );
         let resolved = self.normalize_union_member_identity(resolved);
         self.retain_qualified_annotation_nominals(annotation, resolved)
+    }
+
+    /// Authenticate a callable annotation through the same trait declaration as a generic bound.
+    fn is_std_callable_annotation(&self, name: &str) -> bool {
+        self.resolve_bound_trait_path(name)
+            .and_then(|(path, name)| self.callable_trait_for_identity(&path, &name))
+            == Some(CallableTraitId::Callable)
     }
 
     /// Defer the first supported result mode at any aggregate depth while refusing every other ownership wrapper.
@@ -480,15 +489,39 @@ impl TypeChecker {
     /// Reject unbound names in source-authored annotations after declaration collection is complete.
     pub(super) fn validate_source_type_annotation_names(&mut self, ty: &Type, span: Span) {
         match ty {
-            Type::Simple(name) => self.validate_source_type_annotation_name(name, span),
+            Type::Simple(name) => {
+                if self.is_std_callable_annotation(name) {
+                    self.errors.push(errors::invalid_callable_signature(&[], span));
+                } else {
+                    self.validate_source_type_annotation_name(name, span);
+                }
+            }
             Type::Generic(name, args) => {
+                if self.is_std_callable_annotation(name)
+                    && !matches!(args.as_slice(), [signature] if
+                    matches!(self.resolve_unexpanded_annotation(&signature.node), ResolvedType::Function(..)))
+                {
+                    self.errors.push(errors::invalid_callable_signature(args, span));
+                }
                 self.validate_source_type_annotation_name(name, span);
                 for arg in args {
                     self.validate_source_type_annotation_names(&arg.node, arg.span);
                 }
             }
-            Type::Dotted(segments) => self.validate_source_dotted_type_annotation(segments, span),
+            Type::Dotted(segments) => {
+                if self.is_std_callable_annotation(&segments.join(".")) {
+                    self.errors.push(errors::invalid_callable_signature(&[], span));
+                } else {
+                    self.validate_source_dotted_type_annotation(segments, span);
+                }
+            }
             Type::DottedGeneric(segments, args) => {
+                if self.is_std_callable_annotation(&segments.join("."))
+                    && !matches!(args.as_slice(), [signature] if
+                    matches!(self.resolve_unexpanded_annotation(&signature.node), ResolvedType::Function(..)))
+                {
+                    self.errors.push(errors::invalid_callable_signature(args, span));
+                }
                 self.validate_source_dotted_type_annotation(segments, span);
                 for arg in args {
                     self.validate_source_type_annotation_names(&arg.node, arg.span);

@@ -379,7 +379,7 @@ impl TypeChecker {
         ))
     }
 
-    /// Match a function or closure value against the exact `std.traits.callable.CallableN` signature.
+    /// Match an ordinary checked function type against the canonical callable contract.
     pub(super) fn function_type_satisfies_callable_bound(
         &self,
         ty: &ResolvedType,
@@ -390,7 +390,16 @@ impl TypeChecker {
         let ResolvedType::Function(params, return_type) = ty else {
             return None;
         };
-        let arity = callables::info_for(callable).arity;
+        let Some(arity) = callables::info_for(callable).arity else {
+            let [expected] = bound.type_args.as_slice() else {
+                return Some(false);
+            };
+            let expected = substitute_resolved_type(expected, bindings);
+            let ResolvedType::Function(required, result) = expected else {
+                return Some(false);
+            };
+            return Some(self.callable_signature_covers(params, return_type, &required, &result));
+        };
         if params.len() != arity || bound.type_args.len() != arity + 1 {
             return Some(false);
         }
@@ -407,6 +416,31 @@ impl TypeChecker {
             }
         });
         Some(params_match && self.types_compatible(return_type, &expected[arity]))
+    }
+
+    /// Check the positional calls a function type promises against the implementation's checked signature.
+    pub(in crate::typechecker) fn callable_signature_covers(
+        &self,
+        supplied: &[crate::symbols::CallableParam],
+        supplied_result: &ResolvedType,
+        required: &[crate::symbols::CallableParam],
+        required_result: &ResolvedType,
+    ) -> bool {
+        use crate::ast::ParamKind;
+
+        let Some((matched, extra)) = supplied.split_at_checked(required.len()) else {
+            return false;
+        };
+        matched.iter().zip(required).all(|(actual, expected)| {
+            actual.kind == expected.kind
+                && actual.is_mut == expected.is_mut
+                && expected.name().is_none_or(|name| actual.name() == Some(name))
+                && (!expected.has_default || actual.has_default)
+                && self.callable_param_types_compatible(&actual.ty, &expected.ty)
+        }) && extra
+            .iter()
+            .all(|param| param.kind == ParamKind::Normal && param.has_default)
+            && self.types_compatible(supplied_result, required_result)
     }
 
     /// Match a function value against the parameter list of an RFC 041 `Fn`-family capability marker.

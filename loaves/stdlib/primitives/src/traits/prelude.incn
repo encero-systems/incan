@@ -7,4 +7,4 @@ pub from crate.traits.ops import Add, Sub, Mul, Div, Neg, Mod
 pub from std.derives.collection import Sum
 pub from crate.traits.error import Error
 pub from crate.traits.indexing import Index, IndexMut, Sliceable
-pub from crate.traits.callable import Callable0, Callable1, Callable2
+pub from crate.traits.callable import Callable, Callable0, Callable1, Callable2

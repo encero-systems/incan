@@ -205,14 +205,22 @@ impl TypeChecker {
         let Some(callable) = callable else {
             return;
         };
-        let arity = callables::info_for(callable).arity;
-        if values.len() != arity || type_args.len() != arity + 1 {
-            return;
-        }
-        let mut parameters = values.to_vec();
-        for (parameter, written) in parameters.iter_mut().zip(type_args) {
-            parameter.ty = written.clone();
-        }
+        let parameters = match callables::info_for(callable).arity {
+            Some(arity) if values.len() == arity && type_args.len() == arity + 1 => {
+                let mut parameters = values.to_vec();
+                for (parameter, written) in parameters.iter_mut().zip(type_args) {
+                    parameter.ty = written.clone();
+                }
+                parameters
+            }
+            None => {
+                let [ResolvedType::Function(parameters, _)] = type_args.as_slice() else {
+                    return;
+                };
+                parameters.to_vec()
+            }
+            _ => return,
+        };
         let explicit = parameters
             .iter()
             .any(|parameter| self.function_input_mode(&parameter.ty).is_some());

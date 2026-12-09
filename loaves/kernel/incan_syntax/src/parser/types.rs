@@ -2,7 +2,7 @@
 ///
 /// This chunk parses syntactic type expressions (annotations), including:
 /// - Simple names (`int`, `Foo`)
-/// - Generic applications (`List[int]`, `Callable[int, int]`)
+/// - Generic applications (`List[int]`, `Callable[(int) -> int]`)
 /// - Constrained primitive types (`int[ge=0]`, `int[gt=0, lt=10]`)
 /// - Tuple types (`(int, str)`)
 /// - Function types (`(int, str) -> bool`)
@@ -279,7 +279,7 @@ impl<'a> Parser<'a> {
                 "Expected ']' after type arguments",
             )?;
             let end = self.tokens[self.pos - 1].span.end;
-            if type_name == "Callable" {
+            if !dotted && type_name == incan_lang::lang::callables::NAME && args.len() == 2 {
                 return self.desugar_callable_type(args, start, end);
             }
             if dotted {
@@ -361,8 +361,7 @@ impl<'a> Parser<'a> {
     ///
     /// Whether the list holds a callable type's parameters is known only at the `->` after its `)`, so the marker is
     /// read here for every entry and [`Self::refuse_mut_marker_outside_callable_params`] refuses it when the list turns
-    /// out to be a tuple or a grouped type. `Callable[...]` parses its parameter list as a tuple type argument, so it
-    /// does not take the marker; `(mut T, ...) -> R` is its one spelling.
+    /// out to be a tuple or a grouped type. A function type inside `Callable[...]` retains the marker.
     fn parenthesized_type_entry(&mut self) -> Result<Spanned<Type>, CompileError> {
         let start = self.current_span().start;
         if !self.match_keyword(KeywordId::Mut) {

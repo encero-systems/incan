@@ -29,6 +29,8 @@ mod rust_module;
 mod syntax;
 mod types;
 
+pub use types::invalid_callable_signature;
+
 pub use assignments::{chained_assignment_value_has_no_one_type, iterated_place_replacement};
 pub use c_abi::{public_checked_c_call_requires_private_bridge, scoped_c_string_view_escapes};
 pub use capability_requirements::{

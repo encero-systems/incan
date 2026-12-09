@@ -427,6 +427,7 @@ impl TypeChecker {
         bound: &TraitBound,
         span: Span,
     ) -> Vec<ResolvedType> {
+        let callable = self.written_callable_bound(name, bound);
         let input_count = self.written_callable_bound_inputs(name, bound);
         let resolved = bound
             .type_args
@@ -445,6 +446,13 @@ impl TypeChecker {
                 }
             })
             .collect::<Vec<_>>();
+        if callable == Some(incan_lang::lang::callables::CallableTraitId::Callable) {
+            if !matches!(resolved.as_slice(), [ResolvedType::Function(..)]) {
+                self.errors
+                    .push(errors::invalid_callable_signature(&bound.type_args, span));
+            }
+            return resolved;
+        }
         self.refuse_positional_nominal_arguments(name, &resolved, &bound.type_args, span, TypeArgumentOrigin::Explicit);
         resolved
     }
@@ -457,16 +465,25 @@ impl TypeChecker {
         }) {
             return 0;
         }
-        let selected = TypeBoundInfo {
+        self.written_callable_bound(name, bound)
+            .and_then(|id| incan_lang::lang::callables::info_for(id).arity)
+            .unwrap_or(0)
+    }
+
+    /// Authenticate a callable application before assigning its arguments callable semantics.
+    pub(super) fn written_callable_bound(
+        &self,
+        name: &str,
+        bound: &TraitBound,
+    ) -> Option<incan_lang::lang::callables::CallableTraitId> {
+        self.callable_trait_for_bound(&TypeBoundInfo {
             name: name.to_owned(),
             source_name: self.trait_bound_source_name(&bound.name),
             module_path: self.trait_bound_module_path(&bound.name),
             type_args: Vec::new(),
             implementation_type_params: Vec::new(),
             inferred: false,
-        };
-        self.callable_trait_for_bound(&selected)
-            .map_or(0, |id| incan_lang::lang::callables::info_for(id).arity)
+        })
     }
 
     /// Bind already resolved positional arguments to the declaration's parameter names. Written paths use the

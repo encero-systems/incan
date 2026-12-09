@@ -35,7 +35,14 @@ pub(super) fn resolve_qualified_rust_type_path(segments: &[String], symbols: &Sy
 /// A module-qualified spelling (`mod.Type`) resolves through registries this table does not hold, so it stays
 /// `Unknown` here; the typechecker supplies that resolution through [`resolve_type_with_rust_arg_renderer`].
 pub fn resolve_type(ty: &Type, symbols: &SymbolTable) -> ResolvedType {
-    resolve_type_with_rust_arg_renderer(ty, symbols, &render_resolved_type_as_rust_arg, &|_| {}, &|_| None)
+    resolve_type_with_rust_arg_renderer(
+        ty,
+        symbols,
+        &render_resolved_type_as_rust_arg,
+        &|_| {},
+        &|_| None,
+        &|_| false,
+    )
 }
 
 /// Resolve an AST type while allowing the typechecker to preserve provider identity inside opaque Rust applications.
@@ -49,6 +56,7 @@ pub fn resolve_type_with_rust_arg_renderer<F, G, Q>(
     render_rust_arg: &F,
     qualify_structured_rust_arg: &G,
     resolve_qualified_type: &Q,
+    is_callable_annotation: &impl Fn(&str) -> bool,
 ) -> ResolvedType
 where
     F: Fn(&ResolvedType) -> String,
@@ -62,6 +70,7 @@ where
             render_rust_arg,
             qualify_structured_rust_arg,
             resolve_qualified_type,
+            is_callable_annotation,
         )
     };
     match ty {
@@ -73,6 +82,11 @@ where
             resolve(&base)
         }
         Type::Generic(name, args) => {
+            if let [argument] = args.as_slice()
+                && is_callable_annotation(name)
+            {
+                return resolve(&argument.node);
+            }
             let resolved_args = args.iter().map(|arg| resolve(&arg.node)).collect();
             resolve_generic_type(
                 name,
@@ -83,6 +97,11 @@ where
             )
         }
         Type::DottedGeneric(segments, args) => {
+            if let [argument] = args.as_slice()
+                && is_callable_annotation(&segments.join("."))
+            {
+                return resolve(&argument.node);
+            }
             let resolved_args = args.iter().map(|arg| resolve(&arg.node)).collect();
             // A proven constructor applies its declaration's name; an unproven one keeps the dotted spelling it
             // always had, so nothing downstream sees a new shape for a spelling the checker did not prove.

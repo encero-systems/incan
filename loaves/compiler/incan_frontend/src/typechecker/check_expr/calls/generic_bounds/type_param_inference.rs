@@ -119,7 +119,7 @@ impl TypeChecker {
         }
     }
 
-    /// Resolve one type parameter's canonical `CallableN[Args..., Return]` bound to a function signature.
+    /// Resolve one type parameter's callable bound to its checked function signature.
     pub(super) fn source_callable_signature_for_param(
         &self,
         type_param: &str,
@@ -131,7 +131,12 @@ impl TypeChecker {
             .iter()
             .find(|bound| self.callable_trait_for_bound(bound).is_some())?;
         let callable = self.callable_trait_for_bound(bound)?;
-        let arity = callables::info_for(callable).arity;
+        let Some(arity) = callables::info_for(callable).arity else {
+            let [signature @ ResolvedType::Function(..)] = bound.type_args.as_slice() else {
+                return None;
+            };
+            return Some(substitute_resolved_type(signature, bindings));
+        };
         if bound.type_args.len() != arity + 1 {
             return None;
         }
@@ -157,7 +162,8 @@ impl TypeChecker {
         let callable = self.callable_trait_for_bound(bound)?;
         let arity = callables::info_for(callable).arity;
         let args = match actual {
-            ResolvedType::Function(params, return_type) if params.len() == arity => params
+            ResolvedType::Function(..) if arity.is_none() => vec![actual.clone()],
+            ResolvedType::Function(params, return_type) if arity == Some(params.len()) => params
                 .iter()
                 .map(|param| param.ty.clone())
                 .chain(std::iter::once(return_type.as_ref().clone()))
@@ -171,7 +177,7 @@ impl TypeChecker {
             }
             _ => return None,
         };
-        (args.len() == arity + 1).then_some(args)
+        (args.len() == arity.map_or(1, |count| count + 1)).then_some(args)
     }
 
     /// Close dependent binders from checked callable signatures, iterable elements and nominal trait adoptions.
