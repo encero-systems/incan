@@ -392,7 +392,6 @@ mod tests {
             let span = function.span.clone();
             let plan = crate::plan::Plan::new(Vec::new(), Vec::new(), vec![function], externals, span);
             let interface = encode_native_interface(&NativeInterface {
-                entry: event.key,
                 plan: encode_record_plan(&plan)?,
             })?;
             Ok(Self { root, note, interface })

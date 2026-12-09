@@ -92,27 +92,15 @@ impl Builder<'_> {
                 .checker
                 .type_info
                 .expr_type(value.span)
-                .is_some_and(|ty| self.store_can_copy(ty))
+                .is_some_and(|ty| self.source_can_copy(ty))
         {
             self.graph.prospective_store_reads.insert(*node);
         }
     }
 
     /// Source copyability includes an available Clone contract even when the executable move is cheaper.
-    fn store_can_copy(&self, ty: &ResolvedType) -> bool {
+    pub(super) fn source_can_copy(&self, ty: &ResolvedType) -> bool {
         self.copy_value(ty) || self.checker.is_clone_type(value_type(ty))
-    }
-
-    /// Record the current proof's first unsupported store at the point where it stops. A prospective graph can
-    /// continue on the same CFG without granting its additional store facts to executable admission.
-    pub(super) fn project_store_after(&mut self, stop: Unavailable) -> Result<(), Unavailable> {
-        if self.place_binding_candidates.is_empty() {
-            return Err(stop);
-        }
-        if self.current_store_stop.is_none() {
-            self.current_store_stop = Some((stop, self.view_errors.len()));
-        }
-        Ok(())
     }
 
     /// Evaluate one argument against its checked storage type. Fresh aggregate values recurse through their
@@ -135,14 +123,14 @@ impl Builder<'_> {
                 reason: "store has unresolved source or destination type".into(),
             });
         }
-        if self.checker.type_holds_borrow(destination) || self.checker.type_holds_native_loan(destination) {
+        if self.checker.type_holds_borrow(destination) || self.checker.type_holds_source_storage_loan(destination) {
             return Err(missing_dependencies(value.span));
         }
         // A selected borrowed result can be materialized into an owned slot. Its source loan ends after the copy,
         // while a carrier that still holds a dependency needs the aggregate destination to retain it.
         if matches!(ty, ResolvedType::Ref(_) | ResolvedType::RefMut(_))
             && self.checker.type_info.value_destination_type(value.span).is_some()
-            && self.store_can_copy(value_type(ty))
+            && self.source_can_copy(value_type(ty))
             && let Some(view) = self.view_source(value)?
         {
             let (incoming, path) = self.evaluate_view_source(value, view, incoming)?;
@@ -217,10 +205,11 @@ impl Builder<'_> {
         incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
         self.require_operator_call_access(value)?;
-        if self.checker.type_holds_borrow(value_type(ty)) || self.checker.type_holds_native_loan(value_type(ty)) {
+        if self.checker.type_holds_borrow(value_type(ty)) || self.checker.type_holds_source_storage_loan(value_type(ty))
+        {
             return Err(missing_dependencies(value.span));
         }
-        let can_copy = self.store_can_copy(ty);
+        let can_copy = self.source_can_copy(ty);
         let place = self.store_source_place(value, can_copy)?;
         if !can_copy && let Some(place) = place {
             return self.access_place_expression(value, place, incoming, Access::Move);
@@ -228,8 +217,8 @@ impl Builder<'_> {
         self.expression(value, incoming, false)
     }
 
-    /// Require exact destination provenance before using a value that carries a loan. Clone and Copy establish
-    /// value access permission but cannot, by themselves, remove a retained loan from the stored result.
+    /// Require exact destination provenance for a retained value. Reading a copyable field into an independent
+    /// destination uses its owner's loans during evaluation without storing the owner in the destination.
     fn store_source_place(&mut self, value: &Spanned<Expr>, can_copy: bool) -> Result<Option<Path>, Unavailable> {
         if self.owned_relation(value)?.is_some() || self.generic_result_slot(value).is_some() {
             return Err(missing_dependencies(value.span));
@@ -241,10 +230,9 @@ impl Builder<'_> {
             return Ok(None);
         }
         let place = self.optional_place(value)?;
-        if place
-            .as_ref()
-            .is_some_and(|path| !self.graph.stored_dependencies(&path.place).is_empty())
-        {
+        if place.as_ref().is_some_and(|path| {
+            (!can_copy || path.place.projection.is_empty()) && !self.graph.stored_dependencies(&path.place).is_empty()
+        }) {
             return Err(missing_dependencies(value.span));
         }
         Ok(place)

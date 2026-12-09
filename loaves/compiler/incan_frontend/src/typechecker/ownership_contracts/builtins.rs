@@ -5,6 +5,7 @@ use incan_lang::lang::builtins::BuiltinMethodId;
 use incan_lang::lang::surface::bytes_methods::BytesMethodId;
 use incan_lang::lang::surface::constructors::{self, ConstructorId};
 use incan_lang::lang::surface::dict_methods::DictMethodId;
+use incan_lang::lang::surface::frozen_bytes_methods::FrozenBytesMethodId;
 use incan_lang::lang::surface::iterator_methods::IteratorMethodId;
 use incan_lang::lang::surface::option_methods::OptionMethodId;
 use incan_lang::lang::surface::result_methods::ResultMethodId;
@@ -32,6 +33,8 @@ pub(super) fn observes_inputs(operation: BuiltinMethodId, arguments: &[CallArg])
         operation,
         BuiltinMethodId::Str(_)
             | BuiltinMethodId::FrozenStr(_)
+            | BuiltinMethodId::Bytes(BytesMethodId::Decode)
+            | BuiltinMethodId::FrozenBytes(FrozenBytesMethodId::Decode)
             | BuiltinMethodId::Float(..)
             | BuiltinMethodId::IntegerHelper(..)
             | BuiltinMethodId::NumericResize(..)
@@ -76,6 +79,14 @@ pub(super) fn retained_iterator_method(facts: &TypeCheckInfo, span: Span) -> Opt
     }
 }
 
+/// A checked dictionary cursor of native iterator type lends its dictionary through the iterator's use.
+pub(super) fn retained_dictionary_iterator(facts: &TypeCheckInfo, span: Span) -> bool {
+    matches!(
+        facts.resolved_builtin_method_call(span),
+        Some(BuiltinMethodId::Dict(DictMethodId::Keys | DictMethodId::Values))
+    ) && matches!(facts.expr_type(span), Some(ResolvedType::RustPath(_)))
+}
+
 /// Return whether a loan descends from a checked lazy-result dependency. The source expression's canonical builtin
 /// identity authenticates iterator calls; a generator expression is authenticated by its already checked result type.
 pub(super) fn lazy_result_loan(graph: &Graph, facts: &TypeCheckInfo, loan: LoanId) -> bool {
@@ -85,6 +96,7 @@ pub(super) fn lazy_result_loan(graph: &Graph, facts: &TypeCheckInfo, loan: LoanI
             return false;
         };
         if retained_iterator_method(facts, retained.span).is_some()
+            || retained_dictionary_iterator(facts, retained.span)
             || matches!(facts.expr_type(retained.span),
                 Some(ResolvedType::Generic(name, _))
                     if collections::from_str(name) == Some(CollectionTypeId::Generator))

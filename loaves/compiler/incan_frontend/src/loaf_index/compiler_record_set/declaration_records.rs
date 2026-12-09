@@ -8,8 +8,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::{
-    LoafIndexError, RecordSet, installed, open_value, read_summary, record_failure, unreadable,
-    validate_payload_directory,
+    LoafIndexError, RecordSet, installed, read_summary, record_failure, unreadable, validate_payload_directory,
 };
 use crate::library_manifest::LibraryManifest;
 
@@ -92,14 +91,16 @@ pub(super) fn read_declaration_in(
                 ),
             ));
         }
-        let value = open_value(&set.root, &entry.value)
+        let value = set
+            .read_record(&entry)
             .map_err(|reason| unreadable(dir, name, record_failure(&entry.key, reason)))?;
-        set.count_read(&entry.key, value.len());
         bytes += value.len();
         values.push(
-            LibraryManifest::decode_compiler_record_value(&value).map_err(|error| {
-                unreadable(dir, name, format!("invalid compiler-record family `{family}`: {error}"))
-            })?,
+            crate::library_manifest::compiler_records::declaration_projection(family, declaration, &value)
+                .and_then(|signature| LibraryManifest::decode_compiler_record_value(&signature))
+                .map_err(|error| {
+                    unreadable(dir, name, format!("invalid compiler-record family `{family}`: {error}"))
+                })?,
         );
     }
     let process = set.reads();

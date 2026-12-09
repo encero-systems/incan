@@ -19,9 +19,9 @@ from rust::std::process import Command
 from std.fs import Path
 from std.primitives.locking import LockGuard
 from rust::std::rc import Rc
-from pub::internal_models.executable_body_wire import EXECUTABLE_GRAPH_INPUT
 from pub::incan_platform.process_lease import ProcessLease, held
 from pub::incan_platform.store import Transaction
+from pub::internal_models.overload_members import MethodLookup
 from bakery import (
     bakery,
     claim,
@@ -43,6 +43,7 @@ from bakery import (
 from bakery_records import Fact
 from bakery_roots import lease_unit, register_root
 from compiler_body_values import SelectedBodyPage
+from compiler_plan_reads import PlanReads
 from compiler_ranked_build import RankedBuildInputs, ranked_build_pages
 from compiler_refusals import (
     PreparedWarnings, check_or_replay, ordinary_compilation, retain_checked_warnings, warning_identity,
@@ -113,7 +114,7 @@ pub def check_prepared(
     # 1. An unchanged description is kept as it is.
     key = unit_key(ready, toolchain)?
     typed = toolchain.typed_unit_descriptions()
-    path = write_unit(ready, crate_name(ready), None, described_by(key), true, typed=typed)?
+    path = write_unit(ready, crate_name(ready), None, described_by(key), Some(toolchain), typed=typed)?
     # An editor view's JSON check also reports the editor document of its root module, a product of its own identity.
     mut document: list[str] = []
     mut products: list[str] = []
@@ -157,7 +158,7 @@ pub def report_dependencies(unit: UnitDescription, toolchain: Toolchain) -> Resu
     3. Ask the compiler for the closure. The report is never retained, so it always describes the current inputs.
     """
     ready = prepare_native(unit, toolchain)?
-    path = write_unit(ready, crate_name(ready), typed=toolchain.typed_unit_descriptions())?
+    path = write_unit(ready, crate_name(ready), rust_reader=Some(toolchain), typed=toolchain.typed_unit_descriptions())?
     mut arguments = ["--dependencies", path.0, toolchain.sysroot]
     if toolchain.codegraph_on_request:
         arguments.append("--no-codegraph")
@@ -177,6 +178,8 @@ pub model Made:
     pub native_bakes: int = 0
     # Fresh checked graph products from a request that reused its executable.
     pub checked_output: Option[Path] = None
+    # Fresh membership from owners evaluated by the ranked checker and restored by the native invocation.
+    pub ranked_methods: Dict[str, list[MethodLookup]] = {}
     # The compact Plan selection of this successful compiler dispatch, if it used one.
     pub plan_module_selection_digest: Option[str] = None
     # The selected unit's fact. A deferred executable bake also carries its unpublished record transaction and the producer claim,
@@ -240,7 +243,7 @@ pub def prepare_project_library(
     source unit with status zero so its executable producer reports only diagnostics it reaches. A test requires
     the provider and returns its compilation status directly.
     """
-    mut described = unit
+    mut described = unit.clone()
     if let Some(key) = unit.project_library:
         library_path = library_output(unit, key, native_crate_name(key))
         program = unit.kind == "program"
@@ -269,7 +272,7 @@ def compile_project_library(
     if not program:
         return make_unit(library, toolchain, output, provider_body_work=provider_body_work)
     scratch = scratch_directory()?
-    mut capturing = toolchain
+    mut capturing = toolchain.clone()
     library_console = scratch.path().joinpath("library").0
     capturing.console = library_console
     built = make_unit(library, capturing, output, provider_body_work=provider_body_work)?
@@ -306,6 +309,7 @@ pub def obtain_executable(
     checker_page_count: int = 0,
     recheck_provider_callers: bool = false,
     recompile: bool = false,
+    plan_reads: PlanReads = PlanReads(),
 ) -> Result[Made, str]:
     """
     Obtain the executable of `key` from the home bakery and make `output` a view of it.
@@ -363,29 +367,27 @@ pub def obtain_executable(
         trace(f"{label}: reused (built meanwhile by another command)")
         return Ok(made)
     return bake_executable(store, identity, output, unit, toolchain, key, warnings, shared, defer_publication,
-        ranked, graph_body_records, records_directory, report_directory, held)
+        ranked, graph_body_records, records_directory, report_directory, held, plan_reads)
 
 
 def bake_executable(
     store: Path, identity: str, output: Path, unit: UnitDescription, toolchain: Toolchain, key: Key,
     warnings: str, shared: bool, defer_publication: bool, ranked: Option[RankedBuildInputs],
     graph_body_records: Option[list[SelectedBodyPage]], records_directory: Option[Path],
-    report_directory: Option[Path], held: LockGuard,
+    report_directory: Option[Path], held: LockGuard, plan_reads: PlanReads,
 ) -> Result[Made, str]:
     """Compile a missing executable and preserve its producer claim through publication."""
     # 4. A failed bake publishes nothing; its staging directory goes with it.
-    mut selected_pages = graph_body_records
+    mut selected_pages = graph_body_records.clone()
+    mut ranked_methods: Dict[str, list[MethodLookup]] = {}
     if let Some(inputs) = ranked:
         mut pages: list[SelectedBodyPage] = []
         if let Some(retained) = selected_pages:
             pages = retained
-        match ranked_build_pages(store, inputs, toolchain, unit, key, pages)?:
-            Some(ranked_pages) =>
-                pages.extend(ranked_pages)
-                selected_pages = Some(pages)
-            None =>
-                # Keep the executable wire format while the compiler rebuilds all reusable data from source.
-                selected_pages = Some([page for page in pages if page.key == EXECUTABLE_GRAPH_INPUT])
+        products = ranked_build_pages(store, inputs, toolchain, unit, key, pages, plan_reads)?
+        pages.extend(products.pages)
+        ranked_methods = products.methods
+        selected_pages = Some(pages)
     estimate, reason = match prior_bake(store, unit_name(unit)):
         Ok(Some(size)) => (size, "inputs changed")
         _ => (0, "no stored build")
@@ -436,6 +438,7 @@ def bake_executable(
                 launch=output,
                 evaluations=1,
                 native_bakes=1,
+                ranked_methods=ranked_methods,
                 plan_module_selection_digest=completed.plan_module_selection_digest,
                 fact=Some(prepared.fact),
                 transaction=Some(prepared.transaction),
@@ -475,7 +478,7 @@ def reuse_executable(
     """Settle this request's checking and diagnostics before exposing its selected executable."""
     mut prepared: Option[PreparedWarnings] = None
     mut checked_output: Option[Path] = None
-    mut selected_warnings = warnings
+    mut selected_warnings = warnings.clone()
     if recheck_provider_callers:
         match (graph_body_records, records_directory):
             (Some(records), Some(directory)) =>

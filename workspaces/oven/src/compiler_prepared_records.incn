@@ -11,7 +11,7 @@ from pub::incan_mir_plan import CHECKED_MEMBER_INSTANCE, LoweringEvent, decode_p
 from pub::internal_models.source_value_records import SOURCE_PROFILE, source_value
 from pub::internal_models.record_scope import MAX_CHECKER_ROW_BYTES, checked_row_family, checked_row_request
 from pub::internal_models.records import (
-    PayloadSelection,
+    AbsentFact,
     PreparationEvidence,
     ReadFault,
     ReadReceipt,
@@ -28,8 +28,10 @@ from pub::internal_models.records import (
     selected_record_bytes,
 )
 from compiler_body_keys import body_key, namespace_key
+from compiler_rust_records import RUST_SLOT
 from compiler_body_fallbacks import member_event, member_namespace
 from compiler_graph_records import EditCutoff, prepare_evaluation
+pub from compiler_product_requests import prepared_product_request
 from compiler_lowering_order import LoweringOrder, LoweringOrders
 from compiler_namespace_products import (
     ExecutableCallInputs,
@@ -63,6 +65,8 @@ pub class PreparedBodyRecordSource with RecordSource:
 
     scope: ReadScope
     values: Dict[str, bytes] = {}
+    absent: set[str] = set()
+    pub rust_records: bool = false
     positioned_bodies: Dict[str, RecordKey] = {}
     executable_scope_digests: Dict[str, str] = {}
     # The unit's compiler generation record: every receipt this source authenticates also reads it, so a checked
@@ -81,6 +85,11 @@ pub class PreparedBodyRecordSource with RecordSource:
     pub def add(mut self, key: str, value: bytes) -> None:
         """Make one exact pending value available to later producers in the same transaction."""
         self.values[key] = value
+
+    pub def add_absence(mut self, key: RecordKey) -> Result[None, str]:
+        """Admit one Rust lookup slot the current compiler confirmed absent."""
+        self.absent.add(encode_record_key(key)?)
+        return Ok(None)
 
     pub def add_positioned_body(mut self, key: RecordKey, value: bytes) -> Result[None, str]:
         """Publish the current frame to the transaction and identify the owner whose demand may need rebinding."""
@@ -113,7 +122,8 @@ pub class PreparedBodyRecordSource with RecordSource:
     pub def for_profile(self, profile: str) -> PreparedBodyRecordSource:
         """Bind the same staged values to the next producer profile without weakening its read-scope check."""
         scope = ReadScope(snapshot=self.scope.snapshot, profile=profile)
-        return PreparedBodyRecordSource(scope=scope, values=self.values, compiler=self.compiler,
+        return PreparedBodyRecordSource(scope=scope, values=self.values, absent=self.absent, compiler=self.compiler,
+            rust_records=self.rust_records,
             positioned_bodies=self.positioned_bodies,
             executable_scope_digests=self.executable_scope_digests)
 
@@ -133,13 +143,13 @@ pub class PreparedBodyRecordSource with RecordSource:
         )
         mut bounded: list[RecordRequest] = []
         mut positions: Dict[str, list[int]] = {}
-        mut with_generation = requests
+        mut with_generation = requests.clone()
         if let Some(generation) = self.compiler:
             if reads_compiler_generation(output.family):
                 with_generation.append(prepared_product_request(generation))
         for request in with_generation:
             encoded_key = encode_record_key(request.key)?
-            mut item = request
+            mut item = request.clone()
             if request.byte_limit == MAX_CHECKER_ROW_BYTES and checked_row_family(request.key.family) and request.selection == RecordSelection.Field("value"):
                 if encoded_key in self.values:
                     item = checked_row_request(request.key, len(self.values[encoded_key]))?
@@ -190,6 +200,10 @@ pub class PreparedBodyRecordSource with RecordSource:
             evidence = RevisionEvidence(scope=scope.clone(), request=request.clone(), revision=digest, semantic_digest=digest)
             return RecordRead.Found(SelectedFact(evidence=evidence, value=b"", selection_digest=digest))
         if key not in self.values:
+            if request.key.family == RUST_SLOT and key in self.absent:
+                digest = hexlify(sha256.digest(key.encode("utf-8")))
+                absence = AbsentFact(scope=scope.clone(), request=request.clone(), exclusion_digest=digest)
+                return RecordRead.Absent(absence)
             return RecordRead.Failed(ReadFault.UnfinishedSupplier)
         physical = self.values[key]
         if request.key.family == OVERLOAD_MEMBERS:
@@ -203,7 +217,7 @@ pub class PreparedBodyRecordSource with RecordSource:
             None => return RecordRead.Failed(ReadFault.InvalidEvidence)
 
         semantic = hexlify(sha256.digest(value))
-        mut revision = semantic
+        mut revision = semantic.clone()
         if request.key.identity_profile == SOURCE_PROFILE:
             revision = hexlify(sha256.digest(physical))
         evidence = RevisionEvidence(scope=scope.clone(), request=request.clone(), revision=revision, semantic_digest=semantic)
@@ -431,19 +445,6 @@ def reads_compiler_generation(family: str) -> bool:
     if family == "declaration" or family == "local" or family == "final":
         return false
     return family != "plan-module"
-
-
-pub def prepared_product_request(key: RecordKey) -> RecordRequest:
-    """Read scalar facts and bind opaque compiler products through their complete semantic digest."""
-    if key.family == EXECUTABLE_SCOPE_FAMILY:
-        selected = PayloadSelection(reference=key.facet, offset=0, length=0)
-        return RecordRequest(key=key, selection=RecordSelection.Payload(selected))
-    if key.family in ["body-ir", "lowering-demand", "plan-function", "namespace", "plan-module"]:
-        selected = PayloadSelection(reference=key.context, offset=0, length=0)
-        return RecordRequest(key=key, selection=RecordSelection.Payload(selected))
-    if checked_row_family(key.family):
-        return RecordRequest(key=key, selection=RecordSelection.Field("value"), byte_limit=MAX_CHECKER_ROW_BYTES)
-    return RecordRequest(key=key, selection=RecordSelection.Field("value"))
 
 
 pub def member_plan_inputs(

@@ -6,6 +6,9 @@ use super::{
     SemanticSourceTargetKind, Serialize, SymbolNamespace, SymbolOrigin, export_identity_from_checked,
 };
 use incan_semantics_core::stable_identity::DeclarationSignature;
+use std::collections::BTreeMap;
+
+use crate::rust_abi_cache::NativeDeclaration;
 
 /// Serialized schema version for the public export identity graph.
 pub const LIBRARY_IDENTITY_GRAPH_SCHEMA_VERSION: u32 = 2;
@@ -628,6 +631,9 @@ pub struct LibraryRustAbi {
     /// Digest of the indexed `<name>.rustabi` asset containing dependency-owned native facts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_digest: Option<String>,
+    /// Invocation-local witnesses that follow checked items into the declaration record publisher.
+    #[serde(skip)]
+    pub declarations: BTreeMap<String, NativeDeclaration>,
 }
 
 /// Default Rust ABI schema version for manifest payloads that predate explicit serde fields.
@@ -647,6 +653,7 @@ impl LibraryRustAbi {
             schema_version: RUST_ABI_SCHEMA_VERSION,
             items,
             cache_digest: None,
+            declarations: BTreeMap::new(),
         })
     }
 

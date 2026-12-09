@@ -56,7 +56,7 @@ def read_record(archive: bytes, offset: int, darwin: bool) -> Result[Record, str
     if size > total - first:
         return Err("the indexed archive member exceeds its archive")
     stop = first + size
-    mut following = stop
+    mut following = stop.clone()
     if size % 2 != 0:
         if stop == total or archive[stop] != 10u8:
             return Err("the indexed archive member lacks its final newline padding")
@@ -79,7 +79,7 @@ def bsd_record(archive: bytes, offset: int, first: int, stop: int, mode: bytes, 
     if width == 0 or width > stop - first:
         return Err("the Darwin archive member name exceeds its body")
     start = first + width
-    mut name_end = first
+    mut name_end = first.clone()
     while name_end < start and archive[name_end] != 0u8:
         name_end += 1
     if name_end == first or start % 8 != 0 or start - name_end > 7:

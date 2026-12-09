@@ -26,7 +26,6 @@ use incan_frontend::contract_metadata::{
 use incan_frontend::hir::build_semantic_module_snapshot_v0;
 use incan_frontend::loaf_index::{LIBRARY_MANIFEST_EXTENSION, LoafIndex};
 use incan_frontend::parsed_module::ParsedModule;
-use incan_frontend::rust_abi_cache::RustAbiCache;
 use incan_frontend::testing_markers::{TestingMarkerSemantics, testing_marker_semantics_from_manifest};
 use incan_frontend::typechecker::{TypeCheckInfo, TypeChecker};
 use incan_frontend::{diagnostics, lexer, parser, vocab_desugar_pass};
@@ -123,23 +122,11 @@ impl CompilationAnalysis {
     }
 }
 
-/// Rust facts: the checker's view of the Rust items a unit imports, keyed by path.
-pub type RustFacts = BTreeMap<String, incan_lang::interop::RustItemMetadata>;
-
-/// Where a session reads the Rust facts no ABI cache holds: the compiler's own rustc, over the unit's crates. The
-/// caches answer first; a source is asked only for the paths they leave uncovered, so a crate never has two answers.
-pub trait RustFactsSource: std::fmt::Debug + Send + Sync {
-    /// Facts for `paths`, as one ABI cache whose items decode when a checker reads them.
-    fn facts(&self, paths: &BTreeSet<String>) -> Result<RustAbiCache, String>;
-}
-
-/// Where one session's Rust facts come from: the ABI caches of the crates the unit links, then the source.
+/// The frozen Rust record sets supplied by the selected toolchain.
 #[derive(Debug, Clone, Default)]
 pub struct RustFactsSetup {
-    /// The ABI caches the session reads first, in order.
+    /// The installed record sets, in lookup order.
     pub caches: Vec<PathBuf>,
-    /// Where the facts of paths no cache holds come from, when the caller can read them.
-    pub source: Option<Arc<dyn RustFactsSource>>,
 }
 
 /// Fallback scalar products for a module that enters ordinary checking after namespace selection.
@@ -161,7 +148,6 @@ impl CallableBodySource for BTreeMap<PathBuf, incan_frontend::declaration_interf
 #[derive(Debug, Clone)]
 pub struct CompilationSession {
     /// Where Rust facts no ABI cache holds come from, when the compiler can read them.
-    rust_facts_source: Option<Arc<dyn RustFactsSource>>,
     /// Whether this session checks source metadata without native verification or worker expansion.
     checked_metadata: bool,
     /// Native vocabulary workers and pure responses shared across cloned sessions.
@@ -263,7 +249,6 @@ impl CompilationSession {
                 .map_err(|error| CliError::failure(error.to_string()))?
         };
         Ok(Self {
-            rust_facts_source: None,
             checked_metadata: false,
             vocab_runtime: Arc::default(),
             desugar_diagnostics: Arc::default(),
@@ -286,8 +271,8 @@ impl CompilationSession {
     ///
     /// Source metadata keeps checked C declarations without probing their native headers and layouts. Local Rust crates
     /// Oven found no admitted facts for are marked, so the checker refuses their imported items.
-    pub fn for_checked_metadata(unit: &UnitDescription, caches: Vec<PathBuf>) -> CliResult<Self> {
-        let mut session = Self::new(unit)?.with_rust_facts(&RustFactsSetup { caches, source: None })?;
+    pub fn for_checked_metadata(unit: &UnitDescription, rust: &RustFactsSetup) -> CliResult<Self> {
+        let mut session = Self::new(unit)?.with_rust_facts(rust)?;
         session.checked_metadata = true;
         let loaves = Arc::make_mut(&mut session.loaves);
         for unadmitted in &unit.unadmitted_rust {
@@ -349,8 +334,7 @@ impl CompilationSession {
         &self.loaves
     }
 
-    /// Read the Rust facts of the unit's crates from their ABI caches and ask the setup's source for any path they
-    /// leave uncovered.
+    /// Admit the selected toolchain's frozen record sets into the same index used for request-selected Rust facts.
     pub fn with_rust_facts(mut self, setup: &RustFactsSetup) -> CliResult<Self> {
         for cache in &setup.caches {
             let decoded =
@@ -358,42 +342,45 @@ impl CompilationSession {
             Arc::make_mut(&mut self.loaves).add_rust_abi_cache(decoded);
         }
         Arc::make_mut(&mut self.loaves).declare_rust_crates(self.unit.rust_crates.iter().cloned());
-        self.rust_facts_source = setup.source.clone();
         Ok(self)
     }
 
-    /// Before checking: the facts of the Rust paths `modules` import that neither a Loaf nor an ABI cache holds, from
-    /// the session's source. A path the source describes nothing at is absent from its crate, and its import is
-    /// refused. Without a source, an uncovered path keeps no facts and its uses refuse where checked. Manifest
-    /// inventory determines coverage before the caches and source are consulted.
+    /// Bind the record set selected for checking the Rust paths imported by these modules.
     pub fn resolve_rust_facts(&mut self, modules: &[ParsedModule]) -> CliResult<()> {
         self.resolve_rust_facts_for(&imported_rust_paths(modules))
     }
 
-    /// Resolve the already collected exact Rust import paths for this activation.
+    /// Bind the graph's bounded record set after the frozen sets and Loaf facts. Metadata without an admitted set
+    /// diagnoses unavailable imports at their source sites. Read failures in a selected set refuse the request.
     pub(crate) fn resolve_rust_facts_for(&mut self, paths: &BTreeSet<String>) -> CliResult<()> {
         let _invocation = tracing::trace_span!(
             target: "incan::invocation",
             "incan_driver::resolve_rust_facts"
         )
         .entered();
-        if self.checked_metadata && self.unit.rust_facts.is_some() {
-            return self.resolve_admitted_rust_facts(paths);
-        }
-        let Some(source) = self.rust_facts_source.clone() else {
-            return Ok(());
-        };
-        let uncovered = self.uncovered_rust_paths(paths)?;
-        if uncovered.is_empty() {
+        if let Some(selected) = &self.unit.graph_rust_records {
+            let uncovered = self.uncovered_rust_paths(paths)?;
+            let decoded =
+                LoafIndex::read_rust_abi_cache(selected).map_err(|error| CliError::failure(error.to_string()))?;
+            Arc::make_mut(&mut self.loaves).add_rust_fact_cache(&uncovered, decoded);
             return Ok(());
         }
-        let cache = source.facts(&uncovered).map_err(CliError::failure)?;
-        Arc::make_mut(&mut self.loaves).add_rust_fact_cache(&uncovered, Arc::new(cache));
+        if self.checked_metadata {
+            let uncovered = self.uncovered_rust_paths(paths)?;
+            let loaves = Arc::make_mut(&mut self.loaves);
+            for crate_name in uncovered.iter().filter_map(|path| path.split("::").next()) {
+                if loaves.unadmitted_rust(crate_name).is_none() {
+                    loaves.mark_unadmitted_rust(incan_frontend::unadmitted_rust::UnadmittedRustCrate::missing(
+                        crate_name,
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
     /// The paths of `paths`, and of stale shipped caches, that no Loaf or ABI cache holds, once every cache read held.
-    fn uncovered_rust_paths(&self, paths: &BTreeSet<String>) -> CliResult<BTreeSet<String>> {
+    pub fn uncovered_rust_paths(&self, paths: &BTreeSet<String>) -> CliResult<BTreeSet<String>> {
         let uncovered = paths
             .iter()
             .cloned()
@@ -404,33 +391,6 @@ impl CompilationSession {
             .validate_demands()
             .map_err(|error| CliError::failure(error.to_string()))?;
         Ok(uncovered)
-    }
-
-    /// Checked metadata starts no native work: the paths no cache holds take the extraction a build of the project
-    /// admitted for the same request, from the facts index Oven placed beside the description. Bindings that only
-    /// identify the old build are withheld from lookup. Without an extraction, each uncovered crate is marked as
-    /// having no admitted facts, and the checker refuses its imported items.
-    fn resolve_admitted_rust_facts(&mut self, paths: &BTreeSet<String>) -> CliResult<()> {
-        let uncovered = self.uncovered_rust_paths(paths)?;
-        if uncovered.is_empty() {
-            return Ok(());
-        }
-        let loaves = Arc::make_mut(&mut self.loaves);
-        match crate::rust_abi::admitted_path_facts(&self.unit, &uncovered) {
-            Some(admitted) => {
-                for name in admitted.withheld {
-                    loaves.mark_unadmitted_rust(incan_frontend::unadmitted_rust::UnadmittedRustCrate::missing(&name));
-                }
-                loaves.add_rust_fact_cache(&uncovered, Arc::new(admitted.cache));
-            }
-            None => {
-                for crate_name in uncovered.iter().filter_map(|path| path.split("::").next()) {
-                    let missing = incan_frontend::unadmitted_rust::UnadmittedRustCrate::missing(crate_name);
-                    loaves.mark_unadmitted_rust(missing);
-                }
-            }
-        }
-        Ok(())
     }
 
     /// The standard package the program is, when it is one.
@@ -878,7 +838,7 @@ impl CompilationSession {
 }
 
 /// The Rust paths a unit imports directly or names through `@rust.derive`.
-pub(crate) fn imported_rust_paths(modules: &[ParsedModule]) -> BTreeSet<String> {
+pub fn imported_rust_paths(modules: &[ParsedModule]) -> BTreeSet<String> {
     use incan_frontend::ast::{Declaration, DecoratorArg, Expr, ImportKind, Literal};
     let mut paths = BTreeSet::new();
     for module in modules {

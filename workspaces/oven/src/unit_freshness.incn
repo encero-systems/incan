@@ -218,7 +218,7 @@ def identified_unit(
 ) -> Result[tuple[Key, Option[SourceGraph]], str]:
     """Finish identity only when the compiler and every linked unit have admitted identities."""
     mut project = source_ledger(unit)
-    mut base_compiler = compiler
+    mut base_compiler = compiler.clone()
     if base_compiler == "":
         base_compiler = compiler_fingerprint(toolchain)?
     refuse_stale_standard(unit, toolchain)?
@@ -301,8 +301,8 @@ pub def reconciled_key(
 
     The ledger is saved when this reconciliation changed it, and the work it could not avoid is traced.
     """
-    hashed = project.hashed
-    listed = project.listed
+    hashed = project.hashed.clone()
+    listed = project.listed.clone()
     key = unit_key_with(unit, compiler, described, project, graph)?
     project.save()?
     work = f"hashed {project.hashed - hashed} files, listed {project.listed - listed} directories"
@@ -312,7 +312,7 @@ pub def reconciled_key(
 
 pub def ledger_name(unit: UnitDescription) -> str:
     """The name a unit's ledger is saved under: one per profile, kind and package, so units never share rows."""
-    mut name = unit.package
+    mut name = unit.package.clone()
     if name == "":
         name = Path(unit.source).stem()
     return f"{output_profile(unit.profile).replace("/", "-")}-{unit.kind}-{name}"
@@ -346,7 +346,7 @@ pub def compiler_fingerprint(toolchain: Toolchain) -> Result[str, str]:
     #    The compiler's own answers are probed once per rustc installation and deployment selection.
     target = compiler_target(toolchain)?
     selection = inherited_deployment_selection()?
-    mut deployment = toolchain.default_deployment_target
+    mut deployment = toolchain.default_deployment_target.clone()
     if len(selection) > 0 or toolchain.rust_version == "":
         deployment = deployment_target(rust_compiler(toolchain), target, selection)?
     facts.extend([target, deployment])
@@ -412,7 +412,7 @@ pub def native_identities(externs: list[NativeCrate]) -> Result[list[str], str]:
     """
     mut inputs: list[str] = []
     for native in externs:
-        mut identity = native.identity
+        mut identity = native.identity.clone()
         if identity == "":
             _, content = publication(Path(native.path))?
             identity = f"content {content}"
@@ -455,7 +455,7 @@ pub def description_digest(unit: UnitDescription, producers: bool = true) -> Res
         record_identity.append(f"project-library={library}")
     if unit.program_checks:
         record_identity.append("program-checks")
-    mut vocabulary = unit.vocab_admissions
+    mut vocabulary = unit.vocab_admissions.clone()
     if not producers:
         vocabulary = vocabulary_symbol_bindings(unit)?
     description = model_description(INVOKE, "incan.oven.compiler-invocation/1", [
@@ -702,7 +702,7 @@ pub def vocabulary_facts(path: Path) -> Result[str, str]:
     return fingerprint([json_text(facts)?])
 
 
-def loaf_identities(unit: UnitDescription) -> Result[list[str], str]:
+pub def loaf_identities(unit: UnitDescription) -> Result[list[str], str]:
     """
     Canonical Loaf bindings and the identities their consumer is keyed on; absent producer evidence refuses.
 
@@ -726,13 +726,13 @@ def assembled(
 ) -> Result[Key, str]:
     """Build separate producer-sensitive reuse and producer-independent codegen identities."""
     codegen_sources = fingerprint(sources)?
-    mut authored = codegen_sources
+    mut authored = codegen_sources.clone()
     if len(vocabulary) > 0:
         # A library publishes its own registration as provenance. Only dependency vocabularies expand its source.
         authored = fingerprint(sources + vocabulary)?
     linked = fingerprint(artifacts)?
     mut digest = "sha256:" + fingerprint([UNIT_DOMAIN, compiler, described, authored, linked])?
-    mut codegen_description = described
+    mut codegen_description = described.clone()
     if content_description != "":
         codegen_description = content_description
     codegen = "sha256:" + fingerprint([CODEGEN_DOMAIN, codegen_description, codegen_sources])?
@@ -836,7 +836,7 @@ pub def install_all(staged: list[Path], finals: list[Path], stamp: Path, key: Ke
 
 pub def replay_key(key: Key) -> Key:
     """`key` under its raw identity, for an output that shows source text or positions, such as a codegraph export."""
-    mut raw = key
+    mut raw = key.clone()
     raw.digest = key.replayed()
     raw.replay = ""
     return raw

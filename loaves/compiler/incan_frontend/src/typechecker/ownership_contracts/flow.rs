@@ -34,13 +34,13 @@ pub(in crate::typechecker) enum ReadOnlyIndex {
     FrozenElement,
 }
 
-/// A declared storage owner or a bounded argument temporary. Temporary identities retain the real expression,
-/// invocation and callable ancestry; they are not invented declarations and cannot escape into local bindings.
+/// A declared storage owner or a call temporary. Its expression, invocation and callable identify the temporary
+/// even when a named aggregate view adopts its storage for the local scope.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(in crate::typechecker) enum Root {
     /// Canonical parameter, receiver or local declaration with checked binding permissions.
     Binding(CanonicalSymbolId),
-    /// Fresh argument storage bounded by one invocation; it never supplies a declaration identity.
+    /// Fresh call input storage. Only a selected aggregate view can extend its lifetime beyond the statement.
     Temporary {
         owner: CanonicalSymbolId,
         expression: HirSourceSpan,
@@ -404,6 +404,8 @@ pub(in crate::typechecker) struct Graph {
     pub(in crate::typechecker) place_binding_read_only_indices: BTreeMap<HirSourceSpan, ReadOnlyIndex>,
     /// Current executable transfers into aggregate storage that the source contract observes as shared reads.
     pub(in crate::typechecker) prospective_store_reads: BTreeSet<usize>,
+    /// Noncopyable source reads that can transfer only if the binding's settled pattern takes the value.
+    pub(in crate::typechecker) pattern_reads: BTreeMap<usize, HirSourceSpan>,
     /// Owned locals whose values keep one or more checked source loans alive through their last value use.
     pub dependent_locals: BTreeMap<CanonicalSymbolId, Vec<LoanId>>,
     /// Aggregate expression spans whose physical value stores the retained references.
@@ -484,6 +486,7 @@ impl Graph {
             place_bindings: Vec::new(),
             place_binding_read_only_indices: BTreeMap::new(),
             prospective_store_reads: BTreeSet::new(),
+            pattern_reads: BTreeMap::new(),
             dependent_locals: BTreeMap::new(),
             dependent_values: BTreeSet::new(),
             owned_locals: BTreeMap::new(),
@@ -888,7 +891,11 @@ fn validate_invocations(graph: &Graph) -> Result<(), InvalidGraph> {
                         expression,
                         invocation,
                     } = &loan.source.root
-                        && (owner != &graph.owner || expression != &argument.span || invocation != span)
+                        && (owner != &graph.owner
+                            || !((*expression == argument.span && invocation == span)
+                                || (loan.parent.is_some()
+                                    && argument.span.start <= invocation.start
+                                    && invocation.end <= argument.span.end)))
                     {
                         return Err(InvalidGraph("argument temporary belongs to another invocation"));
                     }

@@ -21,6 +21,7 @@ from pub::internal_models.checker_records import CHECKER_PROFILE
 from pub::internal_models.records import (
     ReadScope,
     RecordKey,
+    RecordRequest,
     ReadWitness,
     encode_record_key,
 )
@@ -37,7 +38,7 @@ from pub::internal_models.executable_body_wire import prepare_executable_owner_r
 from compiler_executable_scopes import ExecutableScopeInputs, stage_executable_scopes
 from pub::internal_models.executable_scope import executable_scope_key
 from compiler_namespace_layouts import stage_namespace_layout
-from pub::internal_models.overload_members import MethodReads
+from pub::internal_models.overload_members import MethodLookup, MethodReads
 from compiler_method_lookups import method_inputs
 pub from compiler_captured_sources import (
     PreparedSourceInputs,
@@ -56,10 +57,12 @@ from compiler_plan_modules import (
     plan_module_admissions,
     stage_plan_modules,
 )
-from compiler_plan_values import AdmittedPlanModule, RetainedPlanInputs
+from compiler_plan_reads import PlanReads
+from compiler_plan_values import AdmittedPlanModule
 from compiler_body_demand_settlement import stage_scalar_lowering
 from compiler_body_fallbacks import fallback_lowering_event, retained_namespace_event
 from compiler_body_projection import (
+    add_namespace_read,
     dependency_projection_refusal,
     dependency_read_keys,
     dependency_signature_key,
@@ -69,6 +72,7 @@ from compiler_body_projection import (
     source_projection,
 )
 from compiler_body_keys import body_key, eligibility_key, namespace_header_key, namespace_key, project_declaration_slot
+from compiler_rust_records import RUST_SLOT, SelectedRustRecords, checked_rust_slots, selected_rust_values
 from compiler_plan_values import LOWERING_PROFILE
 from compiler_body_values import CoveredBodyOwners, SelectedBodyRecord
 from compiler_selected_body_roots import BodyRootSelection
@@ -183,7 +187,7 @@ pub def prepare_compiled_bodies(
     changed_sources: list[RecordKey] = [],
     captured_positions: Dict[str, bytes] = {},
     admission_report: Option[Path] = None,
-    retained_plans: RetainedPlanInputs = RetainedPlanInputs(),
+    plan_reads: PlanReads = PlanReads(),
     cutoff: EditCutoff = EditCutoff(),
     compiler: str = "",
     mut captured_sources: Dict[str, SourceProjection] = {},
@@ -191,6 +195,7 @@ pub def prepare_compiled_bodies(
     completed_plan_events: Option[CompletedPlanEvents] = None,
     report_roots: bool = false,
     provider_shapes: ProviderCallShapeSelection = ProviderCallShapeSelection(),
+    ranked_methods: Dict[str, list[MethodLookup]] = {},
 ) -> Result[PreparedCompiledBodies, str]:
     """
     Stage one successful compiler sidecar through source projections and witnessed checker evaluations.
@@ -204,7 +209,7 @@ pub def prepare_compiled_bodies(
     3. Stage local, final and Body IR evaluations in the caller's request transaction.
     """
     # 1. The sidecar is invocation output, not an authority until this graph publication succeeds.
-    authenticated = authenticate_compiled_bodies(unit, output, retained, restored, restored_body_ir, covered)?
+    authenticated = authenticate_compiled_bodies(unit, output, retained, restored, restored_body_ir, covered, ranked_methods)?
     origin = authenticated.origin
     owner_evaluations = authenticated.owner_evaluations
     owner_reuses = authenticated.owner_reuses
@@ -260,7 +265,7 @@ pub def prepare_compiled_bodies(
         plan_modules,
         covered,
         admission_report,
-        retained_plans,
+        plan_reads,
         cutoff,
         authenticated.scopes,
         plan_admissions,
@@ -312,13 +317,15 @@ def stage_compiled_scope_and_namespaces(
         retire_missing_methods(prior, staged.transaction, origin, changed_sources, authenticated.outputs)?
     executable = staged.source.stage_call_contracts(staged.transaction, origin, authenticated.outputs.namespaces)?
     mut local_receipts = PublicationLocalReceipts.open(selected, has_plan)
-    dependencies = namespace_dependency_reads(
+    mut dependencies = namespace_dependency_reads(
         staged.projections, authenticated.outputs.values, authenticated.outputs.fallbacks, retained,
         authenticated.restored_owners, selected, staged.editable_packages, origin, cutoff, local_receipts,
         provider_shapes,
     )?
     for slot in dependencies.retained.keys():
         staged.source.add(slot, dependencies.retained[slot])
+    if staged.source.rust_records:
+        stage_namespace_rust_reads(staged.source, authenticated, retained, origin, dependencies.modules)?
     record_work(Operation.EngineGraphStaging, "compiled-scope-order", staging_scope)
     staging_namespaces = begin_work()
     stage_compiled_namespaces(
@@ -355,7 +362,7 @@ def stage_compiled_body_values(
         mut position = NamespaceOrder()
         if order.contains_key(value.module):
             position = order[value.module]
-        projection = projections[value.module]
+        projection = projections[value.module].clone()
         owner = compiled_owner_source(projection, value.module, value.name, value.identity)?
         declaration_key = declarations[value.identity]
         local_key = body_key("local", origin, value.identity, "checked", root(value.local)?)
@@ -395,6 +402,8 @@ def stage_compiled_body_values(
                     local_reads.append(prepared_product_request(signature_scope_key(key)))
                 None => pass
         local_reads.extend([prepared_product_request(key) for key in offered])
+        if unit.graph_rust_slots != "":
+            local_reads.extend(rust_inputs(source, value, origin)?)
         local_receipt = source.receipt(scope, local_key, local_reads, position.evidence)?
         local = prepare_evaluation(
             prepared,
@@ -447,6 +456,53 @@ def stage_compiled_body_values(
         body_roots.published(body_ir_key, value.name)
         published += 1
     return Ok(published)
+
+
+def rust_inputs(
+    mut source: PreparedBodyRecordSource, value: CompiledBodyValue, origin: str,
+) -> Result[list[RecordRequest], str]:
+    """Bind the owner to the selected mutable slots it read. Frozen toolchain facts witness the compiler generation."""
+    declared = bound_rust_inputs(source, value.declaration, value.identity, origin)?
+    statements = bound_rust_inputs(source, value.final, value.identity, origin)?
+    return Ok([prepared_product_request(key) for key in declared + statements])
+
+
+def bound_rust_inputs(
+    mut source: PreparedBodyRecordSource, fields: bytes, identity: str, origin: str,
+) -> Result[list[RecordKey], str]:
+    """Validate absent slots against this request's selected facts and keep the exact checked keys."""
+    mut keys: list[RecordKey] = []
+    for key, absent in checked_rust_slots(fields, identity, origin)?:
+        present = source.holds(encode_record_key(key)?)
+        if absent:
+            if present:
+                return Err(f"checked Rust slot disappeared from the checker: {key.identity}")
+            source.add_absence(key)?
+        if present or absent:
+            keys.append(key)
+    return Ok(keys)
+
+
+def stage_namespace_rust_reads(
+    mut source: PreparedBodyRecordSource, authenticated: Borrowed[AuthenticatedCompiledBodies],
+    retained: list[SelectedBodyRecord], origin: str, mut dependencies: Dict[str, list[RecordKey]],
+) -> Result[None, str]:
+    """A whole-namespace restore also restores each contained owner's checked Rust inputs."""
+    for value in authenticated.outputs.values:
+        mut reads = bound_rust_inputs(source, value.declaration, value.identity, origin)?
+        reads.extend(bound_rust_inputs(source, value.final, value.identity, origin)?)
+        for key in reads:
+            add_namespace_read(dependencies, value.module, key)
+    reader = prepare_executable_owner_reader()?
+    for record in retained:
+        if record.identity not in authenticated.restored_owners or len(record.body_ir) == 0:
+            continue
+        reads = bound_rust_inputs(source, record.final, record.identity, origin)?
+        if len(reads) > 0:
+            owner = typed_owner_metadata(reader, record.body_ir)?
+            for key in reads:
+                add_namespace_read(dependencies, owner.source, key)
+    return Ok(None)
 
 
 def stage_compiled_namespaces(
@@ -552,7 +608,7 @@ def prepare_optional_lowering_records(
     plan_modules: list[AdmittedPlanModule] = [],
     covered: CoveredBodyOwners = CoveredBodyOwners(),
     admission_report: Option[Path] = None,
-    retained_plans: RetainedPlanInputs = RetainedPlanInputs(),
+    plan_reads: PlanReads = PlanReads(),
     cutoff: EditCutoff = EditCutoff(),
     scopes: Borrowed[ExecutableScopeInputs],
     plan_admissions: Option[PlanModuleAdmissions],
@@ -619,7 +675,7 @@ def prepare_optional_lowering_records(
             outputs.namespaces,
             plan_modules,
             [module for module in covered.module_owners.keys()],
-            retained_plans,
+            plan_reads,
             cutoff,
             admissions, refusals,
         )?
@@ -643,9 +699,15 @@ def stage_compiled_body_sources(
     scope = ReadScope(snapshot=transaction.id, profile=CHECKER_PROFILE)
     mut source = PreparedBodyRecordSource.open(scope)
     mut prepared = transaction
-    generation = compiler_generation_record(origin, compiler, unit.rust_facts_context)
+    generation = compiler_generation_record(origin, compiler)
     stage_source_record(prepared, source, generation)?
     source.bind_compiler(generation.key)
+    if unit.graph_rust_slots != "":
+        source.rust_records = true
+        selection = SelectedRustRecords(cache=unit.graph_rust_cache, slots=unit.graph_rust_slots)
+        rust_values = selected_rust_values(origin, selection)?
+        for slot in rust_values.keys():
+            source.add(slot, rust_values[slot])
     mut lookup_modules: set[str] = set()
     for groups in methods.groups.values():
         for group in groups:
@@ -924,6 +986,7 @@ def lowering_witnesses(
 
                         source.add(encoded, value)
                         signatures.append(input)
+                ReadWitness.Absent(missing) if missing.request.key.family == RUST_SLOT => pass
                 _ => return Err("retained lowering owner has an unsupported checker witness")
         if not carried:
             for feature in projections[decoded.source].feature_inputs:
@@ -1012,7 +1075,7 @@ def prepare_lowering_records(
     namespaces: list[CompiledNamespaceValue] = [],
     admitted: list[AdmittedPlanModule] = [],
     covered_modules: list[str] = [],
-    retained_plans: RetainedPlanInputs = RetainedPlanInputs(),
+    plan_reads: PlanReads = PlanReads(),
     cutoff: EditCutoff = EditCutoff(),
     admissions: Borrowed[PlanModuleAdmissions], refusals: Option[PlanRefusalReport] = None,
 ) -> Result[LoweringDemandWork, str]:
@@ -1034,14 +1097,16 @@ def prepare_lowering_records(
         bodies[value.symbol] = value
     scalar = stage_scalar_lowering(
         prepared, source, orders, scope, selected, cutoff, unit, origin, events, bodies, rechecked, fallbacks,
-        namespaces, retained_plans,
+        namespaces, plan_reads,
     )?
-    mut plan_keys = scalar.keys
-    mut interface_namespace = scalar.namespace
+    mut plan_keys = scalar.keys.clone()
+    mut interface_namespace = scalar.namespace.clone()
+    mut entry_reported = false
     work = LoweringDemandWork(evaluations=scalar.evaluations, reuses=scalar.reuses)
     for event in events:
         if event.role != "entry":
             continue
+        entry_reported = true
         event_identity = event.identity
         if fallback_lowering_event(unit, fallbacks, event_identity)?:
             continue
@@ -1050,13 +1115,13 @@ def prepare_lowering_records(
         body = body_value(bodies, fallbacks, event_identity)?
         key = body_key("plan-function", origin, body.identity, "entry", event.key)
         product = event.product
-        check_reused_output(selected, event, key, product)?
+        check_reused_output(selected, event, key, product, plan_reads)?
         # The current entry producer admits one synchronous unit function named `main`.
         supplier = body_key("plan-function", origin, body.identity, "body:main", event.demand)
         request = prepared_product_request(supplier)
         # The entry consumes the selected scalar plan's key. A placement-only change can move Body IR while this exact
         # normalized product and the entry binding remain valid.
-        mut position = body.order
+        mut position = body.order.clone()
         mut witnessed: Dict[str, str] = {}
         written = encode_record_key(supplier)?
         if not source.holds(written):
@@ -1075,7 +1140,7 @@ def prepare_lowering_records(
                     position = orders.selected_order(graph, body.module, origin, module.namespace, module.certificate)?
                 break
             if written not in witnessed:
-                prior = match reusable_evaluation(graph, supplier, LOWERING_PROFILE)?:
+                prior = match reusable_evaluation(graph, supplier, LOWERING_PROFILE, plan_reads=plan_reads)?:
                     Some(value) => value
                     None => return Err("a carried entry function has no selected evaluation")
                 witnessed[written] = prior.value_digest
@@ -1105,8 +1170,11 @@ def prepare_lowering_records(
         admissions,
         admitted,
         cutoff,
+        plan_reads,
     )?
-    if not report.joinpath(INTERFACE_REPORT).is_file():
+    # A complete request report can describe generated functions without giving them graph body witnesses.
+    # The separate entry event proves the compiler covered the plan with graph products.
+    if not entry_reported or not report.joinpath(INTERFACE_REPORT).is_file():
         require_plan_refusal(report, refusals)?
         return Ok(work)
     prepare_native_interface(
@@ -1117,7 +1185,7 @@ def prepare_lowering_records(
 
 
 def require_plan_refusal(report: Path, decoded: Option[PlanRefusalReport]) -> Result[None, str]:
-    """Accept an incomplete native interface only with an explicit per-function refusal."""
+    """Require a lowering or entry refusal when the compiler could not witness a complete graph interface."""
     match decoded:
         Some(observed) =>
             if observed.present:
@@ -1127,7 +1195,7 @@ def require_plan_refusal(report: Path, decoded: Option[PlanRefusalReport]) -> Re
                 if entry.is_file() and entry.name().endswith(".refusal"):
                     _ = decode_lowering_refusal(read_bytes(entry)?)?
                     return Ok(None)
-    return Err("successful records compile omitted its native interface without a lowering refusal")
+    return Err("successful records compile omitted a graph interface without a lowering refusal")
 
 
 def check_reused_output(
@@ -1135,6 +1203,7 @@ def check_reused_output(
     event: LoweringEvent,
     key: RecordKey,
     value: bytes,
+    plan_reads: PlanReads,
 ) -> Result[None, str]:
     """A compiler reuse event must reproduce the exact value previously selected from the graph."""
     if event.reused:
@@ -1142,7 +1211,10 @@ def check_reused_output(
             Some(value) => value
             None => return Err("a reused lowering record has no selected graph snapshot")
 
-        if store_result(get(prior, encode_record_key(key)?))? != Some(value):
+        frame = match plan_reads.frame(prior, encode_record_key(key)?, "reused-entry")?:
+            Some(found) => found
+            None => return Err("a reused lowering record differs from its selected graph authority")
+        if frame.len() != len(value) or not frame.0.as_bytes().starts_with(value):
             return Err("a reused lowering record differs from its selected graph authority")
     return Ok(None)
 

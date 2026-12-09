@@ -1,0 +1,132 @@
+"""Request-local authentication and independent measurement of immutable store frames."""
+
+from std.primitives.hex import hexlify
+from std.primitives.views import MappedView
+from crate.store.index import Location
+from crate.store.path import StorePath as Path
+
+pub type FrameAddress = str
+
+
+class RequestFrames:
+    """Reuse only an exact physical frame from an index the caller selected."""
+
+    pub active: bool = false
+    frames: Dict[FrameAddress, Lookup] = {}
+
+    pub def find(self, address: Option[FrameAddress]) -> Option[Lookup]:
+        """Return an authenticated view, if this request already read that address."""
+        if let Some(key) = address:
+            return self.frames.get(key)
+        return None
+
+    pub def keep(mut self, address: Option[FrameAddress], selected: Lookup) -> None:
+        """Retain the original mapped bytes without making a payload copy."""
+        if let Some(key) = address:
+            self.frames[key] = selected
+
+    pub def start(mut self) -> None:
+        """Open an empty reader for one sequential store request."""
+        self.frames = {}
+        self.active = true
+
+    pub def finish(mut self) -> None:
+        """Release every mapping, including when a request fails."""
+        self.active = false
+        self.frames = {}
+
+
+static request_frames: RequestFrames = RequestFrames()
+
+
+pub def requested_frame(address: Option[FrameAddress]) -> Option[Lookup]:
+    """Use the frame that already answered the same physical address in this request."""
+    return request_frames.find(address)
+
+
+pub def retain_frame(address: Option[FrameAddress], selected: Lookup) -> None:
+    """Save the read result only under its exact authenticated address."""
+    request_frames.keep(address, selected)
+
+
+pub def begin_request_reads() -> None:
+    """Open the current request's reader for the snapshots it independently selects."""
+    request_frames.start()
+
+
+pub def end_request_reads() -> None:
+    """Release the active request's authenticated frame views."""
+    request_frames.finish()
+
+
+pub enum Lookup:
+    """What a snapshot holds under one full key; a found value is a view inside its segment, not a copy."""
+
+    Found(MappedView)
+    Deleted
+    Absent
+
+
+pub model FrameRead:
+    """A physical store frame authenticated during an explicitly measured operation."""
+    pub key: str
+    pub revision: str
+    pub reads: int
+    pub frame_bytes: int
+    pub value_bytes: int
+
+
+class FrameReadMeasurement:
+    """Measure repeated reads by frame revision only inside the active observation."""
+    active: bool = false
+    frames: Dict[str, FrameRead] = {}
+
+    pub def start(mut self, enabled: bool) -> None:
+        """Discard any prior counts and enable this process-local observation when requested."""
+        self.frames = {}
+        self.active = enabled
+
+    pub def record(mut self, key: str, location: Location, value_size: int) -> None:
+        """Count one authenticated read by frame revision during the active observation."""
+        if self.active:
+            revision = hexlify(location.digest)
+            if revision in self.frames:
+                previous = self.frames[revision]
+                self.frames[revision] = FrameRead(key=key, revision=revision, reads=previous.reads + 1,
+                    frame_bytes=location.length, value_bytes=value_size)
+            else:
+                self.frames[revision] = FrameRead(key=key, revision=revision, reads=1,
+                    frame_bytes=location.length, value_bytes=value_size)
+
+    pub def finish(mut self) -> list[FrameRead]:
+        """Stop the observation and drain its counts in frame-revision order."""
+        self.active = false
+        result = [self.frames[revision] for revision in sorted([value for value in self.frames.keys()])]
+        self.frames = {}
+        return result
+
+
+static frame_measurement: FrameReadMeasurement = FrameReadMeasurement()
+
+
+pub def observed_frame(key: str, location: Location, value_size: int) -> None:
+    """Count a physical frame authentication independently of the request reader's hits."""
+    frame_measurement.record(key, location, value_size)
+
+
+pub def measure_frame_reads(enabled: bool) -> None:
+    """Begin a scoped observation of exact authenticated frames for a request that asked for proof."""
+    frame_measurement.start(enabled)
+
+
+pub def finish_frame_reads() -> list[FrameRead]:
+    """End observation, returning exact logical keys, physical revisions, counts and byte sizes."""
+    return frame_measurement.finish()
+
+
+pub def frame_address(path: Path, key: str, location: Location) -> Option[FrameAddress]:
+    """Name an exact physical frame only while an owner has opened a request reader."""
+    if not request_frames.active:
+        return None
+    physical = f"{location.offset}:{location.length}:{hexlify(location.digest)}:{location.tombstone}"
+    return Some(f"{len(path.placement)}:{path.placement}{len(path.value)}:{path.value}{physical}:{key}")

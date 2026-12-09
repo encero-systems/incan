@@ -8,7 +8,10 @@ use super::{
     Access, Builder, Event, Expr, Loan, LoanId, LoanKind, Path, ResolvedType, Root, Span, Spanned, Unavailable,
 };
 use crate::ast::CallArg;
+use incan_lang::lang::builtins::BuiltinMethodId;
+use incan_lang::lang::surface::constructors::ConstructorId;
 use incan_lang::lang::surface::iterator_methods::{self, IteratorMethodId};
+use incan_lang::lang::surface::result_methods::ResultMethodId;
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 
 /// One evaluated lazy value and the graph loans stored in that value.
@@ -18,6 +21,19 @@ pub(super) struct RetainedResult {
 }
 
 impl Builder<'_> {
+    /// Identify an exact lazy expression before evaluating an aggregate's elements.
+    pub(super) fn retains_lazy_value(&self, expression: &Spanned<Expr>) -> bool {
+        match &expression.node {
+            Expr::Paren(inner) => self.retains_lazy_value(inner),
+            Expr::Generator(_) => true,
+            Expr::MethodCall(..) => {
+                self.retained_iterator_method(expression.span).is_some()
+                    || self.retained_dictionary_iterator(expression.span)
+            }
+            _ => false,
+        }
+    }
+
     /// Evaluate a compiler-identified lazy result. `escaping` allows a whole transferable list source to move into
     /// the returned cursor; every other stored source retains a checked shared dependency.
     pub(super) fn retained_result(
@@ -28,9 +44,26 @@ impl Builder<'_> {
     ) -> Result<Option<RetainedResult>, Unavailable> {
         match &expression.node {
             Expr::Paren(inner) => self.retained_result(inner, incoming, escaping),
+            Expr::Call(..) => self.retained_carrier(expression, incoming, escaping),
+            Expr::Try(inner) if self.prospective => self.map_err_success(inner, incoming),
             Expr::Generator(generator) => self
                 .generator_result(generator, expression.span, incoming, escaping)
                 .map(Some),
+            Expr::MethodCall(receiver, _, _, arguments) if self.retained_dictionary_iterator(expression.span) => {
+                if !arguments.is_empty() {
+                    return Err(Unavailable {
+                        span: expression.span,
+                        reason: "a dictionary cursor has unexpected inputs".into(),
+                    });
+                }
+                if !self.prospective {
+                    self.project_after_executable_stop(Unavailable {
+                        span: expression.span,
+                        reason: "dictionary cursor needs executable retained access facts".into(),
+                    })?;
+                }
+                self.borrow_stored_result(receiver, expression.span, incoming).map(Some)
+            }
             Expr::MethodCall(receiver, _, _, arguments) => {
                 let Some(method) = self.retained_iterator_method(expression.span) else {
                     return Ok(None);
@@ -40,6 +73,48 @@ impl Builder<'_> {
             }
             _ => Ok(None),
         }
+    }
+
+    /// Select dictionary cursors by the checked builtin dispatch and native result type.
+    fn retained_dictionary_iterator(&self, span: Span) -> bool {
+        super::super::builtins::retained_dictionary_iterator(&self.checker.type_info, span)
+    }
+
+    /// A selected `map_err` preserves the receiver's success payload while its callback computes the independent
+    /// failure value. Propagation keeps the success loan and the callback's reads end at the invocation.
+    fn map_err_success(
+        &mut self,
+        call: &Spanned<Expr>,
+        incoming: Vec<usize>,
+    ) -> Result<Option<RetainedResult>, Unavailable> {
+        let call = super::super::builtins::view_call(call);
+        let facts = &self.checker.type_info;
+        if facts.resolved_builtin_method_call(call.span) != Some(BuiltinMethodId::Result(ResultMethodId::MapErr)) {
+            return Ok(None);
+        }
+        let Expr::MethodCall(receiver, _, _, arguments) = &call.node else {
+            return Ok(None);
+        };
+        let [CallArg::Positional(callback)] = arguments.as_slice() else {
+            return Ok(None);
+        };
+        let Some(ResolvedType::Generic(name, members)) = facts.expr_type(call.span) else {
+            return Ok(None);
+        };
+        let [success, failure] = members.as_slice() else {
+            return Ok(None);
+        };
+        if collections::from_str(name) != Some(CollectionTypeId::Result)
+            || !self.checker.type_holds_native_signature_loan(success)
+            || self.checker.type_holds_source_storage_loan(failure)
+        {
+            return Ok(None);
+        }
+        let source = self.builtin_value_input(receiver, incoming)?;
+        let callback = self.builtin_value_input(callback, source.incoming)?;
+        let incoming = self.finish_value_inputs(call.span, source.loans.iter().copied(), callback.incoming);
+        let incoming = self.finish_value_inputs(call.span, callback.loans, incoming);
+        self.carry_result(source.loans, call.span, incoming).map(Some)
     }
 
     /// Return dependencies stored by an existing place after recording its value use.
@@ -75,7 +150,7 @@ impl Builder<'_> {
         incoming: Vec<usize>,
         escaping: bool,
     ) -> Result<Option<RetainedResult>, Unavailable> {
-        let Some((_variant, arguments)) =
+        let Some((variant, arguments)) =
             super::super::builtins::carrier_construction(&self.checker.type_info, expression)
         else {
             return Ok(None);
@@ -86,6 +161,20 @@ impl Builder<'_> {
                 reason: "lazy carrier needs one positional payload".into(),
             });
         };
+        if variant == ConstructorId::Some
+            && matches!(self.checker.type_info.expr_type(expression.span),
+                Some(ResolvedType::Generic(name, members))
+                    if collections::from_str(name) == Some(CollectionTypeId::Option)
+                        && matches!(members.as_slice(), [ResolvedType::Ref(_)]))
+        {
+            if !self.prospective {
+                self.project_after_executable_stop(Unavailable {
+                    span: expression.span,
+                    reason: "a stored reference payload needs checked executable access facts".into(),
+                })?;
+            }
+            return self.borrow_stored_result(payload, expression.span, incoming).map(Some);
+        }
         let result = match self.retained_result(payload, incoming.clone(), escaping)? {
             Some(result) => result,
             None => match self.stored_result(payload, incoming)? {
@@ -98,6 +187,24 @@ impl Builder<'_> {
         }
         self.carry_result(result.loans, expression.span, result.incoming)
             .map(Some)
+    }
+
+    /// A result containing a shared view preserves its selected storage and any dependencies already held there.
+    fn borrow_stored_result(
+        &mut self,
+        source: &Spanned<Expr>,
+        span: Span,
+        incoming: Vec<usize>,
+    ) -> Result<RetainedResult, Unavailable> {
+        let path = self.optional_place(source)?.ok_or(Unavailable {
+            span: source.span,
+            reason: "a shared result needs existing source storage".into(),
+        })?;
+        let incoming = self.evaluate_place(source, incoming)?;
+        let inherited = self.graph.stored_dependencies(&path.place).to_vec();
+        let mut result = self.borrow_result(path, span, incoming)?;
+        result.loans.extend(inherited);
+        Ok(result)
     }
 
     /// Evaluate a source that may itself be a lazy result, a stored dependent value or a list place.
@@ -167,7 +274,7 @@ impl Builder<'_> {
     }
 
     /// Reborrow dependencies into a new adapter or generator value, preserving every source through the result.
-    fn carry_result(
+    pub(super) fn carry_result(
         &mut self,
         dependencies: Vec<LoanId>,
         span: Span,

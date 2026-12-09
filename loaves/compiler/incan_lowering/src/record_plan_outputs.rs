@@ -12,7 +12,7 @@ use incan_mir_plan_native::{
     INTERFACE_REPORT, LoweringEvent, NATIVE_DEFINITIONS, NativeInterface, NominalKind, NominalReference, Plan,
     PlanType, REPOSITION_MODULE_PAGE, carrier_position, compact_admission_pin, decode_lowering_event,
     decode_lowering_refusal, decode_plan_function_record, decode_plan_module, encode_admitted_definitions,
-    encode_entry_record, encode_lowering_event, encode_native_interface, encode_record_plan_products, is_carrier_index,
+    encode_entry_record, encode_lowering_event, encode_native_interface, encode_record_plan, is_carrier_index,
     place_admitted_event, product_frame_names, verify_entry_record,
 };
 use incan_semantics_core::semantic_digest::semantic_digest;
@@ -23,13 +23,37 @@ use crate::plan_modules::{
     AdmittedProduct, PlanAdmissions, SettledModule, admitted_plan_page, module_page, publish_settled_module_note,
 };
 use crate::producer_trace::{enter_producer, finish_producer};
-use crate::record_positions::positioned_product;
+use crate::record_positions::placed_record;
 use crate::scalar_store::{
     event_positions, event_reference_kind, event_references, finalized_plan_product, report_scalar_refusal,
 };
 
 /// The identity a refusal of the whole-unit native interface is reported under.
 const INTERFACE_IDENTITY: &str = "native-interface";
+
+/// Publish the same checked native interface for either compilation route. A codec refusal leaves the native compile
+/// intact and gives consumers an explicit reason that there is no interface.
+pub fn publish_whole_plan_record(plan: &Plan, report: &Path) -> Result<(), String> {
+    publish_interface_record(plan, report).map(|_| ())
+}
+
+/// Report whether the shared codec produced an interface. Keyed publication binds an entry only for an accepted plan.
+fn publish_interface_record(plan: &Plan, report: &Path) -> Result<bool, String> {
+    let report_text = report.to_string_lossy();
+    let attempt = enter_producer("compiler", INTERFACE_IDENTITY, &report_text, "encode");
+    let plan = match encode_record_plan(plan) {
+        Ok(encoded) => encoded,
+        Err(refusal) => {
+            finish_producer(attempt, "refused");
+            report_scalar_refusal(Some(&report_text), INTERFACE_IDENTITY, INTERFACE_IDENTITY, &refusal)?;
+            return Ok(false);
+        }
+    };
+    let encoded = encode_native_interface(&NativeInterface { plan })?;
+    file_access::write_file(report.join(INTERFACE_REPORT), encoded)?;
+    finish_producer(attempt, "produced");
+    Ok(true)
+}
 
 #[cfg(test)]
 thread_local! {
@@ -72,76 +96,49 @@ pub fn publish_plan_records(
     #[cfg(test)]
     PUBLICATION_MEMBER_VISITS.with(|visits| visits.set(0));
     let (members, carrier_inputs) = publication.index_members();
-    // Every keyed declaration retains its whole-plan function, including in a unit that publishes no interface. Only a
-    // unit whose every function has an event can publish one; otherwise no placed product is kept for it.
+    // Keyed declarations keep their own finalized products. A report can name additional generated functions that
+    // lack a graph body witness, but their native definitions do not make those functions individual graph products.
     let publishable = publication.scalar.len() + publication.settled.len() == plan.functions.len();
-    let mut references = Vec::new();
     let mut carried = Vec::new();
     let mut frame_names = HashMap::new();
-    let keyed = keyed_plan_products(
+    finalize_plan_products(
         plan,
         products,
         report_path,
         &members,
         publishable,
-        &mut references,
         &mut carried,
         &mut frame_names,
     )?;
     publish_native_definitions(plan, report_path, &carrier_inputs, &members, &frame_names)?;
     if !publishable {
         refuse_interface(plan, report, &members, &carried)?;
-        return Ok(publication.compact);
     }
-    if keyed.len() != plan.functions.len() {
-        return Err("native-interface has an unwitnessed plan-function member".into());
+    if publish_interface_record(plan, report_path)? && publishable {
+        match ordinary_entry(plan) {
+            Ok(main) => {
+                let selected = members
+                    .get(main.as_str())
+                    .and_then(|member| *member)
+                    .and_then(PublicationMember::event)
+                    .ok_or("plan-function(entry) has no unique witnessed main function")?;
+                publish_entry_record(plan, products, report_path, &main, selected)?;
+            }
+            Err(refusal) => report_scalar_refusal(Some(report), INTERFACE_IDENTITY, "main", &refusal)?,
+        }
     }
-    // The interface is an optional product beside the unit's ordinary compile, like each declaration's product: an
-    // entry its record cannot bind, or a plan its codec refuses, publishes no interface and records why, and the unit
-    // compiles exactly as it would have.
-    let main = match ordinary_entry(plan) {
-        Ok(main) => main,
-        Err(refusal) => {
-            report_scalar_refusal(Some(report), INTERFACE_IDENTITY, "main", &refusal)?;
-            return Ok(publication.compact);
-        }
-    };
-    let interface_attempt = enter_producer("compiler", "native-interface", report, "encode");
-    let encoded = match encode_record_plan_products(plan, keyed, references) {
-        Ok(encoded) => encoded,
-        Err(refusal) => {
-            finish_producer(interface_attempt, "refused");
-            report_scalar_refusal(Some(report), INTERFACE_IDENTITY, INTERFACE_IDENTITY, &refusal)?;
-            return Ok(publication.compact);
-        }
-    };
-    finish_producer(interface_attempt, "produced");
-    let selected = members
-        .get(main.as_str())
-        .and_then(|member| *member)
-        .and_then(PublicationMember::event)
-        .ok_or("plan-function(entry) has no unique witnessed main function")?;
-    let key = publish_entry_record(plan, products, report_path, &main, selected)?;
-    let interface = NativeInterface {
-        entry: key,
-        plan: encoded,
-    };
-    file_access::write_file(
-        &report_path.join(INTERFACE_REPORT),
-        &encode_native_interface(&interface)?,
-    )?;
     Ok(publication.compact)
 }
 
 /// Write the unit's ordinary entry record and its lowering event, reusing a record already placed under the same
-/// key, and return that key.
+/// key.
 fn publish_entry_record(
     plan: &Plan,
     products: &str,
     report_path: &Path,
     main: &str,
     selected: &LoweringEvent,
-) -> Result<String, String> {
+) -> Result<(), String> {
     let generation = file_access::read_text(Path::new(products).join("producer-profile"))?;
     let selection = if plan.programs.is_empty() {
         "implicit-main"
@@ -183,7 +180,7 @@ fn publish_entry_record(
         &report_path.join(format!("{key}.event")),
         &encode_lowering_event(&entry)?,
     )?;
-    Ok(key)
+    Ok(())
 }
 
 /// Name a native input for every plan function no event names, so native incremental reuse can track every definition
@@ -260,11 +257,10 @@ fn publish_native_definitions<'a>(
     Ok(())
 }
 
-/// Publish no whole-unit interface for a plan with functions no product witnesses, and say why.
+/// Explain why a request's interface cannot be admitted as a graph product when a function has no body witness.
 ///
-/// Helper frames travel inside their caller's product, so a unit with any publishes no whole-unit interface: Bakery
-/// accepts an omitted interface only beside an explicit lowering refusal. Unit-level runtime resolution adds forwarders
-/// after every product was captured, so none witnesses them.
+/// Helper frames travel inside their caller's product. Unit-level runtime resolution adds forwarders after every
+/// product was captured, so none witnesses them. Bakery retains these reasons alongside the individual products.
 fn refuse_interface(
     plan: &Plan,
     report: &str,
@@ -304,31 +300,30 @@ fn refuse_interface(
 ///
 /// Lowering captures a product before unit-level runtime resolution rewrites its calls. A fresh product therefore
 /// retains the final function under the same inputs, and its event carries the replaced bytes to Bakery admission. A
-/// reused product must already be final. A declaration without a product stays ordinary. `references` receives, per
-/// keyed product, the positions its declaration ordinals take in this unit, and `carried` the names of the helper
-/// frames those products carry.
+/// reused product must already be final. A declaration without a product stays ordinary. `carried` receives the
+/// names of the helper frames inside the products.
 ///
-/// An admitted product is final already; it is placed at its declaration's positions only for an interface the unit
-/// can publish, the one consumer of those bytes. Otherwise only the helper frames it carries are named.
-#[allow(clippy::too_many_arguments)]
-fn keyed_plan_products<'a>(
+/// For a complete graph publication, verify each admitted function at the selected positions against the assembled
+/// plan. Otherwise validate the borrowed positions and name the helper frames the admitted product carries.
+fn finalize_plan_products<'a>(
     plan: &Plan,
     products: &str,
     report: &Path,
     members: &PublicationIndex<'a>,
     publishable: bool,
-    references: &mut Vec<Vec<NominalReference>>,
     carried: &mut Vec<String>,
     frame_names: &mut ScalarFrameNames<'a>,
-) -> Result<Vec<Vec<u8>>, String> {
+) -> Result<(), String> {
     let mut function_indexes: HashMap<&str, usize> = HashMap::new();
     for (index, function) in plan.functions.iter().enumerate() {
         function_indexes.entry(function.name.as_str()).or_insert(index);
     }
     let base = carrier_base(plan);
-    let mut keyed = Vec::new();
     for function in &plan.functions {
         let Some(slot) = members.get(function.name.as_str()).copied() else {
+            if publishable {
+                return Err("native-interface has an unwitnessed plan-function member".into());
+            }
             continue;
         };
         let Some(member) = slot else {
@@ -343,7 +338,7 @@ fn keyed_plan_products<'a>(
                 product,
                 event,
             } => {
-                let mut decoded_names = Vec::new();
+                let decoded_names;
                 let names = if publishable {
                     let event = event.ok_or("complete native interface has no selected product event")?;
                     let resolved = plan_positions(plan, base, &event_references(event)?)?;
@@ -351,15 +346,13 @@ fn keyed_plan_products<'a>(
                     if record.digest != product.digest {
                         return Err("admitted plan function digest differs from its settled product".into());
                     }
-                    let positioned = positioned_product(
+                    let positioned = placed_record(
                         &record.function,
                         &event_positions(event),
                         function.span.file.as_str(),
                         function.span.line,
-                        &mut decoded_names,
                     )?;
-                    keyed.push(positioned);
-                    references.push(resolved);
+                    decoded_names = positioned.verify_function(&resolved, function)?;
                     &decoded_names
                 } else {
                     check_borrowed_positions(plan, base, &row.references)?;
@@ -390,7 +383,7 @@ fn keyed_plan_products<'a>(
         carried.extend(names.iter().cloned());
         frame_names.insert(reported.key.as_str(), (reported.product.as_slice(), names));
         let attempt = enter_producer("compiler", "plan-function-finalize", &event.identity, &event.key);
-        let (last, positions, positioned) = finalized_plan_product(
+        let last = finalized_plan_product(
             products,
             &event.key,
             function,
@@ -408,10 +401,8 @@ fn keyed_plan_products<'a>(
                 &encode_lowering_event(&event)?,
             )?;
         }
-        keyed.push(positioned);
-        references.push(positions);
     }
-    Ok(keyed)
+    Ok(())
 }
 
 /// Require incomplete native-interface publication to carry an explicit scalar-record refusal.

@@ -29,6 +29,7 @@ mod closures;
 mod comprehensions;
 mod dictionaries;
 mod matches;
+mod observers;
 mod operations;
 mod retained_results;
 mod returned_payloads;
@@ -146,8 +147,8 @@ struct Builder<'a> {
     carriers: BTreeMap<CanonicalSymbolId, matches::BoundCarrier>,
     /// Locals a `match` or `?` already took a carried view out of; any later use of them is refused.
     taken_carriers: BTreeSet<CanonicalSymbolId>,
-    /// Locals bound to a closure, with every place and loan the closure holds. A closure local can only be called or
-    /// lent to a parameter whose body only calls it.
+    /// Locals bound to a closure, with every place and loan the closure holds. Retained capture loans permit a call
+    /// or a loan to a parameter whose body only calls it.
     closures: BTreeMap<CanonicalSymbolId, Vec<Path>>,
     /// Calls an `await` suspends on directly. A call to an async callable anywhere else would leave a future holding
     /// its loans, which is not modeled.
@@ -180,14 +181,14 @@ struct Builder<'a> {
     /// Returns that do not borrow the declared view source. These are program errors, reported by the caller.
     view_errors: Vec<crate::diagnostics::CompileError>,
     /// The current executable proof stops at this store. The prospective place graph can continue past it.
-    current_store_stop: Option<(Unavailable, usize)>,
+    executable_stop: Option<(Unavailable, usize)>,
 }
 
 /// Diagnostics and the current proof's boundary produced while building a source graph.
 #[derive(Default)]
 pub(super) struct GraphReports {
     pub(super) view_errors: Vec<crate::diagnostics::CompileError>,
-    pub(super) current_store_stop: Option<(Unavailable, usize)>,
+    pub(super) executable_stop: Option<(Unavailable, usize)>,
 }
 
 /// Project a checked callable body against its declaration and local contracts. Calls without selected access
@@ -354,7 +355,7 @@ fn build_graph(
     }
     let result = builder.block(body, vec![0]);
     reports.view_errors = builder.view_errors;
-    reports.current_store_stop = builder.current_store_stop;
+    reports.executable_stop = builder.executable_stop;
     result?;
     Ok(builder.graph)
 }
@@ -400,6 +401,7 @@ fn empty_graph(owner: &CanonicalSymbolId, span: Span) -> Graph {
         place_bindings: Vec::new(),
         place_binding_read_only_indices: BTreeMap::new(),
         prospective_store_reads: BTreeSet::new(),
+        pattern_reads: BTreeMap::new(),
         dependent_locals: BTreeMap::new(),
         dependent_values: BTreeSet::new(),
         owned_locals: BTreeMap::new(),
@@ -456,7 +458,7 @@ impl<'a> Builder<'a> {
             view_in_tuple: false,
             returned_payload_type: None,
             view_errors: Vec::new(),
-            current_store_stop: None,
+            executable_stop: None,
         }
     }
 
@@ -512,7 +514,19 @@ impl<'a> Builder<'a> {
     }
 }
 
-impl Builder<'_> {
+impl<'a> Builder<'a> {
+    /// Keep the first unsupported executable access. The same graph can continue for place diagnostics
+    /// without publishing its new facts as part of the executable proof.
+    pub(super) fn project_after_executable_stop(&mut self, stop: Unavailable) -> Result<(), Unavailable> {
+        if self.place_binding_candidates.is_empty() {
+            return Err(stop);
+        }
+        if self.executable_stop.is_none() {
+            self.executable_stop = Some((stop, self.view_errors.len()));
+        }
+        Ok(())
+    }
+
     /// Evaluate an expression in source order. A checked Copy read is not a transfer; ordinary unconstrained values
     /// retain their existing semantics until the separate ordinary-binding migration ships.
     fn expression(
@@ -532,7 +546,9 @@ impl Builder<'_> {
         }
         self.require_operator_call_access(expression)?;
         if let Some(projection) = call_results::call_result_projection(&self.checker.type_info, expression) {
-            return self.read_call_result_projection(expression, projection, incoming);
+            return self
+                .read_call_result_projection(expression, projection, incoming)
+                .map(|result| result.incoming);
         }
         if let Some(outgoing) = self.projected_view_access(expression, &incoming, consume)? {
             return Ok(outgoing);
@@ -603,8 +619,27 @@ impl Builder<'_> {
             Expr::Slice(base, slice) => self.builtin_slice(base, slice, expression.span, incoming),
             Expr::ListComp(comprehension) => self.list_comprehension(comprehension, expression.span, incoming),
             Expr::DictComp(comprehension) => self.dict_comprehension(comprehension, expression.span, incoming),
-            Expr::Match(scrutinee, arms) if self.prospective && self.checked_independent_match(expression.span) => {
-                self.match_statement(scrutinee, arms, None, incoming)
+            Expr::Match(scrutinee, arms) if let Some(result) = self.checked_independent_result(expression.span) => {
+                if !self.prospective {
+                    self.project_after_executable_stop(Unavailable {
+                        span: expression.span,
+                        reason: "expression needs checked call or dependency access facts".into(),
+                    })?;
+                }
+                self.match_statement(scrutinee, arms, matches::MatchUse::Store(result), incoming)
+            }
+            Expr::Loop(loop_)
+                if self
+                    .checked_independent_result(expression.span)
+                    .is_some_and(|ty| self.copy_value(ty)) =>
+            {
+                if !self.prospective {
+                    self.project_after_executable_stop(Unavailable {
+                        span: expression.span,
+                        reason: "expression needs checked call or dependency access facts".into(),
+                    })?;
+                }
+                self.loop_block(&loop_.body, expression.span, incoming)
             }
             Expr::Dict(entries) if self.prospective && entries.is_empty() => Ok(incoming),
             Expr::Set(entries) if self.prospective && entries.is_empty() => Ok(incoming),
@@ -633,6 +668,14 @@ impl Builder<'_> {
             {
                 self.evaluate_dict_entries(entries, incoming, !self.checker.native_borrow_pass)
             }
+            Expr::Dict(_) | Expr::Set(_) if self.prospective => {
+                let ty = self.checker.type_info.expr_type(expression.span).ok_or(Unavailable {
+                    span: expression.span,
+                    reason: "display has no checked storage type".into(),
+                })?;
+                self.stored_value(expression, ty, incoming)
+            }
+            Expr::Closure(..) if self.prospective => self.independent_closure_value(expression, incoming),
             Expr::Closure(..) => Err(Unavailable {
                 span: expression.span,
                 reason: "a closure needs a local binding before it is called".into(),
@@ -644,17 +687,17 @@ impl Builder<'_> {
         }
     }
 
-    /// An independent, copyable match value reads its selected arm without lending its storage to the result.
-    fn checked_independent_match(&self, span: Span) -> bool {
-        self.checker.type_info.expr_type(span).is_some_and(|ty| {
-            self.checker.argument_has_checked_copy(ty)
-                && !self.checker.type_holds_borrow(ty)
-                && !self.checker.type_holds_native_loan(ty)
-        })
+    /// Require a checked result type without a lifetime dependency before projecting a control-flow expression.
+    fn checked_independent_result(&self, span: Span) -> Option<&'a ResolvedType> {
+        self.checker
+            .type_info
+            .expr_type(span)
+            .filter(|ty| !self.checker.type_holds_borrow(ty) && !self.checker.type_holds_native_loan(ty))
     }
 
-    /// Require checked callable access before projecting the source effects of an overloaded operator.
-    fn require_operator_call_access(&self, expression: &Spanned<Expr>) -> Result<(), Unavailable> {
+    /// Require checked callable access before projecting an overloaded operator. New comparison shapes extend the
+    /// place-binding diagnostics using the selected call, independently of admission to the executable proof.
+    fn require_operator_call_access(&mut self, expression: &Spanned<Expr>) -> Result<(), Unavailable> {
         if self
             .checker
             .type_info
@@ -666,16 +709,35 @@ impl Builder<'_> {
                 .type_info
                 .held_function_call_target(expression.span)
                 .is_none()
+            && !self.selected_callable_bound_input(expression.span)
             && self
                 .checker
                 .type_info
                 .selected_equality_input_call(expression.span)
                 .is_none()
+            && self
+                .checker
+                .type_info
+                .selected_length_input_call(expression.span)
+                .is_none()
         {
-            return Err(Unavailable {
+            let stop = Unavailable {
                 span: expression.span,
                 reason: "operator needs selected callable access facts".into(),
-            });
+            };
+            if matches!(expression.node, Expr::Binary(..))
+                && self
+                    .checker
+                    .type_info
+                    .selected_comparison_input_call(expression.span)
+                    .is_some()
+            {
+                if self.prospective {
+                    return Ok(());
+                }
+                return self.project_after_executable_stop(stop);
+            }
+            return Err(stop);
         }
         Ok(())
     }
@@ -723,7 +785,15 @@ impl Builder<'_> {
         incoming: Vec<usize>,
         consume: bool,
     ) -> Result<Vec<usize>, Unavailable> {
-        let place = self.place(expression)?;
+        let Some(place) = self.optional_place(expression)? else {
+            return self
+                .read_computed_projection(expression, incoming)?
+                .map(|result| result.incoming)
+                .ok_or(Unavailable {
+                    span: expression.span,
+                    reason: "computed value needs checked projection access".into(),
+                });
+        };
         let ty = self.checker.type_info.expr_type(expression.span).ok_or(Unavailable {
             span: expression.span,
             reason: "missing checked access type".into(),
@@ -821,7 +891,7 @@ impl Builder<'_> {
             }
             return self.variant_construction(arguments, expression.span, incoming);
         }
-        if self.prospective && self.selected_constructor_fields(expression.span).is_some() {
+        if self.selected_constructor_fields(expression.span).is_some() {
             return self.model_construction(expression, arguments, expression.span, incoming);
         }
         if let Some(receiver) = super::builtins::builtin_str_encode_receiver(&self.checker.type_info, expression) {
@@ -829,13 +899,25 @@ impl Builder<'_> {
             let (incoming, dependency) = self.retain_operation_operand(receiver, incoming)?;
             return self.finish_operation(expression.span, dependency.into_iter().collect(), incoming);
         }
-        if self.prospective
-            && let Some(operation) = self.checker.type_info.resolved_builtin_method_call(expression.span)
-        {
-            if super::builtins::observes_inputs(operation, arguments) {
-                return self.builtin_method_read(receiver, arguments, expression.span, incoming);
-            }
-            if super::builtins::extracts_carrier_payload(operation) || super::builtins::transforms_result(operation) {
+        if let Some(operation) = self.checker.type_info.resolved_builtin_method_call(expression.span) {
+            let observes = super::builtins::observes_inputs(operation, arguments);
+            let carrier = super::builtins::extracts_carrier_payload(operation)
+                || (super::builtins::transforms_result(operation)
+                    && (self.prospective
+                        || operation
+                            != incan_lang::lang::builtins::BuiltinMethodId::Result(
+                                incan_lang::lang::surface::result_methods::ResultMethodId::MapErr,
+                            )));
+            if observes || carrier {
+                if !self.prospective {
+                    self.project_after_executable_stop(Unavailable {
+                        span: expression.span,
+                        reason: "call has no selected explicit input access facts".into(),
+                    })?;
+                }
+                if observes {
+                    return self.builtin_method_read(receiver, arguments, expression.span, incoming);
+                }
                 return self.builtin_carrier_operation(receiver, arguments, expression.span, incoming);
             }
             if operation
@@ -843,16 +925,60 @@ impl Builder<'_> {
                     incan_lang::lang::surface::dict_methods::DictMethodId::Get,
                 )
                 && let [CallArg::Positional(key), CallArg::Positional(default)] = arguments
+                && (self.prospective
+                    || !self
+                        .checker
+                        .type_info
+                        .protocols
+                        .explicit_input_calls
+                        .contains_key(&expression.span))
             {
+                if !self.prospective {
+                    self.project_after_executable_stop(Unavailable {
+                        span: expression.span,
+                        reason: "call has no selected explicit input access facts".into(),
+                    })?;
+                }
                 return self.builtin_defaulted_lookup(receiver, key, default, expression.span, incoming);
             }
         }
-        match super::builtins::builtin_place_method_writes(&self.checker.type_info, expression.span) {
-            Some(writes) => self.builtin_place_method(receiver, writes, arguments, expression.span, incoming),
-            None if self.uses_ordinary_iteration_access(expression.span) => {
+        self.checked_place_method(receiver, arguments, expression.span, incoming)
+    }
+
+    /// Apply a selected place method or its checked invocation when the builtin has no value-only projection.
+    fn checked_place_method(
+        &mut self,
+        receiver: &Spanned<Expr>,
+        arguments: &[CallArg],
+        span: Span,
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        if arguments.is_empty()
+            && self.checker.type_info.resolved_builtin_method_call(span)
+                == Some(incan_lang::lang::builtins::BuiltinMethodId::Option(
+                    incan_lang::lang::surface::option_methods::OptionMethodId::Clone,
+                ))
+            && !self
+                .checker
+                .type_info
+                .protocols
+                .explicit_input_calls
+                .contains_key(&span)
+        {
+            if !self.prospective {
+                self.project_after_executable_stop(Unavailable {
+                    span,
+                    reason: "a builtin Option clone needs its checked executable invocation".into(),
+                })?;
+            }
+            return self.builtin_method_read(receiver, arguments, span, incoming);
+        }
+        match super::builtins::builtin_place_method_writes(&self.checker.type_info, span) {
+            Some(writes) => self.builtin_place_method(receiver, writes, arguments, span, incoming),
+            None if self.uses_ordinary_iteration_access(span) => {
                 self.ordinary_iteration_call(Some(receiver), arguments, incoming)
             }
-            None if self.checker.type_info.resolved_builtin_method_call(expression.span)
+            None if self.checker.type_info.resolved_builtin_method_call(span)
                 == Some(incan_lang::lang::builtins::BuiltinMethodId::Dict(
                     incan_lang::lang::surface::dict_methods::DictMethodId::Insert,
                 ))
@@ -861,15 +987,15 @@ impl Builder<'_> {
                     .type_info
                     .protocols
                     .explicit_input_calls
-                    .contains_key(&expression.span) =>
+                    .contains_key(&span) =>
             {
-                self.project_store_after(Unavailable {
-                    span: expression.span,
+                self.project_after_executable_stop(Unavailable {
+                    span,
                     reason: "call has no selected explicit input access facts".into(),
                 })?;
-                self.builtin_place_method(receiver, true, arguments, expression.span, incoming)
+                self.builtin_place_method(receiver, true, arguments, span, incoming)
             }
-            None => self.apply_call(Some(receiver), arguments, expression.span, incoming),
+            None => self.apply_call(Some(receiver), arguments, span, incoming),
         }
     }
 
@@ -886,7 +1012,7 @@ impl Builder<'_> {
         if self
             .checker
             .type_info
-            .selected_equality_input_call(expression.span)
+            .selected_comparison_input_call(expression.span)
             .is_some()
         {
             return self.apply_selected_call(Some(left), &[], Some(right), expression.span, incoming);
@@ -976,8 +1102,8 @@ impl Builder<'_> {
         Ok(outgoing)
     }
 
-    /// A checked builtin text or list slice reads its base and Copy bounds, then returns fresh storage. A selected
-    /// user operator needs callable access facts, and reference-carrying list elements need dependency facts.
+    /// A checked builtin text, byte or list slice reads its base and Copy bounds, then returns fresh storage.
+    /// Selected user operators need callable facts, and borrowed list elements need dependency facts.
     fn builtin_slice(
         &mut self,
         base: &Spanned<Expr>,
@@ -999,7 +1125,9 @@ impl Builder<'_> {
             && !self.checker.type_holds_borrow(result_ty)
             && !self.checker.type_holds_native_loan(result_ty);
         let builtin_text = *result_ty == ResolvedType::Str && self.checker.is_builtin_text_slice_base(base_ty);
-        if !builtin_list && !builtin_text {
+        let builtin_bytes = *result_ty == ResolvedType::Bytes
+            && (matches!(base_ty, ResolvedType::Bytes) || super::super::helpers::is_frozen_bytes(base_ty));
+        if !builtin_list && !builtin_text && !builtin_bytes {
             return Err(Unavailable {
                 span,
                 reason: "slice needs builtin borrow-free list or text facts".into(),

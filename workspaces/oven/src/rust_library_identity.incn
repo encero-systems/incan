@@ -7,7 +7,19 @@ from rust_build import RustBuild, extern_artifacts, native_compiler_fingerprint,
 from rust_freshness import library_key, producer_arguments
 from rust_publisher_inputs import publisher_paths
 from toolchain import Toolchain
-from unit_freshness import Key, fingerprint
+from unit_freshness import Key, cache_identities, fingerprint
+
+
+pub def rust_library_graph_key(native: Key, driver: str) -> Result[Key, str]:
+    """Bind the checked graph to its producer while preserving the original native library identity."""
+    if native.refusal != "":
+        return Ok(native)
+    producer = fingerprint(cache_identities([driver])?)?
+    return Ok(Key(
+        digest=fingerprint(["incan.oven.rust-graph/1", native.digest, producer])?,
+        parts=[f"native {native.digest}", f"graph-producer {producer}"],
+        provenance=native.provenance,
+    ))
 
 pub enum RustLibrarySymbols(str):
     """The namespace policy named in a Rust library's producer proof."""
@@ -54,7 +66,7 @@ pub def rust_library_producer_key(
     Iteration keeps the stable namespace from `codegen.rust_metadata` so rustc can reuse incremental work.
     An installed seed's proof is reconciled with its recorded policy so an exact match keeps its original artifact.
     """
-    mut compiler = request.native_compiler
+    mut compiler = request.native_compiler.clone()
     if compiler == "":
         compiler = native_compiler_fingerprint(request.rustc)?
     compiler = native_library_compiler_fingerprint(library_kind(arguments)?, request.rustc, compiler)?

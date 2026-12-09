@@ -18,7 +18,8 @@ use crate::wire::{
 const EVENT: &[u8] = b"lowevt\x00";
 const REFUSAL: &[u8] = b"lowref\x00";
 const EVALUATED_REFUSAL: &[u8] = b"lowevr\x00";
-const INTERFACE: &[u8] = b"lowint\x00";
+const INTERFACE: &[u8] = b"mirint\x00";
+const SEED_INTERFACE: &[u8] = b"lowint\x00";
 const DEFINITIONS: &[u8] = b"admdef\x00";
 const NOTE: &[u8] = b"admnot\x00";
 const PLACEMENT: &[u8] = b"admgeo\x00";
@@ -85,10 +86,16 @@ static REQUEST_REFUSAL_SCHEMA: Schema = Schema::new(&[&REFUSAL_SHAPE, &EVALUATED
 
 static INTERFACE_SHAPE: Shape = Shape {
     selector: INTERFACE,
+    path: "incan.native-interface/4",
+    body: ShapeBody::Record(&[field(b"plan__", "plan", "binary")]),
+};
+static INTERFACE_SCHEMA: Schema = Schema::new(&[&INTERFACE_SHAPE]);
+static SEED_INTERFACE_SHAPE: Shape = Shape {
+    selector: SEED_INTERFACE,
     path: "incan.native-interface/3",
     body: ShapeBody::Record(&[field(b"entry_", "entry", "string"), field(b"plan__", "plan", "binary")]),
 };
-static INTERFACE_SCHEMA: Schema = Schema::new(&[&INTERFACE_SHAPE]);
+static READ_INTERFACE_SCHEMA: Schema = Schema::new(&[&INTERFACE_SHAPE, &SEED_INTERFACE_SHAPE]);
 
 static DEFINITIONS_SHAPE: Shape = Shape {
     selector: DEFINITIONS,
@@ -171,10 +178,9 @@ pub struct LoweringRefusal {
     pub refusal: String,
 }
 
-/// The standalone entry key and its complete loss-checked native plan.
+/// A complete loss-checked native plan, including its program entries in the plan's own table.
 #[derive(Clone, PartialEq, Eq)]
 pub struct NativeInterface {
-    pub entry: String,
     pub plan: Vec<u8>,
 }
 
@@ -238,7 +244,7 @@ crate::structural_debug!(
     positions
 );
 crate::structural_debug!(LoweringRefusal, "LoweringRefusal", identity, function, refusal);
-crate::structural_debug!(NativeInterface, "NativeInterface", entry, plan);
+crate::structural_debug!(NativeInterface, "NativeInterface", plan);
 crate::structural_debug!(
     AdmittedDefinition,
     "AdmittedDefinition",
@@ -485,25 +491,53 @@ fn require_evaluated_refusal_key(key: &str, identity: &str) -> Result<(), String
     Ok(())
 }
 
-/// Bind the keyed entry to the native plan verified by the producer.
+/// Write the verified native plan in its versioned interface envelope.
 pub fn encode_native_interface(value: &NativeInterface) -> Result<Vec<u8>, String> {
     encode_graph_row(
         INTERFACE,
         &INTERFACE_SCHEMA,
-        vec![
-            required(b"entry_", Wire::Text(value.entry.clone())),
-            required(b"plan__", Wire::Binary(value.plan.clone())),
-        ],
+        vec![required(b"plan__", Wire::Binary(value.plan.clone()))],
     )
 }
 
-/// Read the complete producer report from its versioned Crumb row.
+/// Read the complete plan from a current or bootstrap seed producer. The seed's keyed entry key is authenticated by
+/// its row description and remains in its separate entry event.
 pub fn decode_native_interface(encoded: &[u8]) -> Result<NativeInterface, String> {
-    let fields = decode_graph_row(encoded, INTERFACE, &INTERFACE_SCHEMA, 2)?;
+    let (row, dictionary) = admit_row(encoded, &READ_INTERFACE_SCHEMA, MAX_RECORD_BYTES)?;
+    if row.records() != 1 || dictionary.entries != 1 || dictionary.inline {
+        return Err("native interface must contain one exact described row".into());
+    }
+    let (selector, value) = row.read_root()?;
+    let Wire::Record(fields) = value else {
+        return Err("expected a native interface record".into());
+    };
+    let plan = match (selector.as_slice(), fields.as_slice()) {
+        (INTERFACE, [plan]) | (SEED_INTERFACE, [_, plan]) => plan,
+        _ => return Err("unexpected native interface selector or fields".into()),
+    };
     Ok(NativeInterface {
-        entry: text(&fields[0].value)?,
-        plan: binary(&fields[1].value, "native interface has no binary plan")?,
+        plan: binary(&plan.value, "native interface has no binary plan")?,
     })
+}
+
+/// A seed driver can still send its previous envelope to the Oven compiled from the new sources.
+#[cfg(test)]
+#[test]
+fn native_interface_reads_the_bootstrap_seed() -> Result<(), String> {
+    static SCHEMA: Schema = Schema::new(&[&SEED_INTERFACE_SHAPE]);
+    let plan = vec![1, 2, 3];
+    let seed = encode_graph_row(
+        SEED_INTERFACE,
+        &SCHEMA,
+        vec![
+            required(b"entry_", Wire::Text("seed-entry-key".into())),
+            required(b"plan__", Wire::Binary(plan.clone())),
+        ],
+    )?;
+    assert_eq!(decode_native_interface(&seed)?.plan, plan);
+    let current = encode_native_interface(&NativeInterface { plan: plan.clone() })?;
+    assert_eq!(decode_native_interface(&current)?.plan, plan);
+    Ok(())
 }
 
 /// Persist the named, restored definitions without duplicating their full products.

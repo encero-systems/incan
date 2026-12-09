@@ -30,6 +30,7 @@ from compiler_graph_records import (
     retire_output,
 )
 from compiler_plan_values import AdmittedPlanModule, LOWERING_PROFILE, admitted_plan, canonical_digest
+from compiler_plan_reads import PlanReads
 from compiler_positioned_demands import refresh_positioned_demand
 from compiler_prepared_records import PreparedBodyRecordSource, prepared_product_request
 from jec import begin as begin_work, record as record_work
@@ -91,6 +92,7 @@ pub def retire_unfolded(
     origin: str,
     rechecked: list[str],
     folded: list[str],
+    plan_reads: PlanReads = PlanReads(),
 ) -> Result[None, str]:
     """
     Retire the earlier plan record of every module this request checked again and folded no new record for, such as
@@ -102,7 +104,7 @@ pub def retire_unfolded(
         None => return Ok(None)
 
     slots = OutputSlots(origin=origin, identity_profile=IDENTITY_PROFILE, included=Some(rechecked), excluded=folded)
-    for output in family_outputs(prior, PLAN_MODULE_FAMILY, LOWERING_PROFILE, Some(slots))?:
+    for output in family_outputs(prior, PLAN_MODULE_FAMILY, LOWERING_PROFILE, Some(slots), plan_reads)?:
         key = decode_record_key(output).map_err((_) => "plan-module output index returned a malformed record key")?
         retire_output(prepared, LOWERING_PROFILE, key)?
     return Ok(None)
@@ -262,7 +264,7 @@ pub def staged_plan(
     generic instance names none and joins no module. The recorded event always says `reused`, so a module's record is
     the same bytes whether its functions were evaluated or reused by the request that folds it.
     """
-    mut retained = event
+    mut retained = event.clone()
     retained.reused = true
     return describe_staged_plan(file, retained, identity, symbol, function, key, plan, order)
 
@@ -290,13 +292,14 @@ def describe_staged_plan(
 
 def restored_plans(
     mut source: PreparedBodyRecordSource, mut orders: LoweringOrders, graph: Snapshot,
-    module: Borrowed[AdmittedPlanModule], note: Option[AdmittedModule], keyed: list[StagedPlan], cutoff: EditCutoff = EditCutoff(),
+    module: Borrowed[AdmittedPlanModule], note: Option[AdmittedModule], keyed: list[StagedPlan],
+    cutoff: EditCutoff, plan_reads: PlanReads,
 ) -> Result[list[StagedPlan], str]:
     """
     Rebind only the functions restored in this compile to their selected scalar products and rank evidence. A
     function the edit's `cutoff` leaves valid by the snapshot is not validated again.
     """
-    page = admitted_plan(graph, module)?
+    page = admitted_plan(graph, module, plan_reads)?
     if page.module != module.plan.module:
         return Err("admitted module differs from its selected plan page")
     reported = set([plan.function.function for plan in keyed])
@@ -325,7 +328,7 @@ def restored_plans(
             members.append((stored[name], Some(position)))
     owners = [page.functions[index].identity for index, _ in members]
     slots = OutputSlots(origin=module.key.origin, identity_profile=IDENTITY_PROFILE, included=Some(owners))
-    current = set(family_outputs(graph, "plan-function", LOWERING_PROFILE, Some(slots))?)
+    current = set(family_outputs(graph, "plan-function", LOWERING_PROFILE, Some(slots), plan_reads)?)
     mut result: list[StagedPlan] = []
     for index, placement in members:
         function = page.functions[index]
@@ -341,7 +344,9 @@ def restored_plans(
             if function.symbol != admitted.identity and (function.identity == function.symbol or admitted.placement is None):
                 return Err("restored function changed an uncertified canonical identity")
             event = placed_admission(event, page.module, admitted)?
-        evaluation, receipt = match matching_plan_evaluation(graph, key, LOWERING_PROFILE, event.product, cutoff)?:
+        evaluation, receipt = match matching_plan_evaluation(
+            graph, key, LOWERING_PROFILE, event.product, cutoff, plan_reads,
+        )?:
             Some(authority) => authority
             None => return Err("restored function lost its selected evaluation")
         order = orders.selected_order(graph, module.key.identity, receipt.preparation.output.origin,
@@ -367,7 +372,7 @@ def bind_source_position(source: PreparedBodyRecordSource, origin: str, file: st
 
 def settle_module_positions(
     mut prepared: Transaction, mut source: PreparedBodyRecordSource, scope: ReadScope, graph: Snapshot,
-    module: Borrowed[AdmittedPlanModule], admission: Borrowed[AdmittedModule],
+    module: Borrowed[AdmittedPlanModule], admission: Borrowed[AdmittedModule], plan_reads: PlanReads,
 ) -> Result[None, str]:
     """Settle the demands of functions carried by both complete and partial positioned module admission."""
     admitted = set([function.function for function in admission.functions])
@@ -377,13 +382,13 @@ def settle_module_positions(
             encoded = encode_record_key(plan)?
             if encoded not in module.proofs:
                 return Err("positioned module does not witness its admitted scalar")
-            refresh_positioned_demand(prepared, source, scope, graph, plan, module.proofs[encoded])?
+            refresh_positioned_demand(prepared, source, scope, graph, plan, module.proofs[encoded], plan_reads)?
     return Ok(None)
 
 
 def rebind_complete_module(
     mut prepared: Transaction, mut source: PreparedBodyRecordSource, scope: ReadScope, graph: Snapshot,
-    module: Borrowed[AdmittedPlanModule], note: AdmittedModule, order: LoweringOrder,
+    module: Borrowed[AdmittedPlanModule], note: AdmittedModule, order: LoweringOrder, plan_reads: PlanReads,
 ) -> Result[Option[RecordKey], str]:
     """Publish the current placement of selected immutable functions without reopening their normalized plans."""
     require_reconciled_graph(prepared, graph, module)?
@@ -393,7 +398,7 @@ def rebind_complete_module(
             changes[function.function] = function
     if len(changes) == 0 and module.placement_current:
         return Ok(Some(module.key))
-    mut page = admitted_plan(graph, module)?
+    mut page = admitted_plan(graph, module, plan_reads)?
     if page.module != note.module:
         return Err("restored module differs from its selected page")
     # The plan functions the module's receipt proves, each with the digest it read, as its selection derived them.
@@ -457,6 +462,7 @@ pub def stage_plan_modules(
     admissions: Borrowed[PlanModuleAdmissions],
     admitted: list[AdmittedPlanModule],
     cutoff: EditCutoff = EditCutoff(),
+    plan_reads: PlanReads = PlanReads(),
 ) -> Result[tuple[list[RecordKey], int, Dict[str, str]], str]:
     """
     Keep one plan record per module current, and return the records of the modules the compiler restored.
@@ -481,7 +487,7 @@ pub def stage_plan_modules(
         if name in seen:
             return Err("two selected pages for one admitted module")
         seen.add(name)
-        mut complete = compact
+        mut complete = compact.clone()
         mut note: Option[AdmittedModule] = None
         if name in admissions.scalar:
             scalar = admissions.scalar[name]
@@ -495,7 +501,7 @@ pub def stage_plan_modules(
             None => return Err("a restored module has no selected graph")
         if not module.placement_current:
             if let Some(scalar) = note:
-                settle_module_positions(prepared, source, scope, graph, module, scalar)?
+                settle_module_positions(prepared, source, scope, graph, module, scalar, plan_reads)?
         if compact:
             require_reconciled_graph(prepared, graph, module)?
             if not module.placement_current:
@@ -504,7 +510,9 @@ pub def stage_plan_modules(
             position = orders.selected_order(graph, file, module.key.origin, module.namespace, module.certificate)?
             if position.evidence == module.certificate and orders.fresh(file).rank <= position.rank:
                 rebound = match note:
-                    Some(scalar) => rebind_complete_module(prepared, source, scope, graph, module, scalar, position)?
+                    Some(scalar) => rebind_complete_module(
+                        prepared, source, scope, graph, module, scalar, position, plan_reads,
+                    )?
                     None => Some(module.key)
                 if let Some(carried_key) = rebound:
                     if carried_key == module.key:
@@ -514,7 +522,7 @@ pub def stage_plan_modules(
                     folded.append(file)
                     continue
         keyed = modules.get(file, [])
-        retained = restored_plans(source, orders, graph, module, note, keyed, cutoff)?
+        retained = restored_plans(source, orders, graph, module, note, keyed, cutoff, plan_reads)?
         modules[file] = keyed + retained
         rebuilt.add(file)
     if len(seen) != len(admissions.scalar) + len(admissions.compact):
@@ -529,7 +537,7 @@ pub def stage_plan_modules(
         key = plan_module_key(origin, file, value)
         # A folded module can publish independent order only when every function supplies the same proof.
         namespace = max([orders.fresh(file).rank] + [plan.order.rank for plan in plans])
-        mut certificate = plans[0].order.evidence
+        mut certificate = plans[0].order.evidence.clone()
         for plan in plans:
             if plan.order.evidence != certificate:
                 certificate = LoweringOrder().evidence
@@ -550,6 +558,6 @@ pub def stage_plan_modules(
             carried.append(key)
             carried_namespace = max([carried_namespace, namespace])
     # 2. Every other rechecked module's earlier record describes bodies that no longer have those products.
-    retire_unfolded(prepared, selected, origin, rechecked, folded)?
+    retire_unfolded(prepared, selected, origin, rechecked, folded, plan_reads)?
     record_work(Operation.EngineGraphStaging, "plan-module-reconciliation", reconciling)
     return Ok((carried, carried_namespace, carried_digests))

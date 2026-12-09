@@ -22,12 +22,14 @@ use incan_vocab::{KeywordActivation, KeywordRegistration};
 use crate::rust_abi_cache::{RustAbiCache, RustAbiCacheError, RustTypeAliasLookup, ShippedRustAbiCache};
 
 mod compiler_record_set;
+pub use compiler_record_set::InstalledRecordReads;
 pub use compiler_record_set::install_directory_reader;
 mod decoded_manifest;
 mod lazy_entry;
 mod manifest_input;
 mod native_reference;
 mod retained;
+mod rust_facts;
 
 use lazy_entry::IndexedLoaf;
 pub use lazy_entry::{CHECKED_BODY_ARCHIVE_EXTENSION, EXECUTABLE_REPRESENTATION_EXTENSION};
@@ -413,7 +415,7 @@ pub struct LoafIndex {
     declared_rust_crates: BTreeSet<String>,
     /// Bounded Rust-fact extractions for paths no complete cache holds, retained in the same lazy encoded form as
     /// shipped ABI caches instead of expanding every trait implementation into the session heap.
-    rust_fact_caches: Vec<Arc<RustAbiCache>>,
+    rust_fact_cache: Option<Arc<RustAbiCache>>,
     /// Direct facts used by focused frontend tests that do not run the ABI encoder.
     #[cfg(test)]
     rust_facts: BTreeMap<String, RustItemMetadata>,
@@ -424,7 +426,7 @@ pub struct LoafIndex {
     unadmitted_rust: BTreeMap<String, crate::unadmitted_rust::UnadmittedRustCrate>,
     /// Items already resolved through the lookup order, decoded once and shared: the checker asks for the same
     /// items many times, and a trait's metadata carries every implementation it has.
-    resolved_rust_items: Arc<Mutex<HashMap<String, Arc<RustItemMetadata>>>>,
+    resolved_rust_items: Arc<Mutex<HashMap<String, rust_facts::ResolvedRustFact>>>,
     /// The first Rust ABI cache read that failed during a lookup, which `validate_demands` reports: a cache that
     /// cannot answer refuses the compilation instead of looking like a missing item.
     rust_abi_failure: Arc<OnceLock<LoafIndexError>>,
@@ -468,7 +470,7 @@ impl LoafIndex {
             native_links: BTreeSet::new(),
             rust_abi_caches: Vec::new(),
             declared_rust_crates: BTreeSet::new(),
-            rust_fact_caches: Vec::new(),
+            rust_fact_cache: None,
             #[cfg(test)]
             rust_facts: BTreeMap::new(),
             absent_rust_paths: BTreeSet::new(),
@@ -864,14 +866,6 @@ impl LoafIndex {
             .collect()
     }
 
-    /// Native storage records admitted by this unit's bounded extractions, including the private types those
-    /// extractions followed. Publication copies them beside the public types they support.
-    pub fn extracted_thread_safety_paths(&self) -> impl Iterator<Item = &str> {
-        self.rust_fact_caches
-            .iter()
-            .flat_map(|cache| cache.thread_safety_paths())
-    }
-
     /// Name the Rust crates the unit declares. Private indexed snapshots do not answer for them, so their facts come
     /// from the unit's own caches and extraction. Explicit dependency reexports retain their declared ABI.
     pub fn declare_rust_crates(&mut self, crates: impl IntoIterator<Item = String>) {
@@ -884,7 +878,7 @@ impl LoafIndex {
     pub fn add_rust_fact_cache(&mut self, requested: &BTreeSet<String>, facts: Arc<RustAbiCache>) {
         self.absent_rust_paths
             .extend(requested.iter().filter(|path| !facts.contains(path)).cloned());
-        self.rust_fact_caches.push(facts);
+        self.rust_fact_cache = Some(facts);
         self.forget_resolved_rust_items();
     }
 
@@ -1047,20 +1041,6 @@ impl LoafIndex {
         self.entry(key).map(|entry| entry.artifact.manifest.as_ref())
     }
 
-    /// Rust item metadata for `canonical_path`: a Loaf's shipped manifest ABI first (in key order), then the linked
-    /// crates' ABI caches, then facts read at check time. A standard Loaf's shipped facts do not answer for a crate the
-    /// unit declares. Each item is decoded once and then shared.
-    pub fn rust_abi_item(&self, canonical_path: &str) -> Option<Arc<RustItemMetadata>> {
-        if let Some(resolved) = self.resolved_rust_items.lock().ok()?.get(canonical_path) {
-            return Some(Arc::clone(resolved));
-        }
-        let resolved = Arc::new(self.resolve_rust_fact(canonical_path, Clone::clone, RustAbiCache::get)?);
-        if let Ok(mut items) = self.resolved_rust_items.lock() {
-            items.insert(canonical_path.to_owned(), Arc::clone(&resolved));
-        }
-        Some(resolved)
-    }
-
     /// Resolve the ABI item shipped by the exact Loaf defining this public Rust re-export.
     pub(crate) fn indexed_rust_reexport(&self, key: &str, path: &str) -> Option<Arc<RustItemMetadata>> {
         let entry = self.entries.get(key)?;
@@ -1102,7 +1082,7 @@ impl LoafIndex {
     /// two alias fields directly and create no parallel memo or second metadata table.
     pub(crate) fn rust_type_alias(&self, canonical_path: &str) -> Option<RustTypeAliasLookup> {
         if let Some(resolved) = self.resolved_rust_items.lock().ok()?.get(canonical_path) {
-            return Some(RustTypeAliasLookup::from_item(resolved));
+            return Some(RustTypeAliasLookup::from_item(&resolved.item));
         }
         self.resolve_rust_fact(
             canonical_path,
@@ -1175,19 +1155,22 @@ impl LoafIndex {
         }
         for cache in &self.rust_abi_caches {
             if let Some(item) = self.cache_fact(read_cache(cache, canonical_path), || {
-                PathBuf::from("the toolchain Rust ABI cache")
+                cache
+                    .source_path()
+                    .map_or_else(|| PathBuf::from("toolchain Rust records"), Path::to_path_buf)
             }) {
                 return Some(item);
             }
         }
-        if !self.unadmitted_rust.contains_key(root) {
-            for cache in &self.rust_fact_caches {
-                if let Some(item) = self.cache_fact(read_cache(cache, canonical_path), || {
-                    PathBuf::from("the bounded Rust facts cache")
-                }) {
-                    return Some(item);
-                }
-            }
+        if !self.unadmitted_rust.contains_key(root)
+            && let Some(cache) = &self.rust_fact_cache
+            && let Some(item) = self.cache_fact(read_cache(cache, canonical_path), || {
+                cache
+                    .source_path()
+                    .map_or_else(|| PathBuf::from("selected Rust records"), Path::to_path_buf)
+            })
+        {
+            return Some(item);
         }
         #[cfg(test)]
         if let Some(item) = self.rust_facts.get(canonical_path) {

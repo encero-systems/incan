@@ -488,6 +488,7 @@ impl<'a> Reader<'a> {
             place_bindings: Vec::new(),
             place_binding_read_only_indices: BTreeMap::new(),
             prospective_store_reads: BTreeSet::new(),
+            pattern_reads: BTreeMap::new(),
             dependent_locals: self.ordered_map(Self::identity, Self::loan_ids)?,
             dependent_values: self.span_set()?,
             owned_locals: self.ordered_map(Self::identity, Self::owned_initialization)?,

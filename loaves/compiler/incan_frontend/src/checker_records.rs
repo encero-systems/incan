@@ -15,7 +15,7 @@ pub use owner_records::CheckedRecordError;
 use owner_records::checked_callable_record_outputs;
 
 /// Exact canonical checker profile carried by graph body values and any cache capable of supplying their owners.
-pub const GRAPH_BODY_RECORD_PROFILE: &str = "incan.checker-free-functions/23";
+pub const GRAPH_BODY_RECORD_PROFILE: &str = "incan.checker-free-functions/24";
 
 /// One graph-admitted body pair keyed by the compiler-owned stable declaration identity encoded in both records.
 #[derive(Debug, Clone)]
@@ -173,6 +173,7 @@ pub struct GraphBodyRecords {
 struct RankedOwner {
     identity: String,
     contextual: Option<ContextualRank>,
+    summaries: BTreeSet<String>,
     attempts: AtomicUsize,
     missing_peer: AtomicBool,
     damaged_input: AtomicBool,
@@ -301,11 +302,12 @@ impl GraphBodyRecords {
         }
     }
 
-    /// Require the ordinary compiler to evaluate one exact stable owner in its complete unit environment.
-    pub fn for_ranked_owner(mut self, identity: &str) -> Self {
+    /// Evaluate one stable owner, admitting only the settled body summaries named by its read envelope.
+    pub fn for_ranked_owner(mut self, identity: &str, summaries: BTreeSet<String>) -> Self {
         self.ranked_owner = Some(Arc::new(RankedOwner {
             identity: identity.to_owned(),
             contextual: None,
+            summaries,
             attempts: AtomicUsize::new(0),
             missing_peer: AtomicBool::new(false),
             damaged_input: AtomicBool::new(false),
@@ -329,6 +331,7 @@ impl GraphBodyRecords {
                 certificate,
                 statement_entries: AtomicUsize::new(0),
             }),
+            summaries: BTreeSet::new(),
             attempts: AtomicUsize::new(0),
             missing_peer: AtomicBool::new(false),
             damaged_input: AtomicBool::new(false),
@@ -378,18 +381,21 @@ impl GraphBodyRecords {
             "settled contextual ranked body demand");
     }
 
-    /// Permit one actual statement entry and identify a missing settled peer independently of source errors.
+    /// Permit one standalone statement entry. Contextual checks also measure ordinary compilation's peer misses.
     pub(crate) fn enter_ranked_owner(&self, identity: Option<&str>) -> bool {
         let Some(owner) = &self.ranked_owner else { return true };
         if identity != Some(owner.identity.as_str()) {
-            owner.missing_peer.store(true, Ordering::Relaxed);
-            return owner.contextual.is_some();
+            if owner.contextual.is_some() {
+                owner.missing_peer.store(true, Ordering::Relaxed);
+                return true;
+            }
+            return false;
         }
         let prior = owner.attempts.fetch_add(1, Ordering::Relaxed);
         prior == 0 || owner.contextual.is_some()
     }
 
-    /// The observed statement-entry attempts and whether another owner lacked a reusable value.
+    /// The observed statement entries, contextual peer misses, and invalid selected records.
     pub fn ranked_admission(&self) -> Option<(usize, bool, bool)> {
         self.ranked_owner.as_ref().map(|owner| {
             (
@@ -413,6 +419,9 @@ impl GraphBodyRecords {
             return false;
         }
         let identity = owner.render_compact();
+        if let Some(ranked) = self.ranked_owner.as_ref().filter(|ranked| ranked.contextual.is_none()) {
+            return ranked.identity == identity || ranked.summaries.contains(&identity);
+        }
         self.demanded_owner() == Some(identity.as_str())
             || self.current.contains_key(&identity)
             || self.eager.contains_key(&identity)
@@ -422,6 +431,9 @@ impl GraphBodyRecords {
     /// Read one exact declaration's already codec-validated pair without scanning unrelated owner pages.
     pub(crate) fn get(&self, identity: &str) -> Result<Option<GraphBodyRecord>, RecordAdapterFault> {
         if self.demanded_owner() == Some(identity) {
+            return Ok(None);
+        }
+        if !self.allows_ranked_summary(identity) {
             return Ok(None);
         }
         let mut record = match self.current.get(identity).or_else(|| self.eager.get(identity)) {
@@ -477,6 +489,20 @@ impl GraphBodyRecords {
             }
         }
         Ok(record)
+    }
+
+    /// Limit standalone restoration to this reader's requested summaries.
+    pub(crate) fn allows_ranked_summary(&self, identity: &str) -> bool {
+        self.ranked_owner
+            .as_ref()
+            .is_none_or(|ranked| ranked.contextual.is_some() || ranked.summaries.contains(identity))
+    }
+
+    /// Check whether staging supplied the pair for a required summary, without opening the record.
+    pub fn offers_summary(&self, identity: &str) -> bool {
+        self.current.contains_key(identity)
+            || self.eager.contains_key(identity)
+            || self.source.as_ref().is_some_and(|source| source.has_owner(identity))
     }
 
     /// Read one complete namespace and remember only the settled ownership contracts it consumed.
@@ -873,13 +899,22 @@ pub fn checked_record_outputs(
 }
 
 /// Publish graph products for ordinary functions and concrete nominal methods under their checked source identity.
-/// Ranked function demands continue to select a single free function through the narrower producer above.
 pub fn checked_graph_record_outputs(
     program: &crate::ast::Program,
     checker: &crate::typechecker::TypeChecker,
     module_path: &[String],
 ) -> Result<Vec<CheckedOwnerRecordOutput>, CheckedRecordError> {
-    checked_graph_callable_outputs(program, checker, module_path, false)
+    checked_graph_callable_outputs(program, checker, module_path, false, None)
+}
+
+/// Publish the ordinary checker product for one requested stable callable, including a concrete nominal method.
+pub fn checked_ranked_record_output(
+    program: &crate::ast::Program,
+    checker: &crate::typechecker::TypeChecker,
+    module_path: &[String],
+    identity: &str,
+) -> Result<Vec<CheckedOwnerRecordOutput>, CheckedRecordError> {
+    checked_graph_callable_outputs(program, checker, module_path, false, Some(identity))
 }
 
 /// Account for every concrete library method, including methods that cannot emit a checked record.
@@ -888,7 +923,7 @@ pub fn checked_library_graph_record_outputs(
     checker: &crate::typechecker::TypeChecker,
     module_path: &[String],
 ) -> Result<Vec<CheckedOwnerRecordOutput>, CheckedRecordError> {
-    checked_graph_callable_outputs(program, checker, module_path, true)
+    checked_graph_callable_outputs(program, checker, module_path, true, None)
 }
 
 /// Collect concrete callable owners, retaining unavailable methods when the caller needs a full library census.
@@ -897,6 +932,7 @@ fn checked_graph_callable_outputs(
     checker: &crate::typechecker::TypeChecker,
     module_path: &[String],
     require_complete_census: bool,
+    demanded: Option<&str>,
 ) -> Result<Vec<CheckedOwnerRecordOutput>, CheckedRecordError> {
     let mut owners = Vec::new();
     for declaration in &program.declarations {
@@ -911,7 +947,17 @@ fn checked_graph_callable_outputs(
             }
         }
     }
-    checked_callable_record_outputs(program, checker, module_path, owners)
+    checked_callable_record_outputs(
+        program,
+        checker,
+        module_path,
+        owners.into_iter().filter(|(_, span, _)| {
+            demanded.is_none_or(|identity| {
+                crate::typechecker::canonical_nodes::SemanticNodeBindings::declaration(checker, program, *span)
+                    .is_ok_and(|nodes| nodes.owner().render_compact() == identity)
+            })
+        }),
+    )
 }
 
 impl crate::typechecker::TypeChecker {

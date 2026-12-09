@@ -212,7 +212,7 @@ pub def read_program_graph(text: str, root: str, entry: str) -> Result[ProgramGr
 
 def relative_paths(items: list[JsonValue], root: str) -> Result[list[str], str]:
     """Place absolute report paths below the checkout and preserve absolute paths outside it."""
-    mut prefix = root
+    mut prefix = root.clone()
     if not prefix.endswith("/"):
         prefix += "/"
     mut paths: list[str] = []

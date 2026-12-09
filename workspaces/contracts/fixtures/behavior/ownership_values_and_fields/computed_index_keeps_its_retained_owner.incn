@@ -1,0 +1,25 @@
+# behavior: Indexing a returned aggregate directly keeps the loan held by its selected element
+# expect-stdout:
+#   4
+#   4
+
+model Entry:
+    key: str
+
+model Selection[R]:
+    entry: R
+
+def select(entry: Borrowed[Entry]) -> Selection[Borrowed[Entry]] from entry:
+    """Keep the original entry in a selection."""
+    return Selection[Borrowed[Entry]](entry=entry)
+
+def selections(entry: Borrowed[Entry]) -> list[Selection[Borrowed[Entry]]] from entry:
+    """Store the selections together while they borrow the same entry."""
+    return [select(entry), select(entry)]
+
+def main() -> None:
+    """Read two retained list elements through the same borrowed entry."""
+    entry = Entry(key="read")
+    selected = selections(entry)[0]
+    println(len(selected.entry.key))
+    println(len(selections(entry)[1].entry.key))

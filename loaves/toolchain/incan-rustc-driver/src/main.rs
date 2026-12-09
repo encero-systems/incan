@@ -75,6 +75,7 @@ mod rust_facts;
 mod rust_graph_bodies;
 mod rust_graph_records;
 mod rust_imports;
+mod rust_record_export;
 mod rustc_process;
 mod shared_callables;
 mod signature_lifetimes;
@@ -106,7 +107,7 @@ const CHECK_CERTIFICATE: &str = "incan.compiler-check/1\n";
 
 const USAGE: &str = "usage: incan-rustc-driver --unit UNIT CRATE OUTPUT SYSROOT [--certify PATH] [OPTIONS] | --rustc-handoff PATH | \
                      --source-interface UNIT SYSROOT DIRECTORY [OPTIONS] | --dependencies UNIT SYSROOT [OPTIONS] | --compiler-records INSTALLED OUTPUT | \
-                     --check UNIT SYSROOT [--format text|json] [--certify PATH] [--checked-bodies PATH | --checked-body-counts PATH] [--retain-checked-modules] [--editor-document] [OPTIONS] | --explain CODE | --fmt UNIT PATH [--check] | --source-files PATH | --rust-imports UNIT [--source-graph] | --emit-model PATH MODEL incan|json [LABEL] | --editor-loaves UNIT OUTPUT | --codegraph UNIT SYSROOT OUTPUT [INTERFACE] | --read-codegraph GRAPH ROOT GROUP [FIELDS_JSON] | --read-codegraph-origins GRAPH... | --rust-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-compile-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-abi SYSROOT OUTPUT CRATE... [--target TRIPLE] [--extern CRATE=RLIB] [--search DIR] | --resident SOCKET GENERATION READY HOME | --identity SYSROOT | --unit-schema\n\
+                     --check UNIT SYSROOT [--format text|json] [--certify PATH] [--checked-bodies PATH | --checked-body-counts PATH] [--retain-checked-modules] [--editor-document] [OPTIONS] | --explain CODE | --fmt UNIT PATH [--check] | --source-files PATH | --rust-imports UNIT [--source-graph] | --emit-model PATH MODEL incan|json [LABEL] | --editor-loaves UNIT OUTPUT | --codegraph UNIT SYSROOT OUTPUT [INTERFACE] | --read-codegraph GRAPH ROOT GROUP [FIELDS_JSON] | --read-codegraph-origins GRAPH... | --rust-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-compile-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-abi SYSROOT OUTPUT CRATE... [--target TRIPLE] [--extern CRATE=RLIB] [--search DIR] [--timings] | --resident SOCKET GENERATION READY HOME | --identity SYSROOT | --unit-schema\n\
                      OPTIONS: --rustc-arg ARG, --library, --no-codegraph, --inspection, --shared-native DIR, --toolchain-root DIR, --bakery-root DIR, --graph-body-records PATH, --graph-body-output PATH (native artifacts and ABI caches come from UNIT)";
 
 /// Compile an Incan unit (`--unit`, or serially from a `--resident` worker, with rustc in a fresh driver process that
@@ -199,6 +200,8 @@ fn command() -> Result<(), Box<dyn std::error::Error>> {
         Some("--rust-compile-codegraph") => rust_codegraph::compile(&args[1..]),
         Some("--rust-abi") => rust_abi(&args[1..]),
         Some("--rust-imports") => rust_imports::export(&args[1..]),
+        Some("--prepare-rust-records") => rust_record_export::prepare(&args[1..]),
+        Some("--rust-record-demand") => rust_record_export::demand(&args[1..]),
         Some("--emit-model") => model_emit::emit(&args[1..]),
         Some("--editor-loaves") => editor_loaves(&args[1..]),
         Some("--identity") => verify_sysroot(&args[1..]),
@@ -308,7 +311,7 @@ mod identity_reply_tests {
                 "incan.driver-capabilities/2\naarch64-apple-darwin\n",
                 "incan.plan-module-selection-sha256/1\n",
                 "incan.library-local-compiled-body-rows/1\n",
-                "incan.checker-free-functions/23\n"
+                "incan.checker-free-functions/24\n"
             )
         );
         let [sysroot, capability, _] = arguments;
@@ -325,7 +328,7 @@ mod identity_reply_tests {
                 "incan.driver-capabilities/3\naarch64-apple-darwin\n",
                 "incan.plan-module-selection-sha256/1\n",
                 "incan.library-local-compiled-body-rows/1\n",
-                "incan.checker-free-functions/23\n",
+                "incan.checker-free-functions/24\n",
                 "incan.checked-body-counts/2\n"
             )
         );
@@ -422,6 +425,7 @@ fn rust_abi(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut externs = Vec::new();
     let mut search = Vec::new();
     let mut target = None;
+    let mut timed = false;
     let mut remaining = rest.iter();
     while let Some(argument) = remaining.next() {
         match argument.as_str() {
@@ -432,19 +436,36 @@ fn rust_abi(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 externs.push((name.to_owned(), std::path::PathBuf::from(path)));
             }
             "--search" => search.push(std::path::PathBuf::from(remaining.next().ok_or(USAGE)?)),
+            "--timings" => timed = true,
             name => {
                 crates.insert(name.to_owned());
             }
         }
     }
-    let facts = rust_facts::extract(rust_facts::RustFactsRequest {
-        sysroot: Path::new(sysroot),
-        target,
-        externs: &externs,
-        search: &search,
-        scope: rust_facts::RustFactsScope::Crates(crates),
-    })?;
-    std::fs::write(output, incan_frontend::rust_abi_cache::encode_rust_abi_cache(&facts)?)?;
+    let (facts, timings) = rust_facts::extract_profiled(
+        rust_facts::RustFactsRequest {
+            sysroot: Path::new(sysroot),
+            target,
+            externs: &externs,
+            search: &search,
+            scope: rust_facts::RustFactsScope::Crates(crates),
+        },
+        timed,
+    )?;
+    let started = timed.then(std::time::Instant::now);
+    let encoded = incan_frontend::rust_abi_cache::encode_native_facts(&facts)?;
+    let write = timed.then(std::time::Instant::now);
+    std::fs::write(output, encoded)?;
+    if let (Some(timings), Some(started), Some(write)) = (timings, started, write) {
+        eprintln!(
+            "Rust ABI seconds\trustc_load={:.6}\tlookup={:.6}\tdeclarations={:.6}\tencode={:.6}\twrite={:.6}",
+            timings.rustc_load.as_secs_f64(),
+            timings.lookup.as_secs_f64(),
+            timings.declarations.as_secs_f64(),
+            (write - started).as_secs_f64(),
+            write.elapsed().as_secs_f64(),
+        );
+    }
     Ok(())
 }
 
@@ -515,7 +536,7 @@ pub(crate) fn check(arguments: &[String], resident: bool) -> Result<i32, Box<dyn
             return Err("checked graph output is a separate program product from diagnostic and editor reports".into());
         }
         unit.captured_sources = captured_sources.map(Path::to_path_buf);
-        frontend::publish_checked_program(unit, dependencies, Path::new(sysroot), resident)?;
+        frontend::publish_checked_program(unit, dependencies, resident)?;
         certify_check(certificate);
         println!("✓ Type check passed!");
         return Ok(0);
@@ -523,7 +544,7 @@ pub(crate) fn check(arguments: &[String], resident: bool) -> Result<i32, Box<dyn
     if captured_sources.is_some() {
         return Err("captured sources require checked graph output".into());
     }
-    let rust = dependencies.rust_facts(&unit, Path::new(sysroot));
+    let rust = dependencies.rust_facts();
     let decoded_before = frontend::decoded_pages::decodes();
     let checked = if retain_editor_modules {
         thread_local! {

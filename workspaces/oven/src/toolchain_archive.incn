@@ -147,8 +147,8 @@ pub def pack_toolchain(output: Path) -> Result[None, str]:
     toolchain = load_toolchain()?
     directory = toolchain_directory()?
     # A target's support ships as that target's installation; the build host's driver seals its records here.
-    mut shipped = toolchain
-    mut sealing = toolchain.driver
+    mut shipped = toolchain.clone()
+    mut sealing = toolchain.driver.clone()
     if cross_target() != "":
         installation = target_installation(toolchain)?
         shipped = installation.shipped

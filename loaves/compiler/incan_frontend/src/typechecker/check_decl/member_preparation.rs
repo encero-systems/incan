@@ -61,8 +61,7 @@ impl TypeChecker {
         });
         self.symbols.resume_scope(prepared.scope);
         self.current_return_error_type = prepared.return_error_type;
-        // A ranked activation publishes one free-function record. Nominal signatures and defaults are still
-        // checked here. The selected local/final codecs refuse pending or cross-body effect decisions.
+        // Properties without a checked record still contribute their signatures and defaults during ranked work.
         if let Some(body) = &property.node.body
             && self.graph_body_records.ranked_owner().is_none()
         {
@@ -297,9 +296,7 @@ impl TypeChecker {
         let previous_classmethod =
             std::mem::replace(&mut self.current_classmethod_self_ty, prepared.classmethod_self_ty);
         let (restore, yield_context) = self.enter_prepared_callable(prepared.callable);
-        if let Some(body) = &method.body
-            && self.graph_body_records.ranked_owner().is_none()
-        {
+        if let Some(body) = &method.body {
             let reused = program.is_some_and(|program| match self.reuse_graph_body_record(program, span) {
                 Ok(reused) => reused,
                 Err(error) => {
@@ -307,7 +304,7 @@ impl TypeChecker {
                     false
                 }
             });
-            if !reused {
+            if !reused && self.permits_ranked_body(program, span) {
                 self.check_work.method_bodies += 1;
                 let index = self.check_callable_body(
                     body,

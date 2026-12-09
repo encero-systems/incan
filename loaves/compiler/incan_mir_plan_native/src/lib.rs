@@ -38,10 +38,7 @@ pub use plan::{
     NativeTraitAdoption, NativeTraitMethod, Plan, PlanExport, StaticCell, ZipCarrier, semantic_type_matches,
 };
 pub use positions::{PositionChange, WirePositions};
-pub use records::codec::{
-    decode_record_plan, encode_entry_binding, encode_record_plan, encode_record_plan_products, record_plan_products,
-    restore_record_plan,
-};
+pub use records::codec::{decode_record_plan, encode_entry_binding, encode_record_plan, restore_record_plan};
 pub use records::function::{
     NamedProduct, PlacedProduct, PlacedRecord, ProductParts, RestoreApplicability, RestoredSlot, decode_frames,
     decode_product, decode_product_parts, decode_runtime, decode_scalar, encode_product, encode_runtime, encode_scalar,

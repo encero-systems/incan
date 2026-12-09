@@ -1,0 +1,137 @@
+"""Produce two isolated native-interface operands for the contract runner."""
+
+from rust::std::env import args
+from rust::std::process import exit
+from std.fs import Path
+from std.json import JsonValue
+from std.primitives.text import copy_frozen_bytes
+from compiler_body_values import SelectedBodyPage
+from engine_programs import whole_unit_reason
+from engine_unit_options import unit_options_text
+from files import json_text, read_bytes
+from intake import entry_source
+from pub::incan_mir_plan import INTERFACE_REPORT, decode_lowering_refusal, decode_native_interface
+from pub::incan_platform.error_text import io_result
+from pub::internal_models.executable_body_wire import EXECUTABLE_GRAPH_FORMAT, EXECUTABLE_GRAPH_INPUT
+from unit import UnitDescription, manifest_candidates, retired_refusal, with_c_abi_target
+from unit_compiler import compile_prepared_unit_completion
+from unit_freshness import Key, unit_key
+from unit_options import parse_options, program_arguments
+from unit_rust import describe_native, toolchain_for
+from toolchain import Toolchain
+
+
+model Operand:
+    """The compiler's interface path or its typed reason for declining that interface."""
+
+    path: Option[Path] = None
+    reason: str = ""
+
+
+def main() -> None:
+    """Prepare operands for the runner, or print the whole-unit reason returned by Oven."""
+    mut arguments: list[str] = []
+    for argument in args():
+        arguments.append(argument)
+    match operands(arguments[1:]).and_then(json_text):
+        Ok(result) => println(result)
+        Err(reason) =>
+            println(reason)
+            exit(1)
+
+
+def operands(arguments: list[str]) -> Result[JsonValue, str]:
+    """Select the ordinary unit once and issue both compiler requests against the same dependency inputs."""
+    if len(arguments) < 3:
+        return Err("give an operand directory, run or build, and the original source arguments")
+    output = Path(arguments[0])
+    own, _passed = program_arguments(arguments[2:])
+    options = parse_options(own, ".", outputs=arguments[1] == "build")?
+    if options.direct:
+        return Ok(refusal("direct source invocation"))
+    requested = requested_path(Path(options.path))?
+    source = match entry_source(requested, options.manifests)?:
+        Some(path) => path
+        None => return Ok(refusal("no Incan executable unit"))
+    mut unit = describe_native(
+        source, options.profile, options.request, unattended=options.unattended, consumer_crumb=true,
+    )?
+    unit.program_entries = options.program_entries
+    unit = with_c_abi_target(unit, options.interop_target)?
+    if source.name() == "lib.incn":
+        unit.kind = "library"
+    toolchain = toolchain_for(unit)?
+    reason = whole_unit_reason(unit, toolchain, unit_options_text(options)?)?
+    if reason != "":
+        return Ok(refusal(reason))
+    key = unit_key(unit, toolchain)?
+    if key.refusal != "":
+        return Err(key.refusal)
+    whole = produce_operand(unit, toolchain, key, output.joinpath("whole"), false)?
+    keyed = produce_operand(unit, toolchain, key, output.joinpath("keyed"), true)?
+    if let Some(whole_path) = whole.path:
+        if let Some(keyed_path) = keyed.path:
+            return Ok(JsonValue.object({
+                "whole": JsonValue.string(whole_path.0),
+                "keyed": JsonValue.string(keyed_path.0),
+            }))
+    if whole.reason != "" and whole.reason == keyed.reason:
+        return Ok(refusal(whole.reason))
+    return Err(f"native interface availability differs (whole: {whole.reason}; keyed: {keyed.reason})")
+
+
+def requested_path(operand: Path) -> Result[Path, str]:
+    """Use the CLI's enclosing Loaf for a directory operand and preserve an explicit source path."""
+    if not operand.is_dir():
+        return Ok(operand)
+    for manifest in manifest_candidates(operand.joinpath("loaf.toml")):
+        if manifest.is_file():
+            return Ok(manifest.parent())
+        if let Some(reason) = retired_refusal(manifest.parent()):
+            return Err(reason)
+    return Err(f"{operand.0}: no loaf.toml in this directory or above it; name a source file")
+
+
+def refusal(reason: str) -> JsonValue:
+    """Report Oven's routing reason as a census exclusion."""
+    return JsonValue.object({"reason": JsonValue.string(reason)})
+
+
+def produce_operand(
+    unit: UnitDescription, toolchain: Toolchain, key: Key, directory: Path, keyed: bool,
+) -> Result[Operand, str]:
+    """Issue a fresh whole request or a cold keyed request with an empty, typed graph admission."""
+    report = directory.joinpath("report")
+    io_result(report.mkdir(true, false))?
+    mut records: Option[list[SelectedBodyPage]] = None
+    mut products: Option[Path] = None
+    if keyed:
+        records = Some([SelectedBodyPage(key=EXECUTABLE_GRAPH_INPUT, value=copy_frozen_bytes(EXECUTABLE_GRAPH_FORMAT))])
+        products = Some(directory.joinpath("products"))
+    completed = compile_prepared_unit_completion(
+        unit, toolchain, directory.joinpath("program"), Some(key),
+        graph_body_records=records, records_directory=products, report_directory=Some(report),
+    )?
+    if completed.code != 0:
+        return Err(f"{directory.name()} plan compiler exited with {completed.code}")
+    interface = report.joinpath(str(INTERFACE_REPORT))
+    if interface.is_file():
+        _ = decode_native_interface(read_bytes(interface)?)?
+        return Ok(Operand(path=Some(interface)))
+    return read_interface_refusal(report)
+
+
+def read_interface_refusal(report: Path) -> Result[Operand, str]:
+    """Require one typed interface refusal, separate from a declaration's keyed-product refusal."""
+    mut reason = ""
+    for path in io_result(report.iterdir())?:
+        if not path.is_file() or not path.name().endswith(".refusal"):
+            continue
+        refusal = decode_lowering_refusal(read_bytes(path)?)?
+        if refusal.identity == "native-interface" and refusal.function == "native-interface":
+            if reason != "" or refusal.refusal == "":
+                return Err(f"{report.0}: expected one nonempty native-interface refusal")
+            reason = refusal.refusal
+    if reason == "":
+        return Err(f"{report.0}: compiler omitted its native-interface record and refusal")
+    return Ok(Operand(reason=reason))

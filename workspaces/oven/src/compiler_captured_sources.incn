@@ -1,5 +1,7 @@
 """Stage captured Incan source projections before compiler-produced records authenticate them."""
 
+from graph_read_demands import note_graph_demand
+
 from std.encoding.hex import hexlify
 from std.fs import Path
 from std.fs.file import _decode_text
@@ -27,6 +29,7 @@ from compiler_source_projection import (
     source_comments_key,
     source_family,
 )
+from compiler_rust_records import SelectedRustRecords, stage_selected_rust_records
 from core_process import executable
 from observation import FileMetadata, Ledger, observe, source_reading
 from jec import begin as begin_work, record as record_work
@@ -147,6 +150,7 @@ pub def prepare_captured_source_inputs(
         validated=validated,
     )
     staging.generation(compiler)?
+    staging.rust_records()?
     for input in inputs:
         if input.path.endswith(".incn") and input.role in [
             InputRole.Root, InputRole.Member, InputRole.ProjectMember, InputRole.Resolved,
@@ -178,11 +182,18 @@ model SourceStaging:
     moved: list[Tuple[str, str]] = []
 
     def generation(mut self, compiler: str) -> Result[None, str]:
-        """Stage the compiler and Rust inputs for the generation every checked record reads."""
-        generation = compiler_generation_record(self.origin, compiler, self.unit.rust_facts_context)
+        """Stage the compiler generation every checked record reads."""
+        generation = compiler_generation_record(self.origin, compiler)
         slot = encode_record_key(generation.key)?
         if stage_changed_projection(self.selected, self.prepared, slot, generation, self.positioned)?:
             self.changed.append(generation.key)
+        return Ok(None)
+
+    def rust_records(mut self) -> Result[None, str]:
+        """Stage changed Rust declarations before any checking recipient is selected."""
+        if self.unit.graph_rust_slots != "":
+            selected = SelectedRustRecords(cache=self.unit.graph_rust_cache, slots=self.unit.graph_rust_slots)
+            self.changed.extend(stage_selected_rust_records(self.selected, self.prepared, self.origin, selected)?)
         return Ok(None)
 
     def identity(mut self, path: str, project_member: bool) -> Result[Option[Tuple[str, str]], str]:
@@ -220,7 +231,7 @@ model SourceStaging:
         doc_key = projection.documentation_key()
         doc_slot = encode_record_key(doc_key)?
         documentation = projection.encoded_documentation()?
-        if store_result(get(self.selected, doc_slot))? != Some(documentation):
+        if prior_source(self.selected, doc_slot, "source-documentation")? != Some(documentation):
             self.changed.append(doc_key)
             stage_put(self.prepared, doc_slot, documentation)
         self.changed.extend(stage_census_members(self.selected, self.prepared, projection.census, projection.bindings)?)
@@ -228,8 +239,8 @@ model SourceStaging:
             self.staged(record)?
         header_slot = encode_record_key(projection.header.key)?
         for feature in projection.feature_inputs:
-            prior = store_result(get(self.selected, encode_record_key(feature.key)?))?
-            if prior is None and store_result(get(self.selected, header_slot))? is not None:
+            prior = prior_source(self.selected, encode_record_key(feature.key)?, "source-feature")?
+            if prior is None and prior_source(self.selected, header_slot, "source-header")? is not None:
                 # A bakery hit publishes no new compiler receipts. Let the first fresh publication install the feature
                 # record, so intervening cache hits cannot certify old unqualified receipts.
                 self.changed.extend([projection.header.key, projection.census.key, feature.key])
@@ -289,7 +300,7 @@ model SourceStaging:
         slot = encode_record_key(key)?
         header = capture_root_header(self.engine, record, directory)?
         mut previous: list[str] = []
-        if let Some(stored) = store_result(get(self.selected, slot))?:
+        if let Some(stored) = prior_source(self.selected, slot, "source-tree")?:
             text = source_text(key, stored)?
             held = text.startswith(header) and not self.validated
             for line in text.split("\n"):
@@ -391,7 +402,7 @@ def moved_code(
     if not positions:
         return Ok(false)
     key = raw_source_key(identity[0], identity[1])
-    stored = match store_result(get(selected, encode_record_key(key)?))?:
+    stored = match prior_source(selected, encode_record_key(key)?, "source-positions")?:
         Some(value) => source_value(key, value)?
         None => return Ok(true)
     previous = match stored.decode("utf-8", "strict"):
@@ -469,13 +480,15 @@ def carried_projection(
     mut positioned: Dict[str, bytes],
 ) -> Result[bool, str]:
     """Carry a module's selected positioned record when its selected projection was made from this capture."""
-    match store_result(lookup(selected, encode_record_key(capture.key)?))?:
+    capture_key = encode_record_key(capture.key)?
+    note_graph_demand("source-capture", selected, capture_key)
+    match store_result(lookup(selected, capture_key))?:
         Lookup.Absent | Lookup.Deleted => return Ok(false)
         Lookup.Found(stored) =>
             if source_value(capture.key, stored.0.as_bytes())? != capture.text.encode("utf-8"):
                 return Ok(false)
     slot = encode_record_key(positioned_source_key(identity[0], identity[1]))?
-    match store_result(get(selected, slot))?:
+    match prior_source(selected, slot, "carried-source-positions")?:
         None => return Ok(false)
         Some(value) =>
             positioned[slot] = value
@@ -485,7 +498,7 @@ def carried_projection(
 def stage_census_members(selected: Snapshot, mut transaction: Transaction, census: Borrowed[SourceProjectionRecord], current: Borrowed[Dict[str, list[str]]]) -> Result[list[RecordKey], str]:
     """Publish a module census and update exactly the previously observed names whose bindings changed."""
     slot = encode_record_key(census.key)?
-    previous = store_result(get(selected, slot))?
+    previous = prior_source(selected, slot, "source-census")?
     stage_put(transaction, slot, census.encoded()?)
     old_bytes = match previous:
         None => return Ok([census.key])
@@ -506,7 +519,7 @@ def stage_census_members(selected: Snapshot, mut transaction: Transaction, censu
                 continue
         binding = scope_member(census, current, name)
         selection = encode_record_key(binding.key)?
-        if store_result(get(selected, selection))?.is_some():
+        if prior_source(selected, selection, "source-member")?.is_some():
             stage_put(transaction, selection, binding.encoded()?)
             changed.append(binding.key)
     return Ok(changed)
@@ -515,7 +528,7 @@ def stage_census_members(selected: Snapshot, mut transaction: Transaction, censu
 def stage_changed_projection(selected: Snapshot, mut transaction: Transaction, key: str, record: SourceProjectionRecord, mut positioned: Dict[str, bytes]) -> Result[bool, str]:
     """An encoding upgrade preserves the logical source and its existing checker witnesses."""
     encoded = record.encoded()?
-    changed = match store_result(get(selected, key))?:
+    changed = match prior_source(selected, key, "source-projection")?:
         None => true
         Some(previous) => source_value(record.key, previous)? != record.text.encode("utf-8")
 
@@ -523,6 +536,12 @@ def stage_changed_projection(selected: Snapshot, mut transaction: Transaction, k
     if record.key.family == "source-positioned":
         positioned[key] = encoded
     return Ok(changed)
+
+
+def prior_source(selected: Snapshot, key: str, role: str) -> Result[Option[bytes], str]:
+    """Select the pinned predecessor used to determine whether a source projection changed."""
+    note_graph_demand(role, selected, key)
+    return store_result(get(selected, key))
 
 
 def captured_source_identity(
@@ -569,7 +588,7 @@ def captured_relative_path(path: str, root: str) -> Result[Option[str], str]:
 
 def logical_module(relative: str) -> str:
     """Canonicalize an editable dependency source path the same way source-module resolution names its module."""
-    mut without_extension = relative
+    mut without_extension = relative.clone()
     if without_extension.endswith(".incn"):
         without_extension = without_extension[:len(without_extension) - len(".incn")]
     mut parts = without_extension.split("/")

@@ -38,7 +38,7 @@ pub def test_a_checked_source_selection_resolves_each_native_path_once() -> Resu
         )
         write(directory.joinpath(f"{name}.native.json"), json_text(closure)?)?
         loaves.append(UnitLoaf(key=name, name=name, dir=directory.0, standard=true))
-    mut unit = setup.unit
+    mut unit = setup.unit.clone()
     unit.loaves = loaves
     count_work(native.0)
     selected = retain_callable_products(unit, setup.toolchain)?
@@ -103,7 +103,7 @@ pub def test_checked_context_keeps_features_while_lowering_keys_the_checked_body
     """Check that features change checked identity alone and that program checks change lowering identity."""
     scratch = scratch_directory()?
     setup = fixture(scratch.path())?
-    mut unit = setup.unit
+    mut unit = setup.unit.clone()
     unit.loaves = []
     unit.declared_features = ["optional"]
     unit.active_features = []
@@ -136,7 +136,7 @@ pub def test_a_changed_loaf_rust_facet_changes_the_lowering_context() -> Result[
         {"externs": JsonValue.array([]), "macro_externs": JsonValue.array([]), "search": JsonValue.array([])},
     )
     write(directory.joinpath("facet.native.json"), json_text(closure)?)?
-    mut unit = setup.unit
+    mut unit = setup.unit.clone()
     unit.loaves = [UnitLoaf(key="facet", name="facet", dir=directory.0, standard=false)]
     initial = retain_callable_products(unit, setup.toolchain)?
     write(abi, "facet_native::encode_key(text: &str, limit: usize) -> Vec<u8>\nfacet_native::decode_key(bytes: &[u8]) -> String\n")?

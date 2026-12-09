@@ -80,11 +80,13 @@ struct RecordEntry {
 
 /// The immutable installed set after its root receipt has been authenticated.
 struct RecordSet {
+    /// Immutable installation receipt covering every record selected from this set.
+    pin: Option<String>,
     root: PathBuf,
     entries: Vec<RecordEntry>,
     directory: Option<(String, String)>,
     /// Authenticated values for demanded executable range heads and memberships.
-    range_values: Mutex<BTreeMap<String, Vec<u8>>>,
+    range_values: Mutex<BTreeMap<String, Arc<Vec<u8>>>>,
     /// Records this process has read from the payload directory.
     records_read: AtomicUsize,
     /// Payload bytes this process has read from the payload directory.
@@ -159,11 +161,15 @@ impl Projection {
     }
 }
 
+mod request_reads;
+pub use request_reads::InstalledRecordReads;
+
 impl RecordSet {
     /// An installed set whose receipt the caller authenticated, before any payload is read.
     fn new(root: PathBuf, mut entries: Vec<RecordEntry>) -> Self {
         entries.sort_unstable_by(|a, b| a.key.cmp(&b.key));
         Self {
+            pin: None,
             range_values: Mutex::default(),
             present_named_families: Mutex::default(),
             directory: None,
@@ -211,6 +217,15 @@ impl RecordSet {
             records: self.records_read.load(Ordering::Relaxed),
             bytes: self.bytes_read.load(Ordering::Relaxed),
         }
+    }
+
+    /// Select a payload through the activation owner, observing only an authenticated physical open.
+    fn read_record(&self, entry: &RecordEntry) -> Result<Arc<Vec<u8>>, String> {
+        request_reads::select(self, entry, || {
+            let bytes = open_value(&self.root, &entry.value)?;
+            self.count_read(&entry.key, bytes.len());
+            Ok(bytes)
+        })
     }
 
     /// Count one payload read from the payload directory, the value of the record `key`.
@@ -261,8 +276,7 @@ pub(super) fn range_value<T: DeserializeOwned>(
         std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
         std::collections::btree_map::Entry::Vacant(slot) => {
             validate_payload_directory(&set.root).map_err(fail)?;
-            let bytes = open_value(&set.root, &entry.value).map_err(fail)?;
-            set.count_read(&key, bytes.len());
+            let bytes = set.read_record(entry).map_err(fail)?;
             slot.insert(bytes)
         }
     };
@@ -347,9 +361,9 @@ fn read_surface_in(
                 ),
             ));
         }
-        let bytes = open_value(&set.root, &entry.value)
+        let bytes = set
+            .read_record(entry)
             .map_err(|reason| unreadable(dir, name, record_failure(&entry.key, reason)))?;
-        set.count_read(&entry.key, bytes.len());
         let invalid = |error| unreadable(dir, name, format!("invalid compiler-record family `{family}`: {error}"));
         match family {
             "metadata" => metadata = Some(LibraryManifest::decode_compiler_record_value(&bytes).map_err(invalid)?),
@@ -475,7 +489,7 @@ fn open_selected<'a>(
     selected: Vec<(&'a str, usize, &'a RecordEntry)>,
     dir: &Path,
     name: &str,
-) -> Result<Vec<(&'a str, usize, &'a RecordEntry, Vec<u8>)>, LoafIndexError> {
+) -> Result<Vec<(&'a str, usize, &'a RecordEntry, Arc<Vec<u8>>)>, LoafIndexError> {
     let records = selected.len();
     let _open = tracing::trace_span!(
         target: "incan::invocation",
@@ -488,11 +502,8 @@ fn open_selected<'a>(
     let opened = selected
         .into_iter()
         .map(|(family, index, entry)| {
-            open_value(&set.root, &entry.value)
-                .map(|bytes| {
-                    set.count_read(&entry.key, bytes.len());
-                    (family, index, entry, bytes)
-                })
+            set.read_record(entry)
+                .map(|bytes| (family, index, entry, bytes))
                 .map_err(|reason| unreadable(dir, name, record_failure(&entry.key, reason)))
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -512,11 +523,11 @@ fn open_selected<'a>(
 
 /// Require each opened record's revision identity to be its value identity, keeping only the payload bytes.
 fn verify_revisions<'a>(
-    opened: Vec<(&'a str, usize, &'a RecordEntry, Vec<u8>)>,
+    opened: Vec<(&'a str, usize, &'a RecordEntry, Arc<Vec<u8>>)>,
     dir: &Path,
     name: &str,
     bytes: usize,
-) -> Result<Vec<(&'a str, usize, Vec<u8>)>, LoafIndexError> {
+) -> Result<Vec<(&'a str, usize, Arc<Vec<u8>>)>, LoafIndexError> {
     let records = opened.len();
     let _verification = tracing::trace_span!(
         target: "incan::invocation",
@@ -585,11 +596,11 @@ fn select_records<'a>(
 }
 
 /// Independently addressed values grouped by the family and ordinal already validated from their record identities.
-type RecordFamilies<'a> = BTreeMap<&'a str, Vec<(usize, Vec<u8>)>>;
+type RecordFamilies<'a> = BTreeMap<&'a str, Vec<(usize, Arc<Vec<u8>>)>>;
 
 /// Order one authenticated group by its selected family identities without decoding its values.
 fn materialize<'a>(
-    records: Vec<(&'a str, usize, Vec<u8>)>,
+    records: Vec<(&'a str, usize, Arc<Vec<u8>>)>,
     dir: &Path,
     name: &str,
 ) -> Result<RecordFamilies<'a>, LoafIndexError> {
@@ -725,6 +736,7 @@ fn load_installed() -> Result<Option<RecordSet>, String> {
             return Err("empty compiler directory root".into());
         }
         let mut set = RecordSet::new(root, Vec::new());
+        set.pin = Some(digest.clone());
         set.directory = Some((digest, top));
         return Ok(Some(set));
     }
@@ -761,7 +773,9 @@ fn load_installed() -> Result<Option<RecordSet>, String> {
         valid_digest(&value)?;
         entries.push(RecordEntry { key, revision, value });
     }
-    Ok(Some(RecordSet::new(root, entries)))
+    let mut set = RecordSet::new(root, entries);
+    set.pin = Some(digest);
+    Ok(Some(set))
 }
 
 /// Compare a payload with its canonical SHA-256 spelling without allocating another hexadecimal string.
@@ -820,9 +834,10 @@ pub(super) fn read_vocabulary(dir: &Path, name: &str) -> Result<Option<(Arc<Voca
     let Some(summary) = read_summary(set, dir, name)? else {
         return Ok(None);
     };
-    let bytes = read_value(&set.root, &entry.value)
+    validate_payload_directory(&set.root).map_err(|reason| unreadable(dir, name, reason))?;
+    let bytes = set
+        .read_record(entry)
         .map_err(|reason| unreadable(dir, name, record_failure(&entry.key, reason)))?;
-    set.count_read(&entry.key, bytes.len());
     let vocab = VocabExports::decode_compiler_record_value(&bytes, name)
         .map_err(|error| unreadable(dir, name, error.to_string()))?;
     if !entry
@@ -841,12 +856,6 @@ pub(super) fn read_vocabulary(dir: &Path, name: &str) -> Result<Option<(Arc<Voca
         .unwrap_or_else(PoisonError::into_inner)
         .insert(prefix, found.clone());
     Ok(Some(found))
-}
-
-/// Read one immutable value after the installed set receipt named it; the value itself is authenticated on open.
-fn read_value(root: &Path, digest: &str) -> Result<Vec<u8>, String> {
-    validate_payload_directory(root)?;
-    open_value(root, digest)
 }
 
 /// Refuse replacement of the immutable payload directory once before opening a selected record group.
@@ -894,7 +903,7 @@ fn open_value(root: &Path, digest: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Remove all ordered values for one repeatable record family.
-fn values(families: &mut RecordFamilies<'_>, family: &str) -> Vec<Vec<u8>> {
+fn values(families: &mut RecordFamilies<'_>, family: &str) -> Vec<Arc<Vec<u8>>> {
     families
         .remove(family)
         .unwrap_or_default()
@@ -913,7 +922,8 @@ fn decode_values<T: DeserializeOwned>(
     values(families, family)
         .into_iter()
         .map(|value| {
-            LibraryManifest::decode_compiler_record_value(&value)
+            crate::library_manifest::compiler_records::declaration_projection(family, name, &value)
+                .and_then(|signature| LibraryManifest::decode_compiler_record_value(&signature))
                 .map_err(|error| unreadable(dir, name, format!("invalid compiler-record family `{family}`: {error}")))
         })
         .collect()
@@ -925,7 +935,7 @@ fn single_value(
     family: &str,
     name: &str,
     dir: &Path,
-) -> Result<Vec<u8>, LoafIndexError> {
+) -> Result<Arc<Vec<u8>>, LoafIndexError> {
     let mut selected = values(families, family);
     if selected.len() != 1 {
         return Err(unreadable(
@@ -945,7 +955,7 @@ fn optional_value(
     family: &str,
     name: &str,
     dir: &Path,
-) -> Result<Option<Vec<u8>>, LoafIndexError> {
+) -> Result<Option<Arc<Vec<u8>>>, LoafIndexError> {
     let mut selected = values(families, family);
     if selected.len() > 1 {
         return Err(unreadable(

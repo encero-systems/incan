@@ -1,0 +1,152 @@
+//! Rust lookup witnesses owned by a declaration or statement activation.
+
+use std::collections::BTreeMap;
+
+use super::{TypeChecker, canonical_nodes::NodeBindingError};
+use crate::rust_abi_cache::NativeDeclaration;
+
+/// One selected path. Named declarations retain definition and alias keys, while synthetic and older facts
+/// identify the lookup slot alone.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Selection {
+    Absent,
+    Projection,
+    Declaration {
+        kind: String,
+        identity: String,
+        alias: String,
+    },
+}
+
+/// The distinct Rust lookups of one activation, indexed by the exact selector even when the lookup missed.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct RustRecordReads(BTreeMap<String, Selection>);
+
+/// One memoized semantic answer and the Rust reads its producer used.
+pub(super) struct RustReadMemo<T> {
+    answer: T,
+    reads: RustRecordReads,
+}
+
+impl<T: Clone> RustReadMemo<T> {
+    /// Reattach the producer's observations to the consuming owner, without resolving them again.
+    pub(super) fn read(&self, checker: &TypeChecker) -> T {
+        checker
+            .native_queries
+            .rust_record_reads
+            .borrow_mut()
+            .borrow_reads(&self.reads);
+        self.answer.clone()
+    }
+
+    /// Retain the answer beside its evidence. The active owner receives the same evidence on the miss.
+    pub(super) fn capture(checker: &TypeChecker, evaluate: impl FnOnce() -> T) -> (T, Self) {
+        let mut enclosing = checker.native_queries.rust_record_reads.take();
+        let answer = evaluate();
+        let reads = checker.native_queries.rust_record_reads.take();
+        enclosing.borrow_reads(&reads);
+        checker.native_queries.rust_record_reads.replace(enclosing);
+        let memo = Self {
+            answer: answer.clone(),
+            reads,
+        };
+        (answer, memo)
+    }
+
+    /// Keep a projection of the answer while transferring all of its evidence to the same memo entry.
+    pub(super) fn map<U>(self, project: impl FnOnce(T) -> U) -> RustReadMemo<U> {
+        RustReadMemo {
+            answer: project(self.answer),
+            reads: self.reads,
+        }
+    }
+}
+
+impl RustRecordReads {
+    /// Retain the winning declaration keys from the same lookup that supplied the checker projection.
+    pub(super) fn observe(&mut self, path: &str, found: bool, declaration: Option<&NativeDeclaration>) {
+        if self.0.contains_key(path) {
+            return;
+        }
+        let selection = match declaration {
+            Some(declaration) => Selection::Declaration {
+                kind: declaration.definition.kind.name().to_owned(),
+                identity: declaration.definition.identity.clone(),
+                alias: declaration
+                    .alias
+                    .as_ref()
+                    .map_or_else(String::new, |key| key.identity.clone()),
+            },
+            None if found => Selection::Projection,
+            None => Selection::Absent,
+        };
+        self.0.insert(path.to_owned(), selection);
+    }
+
+    /// Join an owner's earlier and later work when its continuation completes.
+    pub(super) fn extend(&mut self, other: Self) {
+        self.0.extend(other.0);
+    }
+
+    /// Merge only the slots the consuming owner has not already read.
+    fn borrow_reads(&mut self, other: &Self) {
+        for (path, selection) in &other.0 {
+            if !self.0.contains_key(path) {
+                self.0.insert(path.clone(), selection.clone());
+            }
+        }
+    }
+
+    /// Publish path selection and declaration identities with the owner, separately from its checked call facts.
+    pub(super) fn project(&self, fields: &mut Vec<Vec<String>>) {
+        for (path, read) in &self.0 {
+            let mut row = vec!["native-read".into(), String::new(), path.clone()];
+            match read {
+                Selection::Absent => row.push("absent".into()),
+                Selection::Projection => row.push("projection".into()),
+                Selection::Declaration { kind, identity, alias } => {
+                    row.extend(["declaration".into(), kind.clone(), identity.clone(), alias.clone()]);
+                }
+            }
+            fields.push(row);
+        }
+    }
+
+    /// Carry prior lookup evidence through restoration without consulting any unselected native record.
+    pub(super) fn restore(&mut self, row: &[String]) -> Result<(), NodeBindingError> {
+        let [_, node, path, values @ ..] = row else {
+            return Err(NodeBindingError::InvalidField("native-read width".into()));
+        };
+        if !node.is_empty() || path.is_empty() {
+            return Err(NodeBindingError::InvalidField("native-read selector".into()));
+        }
+        let selection = match values {
+            [outcome] if outcome == "absent" => Selection::Absent,
+            [outcome] if outcome == "projection" => Selection::Projection,
+            [outcome, kind, identity, alias]
+                if outcome == "declaration" && !kind.is_empty() && !identity.is_empty() =>
+            {
+                Selection::Declaration {
+                    kind: kind.clone(),
+                    identity: identity.clone(),
+                    alias: alias.clone(),
+                }
+            }
+            _ => return Err(NodeBindingError::InvalidField("native-read outcome".into())),
+        };
+        if self.0.insert(path.clone(), selection).is_some() {
+            return Err(NodeBindingError::InvalidField("duplicate native-read selector".into()));
+        }
+        Ok(())
+    }
+}
+
+impl TypeChecker {
+    /// Observe the selected Rust slot without affecting the checker-wide publication demand.
+    pub(super) fn observe_rust_record(&self, path: &str, found: bool, declaration: Option<&NativeDeclaration>) {
+        self.native_queries
+            .rust_record_reads
+            .borrow_mut()
+            .observe(path, found, declaration);
+    }
+}

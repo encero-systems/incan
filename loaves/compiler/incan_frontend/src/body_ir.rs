@@ -617,6 +617,7 @@ const fn lower_unary_op(op: ast::UnaryOp) -> bir::UnOp {
 }
 
 mod match_;
+pub(crate) use match_::settled_pattern_accesses;
 
 mod checked_json;
 mod newtype_string_conversion;

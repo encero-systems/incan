@@ -3,19 +3,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use incan_lang::lang::surface::iterator_methods::{self, IteratorMethodId};
-use incan_lang::lang::types::ownership::OwnershipMode;
 use incan_semantics_core::{HirSourceSpan, IncanInputAccess, SemanticSourceTargetKind};
 
 use super::{CheckedInputBody, flow};
-use crate::ast::{
-    AssertKind, AssignmentStmt, BindingKind, CallArg, Condition, Expr, FStringPart, ForStmt, ListEntry, Literal,
-    MatchBody, Spanned, Statement,
-};
+use crate::ast::{AssertKind, CallArg, Condition, Expr, FStringPart, ForStmt, ListEntry, Literal, Spanned, Statement};
 use crate::typechecker::ownership_contracts::CallableSource;
 use crate::typechecker::type_info::CheckedCallTarget;
 
 mod assignments;
 mod local_borrows;
+mod patterns;
 
 impl CheckedInputBody<'_> {
     /// Every stored source read and write must exist with its canonical place, access kind and loan route. The
@@ -120,8 +117,21 @@ impl SourceAccesses<'_, '_> {
         through: Option<flow::LoanId>,
         expected: flow::Access,
     ) -> Result<(), &'static str> {
+        self.access_at(span, place, through, expected, |_| true)
+    }
+
+    /// Validate an exact access in one role when the same pattern token participates on both sides of a guard.
+    fn access_at(
+        &mut self,
+        span: HirSourceSpan,
+        place: &flow::Place,
+        through: Option<flow::LoanId>,
+        expected: flow::Access,
+        in_role: impl Fn(usize) -> bool,
+    ) -> Result<(), &'static str> {
         let mut candidates = self.by_span.get(&span).into_iter().flatten().copied().filter(|index| {
-            !self.claimed.contains(index)
+            in_role(*index)
+                && !self.claimed.contains(index)
                 && matches!(&self.proof.graph.nodes[*index].event,
                 flow::Event::Access { place: actual, access, through: actual_through }
                     if actual == place && *access == expected && *actual_through == through)
@@ -771,6 +781,12 @@ impl SourceAccesses<'_, '_> {
         callee: &Spanned<Expr>,
         arguments: &[CallArg],
     ) -> Result<(), &'static str> {
+        if self.proof.facts.selected_length_input_call(expression.span).is_some() {
+            let [CallArg::Positional(receiver) | CallArg::Named(_, receiver)] = arguments else {
+                return Err("selected length hook has no single receiver");
+            };
+            return self.method_access(expression, receiver, &[], false);
+        }
         if self.proof.facts.held_function_call_target(expression.span).is_some() {
             if !matches!(callee.node, Expr::Ident(_)) {
                 self.expression(callee, false)?;
@@ -900,97 +916,6 @@ impl SourceAccesses<'_, '_> {
             }))
     }
 
-    /// Validate a declaration or whole binding replacement only after its actual initializer has been evaluated.
-    fn assignment(&mut self, assignment: &AssignmentStmt) -> Result<(), &'static str> {
-        let root = self
-            .proof
-            .facts
-            .resolved_write_identity(assignment.name_span, &assignment.name)
-            .ok_or("source assignment lacks a canonical target")?
-            .clone();
-        let mode = (root.declaration_span == assignment.name_span)
-            .then(|| self.proof.facts.protocols.explicit_local_modes.get(&root))
-            .flatten();
-        // A closure binding reads or borrows its captures where it is built; those events are its retained record's.
-        if let Expr::Closure(params, body) = &assignment.value.node {
-            return self.closure_binding(&root, &assignment.value, params, body);
-        }
-        if mode.is_none() && self.local_element_reference(assignment, &root)? {
-            return Ok(());
-        }
-        // A new unannotated local whose loan is its initializer call's result aliases a returned view: the call is
-        // evaluated, and the binding takes a borrow rather than a value. `?` takes a carried view out of its call.
-        if mode.is_none()
-            && root.declaration_span == assignment.name_span
-            && let Some(loans) = self.proof.graph.dependent_locals.get(&root)
-        {
-            let sources = match &assignment.value.node {
-                Expr::List(entries) => entries
-                    .iter()
-                    .filter_map(|entry| match entry {
-                        ListEntry::Element(value) => Some(self.proof.view_call_span(value)),
-                        ListEntry::Spread(_) => None,
-                    })
-                    .collect::<Vec<_>>(),
-                _ => vec![self.proof.view_call_span(&assignment.value)],
-            };
-            if loans.iter().any(|id| {
-                self.proof
-                    .graph
-                    .loans
-                    .get(id.0)
-                    .is_none_or(|loan| !sources.contains(&loan.span))
-            }) {
-                return Err("dependent local differs from its initializer call");
-            }
-            return self.expression(&assignment.value, false);
-        }
-        if mode.is_none()
-            && root.declaration_span == assignment.name_span
-            && let Some(id) = self.proof.graph.local_loans.get(&root)
-        {
-            let loan = self
-                .proof
-                .graph
-                .loans
-                .get(id.0)
-                .ok_or("returned view local has no result loan")?;
-            if loan.span != self.proof.view_call_span(&assignment.value) {
-                return Err("returned view local differs from its initializer call");
-            }
-            return self.expression(&assignment.value, false);
-        }
-        let source = self.place(&assignment.value)?;
-        if mode.is_some_and(|mode| matches!(mode.mode, OwnershipMode::Borrowed | OwnershipMode::BorrowedMut)) {
-            let id = self
-                .proof
-                .graph
-                .local_loans
-                .get(&root)
-                .ok_or("source alias lacks its retained loan")?;
-            let loan = self.proof.graph.loans.get(id.0).ok_or("source alias loan is absent")?;
-            if source
-                .as_ref()
-                .is_none_or(|(source, through)| source != &loan.source || *through != loan.parent)
-            {
-                return Err("source alias initializer differs from its checked storage");
-            }
-            return self.place_evaluation(&assignment.value);
-        }
-        if mode.is_some_and(|mode| mode.mode == OwnershipMode::Owned)
-            && let Some((source, _)) = &source
-        {
-            self.constrained.insert(source.root.clone());
-        }
-        self.expression(&assignment.value, true)?;
-        if mode.is_some()
-            || source.is_some_and(|(source, through)| through.is_some() || self.constrained.contains(&source.root))
-        {
-            self.constrained.insert(flow::Root::Binding(root.clone()));
-        }
-        self.name_write(root, assignment.binding, assignment.name_span)
-    }
-
     /// A closure binding reads or borrows its captures where it is built, so its graph events are its retained
     /// record's; the binding must be that record's local, and each capture must be a name the closure reads.
     fn closure_binding(
@@ -1089,72 +1014,6 @@ impl SourceAccesses<'_, '_> {
             }
         }
         Ok(true)
-    }
-
-    /// Traverse a match statement: a stored scrutinee is consumed unless it is fresh or a carrier loan holds it, each
-    /// guard is read before its arm, and the match reaches its end when any arm does.
-    fn match_statement(
-        &mut self,
-        scrutinee: &Spanned<Expr>,
-        arms: &[Spanned<crate::ast::MatchArm>],
-    ) -> Result<bool, &'static str> {
-        let consumes_stored_value = !fresh_match_scrutinee(scrutinee) && self.proof.carrier_loan(scrutinee).is_none();
-        self.expression(scrutinee, consumes_stored_value)?;
-        let mut reaches = false;
-        for arm in arms {
-            self.match_pattern_initializers(&arm.node.pattern)?;
-            if let Some(guard) = &arm.node.guard {
-                self.expression(guard, false)?;
-            }
-            reaches |= match &arm.node.body {
-                MatchBody::Expr(value) => {
-                    self.expression(value, false)?;
-                    true
-                }
-                MatchBody::Block(body) => self.block(body)?,
-            };
-        }
-        if !reaches {
-            return Ok(false);
-        }
-        Ok(true)
-    }
-
-    /// Account for whole-owner initialization on reentry to a match arm inside a loop. The event must name
-    /// this exact pattern's local and occur before its guard and body.
-    fn match_pattern_initializers(&mut self, pattern: &Spanned<crate::ast::Pattern>) -> Result<(), &'static str> {
-        use crate::ast::{Pattern, PatternArg};
-        match &pattern.node {
-            Pattern::Binding(name) | Pattern::MutBinding(name) if self.by_span.contains_key(&pattern.span) => {
-                let identity = self
-                    .proof
-                    .facts
-                    .resolved_write_identity(pattern.span, name)
-                    .filter(|identity| identity.kind == SemanticSourceTargetKind::Local)
-                    .ok_or("match initializer has no canonical local")?;
-                let place = flow::Place {
-                    root: flow::Root::Binding(identity.clone()),
-                    projection: Vec::new(),
-                };
-                self.known.insert(place.root.clone());
-                self.access(pattern.span, &place, None, flow::Access::Replace)?;
-            }
-            Pattern::Tuple(elements) => {
-                for element in elements {
-                    self.match_pattern_initializers(element)?;
-                }
-            }
-            Pattern::Constructor(_, arguments) => {
-                for argument in arguments {
-                    if let PatternArg::Positional(element) = argument {
-                        self.match_pattern_initializers(element)?;
-                    }
-                }
-            }
-            Pattern::Group(inner) => self.match_pattern_initializers(inner)?,
-            _ => {}
-        }
-        Ok(())
     }
 
     /// Traverse a return: a returned view borrows its source, a carried view returns its payload, and any other
@@ -1296,15 +1155,6 @@ impl SourceAccesses<'_, '_> {
                 self.expression(value, false)
             }
         }
-    }
-}
-
-/// Calls, methods and literals produce fresh match inputs; only a stored place consumes its checked value route.
-fn fresh_match_scrutinee(scrutinee: &Spanned<Expr>) -> bool {
-    match &scrutinee.node {
-        Expr::Call(..) | Expr::MethodCall(..) | Expr::Literal(_) => true,
-        Expr::Paren(inner) => fresh_match_scrutinee(inner),
-        _ => false,
     }
 }
 

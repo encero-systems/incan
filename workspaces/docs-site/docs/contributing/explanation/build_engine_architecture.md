@@ -319,7 +319,7 @@ The key model is `RecordKey(family, identity, identity_profile, origin, facet, c
 
 A rank is `(namespace order, stage, group order)`, carried as `ProducerRank`.
 
-- **Namespace order** is the import DAG of the captured epoch. Admitted frozen namespaces are final on admission and rank before every editable namespace. Circular imports stay refused (DD-0012, decision 4).
+- **Namespace order** is the import graph of the captured epoch with each mutually importing component collapsed to one rank. Admitted frozen namespaces are final on admission and rank before every editable namespace. Modules may import each other when resolving a requested name does not repeat a name link. Declarations within that component follow their own dependency order, with joint evaluation reserved for the semantic cycles below.
 - **Stage** is the table's order.
 - **Group order** is the condensation order of a joint group's dependency cycle, supplied by the compiler.
 

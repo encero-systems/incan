@@ -129,7 +129,7 @@ def release_resolution(report: str, lock: OvenLock, closure: str, target: str, u
         reuse: ReleaseRegistryReuse = release_registry_reuse(lock, registry, upstream, target, profile)?
         roots[profile] = JsonValue.array([JsonValue.string(entry) for entry in reuse.root_entries()])
     document = JsonValue.parse(report).and_then((value) => value.expect_object()).map_err((error) => error.message())?
-    mut fields = document
+    mut fields = document.clone()
     fields["reused_roots"] = JsonValue.object(roots)
     return json_text(JsonValue.object(fields))
 

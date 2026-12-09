@@ -677,6 +677,18 @@ impl MutationFacts {
     }
 }
 
+impl MutationFacts {
+    /// Return whether the checked ordinary argument can receive caller-visible writes. Detached and immutable
+    /// arguments are read into independent storage when the mutation check permits the call.
+    pub(super) fn mut_argument_writes_through(&self, span: Span, slot: usize) -> Option<bool> {
+        self.pending
+            .iter()
+            .rev()
+            .find(|argument| argument.span == span && argument.position == slot + 1)
+            .map(|argument| matches!(argument.place, ArgumentPlace::Mutable { .. }))
+    }
+}
+
 impl MutationLocal {
     /// Move the prepared callable frame into its statement writer without giving the declaration producer its
     /// body effects. The frame returns when that writer closes; the known-body contribution stays with the body.

@@ -1018,8 +1018,8 @@ impl TypeChecker {
         field: &str,
         span: Span,
     ) -> ResolvedType {
-        if let Some(element) = field.parse::<usize>().ok().and_then(|index| elements.get(index)) {
-            return element.clone();
+        if let Some(slot) = crate::typechecker::helpers::tuple_field_slot(field, elements.len()) {
+            return elements[slot].clone();
         }
         self.errors
             .push(errors::missing_field(&self.diagnostic_type(ty), field, span));

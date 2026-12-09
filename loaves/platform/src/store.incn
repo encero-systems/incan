@@ -74,20 +74,16 @@ from crate.store.manifest import MANIFEST_SCHEMA, VIEW_KEY_WORD, VIEW_ROOT_WORD,
 pub from crate.store.manifest import manifest_path
 from crate.store.path import StorePath as Path
 from crate.store.pending import pending_writes
+from crate.store.request_reads import frame_address, observed_frame, requested_frame, retain_frame
+pub from crate.store.request_reads import (
+    FrameRead, Lookup, begin_request_reads, end_request_reads, measure_frame_reads, finish_frame_reads,
+)
 
 const FORMAT: str = "incan.segment-store/4"
 # A store written before index packs; this version reads its page files, and its first commit marks it with `FORMAT`.
 const PAGE_FILE_FORMAT: str = "incan.segment-store/3"
 const STORE_ID_LENGTH: int = 32
 pub const HOME_VIEW: str = "home"
-
-pub enum Lookup:
-    """What a snapshot holds under one full key; a found value is a view inside its segment, not a copy."""
-
-    Found(MappedView)
-    Deleted
-    Absent
-
 
 pub model PresentBinding:
     """Selected value bytes and the authenticated revision, complete value digest and selected index path."""
@@ -201,58 +197,6 @@ pub model ReadCounts:
 static counted: dict[str, int] = {}
 
 
-pub model FrameRead:
-    """A physical store frame authenticated during an explicitly measured operation."""
-    pub key: str
-    pub revision: str
-    pub reads: int
-    pub frame_bytes: int
-    pub value_bytes: int
-
-
-class FrameReadMeasurement:
-    """Measure repeated reads by frame revision only inside the active observation."""
-    active: bool = false
-    frames: Dict[str, FrameRead] = {}
-
-    pub def start(mut self, enabled: bool) -> None:
-        """Discard any prior counts and enable this process-local observation when requested."""
-        self.frames = {}
-        self.active = enabled
-
-    pub def record(mut self, key: str, location: Location, value_size: int) -> None:
-        """Count one authenticated read by frame revision during the active observation."""
-        if self.active:
-            revision = hexlify(location.digest)
-            if revision in self.frames:
-                previous = self.frames[revision]
-                self.frames[revision] = FrameRead(key=key, revision=revision, reads=previous.reads + 1,
-                    frame_bytes=location.length, value_bytes=value_size)
-            else:
-                self.frames[revision] = FrameRead(key=key, revision=revision, reads=1,
-                    frame_bytes=location.length, value_bytes=value_size)
-
-    pub def finish(mut self) -> list[FrameRead]:
-        """Stop the observation and drain its counts in frame-revision order."""
-        self.active = false
-        result = [self.frames[revision] for revision in sorted([value for value in self.frames.keys()])]
-        self.frames = {}
-        return result
-
-
-static frame_measurement: FrameReadMeasurement = FrameReadMeasurement()
-
-
-pub def measure_frame_reads(enabled: bool) -> None:
-    """Begin a scoped observation of exact authenticated frames for a request that asked for proof."""
-    frame_measurement.start(enabled)
-
-
-pub def finish_frame_reads() -> list[FrameRead]:
-    """End observation, returning exact logical keys, physical revisions, counts and byte sizes."""
-    return frame_measurement.finish()
-
-
 pub def store_identity(root: Path) -> Result[str, StoreError]:
     """Return the physical store's persistent identity, provisioning it once under the store lifecycle lock."""
     ensure_directory(root)?
@@ -328,7 +272,7 @@ pub class SnapshotAdmission:
     pub def open(mut self, view: str = HOME_VIEW) -> Result[Snapshot, StoreError]:
         """Select CURRENT for each open and reuse its inventory only while its generation and digest match."""
         selected = open_snapshot(self.root, view, self.manifest)?
-        mut manifest = selected
+        mut manifest = selected.clone()
         manifest.pin = None
         self.manifest = Some(manifest)
         return Ok(selected)
@@ -385,7 +329,7 @@ pub def view_snapshot(selected: Snapshot, name: str) -> Result[Snapshot, StoreEr
     """Select another virtual view of the same immutable generation without rereading CURRENT."""
     check_view_key(name)?
     if selected.view == name:
-        mut held = selected
+        mut held = selected.clone()
         if held.generation > 0 and held.index != "" and held.pin is None:
             held.pin = Some(Rc.new(lease(held)?))
         return Ok(held)
@@ -634,8 +578,13 @@ pub def read_frame(root: Path, key: str, location: Location) -> Result[Lookup, S
     Compare the frame's key where it lies and keep a found value as a view inside the segment.
     """
     path = root.joinpath("segments").joinpath(f"{location.segment}.seg")
+    address = frame_address(path, key, location)
+    if let Some(selected) = requested_frame(address):
+        return Ok(selected)
     mapped = path.store_map_read().map_err((error) => failure("integrity", path.value, error.message()))?
-    return read_placed_frame(path, mapped, key, location)
+    selected = read_placed_frame(path, mapped, key, location)?
+    retain_frame(address, selected)
+    return Ok(selected)
 
 
 pub def read_frame_cached(
@@ -643,12 +592,17 @@ pub def read_frame_cached(
 ) -> Result[Lookup, StoreError]:
     """Reuse immutable segment mappings within one leased request, retaining at most 32 segments."""
     path = root.joinpath("segments").joinpath(f"{location.segment}.seg")
-    if let Some(mapped) = mappings.get(location.segment):
-        return read_placed_frame(path, mapped, key, location)
-    mapped = path.store_map_read().map_err((error) => failure("integrity", path.value, error.message()))?
-    if len(mappings) < 32:
+    address = frame_address(path, key, location)
+    if let Some(selected) = requested_frame(address):
+        return Ok(selected)
+    mut mapped = match mappings.get(location.segment):
+        Some(selected) => selected
+        None => path.store_map_read().map_err((error) => failure("integrity", path.value, error.message()))?
+    if len(mappings) < 32 and location.segment not in mappings:
         mappings[location.segment] = mapped
-    return read_placed_frame(path, mapped, key, location)
+    selected = read_placed_frame(path, mapped, key, location)?
+    retain_frame(address, selected)
+    return Ok(selected)
 
 
 def read_placed_frame(path: Path, mapped: Borrowed[MappedFile], key: str, location: Location) -> Result[Lookup, StoreError]:
@@ -669,10 +623,10 @@ def read_placed_frame(path: Path, mapped: Borrowed[MappedFile], key: str, locati
             if found != key:
                 return Err(failure("integrity", path.value, "frame holds another key"))
     if location.tombstone:
-        frame_measurement.record(key, location, 0)
+        observed_frame(key, location, 0)
         return Ok(Lookup.Deleted)
     value = part(path, frame.slice(8 + size, frame.len() - 8 - size), "frame key runs past the frame")?
-    frame_measurement.record(key, location, value.len())
+    observed_frame(key, location, value.len())
     return Ok(Lookup.Found(value))
 
 
@@ -913,10 +867,10 @@ pub class PublicationOrder:
         if len(transactions) == 0:
             return Err(failure("format", "transaction", "an empty group has no selected view"))
         transaction_id = transactions[0].id
-        root = self.root
+        root = self.root.clone()
         if transactions[0].root.placement != root.placement or transactions[0].root.value != root.value:
             return Err(failure("format", "transaction", "a group needs the publication's store"))
-        mut selected_view = transactions[0].view
+        mut selected_view = transactions[0].view.clone()
         if execution_view != "":
             selected_view = execution_view
         latest = self.open(selected_view)?
@@ -1131,7 +1085,7 @@ def publish_switch(
     sync_graph(manifest)?
     publication_boundary("objects-ordered")
     # The manifest is the pin's durable descriptor; its live OS lock precedes visibility.
-    mut returned_view = latest.view
+    mut returned_view = latest.view.clone()
     if execution_view != "":
         returned_view = execution_view
     mut selected_index = ""
@@ -1172,7 +1126,7 @@ pub def claim(root: Path, key: str) -> Result[LockGuard, StoreError]:
 
 def pinned_publication(view: Snapshot, name: str) -> Result[Publication, StoreError]:
     """Acquire a selected generation's lease before its acknowledgment; an unpinned commit retains its selected view."""
-    mut selected = view
+    mut selected = view.clone()
     if name == "":
         if selected.pin is None:
             selected.pin = Some(Rc.new(lease(selected)?))

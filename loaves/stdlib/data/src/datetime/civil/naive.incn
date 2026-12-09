@@ -252,7 +252,7 @@ pub model Date with OrdinalKey:
         if days < 1 - ordinal or days > _days_before_year(_MAX_CIVIL_YEAR + 1) - ordinal:
             return raise_value_error(_CIVIL_YEAR_ERROR)
         mut out = Date(year=self.year, month=self.month, day=self.day)
-        mut remaining = days
+        mut remaining = days.clone()
         while remaining > 0:
             out = out._next_day()
             remaining -= 1
@@ -361,7 +361,7 @@ pub model Date with OrdinalKey:
         Returns:
             `1` for January 1.
         """
-        mut total = self.day
+        mut total = self.day.clone()
         mut month = 1
         while month < self.month:
             total += days_in_month(self.year, month)
@@ -957,7 +957,7 @@ pub def _strftime_datetime_inner(datetime: DateTime, offset: FixedOffset, has_of
 
 def _format_date_directive(date: Date, directive: str, padding: str) -> Result[str, DateTimeError]:
     """Format one date directive under its padding flag (`%e` pads with spaces by default); others are refused."""
-    mut actual_padding = padding
+    mut actual_padding = padding.clone()
     match directive:
         "Y" => return Ok(_format_padded(date.year, 4, actual_padding))
         "y" => return Ok(_format_padded(date.year % 100, 2, actual_padding))
@@ -1054,9 +1054,9 @@ pub def _strptime_temporal(
 
 def _resolve_parsed_date(fields: _StrptimeFields) -> Result[Date, DateTimeError]:
     """Resolve ordinal, calendar-week and ISO-week fields in their original precedence and refusal order."""
-    mut year = fields.year
-    mut month = fields.month
-    mut day = fields.day
+    mut year = fields.year.clone()
+    mut month = fields.month.clone()
+    mut day = fields.day.clone()
     if fields.ordinal_day != 0:
         ordinal_date = _date_from_ordinal(year, fields.ordinal_day)?
         month = ordinal_date.month
@@ -1135,7 +1135,7 @@ def _date_from_calendar_week(
     """
     jan1 = Date.from_fields(year, 1, 1)?
     mut first_day_index = jan1.weekday()
-    mut day_index = iso_weekday
+    mut day_index = iso_weekday.clone()
     if starts_monday:
         first_day_index -= 1
         day_index -= 1
@@ -1151,8 +1151,8 @@ def _date_from_calendar_week(
 
 def _date_from_year_ordinal_offset(year: int, ordinal: int) -> Result[Date, DateTimeError]:
     """Return day `ordinal` of `year`, carrying an ordinal below 1 or past the year's end into an adjacent year."""
-    mut target_year = year
-    mut target_ordinal = ordinal
+    mut target_year = year.clone()
+    mut target_ordinal = ordinal.clone()
     while target_ordinal < 1:
         target_year -= 1
         if is_leap_year(target_year):

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use incan_driver::modules::{
     SourceFileSurface, collect_modules_detailed_with_session, collect_source_graph_reads, source_file_surface,
 };
-use incan_driver::session::CompilationSession;
+use incan_driver::session::{CompilationSession, imported_rust_paths};
 use incan_driver::sources::captured_source_options;
 use incan_driver::unit::UnitDescription;
 use incan_frontend::ast::{Declaration, ImportKind};
@@ -95,6 +95,7 @@ fn surface_digest(surface: &SourceFileSurface, module: &ParsedModule) -> String 
         "modules": surface.modules,
         "absent": surface.absent,
         "imports": module_crate_requests(module),
+        "rust_items": imported_rust_paths(std::slice::from_ref(module)),
     });
     format!("{:x}", Sha256::digest(document.to_string().as_bytes()))
 }

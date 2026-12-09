@@ -141,18 +141,37 @@ pub(in crate::typechecker) fn same_checked_value_type_in(
 }
 
 impl TypeCheckInfo {
-    /// Retain the checked binary equality's exact canonical method and its single receiver-first slot. A selected
-    /// operator without that header cannot take a source flow route intended for a Boolean comparison.
-    pub(super) fn selected_equality_input_call(&self, span: crate::ast::Span) -> Option<&InputCall> {
+    /// Identify the selected source length hook and its exact checked receiver slot.
+    pub(super) fn selected_length_input_call(&self, span: crate::ast::Span) -> Option<&InputCall> {
         let call = self.protocols.explicit_input_calls.get(&span)?;
         let dispatch = self.resolved_operator_call(span)?;
+        (dispatch.kind == crate::typechecker::ResolvedOperatorKind::Len
+            && self.resolved_identity(span) == Some(&call.callee)
+            && call.receiver.is_some()
+            && call.parameters.is_empty())
+        .then_some(call)
+    }
+
+    /// Retain a selected Boolean comparison's exact canonical method and its single receiver-first slot.
+    pub(super) fn selected_comparison_input_call(
+        &self,
+        span: crate::ast::Span,
+    ) -> Option<(ComparisonDunderId, &InputCall)> {
+        let call = self.protocols.explicit_input_calls.get(&span)?;
+        let dispatch = self.resolved_operator_call(span)?;
+        let comparison = magic_methods::comparison_from_str(&dispatch.method)?;
         (dispatch.kind == crate::typechecker::ResolvedOperatorKind::Binary
-            && magic_methods::comparison_from_str(&dispatch.method) == Some(ComparisonDunderId::Eq)
             && self.expr_type(span) == Some(&crate::symbols::ResolvedType::Bool)
             && self.resolved_identity(span) == Some(&call.callee)
             && call.receiver.is_some()
             && call.parameters.len() == 1)
-            .then_some(call)
+            .then_some((comparison, call))
+    }
+
+    /// Match the exact subject of the existing executable equality proof.
+    pub(super) fn selected_equality_input_call(&self, span: crate::ast::Span) -> Option<&InputCall> {
+        let (comparison, call) = self.selected_comparison_input_call(span)?;
+        (comparison == ComparisonDunderId::Eq).then_some(call)
     }
 
     /// Identify the standard Eq equality selected for an operator. The canonical declaration ties it to its stdlib

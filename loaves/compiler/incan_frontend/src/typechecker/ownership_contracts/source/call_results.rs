@@ -67,14 +67,14 @@ pub(in crate::typechecker::ownership_contracts) fn call_result_projection<'a>(
 
 /// Select the checked identity for one stored projection.
 ///
-/// Ordinary fields carry their canonical `Field` identity. A newtype's physical `.0` slot deliberately carries the
-/// canonical `Newtype` owner used by Body IR, so accept it only when the exact member spelling and the base
-/// expression's checked root nominal identity agree. Computed properties never become stored projections.
+/// Ordinary fields carry their canonical `Field` identity. A newtype's physical slot carries the declaration
+/// identity used by Body IR, including generic instantiations reached through an imported field.
+/// A computed property has no stored projection.
 pub(in crate::typechecker::ownership_contracts) fn stored_projection_identity<'a>(
     facts: &'a TypeCheckInfo,
     expression: &Spanned<Expr>,
 ) -> Option<&'a CanonicalSymbolId> {
-    let Expr::Field(base, member) = &expression.node else {
+    let Expr::Field(_, member) = &expression.node else {
         return None;
     };
     if facts.computed_property_access(expression.span).is_some() {
@@ -84,19 +84,24 @@ pub(in crate::typechecker::ownership_contracts) fn stored_projection_identity<'a
     if identity.kind == SemanticSourceTargetKind::Field {
         return Some(identity);
     }
-    if member != "0"
-        || identity.namespace != SymbolNamespace::OrdinaryLexical
-        || identity.kind != SemanticSourceTargetKind::Newtype
-        || facts
-            .expressions
-            .expression_type_identities
-            .get(&base.span)
-            .and_then(|identities| identities.get(&Vec::new()))
-            != Some(identity)
-    {
+    facts.checked_newtype_slot_owner(member, expression.span)
+}
+
+/// The checked ordinal of a builtin tuple projection. The type and exact result are recorded by field checking.
+pub(in crate::typechecker::ownership_contracts) fn stored_tuple_field(
+    facts: &TypeCheckInfo,
+    expression: &Spanned<Expr>,
+) -> Option<usize> {
+    let Expr::Field(base, member) = &expression.node else {
         return None;
+    };
+    let mut ty = facts.expr_type(base.span)?;
+    while let ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) = ty {
+        ty = inner;
     }
-    Some(identity)
+    let elements = ty.tuple_elements()?;
+    let slot = crate::typechecker::helpers::tuple_field_slot(member, elements.len())?;
+    (facts.expr_type(expression.span) == elements.get(slot)).then_some(slot)
 }
 
 /// Authenticate a direct method result before its checked newtype `.0` slot is treated as a fresh value. Ordinary

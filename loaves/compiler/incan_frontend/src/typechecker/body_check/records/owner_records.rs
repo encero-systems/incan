@@ -201,7 +201,7 @@ impl TypeChecker {
         }
         let identity = if self.graph_body_records.ranked_owner().is_some() {
             program
-                .and_then(|program| SemanticNodeBindings::new(self, program, owner).ok())
+                .and_then(|program| SemanticNodeBindings::declaration(self, program, owner).ok())
                 .map(|nodes| nodes.owner().render_compact())
         } else {
             // The regular checker already entered the callable's declared signature. Its stable identity
@@ -224,6 +224,17 @@ impl TypeChecker {
         program: &Program,
         owner: Span,
     ) -> Result<bool, NodeBindingError> {
+        if self.graph_body_records.ranked_owner().is_some() {
+            let Ok(header) = SemanticNodeBindings::declaration(self, program, owner) else {
+                return Ok(false);
+            };
+            if !self
+                .graph_body_records
+                .allows_ranked_summary(&header.owner().render_compact())
+            {
+                return Ok(false);
+            }
+        }
         let nodes = SemanticNodeBindings::new(self, program, owner)?;
         let identity = nodes.owner().render_compact();
         let Some(selected) = self.graph_body_records.get(&identity)? else {

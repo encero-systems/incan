@@ -41,6 +41,20 @@ impl Builder<'_> {
                 Some(path),
             ));
         }
+        if matches!(expression.node, Expr::Field(..) | Expr::Index(..))
+            && let Some((incoming, path)) = self.projected_view_place(expression, incoming.clone())?
+        {
+            return Ok((
+                RetainedResult {
+                    incoming,
+                    loans: path.through.into_iter().collect(),
+                },
+                Some(path),
+            ));
+        }
+        if let Some(result) = self.retained_projection(expression, incoming.clone())? {
+            return Ok((result, None));
+        }
         if let Some(relation) = self.call_relation(expression)? {
             if !relation.component.is_empty() && relation.carried.is_none() {
                 let (incoming, loans) = self.evaluate_aggregate_view_call(expression, relation, incoming)?;
@@ -61,9 +75,9 @@ impl Builder<'_> {
                 .map(|result| (result, None));
         }
         if let Some(relation) = self.native_result_relation(expression)? {
-            let (incoming, loans) = self.evaluate_native_result(expression, &relation, incoming)?;
+            let (incoming, loans) = self.evaluate_native_input(expression, &relation, incoming)?;
             let place = match loans.as_slice() {
-                [loan] if relation.carried.is_none() => Some(Path {
+                [loan] if relation.holds_direct_loan() => Some(Path {
                     place: self.graph.loans[loan.0].source.clone(),
                     through: Some(*loan),
                 }),
@@ -84,7 +98,16 @@ impl Builder<'_> {
             let loans = self.closures[&closure].iter().filter_map(|path| path.through).collect();
             return Ok(value(self.expression(expression, incoming, false)?, loans));
         }
-        if (self.checker.type_holds_borrow(ty) || self.checker.type_holds_native_loan(ty))
+        if !self.graph.dependent_locals.is_empty()
+            && let Some(place) = self.optional_place(expression)?
+        {
+            let loans = self.graph.stored_dependencies(&place.place);
+            if !loans.is_empty() {
+                let loans = loans.to_vec();
+                return Ok(value(self.expression(expression, incoming, consume)?, loans));
+            }
+        }
+        if (self.checker.type_holds_borrow(ty) || self.checker.type_holds_source_storage_loan(ty))
             && !self
                 .checker
                 .native_result_is_independent(super::super::super::builtins::view_call(expression).span)
@@ -100,7 +123,7 @@ impl Builder<'_> {
 
     /// Lend the input's checked place or give its evaluated value storage bounded by this call. A direct view
     /// still lends its source place. A temporary holding a dependent value keeps the value's loans separately.
-    pub(super) fn borrowed_call_input(
+    pub(in crate::typechecker::ownership_contracts::source) fn borrowed_call_input(
         &mut self,
         expression: &Spanned<Expr>,
         invocation: Span,

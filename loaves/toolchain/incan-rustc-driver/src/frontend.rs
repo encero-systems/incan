@@ -35,7 +35,7 @@ use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOr
 
 mod callable_crumb;
 mod callable_products;
-mod checked_program;
+pub(crate) mod checked_program;
 mod declaration_validation;
 pub(crate) mod decoded_pages;
 mod graph_body_output;
@@ -233,17 +233,10 @@ pub(crate) struct Dependencies {
 }
 
 impl Dependencies {
-    /// Read shipped ABI caches first, retaining bounded fallback results under the installed native generation.
-    pub(crate) fn rust_facts(&self, unit: &UnitDescription, sysroot: &Path) -> RustFactsSetup {
+    /// Select the frozen Rust record sets from this unit's authenticated native dependencies.
+    pub(crate) fn rust_facts(&self) -> RustFactsSetup {
         RustFactsSetup {
             caches: self.rust_abi.clone(),
-            source: Some(std::sync::Arc::new(crate::rust_facts::RustcFacts {
-                unit: unit.clone(),
-                sysroot: sysroot.to_path_buf(),
-                target: self.compilation_target(),
-                externs: self.externs.clone(),
-                search: self.directories.clone(),
-            })),
         }
     }
 
@@ -540,7 +533,7 @@ mod plan_record_option_tests {
 #[cfg(test)]
 mod provider_count_tests;
 
-/// Run one ordinary signature reader in the real compiler environment and publish only that owner's two Crumb values.
+/// Run one reader against its declaration environment and settled summaries, or name the missing summary keys.
 pub(crate) fn check_ranked_reader(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let [unit, sysroot, demand_path, output, options @ ..] = arguments else {
         return Err("usage: --check-ranked-reader UNIT SYSROOT DEMAND DIRECTORY [compiler options]".into());
@@ -551,10 +544,16 @@ pub(crate) fn check_ranked_reader(arguments: &[String]) -> Result<(), Box<dyn st
         return Err("ranked reader requires a bounded work page".into());
     }
     let demand = internal_models::decode_demand_page(&std::fs::read(path)?)?;
-    let [owner, triggers @ ..] = demand.keys.as_slice() else {
+    let [owner, summaries @ ..] = demand.keys.as_slice() else {
         return Err("empty ranked reader work".into());
     };
-    if owner.family != "ranked-reader" || triggers.is_empty() || triggers.iter().any(|key| key.origin != owner.origin) {
+    if owner.family != "ranked-reader"
+        || summaries.iter().any(|key| {
+            key.origin != owner.origin
+                || key.identity == owner.identity
+                || !matches!(key.family.as_str(), "local" | "final")
+        })
+    {
         return Err("ranked reader demand has incomplete authority".into());
     }
     if Path::new(&owner.facet)
@@ -565,26 +564,36 @@ pub(crate) fn check_ranked_reader(arguments: &[String]) -> Result<(), Box<dyn st
     }
     let unit = UnitDescription::read(Path::new(unit)).map_err(|error| error.message)?;
     let deps = dependencies(&unit, options)?;
-    let rust = deps.rust_facts(&unit, Path::new(sysroot));
+    let rust = deps.rust_facts();
     let records = deps.graph_body_records();
-    let module = owner.facet.clone();
-    let identity = owner.identity.clone();
-    let Some(fields) = incan_frontend::compiler_stack::run_on_compiler_stack(move || {
-        incan_driver::check::ranked_reader(&unit, &rust, records, &module, &identity)
-    })
-    .map_err(|error| error.message)?
-    else {
-        std::fs::write(Path::new(output).join("unavailable"), b"missing-settled-peer")?;
-        return Ok(());
-    };
-    if graph_body_output::uses_method_dispatch(&fields) {
-        // The standalone protocol currently carries only checker products. The ordinary compile also returns
-        // the resolver's candidate set and can authenticate the caller and its membership together.
-        std::fs::write(Path::new(output).join("unavailable"), b"missing-settled-peer")?;
+    let output = PathBuf::from(output);
+    let missing = summaries
+        .iter()
+        .filter(|key| !records.offers_summary(&key.identity))
+        .cloned()
+        .collect::<Vec<_>>();
+    if !missing.is_empty() {
+        let page = internal_models::encode_demand_page(&internal_models::DemandPage { keys: missing })?;
+        std::fs::write(output.join("prerequisites.crumb"), page)?;
         return Ok(());
     }
+    let summaries = summaries.iter().map(|key| key.identity.clone()).collect();
+    let module = owner.facet.clone();
+    let identity = owner.identity.clone();
+    let fields = incan_frontend::compiler_stack::run_on_compiler_stack(move || {
+        incan_driver::check::ranked_reader(&unit, &rust, records, &module, &identity, summaries)
+    })
+    .map_err(|error| error.message)?;
+    if graph_body_output::uses_method_dispatch(&fields) {
+        let mut rows = graph_body_output::method_lookup_rows(&fields)
+            .filter(|rows| !rows.is_empty())
+            .ok_or("ranked reader has no complete method lookup evidence")?;
+        rows.sort_unstable();
+        rows.dedup();
+        let encoded = internal_models::encode_method_lookups(&rows)?;
+        std::fs::write(output.join(internal_models_native::LOOKUP_FILE), encoded)?;
+    }
     let records = graph_body_output::encoded_body_value(&owner.facet, &fields).map_err(|refusal| refusal.reason)?;
-    let output = Path::new(output);
     std::fs::write(output.join("declaration.crumb"), &records.declaration)?;
     std::fs::write(output.join("local.crumb"), &records.local)?;
     std::fs::write(output.join("final.crumb"), &records.final_value)?;
@@ -635,7 +644,7 @@ fn check_compilation_source(
     collect_codegraph: bool,
 ) -> Result<CheckedProgram, Box<dyn std::error::Error>> {
     let parent = tracing::Span::current();
-    let checked = incan_frontend::compiler_stack::run_on_compiler_stack(move || {
+    let check = incan_frontend::loaf_index::InstalledRecordReads::on_current_activation(move || {
         let _parent = parent.enter();
         receipt.checked_warnings(|| {
             checked_modules(
@@ -650,6 +659,7 @@ fn check_compilation_source(
             )
         })
     });
+    let checked = incan_frontend::compiler_stack::run_on_compiler_stack(check);
     match checked {
         Ok(program) => Ok(program),
         Err(error) => {

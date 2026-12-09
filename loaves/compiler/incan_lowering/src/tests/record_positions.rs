@@ -244,11 +244,11 @@ fn finalization_matches_every_carried_frame_before_reusing_capture() -> Result<(
     let finalize = |reused: bool, frames: &[Function]| {
         finalized_plan_product(&text, &key, &function, reused, Vec::new(), &nodes, frames, &captured)
     };
-    assert!(finalize(false, &[frame.clone()])?.0 == captured);
-    assert!(finalize(true, &[frame])?.0 == captured);
+    assert!(finalize(false, &[frame.clone()])? == captured);
+    assert!(finalize(true, &[frame])? == captured);
     let changed = positioned("helper", &owner, 12, 11);
     assert!(finalize(true, &[changed.clone()]).is_err());
-    let replaced = finalize(false, &[changed])?.0;
+    let replaced = finalize(false, &[changed])?;
     assert!(replaced != captured);
     assert!(file_access::read_file(&path)? == replaced);
     let _ = std::fs::remove_dir_all(&directory);

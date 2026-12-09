@@ -65,6 +65,8 @@ pub enum SourceFamily(str):
     DeclarationSignature = "declaration-signature"
     OwnerSpan = "owner-span"
     ProviderCallShape = "provider-call-shape"
+    DeclarationLookup = "declaration-lookup"
+    LibraryDeclaration = "library-declaration"
     Positioned = "source-positioned"
     OwnerPlacement = "owner-placement"
     Raw = "source-raw"
@@ -86,6 +88,8 @@ pub enum SourceFamily(str):
             SourceFamily.DeclarationSignature => return PlanReading.Read
             SourceFamily.OwnerSpan => return PlanReading.Read
             SourceFamily.ProviderCallShape => return PlanReading.RecheckedOnHit
+            SourceFamily.DeclarationLookup => return PlanReading.Read
+            SourceFamily.LibraryDeclaration => return PlanReading.Read
             SourceFamily.Positioned => return PlanReading.Positions
             SourceFamily.OwnerPlacement => return PlanReading.Positions
             SourceFamily.Raw => return PlanReading.Unread
@@ -311,7 +315,7 @@ class SourceProjector:
                         record = owners[owner_index]
                         marks.add_scope_binding(record.key.facet)
                         relative = record.start - boundary.start
-                        mut offset = byte_start
+                        mut offset = byte_start.clone()
                         if relative != 0:
                             offset += len(text[:relative].encode("utf-8"))
                         # The parser's dedent span reaches the next declaration or EOF, including separating newlines.
@@ -403,13 +407,10 @@ pub def owner_span_key(origin: str, path: str, name: str) -> RecordKey:
     return source_key(SourceFamily.OwnerSpan, origin, path, name)
 
 
-pub def compiler_generation_record(origin: str, compiler: str, rust_facts: str = "") -> SourceProjectionRecord:
-    """
-    The checking generation for this origin: its compiler and the admitted Rust facts context. The same key lets
-    the first request with Rust evidence reach and retire receipts that witnessed only the compiler.
-    """
+pub def compiler_generation_record(origin: str, compiler: str) -> SourceProjectionRecord:
+    """The compiler generation used across checked owners in this origin."""
     key = source_key(SourceFamily.CompilerGeneration, origin, "toolchain", "compiler")
-    return SourceProjectionRecord(key=key, text=f"{compiler}\nrust-facts {rust_facts}", start=0, end=0)
+    return SourceProjectionRecord(key=key, text=compiler, start=0, end=0)
 
 
 pub def project_source(
@@ -579,7 +580,7 @@ pub def owner_census_key(origin: str, path: str) -> RecordKey:
 
 pub def signature_record(owner: Borrowed[SourceProjectionRecord]) -> SourceProjectionRecord:
     """Project one declaration's header without its implementation, preserving its kind-qualified source owner."""
-    mut key = owner.key
+    mut key = owner.key.clone()
     key.family = SourceFamily.DeclarationSignature.value()
     surface = match key.facet.startswith("class:"):
         true => class_declaration_surface(owner.text)
@@ -681,7 +682,7 @@ def class_declaration_surface(source: str) -> str:
 
 def callable_declaration(line: str) -> bool:
     """Recognize the callable declaration forms whose indented bodies do not contribute to checked signatures."""
-    mut header = line
+    mut header = line.clone()
     for prefix in ["pub ", "async "]:
         if header.startswith(prefix):
             header = header[len(prefix):]

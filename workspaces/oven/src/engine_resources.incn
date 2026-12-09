@@ -459,7 +459,7 @@ pub class CoordinatorResources:
         """
         for index in range(len(self.active)):
             if self.active[index].holder == holder:
-                mut reservation = self.active[index]
+                mut reservation = self.active[index].clone()
                 if reservation.process > 0:
                     reservation.sample(now)
                 self.active = [held for held in self.active if held.holder != holder]

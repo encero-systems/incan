@@ -21,7 +21,7 @@ pub def projection_cache(
     mut projections: Dict[str, SourceProjection],
 ) -> Result[Dict[str, SourceProjection], str]:
     """Complete the request's projection table for its compiler evidence and move the table into publication."""
-    mut modules = lookup_modules
+    mut modules = lookup_modules.clone()
     for namespace in outputs.namespaces:
         modules.add(namespace.module)
         for dependency in namespace.dependencies:

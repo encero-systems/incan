@@ -354,6 +354,12 @@ impl CheckedInputBody<'_> {
         execution: &[usize],
         seen: &mut SourceCoverage,
     ) -> Result<(), &'static str> {
+        if self.facts.selected_length_input_call(expression.span).is_some() {
+            let [CallArg::Positional(receiver) | CallArg::Named(_, receiver)] = arguments else {
+                return Err("selected length hook has no single receiver");
+            };
+            return self.visit_method_operation(expression, receiver, &[], parameters, execution, seen);
+        }
         self.visit_operation_expression(callee, parameters, execution, seen)?;
         let builtin = self.facts.resolved_builtin_call(expression.span);
         let mut operands = Vec::new();

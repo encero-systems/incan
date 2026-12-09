@@ -113,6 +113,7 @@ impl TypeChecker {
         let nested = std::mem::take(&mut previous.nested);
         let mut diagnostics = std::mem::take(&mut previous.diagnostic_slots);
         let mut warnings = std::mem::take(&mut previous.warning_slots);
+        let rust_record_reads = std::mem::take(&mut previous.rust_record_reads);
 
         // ---- Resume post-body declaration work ----
         let scope = BodyCheckScope::enter(self);
@@ -129,6 +130,7 @@ impl TypeChecker {
         completed.kind = LocalOwnerKind::Declaration;
         completed.order = order;
         completed.nested.extend(nested);
+        completed.rust_record_reads.extend(rust_record_reads);
         diagnostics.append(&mut completed.diagnostic_slots);
         warnings.append(&mut completed.warning_slots);
         completed.diagnostic_slots = diagnostics;

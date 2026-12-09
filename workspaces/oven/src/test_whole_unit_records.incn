@@ -12,6 +12,7 @@ from std.hash import sha256
 from std.json import JsonValue
 from std.vocab import VocabRegistration, registration_metadata
 from pub::internal_models import NamespaceAtom, NamespaceField, decode_callable_inventory, decode_executable_owner_frame
+from pub::internal_models.checker_records import CHECKER_PROFILE
 from checked_vocabulary import project_vocabulary
 from driver_command import driver_command
 from features import FeatureRequest
@@ -570,7 +571,7 @@ def verify_typed_callable_owner(project: Path) -> Result[None, str]:
     root = project.joinpath("target/incan/loaves/graphlib/.products")
     mut inventories: list[Path] = []
     for context in io_result(root.iterdir())?:
-        profile = context.joinpath("incan.checker-free-functions/23")
+        profile = context.joinpath(CHECKER_PROFILE)
         if not profile.is_dir():
             continue
         for entry in io_result(profile.iterdir())?:

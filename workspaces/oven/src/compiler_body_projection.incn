@@ -354,7 +354,7 @@ def interface_families() -> list[str]:
     return [SourceFamily.DeclarationSignature.value(), SourceFamily.Header.value()]
 
 
-def add_namespace_read(mut modules: Dict[str, list[RecordKey]], module: str, key: RecordKey) -> None:
+pub def add_namespace_read(mut modules: Dict[str, list[RecordKey]], module: str, key: RecordKey) -> None:
     """Retain each exact dependency key once for its consuming namespace."""
     if module not in modules:
         modules[module] = []

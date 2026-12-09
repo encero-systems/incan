@@ -39,7 +39,18 @@ impl TypeChecker {
     pub(super) fn lookup_rust_item_metadata_for_path(&self, canonical_path: &str) -> Option<Arc<RustItemMetadata>> {
         let canonical_path = Self::normalize_rust_namespace_path(canonical_path);
         let lookup_path = Self::rust_metadata_lookup_path(canonical_path)?;
-        self.loaves.rust_abi_item(lookup_path)
+        self.loaves.read_rust_abi_item(lookup_path, |found, declaration| {
+            self.observe_rust_record(lookup_path, found, declaration);
+        })
+    }
+
+    /// Witness metadata shared through an existing import binding without resolving that binding a second time.
+    pub(super) fn observe_attached_rust_metadata(&self, path: &str, item: &RustItemMetadata) {
+        let path = Self::normalize_rust_namespace_path(path);
+        if let Some(path) = Self::rust_metadata_lookup_path(path) {
+            let origin = self.loaves.attached_rust_origin(path, item);
+            self.observe_rust_record(path, true, origin.as_deref());
+        }
     }
 
     /// Return Rust item metadata from the shipped ABI of the Loaves the checker reaches.
@@ -241,6 +252,7 @@ impl TypeChecker {
             }
             info.metadata.clone()
         }) {
+            self.observe_attached_rust_metadata(canonical_path, &metadata);
             return Some(metadata);
         }
         self.rust_item_metadata_for_path(canonical_path)
@@ -261,9 +273,12 @@ impl TypeChecker {
             }
             info.metadata.as_deref()
         }) {
+            self.observe_attached_rust_metadata(canonical_path, metadata);
             return Some(RustTypeAliasLookup::from_item(metadata));
         }
-        self.loaves.rust_type_alias(canonical_path)
+        let alias = self.loaves.rust_type_alias(canonical_path);
+        self.observe_rust_record(canonical_path, alias.is_some(), None);
+        alias
     }
 
     /// Return the Rust definition metadata for a canonical path.

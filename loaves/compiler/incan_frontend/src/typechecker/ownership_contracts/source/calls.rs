@@ -2,7 +2,7 @@
 //! methods preserve written order. Original written positions remain provenance in both cases. Returned/native
 //! dependencies and unresolved adaptations refuse this profile until their own facts are available.
 
-use super::call_results::{plain_result, primitive_display};
+use super::call_results::plain_result;
 use super::stores::{BuiltinInput, builtin_input};
 use super::{
     Access, Builder, Event, Loan, LoanId, LoanKind, OwnershipMode, Path, Permission, Place, Projection, ResolvedType,
@@ -35,7 +35,7 @@ impl<'a> Builder<'a> {
         call: &super::super::InputCall,
     ) -> Result<Option<&'a crate::ownership_metadata::CheckedOwnershipContract>, &'static str> {
         let facts = &self.checker.type_info;
-        if self.prospective {
+        if self.prospective || call.prospective_only {
             facts.selected_prospective_input_contract(call)
         } else {
             facts.selected_input_contract(call)
@@ -104,6 +104,14 @@ impl Builder<'_> {
         if self.checker.type_info.resolved_collection_constructor(span).is_some() {
             return self.collection_construction(arguments, incoming);
         }
+        if self.selected_callable_bound_input(span) {
+            let mut operands = Vec::new();
+            let mut dependencies = Vec::new();
+            let incoming = self.builtin_read_operand(callee, incoming, &mut operands, &mut dependencies)?;
+            let incoming = self.apply_call(None, arguments, span, incoming)?;
+            let incoming = self.finish_operation(span, operands, incoming)?;
+            return Ok(self.finish_value_inputs(span, dependencies, incoming));
+        }
         if self.checker.type_info.held_function_call_target(span).is_some() {
             let incoming = match &callee.node {
                 Expr::Ident(_) => incoming,
@@ -116,6 +124,16 @@ impl Builder<'_> {
             });
         }
         if !matches!(callee.node, Expr::Ident(_)) {
+            if self.checked_copy_callable(callee) {
+                if !self.prospective {
+                    self.project_after_executable_stop(Unavailable {
+                        span,
+                        reason: "callee evaluation needs checked access facts".into(),
+                    })?;
+                }
+                self.require_independent_builtin_result(span)?;
+                return self.builtin_read_call(Some(callee), None, arguments, span, incoming);
+            }
             return Err(Unavailable {
                 span,
                 reason: "callee evaluation needs checked access facts".into(),
@@ -128,6 +146,36 @@ impl Builder<'_> {
             return self.ordinary_iteration_call(None, arguments, incoming);
         }
         self.apply_call(None, arguments, span, incoming)
+    }
+
+    /// The checked result of an expression can be invoked as a plain function value. A copyable ordinary slot
+    /// observes its argument under either settled passing mode. Explicit or noncopyable slots need a selected
+    /// input contract and cannot use this projection.
+    fn checked_copy_callable(&self, callee: &Spanned<Expr>) -> bool {
+        let Some(ResolvedType::Function(parameters, _)) = self.checker.type_info.expr_type(callee.span) else {
+            return false;
+        };
+        parameters.iter().all(|parameter| {
+            parameter.kind == ParamKind::Normal
+                && !parameter.is_mut
+                && self.checker.function_input_mode(&parameter.ty).is_none()
+                && self.source_can_copy(&parameter.ty)
+        })
+    }
+
+    /// Recognize a callable-trait invocation only when the checker selected its indirect input header.
+    pub(super) fn selected_callable_bound_input(&self, span: Span) -> bool {
+        self.checker
+            .type_info
+            .resolved_operator_call(span)
+            .is_some_and(|call| call.kind == crate::typechecker::ResolvedOperatorKind::Call)
+            && self
+                .checker
+                .type_info
+                .protocols
+                .explicit_input_calls
+                .get(&span)
+                .is_some_and(|call| call.kind == super::super::InputCallKind::Indirect)
     }
 
     /// Evaluate a checker-selected builtin collection constructor as fresh independent storage. The constructor
@@ -225,7 +273,7 @@ impl Builder<'_> {
                 && !self.transparent_selected_call_argument(value)
                 && !self.builtin_list_concat_argument(value)
             {
-                self.project_store_after(Unavailable {
+                self.project_after_executable_stop(Unavailable {
                     span: value.span,
                     reason: "a non-Copy builtin method argument needs checked ownership transfer materialization"
                         .into(),
@@ -302,69 +350,6 @@ impl Builder<'_> {
                 .is_some_and(|ty| !self.checker.type_holds_borrow(ty) && !self.checker.type_holds_native_loan(ty))
     }
 
-    /// Primitive observers read their arguments through a checker-selected builtin identity. Nominal display and
-    /// length hooks, native adapters and source functions with the same name require their own callable facts.
-    fn observer_call(
-        &mut self,
-        builtin: BuiltinFnId,
-        arguments: &[CallArg],
-        span: Span,
-        mut incoming: Vec<usize>,
-    ) -> Result<Vec<usize>, Unavailable> {
-        if builtin == BuiltinFnId::Len && arguments.len() != 1 {
-            return Err(Unavailable {
-                span,
-                reason: "length observer needs one checked argument".into(),
-            });
-        }
-        let mut operands = Vec::new();
-        for argument in arguments {
-            let expression = match argument {
-                CallArg::Positional(expression) | CallArg::Named(_, expression) => expression,
-                _ => {
-                    return Err(Unavailable {
-                        span,
-                        reason: "observer argument expansion is not projected".into(),
-                    });
-                }
-            };
-            // A borrowed operand is observed through its borrow, in either spelling (RFC 164).
-            let observed = self
-                .checker
-                .type_info
-                .expr_type(expression.span)
-                .map(|ty| crate::typechecker::helpers::borrowed_value_type(ty.clone()));
-            let ty = observed.as_ref();
-            let supported = match builtin {
-                BuiltinFnId::Len => {
-                    matches!(
-                        ty,
-                        Some(
-                            ResolvedType::Str
-                                | ResolvedType::FrozenStr
-                                | ResolvedType::Bytes
-                                | ResolvedType::FrozenBytes
-                        )
-                    ) || matches!(ty, Some(ResolvedType::Generic(name, arguments))
-                        if collections::from_str(name) == Some(CollectionTypeId::List) && arguments.len() == 1)
-                }
-                BuiltinFnId::Print => ty.is_some_and(primitive_display),
-                _ => false,
-            };
-            if !supported {
-                return Err(Unavailable {
-                    span: expression.span,
-                    reason: "observer may invoke an unprojected display or length operation".into(),
-                });
-            }
-            incoming = self.expression(expression, incoming, false)?;
-            let (evaluated, dependency) = self.retain_operation_operand(expression, incoming)?;
-            incoming = evaluated;
-            operands.extend(dependency);
-        }
-        self.finish_operation(span, operands, incoming)
-    }
-
     /// Keep a builtin's checked result dependency separate from observing its receiver and written arguments.
     pub(super) fn builtin_method_read(
         &mut self,
@@ -405,7 +390,7 @@ impl Builder<'_> {
     }
 
     /// Project a value input selected by a builtin operation through the same checked copy and transfer relation.
-    fn builtin_value_input(
+    pub(super) fn builtin_value_input(
         &mut self,
         value: &Spanned<Expr>,
         incoming: Vec<usize>,
@@ -454,7 +439,12 @@ impl Builder<'_> {
 
     /// Use the loans stored by evaluated values after the last input, so an earlier input cannot expire while a
     /// later input is being evaluated. Returned dependencies are recorded separately by the selected result.
-    fn finish_value_inputs(&mut self, span: Span, dependencies: Vec<LoanId>, mut incoming: Vec<usize>) -> Vec<usize> {
+    pub(super) fn finish_value_inputs(
+        &mut self,
+        span: Span,
+        dependencies: impl IntoIterator<Item = LoanId>,
+        mut incoming: Vec<usize>,
+    ) -> Vec<usize> {
         for loan in dependencies {
             let place = self.graph.loans[loan.0].source.clone();
             incoming = self.event(
@@ -521,7 +511,7 @@ impl Builder<'_> {
     }
 
     /// Read a checked stored operand or evaluate a temporary using the same dependency rules as selected calls.
-    fn builtin_read_operand(
+    pub(super) fn builtin_read_operand(
         &mut self,
         expression: &Spanned<Expr>,
         incoming: Vec<usize>,
@@ -598,6 +588,12 @@ impl Builder<'_> {
                 span,
                 reason: "call has no selected explicit input access facts".into(),
             })?;
+        if call.prospective_only && !self.prospective {
+            self.project_after_executable_stop(Unavailable {
+                span,
+                reason: "call has no selected explicit input access facts".into(),
+            })?;
+        }
         let contract = self.selected_call_contract(call).map_err(|reason| Unavailable {
             span,
             reason: reason.into(),
@@ -627,30 +623,21 @@ impl Builder<'_> {
             result_requirement,
             selected_result_map_err,
             path_join_independent_result,
+            check_retained_sources,
         } = self.call_result_shape(call, contract, view.is_some(), receiver, arguments, span)?;
-        let paired = match right_operand {
-            Some(right) => vec![(right, Some(0))],
-            None => TypeChecker::arguments_with_parameter_slots(&call.parameters, arguments),
-        };
-        if paired.len() != arguments.len() + usize::from(right_operand.is_some()) {
-            return Err(Unavailable {
-                span,
-                reason: "unpacked call requires checked argument expansion".into(),
-            });
-        }
-        // ---- Existing call evaluation policy, separate from written provenance ----
-        // `call` admits only unqualified fixed calls; the language reference defines declaration-order evaluation
-        // for that surface. A method retains written order. Do not change this when adding ownership requests.
-        let mut paired = paired.into_iter().enumerate().collect::<Vec<_>>();
-        if receiver.is_none() && call.kind != super::super::InputCallKind::Indirect {
-            paired.sort_by_key(|(_, (_, slot))| *slot);
-        }
+        let declaration_order = receiver.is_none() && call.kind != super::super::InputCallKind::Indirect;
+        let paired = Self::ordered_call_inputs(call, arguments, right_operand, declaration_order)?;
         let mut reservations: Vec<Reservation> = Vec::new();
         let mut invocation = empty_invocation(call.callee.clone(), result_requirement, paired.len());
-        let receiver_value_use = if selected_result_map_err {
-            Some(self.map_err_receiver_use(receiver, arguments, span)?)
-        } else {
-            None
+        let receiver_value_use = match (selected_result_map_err, receiver) {
+            (true, Some(receiver)) => match self.map_err_receiver_use(receiver, arguments, span) {
+                Ok(plan) => Some(plan),
+                Err(stop) => {
+                    self.project_after_executable_stop(stop)?;
+                    return self.builtin_carrier_operation(receiver, arguments, span, incoming);
+                }
+            },
+            _ => None,
         };
         if let Some(receiver) = receiver {
             let start_node = self.graph.nodes.len();
@@ -681,11 +668,49 @@ impl Builder<'_> {
             let tracking = (&mut invocation, &mut reservations);
             incoming = self.evaluate_call_argument(&site, written_position, expression, slot, incoming, tracking)?;
         }
+        if check_retained_sources
+            && self.invocation_has_stored_dependencies(&invocation)
+            && self
+                .checker
+                .type_info
+                .expr_type(span)
+                .is_some_and(|ty| self.checker.type_holds_native_loan(ty))
+        {
+            return Err(Unavailable {
+                span,
+                reason: "call result needs a checked relation to its retained input".into(),
+            });
+        }
         incoming = self.complete_invocation(span, invocation, &reservations, incoming)?;
         if selected_result_map_err {
             self.require_retained_map_err(receiver, arguments, span)?;
         }
         Ok(incoming)
+    }
+
+    /// Keep each written argument's provenance when a fixed free call evaluates in declaration order.
+    /// Method and indirect calls evaluate in written order.
+    fn ordered_call_inputs<'e>(
+        call: &super::super::InputCall,
+        arguments: &'e [CallArg],
+        right_operand: Option<&'e Spanned<Expr>>,
+        declaration_order: bool,
+    ) -> Result<Vec<(usize, (&'e Spanned<Expr>, Option<usize>))>, Unavailable> {
+        let paired = match right_operand {
+            Some(right) => vec![(right, Some(0))],
+            None => TypeChecker::arguments_with_parameter_slots(&call.parameters, arguments),
+        };
+        if paired.len() != arguments.len() + usize::from(right_operand.is_some()) {
+            return Err(Unavailable {
+                span: call.site,
+                reason: "unpacked call requires checked argument expansion".into(),
+            });
+        }
+        let mut paired = paired.into_iter().enumerate().collect::<Vec<_>>();
+        if declaration_order {
+            paired.sort_by_key(|(_, (_, slot))| *slot);
+        }
+        Ok(paired)
     }
 
     /// Return whether semantic method resolution selected the standard `Clone.clone` slot for this call. A source
@@ -839,15 +864,17 @@ impl Builder<'_> {
             })
     }
 
-    /// A fresh scalar or owned byte-string expression, or a list literal of Copy scalars, may be borrowed for this
-    /// call. Existing places keep their original permissions even through parentheses; evaluating a temporary
-    /// preserves nested moves and loans.
+    /// Lend a checked place with its original permissions or use short-lived storage for an independent value.
+    /// Immutable values need no source evaluation. Other temporaries retain nested moves and loans.
     fn borrowed_input_source(
         &mut self,
         expression: &Spanned<Expr>,
         invocation: Span,
         incoming: Vec<usize>,
     ) -> Result<(Path, Vec<usize>), Unavailable> {
+        if self.checker.type_info.immutable_ownership_value(expression) {
+            return Ok((self.call_temporary(expression.span, invocation), incoming));
+        }
         if let Some(view) = self.view_source(expression)? {
             let (outgoing, source) = self.evaluate_view_source(expression, view, incoming)?;
             return Ok((source, outgoing));
@@ -873,6 +900,12 @@ impl Builder<'_> {
         }
         if let Some(source) = self.optional_place(expression)? {
             return Ok((source, self.evaluate_place(expression, incoming)?));
+        }
+        if self.retaining_call_projection(expression) {
+            return Err(Unavailable {
+                span: expression.span,
+                reason: "a returned view cannot borrow a temporary projection as its source place".into(),
+            });
         }
         let ty = self.checker.type_info.expr_type(expression.span).ok_or(Unavailable {
             span: expression.span,
@@ -917,10 +950,24 @@ impl Builder<'_> {
             && !standard_path_join_result
             && !independent_native_result
         {
-            return Err(Unavailable {
+            let stop = Unavailable {
                 span: expression.span,
                 reason: "temporary argument needs retained dependency facts".into(),
-            });
+            };
+            let selected = self
+                .checker
+                .type_info
+                .protocols
+                .explicit_input_calls
+                .get(&expression.span);
+            if selected.is_none_or(|call| {
+                call.kind != super::super::InputCallKind::Ordinary || call.generic_result_source.is_some()
+            }) || self.checker.type_holds_borrow(ty)
+                || self.checker.type_holds_native_loan(ty)
+            {
+                return Err(stop);
+            }
+            self.project_after_executable_stop(stop)?;
         }
         let outgoing = self.expression(expression, incoming, true)?;
         Ok((self.call_temporary(expression.span, invocation), outgoing))

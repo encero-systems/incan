@@ -3,7 +3,7 @@
 from std.fs import Path
 from rust::std::fs import remove_dir_all
 from pub::internal_models import CompiledBodyOutputs, NamespaceOrder
-from pub::internal_models.overload_members import MethodReads
+from pub::internal_models.overload_members import MethodLookup, MethodReads
 from pub::incan_platform.trace import Operation
 from compiler_captured_sources import source_origin
 from compiler_body_projection import ProjectionRefusalMode, projection_refusal_mode, projection_refusals
@@ -39,6 +39,7 @@ pub def authenticate_compiled_bodies(
     restored: list[str],
     restored_body_ir: list[str],
     covered: Borrowed[CoveredBodyOwners],
+    ranked_methods: Dict[str, list[MethodLookup]],
 ) -> Result[AuthenticatedCompiledBodies, str]:
     """Authenticate one compiler row directory, consume it and count the owners checked or restored this activation."""
     authenticating = begin_work()
@@ -49,7 +50,7 @@ pub def authenticate_compiled_bodies(
     origin = source_origin(unit)
     order = compiled_namespace_order(output, origin, outputs.namespaces)?
 
-    methods = compiled_method_reads(output)?
+    mut methods = compiled_method_reads(output)?
     scopes = compiled_executable_scopes(output, origin, outputs)?
     remove_dir_all(output.0).map_err((error) => f"cannot consume compiled body output {output.0}: {error}")?
     chosen = set([record.identity for record in retained])
@@ -61,6 +62,12 @@ pub def authenticate_compiled_bodies(
     for reader in methods.retained:
         if reader not in published or reader not in restored:
             return Err("retained method lookup reader was not restored")
+    for reader in ranked_methods.keys():
+        if reader in methods.retained:
+            methods.retained.remove(reader)
+            methods.groups[reader] = ranked_methods[reader]
+        elif reader not in methods.groups or methods.groups[reader] != ranked_methods[reader]:
+            return Err("ranked method membership did not match the native invocation: " + reader)
     for owner in restored_body_ir:
         if owner not in published:
             return Err("compiler reported a restored Body IR frame outside its published owners")

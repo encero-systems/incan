@@ -111,7 +111,7 @@ pub model LocalDemand:
         project = intake_result(read_project(Path(self.project), reader))?
         if project.intent.rust_type != "proc-macro":
             return Ok(self)
-        mut selected = self
+        mut selected = self.clone()
         selected.domain = DependencyDomain.Host
         return Ok(selected)
 
@@ -312,7 +312,7 @@ def environment_features(
                 promoted.append(base.alias)
     if len(promoted) == 0:
         return features
-    mut result = features
+    mut result = features.clone()
     mut tokens: set[str] = set()
     for alias in promoted:
         tokens.add(f"dep:{alias}")
@@ -353,7 +353,7 @@ def facet_key(project: str, domain: DependencyDomain, purpose: ActivationPurpose
 
 def add(demands: Dict[str, LocalDemand], demand: LocalDemand) -> Dict[str, LocalDemand]:
     """Merge incoming local features and defaults monotonically; the caller observes whether another round is needed."""
-    mut result = demands
+    mut result = demands.clone()
     identity = demand.key()
     mut selected = demand.canonical()
     if identity in result:
