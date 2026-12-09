@@ -765,6 +765,7 @@ impl Builder<'_> {
             Some(result) => result.incoming.clone(),
             None => self.expression(iter, incoming, takes_items)?,
         };
+        let direct_read = evaluated.first().copied().filter(|_| evaluated.len() == 1);
         let iteration = match iterable {
             Some(path) => {
                 let place = path.place.clone();
@@ -832,6 +833,7 @@ impl Builder<'_> {
             }
             let transfer = iteration.map(|(loan, _)| super::super::loop_items::TransferNodes {
                 loan,
+                read: direct_read,
                 transfer,
                 poll: poll[0],
             });

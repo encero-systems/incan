@@ -1,0 +1,13 @@
+# behavior: An owned Copy input can read a list element without consuming its list (#3923).
+# expect-stdout:
+#   1 2 2
+
+def keep(value: Owned[int]) -> int:
+    return value
+
+
+def main() -> None:
+    numbers = [1, 2]
+    first = keep(numbers[0])
+    last = keep(numbers[-1])
+    println(f"{first} {last} {len(numbers)}")

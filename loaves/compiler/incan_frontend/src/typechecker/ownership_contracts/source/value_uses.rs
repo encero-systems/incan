@@ -553,14 +553,15 @@ impl Builder<'_> {
         }))
     }
 
-    /// Whether the checked field consumes an exact whole owner. Explicit owned inputs keep their transfer contract
-    /// for every non-Copy type. The retained Move constrains the root against later reuse.
+    /// Whether the checked field consumes an exact whole non-Copy owner. A Copy field reads its source even
+    /// when that source is independently owned. The retained Move constrains a non-Copy root against later reuse.
     fn constructor_move(&mut self, value: &Spanned<Expr>, expected: &ResolvedType) -> Result<bool, Unavailable> {
         if !self
             .checker
             .type_info
             .expr_type(value.span)
             .is_some_and(|actual| self.same_source_value_type(actual, expected))
+            || self.copy_value(expected)
             || self.checker.type_holds_borrow(expected)
             || self.checker.type_holds_native_loan(expected)
         {
@@ -591,7 +592,7 @@ impl Builder<'_> {
                         if matches!(self.checker.lookup_type_info(owner), Some(TypeInfo::Enum(_)))
                             || self.source_nominal_identity(owner)
                                 .is_some_and(|identity| identity.kind == SemanticSourceTargetKind::Enum)));
-        let owned_input = self.explicit_owned_input(&path) && !self.copy_value(expected);
+        let owned_input = self.explicit_owned_input(&path);
         Ok(transferable && (owned_input || plain_parameter || self.independent_local(identity, &path.place.root)))
     }
 

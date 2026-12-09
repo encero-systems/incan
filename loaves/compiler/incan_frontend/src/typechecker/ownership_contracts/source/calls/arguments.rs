@@ -106,7 +106,7 @@ impl Builder<'_> {
                     .map(|outgoing| ArgumentEvaluation::Selected(outgoing, None))
             }
             // A checked local or parameter, including a field-only path, may be observed by an immutable ordinary
-            // helper while its body retains storage. Indexes and borrowed aliases still need separate access facts.
+            // helper while its body retains storage. An alias can supply that slot when the referent can be copied.
             None if ordinary_callee && !parameter.is_mut && self.observed_stored_binding(expression)? => self
                 .expression(expression, incoming, false)
                 .map(|outgoing| ArgumentEvaluation::Selected(outgoing, None)),
@@ -162,15 +162,17 @@ impl Builder<'_> {
                 .is_some_and(|ty| !self.checker.type_holds_borrow(ty) && !self.checker.type_holds_native_loan(ty)))
     }
 
-    /// Whether an argument names a checked local, or a field path of a checked parameter, through no loan.
+    /// An ordinary immutable slot observes a stored local or parameter field. For a read through a loan, both the
+    /// callee's shared route and a by-value route that can copy the referent leave that loan and its owner intact.
     fn observed_stored_binding(&mut self, expression: &Spanned<Expr>) -> Result<bool, Unavailable> {
         Ok(self.optional_place(expression)?.is_some_and(|path| {
-            path.through.is_none()
-                && path
-                    .place
-                    .projection
-                    .iter()
-                    .all(|projection| matches!(projection, Projection::Field(_)))
+            if path.through.is_some() {
+                return self.argument_supplies_copy(expression);
+            }
+            path.place
+                .projection
+                .iter()
+                .all(|projection| matches!(projection, Projection::Field(_)))
                 && matches!(&path.place.root, Root::Binding(identity)
                     if identity.kind == incan_semantics_core::SemanticSourceTargetKind::Local
                         || (identity.kind == incan_semantics_core::SemanticSourceTargetKind::Parameter

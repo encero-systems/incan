@@ -1,0 +1,21 @@
+# behavior: An owned call can take a native move-only item from a loop that owns its list (#3923).
+# expect-stdout:
+#   true
+#   done
+
+from rust::std::sync import Mutex
+
+
+def many() -> list[Mutex[int]]:
+    return [Mutex.new(1)]
+
+
+def keep(value: Owned[Mutex[int]]) -> None:
+    println(not value.is_poisoned())
+
+
+def main() -> None:
+    xs = many()
+    for x in xs:
+        keep(x)
+    println("done")

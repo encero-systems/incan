@@ -1,0 +1,27 @@
+# behavior: An owned call cannot move a value with a live local view (#3922).
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   error[INCAN-T0126]
+#   conflicts with a live borrow
+#   conflicting borrow starts here
+#   this reachable use keeps the borrow live
+
+model Item:
+    name: str
+
+
+def peek(v: Item) -> int:
+    return 1
+
+
+def main() -> None:
+    x = Item(name="c")
+    v: Borrowed[Item] = x
+    keep(x)
+    println(peek(v))
+
+
+def keep(value: Owned[Item]) -> None:
+    pass
