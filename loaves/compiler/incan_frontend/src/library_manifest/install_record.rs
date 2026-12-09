@@ -7,7 +7,7 @@
 //! manifest's own published forms: names, paths, canonical identities and type origins.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::{fs, path::Path};
 
 use incan_semantics_core::body_ir::RuntimeCallableBinding;
@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 
 use super::compiler_records::{CompilerRecord, RecordFamily};
 use super::executable_surface::ExecutableSurface;
+use super::fact_set::PublishedFactSet;
 use super::{
     AliasExport, CanonicalIdentityExport, LibraryIdentityGraph, LibraryManifest, LibraryManifestError,
     NominalTypeOriginExport, TypeParamExport, TypeRef,
@@ -96,8 +97,15 @@ fn read_facts(
     Ok((record, facts.path_named_records))
 }
 
-/// Exact compiler-record values grouped by family and name in publisher order for overloads.
-type PathLookup = BTreeMap<String, BTreeMap<String, Vec<String>>>;
+/// Authenticated addresses grouped by family and name in publisher order for overloads.
+type PathLookup = BTreeMap<String, BTreeMap<String, Vec<NamedRecord>>>;
+
+/// The immutable address and value digest selected by one checked name.
+#[derive(Debug, Deserialize, Serialize)]
+struct NamedRecord {
+    key: String,
+    revision: String,
+}
 
 /// Prepare the path Loaf's named lookup from the same encoded values the installed record set uses.
 pub(super) fn encode_path_lookup<'a>(
@@ -110,7 +118,10 @@ pub(super) fn encode_path_lookup<'a>(
             .or_default()
             .entry(record.name.clone())
             .or_default()
-            .push(hex::encode(&record.value));
+            .push(NamedRecord {
+                key: record.key(),
+                revision: format!("{:x}", Sha256::digest(&record.value)),
+            });
     }
     serde_json::to_string(&lookup).map_err(|error| LibraryManifestError::Serialize(error.to_string()))
 }
@@ -123,14 +134,15 @@ pub(crate) struct PathInstallFacts {
     pub(crate) indexed_rust_reexports: bool,
     /// The manifest format covered by the Rust re-export index and a complete public namespace directory.
     pub(crate) rust_reexport_manifest_format: Option<u32>,
-    lookup: Option<PathLookup>,
+    lookup: Option<(PathLookup, Mutex<PublishedFactSet>)>,
 }
 
 /// Authenticated path values that executable resolution and native lowering open separately.
 pub(crate) struct PathExecutableValues<'a> {
-    descriptor: Option<&'a str>,
-    identities: &'a str,
-    bindings: &'a str,
+    facts: &'a PathInstallFacts,
+    descriptor: Option<&'a NamedRecord>,
+    identities: &'a NamedRecord,
+    bindings: &'a NamedRecord,
 }
 
 impl PathExecutableValues<'_> {
@@ -139,21 +151,18 @@ impl PathExecutableValues<'_> {
         Ok(ExecutableSurface {
             name: name.to_owned(),
             version: version.to_owned(),
-            descriptor: self.descriptor.map(decode_lookup_value).transpose()?,
-            public_identities: decode_lookup_value(self.identities)?,
+            descriptor: self
+                .descriptor
+                .map(|record| self.facts.decode_lookup_value(record))
+                .transpose()?,
+            public_identities: self.facts.decode_lookup_value(self.identities)?,
         })
     }
 
     /// Decode just the Loaf's runtime callable bindings.
     pub(crate) fn runtime_bindings(&self) -> Result<Vec<RuntimeCallableBinding>, LibraryManifestError> {
-        decode_lookup_value(self.bindings)
+        self.facts.decode_lookup_value(self.bindings)
     }
-}
-
-/// Decode a value from the authenticated path lookup with the compiler record codec.
-fn decode_lookup_value<T: DeserializeOwned>(value: &str) -> Result<T, LibraryManifestError> {
-    let bytes = hex::decode(value).map_err(|error| LibraryManifestError::Invalid(error.to_string()))?;
-    LibraryManifest::decode_compiler_record_value(&bytes)
 }
 
 impl PathInstallFacts {
@@ -177,7 +186,9 @@ impl PathInstallFacts {
         let install: InstallValue = LibraryManifest::decode_compiler_record_value(&value.value)?;
         let lookup = match (install.path_lookup_digest, lookup) {
             (Some(expected), Some(bytes)) if format!("{:x}", Sha256::digest(bytes.as_bytes())) == expected => {
-                Some(serde_json::from_str(&bytes).map_err(|error| LibraryManifestError::Invalid(error.to_string()))?)
+                let addresses =
+                    serde_json::from_str(&bytes).map_err(|error| LibraryManifestError::Invalid(error.to_string()))?;
+                Some((addresses, Mutex::new(PublishedFactSet::open(manifest_path)?)))
             }
             (None, None) => None,
             _ => {
@@ -207,7 +218,7 @@ impl PathInstallFacts {
         };
         values
             .iter()
-            .map(|value| decode_lookup_value(value))
+            .map(|value| self.decode_lookup_value(value))
             .collect::<Result<Vec<_>, _>>()
             .map(Some)
     }
@@ -225,7 +236,8 @@ impl PathInstallFacts {
         ) {
             (None, None, None) => Ok(None),
             (descriptor @ (None | Some([_])), Some([identities]), Some([bindings])) => Ok(Some(PathExecutableValues {
-                descriptor: descriptor.and_then(|values| values.first()).map(String::as_str),
+                facts: self,
+                descriptor: descriptor.and_then(|values| values.first()),
                 identities,
                 bindings,
             })),
@@ -235,14 +247,34 @@ impl PathInstallFacts {
         }
     }
 
-    /// Access the exact encoded values of one addressed path record.
-    fn named_values(&self, family: &str, name: &str) -> Option<&[String]> {
-        self.lookup.as_ref()?.get(family)?.get(name).map(Vec::as_slice)
+    /// Access the authenticated addresses of one named path record.
+    fn named_values(&self, family: &str, name: &str) -> Option<&[NamedRecord]> {
+        self.lookup.as_ref()?.0.get(family)?.get(name).map(Vec::as_slice)
+    }
+
+    /// Load and authenticate exactly one requested value before decoding its compiler projection.
+    fn decode_lookup_value<T: DeserializeOwned>(&self, record: &NamedRecord) -> Result<T, LibraryManifestError> {
+        let invalid =
+            |reason: &str| LibraryManifestError::Invalid(format!("compiler record `{}`: {reason}", record.key));
+        let (_, set) = self
+            .lookup
+            .as_ref()
+            .ok_or_else(|| invalid("missing record directory"))?;
+        let mut set = set.lock().map_err(|_| invalid("record directory lock failed"))?;
+        let bytes = set
+            .read(&record.key)
+            .map_err(|error| invalid(&error.to_string()))?
+            .ok_or_else(|| invalid("missing selected record"))?;
+        drop(set);
+        if format!("{:x}", Sha256::digest(&bytes)) != record.revision {
+            return Err(invalid("payload differs from its address"));
+        }
+        LibraryManifest::decode_compiler_record_value(&bytes)
     }
 
     /// Check a complete named API family without opening any value. Other families still use their prior authority.
     pub(crate) fn names(&self, families: &[&str], name: Option<&str>) -> Option<bool> {
-        let lookup = self.lookup.as_ref()?;
+        let (lookup, _) = self.lookup.as_ref()?;
         if !families.iter().all(|family| Self::supports(family)) {
             return None;
         }

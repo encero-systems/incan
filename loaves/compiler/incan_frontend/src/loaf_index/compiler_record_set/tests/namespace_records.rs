@@ -34,10 +34,7 @@ fn a_consumer_reads_one_public_namespace_record_alone() -> Result<(), Box<dyn st
     let install = manifest.prepare_install_record(&declared, false)?;
     let content = manifest.to_json_string()?;
     std::fs::write(directory.join("prices.incnlib"), &content)?;
-    std::fs::write(
-        directory.join("prices.incnfacts"),
-        manifest.encode_loaf_facts(&content, Some(install))?,
-    )?;
+    manifest.write_test_loaf_facts(&directory.join("prices.incnfacts"), &content, Some(install))?;
     let open = || {
         super::super::super::lazy_entry::IndexedLoaf::open(
             "prices".into(),
@@ -82,7 +79,7 @@ fn check_path_rust_reexport_without_manifest() -> Result<(), Box<dyn std::error:
         let content = manifest.to_json_string()?;
         std::fs::write(root.path().join("probe.incnlib"), &content)?;
         std::fs::write(root.path().join("probe.rustabi"), &abi_cache)?;
-        std::fs::write(&facts_path, manifest.encode_loaf_facts(&content, Some(publication))?)?;
+        manifest.write_test_loaf_facts(&facts_path, &content, Some(publication))?;
         Ok(())
     };
     publish(&mut manifest)?;
@@ -193,10 +190,7 @@ fn a_root_rust_import_reads_a_projected_nominal_alias_without_the_facade_manifes
     std::fs::create_dir(&facade_dir)?;
     std::fs::write(facade_dir.join("probe.incnlib"), &content)?;
     std::fs::write(facade_dir.join("probe.rustabi"), abi)?;
-    std::fs::write(
-        facade_dir.join("probe.incnfacts"),
-        facade.encode_loaf_facts(&content, Some(publication))?,
-    )?;
+    facade.write_test_loaf_facts(&facade_dir.join("probe.incnfacts"), &content, Some(publication))?;
 
     let open = || {
         LoafIndex::deferred([
@@ -257,10 +251,7 @@ fn a_named_rust_text_constant_keeps_the_path_facade_deferred() -> Result<(), Box
     let content = manifest.to_json_string()?;
     std::fs::write(root.path().join("probe.incnlib"), &content)?;
     std::fs::write(root.path().join("probe.rustabi"), abi)?;
-    std::fs::write(
-        root.path().join("probe.incnfacts"),
-        manifest.encode_loaf_facts(&content, Some(publication))?,
-    )?;
+    manifest.write_test_loaf_facts(&root.path().join("probe.incnfacts"), &content, Some(publication))?;
     let open = || LoafIndex::deferred([("probe".into(), "probe".into(), root.path().to_owned(), false)]);
     assert_eq!(open()?.demanded_fixture_manifests(), ["probe"]);
     let loaves = Arc::new(open()?);
@@ -315,10 +306,7 @@ fn a_source_bridge_refreshes_a_root_rust_type_without_the_whole_manifest() -> Re
     let content = manifest.to_json_string()?;
     std::fs::write(root.path().join("probe.incnlib"), &content)?;
     std::fs::write(root.path().join("probe.rustabi"), abi)?;
-    std::fs::write(
-        root.path().join("probe.incnfacts"),
-        manifest.encode_loaf_facts(&content, Some(publication))?,
-    )?;
+    manifest.write_test_loaf_facts(&root.path().join("probe.incnfacts"), &content, Some(publication))?;
 
     let open = || LoafIndex::deferred([("selected".into(), "probe".into(), root.path().to_owned(), false)]);
     let bridge = parse_reexport_program("pub from pub::selected import NativeCarrier as Output\n")?;
