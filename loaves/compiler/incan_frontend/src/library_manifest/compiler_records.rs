@@ -28,7 +28,7 @@ use internal_models_native::library_declaration_rows::{
 use internal_models_native::library_documentation::{
     LibraryDocumentation, encode_library_documentation, library_documentation_hash,
 };
-use internal_models_native::library_fact_values::{Metadata, encode_value, project, read_value};
+use internal_models_native::library_fact_values::{Metadata, encode_value, read_value};
 use internal_models_native::library_metadata::{LibraryMetadata, encode_library_metadata, library_metadata_hash};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -43,9 +43,6 @@ use super::{LibraryManifest, LibraryManifestError};
 
 /// The record identity and value schema every installed compiler record follows.
 pub const COMPILER_RECORD_PROFILE: &str = "incan.compiler-records/2";
-
-/// The fields that hold source positions: an anchor's span and a canonical identity's declaration span.
-const POSITION_FIELDS: [&str; 2] = ["span", "declaration_span"];
 
 /// The executable descriptor's field naming the governed bodies by the digest of their bytes, which carry positions.
 const BODIES_DIGEST_FIELD: &str = "content_digest";
@@ -274,7 +271,17 @@ impl CompilerRecord {
 
 /// Construct the archive address for a selected family and declared name.
 pub(super) fn record_address(family: RecordFamily, index: usize, name: &str) -> String {
-    format!("{}/{index:08}/{}", family.as_str(), sha256_hex(name.as_bytes()))
+    address(family.as_str(), index, name)
+}
+
+/// Address a declaration by its stable kind and identity, independently of any public alias.
+pub(crate) fn scoped_record_address(key: &LibraryDeclarationKey) -> String {
+    address(key.kind.name(), REACHABLE_DECLARATION_ORDINAL, &key.identity)
+}
+
+/// Encode the common archive coordinate for a selected kind, name and publisher order.
+fn address(kind: &str, index: usize, name: &str) -> String {
+    format!("{kind}/{index:08}/{}", sha256_hex(name.as_bytes()))
 }
 
 /// The two digests of one Loaf's compiler records.
@@ -806,7 +813,8 @@ fn wrap_declaration<T: Serialize>(
     signature: &T,
     facts: Option<&super::declaration_facts::DeclarationFacts<'_>>,
 ) -> Result<Vec<u8>, LibraryManifestError> {
-    let (canonical, positioned_signature) = split_positioned_signature(signature)?;
+    let (canonical, signature_positions) =
+        super::signature_positions::split(signature).map_err(LibraryManifestError::Serialize)?;
     let mut key = LibraryDeclarationKey {
         kind,
         identity: format!("{library}::{name}|{}", sha256_hex(&canonical)),
@@ -815,7 +823,13 @@ fn wrap_declaration<T: Serialize>(
         let identity = facts.root(kind, name)?;
         Some((facts, identity, facts.key(identity)?))
     });
-    let (references, body_digest) = if let Some((facts, identity, selected)) = selected {
+    let native_alias = (kind == LibraryDeclarationKind::Alias)
+        .then(|| facts.and_then(|facts| facts.rust_alias(name)))
+        .flatten();
+    let (references, body_digest) = if let Some(target) = native_alias {
+        key.identity = format!("{library}::{name}");
+        (vec![target.clone()], None)
+    } else if let Some((facts, identity, selected)) = selected {
         if selected.kind == kind {
             key = selected;
             facts.selected(identity)
@@ -832,24 +846,13 @@ fn wrap_declaration<T: Serialize>(
             library: library.to_owned(),
             exported: kind != LibraryDeclarationKind::MadePrivateType,
             signature: canonical,
-            positioned_signature,
+            signature_positions,
             storage: None,
             references,
             body_digest,
         },
     )
     .map_err(LibraryManifestError::Serialize)
-}
-
-/// Keep source positions available to editors without letting them change the declaration's semantic identity.
-fn split_positioned_signature<T: Serialize>(signature: &T) -> Result<(Vec<u8>, Option<Vec<u8>>), LibraryManifestError> {
-    let mut fields = project(signature).map_err(LibraryManifestError::Serialize)?;
-    let positioned = encode_value(&fields).map_err(LibraryManifestError::Serialize)?;
-    if without_positions(&mut fields) {
-        let canonical = encode_value(&fields).map_err(LibraryManifestError::Serialize)?;
-        return Ok((canonical, Some(positioned)));
-    }
-    Ok((positioned, None))
 }
 
 /// Publish namespaced definitions and reached private declarations under their own checked identities.
@@ -865,8 +868,10 @@ fn append_reachable_records(
             .find(|family| family.as_str() == key.kind.name())
             .ok_or_else(|| LibraryManifestError::Invalid("unregistered executable declaration kind".into()))?;
         let (references, body_digest) = facts.selected(identity);
-        let (signature, positioned_signature) = match facts.api_declaration(identity) {
-            Some(declaration) => split_positioned_signature(declaration)?,
+        let (signature, signature_positions) = match facts.api_declaration(identity) {
+            Some(declaration) => {
+                super::signature_positions::split(declaration).map_err(LibraryManifestError::Serialize)?
+            }
             None => (Vec::new(), None),
         };
         let value = encode_library_declaration(
@@ -876,7 +881,7 @@ fn append_reachable_records(
                 library: library.to_owned(),
                 exported,
                 signature,
-                positioned_signature,
+                signature_positions,
                 storage: None,
                 references,
                 body_digest,
@@ -1120,7 +1125,7 @@ fn digests(records: &[CompilerRecord]) -> Result<FactDigests, LibraryManifestErr
 /// identity folds beside these facts.
 fn canonical_value(family: RecordFamily, value: &[u8]) -> Result<Cow<'_, [u8]>, LibraryManifestError> {
     let mut decoded = read_value(value).map_err(LibraryManifestError::Parse)?;
-    let mut changed = without_positions(&mut decoded);
+    let mut changed = super::signature_positions::strip(&mut decoded);
     let descriptor = match family {
         RecordFamily::ExecutableDescriptor => Some(&mut decoded),
         RecordFamily::ContractMetadata => {
@@ -1150,34 +1155,6 @@ fn canonical_value(family: RecordFamily, value: &[u8]) -> Result<Cow<'_, [u8]>, 
     encode_value(&decoded)
         .map(Cow::Owned)
         .map_err(LibraryManifestError::Serialize)
-}
-
-/// Remove source locations in place while preserving all fields of the typed projection needed for semantics.
-fn without_positions(value: &mut Metadata) -> bool {
-    let mut changed = false;
-    match value {
-        Metadata::Map(fields) => {
-            let original = fields.len();
-            fields.retain(|field| !POSITION_FIELDS.contains(&field.key.as_str()) && !is_span(&field.value));
-            changed = fields.len() != original;
-            for field in fields {
-                changed |= without_positions(&mut field.value);
-            }
-        }
-        Metadata::List(items) => {
-            for item in items {
-                changed |= without_positions(item);
-            }
-        }
-        _ => {}
-    }
-    changed
-}
-
-/// Whether a checked value is the compiler's exact three-field source-span model.
-fn is_span(value: &Metadata) -> bool {
-    matches!(value, Metadata::Map(fields) if fields.len() == 3
-        && ["start", "end", "expansion"].iter().all(|key| fields.iter().any(|field| field.key == *key)))
 }
 
 /// Select a named metadata child without copying its contents.

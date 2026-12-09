@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use incan_lang::interop::{RustItemKind, RustItemMetadata, RustVisibility};
 use internal_models_native::library_declaration_rows::{
@@ -12,6 +12,7 @@ use internal_models_native::library_declaration_rows::{
     encode_library_declaration,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::compiler_records::{CompilerRecord, REACHABLE_DECLARATION_ORDINAL, RecordFamily, record_address};
 use super::{LibraryManifest, LibraryManifestError, fact_set::PublishedFactSet, fact_value};
@@ -20,7 +21,7 @@ use crate::rust_abi_cache::{
     RustTypeNames,
 };
 
-const PATH_INDEX: &str = "native-paths";
+const PATH_INDEX: &str = "native-paths/2";
 const TYPE_INDEX: &str = "native-type-names";
 const SYNTHETIC_ORDINAL: usize = REACHABLE_DECLARATION_ORDINAL + 1;
 
@@ -55,9 +56,17 @@ struct NativeAliasBinding {
 
 /// Shared path index for source-visible declarations and compiler-only namespace metadata.
 #[derive(Debug, Deserialize, Serialize)]
-struct NativePathIndex<P, M> {
+struct NativePathIndex<P, M, T = NativeTypeIndex> {
     declarations: P,
     metadata: M,
+    type_index: Option<T>,
+}
+
+/// Exact name routes shared by every library published from one rustc extraction.
+#[derive(Debug, Deserialize, Serialize)]
+struct NativeTypeIndex {
+    library: String,
+    revision: String,
 }
 
 type StoredPathIndex = NativePathIndex<Vec<(String, LibraryDeclarationKey)>, Vec<(String, Option<RustTypeAlias>)>>;
@@ -73,7 +82,11 @@ fn decode_paths(value: &[u8]) -> Result<OwnedPathIndex, LibraryManifestError> {
     if declarations.len() != count || metadata.len() != metadata_count {
         return Err(invalid("duplicate native declaration path"));
     }
-    Ok(NativePathIndex { declarations, metadata })
+    Ok(NativePathIndex {
+        declarations,
+        metadata,
+        type_index: paths.type_index,
+    })
 }
 
 /// Write one admitted record set for each requested library, from a single complete rustc extraction.
@@ -84,16 +97,20 @@ pub fn write_rust_library_records(
     facts: &NativeFacts,
 ) -> Result<(), LibraryManifestError> {
     let libraries = collect_libraries(requested, facts);
+    let (type_index, mut type_names) = publish_type_index(&libraries, &facts.type_names)?
+        .map(|(index, record)| (Some(index), Some(record)))
+        .unwrap_or_default();
     create_directory(output)?;
     for (name, library) in libraries {
         let stem = incan_loaf_names::artifact_stem(name);
         let directory = output.join(&stem);
         create_directory(&directory)?;
         let manifest = LibraryManifest::new(name, incan_lang::version::INCAN_VERSION);
-        manifest.write_native_interface(
-            &directory.join(format!("{stem}.incnlib")),
-            library.into_records(&facts.type_names)?,
-        )?;
+        let mut records = library.into_records(type_index.as_ref())?;
+        if type_index.as_ref().is_some_and(|index| index.library == name) {
+            records.extend(type_names.take());
+        }
+        manifest.write_native_interface(&directory.join(format!("{stem}.incnlib")), records)?;
     }
     Ok(())
 }
@@ -191,7 +208,7 @@ fn preferred(candidate: &Definition<'_>, existing: &Definition<'_>) -> bool {
 
 impl NativeLibrary<'_> {
     /// Encode each defining declaration and re-export once, with a separate index for source spellings.
-    fn into_records(self, names: &RustTypeNames) -> Result<Vec<CompilerRecord>, LibraryManifestError> {
+    fn into_records(self, type_index: Option<&NativeTypeIndex>) -> Result<Vec<CompilerRecord>, LibraryManifestError> {
         let mut records = Vec::with_capacity(self.definitions.len() + self.aliases.len() + 1);
         records.push(CompilerRecord {
             family: RecordFamily::ContractMetadata,
@@ -204,11 +221,9 @@ impl NativeLibrary<'_> {
                     .iter()
                     .map(|(path, item)| (path, RustTypeAliasLookup::from_item(item).into_alias()))
                     .collect::<Vec<_>>(),
+                type_index,
             })?,
         });
-        if !names.definitions.is_empty() || !names.roots.is_empty() {
-            records.push(type_index(names)?);
-        }
         for (path, item) in self.metadata {
             records.push(CompilerRecord {
                 family: RecordFamily::ContractMetadata,
@@ -249,7 +264,7 @@ impl Definition<'_> {
             library: self.declaration.defining_library.clone(),
             exported: self.item.visibility == RustVisibility::Public,
             signature: fact_value::encode(&signature)?,
-            positioned_signature: None,
+            signature_positions: None,
             references: self.declaration.references.clone(),
             storage,
             body_digest: self.declaration.body_digest.clone(),
@@ -268,7 +283,7 @@ impl Definition<'_> {
             library: owner.clone(),
             exported: self.item.visibility == RustVisibility::Public,
             signature: fact_value::encode(&self.item.definition_path)?,
-            positioned_signature: None,
+            signature_positions: None,
             references: vec![self.declaration.definition.clone()],
             storage: None,
             body_digest: None,
@@ -300,6 +315,29 @@ struct TypeIndex<D, R> {
 }
 
 type OwnedTypeIndex = TypeIndex<Vec<(String, RustTypeIdentity)>, Vec<(String, u64, OwnedTypePaths)>>;
+
+/// Write the name index once and let other libraries select its exact revision.
+fn publish_type_index(
+    libraries: &BTreeMap<&str, NativeLibrary<'_>>,
+    names: &RustTypeNames,
+) -> Result<Option<(NativeTypeIndex, CompilerRecord)>, LibraryManifestError> {
+    if names.definitions.is_empty() && names.roots.is_empty() {
+        return Ok(None);
+    }
+    let library = libraries
+        .keys()
+        .next()
+        .ok_or_else(|| invalid("native type index has no owner"))?;
+    let record = type_index(names)?;
+    let revision = format!("{:x}", Sha256::digest(&record.value));
+    Ok(Some((
+        NativeTypeIndex {
+            library: (*library).into(),
+            revision,
+        },
+        record,
+    )))
+}
 
 /// Keep public type-name projections apart from declaration signature values.
 fn type_index(names: &RustTypeNames) -> Result<CompilerRecord, LibraryManifestError> {
@@ -334,8 +372,11 @@ pub(crate) struct NativeLibraryReader {
     paths: OwnedPathIndex,
     records: Mutex<PublishedFactSet>,
     dependencies: Mutex<BTreeMap<String, PublishedFactSet>>,
-    names: OnceLock<Result<Option<RustTypeNames>, String>>,
+    names: OnceLock<Result<Option<Arc<RustTypeNames>>, String>>,
 }
+
+type RetainedTypeNames = Mutex<BTreeMap<String, Weak<RustTypeNames>>>;
+static RETAINED_TYPE_NAMES: OnceLock<RetainedTypeNames> = OnceLock::new();
 
 impl NativeLibraryReader {
     /// Admit the archive's byte ranges and the source spelling index without decoding any declarations.
@@ -379,7 +420,7 @@ impl NativeLibraryReader {
         self.names
             .get_or_init(|| self.read_type_index().map_err(|error| error.to_string()))
             .as_ref()
-            .map(Option::as_ref)
+            .map(Option::as_deref)
             .map_err(Clone::clone)
     }
 
@@ -447,33 +488,30 @@ impl NativeLibraryReader {
     }
 
     /// Decode the name routes when type projection first needs them.
-    fn read_type_index(&self) -> Result<Option<RustTypeNames>, LibraryManifestError> {
-        let mut records = self
-            .records
-            .lock()
-            .map_err(|_| invalid("native record set is unavailable"))?;
-        let key = metadata_address(TYPE_INDEX, REACHABLE_DECLARATION_ORDINAL);
-        let Some(bytes) = records.read(&key).map_err(|error| invalid(error.to_string()))? else {
+    fn read_type_index(&self) -> Result<Option<Arc<RustTypeNames>>, LibraryManifestError> {
+        let Some(reference) = self.paths.type_index.as_ref() else {
             return Ok(None);
         };
-        let decoded: OwnedTypeIndex = fact_value::decode(&bytes)?;
-        let roots = decoded
-            .roots
-            .into_iter()
-            .map(|(name, crate_id, paths)| {
-                (
-                    name,
-                    RustPublicRoot {
-                        crate_id,
-                        paths: paths.into_iter().collect(),
-                    },
-                )
-            })
-            .collect();
-        Ok(Some(RustTypeNames {
-            definitions: decoded.definitions.into_iter().collect(),
-            roots,
-        }))
+        let key = metadata_address(TYPE_INDEX, REACHABLE_DECLARATION_ORDINAL);
+        let names = self.with_set(&reference.library, |records| {
+            let slot = records
+                .selected_slot(&key, Some(&reference.revision))
+                .map_err(|error| invalid(error.to_string()))?
+                .ok_or_else(|| invalid("native type name index omitted its selected record"))?;
+            let mut retained = RETAINED_TYPE_NAMES
+                .get_or_init(Mutex::default)
+                .lock()
+                .map_err(|_| invalid("native type names are unavailable"))?;
+            retained.retain(|_, names| names.strong_count() > 0);
+            if let Some(names) = retained.get(&reference.revision).and_then(Weak::upgrade) {
+                return Ok(names);
+            }
+            let bytes = records.read_slot(slot).map_err(|error| invalid(error.to_string()))?;
+            let names = Arc::new(decode_type_names(&bytes)?);
+            retained.insert(reference.revision.clone(), Arc::downgrade(&names));
+            Ok(names)
+        })?;
+        Ok(Some(names))
     }
 
     /// Open or reuse the recorded owner, and verify that the selected row names its exact definition key.
@@ -487,12 +525,29 @@ impl NativeLibraryReader {
             REACHABLE_DECLARATION_ORDINAL,
             &key.identity,
         );
-        let value = if library == self.name {
+        let value = self.with_set(library, |records| required_value(records, &address))?;
+        let row = decode_library_declaration(key, &value).map_err(invalid)?;
+        if row.library != library || row.language != "rust" {
+            return Err(invalid(format!(
+                "native record `{}` has another defining library or language",
+                key.identity
+            )));
+        }
+        Ok(row)
+    }
+
+    /// Keep a lease on the opened publication while reading one selected byte range from it.
+    fn with_set<T>(
+        &self,
+        library: &str,
+        read: impl FnOnce(&mut PublishedFactSet) -> Result<T, LibraryManifestError>,
+    ) -> Result<T, LibraryManifestError> {
+        if library == self.name {
             let mut records = self
                 .records
                 .lock()
                 .map_err(|_| invalid("native record set is unavailable"))?;
-            required_value(&mut records, &address)?
+            read(&mut records)
         } else {
             let mut opened = self
                 .dependencies
@@ -502,16 +557,8 @@ impl NativeLibraryReader {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => entry.insert(self.open_dependency(library)?),
             };
-            required_value(records, &address)?
-        };
-        let row = decode_library_declaration(key, &value).map_err(invalid)?;
-        if row.library != library || row.language != "rust" {
-            return Err(invalid(format!(
-                "native record `{}` has another defining library or language",
-                key.identity
-            )));
+            read(records)
         }
-        Ok(row)
     }
 
     /// A cross-library definition is in a sibling publication of this exact native toolchain generation.
@@ -531,6 +578,28 @@ impl NativeLibraryReader {
         }
         Ok(records)
     }
+}
+
+/// Move the selected Crumb name routes into the checker’s borrowed type-selection index.
+fn decode_type_names(bytes: &[u8]) -> Result<RustTypeNames, LibraryManifestError> {
+    let decoded: OwnedTypeIndex = fact_value::decode(bytes)?;
+    let roots = decoded
+        .roots
+        .into_iter()
+        .map(|(name, crate_id, paths)| {
+            (
+                name,
+                RustPublicRoot {
+                    crate_id,
+                    paths: paths.into_iter().collect(),
+                },
+            )
+        })
+        .collect();
+    Ok(RustTypeNames {
+        definitions: decoded.definitions.into_iter().collect(),
+        roots,
+    })
 }
 
 /// An extracted re-export names one definition rather than forwarding through another binding.

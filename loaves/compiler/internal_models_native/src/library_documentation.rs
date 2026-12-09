@@ -47,7 +47,7 @@ pub struct LibraryDocumentation {
 
 /// Write one documentation record under its full Crumb model description hash.
 pub fn encode_library_documentation(value: LibraryDocumentation) -> Result<Vec<u8>, String> {
-    let mut encoded = schema()?.to_vec();
+    let mut encoded = library_documentation_schema_hash()?.to_vec();
     let position = u64::try_from(value.position).map_err(|error| error.to_string())?;
     encoded.extend(encode_graph_row(
         ROOT,
@@ -110,12 +110,12 @@ pub fn library_documentation_hash(data: &[u8], key: &str) -> Result<(&'static [u
         false,
     )
     .map_err(|error| internal_models_bindings::crumb_message(&error))?;
-    Ok((schema()?, hash.digest))
+    Ok((library_documentation_schema_hash()?, hash.digest))
 }
 
 /// Require the full declared schema before decoding the documented identity or its text.
 fn fields(data: &[u8], key: &str) -> Result<Vec<ValueField>, String> {
-    let expected = schema()?;
+    let expected = library_documentation_schema_hash()?;
     let (actual, data) = data.split_at_checked(expected.len()).ok_or_else(|| {
         format!(
             "truncated schema for record `{key}` (documentation), expected {}",
@@ -133,8 +133,13 @@ fn fields(data: &[u8], key: &str) -> Result<Vec<ValueField>, String> {
 }
 
 /// Share the description digest across every documentation value.
-fn schema() -> Result<&'static [u8], String> {
+pub fn library_documentation_schema_hash() -> Result<&'static [u8], String> {
     SCHEMA.as_ref().map(Vec::as_slice).map_err(Clone::clone)
+}
+
+/// Return the selector of the documentation description used in a Crumb reference envelope.
+pub fn library_documentation_schema_selector() -> &'static [u8] {
+    ROOT
 }
 
 /// Represent optional prose while preserving explicit empty strings.

@@ -370,7 +370,7 @@ fn alias_record(record: &incan_frontend::rust_abi_cache::NativeDeclaration) -> R
         references: vec![record.definition.clone()],
         storage: None,
         body_digest: None,
-        positioned_signature: None,
+        signature_positions: None,
     };
     encode_library_declaration(alias, row).map(hex::encode).map(Some)
 }

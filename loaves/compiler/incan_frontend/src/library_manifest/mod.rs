@@ -20,6 +20,7 @@ pub mod package_internal;
 pub mod public_identities;
 mod publication_marker;
 pub(crate) mod retained;
+mod signature_positions;
 mod type_projection;
 mod type_refs;
 pub mod type_scope;
@@ -31,6 +32,7 @@ use incan_vocab::{
 };
 
 pub use checked_replay::CheckedExportReplay;
+pub(crate) use declaration_facts::declaration_key;
 use model::legacy_library_contract_metadata;
 pub use model::{
     AliasExport, CanonicalIdentityExport, CanonicalIdentityNamespaceExport, CanonicalIdentityOriginExport,

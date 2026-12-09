@@ -664,6 +664,18 @@ impl LoafIndex {
         Ok(Some(indexed.declaration_facts(facet, declaration)?))
     }
 
+    /// Borrow the authored declaration selected by its stable kind and identity.
+    pub(crate) fn scoped_declaration(
+        &self,
+        library: &str,
+        key: &internal_models_native::library_declaration_rows::LibraryDeclarationKey,
+    ) -> Result<Option<Arc<crate::api_metadata::ApiDeclaration>>, LoafIndexError> {
+        let Some(indexed) = self.entries.get(library) else {
+            return Ok(None);
+        };
+        indexed.scoped_declaration(key)
+    }
+
     /// One public namespace of the Loaf indexed as `key`, by its path, from its own record without demanding the
     /// Loaf's manifest. `None` when the installed set holds no such record; the caller then reads the manifest.
     pub fn public_namespace(&self, key: &str, path: &[String]) -> Result<Option<serde_json::Value>, LoafIndexError> {

@@ -1,7 +1,9 @@
 //! Frontend error boundary for typed library fact values.
 
 use super::LibraryManifestError;
-use internal_models_native::library_declaration_rows::{LibraryDeclarationKind, decode_library_declaration_kind};
+use internal_models_native::library_declaration_rows::{
+    LibraryDeclarationKey, LibraryDeclarationKind, decode_library_declaration, decode_library_declaration_kind,
+};
 
 /// Write a selected checked value under the compiler's library fact schema.
 pub(crate) fn encode<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, LibraryManifestError> {
@@ -21,7 +23,18 @@ pub(crate) fn decode_named<T: serde::de::DeserializeOwned>(
 ) -> Result<T, LibraryManifestError> {
     if let Some(kind) = LibraryDeclarationKind::from_name(family) {
         let (_, row) = decode_library_declaration_kind(kind, name, bytes).map_err(LibraryManifestError::Parse)?;
-        return decode(row.positioned_signature.as_deref().unwrap_or(&row.signature));
+        return super::signature_positions::decode(&row.signature, row.signature_positions.as_deref())
+            .map_err(LibraryManifestError::Parse);
     }
     decode(bytes)
+}
+
+/// Admit the scoped declaration's identity and restore its selected typed signature.
+pub(crate) fn decode_scoped<T: serde::de::DeserializeOwned>(
+    key: &LibraryDeclarationKey,
+    bytes: &[u8],
+) -> Result<T, LibraryManifestError> {
+    let row = decode_library_declaration(key, bytes).map_err(LibraryManifestError::Parse)?;
+    super::signature_positions::decode(&row.signature, row.signature_positions.as_deref())
+        .map_err(LibraryManifestError::Parse)
 }
