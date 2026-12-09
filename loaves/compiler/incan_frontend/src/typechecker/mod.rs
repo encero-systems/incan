@@ -543,6 +543,8 @@ struct CheckingNominalScope {
 /// Collect and check a program while retaining accepted semantic facts for Body IR and analysis consumers.
 #[derive(Default)]
 pub struct TypeChecker {
+    /// The invocation being checked while a closure's deferred expression has its own declaration.
+    deferred_callable: Option<CanonicalSymbolId>,
     /// The active source package's declared persistent-record namespace; compiler ownership remains separate.
     record_package_identity: Option<incan_semantics_core::record_identity::RecordPackageIdentity>,
     /// The project library this unit links, when it is a unit of that library's own package (DD-0007).

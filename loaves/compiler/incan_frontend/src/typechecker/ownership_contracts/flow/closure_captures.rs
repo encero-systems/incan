@@ -74,7 +74,7 @@ pub(super) fn validate_closures(graph: &Graph) -> Result<(), InvalidGraph> {
                 .ok_or(InvalidGraph("closure capture read is outside callable"))?;
             let Event::Access {
                 place,
-                access: Access::Read,
+                access: Access::Read | Access::Move,
                 through,
             } = &node.event
             else {
