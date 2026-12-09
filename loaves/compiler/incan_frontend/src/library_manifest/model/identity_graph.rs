@@ -145,6 +145,33 @@ impl LibraryIdentityGraph {
         })
     }
 
+    /// Resolve a retained type to the provider's current declaration. Module-level nominals have a stable identity
+    /// independent of position. Other declaration forms retain exact matching. Multiple routes to the same
+    /// declaration agree, while competing declarations cannot supply a binding.
+    pub(crate) fn retained_type_declaration(&self, recorded: &CanonicalSymbolId) -> Option<&CanonicalIdentityExport> {
+        let position_independent = matches!(
+            recorded.kind,
+            SemanticSourceTargetKind::Model
+                | SemanticSourceTargetKind::Class
+                | SemanticSourceTargetKind::Trait
+                | SemanticSourceTargetKind::Enum
+                | SemanticSourceTargetKind::Newtype
+        );
+        let mut candidates = self
+            .exports
+            .iter()
+            .filter_map(|export| export.canonical.as_ref())
+            .filter(|identity| {
+                if position_independent {
+                    identity.represents_declaration(recorded)
+                } else {
+                    identity.represents(recorded)
+                }
+            });
+        let selected = candidates.next()?;
+        candidates.all(|candidate| candidate == selected).then_some(selected)
+    }
+
     /// Return the declaring compiler's signature for this exact selected function, including overload provenance.
     pub(crate) fn function_source_signature(
         &self,
@@ -481,6 +508,15 @@ impl CanonicalIdentityExport {
         let Ok(end) = u64::try_from(identity.declaration_span.end) else {
             return false;
         };
+        self.represents_declaration(identity)
+            && self.declaration_span.start == start
+            && self.declaration_span.end == end
+            && self.declaration_span.expansion == identity.declaration_span.expansion
+    }
+
+    /// Compare the stable declaration fields shared by a module-level nominal and its positioned export.
+    /// Callable overloads also need a signature, and use the exact positioned comparison above.
+    fn represents_declaration(&self, identity: &CanonicalSymbolId) -> bool {
         let origin_matches = match (&self.origin, &identity.origin) {
             (
                 CanonicalIdentityOriginExport::Package { library, module_path },
@@ -499,9 +535,6 @@ impl CanonicalIdentityExport {
             && origin_matches
             && self.declaration_name == identity.declaration_name
             && self.kind == identity.kind.as_str()
-            && self.declaration_span.start == start
-            && self.declaration_span.end == end
-            && self.declaration_span.expansion == identity.declaration_span.expansion
             && identity.scope_discriminant.is_none()
     }
 }
