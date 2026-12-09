@@ -47,6 +47,14 @@ impl BodyBuilder<'_, '_> {
             let result = match &hooks.iter {
                 Some(hook) => self.checked_protocol_call(hook, iterable, scope, span, out)?,
                 None => {
+                    if iterable.projection.is_empty()
+                        && let Some(local) = iterable.local_id()
+                        && self.locals[local.index()].origin == bir::LocalOrigin::Temporary
+                    {
+                        // A fresh cursor already has its private loop storage. Reusing the slot also preserves the
+                        // concrete carrier selected by an adapter whose surface type is Iterator[T].
+                        return Ok((local, initializer, false));
+                    }
                     let iterator = self.new_temp(self.retained_expression_type(expression), scope, span);
                     out.push(bir::Statement {
                         kind: bir::StatementKind::Assign {
