@@ -155,6 +155,11 @@ pub(super) struct InputCall {
 }
 
 impl InputCall {
+    /// Direct calls without a receiver evaluate fixed arguments in declaration order.
+    fn evaluates_in_declaration_order(&self) -> bool {
+        self.receiver.is_none() && self.kind != InputCallKind::Indirect
+    }
+
     /// A fixed, immutable text slot of the selected callback can receive a whole local by value. The checked
     /// indirect record already holds the authored header even when ordinary ABI lowering needs no header snapshot.
     fn indirect_text_slot(&self, slot: usize) -> bool {

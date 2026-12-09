@@ -4,7 +4,7 @@ use incan_lang::lang::types::collections::CollectionTypeId;
 use incan_semantics_core::body_ir::{Body, LocalOrigin};
 use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess, IncanType, SemanticSourceTargetKind, SymbolOrigin};
 
-use crate::ast::{Expr, Receiver, Span, Spanned};
+use crate::ast::{CallArg, Expr, Receiver, Span, Spanned};
 use crate::diagnostics::{CompileError, errors};
 use crate::symbols::ResolvedType;
 use crate::typechecker::{TypeCheckInfo, TypeChecker};
@@ -223,6 +223,7 @@ struct InputPlace {
 
 impl TypeChecker {
     /// Retain genuine direct-place overlaps at the canonical argument slots, including the receiver.
+    /// Refuse a native snapshot without proven Copy or Clone when evaluating a later input already transfers its owner.
     pub(in crate::typechecker) fn record_call_input_overlaps(&mut self, expr: &Spanned<Expr>) {
         let (receiver, arguments) = match &expr.node {
             Expr::Call(_, _, args) => (None, args),
@@ -253,10 +254,19 @@ impl TypeChecker {
                 alias: None,
             });
         }
-        for (value, slot) in Self::arguments_with_parameter_slots(&call.parameters, arguments) {
-            if let Some(slot) = slot
-                && let Some(place) = direct_place(&self.type_info, value)
-            {
+        let mut selected_inputs = Self::arguments_with_parameter_slots(&call.parameters, arguments);
+        if call.evaluates_in_declaration_order()
+            && arguments.iter().any(|argument| matches!(argument, CallArg::Named(..)))
+        {
+            selected_inputs.sort_by_key(|(_, slot)| *slot);
+        }
+        let mut refusals = Vec::new();
+        for (value, slot) in selected_inputs {
+            let Some(slot) = slot else { continue };
+            if let Some(refusal) = self.refused_input_snapshot(call, slot, value, &places) {
+                refusals.push(refusal);
+            }
+            if let Some(place) = direct_place(&self.type_info, value) {
                 places.push(InputPlace {
                     place,
                     slot: slot + offset,
@@ -266,7 +276,74 @@ impl TypeChecker {
             }
         }
         let pairs = self.overlap_pairs(call, &places, false);
+        self.errors.extend(refusals);
         self.retain_overlap_pairs(expr.span, pairs);
+    }
+
+    /// Check only projections read before the transfer along this argument list. A native value that the selected
+    /// Rust evidence cannot copy or clone cannot supply the independent value needed at invocation.
+    fn refused_input_snapshot(
+        &self,
+        call: &InputCall,
+        slot: usize,
+        value: &Spanned<Expr>,
+        earlier: &[InputPlace],
+    ) -> Option<CompileError> {
+        if !earlier.iter().any(|input| !input.place.projection.is_empty()) {
+            return None;
+        }
+        let transferred = self.transferred_input_source(call, slot, value)?;
+        let owner = direct_place(&self.type_info, transferred)?;
+        earlier.iter().find_map(|input| {
+            if input.place.projection.is_empty() || !input.place.overlaps(&owner) {
+                return None;
+            }
+            let ty = self.type_info.expr_type(input.span)?;
+            if self.rust_identity_for_type(ty).is_none() || self.argument_has_checked_copy(ty) {
+                return None;
+            }
+            let ty = self.diagnostic_type(ty);
+            Some(
+                CompileError::type_error(
+                    format!("Earlier argument needs an independent '{ty}' before its owner transfers"),
+                    input.span,
+                )
+                .with_stable_code("INCAN-T0126")
+                .with_related_span(transferred.span, "this input gives away the owner")
+                .with_hint("The selected Rust type has no retained Copy or Clone implementation"),
+            )
+        })
+    }
+
+    /// Locate an exact transfer performed while evaluating an argument. Builtin carriers store their payload even
+    /// if the receiving slot itself lends the completed carrier.
+    fn transferred_input_source<'a>(
+        &self,
+        call: &InputCall,
+        slot: usize,
+        value: &'a Spanned<Expr>,
+    ) -> Option<&'a Spanned<Expr>> {
+        let mut source = value;
+        let mut stored = false;
+        loop {
+            if let Expr::Paren(inner) = &source.node {
+                source = inner;
+            } else if let Some((_, [CallArg::Positional(payload)])) =
+                super::builtins::carrier_construction(&self.type_info, source)
+            {
+                source = payload;
+                stored = true;
+            } else {
+                break;
+            }
+        }
+        let ty = self.type_info.expr_type(source.span)?;
+        if stored {
+            return self.value_type_cannot_be_copied(ty).then_some(source);
+        }
+        let contract = self.type_info.selected_prospective_input_contract(call).ok()?;
+        let access = self.type_info.selected_input_access(call, contract, slot).ok()?;
+        (access == IncanInputAccess::Owned && !self.input_copy_value(ty)).then_some(source)
     }
 
     /// Resolve selected arguments through local loans already introduced by source flow.
@@ -356,7 +433,9 @@ impl TypeChecker {
                     OverlapRepair::Exclusive
                 } else {
                     if self.input_copy_value(ty)
-                        || (!exclusive && !self.value_type_cannot_be_copied(owner_type))
+                        || (!exclusive
+                            && access != Some(IncanInputAccess::Owned)
+                            && !self.value_type_cannot_be_copied(owner_type))
                         || projected_access == Some(IncanInputAccess::Exclusive)
                     {
                         continue;
