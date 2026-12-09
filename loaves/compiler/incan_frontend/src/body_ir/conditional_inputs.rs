@@ -40,14 +40,14 @@ impl BodyBuilder<'_, '_> {
         self.input_transfer_subjects = subjects.unwrap_or_default();
     }
 
-    /// Use the same path-local transfer policy for a method that invokes a callable with authored input modes.
-    pub(super) fn retain_callable_method_transfer_subjects(&mut self, method: &ast::MethodDecl) {
+    /// Use the same path-local transfer policy for a method that calls through authored input modes.
+    pub(super) fn retain_method_transfer_subjects(&mut self, method: &ast::MethodDecl) {
         let subjects = self
             .input_body
             .as_ref()
             .ok()
             .and_then(|proof| proof.as_ref())
-            .and_then(|proof| proof.callable_method_transfer_subjects(method))
+            .and_then(|proof| proof.method_transfer_subjects(method))
             .and_then(Result::ok);
         self.input_paths_checked = subjects.is_some();
         self.input_transfer_subjects = subjects.unwrap_or_default();

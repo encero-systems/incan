@@ -763,7 +763,7 @@ impl Builder<'_> {
     }
 
     /// A copyable ordinary argument observes its source even when the executable frame takes a by-value input.
-    fn argument_supplies_copy(&self, expression: &Spanned<Expr>) -> bool {
+    pub(super) fn argument_supplies_copy(&self, expression: &Spanned<Expr>) -> bool {
         self.checker.type_info.expr_type(expression.span).is_some_and(|ty| {
             let value: &ResolvedType = match ty {
                 ResolvedType::Ref(value) | ResolvedType::RefMut(value) => value,
