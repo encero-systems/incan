@@ -367,6 +367,12 @@ impl TypeChecker {
         self.capturing_callables.captures.get(&span).map(Vec::as_slice)
     }
 
+    /// Distinguish a checked empty environment from an untracked callable, including closures that capture self.
+    pub(super) fn closure_has_capture_environment(&self, span: Span) -> Option<bool> {
+        self.closure_captures(span)
+            .map(|_| self.capturing_callables.capturing_closures.contains(&span))
+    }
+
     /// Return whether the module being checked is a module of the standard library, whose function-typed slots,
     /// closures and trait defaults are spelled by the standard library's own lowering rules and are left as they are.
     /// A module is one when the program is a standard package ([`TypeChecker::set_own_standard_package`]) or when its
