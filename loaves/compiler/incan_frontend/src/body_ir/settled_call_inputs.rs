@@ -97,7 +97,26 @@ impl SettledCallInputs {
                 .iter()
                 .map(|p| (p.input_access, p.native_owned, p.mutable))
                 .collect::<Vec<_>>();
-            let digest = semantic_digest(&parameters)?;
+            let function_inputs = body
+                .params
+                .iter()
+                .enumerate()
+                .flat_map(|(outer, parameter)| match &parameter.ty {
+                    incan_semantics_core::IncanType::Function { params, .. } => Some((outer, params)),
+                    _ => None,
+                })
+                .flat_map(|(outer, params)| {
+                    params.iter().enumerate().filter_map(move |(inner, parameter)| {
+                        (parameter.input_access == incan_semantics_core::IncanInputAccess::InferredShared)
+                            .then_some((outer, inner))
+                    })
+                })
+                .collect::<Vec<_>>();
+            let digest = if function_inputs.is_empty() {
+                semantic_digest(&parameters)?
+            } else {
+                semantic_digest(&(parameters, function_inputs))?
+            };
             entries
                 .entry(proposed)
                 .or_insert_with(BTreeSet::new)
