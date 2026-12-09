@@ -50,8 +50,8 @@ struct SelectedDefinition {
 /// Layout 19 retains Rust layout constituents and substitutable native predicate regions.
 pub const RUST_ABI_CACHE_VERSION: u32 = 19;
 
-/// Earliest shipped layout whose index can identify requests for the current extractor.
-const SHIPPED_INDEX_VERSION: u32 = 10;
+/// Earliest shipped layout with an authenticated Crumb extraction index.
+const SHIPPED_INDEX_VERSION: u32 = 14;
 
 /// Why a Rust ABI cache cannot be written, opened or read.
 #[derive(Debug, thiserror::Error)]
@@ -62,8 +62,8 @@ pub enum RustAbiCacheError {
     /// The cache was written in another layout version than the one this compiler reads.
     #[error("Rust ABI cache version {0}; this compiler reads version {RUST_ABI_CACHE_VERSION}")]
     Version(u32),
-    /// A shipped cache's layout predates the version 10 index a candidate compiler can re-extract.
-    #[error("Rust ABI cache version {0} predates the re-extractable version 10 index")]
+    /// A shipped cache's layout predates the Crumb index used to select re-extraction.
+    #[error("Rust ABI cache version {0} predates the Crumb extraction index")]
     Unextractable(u32),
     /// One item's facts do not encode against the shared string table.
     #[error("cannot encode {path}: {detail}")]
@@ -85,15 +85,6 @@ pub enum RustAbiCacheError {
     /// A section or block does not compress.
     #[error("cannot compress a Rust ABI cache block: {0}")]
     Compress(snap::Error),
-    /// The index section does not decode.
-    #[error("Rust ABI cache index does not decode: {0}")]
-    Index(postcard::Error),
-    /// The string table section does not decode.
-    #[error("Rust ABI cache string table does not decode: {0}")]
-    StringTable(postcard::Error),
-    /// The block directory section does not decode.
-    #[error("Rust ABI cache block directory does not decode: {0}")]
-    Directory(postcard::Error),
     /// A record does not decode against the string table.
     #[error("{0}")]
     Record(String),
@@ -156,7 +147,7 @@ const RETAINED_BLOCKS: usize = 8;
 const HEADER_LENGTH: usize = 4 + 3 * 16;
 
 /// One item's record: its block and its range within the decompressed block.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy)]
 struct Location {
     block: u32,
     offset: u32,
@@ -164,7 +155,7 @@ struct Location {
 }
 
 /// One block's stored range after the sections and its decompressed length.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy)]
 struct Block {
     offset: u64,
     length: u64,
@@ -493,24 +484,36 @@ impl RustAbiCache {
     /// unchecked access can fault if the backing file is truncated.
     pub fn open(path: &Path) -> Result<Self, RustAbiCacheError> {
         if path.extension().and_then(|value| value.to_str()) == Some("incnlib") {
-            let reader =
-                NativeLibraryReader::open(path).map_err(|error| RustAbiCacheError::Record(error.to_string()))?;
-            return Ok(Self::new(
-                Sections {
-                    index: BTreeMap::new(),
-                    strings: Vec::new(),
-                    schemas: None,
-                    directory: Vec::new(),
-                    payload_start: 0,
-                },
-                Payload::Publication(Box::new(reader)),
-            ));
+            return NativeLibraryReader::open(path)
+                .map(Self::from_publication)
+                .map_err(|error| RustAbiCacheError::Record(error.to_string()));
         }
         let file = File::open(path).map_err(|source| RustAbiCacheError::Open {
             path: path.to_path_buf(),
             source,
         })?;
         Self::from_file(path.to_path_buf(), file)
+    }
+
+    /// Select the Rust facet in this Loaf's record set at its published index revision.
+    pub(crate) fn open_mixed(path: &Path, revision: &str) -> Result<Self, RustAbiCacheError> {
+        NativeLibraryReader::open_mixed(path, revision)
+            .map(Self::from_publication)
+            .map_err(|error| RustAbiCacheError::Record(error.to_string()))
+    }
+
+    /// Use the normal native lookup interface with an admitted typed publication.
+    fn from_publication(reader: NativeLibraryReader) -> Self {
+        Self::new(
+            Sections {
+                index: BTreeMap::new(),
+                strings: Vec::new(),
+                schemas: None,
+                directory: Vec::new(),
+                payload_start: 0,
+            },
+            Payload::Publication(Box::new(reader)),
+        )
     }
 
     /// Admit one file generation after validating its header, sections and every declared block range.
@@ -1034,17 +1037,6 @@ impl Sections {
             .collect())
     }
 
-    /// Validate the old generation's physical ranges so its verified index can ask the current extractor for paths.
-    fn decode_previous(sections: &[Vec<u8>], payload_start: usize, total: usize) -> Result<Self, RustAbiCacheError> {
-        let [index, strings, directory] = sections else {
-            return Err(malformed_cache());
-        };
-        let index: Vec<(String, Location)> = postcard::from_bytes(index).map_err(RustAbiCacheError::Index)?;
-        let strings: Vec<String> = postcard::from_bytes(strings).map_err(RustAbiCacheError::StringTable)?;
-        let directory: Vec<Block> = postcard::from_bytes(directory).map_err(RustAbiCacheError::Directory)?;
-        Self::validate(index, strings, None, directory, payload_start, total)
-    }
-
     /// Check every pointed block and relative range against the actual file extent.
     fn validate(
         index: Vec<(String, Location)>,
@@ -1119,10 +1111,10 @@ fn shipped_index_paths(bytes: &[u8]) -> Result<BTreeSet<String>, RustAbiCacheErr
         decoded.push(unpack(bytes.get(at..end).ok_or_else(malformed_cache)?, raw)?);
         at = end;
     }
-    let sections = match version {
-        15..=18 => Sections::decode(&decoded, at, bytes.len())?,
-        14 => Sections::decode_v14(&decoded, at, bytes.len())?,
-        _ => Sections::decode_previous(&decoded, at, bytes.len())?,
+    let sections = if version == 14 {
+        Sections::decode_v14(&decoded, at, bytes.len())?
+    } else {
+        Sections::decode(&decoded, at, bytes.len())?
     };
     Ok(sections
         .index

@@ -15,6 +15,20 @@ pub(crate) fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, 
     internal_models_native::library_fact_values::decode(bytes).map_err(LibraryManifestError::Parse)
 }
 
+/// Write a nested checked value under its declaring record's model.
+pub(crate) fn encode_embedded<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, LibraryManifestError> {
+    use internal_models_native::library_fact_values::{encode_embedded, project};
+    let fields = project(value).map_err(LibraryManifestError::Serialize)?;
+    encode_embedded(&fields).map_err(LibraryManifestError::Serialize)
+}
+
+/// Restore a nested value after the declaring record has been admitted.
+pub(crate) fn decode_embedded<T: serde::de::DeserializeOwned>(bytes: Vec<u8>) -> Result<T, LibraryManifestError> {
+    use internal_models_native::library_fact_values::{read_embedded, restore};
+    let fields = read_embedded(bytes).map_err(LibraryManifestError::Parse)?;
+    restore(fields).map_err(LibraryManifestError::Parse)
+}
+
 /// Admit the registered declaration model before opening its signature; other families have their own value row.
 pub(crate) fn decode_named<T: serde::de::DeserializeOwned>(
     family: &str,

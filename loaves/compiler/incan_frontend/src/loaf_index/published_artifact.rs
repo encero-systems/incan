@@ -12,12 +12,12 @@ pub(crate) fn read_fact_manifest(
     path: &Path,
     include_docs: bool,
 ) -> Result<LibraryManifest, crate::library_manifest::LibraryManifestError> {
-    use crate::library_manifest::{LibraryManifestError, fact_set::PublishedLibraryMarker};
+    use crate::library_manifest::{LibraryManifestError, fact_set::LibraryPublicationHeader};
     let (marker, digest) = manifest_input::read_bytes(path).map_err(|source| LibraryManifestError::Read {
         path: path.to_owned(),
         source,
     })?;
-    let name = PublishedLibraryMarker::decode(&marker)?.name;
+    let name = LibraryPublicationHeader::decode(&marker)?.name;
     let digest = digest.strip_prefix("sha256:").unwrap_or(&digest);
     compiler_record_set::read_published(path, &name, digest, include_docs)
         .map(|(manifest, _)| manifest)

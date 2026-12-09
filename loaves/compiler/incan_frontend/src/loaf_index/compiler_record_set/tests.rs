@@ -740,7 +740,7 @@ fn write_path_install(
     project_record: &LoafInstallRecord,
 ) -> Result<usize, Box<dyn std::error::Error>> {
     let install = manifest.prepare_install_record(project_record, false)?;
-    let encoded = manifest.encode_publication_marker()?;
+    let encoded = manifest.publication_header()?;
     manifest.write_test_loaf_facts(&path.with_extension("incnfacts"), &encoded, Some(install))?;
     fs::write(path, &encoded)?;
     Ok(encoded.len())

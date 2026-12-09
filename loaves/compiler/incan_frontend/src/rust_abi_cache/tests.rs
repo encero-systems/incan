@@ -49,31 +49,22 @@ fn predecessor_index(current: &[u8], version: u32) -> Result<Vec<u8>, RustAbiCac
     for block in &mut cache.directory {
         block.offset -= super::widen(payload_start)?;
     }
-    let sections = if version == 14 {
-        let index = cache
-            .index
-            .into_iter()
-            .map(|(path, at)| (path, u64::from(at.block), u64::from(at.offset), u64::from(at.length)))
-            .collect();
-        [
-            encode_library_index(index).map_err(RustAbiCacheError::Record)?,
-            encode_library_symbols(cache.strings).map_err(RustAbiCacheError::Record)?,
-            encode_library_blocks(
-                cache
-                    .directory
-                    .into_iter()
-                    .map(|at| (at.offset, at.length, at.raw_length)),
-            )
-            .map_err(RustAbiCacheError::Record)?,
-        ]
-    } else {
-        let encode_error = |error: postcard::Error| RustAbiCacheError::Record(error.to_string());
-        [
-            postcard::to_allocvec(&cache.index.into_iter().collect::<Vec<_>>()).map_err(encode_error)?,
-            postcard::to_allocvec(&cache.strings).map_err(encode_error)?,
-            postcard::to_allocvec(&cache.directory).map_err(encode_error)?,
-        ]
-    };
+    let index = cache
+        .index
+        .into_iter()
+        .map(|(path, at)| (path, u64::from(at.block), u64::from(at.offset), u64::from(at.length)))
+        .collect();
+    let sections = [
+        encode_library_index(index).map_err(RustAbiCacheError::Record)?,
+        encode_library_symbols(cache.strings).map_err(RustAbiCacheError::Record)?,
+        encode_library_blocks(
+            cache
+                .directory
+                .into_iter()
+                .map(|at| (at.offset, at.length, at.raw_length)),
+        )
+        .map_err(RustAbiCacheError::Record)?,
+    ];
     let stored = sections
         .iter()
         .map(|section| pack(section))
@@ -207,6 +198,7 @@ fn a_rust_declaration_names_the_unknown_schema() -> Result<(), String> {
         schema_version: RUST_ABI_SCHEMA_VERSION,
         items: facts.items.into_values().collect(),
         cache_digest: None,
+        binding_paths: Default::default(),
         declarations: facts.declarations,
     });
     let records = loaf.compiler_records("authored").map_err(|error| error.to_string())?;
@@ -479,6 +471,12 @@ const ABI_ITEMS_CASES: &[MutRow<BTreeMap<String, RustItemMetadata>, String>] = &
         name: "an_older_shipped_cache_is_a_miss_and_a_newer_one_is_refused",
         check: |items| {
             let current = encode_rust_abi_cache(&items)?;
+            let mut legacy = current.clone();
+            legacy[0..4].copy_from_slice(&(SHIPPED_INDEX_VERSION - 1).to_le_bytes());
+            assert!(matches!(
+                RustAbiCache::decode_shipped(legacy),
+                Err(RustAbiCacheError::Unextractable(version)) if version == SHIPPED_INDEX_VERSION - 1
+            ));
             for version in SHIPPED_INDEX_VERSION..RUST_ABI_CACHE_VERSION {
                 let stale_paths = match RustAbiCache::decode_shipped(predecessor_index(&current, version)?)? {
                     ShippedRustAbiCache::Previous(paths) => paths,
