@@ -444,7 +444,8 @@ impl TypeChecker {
         self.publish_input_flow(callable, span, identity, output, view_refused);
     }
 
-    /// Publish the existing executable input proof and report its own admission diagnostics.
+    /// Publish the executable input proof and report admission diagnostics when the source has not already
+    /// reported an invalid return.
     fn publish_input_flow(
         &mut self,
         callable: CallableSource<'_>,
@@ -453,6 +454,10 @@ impl TypeChecker {
         output: InputFlow,
         view_refused: bool,
     ) {
+        if view_refused {
+            self.type_info.protocols.explicit_input_flow.insert(identity, output);
+            return;
+        }
         let has_source_conflicts = self.retain_local_input_flow(&identity, output);
         // A validated conflict already produced its operation-owned diagnostic. The executable-body gate must still
         // reject that graph if lowering asks for it, but repeating the rejection here exposes an internal proof
@@ -475,7 +480,7 @@ impl TypeChecker {
             );
             return;
         }
-        self.report_unproved_contract(callable, &identity, span, view_refused);
+        self.report_unproved_contract(callable, &identity, span);
     }
 
     /// Keep a body proof for alias lowering. An unavailable place loan needs a source diagnostic before lowering.
@@ -584,23 +589,14 @@ impl TypeChecker {
         }
     }
 
-    /// Report an owning body whose ownership contract its executable input cannot prove, naming where source analysis
-    /// stopped or the graph fault it found. A refused returned view already named the offending return.
-    fn report_unproved_contract(
-        &mut self,
-        callable: CallableSource<'_>,
-        identity: &CanonicalSymbolId,
-        span: Span,
-        view_refused: bool,
-    ) {
+    /// Report an owning body whose ownership contract its executable input cannot prove, naming where source
+    /// analysis stopped or the graph fault it found.
+    fn report_unproved_contract(&mut self, callable: CallableSource<'_>, identity: &CanonicalSymbolId, span: Span) {
         let admission = match callable {
             CallableSource::Function(function) => self.type_info.executable_function_input(identity, function),
             CallableSource::Method(method) => self.type_info.executable_method_input(identity, method),
         };
-        // A refused returned view already names the offending return; admission would only repeat it.
-        if let Err(reason) = admission
-            && !view_refused
-        {
+        if let Err(reason) = admission {
             let mut error = CompileError::type_error(
             format!("Ownership contract cannot be proved: {reason}"), span,
         ).with_stable_code("INCAN-T0123")

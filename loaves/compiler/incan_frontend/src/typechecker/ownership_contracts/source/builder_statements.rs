@@ -1111,15 +1111,12 @@ impl Builder<'_> {
                 });
             }
             (Some(value), None, None) => {
-                if matches!(value.node, Expr::Closure(..)) {
-                    if !self.prospective {
-                        self.require_source_profile(Unavailable {
-                            span: value.span,
-                            reason: "a closure needs a local binding before it is called".into(),
-                        })?;
-                    }
-                    let result = self.inline_closure_input(value, incoming)?;
-                    self.escape_retained_result(result, value.span)?;
+                let mut expression = value;
+                while let Expr::Paren(inner) = &expression.node {
+                    expression = inner;
+                }
+                if matches!(expression.node, Expr::Closure(..)) {
+                    self.return_closure(expression, incoming)?;
                 } else if let Some(result) = self.retained_result(value, incoming.clone(), true)? {
                     self.escape_retained_result(result, value.span)?;
                 } else if let Some(result) = self.stored_result(value, incoming.clone())? {

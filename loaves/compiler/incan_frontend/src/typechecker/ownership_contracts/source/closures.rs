@@ -4,7 +4,7 @@
 
 use super::super::flow::{ClosureCaptures, InputEvaluation, InvocationArgument};
 use super::retained_results::RetainedResult;
-use super::{Access, Builder, Event, Loan, LoanId, LoanKind, Path, Unavailable};
+use super::{Access, Builder, Event, Loan, LoanId, LoanKind, Path, Root, SemanticSourceTargetKind, Unavailable};
 use crate::ast::{CallArg, Expr, ParamKind, Span, Spanned};
 use crate::symbols::ResolvedType;
 use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess};
@@ -86,6 +86,41 @@ impl Builder<'_> {
             incoming: captured.incoming,
             loans,
         })
+    }
+
+    /// Validate the loans a returned closure actually retains. A borrow of a local ends at the return even if
+    /// its closure can otherwise use the destination's callable signature.
+    pub(super) fn return_closure(&mut self, closure: &Spanned<Expr>, incoming: Vec<usize>) -> Result<(), Unavailable> {
+        if !self.prospective {
+            return Err(Unavailable {
+                span: closure.span,
+                reason: "a closure needs a local binding before it is called".into(),
+            });
+        }
+        let result = self.inline_closure_input(closure, incoming)?;
+        for id in &result.loans {
+            let Some(loan) = self.graph.loans.get(id.0) else {
+                continue;
+            };
+            let Root::Binding(owner) = &loan.source.root else {
+                continue;
+            };
+            if owner.kind == SemanticSourceTargetKind::Local {
+                let diagnostic = crate::diagnostics::CompileError::type_error(
+                    format!(
+                        "Cannot return a closure that borrows local storage '{}'",
+                        owner.declaration_name
+                    ),
+                    closure.span,
+                )
+                .with_stable_code("INCAN-T0126")
+                .with_related_span(owner.declaration_span, "this storage ends when the function returns");
+                self.view_errors.push(diagnostic);
+                return Ok(());
+            }
+        }
+        self.escape_retained_result(result, closure.span)?;
+        Ok(())
     }
 
     /// Evaluate a closure literal entering independent storage. A capture that retains a loan still needs a

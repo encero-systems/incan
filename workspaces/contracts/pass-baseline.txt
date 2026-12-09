@@ -858,3 +858,4 @@ behavior/cli_refusals/stored_callable_consumption
 behavior/cli_refusals/stored_callable_index_order
 behavior/cli_refusals/stored_callable_escaping_borrow
 library/cli_dependencies/stored_callable_field_layout
+behavior/cli_refusals/stored_callable_escaping_borrow
