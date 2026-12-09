@@ -142,7 +142,7 @@ pub fn decode_instance_request(encoded: &[u8]) -> Result<(String, Vec<CheckedTyp
 /// Allocation-free coordinates of a concrete layout declaration or field.
 pub(crate) fn wire_source_span(value: &SourceSpan) -> Result<Wire, String> {
     Ok(Wire::Record(vec![
-        required(b";\x9c5\x8f6\xf0", Wire::Text(value.file.as_str().to_owned())),
+        required(b";\x9c5\x8f6\xf0", Wire::SourceFile(value.file.clone())),
         required(b"8\xa9\xc1\xe7!X", Wire::integer(value.line)),
         required(b"\x88\x1d_\xb6\x00\x90", Wire::integer(value.column)),
     ]))

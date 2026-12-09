@@ -115,7 +115,7 @@ impl<'a> InterfacePublication<'a> {
         let mut parts = self.unit(plan)?;
         let mut order = vec![0; plan.functions.len()];
         for (source, members) in interface_modules(plan) {
-            let id = interface_module_id(source);
+            let id = interface_module_id(source).map_err(PartError::Codec)?;
             let digest = self.module(&id, &members)?;
             for &(position, _) in &members {
                 order[position] = parts.len();
