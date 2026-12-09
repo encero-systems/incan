@@ -240,8 +240,10 @@ pub class GitStore:
                 mut kept: list[str] = []
                 for part in path[len(copy.0) + 1:].split("/"):
                     if part == "..":
-                        if len(kept) > 0:
+                        if len(kept) > 0 and kept[len(kept) - 1] != "..":
                             kept = kept[0:len(kept) - 1]
+                        else:
+                            kept.append(part)
                     elif part != "" and part != ".":
                         kept.append(part)
                 return Ok(Some(("/".join(kept), found.repository)))

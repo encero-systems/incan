@@ -1073,11 +1073,7 @@ def declarations_of(manifest: str, content: bytes) -> Declarations:
             if let Some(declared_root) = document.rust_source_root:
                 rust_source_root = declared_root
             # A path is kept as written: one in a Loaf read from its admitted copy leads from where it was admitted.
-            mut dependencies = [
-                dependency.path
-                for dependency in intent.dependencies
-                if dependency.git is None
-            ]
+            mut dependencies = intent.dependency_paths()
             # A Git dependency is read from its pinned tree, which capture finds when it walks (`dependency_directory`).
             for dependency in intent.dependencies:
                 if let Some(request) = dependency.git:

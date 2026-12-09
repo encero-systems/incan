@@ -141,7 +141,7 @@ model ManifestStore:
             self.workspace = root_members(root)?
             self.git.within(self.workspace)
         mut intent = intent_from_snapshot(snapshot, issued)?
-        intent = self.git_edges(root, intent, snapshot.evidence)?
+        intent = self.locate_edges(root, intent, snapshot.evidence)?
         # A script that names the conventional library is ignored; the library is built as one (`manifest_tolerance`).
         library = Path(source_root_for(root, intent)).joinpath("lib.incn")
         ignored = library_scripts(root, intent.scripts, library)?
@@ -174,12 +174,11 @@ model ManifestStore:
                 # The same holds for a lock that does not decode.
                 Err(_) => pass
 
-    def git_edges(
+    def locate_edges(
         mut self, root: Path, intent: ProjectIntent, evidence: ManifestEvidence,
     ) -> Result[ProjectIntent, IntakeError]:
         """
-        Give each Git dependency the directory of the Loaf it selects in its pinned commit's tree, so every reader of
-        the intent follows it as it follows a path dependency, and hold a project read from a tree inside that tree.
+        Select where every dependency reads its Loaf and hold a project read from a Git tree inside that tree.
 
         1. Production and environment edges are located; an edge to a Loaf whose library is its Rust crate becomes a
            Rust-facet request at that directory, as `loaf` beside `path` does.
@@ -213,23 +212,21 @@ model ManifestStore:
         mut self, root: Path, dependencies: list[LocalDependency], environment: list[str], evidence: ManifestEvidence,
     ) -> Result[LocatedEdges, IntakeError]:
         """
-        One dependency list with each edge led where the build reads it, as `GitPins.read_source` answers for the build
-        and capture alike: a Git edge to its pinned tree, a path edge to a local Loaf to its admitted copy, admitted now
-        when no admission answers yet. A refusal names the edge's declaration.
+        Select the sources of Incan and Git edges. A path edge marked as a Rust facet is located through its
+        RustInputRequest, which also carries its features, target and version requirement.
         """
         mut located = LocatedEdges()
         for dependency in dependencies:
             mut edge = dependency.clone()
+            if dependency.rust_facet:
+                located.edges.append(edge)
+                continue
             field = environment + ["dependencies", dependency.alias]
             source = self.git.read_source(root, dependency, self.clock).map_err(
                 (reason) => edge_refusal(evidence, field, reason),
             )?
             if let Some(found) = source:
-                match self.admitted_edge(found.directory, found.awaiting_admission, evidence, field)?:
-                    Some(copy) => edge.path = copy.0
-                    None =>
-                        if found.relocated:
-                            edge.path = found.directory.0
+                edge.path = self.selected_path(found, dependency.path, evidence, field)?
                 if let Some(selected) = found.git:
                     if let Some(request) = dependency.git:
                         if selected.rust_facet:
@@ -242,8 +239,7 @@ model ManifestStore:
         mut self, root: Path, requests: list[RustInputRequest], environment: list[str], evidence: ManifestEvidence,
     ) -> Result[list[RustInputRequest], IntakeError]:
         """
-        Each Rust-facet request that names a path, led where the build reads that Loaf by the rule `located` follows
-        for a path edge, so a Loaf read from its admitted copy reaches its own Rust Loaves through their admissions.
+        Give each Rust-facet path slot the same source selection as an Incan path edge.
         """
         mut placed: list[RustInputRequest] = []
         for request in requests:
@@ -251,13 +247,19 @@ model ManifestStore:
             if let Some(path) = request.path:
                 field = environment + ["dependencies", request.alias]
                 found = self.git.local_source(root, path).map_err((reason) => edge_refusal(evidence, field, reason))?
-                match self.admitted_edge(found.directory, found.awaiting_admission, evidence, field)?:
-                    Some(copy) => located.path = Some(copy.0)
-                    None =>
-                        if found.relocated:
-                            located.path = Some(found.directory.0)
+                located.path = Some(self.selected_path(found, path, evidence, field)?)
             placed.append(located)
         return Ok(placed)
+
+    def selected_path(
+        mut self, found: DependencySource, authored: str, evidence: ManifestEvidence, field: list[str],
+    ) -> Result[str, IntakeError]:
+        """Complete source selection by admitting an unpinned Loaf or retaining the source intake already found."""
+        if let Some(copy) = self.admitted_edge(found.directory, found.awaiting_admission, evidence, field)?:
+            return Ok(copy.0)
+        if found.relocated:
+            return Ok(found.directory.0)
+        return Ok(authored)
 
     def admitted_edge(
         mut self, directory: Path, awaiting: bool, evidence: ManifestEvidence, field: list[str],
@@ -602,7 +604,7 @@ def append_local_links(
     mut owners: list[IntakeOwner],
     mut links: list[IntakeLink],
 ) -> Result[None, IntakeError]:
-    """Resolve one selected list and add its alias-bearing links to the intake."""
+    """Link the Incan module topology. Rust-facet slots already have their selected paths for native activation."""
     for dependency in dependencies:
         if dependency.rust_facet:
             continue
