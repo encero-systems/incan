@@ -388,7 +388,7 @@ impl TypeChecker {
             callable,
             span,
             &identity,
-            may_replace_borrowed_iteration || may_take_loop_items,
+            (may_replace_borrowed_iteration || may_take_loop_items) && !requires_explicit_flow,
             ordinary_places,
         );
         self.native_borrow_pass = false;
@@ -406,7 +406,7 @@ impl TypeChecker {
         }
         self.remove_prospective_call_headers(&identity);
         // A conflict-only profile does not make an otherwise ordinary body require executable admission.
-        if ((may_replace_borrowed_iteration || may_take_loop_items || borrow_conflicts_only) && !requires_declared_flow)
+        if ((may_replace_borrowed_iteration || may_take_loop_items || borrow_conflicts_only) && !requires_explicit_flow)
             || (may_classify_dictionary_lookup
                 && !requires_explicit_flow
                 && !may_replace_borrowed_iteration

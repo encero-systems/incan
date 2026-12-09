@@ -468,7 +468,7 @@ pub fn shared_nominal_argument(
     Ok(read_place(reference, false, span))
 }
 
-/// Consume checked storage or materialize fresh inferred-shared and owned literals for this invocation.
+/// Consume checked storage, read an indexed Copy value, or materialize a fresh literal for this invocation.
 fn explicit_argument_operand(
     builder: &mut Builder,
     value: &SourceOperand,
@@ -497,10 +497,18 @@ fn explicit_argument_operand(
             }
             // RFC 164: what a whole borrow local borrows (`*x`) is lent through that borrow, not as an element.
             let through_borrow = matches!(read.place.projection.as_slice(), [PlaceElem::Deref]);
-            if !through_borrow && is_element_place(builder, &read.place)? {
-                return indexed_reference_operand(builder, read, ty, access, span);
-            }
-            let source = scalar_place(builder, &read.place, span)?;
+            let source = if !through_borrow && is_element_place(builder, &read.place)? {
+                match (access, read.fact) {
+                    (IncanInputAccess::Owned, OwnershipFact::Copy) => shared_element_place(builder, &read.place, span)?
+                        .ok_or("unsupported Body IR indexed owned argument without retained storage")?,
+                    (IncanInputAccess::Owned, _) => {
+                        return Err("unsupported Body IR indexed owned argument without its checked Copy fact".into());
+                    }
+                    _ => return indexed_reference_operand(builder, read, ty, access, span),
+                }
+            } else {
+                scalar_place(builder, &read.place, span)?
+            };
             explicit_place_argument(builder, source, read.fact, ty, access, span)
         }
         SourceOperand::Constant(constant) => explicit_constant_argument(builder, constant, ty, access, span),

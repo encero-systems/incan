@@ -182,12 +182,30 @@ fn signature_block_classifies_snapshot_and_element_field_reads() -> Result<(), B
         "@derive(Clone)\nmodel Cell:\n    value: str\ndef keep(value: str) -> str:\n    return value\ndef decode(seed: Owned[int]) -> str:\n    values = [Cell(value=\"a\")]\n    return keep(values[0].value)\n",
     )?;
 
-    require_unavailable(
+    // RFC 129: `header` borrows the element read-only, so the source flow reads through that borrow. An element of
+    // an explicit Owned input is still not a classified read, and admission refuses the ordinary argument.
+    let owned_rows = checked(
         "enum Family:\n    Local\ndef read_family(value: str) -> Result[Family, str]:\n    return Ok(Family.Local)\ndef collect(seed: Owned[int], rows: Owned[list[list[str]]]) -> Result[Family, str]:\n    header = rows[0]\n    family = read_family(header[3])?\n    return Ok(family)\n",
-        "collect",
-        "ordinary argument requires inferred access or mutable binding facts",
-        "header[3]",
     )?;
+    let owned_flow = owned_rows
+        .type_info
+        .protocols
+        .explicit_input_flow
+        .iter()
+        .find(|(identity, _)| identity.declaration_name == "collect")
+        .map(|(_, flow)| flow);
+    let Some(InputFlow::Checked { graph, .. }) = owned_flow else {
+        return Err(format!("owned collect lost its source flow: {owned_flow:?}").into());
+    };
+    assert!(graph.value_uses.is_empty(), "an Owned input's element was classified");
+    assert!(
+        matches!(owned_rows.errors.as_slice(), [error]
+            if error.stable_code() == Some("INCAN-T0123")
+                && error.message
+                    == "Ownership contract cannot be proved: ordinary non-Copy input requires its inferred access proof"),
+        "{:?}",
+        owned_rows.errors
+    );
     require_unavailable(
         "@derive(Clone)\nmodel Cell:\n    value: str\ndef keep(value: str) -> str:\n    return value\ndef decode(values: Borrowed[list[Cell]], proof: Owned[int] = 0) -> str:\n    return keep(values[0].value)\n",
         "decode",
