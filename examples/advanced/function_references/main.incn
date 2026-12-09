@@ -30,7 +30,7 @@ def test_function_references() -> (int, int):
     return (doubled, squared)
 
 # Using Callable syntax (equivalent to arrow form)
-def map_list(items: list[int], transformer: Callable[int, int]) -> list[int]:
+def map_list(items: list[int], transformer: Callable[(int) -> int]) -> list[int]:
     """Map a function over a list using Callable syntax."""
     mut result: list[int] = []
     for item in items:

@@ -11,5 +11,5 @@ pub from std.traits.convert import From, Into, TryFrom, TryInto
 pub from std.traits.ops import Add, Sub, Mul, Div, Neg, Mod
 pub from std.traits.error import Error
 pub from std.traits.indexing import Index, IndexMut, Sliceable
-pub from std.traits.callable import Callable, Callable0, Callable1, Callable2
+pub from std.traits.callable import Callable
 pub from std.primitives import log

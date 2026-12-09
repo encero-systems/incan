@@ -168,7 +168,7 @@ def type_parameters(callable: JsonValue) -> Result[str, str]:
 def type_bound(bound: JsonValue) -> Result[str, str]:
     """Spell a checked bound with its type arguments, when present."""
     name = text_or(bound.get("source_name"), text_or(bound.get("name"), ""))
-    arguments = type_names(bound.get("type_args"))?
+    arguments = type_names(bound.get("type_args"), signature_component=true)?
     if arguments == "":
         return Ok(name)
     return Ok(f"{name}[{arguments}]")
@@ -194,7 +194,7 @@ def parameters(callable: JsonValue) -> Result[str, str]:
     return Ok(", ".join(spelled))
 
 
-def type_name(reference: JsonValue) -> Result[str, str]:
+def type_name(reference: JsonValue, signature_component: bool = false) -> Result[str, str]:
     """A checked type reference as Markdown signatures spell it."""
     if let Some(unit) = reference.as_str():
         if unit == "SelfType":
@@ -212,7 +212,10 @@ def type_name(reference: JsonValue) -> Result[str, str]:
     if variant == "Applied":
         return Ok(f"{text_or(body.get("name"), "")}[{type_names(body.get("args"))?}]")
     if variant == "Function":
-        return Ok(f"Callable[[{type_names(body.get("params"))?}], {type_name(field(body, "return_type"))?}]")
+        signature = f"({type_names(body.get("params"))?}) -> {type_name(field(body, "return_type"))?}"
+        if signature_component:
+            return Ok(signature)
+        return Ok(f"Callable[{signature}]")
     if variant == "TypeToken":
         return Ok(f"Type[{type_name(field(body, "inner"))?}]")
     if variant == "Tuple":
@@ -232,9 +235,9 @@ def type_name(reference: JsonValue) -> Result[str, str]:
     return Err(f"unknown type reference `{variant}`")
 
 
-def type_names(references: Option[JsonValue]) -> Result[str, str]:
+def type_names(references: Option[JsonValue], signature_component: bool = false) -> Result[str, str]:
     """Type references joined with commas."""
-    return Ok(", ".join([type_name(reference)? for reference in items(references)?]))
+    return Ok(", ".join([type_name(reference, signature_component)? for reference in items(references)?]))
 
 
 def ownership_mode(mode: str) -> str:
