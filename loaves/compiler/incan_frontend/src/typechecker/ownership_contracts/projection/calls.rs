@@ -30,6 +30,8 @@ pub(crate) struct CheckedInputArgument {
     pub written_position: usize,
     pub access: IncanInputAccess,
     pub source: Option<CheckedInputSource>,
+    /// An ordinary read that may need independent storage before another input takes its owner.
+    pub copies_if_overlapping: bool,
 }
 
 /// A method receiver borrowed for one invocation: shared for `self`, exclusive for `mut self`.
@@ -78,6 +80,10 @@ impl<'a> CheckedInputBody<'a> {
             .get(&span)
             .ok_or("explicit invocation has no checked parameters")?;
         let mut arguments = Vec::with_capacity(invocation.arguments.len());
+        let overlaps = self
+            .facts
+            .call_input_overlaps(span)
+            .filter(|inputs| &inputs.target == callee);
         for argument in &invocation.arguments {
             let source = if let Some(producer) = self.native_reference_argument(argument) {
                 Some(CheckedInputSource::NativeReference(producer))
@@ -90,6 +96,12 @@ impl<'a> CheckedInputBody<'a> {
                 written_position: argument.written_position,
                 access: argument.access,
                 source,
+                copies_if_overlapping: overlaps.is_some_and(|inputs| {
+                    inputs
+                        .pairs
+                        .iter()
+                        .any(|pair| pair.projected_span == argument.span && pair.allows_copy())
+                }),
             });
         }
         let receiver = if invocation.receiver_owned {
@@ -119,7 +131,7 @@ impl<'a> CheckedInputBody<'a> {
             parameters: &call.parameters,
             arguments,
             receiver,
-            declaration_order: call.kind != super::super::InputCallKind::Indirect && call.receiver.is_none(),
+            declaration_order: call.evaluates_in_declaration_order(),
             indirect: call.kind == super::super::InputCallKind::Indirect,
         })
     }
