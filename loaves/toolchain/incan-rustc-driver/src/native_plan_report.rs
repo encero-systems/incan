@@ -1,10 +1,11 @@
 //! Opt-in native-plan and monomorphization measurements for one completed analysis.
 
 use crate::plan::{CalleeKind, Function, Plan, TerminatorKind, Unwind};
+use rustc_middle::mir;
 use rustc_middle::mono::MonoItem;
 use rustc_middle::ty::{InstanceKind, ShimKind, TyCtxt};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::io::{self, BufWriter};
 
@@ -355,6 +356,7 @@ fn cleanup_chain_length(function: &Function, root: i64) -> usize {
 fn write_monomorphization(tcx: TyCtxt<'_>, report: &mut String) -> Result<(), String> {
     let partitions = tcx.collect_and_partition_mono_items(());
     let mut records: BTreeMap<String, MonoRecord> = BTreeMap::new();
+    let mut cross_crate_calls = BTreeSet::new();
     let mut placements = 0;
     for unit in partitions.codegen_units {
         writeln!(
@@ -369,6 +371,9 @@ fn write_monomorphization(tcx: TyCtxt<'_>, report: &mut String) -> Result<(), St
             placements += 1;
             let symbol = item.symbol_name(tcx).to_string();
             let (category, definition) = mono_identity(tcx, *item);
+            if !records.contains_key(&symbol) {
+                record_cross_crate_calls(tcx, *item, &definition, &mut cross_crate_calls);
+            }
             let record = records.entry(symbol).or_insert_with(|| MonoRecord {
                 category,
                 definition,
@@ -409,7 +414,53 @@ fn write_monomorphization(tcx: TyCtxt<'_>, report: &mut String) -> Result<(), St
         )
         .map_err(format_error)?;
     }
+    for (caller, callee, inlined, available, eligible) in cross_crate_calls {
+        let action = if inlined { "mir-inline" } else { "mir-call" };
+        writeln!(
+            report,
+            "{action}\t{caller}\t{callee}\tmetadata-mir\t{available}\teligible\t{eligible}"
+        )
+        .map_err(format_error)?;
+    }
     Ok(())
+}
+
+/// Observe external calls and inlined source scopes in the consumer's optimized MIR. Record the callee's
+/// metadata bits alongside the call so an available body is distinguishable from an actual inline.
+fn record_cross_crate_calls<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    item: MonoItem<'tcx>,
+    caller: &str,
+    rows: &mut BTreeSet<(String, String, bool, bool, bool)>,
+) {
+    let MonoItem::Fn(instance) = item else {
+        return;
+    };
+    if !matches!(instance.def, InstanceKind::Item(def) if def.is_local()) {
+        return;
+    }
+    let body = tcx.instance_mir(instance.def);
+    let inlined = body
+        .source_scopes
+        .iter()
+        .filter_map(|scope| scope.inlined.map(|(callee, _)| (callee.def_id(), true)));
+    let calls = body.basic_blocks.iter().filter_map(|block| {
+        let terminator = block.terminator.as_ref()?;
+        let (mir::TerminatorKind::Call { func, .. } | mir::TerminatorKind::TailCall { func, .. }) = &terminator.kind
+        else {
+            return None;
+        };
+        func.const_fn_def().map(|(callee, _)| (callee, false))
+    });
+    for (callee, inlined) in inlined.chain(calls).filter(|(callee, _)| !callee.is_local()) {
+        rows.insert((
+            caller.to_owned(),
+            tcx.def_path_str(callee),
+            inlined,
+            tcx.is_mir_available(callee),
+            tcx.cross_crate_inlinable(callee),
+        ));
+    }
 }
 
 /// Give each mono item a stable diagnostic category and a readable defining path.

@@ -24,6 +24,7 @@ mod callbacks;
 mod completed_codegen;
 mod development_allocator;
 mod external_verification;
+mod library_inlining;
 mod library_verification;
 mod native_object_products;
 mod query_inputs;

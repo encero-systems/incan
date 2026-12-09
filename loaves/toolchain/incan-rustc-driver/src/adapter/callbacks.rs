@@ -185,11 +185,19 @@ impl rustc_driver::Callbacks for Callbacks {
             name: FileName::Custom(SYNTHETIC_SOURCE_NAME.to_owned()),
             input: String::new(),
         };
-        config.override_queries = Some(|_session, providers| {
+        config.override_queries = Some(|session, providers| {
             crate::native_timing::provide_codegen(providers);
             providers.queries.mir_built = mir_built;
             providers.queries.type_of = native_alias_type;
             providers.queries.fn_sig = native_function_signature;
+            if session.opts.optimize == rustc_session::config::OptLevel::Aggressive
+                && session
+                    .opts
+                    .crate_types
+                    .contains(&rustc_session::config::CrateType::Rlib)
+            {
+                providers.queries.cross_crate_inlinable = super::library_inlining::cross_crate_inlinable;
+            }
         });
     }
 
