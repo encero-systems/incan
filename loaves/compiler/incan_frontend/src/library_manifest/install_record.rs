@@ -193,7 +193,7 @@ impl PathInstallFacts {
             rust_reexport_manifest_format: Option<u32>,
         }
         let (value, lookup) = read_facts(manifest_path, name, manifest_digest, expected_digest)?;
-        let install: InstallValue = LibraryManifest::decode_compiler_record_value(&value.value)?;
+        let install: InstallValue = crate::library_manifest::fact_value::decode(&value.value)?;
         let lookup = match (install.path_lookup_digest, lookup) {
             (Some(expected), Some(bytes)) if format!("{:x}", Sha256::digest(bytes.as_bytes())) == expected => {
                 let addresses =
@@ -276,7 +276,7 @@ impl PathInstallFacts {
             .map_err(|error| invalid(&error.to_string()))?
             .ok_or_else(|| invalid("missing selected record"))?;
         drop(set);
-        LibraryManifest::decode_compiler_record_value(&bytes)
+        crate::library_manifest::fact_value::decode(&bytes)
     }
 
     /// Check a complete named API family without opening any value. Other families still use their prior authority.

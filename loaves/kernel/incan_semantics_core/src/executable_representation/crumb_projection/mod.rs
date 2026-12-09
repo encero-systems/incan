@@ -8,7 +8,7 @@ mod serialize;
 
 use std::io::Read;
 
-use internal_models_bindings::{decode_executable_publication, encode_executable_publication};
+use internal_models_bindings::{Metadata, decode_executable_publication, encode_executable_publication};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -62,10 +62,18 @@ impl serde::de::Error for ProjectionError {
 pub(super) fn write<T: ?Sized + Serialize>(kind: Kind, value: &T) -> Result<Vec<u8>, ExecutableRepresentationError> {
     let (selector, model) = kind.model();
     let projection = value
-        .serialize(serialize::Project)
+        .serialize(serialize::Project::<false>)
         .map_err(|error| malformed(error.to_string()))?;
     encode_executable_publication(&selector.to_vec(), model.to_owned(), &projection)
         .map_err(|error| malformed(format!("{model}: {error}")))
+}
+
+/// Project checked library fields and tagged alternatives directly into the Crumb metadata grammar.
+/// The caller binds the value to its library fact model and owns the envelope.
+pub fn project_named_record<T: ?Sized + Serialize>(value: &T) -> Result<Metadata, String> {
+    value
+        .serialize(serialize::Project::<true>)
+        .map_err(|error| error.to_string())
 }
 
 /// Admit only the expected record model, then restore its checked kernel value.

@@ -4,12 +4,8 @@ use std::{path::Path, sync::Arc};
 
 use incan_loaf_names::artifact_stem;
 
-#[cfg(test)]
-use super::LoafIdentity;
 use super::{LIBRARY_MANIFEST_EXTENSION, LoafArtifact, LoafIndexError, compiler_record_set, manifest_input};
 use crate::library_manifest::{LibraryManifest, fact_set::FACT_SET_EXTENSION};
-#[cfg(test)]
-use std::collections::BTreeSet;
 
 /// Open the compiler facts selected by a library publication marker for a file-oriented tool.
 pub(crate) fn read_fact_manifest(
@@ -34,44 +30,9 @@ impl LoafArtifact {
         if let Some(artifact) = Self::read_path_records(dir, name, false)? {
             return Ok(artifact);
         }
-        #[cfg(test)]
-        return Self::read_manifest_fixture(dir, name);
-        #[cfg(not(test))]
         Err(LoafIndexError::Unreadable {
             path: dir.join(format!("{}.{FACT_SET_EXTENSION}", artifact_stem(name))),
             reason: "the compiled library has no published compiler records".into(),
-        })
-    }
-
-    /// Admit a pre-record-set test fixture used to exercise the checked manifest semantic model.
-    #[cfg(test)]
-    fn read_manifest_fixture(dir: &Path, name: &str) -> Result<Self, LoafIndexError> {
-        let _invocation =
-            tracing::trace_span!(target: "incan::invocation", "incan_frontend::read_loaf_manifest", loaf = name)
-                .entered();
-        let path = dir.join(format!("{}.{LIBRARY_MANIFEST_EXTENSION}", artifact_stem(name)));
-        let unreadable = |reason: String| LoafIndexError::Unreadable {
-            path: path.clone(),
-            reason,
-        };
-        let (manifest, digest) = super::decoded_manifest::read(&path).map_err(unreadable)?;
-        if manifest.name != name {
-            return Err(unreadable(format!("the manifest names the Loaf `{}`", manifest.name)));
-        }
-        let identity = LoafIdentity {
-            name: manifest.name.clone(),
-            version: manifest.version.clone(),
-            digest,
-            feature_projection: BTreeSet::new(),
-        };
-        let (rust_abi_cache, stale_rust_paths) = Self::read_rust_abi_cache(dir, name, &manifest)?;
-        Ok(Self {
-            identity,
-            name: name.to_owned(),
-            dir: dir.to_path_buf(),
-            manifest,
-            rust_abi_cache,
-            stale_rust_paths,
         })
     }
 

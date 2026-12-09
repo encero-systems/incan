@@ -51,7 +51,7 @@ fn rebuilt_loaf(directory: &std::path::Path) -> Result<(LoafIndex, CanonicalSymb
         .find(|export| export.public_name == "Packet")
         .and_then(|export| export.canonical.as_ref()?.hydrate())
         .ok_or("the identity graph publishes no `Packet`")?;
-    std::fs::write(directory.join("compiled.incnlib"), manifest.to_json_string()?)?;
+    manifest.write_checked_interface(&directory.join("compiled.incnlib"))?;
     Ok((
         LoafIndex::new([LoafIndex::dependency("compiled", "compiled", directory)?])?,
         packet,

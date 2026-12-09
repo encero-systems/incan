@@ -522,9 +522,8 @@ impl IndexedLoaf {
         Ok(value)
     }
 
-    /// One declaration's signature, layout or defaults, by its module-qualified name: its own records when the
-    /// installed set publishes them, otherwise projected from the executable projection's checked API. An overloaded
-    /// name has one value per overload.
+    /// Share a declaration's selected signature, layout, or defaults across the compilation's readers.
+    /// An overloaded name has one value per overload.
     ///
     /// A set that publishes declaration records holds one for every fact a declaration has, so a missing record there
     /// is a fact the declaration does not have, such as the defaults of a function without parameters; only a set
@@ -533,29 +532,31 @@ impl IndexedLoaf {
         &self,
         facet: DeclarationFacet,
         declaration: &str,
-    ) -> Result<Vec<serde_json::Value>, LoafIndexError> {
+    ) -> Result<Arc<Vec<serde_json::Value>>, LoafIndexError> {
         let family = RecordFamily::of_declaration(facet).as_str();
         if super::compiler_record_set::configured() {
             if let Some(values) = self.named_records(family, declaration)? {
-                return Ok(values.as_ref().clone());
+                return Ok(values);
             }
             if self.names_record(&[RecordFamily::DeclarationSignature.as_str()], None)? == Some(true) {
-                return Ok(Vec::new());
+                return Ok(Arc::new(Vec::new()));
             }
         }
         let manifest = self.execution_manifest()?;
         let Some(api) = manifest.contract_metadata.split_documentation().0.api else {
-            return Ok(Vec::new());
+            return Ok(Arc::new(Vec::new()));
         };
         let facts = declaration_facts(&api).map_err(|error| LoafIndexError::Unreadable {
             path: self.dir.join(format!("{}.incnlib", artifact_stem(&self.name))),
             reason: format!("cannot project its declarations: {error}"),
         })?;
-        Ok(facts
-            .into_iter()
-            .filter(|fact| fact.facet == facet && fact.name == declaration)
-            .map(|fact| fact.value)
-            .collect())
+        Ok(Arc::new(
+            facts
+                .into_iter()
+                .filter(|fact| fact.facet == facet && fact.name == declaration)
+                .map(|fact| fact.value)
+                .collect(),
+        ))
     }
 
     /// One public namespace by its path, from its own record. `None` when the installed set holds no namespace record
@@ -940,7 +941,7 @@ mod tests {
             ..Default::default()
         };
         let install = manifest.prepare_install_record(&install, false)?;
-        let encoded = manifest.to_json_string()?;
+        let encoded = manifest.encode_publication_marker()?;
         fs::write(&manifest_path, &encoded)?;
         manifest.write_test_loaf_facts(&manifest_path.with_extension("incnfacts"), &encoded, Some(install))?;
         let expected = ExecutableSurface::of(&manifest);
@@ -957,7 +958,7 @@ mod tests {
 
         let replacement = manifest_path.with_extension("replacement");
         manifest.version = "1.0.1".to_owned();
-        fs::write(&replacement, manifest.to_json_string()?)?;
+        fs::write(&replacement, manifest.encode_publication_marker()?)?;
         let mut replaced = false;
         let result = selected.read_path_executable(|values, identity| {
             let surface = values.surface(&identity.name, &identity.version)?;

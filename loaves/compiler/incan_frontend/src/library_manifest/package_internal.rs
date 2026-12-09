@@ -195,28 +195,25 @@ mod tests {
     use super::PackageInternalExports;
     use crate::library_manifest::LibraryManifest;
 
+    /// Omitted package internals remain absent after a compiled interface's checked facts are admitted.
     #[test]
-    fn a_manifest_without_the_package_internal_section_serializes_as_before() {
+    fn a_publication_without_package_internals_stays_public() -> Result<(), Box<dyn std::error::Error>> {
         let manifest = LibraryManifest::new("provider", "0.1.0");
-        let text = manifest.to_json_string().unwrap_or_default();
-        assert!(!text.is_empty());
-        assert!(!text.contains("package_internal"), "{text}");
-        let read = LibraryManifest::from_json_str(&text).map(|value| value.package_internal);
-        assert!(matches!(read, Ok(None)));
+        assert!(manifest.round_trip_checked_interface()?.package_internal.is_none());
+        Ok(())
     }
 
+    /// Retain the package-only section alongside the same public export surface.
     #[test]
-    fn a_project_library_section_round_trips_and_leaves_the_public_part_unchanged() {
+    fn a_project_library_section_round_trips_and_leaves_the_public_part_unchanged()
+    -> Result<(), Box<dyn std::error::Error>> {
         let public = LibraryManifest::new("demo_project_library", "0.1.0");
         let mut internal = public.clone();
         internal.package_internal = Some(PackageInternalExports::new());
-        let text = internal.to_json_string().unwrap_or_default();
-        assert!(text.contains("package_internal"), "{text}");
-        let read = LibraryManifest::from_json_str(&text);
-        assert!(matches!(&read, Ok(value) if value.package_internal == Some(PackageInternalExports::new())));
-        let mut without = read.unwrap_or_else(|_| public.clone());
-        without.package_internal = None;
-        assert_eq!(without.to_json_string().ok(), public.to_json_string().ok());
+        let read = internal.round_trip_checked_interface()?;
+        assert_eq!(read.package_internal, Some(PackageInternalExports::new()));
+        assert_eq!(read.exports, public.exports);
+        Ok(())
     }
 
     #[test]
@@ -287,11 +284,12 @@ mod tests {
         assert_eq!(listed, [("Box", "capped", "add", vec![0])]);
     }
 
+    /// An empty package-only section omits its default inventory in the typed projection.
     #[test]
-    fn a_section_without_source_defaults_serializes_as_the_empty_frame() {
-        let mut manifest = LibraryManifest::new("demo_project_library", "0.1.0");
-        manifest.package_internal = Some(PackageInternalExports::new());
-        let text = manifest.to_json_string().unwrap_or_default();
-        assert!(!text.contains("source_defaults"), "{text}");
+    fn a_section_without_source_defaults_serializes_as_the_empty_frame() -> Result<(), Box<dyn std::error::Error>> {
+        let bytes = crate::library_manifest::fact_value::encode(&PackageInternalExports::new())?;
+        let projected: serde_json::Value = crate::library_manifest::fact_value::decode(&bytes)?;
+        assert!(projected.get("source_defaults").is_none());
+        Ok(())
     }
 }
