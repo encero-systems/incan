@@ -284,18 +284,21 @@ fn a_longer_docstring_keeps_the_semantic_facts_digest() -> Result<(), String> {
     Ok(())
 }
 
+/// Treat a decorator's embedded anchor like the span of its source declaration.
 #[test]
-fn a_decorator_anchor_is_a_source_position() {
+fn a_decorator_anchor_is_a_source_position() -> Result<(), Box<dyn std::error::Error>> {
     // Decorator metadata names its source location `anchor`, a span without the `span` name; Oven's own
     // `incan_platform` carries five of them, and a longer docstring above one moved it.
-    let mut value = serde_json::json!({
+    let value = serde_json::json!({
         "name": "traced",
         "decorators": [{"path": ["probe"], "anchor": {"start": 10, "end": 16, "expansion": null}}],
         "anchor": {"id": "probe::traced", "span": {"start": 0, "end": 40, "expansion": null}},
     });
-    super::without_positions(&mut value);
+    let encoded = crate::library_manifest::fact_value::encode(&value)?;
+    let canonical = super::canonical_value(super::RecordFamily::DeclarationSignature, &encoded)?;
+    let normalized: serde_json::Value = crate::library_manifest::fact_value::decode(&canonical)?;
     assert_eq!(
-        value,
+        normalized,
         serde_json::json!({
             "name": "traced",
             "decorators": [{"path": ["probe"]}],
@@ -303,6 +306,7 @@ fn a_decorator_anchor_is_a_source_position() {
         }),
         "every source position is left out, whatever field holds it"
     );
+    Ok(())
 }
 
 /// The digests of `PRICE`'s records when its governed bodies sidecar has `content_digest` under `version`.
@@ -371,10 +375,9 @@ fn signatures_layouts_and_defaults_are_their_own_records() -> Result<(), String>
         assert_eq!(before.len(), 1, "one `{family}` record for `{name}`");
         let after = named_records(PRICED_LONGER_DOCUMENTATION, family, name)?;
         assert_eq!(after.len(), 1, "one `{family}` record for `{name}` after the edit");
-        let canonical = |record: &super::CompilerRecord| super::canonical_value(record.family, &record.value);
         assert_eq!(
-            canonical(&before[0]).map_err(|error| error.to_string())?,
-            canonical(&after[0]).map_err(|error| error.to_string())?,
+            super::canonical_value(before[0].family, &before[0].value).map_err(|error| error.to_string())?,
+            super::canonical_value(after[0].family, &after[0].value).map_err(|error| error.to_string())?,
             "the `{family}` record of `{name}` is digested without documentation or positions"
         );
     }
@@ -419,8 +422,39 @@ fn namespaced(source: &str) -> Result<LibraryManifest, String> {
     Ok(manifest)
 }
 
+/// A namespace locates independently published declarations, and its own value excludes source positions.
 #[test]
 fn each_public_namespace_is_a_record_of_its_own() -> Result<(), String> {
+    let set = namespaced(PRICED)?
+        .compiler_records(FIRST_FILE)
+        .map_err(|error| error.to_string())?;
+    for (kind, name) in [
+        (
+            internal_models_native::library_declaration_rows::LibraryDeclarationKind::Model,
+            "Price",
+        ),
+        (
+            internal_models_native::library_declaration_rows::LibraryDeclarationKind::Function,
+            "total",
+        ),
+    ] {
+        let record = set
+            .records
+            .iter()
+            .find(|record| record.family.as_str() == kind.name())
+            .ok_or_else(|| format!("missing scoped declaration {name}"))?;
+        let (identity, row) = internal_models_native::library_declaration_rows::decode_library_declaration_kind(
+            kind,
+            name,
+            &record.value,
+        )?;
+        assert_eq!(record.name, identity);
+        assert!(row.exported);
+        let declaration: crate::api_metadata::ApiDeclaration =
+            crate::library_manifest::fact_value::decode(row.positioned_signature.as_deref().unwrap_or(&row.signature))
+                .map_err(|error| error.to_string())?;
+        assert_eq!(declaration.name(), name);
+    }
     let records = |source: &str| -> Result<Vec<super::CompilerRecord>, String> {
         Ok(namespaced(source)?
             .compiler_records(FIRST_FILE)
@@ -457,10 +491,9 @@ fn each_public_namespace_is_a_record_of_its_own() -> Result<(), String> {
     );
     // Positions and documentation stay out of its digest, as for every other record.
     let after = records(PRICED_LONGER_DOCUMENTATION)?;
-    let canonical = |record: &super::CompilerRecord| super::canonical_value(record.family, &record.value);
     assert_eq!(
-        canonical(&before[0]).map_err(|error| error.to_string())?,
-        canonical(&after[0]).map_err(|error| error.to_string())?,
+        super::canonical_value(before[0].family, &before[0].value).map_err(|error| error.to_string())?,
+        super::canonical_value(after[0].family, &after[0].value).map_err(|error| error.to_string())?,
         "a namespace's record is digested without documentation or positions"
     );
     Ok(())

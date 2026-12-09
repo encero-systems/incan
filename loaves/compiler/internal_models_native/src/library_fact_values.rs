@@ -1,7 +1,6 @@
 //! Crumb values for compiler-owned library facts with named, versioned fields.
 
-use incan_semantics_core::executable_representation::project_named_record;
-use internal_models_bindings::{Metadata, MetadataEntry, decode_executable_publication, encode_executable_publication};
+use internal_models_bindings::{MetadataEntry, decode_executable_publication, encode_executable_publication};
 use serde::Serialize;
 use serde::de::value::{Error, MapDeserializer, SeqDeserializer, StringDeserializer};
 use serde::de::{DeserializeOwned, DeserializeSeed, EnumAccess, IntoDeserializer, VariantAccess, Visitor};
@@ -9,17 +8,55 @@ use serde::de::{DeserializeOwned, DeserializeSeed, EnumAccess, IntoDeserializer,
 const SELECTOR: &[u8] = b"libval\0";
 const MODEL: &str = "compiler.library.fact-value/1";
 
+pub use incan_semantics_core::executable_representation::project_named_record as project;
+pub use internal_models_bindings::Metadata;
+
 /// Write named checked fields through Crumb's metadata value grammar.
 /// The existing field contract supplies the names and alternatives used by the compiler's semantic types.
 pub fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, String> {
-    let value = project_named_record(value)?;
-    encode_executable_publication(&SELECTOR.to_vec(), MODEL.to_owned(), &value)
+    encode_value(&project(value)?)
 }
 
 /// Restore the selected record's typed fields after the outer family and value schemas have been admitted.
 pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
-    let value = decode_executable_publication(&SELECTOR.to_vec(), &MODEL.to_owned(), &bytes.to_vec())?;
+    T::deserialize(Facts(read_value(bytes)?)).map_err(|error| error.to_string())
+}
+
+/// Apply a checked display-name projection to the selected record before restoring its typed value.
+/// It translates string values while leaving field names and record keys intact.
+pub fn decode_projected<T: DeserializeOwned>(
+    bytes: &[u8],
+    project: &impl Fn(&str) -> Option<String>,
+) -> Result<T, String> {
+    let mut value = read_value(bytes)?;
+    project_text(&mut value, project);
     T::deserialize(Facts(value)).map_err(|error| error.to_string())
+}
+
+/// Replace only text for which the semantic name resolver has a validated alternative.
+fn project_text(value: &mut Metadata, project: &impl Fn(&str) -> Option<String>) {
+    match value {
+        Metadata::Text(text) => {
+            if let Some(selected) = project(text) {
+                *text = selected;
+            }
+        }
+        Metadata::Map(fields) => fields
+            .iter_mut()
+            .for_each(|field| project_text(&mut field.value, project)),
+        Metadata::List(items) => items.iter_mut().for_each(|item| project_text(item, project)),
+        _ => {}
+    }
+}
+
+/// Bind a canonical or complete native projection to the library fact model without projecting it again.
+pub fn encode_value(value: &Metadata) -> Result<Vec<u8>, String> {
+    encode_executable_publication(&SELECTOR.to_vec(), MODEL.to_owned(), value)
+}
+
+/// Read the Crumb fields for callers that need to normalize the value before computing its hash.
+pub fn read_value(bytes: &[u8]) -> Result<Metadata, String> {
+    decode_executable_publication(&SELECTOR.to_vec(), &MODEL.to_owned(), &bytes.to_vec())
 }
 
 /// A checked value selected from one record. Deserialization moves its fields into their semantic owners.

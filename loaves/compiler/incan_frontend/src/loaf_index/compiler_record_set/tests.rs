@@ -882,6 +882,8 @@ fn check_released_path_install(
     );
     fs::write(&facts_path, facts)?;
 
+    // Restoring the sidecar advances its file generation. Admit the restored publication before taking a warm lease.
+    open_path_dependency(directory)?.summary()?;
     let old_selection = open_path_dependency(directory)?;
     assert!(!old_selection.was_demanded());
     let modified = fs::metadata(&path)?.modified()?;

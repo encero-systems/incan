@@ -1,5 +1,5 @@
 use crate::test_rows::{MutRow, run_mut_rows};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use incan_lang::interop::{
     RustAssociatedTypeBinding, RustImplementedTrait, RustItemKind, RustItemMetadata, RustModuleChild,
@@ -135,6 +135,35 @@ fn a_rust_declaration_names_the_unknown_schema() -> Result<(), String> {
         )),
         "{refusal}"
     );
+
+    let alias = "facade::VALUE".to_owned();
+    let mut exported = facts.items.get(&path).ok_or("missing checked constant")?.clone();
+    exported.canonical_path = alias.clone();
+    exported.definition_path = Some(path.clone());
+    facts.items.insert(alias.clone(), exported.clone());
+    let mut declaration = facts
+        .declarations
+        .get(&path)
+        .ok_or("missing native definition")?
+        .clone();
+    declaration.alias = Some(LibraryDeclarationKey {
+        kind: LibraryDeclarationKind::Alias,
+        identity: alias.clone(),
+    });
+    declaration.exporting_library = Some("facade".into());
+    facts.declarations.insert(alias.clone(), declaration.clone());
+    let scratch = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let publications = scratch.path().join("native-records");
+    crate::library_manifest::write_rust_library_records(&publications, &BTreeSet::from(["facade".into()]), &facts)
+        .map_err(|error| error.to_string())?;
+    let library = RustAbiCache::open(&publications.join("facade/facade.incnlib"))?;
+    assert!(library.covers_crate("facade"));
+    assert!(!library.covers_crate("provider"));
+    let lookup = library
+        .get_with_origin(&alias)?
+        .ok_or("published Rust alias disappeared")?;
+    assert_eq!(lookup.item, exported);
+    assert_eq!(lookup.declaration, Some(declaration));
     Ok(())
 }
 
@@ -223,6 +252,44 @@ fn an_alias_lookup_does_not_restore_the_whole_item() -> Result<(), String> {
     assert_eq!(cache.full_item_restorations(), 0);
     assert!(cache.get(nominal_path)?.is_some());
     assert_eq!(cache.full_item_restorations(), 1);
+    let mut facts = NativeFacts::from([
+        (alias_path.to_owned(), type_item(alias_path, Some(&alias.target), 2)),
+        (nominal_path.to_owned(), type_item(nominal_path, None, 2)),
+    ]);
+    for (path, kind) in [
+        (alias_path, LibraryDeclarationKind::TypeAlias),
+        (nominal_path, LibraryDeclarationKind::Class),
+    ] {
+        facts.declarations.insert(
+            path.into(),
+            NativeDeclaration {
+                definition: LibraryDeclarationKey {
+                    kind,
+                    identity: path.into(),
+                },
+                defining_library: "demo".into(),
+                exporting_library: None,
+                alias: None,
+                body_digest: None,
+                references: Vec::new(),
+                fields: Vec::new(),
+            },
+        );
+    }
+    let temporary = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let output = temporary.path().join("libraries");
+    let libraries = BTreeSet::from(["demo".into()]);
+    crate::library_manifest::write_rust_library_records(&output, &libraries, &facts)
+        .map_err(|error| error.to_string())?;
+    let native = RustAbiCache::open(&output.join("demo/demo.incnlib"))?;
+    assert_eq!(
+        native
+            .get_type_alias(alias_path)?
+            .and_then(super::RustTypeAliasLookup::into_alias),
+        Some(alias)
+    );
+    assert_eq!(native.get_type_alias(nominal_path)?, Some(nominal));
+    assert_eq!(native.get(alias_path)?.as_ref(), facts.items.get(alias_path));
     Ok(())
 }
 

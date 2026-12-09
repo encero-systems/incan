@@ -42,6 +42,10 @@ pub(crate) fn facts(arguments: &[String]) -> Result<(), Box<dyn std::error::Erro
         _ => return Err("usage: incan-rustc-driver --library-facts PATH [DECLARATION] [--docs]".into()),
     };
     let (mut set, marker) = PublishedFactSet::from_marker(Path::new(path))?;
+    let selected_key = selected
+        .map(|name| incan_frontend::library_manifest::select_rust_declaration(&mut set, &marker.name, name))
+        .transpose()?
+        .flatten();
     let address = selected.map(|name| format!("{:x}", Sha256::digest(name.as_bytes())));
     let keys = set
         .keys()
@@ -50,9 +54,14 @@ pub(crate) fn facts(arguments: &[String]) -> Result<(), Box<dyn std::error::Erro
             (selected.is_none() && family == RecordFamily::Metadata.as_str())
                 || (docs && family == RecordFamily::Documentation.as_str())
                 || (LibraryDeclarationKind::from_name(family).is_some()
-                    && address
-                        .as_deref()
-                        .is_none_or(|address| key.rsplit('/').next() == Some(address)))
+                    && selected_key.as_deref().map_or_else(
+                        || {
+                            address
+                                .as_deref()
+                                .is_none_or(|address| key.rsplit('/').next() == Some(address))
+                        },
+                        |selected| *key == selected,
+                    ))
         })
         .map(str::to_owned)
         .collect::<Vec<_>>();
