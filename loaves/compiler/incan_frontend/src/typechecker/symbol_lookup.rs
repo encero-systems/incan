@@ -463,7 +463,7 @@ impl TypeChecker {
         }
     }
 
-    /// Look up a variable by walking the whole enclosing scope chain, not just the innermost scope.
+    /// Look up a variable's declared storage type through the whole enclosing scope chain.
     ///
     /// This is what plain assignment resolves against. `scopes_and_name_resolution.md` states the contract
     /// directly: "if `x` already exists in any enclosing scope, it is a **reassignment** (so `x` must be mutable)",
@@ -474,7 +474,7 @@ impl TypeChecker {
     /// what let a plain assignment inside any block silently create a fresh immutable binding instead of
     /// reassigning the outer one, with no diagnostic even when the types disagreed (#1072).
     pub fn lookup_variable_info_in_scope_chain(&self, name: &str) -> Option<&VariableInfo> {
-        let id = self.symbols.lookup(name)?;
+        let id = self.symbols.lookup_declared(name)?;
         let sym = self.symbols.get(id)?;
         match &sym.kind {
             SymbolKind::Variable(info) => Some(info),
