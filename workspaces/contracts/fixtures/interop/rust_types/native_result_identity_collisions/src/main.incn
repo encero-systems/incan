@@ -1,0 +1,35 @@
+# behavior: Rust Result, Option and Vec names keep their declared layouts, including through aliases and re-exports (#1224)
+# expect-stdout:
+#   17
+#   3
+#   5
+#   3
+#   29
+#   31
+
+from rust::interop_identity import Encoding as ForeignEncoding, Tokenizer as ForeignTokenizer
+from rust::interop_identity import NativeOption as Maybe, native_bytes, read as read_count, read_bytes
+
+
+def main() -> None:
+    """Observe foreign and standard result layouts through the same call boundary."""
+    println(read_count().value())
+    encoding = ForeignEncoding.new()
+    println(encoding.encode("abc").to_vec().value())
+    tokenizer = ForeignTokenizer.new()
+    println(tokenizer.encode(5).to_vec().value())
+    match native_bytes():
+        case Ok(Some(data)):
+            println(len(data))
+        case _:
+            println(0)
+    match read_bytes("absent-interop-identity-contract"):
+        case Ok(_):
+            println(0)
+        case Err(_):
+            println(29)
+    match Maybe.Some(31):
+        case Some(value):
+            println(value)
+        case None:
+            println(0)

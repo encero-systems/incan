@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use incan_lang::interop::capabilities::{RustSizeTrait, rust_size_trait};
 use incan_lang::interop::{RustItemKind, RustThreadSafety, RustTraitBound, rust_auto_trait, rust_thread_safety_key};
 use incan_lang::lang::traits::{self, TraitId};
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
@@ -450,20 +451,8 @@ impl<'a> ThreadSafety<'a> {
         if !bound.type_arguments.is_empty() || !bound.associated_type_bindings.is_empty() {
             return None;
         }
-        match incan_lang::interop::ancestral_rust_path(&bound.path).as_str() {
-            "core::marker::PointeeSized"
-            | "core::marker::MetaSized"
-            | "std::marker::PointeeSized"
-            | "std::marker::MetaSized" => return Some(true),
-            "core::marker::Sized" | "std::marker::Sized" => {
-                return match subject {
-                    ResolvedType::RustPath(path) if path == "str" || path.starts_with("dyn ") => Some(false),
-                    ResolvedType::Generic(name, _) if name == "[]" => Some(false),
-                    ResolvedType::TypeVar(_) | ResolvedType::Unknown | ResolvedType::CallSiteInfer => None,
-                    _ => Some(true),
-                };
-            }
-            _ => {}
+        if let Some(size) = rust_size_trait(&bound.path) {
+            return Self::recorded_impl_size_predicate(subject, size);
         }
         let metadata = self.checker.rust_item_metadata_for_path(&bound.path)?;
         let RustItemKind::Trait(info) = &metadata.kind else {
@@ -475,6 +464,21 @@ impl<'a> ThreadSafety<'a> {
                 candidate.is_unconditional() && self.checker.rust_impl_self_bindings(candidate, subject).is_some()
             })
             .then_some(true)
+    }
+
+    /// Interpret compiler-provided size markers in a retained auto-trait impl. Its instantiated Self can contain
+    /// source carriers that do not have a Rust declaration row, such as a source list behind a native Mutex.
+    /// The checked carrier distinguishes open and unsized shapes here. Rustc validates the resulting native impl.
+    fn recorded_impl_size_predicate(subject: &ResolvedType, size: RustSizeTrait) -> Option<bool> {
+        match size {
+            RustSizeTrait::PointeeSized | RustSizeTrait::MetaSized => Some(true),
+            RustSizeTrait::Sized => match subject {
+                ResolvedType::RustPath(path) if path == "str" || path.starts_with("dyn ") => Some(false),
+                ResolvedType::Generic(name, _) if name == "[]" => Some(false),
+                ResolvedType::TypeVar(_) | ResolvedType::Unknown | ResolvedType::CallSiteInfer => None,
+                _ => Some(true),
+            },
+        }
     }
 
     /// Array implementations share the Rust impl Self relation, including const inference. Inspect their ordinary

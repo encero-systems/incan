@@ -7,9 +7,7 @@ use crate::diagnostics::errors;
 use crate::symbols::ResolvedType;
 use crate::typechecker::helpers::render_resolved_type_as_rust_arg;
 use crate::typechecker::{IdentKind, OpenRustGenericCall};
-use incan_lang::interop::{
-    RustCollectionFamily, RustFunctionSig, RustItemKind, RustItemMetadata, RustMethodSig, RustTypeInfo,
-};
+use incan_lang::interop::{RustFunctionSig, RustItemKind, RustItemMetadata, RustMethodSig, RustTypeInfo};
 use incan_lang::lang::surface::types as surface_types;
 use incan_lang::lang::types::numerics::{self, NumericTypeId};
 
@@ -109,15 +107,13 @@ impl TypeChecker {
 
     /// Dispatch one native method request without reconstructing receiver or declaration facts.
     pub(super) fn resolve_rust_path_method_call(&mut self, call: RustPathMethodCall<'_>) -> Option<ResolvedType> {
-        let preserves_shape = RustCollectionFamily::for_canonical_path(call.rust_path)
-            .is_some_and(|family| family.preserves_lookup_arg_shape(call.method));
         let Some(metadata) =
             self.rust_metadata_for_receiver_method(call.rust_path, call.method, call.receiver_metadata)
         else {
-            return Some(self.resolve_missing_native_method(call, None, preserves_shape));
+            return Some(self.resolve_missing_native_method(call, None));
         };
         match &metadata.kind {
-            RustItemKind::Type(owner) => self.resolve_native_type_method(call, &metadata, owner, preserves_shape),
+            RustItemKind::Type(owner) => self.resolve_native_type_method(call, &metadata, owner),
             RustItemKind::Module(_) => self.resolve_native_module_function(call),
             RustItemKind::Trait(trait_info) if call.receiver_binding.is_none() => {
                 let call = RustPathMethodCall {
@@ -129,7 +125,7 @@ impl TypeChecker {
                 }) {
                     self.resolve_rust_declared_trait_method(call, trait_info)
                 } else {
-                    self.resolve_rust_object_method(call, preserves_shape)
+                    self.resolve_rust_object_method(call)
                 }
             }
             RustItemKind::Trait(trait_info) if call.receiver_binding.is_some() => {
@@ -176,11 +172,7 @@ impl TypeChecker {
 
     /// Select the inherent method's signature from the receiver's dynamic Self. An impl with extra auto traits
     /// describes a distinct object, even when it defines a method of the same name.
-    fn resolve_rust_object_method(
-        &mut self,
-        call: RustPathMethodCall<'_>,
-        preserves_shape: bool,
-    ) -> Option<ResolvedType> {
+    fn resolve_rust_object_method(&mut self, call: RustPathMethodCall<'_>) -> Option<ResolvedType> {
         let object = format!("dyn {}", call.rust_path);
         let metadata = self.rust_item_metadata_for_method_call(&object, call.method)?;
         let RustItemKind::Type(owner) = &metadata.kind else {
@@ -205,7 +197,7 @@ impl TypeChecker {
         if candidates.next().is_some() {
             return Some(self.refuse_missing_rust_method_signature(call.rust_path, call.method, call.span));
         }
-        self.check_native_inherent_method(call, owner, selected, false, preserves_shape)
+        self.check_native_inherent_method(call, owner, selected, false)
     }
 
     /// Try bounded traits and dereference adjustments in their existing priority before inherent admission.
@@ -214,7 +206,6 @@ impl TypeChecker {
         call: RustPathMethodCall<'_>,
         metadata: &RustItemMetadata,
         owner: &RustTypeInfo,
-        preserves_shape: bool,
     ) -> Option<ResolvedType> {
         // ---- Inherent member and receiver role ----
         let receiver_is_type = self.native_receiver_is_type(&call);
@@ -240,7 +231,7 @@ impl TypeChecker {
 
         // ---- Written associated-call receiver ----
         let Some(selected) = selected else {
-            return Some(self.resolve_missing_native_method(call, Some(metadata), preserves_shape));
+            return Some(self.resolve_missing_native_method(call, Some(metadata)));
         };
         if receiver_is_type && Self::rust_signature_has_receiver(&selected.signature) {
             // Associated-call syntax supplies self as an ordinary written argument. Normalize that slot once so
@@ -268,9 +259,9 @@ impl TypeChecker {
                 };
                 receiver.name = Some("receiver".into());
             }
-            return self.check_native_inherent_method(call, owner, &explicit, true, preserves_shape);
+            return self.check_native_inherent_method(call, owner, &explicit, true);
         }
-        self.check_native_inherent_method(call, owner, selected, receiver_is_type, preserves_shape)
+        self.check_native_inherent_method(call, owner, selected, receiver_is_type)
     }
 
     /// Validate an imported extension signature or refuse the requested public item by name.
@@ -281,7 +272,6 @@ impl TypeChecker {
         &mut self,
         call: RustPathMethodCall<'_>,
         metadata: Option<&RustItemMetadata>,
-        preserves_shape: bool,
     ) -> ResolvedType {
         let claimed = metadata
             .and_then(|metadata| self.rust_extension_trait_import_for_call(metadata, call.method))
@@ -295,7 +285,6 @@ impl TypeChecker {
                 type_args: call.type_args,
                 args: call.args,
                 arg_types: call.arg_types,
-                preserves_lookup_arg_shape: preserves_shape,
                 span: call.span,
             });
             let tied = self.tied_rust_trait_callees.remove(&call.span);
@@ -376,7 +365,6 @@ impl TypeChecker {
         owner: &RustTypeInfo,
         selected: &RustMethodSig,
         receiver_is_type: bool,
-        preserves_shape: bool,
     ) -> Option<ResolvedType> {
         let selected = Self::canonical_runtime_method(selected);
 
@@ -398,14 +386,8 @@ impl TypeChecker {
 
         // ---- Written arguments and contextual Self ----
         let display = format!("rust::{}.{}", call.rust_path, call.method);
-        let result = self.validate_rust_method_call(
-            &display,
-            &specialized.signature,
-            call.args,
-            call.arg_types,
-            preserves_shape,
-            call.span,
-        );
+        let result =
+            self.validate_rust_method_call(&display, &specialized.signature, call.args, call.arg_types, call.span);
         if specialized.specializes_owner && !specialized.arguments.is_empty() {
             let parameters = if Self::rust_signature_has_receiver(&specialized.signature) {
                 &specialized.signature.params[1..]
@@ -601,7 +583,7 @@ impl TypeChecker {
                 .and_then(|expected| {
                     let display = self.rust_display_for_owner_path(&signature.return_type, call.rust_path);
                     let actual = self.resolved_type_from_rust_display(&display);
-                    Self::contextual_rust_receiver_type(&actual, expected, call.rust_path)
+                    self.contextual_rust_receiver_type(&actual, expected, call.rust_path)
                 })
         } else {
             None

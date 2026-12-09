@@ -368,61 +368,6 @@ impl TypeChecker {
         ResolvedType::RustPath(path.to_string())
     }
 
-    /// Type-check a Rust type-shaped constructor when metadata is unavailable but source names every field.
-    ///
-    /// Metadata is still required for positional construction because field order must come from Rust. Named source
-    /// arguments already carry the field names, so this path can preserve IncQL/Substrait-style protobuf
-    /// constructors without emitting invalid tuple calls.
-    pub(super) fn check_metadata_free_rust_named_field_constructor_call(
-        &mut self,
-        path: &str,
-        args: &[CallArg],
-        span: Span,
-    ) -> ResolvedType {
-        let mut provided = HashSet::new();
-        let mut has_shape_error = false;
-        let mut emitted_metadata_error = false;
-
-        for arg in args {
-            match arg {
-                CallArg::Named(field_name, expr) => {
-                    self.check_expr(expr);
-                    if !provided.insert(field_name.node.clone()) {
-                        self.errors.push(errors::duplicate_constructor_field(
-                            path,
-                            field_name.node.as_str(),
-                            field_name.span,
-                        ));
-                        has_shape_error = true;
-                    }
-                }
-                CallArg::Positional(expr) => {
-                    self.check_expr(expr);
-                    if !emitted_metadata_error {
-                        self.errors
-                            .push(errors::rust_constructor_metadata_unavailable(path, span));
-                        emitted_metadata_error = true;
-                    }
-                    has_shape_error = true;
-                }
-                CallArg::PositionalUnpack(expr) | CallArg::KeywordUnpack(expr) => {
-                    self.check_expr(expr);
-                    if !emitted_metadata_error {
-                        self.errors
-                            .push(errors::rust_constructor_metadata_unavailable(path, span));
-                        emitted_metadata_error = true;
-                    }
-                    has_shape_error = true;
-                }
-            }
-        }
-
-        if !has_shape_error {
-            return ResolvedType::RustPath(path.to_string());
-        }
-        ResolvedType::Unknown
-    }
-
     /// Validate one Rust import call and record its callable semantics when validation succeeds. Synchronous safe
     /// diverging calls additionally retain their selected path for Body IR; legacy reference identities stay intact.
     pub(super) fn validate_and_record_rust_import_function_call(

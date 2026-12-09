@@ -175,19 +175,8 @@ impl TypeChecker {
     /// The resolved Incan function type preserves ownership semantics for checking, but it cannot distinguish a
     /// borrowed slice from a borrowed `Vec`. Emission needs the original Rust spelling for callback parameters.
     pub(super) fn rust_callable_param_displays_from_bound(&self, rust_ty: &str) -> Option<Vec<String>> {
-        let body = Self::rust_callable_bound_body(rust_ty)?;
-        let body = body
-            .strip_prefix("std::ops::")
-            .or_else(|| body.strip_prefix("core::ops::"))
-            .unwrap_or(body);
-        let after_name = ["FnOnce", "FnMut", "Fn"]
-            .into_iter()
-            .find_map(|name| body.strip_prefix(name))?
-            .trim_start();
+        let after_name = Self::rust_callable_bound_body(rust_ty)?;
         let args_end = Self::rust_callable_args_end(after_name)?;
-        if !after_name.starts_with('(') {
-            return None;
-        }
         Some(
             Self::split_top_level_generic_args(&after_name[1..args_end])
                 .into_iter()
@@ -307,42 +296,27 @@ impl TypeChecker {
         });
     }
 
-    /// Return whether cache-only identity prewarm should query Rust metadata for this display base.
-    ///
-    /// This prewarm exists only to reuse already-known nominal metadata for returned opaque handles. Standard generic
-    /// wrappers such as `Box<T>` and `Arc<T>` are not the semantic identity, and rust-analyzer sometimes renders them
-    /// relative to a dependency module (`datafusion_expr::expr::Box`). Probing those wrapper bases as dependency items
-    /// turns a cheap compatibility hint into a full workspace extraction. Skip the wrapper and keep recursing into its
-    /// type arguments, where the actual nominal identity lives.
+    /// Return whether identity prewarm should read this qualified item. Native wrappers already interpreted by
+    /// the compiler's signature vocabulary do not need a speculative metadata read. Other declarations, including
+    /// unrelated types with wrapper names, keep their exact identity.
     pub(in crate::typechecker) fn rust_identity_metadata_base_should_probe(base: &str) -> bool {
-        let normalized = Self::normalize_rust_namespace_path(base.trim());
-        if !normalized.contains("::") {
-            return false;
-        }
-        let leaf = normalized.rsplit("::").next().unwrap_or(normalized);
-        !Self::is_rust_identity_wrapper_type_name(leaf)
-    }
-
-    /// Rust wrapper/container type names that do not carry the identity metadata this prewarm is looking for.
-    pub(super) fn is_rust_identity_wrapper_type_name(name: &str) -> bool {
-        matches!(
-            name,
-            "Arc"
-                | "Box"
-                | "BTreeMap"
-                | "BTreeSet"
-                | "Cow"
-                | "HashMap"
-                | "HashSet"
-                | "Option"
-                | "PhantomData"
-                | "Pin"
-                | "Rc"
-                | "Result"
-                | "Self"
-                | "String"
-                | "Vec"
-        )
+        let base = Self::normalize_rust_namespace_path(base.trim());
+        base.contains("::")
+            && Self::rust_collection_id_from_display_base(base).is_none()
+            && !incan_lang::interop::is_box_carrier_path(base)
+            && !incan_lang::interop::rust_display_is_owned_string(base)
+            && incan_lang::interop::RustCollectionFamily::for_canonical_path(base).is_none()
+            && !matches!(
+                incan_lang::interop::ancestral_rust_path(base).as_str(),
+                "alloc::sync::Arc"
+                    | "alloc::rc::Rc"
+                    | "std::borrow::Cow"
+                    | "alloc::borrow::Cow"
+                    | "std::marker::PhantomData"
+                    | "core::marker::PhantomData"
+                    | "std::pin::Pin"
+                    | "core::pin::Pin"
+            )
     }
 
     /// Resolve an inspected Rust return display and cache any returned Rust receiver metadata.

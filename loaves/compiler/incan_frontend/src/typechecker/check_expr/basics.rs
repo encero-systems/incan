@@ -12,15 +12,6 @@ use incan_semantics_core::SemanticSourceTargetKind;
 
 use super::{GenericPartialTarget, TypeChecker};
 
-/// Return whether a metadata-free Rust import path follows Rust's constant naming convention.
-fn rust_path_last_segment_looks_like_const(path: &str) -> bool {
-    let segment = path.rsplit("::").next().unwrap_or(path).trim_start_matches("r#");
-    segment
-        .chars()
-        .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_')
-        && segment.chars().any(|ch| ch.is_ascii_uppercase())
-}
-
 impl TypeChecker {
     /// Resolve an identifier to its type, including type-receiver `Self` in an owning method, and materialize
     /// source-defined prelude values before reporting an unknown name.
@@ -358,7 +349,6 @@ impl TypeChecker {
             Some(meta) if matches!(meta.kind, incan_lang::interop::RustItemKind::Constant { .. }) => {
                 IdentKind::RustValue
             }
-            None if rust_path_last_segment_looks_like_const(info.path.as_str()) => IdentKind::RustValue,
             _ => IdentKind::RustImport,
         };
         let ty = match &info.metadata {

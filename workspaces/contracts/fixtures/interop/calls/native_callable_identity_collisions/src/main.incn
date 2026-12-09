@@ -1,0 +1,15 @@
+# behavior: The Rust panic-hook bridge follows the standard definition through a re-export while an unrelated set_hook stays a normal call (#1224)
+# expect-stdout:
+#   8
+#   hook from the re-export
+# expect-exit: 101
+
+from rust::interop_identity import install_hook as install, set_hook as next_value
+from rust::std::panic import panic_any
+
+
+def main() -> None:
+    """Call the unrelated function, then install and exercise the re-exported hook."""
+    println(next_value(7))
+    install((info) => println("hook from the re-export"))
+    panic_any("exercise the hook")

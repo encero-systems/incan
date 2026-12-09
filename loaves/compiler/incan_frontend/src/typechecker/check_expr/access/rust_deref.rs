@@ -10,7 +10,7 @@ use incan_lang::interop::{RustFunctionSig, RustImplementedTrait, RustItemKind, R
 use incan_lang::lang::types::collections::{CollectionTypeId, from_str as collection_type};
 use incan_lang::lang::types::numerics::NumericTypeId;
 
-const DEREF_TRAIT: &str = "std::ops::Deref";
+pub(super) const DEREF_TRAIT: &str = "std::ops::Deref";
 const DEREF_MUT_TRAIT: &str = "std::ops::DerefMut";
 const INDEX_TRAIT: &str = "std::ops::Index";
 /// The native helper that reads one element of a container through its `Index` impl as an owned copy (#2977).
@@ -378,7 +378,6 @@ impl TypeChecker {
             &signature,
             call.args,
             call.arg_types,
-            false,
             call.span,
         );
         if self.errors.len() == errors_before
@@ -526,7 +525,6 @@ impl TypeChecker {
                 &signature,
                 call.args,
                 call.arg_types,
-                false,
                 call.span,
                 call.expected_return_ty,
             );

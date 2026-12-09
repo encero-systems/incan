@@ -1,9 +1,8 @@
 use super::{
     RUST_NEVER_TYPE_DISPLAY, RustCollectionFamily, RustItemKind, RustItemMetadata, RustTypeInfo, RustTypeShape,
-    RustTypeShapePathFallback, RustVisibility, compiler_owned_function_signature, metadata_free_function_signature,
-    parse_rust_type_shape_text, render_rust_type_shape, rust_display_is_callable_bound,
-    rust_source_borrowed_type_param_bound_display, rust_source_callable_bound_for_type_param,
-    rust_source_type_param_has_as_fd_bound, split_top_level_rust_args,
+    RustTypeShapePathFallback, RustVisibility, compiler_owned_function_signature, parse_rust_type_shape_text,
+    render_rust_type_shape, rust_display_is_callable_bound, rust_source_borrowed_type_param_bound_display,
+    rust_source_callable_bound_for_type_param, rust_source_type_param_has_as_fd_bound, split_top_level_rust_args,
 };
 
 /// Construct a nongeneric, lifetime-free type fixture for metadata shape classification tests.
@@ -12,20 +11,7 @@ fn dummy_type_metadata(path: &str) -> RustItemMetadata {
         canonical_path: path.to_string(),
         definition_path: Some(path.to_string()),
         visibility: RustVisibility::Public,
-        kind: RustItemKind::Type(RustTypeInfo {
-            type_params: Vec::new(),
-            type_param_defaults: Vec::new(),
-            mutable_reference_type_params: Vec::new(),
-            expanded_derive_traits: Vec::new(),
-            has_const_params: false,
-            has_lifetime_params: false,
-            alias_target: None,
-            metadata_completeness: Default::default(),
-            methods: Vec::new(),
-            implemented_traits: Vec::new(),
-            fields: Vec::new(),
-            variants: Vec::new(),
-        }),
+        kind: RustItemKind::Type(RustTypeInfo::default()),
     }
 }
 
@@ -33,11 +19,8 @@ fn dummy_type_metadata(path: &str) -> RustItemMetadata {
 fn collection_family_matches_supported_map_and_set_paths() {
     for (path, expected) in [
         ("std::collections::HashMap", RustCollectionFamily::HashMap),
-        ("hashbrown::HashMap", RustCollectionFamily::HashMap),
-        ("hashbrown::map::HashMap<K, V>", RustCollectionFamily::HashMap),
         ("std::collections::BTreeMap", RustCollectionFamily::BTreeMap),
         ("std::collections::HashSet", RustCollectionFamily::HashSet),
-        ("hashbrown::set::HashSet<T>", RustCollectionFamily::HashSet),
         ("std::collections::BTreeSet", RustCollectionFamily::BTreeSet),
         ("std::collections::HashMap<String, i64>", RustCollectionFamily::HashMap),
     ] {
@@ -47,13 +30,11 @@ fn collection_family_matches_supported_map_and_set_paths() {
 }
 
 #[test]
-fn collection_family_matches_incan_and_imported_type_names() {
+fn collection_family_projects_incan_collection_names() {
     for (name, expected) in [
         ("Dict", RustCollectionFamily::HashMap),
         ("HashMap", RustCollectionFamily::HashMap),
         ("Set", RustCollectionFamily::HashSet),
-        ("BTreeMap", RustCollectionFamily::BTreeMap),
-        ("BTreeSet", RustCollectionFamily::BTreeSet),
     ] {
         assert_eq!(
             RustCollectionFamily::for_type_name(name),
@@ -63,13 +44,17 @@ fn collection_family_matches_incan_and_imported_type_names() {
     }
 }
 
+/// A foreign collection with a similar name has no standard collection storage.
 #[test]
-fn collection_family_reports_lookup_methods_that_preserve_arg_shape() {
-    assert!(RustCollectionFamily::HashMap.preserves_lookup_arg_shape("get"));
-    assert!(RustCollectionFamily::HashMap.preserves_lookup_arg_shape("contains_key"));
-    assert!(!RustCollectionFamily::HashMap.preserves_lookup_arg_shape("insert"));
-    assert!(RustCollectionFamily::HashSet.preserves_lookup_arg_shape("contains"));
-    assert!(!RustCollectionFamily::HashSet.preserves_lookup_arg_shape("insert"));
+fn foreign_collections_keep_their_own_layouts() {
+    for path in [
+        "demo::HashMap",
+        "hashbrown::HashMap",
+        "demo::HashSet",
+        "hashbrown::HashSet",
+    ] {
+        assert!(dummy_type_metadata(path).collection_family().is_none(), "{path}");
+    }
 }
 
 /// Preserve nested structural argument boundaries, including function pointers inside iterator storage.
@@ -262,22 +247,6 @@ fn rust_display_is_callable_bound_detects_only_callable_bound_displays() {
     assert!(!rust_display_is_callable_bound("implBuf"));
 }
 
-/// Metadata-free standard signatures retain their named input and Result output without incidental metadata.
-#[test]
-fn metadata_free_function_signature_describes_stable_std_result_surfaces() -> Result<(), String> {
-    let signature = metadata_free_function_signature("std::fs::metadata")
-        .ok_or("std::fs::metadata should have a metadata-free signature")?;
-
-    assert_eq!(signature.return_type, "std::io::Result<std::fs::Metadata>");
-    assert_eq!(signature.params.len(), 1);
-    assert_eq!(signature.params[0].name.as_deref(), Some("path"));
-    assert_eq!(signature.params[0].type_display, "impl AsRef<std::path::Path>");
-    assert!(!signature.is_async);
-    assert!(!signature.is_unsafe);
-    assert!(metadata_free_function_signature("std::fs::remove_file").is_none());
-    Ok(())
-}
-
 #[test]
 fn compiler_owned_function_signatures_preserve_owned_stdlib_slice_results() -> Result<(), String> {
     let expected = [
@@ -291,6 +260,7 @@ fn compiler_owned_function_signatures_preserve_owned_stdlib_slice_results() -> R
         ),
     ];
 
+    assert_eq!(super::COMPILER_OWNED_FUNCTION_SIGNATURE_RULES.len(), expected.len());
     for (path, expected_params) in expected {
         let signature = compiler_owned_function_signature(path)
             .ok_or_else(|| format!("{path} should have a compiler-owned signature"))?;
@@ -308,28 +278,16 @@ fn compiler_owned_function_signatures_preserve_owned_stdlib_slice_results() -> R
     Ok(())
 }
 
+/// A panic-hook re-export selects the same bridge only through the definition retained by rustc.
 #[test]
-fn metadata_free_function_signature_preserves_stdin_receiver_type() -> Result<(), String> {
-    let Some(signature) = metadata_free_function_signature("std::io::stdin") else {
-        return Err("std::io::stdin should have a metadata-free signature".to_string());
-    };
+fn panic_hook_bridge_requires_the_defining_std_declaration() {
+    use super::{RUST_PANIC_HOOK_CALL_PATH, rust_function_bridge_path};
 
-    assert_eq!(signature.return_type, "std::io::Stdin");
-    assert!(signature.params.is_empty());
-    assert!(!signature.is_async);
-    assert!(!signature.is_unsafe);
-    Ok(())
-}
-
-#[test]
-fn metadata_free_function_signature_preserves_stdout_receiver_type() -> Result<(), String> {
-    let Some(signature) = metadata_free_function_signature("std::io::stdout") else {
-        return Err("std::io::stdout should have a metadata-free signature".to_string());
-    };
-
-    assert_eq!(signature.return_type, "std::io::Stdout");
-    assert!(signature.params.is_empty());
-    assert!(!signature.is_async);
-    assert!(!signature.is_unsafe);
-    Ok(())
+    assert_eq!(
+        rust_function_bridge_path("std", "std::panicking::set_hook"),
+        Some(RUST_PANIC_HOOK_CALL_PATH),
+    );
+    assert_eq!(rust_function_bridge_path("demo", "demo::panicking::set_hook"), None);
+    assert_eq!(rust_function_bridge_path("demo", "std::panicking::set_hook"), None);
+    assert_eq!(rust_function_bridge_path("std", "std::panic::set_hook"), None);
 }

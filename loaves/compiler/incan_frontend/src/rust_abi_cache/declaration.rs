@@ -34,6 +34,17 @@ pub struct NativeDeclaration {
     pub fields: Vec<NativeStoredField>,
 }
 
+impl NativeDeclaration {
+    /// Return the logical path in the defining crate, independent of user-level re-exports and callable overload keys.
+    pub fn definition_path(&self) -> &str {
+        let identity = self.definition.identity.as_str();
+        if self.definition.kind == LibraryDeclarationKind::Function {
+            return identity.split_once('|').map_or(identity, |(path, _)| path);
+        }
+        identity
+    }
+}
+
 /// A storage slot in a class or enum, with named type dependencies outside the slot's own Rust carrier.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct NativeStoredField {

@@ -1,0 +1,9 @@
+[project]
+name = "native_ownership_identity_collisions"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+interop_identity = { loaf = "interop_identity", path = "../../../.shared/interop_identity" }

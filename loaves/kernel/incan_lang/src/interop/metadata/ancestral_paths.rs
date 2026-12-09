@@ -54,16 +54,11 @@ pub fn ancestral_rust_path(path: &str) -> String {
     path.to_string()
 }
 
-/// Return whether a recorded Rust path names the `Box` storage carrier, through any re-export.
-///
-/// `alloc::boxed::Box` reaches metadata under many spellings: the prelude `Box`, `std::boxed::Box`, and the
-/// re-exports generated code leans on (`prost::alloc::boxed::Box`, or a crate's `pub extern crate alloc`). They are
-/// one item, so the recorders that strip a variant payload's carrier decide through this rule rather than a spelling.
+/// Test the native Box definition or its standard public spelling. Foreign re-exports must first resolve their
+/// defining record; a similarly nested module path has no Box semantics.
 pub fn is_box_carrier_path(path: &str) -> bool {
-    let ancestral = ancestral_rust_path(path);
-    ancestral == "alloc::boxed::Box"
-        || ancestral.ends_with("::alloc::boxed::Box")
-        || ancestral.ends_with("::std::boxed::Box")
+    let path = path.strip_prefix("rust::").unwrap_or(path).trim_start_matches("::");
+    matches!(path, "Box" | "alloc::boxed::Box" | "std::boxed::Box")
 }
 
 /// Rewrite every item path inside a Rust type display — generic arguments included — to its ancestral spelling.

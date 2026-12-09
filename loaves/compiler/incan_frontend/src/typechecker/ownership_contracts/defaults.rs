@@ -210,11 +210,27 @@ impl TypeChecker {
                     let SymbolKind::RustItem(item) = &symbol.kind else {
                         return None;
                     };
-                    Some(incan_lang::interop::metadata::ancestral_rust_path(&item.path))
+                    let metadata = item
+                        .metadata
+                        .clone()
+                        .or_else(|| self.rust_item_metadata_for_path(&item.path))?;
+                    let native = self.loaves.attached_rust_origin(&item.path, &metadata)?;
+                    Some((native, metadata))
                 };
-                let target = native_owner(name)?;
-                if native_owner(field_type)? != target
-                    || !matches!(target.as_str(), "alloc::rc::Rc" | "core::cell::RefCell")
+                let (selected, metadata) = native_owner(name)?;
+                let (field, _) = native_owner(field_type)?;
+                if selected.definition != field.definition
+                    || !matches!(selected.definition_path(), "alloc::rc::Rc" | "core::cell::RefCell")
+                {
+                    return None;
+                }
+                let incan_lang::interop::RustItemKind::Type(info) = &metadata.kind else {
+                    return None;
+                };
+                let constructor = info.methods.iter().find(|item| item.name == *method)?;
+                if constructor.signature.params.len() != 1
+                    || Self::rust_signature_has_receiver(&constructor.signature)
+                    || constructor.signature.is_unsafe
                 {
                     return None;
                 }

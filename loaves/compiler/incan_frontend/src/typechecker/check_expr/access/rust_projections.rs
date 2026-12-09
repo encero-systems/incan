@@ -198,6 +198,7 @@ impl TypeChecker {
                 continue;
             };
             if member == "Target"
+                && trait_identity == self.rust_trait_identity(super::rust_deref::DEREF_TRAIT)
                 && matches!(&value, ResolvedType::Generic(name, _) if crate::typechecker::helpers::collection_type_id(name).is_some())
                 && let Some(path) = self.rust_result_item_path(&display, "")
                 && let Some(metadata) = self.rust_item_metadata_for_path(&path)

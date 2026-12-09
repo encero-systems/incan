@@ -847,3 +847,6 @@ testing/outcomes/test_unexpected_pass
 testing/std/test_bytes_io
 testing/std/test_file_lock
 testing/std/test_file_mapping
+interop/rust_types/native_result_identity_collisions
+interop/ownership/native_ownership_identity_collisions
+interop/calls/native_callable_identity_collisions

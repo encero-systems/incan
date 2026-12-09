@@ -17,7 +17,6 @@ use crate::typechecker::type_info::{
 use crate::typechecker::{CAbiRawCallResult, IdentKind, PendingCAbiOutputSlot, canonical_public_library_type_name};
 use incan_lang::interop::{
     RustFieldInfo, RustFunctionSig, RustItemKind, RustTypeInfo, compiler_owned_function_signature,
-    metadata_free_function_signature,
 };
 use incan_lang::lang::c_abi;
 use incan_lang::lang::derives::{self, DeriveId};
@@ -90,16 +89,4 @@ impl<'a> DirectCallSite<'a> {
             expected_return_ty: self.expected_return_ty,
         }
     }
-}
-
-/// Return whether the last Rust path segment looks like a type name.
-
-fn rust_path_last_segment_looks_like_type(path: &str) -> bool {
-    path.rsplit("::")
-        .next()
-        .unwrap_or(path)
-        .trim_start_matches("r#")
-        .chars()
-        .next()
-        .is_some_and(|ch| ch.is_ascii_uppercase())
 }

@@ -48,7 +48,6 @@ impl TypeChecker {
         sig: &RustFunctionSig,
         args: &[CallArg],
         arg_types: &[ResolvedType],
-        preserves_lookup_arg_shape: bool,
         span: Span,
         expected_return_ty: Option<&ResolvedType>,
     ) -> ResolvedType {
@@ -123,7 +122,11 @@ impl TypeChecker {
             );
             let contextual_arg_ty = self.contextual_rust_argument_type(arg_expr, binding.arg_ty, &target_ty);
             let arg_ty = contextual_arg_ty.as_ref().unwrap_or(binding.arg_ty);
-            if preserves_lookup_arg_shape && self.rust_lookup_probe_boundary_match(arg_ty, &target_ty) {
+            if declared_params
+                .get(binding.parameter_index)
+                .is_some_and(|declared| Self::rust_parameter_is_borrow_probe(declared_sig, &declared.type_display))
+                && self.rust_lookup_probe_boundary_match(arg_ty, &target_ty)
+            {
                 continue;
             }
             let instantiated = declared_params.get(binding.parameter_index).map(|declared| {

@@ -234,10 +234,12 @@ pub(super) fn resolve_simple_type(name: &str, symbols: &SymbolTable) -> Resolved
 /// without source-owned arguments retain their complete canonical display. Source-owned arguments instead stay
 /// structural so their declaring identity crosses native generic boundaries.
 pub(super) fn rust_generic_preserves_nominal_ir(info: &RustItemInfo) -> bool {
-    matches!(
-        info.path.as_str(),
-        "std::boxed::Box" | "alloc::boxed::Box" | "rust::std::boxed::Box" | "rust::alloc::boxed::Box"
-    )
+    let definition = info
+        .metadata
+        .as_deref()
+        .and_then(|item| item.definition_path.as_deref())
+        .unwrap_or(&info.path);
+    incan_lang::interop::is_box_carrier_path(definition)
 }
 
 /// Keep source-owned generic arguments structural while their declaring symbols still establish their identities.

@@ -846,6 +846,14 @@ impl TypeChecker {
         } else {
             result
         };
+        let native_path = Self::normalize_rust_namespace_path(path);
+        let executable_path = self
+            .loaves
+            .rust_abi_origin(native_path)
+            .and_then(|item| {
+                incan_lang::interop::metadata::rust_function_bridge_path(&item.defining_library, item.definition_path())
+            })
+            .unwrap_or(native_path);
         self.type_info.rust.checked_calls.insert(
             span,
             crate::typechecker::type_info::RustCheckedCall {
@@ -853,7 +861,7 @@ impl TypeChecker {
                 source_type_parameters: self.native_call_type_parameters(),
                 signature_loans: Self::native_signature_loan_identities(signature),
                 receiver_adjustments: Vec::new(),
-                path: path.trim_start_matches("rust::").to_owned(),
+                path: executable_path.to_owned(),
                 type_arguments: arguments,
                 parameters,
                 return_type: result,
@@ -905,21 +913,14 @@ impl TypeChecker {
         if self.type_info.rust.native_return_consumers.contains(&span) {
             return;
         }
-        let normalized = rust_return_type.replace(' ', "");
-        let is_borrowed_str = normalized == "&str" || (normalized.starts_with("&'") && normalized.ends_with("str"));
-        let target = if is_borrowed_str && matches!(incan_ret, ResolvedType::Str) {
-            Some(("String", ResolvedType::Str))
-        } else {
-            let is_borrowed_bytes =
-                normalized == "&[u8]" || (normalized.starts_with("&'") && normalized.ends_with("[u8]"));
-            if is_borrowed_bytes && matches!(incan_ret, ResolvedType::Bytes) {
-                Some(("Vec<u8>", ResolvedType::Bytes))
-            } else {
-                None
-            }
-        };
-        let Some((rust_target_type, target_type)) = target else {
+        let normalized = incan_lang::interop::strip_rust_borrow_lifetimes(rust_return_type);
+        let Some((false, inner)) = Self::rust_display_borrow_kind(&normalized) else {
             return;
+        };
+        let (rust_target_type, target_type) = match (inner.replace(' ', "").as_str(), incan_ret) {
+            ("str", ResolvedType::Str) => ("String", ResolvedType::Str),
+            ("[u8]", ResolvedType::Bytes) => ("Vec<u8>", ResolvedType::Bytes),
+            _ => return,
         };
         self.type_info.rust.return_coercions.insert(
             span,
