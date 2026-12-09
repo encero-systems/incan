@@ -38,8 +38,8 @@ use serde::{Deserialize, Serialize};
 
 use indexed::SchemaHashes;
 
-/// Layout 17 records native predicate answers, trait template coverage, and closed Sized evidence.
-pub const RUST_ABI_CACHE_VERSION: u32 = 17;
+/// Layout 18 qualifies the template census for marker and type-parameterized traits and retains closed nominal size.
+pub const RUST_ABI_CACHE_VERSION: u32 = 18;
 
 /// Earliest shipped layout whose index can identify requests for the current extractor.
 const SHIPPED_INDEX_VERSION: u32 = 10;
