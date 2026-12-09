@@ -77,7 +77,7 @@ pub struct NativeLookup {
     pub item: RustItemMetadata,
     pub declaration: Option<NativeDeclaration>,
     /// The defining signature, retained for record exports when the checker projection changed it.
-    pub(super) defining_kind: Option<RustItemKind>,
+    pub(crate) defining_kind: Option<RustItemKind>,
 }
 
 impl NativeLookup {

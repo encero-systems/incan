@@ -36,6 +36,7 @@ use internal_models_native::library_declaration_index::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::library_manifest::NativeLibraryReader;
 use indexed::SchemaHashes;
 
 /// A checked path projection's underlying definition, and the original binding when that path was an alias.
@@ -433,7 +434,16 @@ impl RustAbiCache {
     pub(crate) fn source_path(&self) -> Option<&Path> {
         match &self.payload {
             Payload::File { path, .. } => Some(path),
+            Payload::Publication(reader) => Some(&reader.path),
             Payload::Bytes(_) => None,
+        }
+    }
+
+    /// Borrow the published library reader when this source owns a complete compiled library.
+    fn published_facts(&self) -> Option<&NativeLibraryReader> {
+        match &self.payload {
+            Payload::Publication(reader) => Some(reader),
+            _ => None,
         }
     }
 
@@ -482,6 +492,20 @@ impl RustAbiCache {
     /// before and after collecting a block; changed, inaccessible or malformed blocks provide no facts. No mapping or
     /// unchecked access can fault if the backing file is truncated.
     pub fn open(path: &Path) -> Result<Self, RustAbiCacheError> {
+        if path.extension().and_then(|value| value.to_str()) == Some("incnlib") {
+            let reader =
+                NativeLibraryReader::open(path).map_err(|error| RustAbiCacheError::Record(error.to_string()))?;
+            return Ok(Self::new(
+                Sections {
+                    index: BTreeMap::new(),
+                    strings: Vec::new(),
+                    schemas: None,
+                    directory: Vec::new(),
+                    payload_start: 0,
+                },
+                Payload::Publication(Box::new(reader)),
+            ));
+        }
         let file = File::open(path).map_err(|source| RustAbiCacheError::Open {
             path: path.to_path_buf(),
             source,
@@ -595,6 +619,14 @@ impl RustAbiCache {
         project: Option<&strings::PathProjection>,
         keep_signature: bool,
     ) -> Result<Option<NativeLookup>, RustAbiCacheError> {
+        if let Some(reader) = self.published_facts() {
+            return reader
+                .get(path, project, keep_signature)
+                .map_err(|error| RustAbiCacheError::Item {
+                    path: path.to_owned(),
+                    source: Box::new(RustAbiCacheError::Record(error.to_string())),
+                });
+        }
         let Some(&location) = self.index.get(path) else {
             return Ok(None);
         };
@@ -638,6 +670,12 @@ impl RustAbiCache {
     /// The record prefix contains only the alias target and its type parameters. It shares the record's string table,
     /// while the full metadata payload remains untouched for readers that need it.
     pub(crate) fn get_type_alias(&self, path: &str) -> Result<Option<RustTypeAliasLookup>, RustAbiCacheError> {
+        if let Some(reader) = self.published_facts() {
+            return reader.get_type_alias(path).map_err(|error| RustAbiCacheError::Item {
+                path: path.to_owned(),
+                source: Box::new(RustAbiCacheError::Record(error.to_string())),
+            });
+        }
         let Some(&location) = self.index.get(path) else {
             return Ok(None);
         };
@@ -675,6 +713,14 @@ impl RustAbiCache {
     /// on-demand lookup; this consuming operation is for restoring a previously requested extraction exactly.
     pub fn into_items(self) -> Result<BTreeMap<String, RustItemMetadata>, RustAbiCacheError> {
         let mut items = BTreeMap::new();
+        if let Some(reader) = self.published_facts() {
+            for path in reader.paths() {
+                if let Some(item) = self.get(path)? {
+                    items.insert(path.to_owned(), item);
+                }
+            }
+            return Ok(items);
+        }
         for (path, &location) in &self.index {
             if !declaration::is_record_address(path) {
                 items.insert(path.clone(), self.record(path, location, None, false)?.item);
@@ -887,6 +933,9 @@ impl RustAbiCache {
 
     /// Whether the cache holds `path`.
     pub fn contains(&self, path: &str) -> bool {
+        if let Some(reader) = self.published_facts() {
+            return reader.contains(path);
+        }
         !declaration::is_record_address(path) && self.index.contains_key(path)
     }
 
@@ -895,6 +944,7 @@ impl RustAbiCache {
         self.index
             .keys()
             .map(String::as_str)
+            .chain(self.published_facts().into_iter().flat_map(NativeLibraryReader::paths))
             .filter(|key| incan_lang::interop::metadata::rust_thread_safety_owner(key).is_some())
     }
 
@@ -903,6 +953,9 @@ impl RustAbiCache {
     /// Crate roots themselves need not have an item payload. Their public descendants identify coverage; an empty
     /// crate has no public facts to answer and may be extracted again without duplicating an item's authority.
     pub fn covers_crate(&self, name: &str) -> bool {
+        if let Some(reader) = self.published_facts() {
+            return reader.name == name;
+        }
         let prefix = format!("{name}::");
         self.index
             .range(prefix.clone()..)
@@ -912,12 +965,13 @@ impl RustAbiCache {
 
     /// How many items the cache holds.
     pub fn len(&self) -> usize {
-        self.projected_paths
+        self.published_facts()
+            .map_or(self.projected_paths, NativeLibraryReader::len)
     }
 
     /// Whether the cache holds no item.
     pub fn is_empty(&self) -> bool {
-        self.projected_paths == 0
+        self.len() == 0
     }
 }
 
@@ -1134,6 +1188,8 @@ enum Payload {
         file: Mutex<File>,
         stamp: FileStamp,
     },
+    /// A complete compiled Rust library, read and verified by declaration key.
+    Publication(Box<NativeLibraryReader>),
 }
 
 impl Payload {
@@ -1162,6 +1218,7 @@ impl Payload {
                 Self::require_stamp(&file, stamp, path)?;
                 Ok(bytes)
             }
+            Self::Publication(_) => Err(malformed_cache()),
         }
     }
 

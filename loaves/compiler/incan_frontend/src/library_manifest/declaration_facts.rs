@@ -4,15 +4,20 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use incan_semantics_core::executable_representation::ExecutableDeclarationFacts;
 use incan_semantics_core::stable_identity::{DeclarationSignature, StableDeclarationId};
-use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOrigin};
+use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind, SymbolOrigin};
 use internal_models_native::library_declaration_rows::{LibraryDeclarationKey, LibraryDeclarationKind};
 
 use super::{ExportIdentityKind, LibraryManifest};
+use crate::api_metadata::{ApiDeclaration, CheckedApiMetadataPackage};
+
+type ApiSource<'a> = (&'a [String], &'a str, HirSourceSpan);
 
 /// A producer's checked identities, root spellings, and consumer-visible executable closure.
 pub(super) struct DeclarationFacts<'a> {
+    library: &'a str,
     keys: BTreeMap<CanonicalSymbolId, LibraryDeclarationKey>,
     roots: BTreeMap<LibraryDeclarationKind, BTreeMap<&'a str, Vec<CanonicalSymbolId>>>,
+    api: BTreeMap<ApiSource<'a>, &'a ApiDeclaration>,
     executable: Option<&'a BTreeMap<CanonicalSymbolId, ExecutableDeclarationFacts>>,
 }
 
@@ -20,6 +25,7 @@ impl<'a> DeclarationFacts<'a> {
     /// Resolve checked declaration identities before writing records, retaining source signatures for overloads.
     pub(super) fn new(
         manifest: &'a LibraryManifest,
+        api: Option<&'a CheckedApiMetadataPackage>,
         executable: Option<&'a BTreeMap<CanonicalSymbolId, ExecutableDeclarationFacts>>,
     ) -> Self {
         let mut keys = BTreeMap::new();
@@ -41,8 +47,10 @@ impl<'a> DeclarationFacts<'a> {
             }
         }
         Self {
+            library: &manifest.name,
             keys,
             roots,
+            api: api_source_index(api),
             executable,
         }
     }
@@ -78,7 +86,8 @@ impl<'a> DeclarationFacts<'a> {
         )
     }
 
-    /// Find non-root owners reached by the executable closure in stable key order, without copying their bodies.
+    /// Find this library's non-root definitions from its public API and executable closure in stable key order.
+    /// References to foreign definitions keep their original keys and are resolved in their own library.
     pub(super) fn reached(&self) -> impl Iterator<Item = (LibraryDeclarationKey, &CanonicalSymbolId, bool)> {
         let roots: BTreeSet<_> = self
             .roots
@@ -91,11 +100,13 @@ impl<'a> DeclarationFacts<'a> {
             })
             .collect();
         let mut reached = self
-            .executable
-            .into_iter()
-            .flat_map(|rows| rows.keys())
+            .keys
+            .keys()
+            .chain(self.executable.into_iter().flat_map(|rows| rows.keys()))
             .filter_map(|identity| {
-                if roots.contains(identity) {
+                if roots.contains(identity)
+                    || !matches!(&identity.origin, SymbolOrigin::Package { library, .. } if library == self.library)
+                {
                     return None;
                 }
                 let key = self.key(identity)?;
@@ -105,6 +116,56 @@ impl<'a> DeclarationFacts<'a> {
         reached.sort_unstable_by(|left, right| left.0.cmp(&right.0));
         reached.dedup_by(|left, right| left.0 == right.0);
         reached.into_iter()
+    }
+
+    /// Borrow the declaration matching the producer's exact overload anchor and owning module.
+    pub(super) fn api_declaration(&self, identity: &CanonicalSymbolId) -> Option<&ApiDeclaration> {
+        let SymbolOrigin::Package { module_path, .. } = &identity.origin else {
+            return None;
+        };
+        self.api
+            .get(&(
+                module_path.as_slice(),
+                identity.declaration_name.as_str(),
+                identity.declaration_span,
+            ))
+            .copied()
+    }
+}
+
+/// Index the documentation-free checked declarations once so a scoped export opens only its original shape.
+fn api_source_index(api: Option<&CheckedApiMetadataPackage>) -> BTreeMap<ApiSource<'_>, &ApiDeclaration> {
+    api.into_iter()
+        .flat_map(|package| &package.modules)
+        .flat_map(|module| {
+            module.declarations.iter().map(|declaration| {
+                (
+                    (
+                        module.module_path.as_slice(),
+                        declaration.name(),
+                        declaration_span(declaration),
+                    ),
+                    declaration,
+                )
+            })
+        })
+        .collect()
+}
+
+/// Resolve the declaration's source anchor without comparing its name to an overload's signature.
+fn declaration_span(declaration: &ApiDeclaration) -> HirSourceSpan {
+    match declaration {
+        ApiDeclaration::Function(item) => item.anchor.span,
+        ApiDeclaration::Model(item) => item.anchor.span,
+        ApiDeclaration::Class(item) => item.anchor.span,
+        ApiDeclaration::Trait(item) => item.anchor.span,
+        ApiDeclaration::Enum(item) => item.anchor.span,
+        ApiDeclaration::Newtype(item) => item.anchor.span,
+        ApiDeclaration::TypeAlias(item) => item.anchor.span,
+        ApiDeclaration::Const(item) => item.anchor.span,
+        ApiDeclaration::Static(item) => item.anchor.span,
+        ApiDeclaration::Alias(item) => item.anchor.span,
+        ApiDeclaration::Partial(item) => item.anchor.span,
     }
 }
 
