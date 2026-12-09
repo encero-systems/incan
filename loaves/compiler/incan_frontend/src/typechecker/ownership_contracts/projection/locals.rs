@@ -6,6 +6,41 @@ use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanInputAccess};
 use super::{CheckedInputBody, CheckedInputSource, calls};
 use crate::ast::{Expr, Spanned};
 use crate::symbols::ResolvedType;
+use crate::typechecker::TypeCheckInfo;
+
+impl TypeCheckInfo {
+    /// Read whole-owner transfers from the closure's independently checked invocation. The environment
+    /// supplies only these captures by move, whether the checker facts are fresh or rebound.
+    pub(crate) fn closure_transfers(&self, span: HirSourceSpan) -> impl Iterator<Item = &CanonicalSymbolId> {
+        let binding = self.declarations.nested_declaration_identities.get(&span).or_else(|| {
+            self.declarations
+                .function_bindings_by_span
+                .get(&span)?
+                .identity
+                .as_ref()
+        });
+        binding
+            .filter(|identity| crate::closure_body::is_closure(identity))
+            .and_then(|owner| self.protocols.explicit_input_flow.get(owner))
+            .into_iter()
+            .flat_map(|flow| match flow {
+                super::InputFlow::Checked { graph, .. } => graph.nodes.as_slice(),
+                _ => &[],
+            })
+            .filter_map(|node| match &node.event {
+                super::flow::Event::Access {
+                    place:
+                        super::flow::Place {
+                            root: super::flow::Root::Binding(identity),
+                            projection,
+                        },
+                    access: super::flow::Access::Move,
+                    through: None,
+                } if projection.is_empty() => Some(identity),
+                _ => None,
+            })
+    }
+}
 
 /// A local alias retains its declared value type and permissions while referring to another checked source place.
 /// Its destination identity is a source binding, never an independent native owner or a drop obligation.

@@ -14,6 +14,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Start a fresh builder for one function body, with no locals, scopes, or accumulated facts yet.
     pub(super) fn new(lowering_facts: &BodyIrLoweringFacts<'type_info, 'source>, owner_return_type: IncanType) -> Self {
         Self {
+            lowering_facts: *lowering_facts,
             native_enum_payload_bindings: HashSet::new(),
             published_methods: lowering_facts.published_methods,
             model_constants: lowering_facts.model_constants,
@@ -26,6 +27,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             input_transfer_subjects: std::collections::BTreeSet::new(),
             input_paths_checked: false,
             input_owned_initializers: Vec::new(),
+            nested_input_requirements: None,
             input_local_bindings: Vec::new(),
             returned_view: None,
             retained_result_source: None,

@@ -172,6 +172,33 @@ impl SourceAccesses<'_, '_> {
             .find(|closure| closure.local.as_ref() == Some(identity))
     }
 
+    /// Validate the enclosing call's attached loan accesses and its unique environment transfer, if any.
+    fn closure_invocation_accesses(&mut self, callee: &Spanned<Expr>, span: HirSourceSpan) -> Result<(), &'static str> {
+        let Some(closure) = self.closure_callee(callee) else {
+            return Ok(());
+        };
+        let loans: Vec<_> = closure.loans.iter().map(|(_, id)| *id).collect();
+        let consuming = closure.reads.iter().any(|(_, index)| {
+            matches!(
+                &self.proof.graph.nodes[*index].event,
+                flow::Event::Access {
+                    access: flow::Access::Move,
+                    ..
+                }
+            )
+        });
+        let local = closure.local.clone();
+        self.closure_capture_accesses(span, &loans)?;
+        if consuming {
+            let place = flow::Place {
+                root: flow::Root::Binding(local.ok_or("consuming closure invocation has no local")?),
+                projection: Vec::new(),
+            };
+            self.access(span, &place, None, flow::Access::Move)?;
+        }
+        Ok(())
+    }
+
     /// Read every source a closure retains, proving that a direct call or call-bounded loan uses all captures.
     fn closure_capture_accesses(&mut self, span: crate::ast::Span, loans: &[flow::LoanId]) -> Result<(), &'static str> {
         for id in loans {
@@ -798,25 +825,16 @@ impl SourceAccesses<'_, '_> {
                 .get(&expression.span)
                 .ok_or("source callable has no checked invocation")?;
             self.invocation_arguments(expression.span, None, invocation, arguments)?;
-            if let Some(closure) = self.closure_callee(callee) {
-                let loans: Vec<_> = closure.loans.iter().map(|(_, id)| *id).collect();
-                self.closure_capture_accesses(expression.span, &loans)?;
-            }
-            return Ok(());
+            return self.closure_invocation_accesses(callee, expression.span);
         }
         if self.closure_callee(callee).is_some() {
-            let loans: Vec<_> = self
-                .closure_callee(callee)
-                .into_iter()
-                .flat_map(|closure| closure.loans.iter().map(|(_, id)| *id))
-                .collect();
             for argument in arguments {
                 let CallArg::Positional(value) = argument else {
                     return Err("source access closure call needs positional arguments");
                 };
                 self.expression(value, false)?;
             }
-            return self.closure_capture_accesses(expression.span, &loans);
+            return self.closure_invocation_accesses(callee, expression.span);
         }
         if let Some(invocation) = self.proof.graph.invocations.get(&expression.span) {
             return self.invocation_arguments(expression.span, None, invocation, arguments);

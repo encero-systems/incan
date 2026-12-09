@@ -74,6 +74,24 @@ impl Builder<'_> {
         Ok(())
     }
 
+    /// Register the enclosing values carried into the invocation as independent inputs.
+    pub(super) fn captured_inputs(&mut self, span: Span) {
+        for capture in self.checker.closure_captures(span).into_iter().flatten() {
+            if let Some(identity) = &capture.identity {
+                let root = Root::Binding(identity.clone());
+                self.graph.permissions.insert(
+                    root.clone(),
+                    Permission {
+                        exclusive: false,
+                        writable: false,
+                        transferable: true,
+                    },
+                );
+                self.constrained.insert(root);
+            }
+        }
+    }
+
     /// Connect each current predecessor to one evaluated operation, preserving distinct branch paths.
     pub(super) fn event(&mut self, incoming: Vec<usize>, event: Event, span: Span) -> Vec<usize> {
         let next = self.graph.nodes.len();
@@ -162,7 +180,7 @@ impl Builder<'_> {
                                  passed"
                             .into(),
                     };
-                    if !captures.is_empty() {
+                    if !captures.borrowed.is_empty() || captures.consumes_environment {
                         return Err(stop);
                     }
                     if !self.prospective {

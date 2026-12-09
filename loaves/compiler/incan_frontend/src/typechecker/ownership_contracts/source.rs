@@ -149,7 +149,7 @@ struct Builder<'a> {
     taken_carriers: BTreeSet<CanonicalSymbolId>,
     /// Locals bound to a closure, with every place and loan the closure holds. Retained capture loans permit a call
     /// or a loan to a parameter whose body only calls it.
-    closures: BTreeMap<CanonicalSymbolId, Vec<Path>>,
+    closures: BTreeMap<CanonicalSymbolId, closures::BoundClosure>,
     /// Calls an `await` suspends on directly. A call to an async callable anywhere else would leave a future holding
     /// its loans, which is not modeled.
     awaited: BTreeSet<Span>,
@@ -314,6 +314,9 @@ fn build_graph(
     }
     let mut builder = Builder::new(checker, identity, allow_fresh_aggregate_elements, span, ordinary_places);
     builder.inputs(parameters, identity)?;
+    if crate::closure_body::is_closure(identity) {
+        builder.captured_inputs(span);
+    }
     let receiver_root = builder.receiver_root(receiver)?;
     if let Some(view) = view {
         let root = builder.declared_source_root(

@@ -137,7 +137,6 @@ pub(super) fn function_input_access(mode: OwnershipMode) -> Option<IncanInputAcc
 }
 
 impl TypeChecker {
-
     /// An owning invocation needs whole-body transfer and cleanup proof. A shared-only invocation uses the
     /// ordinary borrow-conflict pass and the reference ABI carried by the callable's input slots.
     pub(super) fn note_held_function_input_modes(&mut self, parameters: &[CallableParam]) -> bool {
