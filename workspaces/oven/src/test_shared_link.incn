@@ -144,7 +144,7 @@ def carrier_toolchain(scratch: Path, carrier: Path, programs: list[Path] = []) -
 
 def program_unit(root: Path, standalone: bool = false) -> Result[UnitDescription, str]:
     """A debug program unit with one source and no dependencies, with or without a manifest."""
-    mut sources = root
+    mut sources = root.clone()
     if not standalone:
         sources = root.joinpath("src")
     make_directory(sources)?

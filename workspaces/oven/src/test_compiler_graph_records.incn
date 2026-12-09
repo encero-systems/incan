@@ -246,11 +246,11 @@ pub def test_certified_module_owner_overlap_and_partial_cycle() -> Result[None, 
     event = LoweringEvent(identity="native-left-read", key=token, function="read", product=b"product", module="left", reused=true)
     assert selection.covered.lowering_demands([event], set(), set(["left"])) == []
     assert selection.covered.lowering_demands([event], set(), set()) == [owner]
-    mut fresh_event = event
+    mut fresh_event = event.clone()
     fresh_event.reused = false
     assert selection.covered.lowering_demands([fresh_event], set(), set(["left"])) == [owner]
     assert selection.covered.lowering_demands([fresh_event], set([owner]), set()) == []
-    mut entry = event
+    mut entry = event.clone()
     entry.role = "entry"
     assert selection.covered.lowering_demands([entry], set(), set(["left"])) == [owner]
     checking = ReadScope(snapshot=graph.digest, profile=CHECKER_PROFILE)
@@ -440,7 +440,7 @@ pub def test_selected_checker_products_supply_later_witnesses_once() -> Result[N
     mut graph = store_result(commit(put(begin(empty), "seed", b"present")))?
     mut local = family_key("local", "shared-products")
     local.identity_profile = "incan.stable-declaration/1"
-    mut final = local
+    mut final = local.clone()
     final.family = "final"
     body = body_key("body-ir", local.origin, local.identity, local.facet, local.context)
     first_rank = ProducerRank(namespace=0, stage=ProducerStage.CheckBody, dependency=0)

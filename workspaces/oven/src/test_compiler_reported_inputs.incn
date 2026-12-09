@@ -323,7 +323,7 @@ def setup_rust(
     app = root.joinpath("app")
     make_directory(app.joinpath("src"))?
     mut members = ["app", "bridge", "idle"]
-    mut bridge = expression
+    mut bridge = expression.clone()
     mut bridge_edges = ""
     mut provider = root.joinpath("bridge")
     if linked:
