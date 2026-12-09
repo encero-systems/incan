@@ -1,0 +1,110 @@
+"""
+A witness whose record cannot be read is refused with the record it names and the store's reason, so damage is told
+apart from a segment that is there but could not be opened or mapped.
+"""
+
+from std.fs import Path
+from scratch import scratch_directory
+from segment_store_fixtures import write_one
+from pub::incan_platform.store import Snapshot, locate_value
+from pub::internal_models.checker_records import CHECKER_PROFILE
+from pub::internal_models.records import (
+    PreparationEvidence, ReadReceipt, ReadScope, RecordKey, RecordRead, RecordReads, RecordRequest, RecordSelection,
+    StoreRecordSource, encode_record_key,
+)
+from store_path_conversion import snapshot
+from compiler_graph_witnesses import witnesses_validate
+from pub::incan_platform.error_text import store_io_result, store_result
+
+
+pub def test_a_damaged_witness_record_is_named_with_the_store_reason() -> Result[None, str]:
+    """A witness record whose segment was cut short is named, and the store's reason is damage."""
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("store")
+    view = witnessed_view(root)?
+    receipt = witness_receipt(view)?
+    truncate_segment(view)?
+    reason = refusal(view, receipt)?
+    assert named() in reason, reason
+    assert "damaged" in reason, reason
+    return Ok(None)
+
+
+pub def test_a_witness_segment_that_cannot_be_mapped_is_named_with_the_store_reason() -> Result[None, str]:
+    """A witness record whose segment is there but cannot be mapped is named, and the store does not call it damage."""
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("store")
+    view = witnessed_view(root)?
+    receipt = witness_receipt(view)?
+    unmappable_segment(view)?
+    reason = refusal(view, receipt)?
+    assert named() in reason, reason
+    assert "could not open or map" in reason, reason
+    assert "damaged" not in reason, reason
+    return Ok(None)
+
+
+def witnessed_view(root: Path) -> Result[Snapshot, str]:
+    """A store holding the one record the witness reads."""
+    _ = store_result(write_one(root, encode_record_key(witnessed())?, "value"))?
+    return store_result(snapshot(root))
+
+
+def witness_receipt(view: Snapshot) -> Result[ReadReceipt, str]:
+    """The completed receipt of an evaluation that read the witnessed record from `view`."""
+    scope = ReadScope(snapshot=view.digest, profile=CHECKER_PROFILE)
+    request = RecordRequest(key=witnessed(), selection=RecordSelection.Field("value"))
+    output = RecordKey(
+        family="body-ir", identity="function:main", identity_profile="profile", origin="origin", facet="facet",
+        context="context",
+    )
+    preparation = PreparationEvidence(output=output, rank_certificate="rank", selector_witnesses="selectors")
+    source = StoreRecordSource.open(view, scope, [encode_record_key(witnessed())?])
+    mut reads = RecordReads.start(scope, preparation, [request])
+    match reads.read(source, request):
+        RecordRead.Found(_) => pass
+        _ => return Err("the witnessed record was not read")
+    return reads.finish().map_err((_) => "the witness receipt did not complete")
+
+
+def truncate_segment(view: Snapshot) -> Result[None, str]:
+    """Cut the witnessed record's segment off before its frame, leaving the index that names the frame."""
+    location = match store_result(locate_value(view, encode_record_key(witnessed())?))?:
+        Some(found) => found
+        None => return Err("the witnessed record has no frame")
+    segment = view.root.joinpath("segments").joinpath(f"{location.segment}.seg")
+    stored = store_io_result(segment.store_read_bytes())?
+    store_io_result(segment.store_write_bytes(stored[:location.offset]))?
+    return Ok(None)
+
+
+def unmappable_segment(view: Snapshot) -> Result[None, str]:
+    """Leave a directory where the witnessed record's segment was: the path is there, but it cannot be mapped."""
+    location = match store_result(locate_value(view, encode_record_key(witnessed())?))?:
+        Some(found) => found
+        None => return Err("the witnessed record has no frame")
+    segment = view.root.joinpath("segments").joinpath(f"{location.segment}.seg")
+    store_io_result(segment.store_unlink())?
+    store_io_result(segment.store_mkdir(false, false))?
+    return Ok(None)
+
+
+def refusal(view: Snapshot, receipt: ReadReceipt) -> Result[str, str]:
+    """The refusal of validating `receipt` in `view`, whose witnessed record cannot be read."""
+    mut verified: Dict[str, tuple[RecordRequest, str]] = {}
+    outside: set[str] = set()
+    match witnesses_validate(view, "receipt", receipt, verified, outside):
+        Ok(valid) => return Err(f"an unreadable witness record was validated as {valid}")
+        Err(reason) => return Ok(reason)
+
+
+def witnessed() -> RecordKey:
+    """The record the witness reads."""
+    return RecordKey(
+        family="source", identity="read", identity_profile="profile", origin="origin", facet="facet", context="context",
+    )
+
+
+def named() -> str:
+    """How a refusal names the witnessed record."""
+    return "source | profile | origin | read | facet | context"

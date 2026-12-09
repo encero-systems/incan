@@ -73,7 +73,7 @@ from crate.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, encoded_frames,
 pub from crate.store.codec import EXPECT_ABSENT, EXPECT_ABSENT_OR_DAMAGED, EXPECT_ANY, EXPECT_REPAIR
 from crate.store.manifest import MANIFEST_SCHEMA, VIEW_KEY_WORD, VIEW_ROOT_WORD, check_view_key
 pub from crate.store.manifest import manifest_path
-from crate.store.path import StorePath as Path
+from crate.store.path import StoreIoError, StorePath as Path
 from crate.store.pending import pending_writes
 from crate.store.request_reads import frame_address, observed_frame, requested_frame, retain_frame
 pub from crate.store.segment_reads import SegmentValue
@@ -594,13 +594,21 @@ pub def read_frame(root: Path, key: str, location: Location) -> Result[Lookup, S
     address = frame_address(path, key, location)
     if let Some(selected) = requested_frame(address):
         return Ok(selected)
-    mapped = open_segment(path, location.offset, location.length).map_err(
-        (error) => failure("integrity", path.value, error.message()),
-    )?
+    mapped = open_segment(path, location.offset, location.length).map_err((error) => segment_failure(path, error))?
     frame = part(path, mapped.as_ref().view(location.offset, location.length), "frame runs past its segment")?
     selected = read_placed_frame(path, frame, key, location, mapped)?
     retain_frame(address, selected)
     return Ok(selected)
+
+
+def segment_failure(path: Path, error: StoreIoError) -> StoreError:
+    """
+    A segment the index names that is gone is damage, which its owner repairs. One that is there but cannot be opened
+    or mapped, as when the host's address space runs out, is an I/O failure that leaves its records intact.
+    """
+    if path.exists():
+        return io_failure(path, error)
+    return failure("integrity", path.value, error.message())
 
 
 def read_placed_frame(
