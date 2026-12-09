@@ -40,8 +40,8 @@ pub use namespace_codec::{executable_owner_scopes, executable_scope_directory};
 pub use source_locations::{ExecutableDiagnosticFacts, PublicationSource, PublishedSource};
 use surface_build::malformed;
 pub use surface_build::{
-    LinkedLayoutProducer, PreparedSurface, PublicationRefusal, SurfaceFragments, build_surface, prepare_surface,
-    prepare_surface_fragments,
+    ExecutableDeclarationFacts, LinkedLayoutProducer, PreparedSurface, PublicationRefusal, SurfaceFragments,
+    build_surface, prepare_surface, prepare_surface_fragments,
 };
 pub use surface_reading::read_surface_index;
 
@@ -338,6 +338,18 @@ pub struct PublishedDeclaration {
 impl ExecutableDeclaration {
     /// The authored callable whose executable statements a consumer may compile.
     fn portable_body(&self) -> Option<&Body> {
+        match self {
+            Self::Body(body)
+            | Self::NativeBody { body, .. }
+            | Self::DecoratedBody { body, .. }
+            | Self::GenericDecoratedBody { body, .. }
+            | Self::InvocationDecoratedBody { body, .. } => Some(body),
+            _ => None,
+        }
+    }
+
+    /// Borrow the authored consumer-visible frame for a semantic digest without duplicating its checked values.
+    fn portable_body_mut(&mut self) -> Option<&mut Body> {
         match self {
             Self::Body(body)
             | Self::NativeBody { body, .. }

@@ -36,6 +36,7 @@ mod inventory;
 mod runtime_bindings;
 #[cfg(test)]
 mod thread_selection;
+use crate::library_manifest::compiler_records::REACHABLE_DECLARATION_ORDINAL;
 use crate::library_manifest::fact_set::PublishedFactSet;
 use declaration_records::NAMED_FAMILIES;
 pub(super) use declaration_records::{names_record, read_declaration};
@@ -426,8 +427,8 @@ pub(super) fn read_published(
         .parent()
         .ok_or_else(|| unreadable(manifest_path, name, "library has no directory".into()))?;
     let invalid = |reason| unreadable(dir, name, reason);
-    let (mut published, _) = PublishedFactSet::open_for_admission(manifest_path, manifest_digest)
-        .map_err(|error| invalid(error.to_string()))?;
+    let (mut published, _) =
+        PublishedFactSet::open_for_read(manifest_path, manifest_digest).map_err(|error| invalid(error.to_string()))?;
     let projection = if include_docs {
         Projection::Documented
     } else {
@@ -435,7 +436,14 @@ pub(super) fn read_published(
     };
     let keys = published
         .keys()
-        .filter(|key| key.split('/').next().is_some_and(|kind| projection.admits(kind)))
+        .filter(|key| {
+            let mut fields = key.split('/');
+            fields.next().is_some_and(|kind| projection.admits(kind))
+                && fields
+                    .next()
+                    .and_then(|ordinal| ordinal.parse::<usize>().ok())
+                    .is_none_or(|ordinal| ordinal < REACHABLE_DECLARATION_ORDINAL)
+        })
         .map(str::to_owned)
         .collect::<Vec<_>>();
     let mut records = Vec::with_capacity(keys.len());
@@ -493,7 +501,7 @@ fn read_group(
     }
     let selected = select_records(entries.iter().collect(), &prefix, dir, name)?
         .into_iter()
-        .filter(|(family, _, _)| projection.admits(family))
+        .filter(|(family, ordinal, _)| projection.admits(family) && *ordinal < REACHABLE_DECLARATION_ORDINAL)
         .collect::<Vec<_>>();
     let records = selected.len();
     let _invocation = tracing::trace_span!(

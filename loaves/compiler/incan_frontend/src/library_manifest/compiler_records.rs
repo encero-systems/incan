@@ -290,6 +290,10 @@ pub struct CompilerRecordSet {
     pub digests: FactDigests,
 }
 
+/// Auxiliary named views use ordinary ordinals. Higher ordinals address closure-only declarations in the same
+/// record families, without making them direct package-root imports.
+pub(crate) const REACHABLE_DECLARATION_ORDINAL: usize = 1 << 31;
+
 /// A producer's indexed compiler records and the exact publication receipt that authenticates them.
 pub struct PreparedLoafFacts {
     /// Proof and install metadata of this publication.
@@ -411,7 +415,7 @@ impl LibraryManifest {
         encoded: &str,
         install: Option<PreparedInstallRecord>,
     ) -> Result<PreparedLoafFacts, LibraryManifestError> {
-        self.prepare_loaf_publication_facts(encoded, install, None)
+        self.prepare_loaf_publication_facts(encoded, install, None, None)
     }
 
     /// Prepare a compiled Loaf's checked records and the exact executable range receipts in the same publication.
@@ -420,6 +424,12 @@ impl LibraryManifest {
         encoded: &str,
         install: Option<PreparedInstallRecord>,
         surface: Option<&[u8]>,
+        reached: Option<
+            &std::collections::BTreeMap<
+                incan_semantics_core::CanonicalSymbolId,
+                incan_semantics_core::executable_representation::ExecutableDeclarationFacts,
+            >,
+        >,
     ) -> Result<PreparedLoafFacts, LibraryManifestError> {
         let manifest_digest = sha256_hex(encoded.as_bytes());
         let (record, published, named, lookup) = match install {
@@ -439,7 +449,7 @@ impl LibraryManifest {
             .transpose()
             .map_err(|error| LibraryManifestError::Serialize(error.to_string()))?
             .unwrap_or_default();
-        let set = self.compiler_records_with_named_install(&manifest_digest, record, named, transport)?;
+        let set = self.compiler_records_with_named_install(&manifest_digest, record, named, transport, reached)?;
         let mut facts = Map::from_iter([
             ("schema".to_owned(), LOAF_FACTS_SCHEMA.into()),
             ("manifest_digest".to_owned(), manifest_digest.into()),
@@ -452,7 +462,8 @@ impl LibraryManifest {
         if let Some(lookup) = lookup {
             facts.insert("path_named_records".to_owned(), Value::String(lookup));
         }
-        let records = super::fact_set::encode(set.records)?;
+        let (records, directory) = super::fact_set::encode(set.records)?;
+        facts.insert("record_directory".to_owned(), json!(directory));
         facts.insert("record_set_payload".to_owned(), json!(sha256_hex(&records)));
         let receipt = serde_json::to_vec(&facts).map_err(|error| LibraryManifestError::Serialize(error.to_string()))?;
         Ok(PreparedLoafFacts { receipt, records })
@@ -469,7 +480,7 @@ impl LibraryManifest {
         manifest_digest: &str,
         install: Option<CompilerRecord>,
     ) -> Result<CompilerRecordSet, LibraryManifestError> {
-        self.compiler_records_with_named_install(manifest_digest, install, None, Vec::new())
+        self.compiler_records_with_named_install(manifest_digest, install, None, Vec::new(), None)
     }
 
     /// Reuse the producer's API and executable rows when this publication already projected them.
@@ -479,8 +490,16 @@ impl LibraryManifest {
         install: Option<CompilerRecord>,
         prepared: Option<PreparedNamedRecords>,
         transport: Vec<CompilerRecord>,
+        reached: Option<
+            &std::collections::BTreeMap<
+                incan_semantics_core::CanonicalSymbolId,
+                incan_semantics_core::executable_representation::ExecutableDeclarationFacts,
+            >,
+        >,
     ) -> Result<CompilerRecordSet, LibraryManifestError> {
-        let mut records = self.declaration_records()?;
+        let facts = super::declaration_facts::DeclarationFacts::new(self, reached);
+        let mut records = self.declaration_records(&facts)?;
+        append_reachable_records(&mut records, &self.name, &facts)?;
         let (contract_facts, documentation) = self.contract_metadata.split_documentation();
         match (self.contract_metadata.install_record_digest.as_deref(), install) {
             (Some(expected), Some(record))
@@ -548,6 +567,7 @@ impl LibraryManifest {
             named(
                 &mut records,
                 &self.name,
+                None,
                 RecordFamily::RuntimeBinding,
                 &bindings,
                 |binding| &binding.path,
@@ -557,43 +577,75 @@ impl LibraryManifest {
     }
 
     /// One record per exported declaration, made-private type, vocabulary and soft-keyword activation.
-    fn declaration_records(&self) -> Result<Vec<CompilerRecord>, LibraryManifestError> {
+    fn declaration_records(
+        &self,
+        facts: &super::declaration_facts::DeclarationFacts<'_>,
+    ) -> Result<Vec<CompilerRecord>, LibraryManifestError> {
         let exports = &self.exports;
         let library = &self.name;
+        let facts = Some(facts);
         let mut records = Vec::new();
-        named(&mut records, library, RecordFamily::Alias, &exports.aliases, |item| {
-            &item.name
-        })?;
         named(
             &mut records,
             library,
+            facts,
+            RecordFamily::Alias,
+            &exports.aliases,
+            |item| &item.name,
+        )?;
+        named(
+            &mut records,
+            library,
+            facts,
             RecordFamily::Partial,
             &exports.partials,
             |item| &item.name,
         )?;
-        named(&mut records, library, RecordFamily::Model, &exports.models, |item| {
-            &item.name
-        })?;
-        named(&mut records, library, RecordFamily::Class, &exports.classes, |item| {
-            &item.name
-        })?;
         named(
             &mut records,
             library,
+            facts,
+            RecordFamily::Model,
+            &exports.models,
+            |item| &item.name,
+        )?;
+        named(
+            &mut records,
+            library,
+            facts,
+            RecordFamily::Class,
+            &exports.classes,
+            |item| &item.name,
+        )?;
+        named(
+            &mut records,
+            library,
+            facts,
             RecordFamily::Function,
             &exports.functions,
             |item| &item.name,
         )?;
-        named(&mut records, library, RecordFamily::Trait, &exports.traits, |item| {
-            &item.name
-        })?;
-        named(&mut records, library, RecordFamily::Enum, &exports.enums, |item| {
-            &item.name
-        })?;
+        named(
+            &mut records,
+            library,
+            facts,
+            RecordFamily::Trait,
+            &exports.traits,
+            |item| &item.name,
+        )?;
+        named(
+            &mut records,
+            library,
+            facts,
+            RecordFamily::Enum,
+            &exports.enums,
+            |item| &item.name,
+        )?;
         enum_variant_records(&mut records, &exports.enums)?;
         named(
             &mut records,
             library,
+            facts,
             RecordFamily::TypeAlias,
             &exports.type_aliases,
             |item| &item.name,
@@ -601,19 +653,31 @@ impl LibraryManifest {
         named(
             &mut records,
             library,
+            facts,
             RecordFamily::Newtype,
             &exports.newtypes,
             |item| &item.name,
         )?;
-        named(&mut records, library, RecordFamily::Const, &exports.consts, |item| {
-            &item.name
-        })?;
-        named(&mut records, library, RecordFamily::Static, &exports.statics, |item| {
-            &item.name
-        })?;
         named(
             &mut records,
             library,
+            facts,
+            RecordFamily::Const,
+            &exports.consts,
+            |item| &item.name,
+        )?;
+        named(
+            &mut records,
+            library,
+            facts,
+            RecordFamily::Static,
+            &exports.statics,
+            |item| &item.name,
+        )?;
+        named(
+            &mut records,
+            library,
+            facts,
             RecordFamily::MadePrivateType,
             &self.made_private_types,
             |item| &item.name,
@@ -629,6 +693,7 @@ impl LibraryManifest {
         named(
             &mut records,
             library,
+            facts,
             RecordFamily::SoftKeyword,
             &self.soft_keywords.activations,
             |item| &item.keyword,
@@ -674,6 +739,7 @@ struct PublishedContract<'a> {
 fn named<T: Serialize>(
     records: &mut Vec<CompilerRecord>,
     library: &str,
+    facts: Option<&super::declaration_facts::DeclarationFacts<'_>>,
     family: RecordFamily,
     values: &[T],
     name: impl Fn(&T) -> &str,
@@ -682,7 +748,7 @@ fn named<T: Serialize>(
         let name = name(value);
         let mut entry = record(family, index, name, value)?;
         if let Some(kind) = LibraryDeclarationKind::from_name(family.as_str()) {
-            entry.value = wrap_declaration(library, kind, name, entry.value)?;
+            entry.value = wrap_declaration(library, kind, name, entry.value, facts)?;
         }
         records.push(entry);
     }
@@ -696,13 +762,28 @@ fn wrap_declaration(
     kind: LibraryDeclarationKind,
     name: &str,
     signature: Vec<u8>,
+    facts: Option<&super::declaration_facts::DeclarationFacts<'_>>,
 ) -> Result<Vec<u8>, LibraryManifestError> {
     let mut canonical: Value = LibraryManifest::decode_compiler_record_value(&signature)?;
     without_positions(&mut canonical);
     let canonical = LibraryManifest::encode_compiler_record_value(&canonical)?;
-    let key = LibraryDeclarationKey {
+    let mut key = LibraryDeclarationKey {
         kind,
         identity: format!("{library}::{name}|{}", sha256_hex(&canonical)),
+    };
+    let selected = facts.and_then(|facts| {
+        let identity = facts.root(kind, name)?;
+        Some((facts, identity, facts.key(identity)?))
+    });
+    let (references, body_digest) = if let Some((facts, identity, selected)) = selected {
+        if selected.kind == kind {
+            key = selected;
+            facts.selected(identity)
+        } else {
+            (vec![selected], None)
+        }
+    } else {
+        (Vec::new(), None)
     };
     let positioned_signature = (signature != canonical).then_some(signature);
     encode_library_declaration(
@@ -714,11 +795,47 @@ fn wrap_declaration(
             signature: canonical,
             positioned_signature,
             storage: None,
-            references: Vec::new(),
-            body_digest: None,
+            references,
+            body_digest,
         },
     )
     .map_err(LibraryManifestError::Serialize)
+}
+
+/// Publish executable closure declarations of the same kinds, with their checked body reference instead of a copy.
+fn append_reachable_records(
+    records: &mut Vec<CompilerRecord>,
+    library: &str,
+    facts: &super::declaration_facts::DeclarationFacts<'_>,
+) -> Result<(), LibraryManifestError> {
+    for (key, identity, exported) in facts.reached() {
+        let family = RecordFamily::ALL
+            .into_iter()
+            .find(|family| family.as_str() == key.kind.name())
+            .ok_or_else(|| LibraryManifestError::Invalid("unregistered executable declaration kind".into()))?;
+        let (references, body_digest) = facts.selected(identity);
+        let value = encode_library_declaration(
+            &key,
+            LibraryDeclarationRow {
+                language: "incan".to_owned(),
+                library: library.to_owned(),
+                exported,
+                signature: Vec::new(),
+                positioned_signature: None,
+                storage: None,
+                references,
+                body_digest,
+            },
+        )
+        .map_err(LibraryManifestError::Serialize)?;
+        records.push(CompilerRecord {
+            family,
+            index: REACHABLE_DECLARATION_ORDINAL,
+            name: key.identity,
+            value,
+        });
+    }
+    Ok(())
 }
 
 /// Read the declaration's signature projection from a Crumb model, or use the predecessor's compact value.

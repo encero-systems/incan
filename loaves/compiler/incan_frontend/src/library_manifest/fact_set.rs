@@ -26,26 +26,28 @@ const INDEX_LENGTH_BYTES: u64 = 8;
 const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Encode the publisher's exact record bytes followed by a keyed Crumb directory and its length.
-pub fn encode(records: Vec<CompilerRecord>) -> Result<Vec<u8>, LibraryManifestError> {
+pub(super) fn encode(records: Vec<CompilerRecord>) -> Result<(Vec<u8>, String), LibraryManifestError> {
     let mut records = records
         .into_iter()
         .map(|record| (record.key(), record.value))
         .collect::<Vec<_>>();
     records.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-    let mut keys = Vec::with_capacity(records.len());
+    let mut keys: Vec<LibraryIndexEntry> = Vec::with_capacity(records.len());
     let mut output = Vec::new();
     for (key, mut bytes) in records {
         let length = wire_length(bytes.len())?;
         if length == 0
             || keys
                 .last()
-                .is_some_and(|(previous, ..): &LibraryIndexEntry| previous == &key)
+                .and_then(|(previous, ..)| previous.rsplit_once('/'))
+                .is_some_and(|(previous, _)| previous == key)
         {
             return Err(LibraryManifestError::Invalid(format!(
                 "empty or repeated compiler record `{key}`"
             )));
         }
-        keys.push((key, 0, wire_length(output.len())?, length));
+        let revision = Sha256::digest(&bytes);
+        keys.push((format!("{key}/{revision:x}"), 0, wire_length(output.len())?, length));
         output.append(&mut bytes);
     }
     let index = encode_library_index(keys).map_err(LibraryManifestError::Serialize)?;
@@ -55,16 +57,27 @@ pub fn encode(records: Vec<CompilerRecord>) -> Result<Vec<u8>, LibraryManifestEr
             "library record set index exceeds its byte limit".into(),
         ));
     }
+    let directory_digest = format!("{:x}", Sha256::digest(&index));
     output.extend(index);
     output.extend_from_slice(&length.to_le_bytes());
-    Ok(output)
+    Ok((output, directory_digest))
 }
 
 /// One selected immutable Loaf publication with its ordered record addresses.
 #[derive(Debug)]
 pub struct PublishedFactSet {
     file: File,
-    entries: Vec<LibraryIndexEntry>,
+    entries: Vec<PublishedEntry>,
+    directory_digest: String,
+}
+
+/// A checked row extent and its independently verifiable byte identity.
+#[derive(Debug)]
+struct PublishedEntry {
+    key: String,
+    digest: [u8; 32],
+    start: u64,
+    length: u64,
 }
 
 /// Byte and value identities recorded by the library producer before publishing its manifest.
@@ -73,6 +86,7 @@ pub struct FactSetReceipt {
     schema: String,
     manifest_digest: String,
     record_set_payload: String,
+    record_directory: String,
     /// Full compiler record content identity, including documentation.
     pub record_content: String,
     /// Compilation meaning of the published records.
@@ -88,7 +102,7 @@ impl PublishedFactSet {
         })?;
         let marker = PublishedLibraryMarker::decode(&content)?;
         let manifest_digest = format!("{:x}", Sha256::digest(content));
-        let (set, _) = Self::open_for_admission(manifest, &manifest_digest)?;
+        let (set, _) = Self::open_for_read(manifest, &manifest_digest)?;
         Ok((set, marker))
     }
 
@@ -113,13 +127,18 @@ impl PublishedFactSet {
             .filter(|_| length <= MAX_INDEX_BYTES)
             .ok_or_else(|| invalid(&path, "invalid index extent"))?;
         let bytes = read_range(&mut file, start, length).map_err(read)?;
+        let directory_digest = format!("{:x}", Sha256::digest(&bytes));
         let entries = decode_library_index(&bytes).map_err(|error| invalid(&path, &error))?;
-        validate_entries(&entries, start).map_err(|error| invalid(&path, &error))?;
-        Ok(Self { file, entries })
+        let entries = validate_entries(entries, start).map_err(|error| invalid(&path, &error))?;
+        Ok(Self {
+            file,
+            entries,
+            directory_digest,
+        })
     }
 
-    /// Open the exact publication named by the receipt, verifying its bytes before exposing any records to admission.
-    pub fn open_for_admission(
+    /// Authenticate the directory without reading unrelated record bytes. Each subsequent read verifies its own range.
+    pub(crate) fn open_for_read(
         manifest: &Path,
         manifest_digest: &str,
     ) -> Result<(Self, FactSetReceipt), LibraryManifestError> {
@@ -133,7 +152,22 @@ impl PublishedFactSet {
         if receipt.schema != LOAF_FACTS_SCHEMA || receipt.manifest_digest != manifest_digest {
             return Err(invalid(&path, "receipt names another manifest or schema"));
         }
-        let mut set = Self::open(manifest)?;
+        let set = Self::open(manifest)?;
+        if set.directory_digest != receipt.record_directory {
+            return Err(invalid(
+                &path,
+                "record directory digest differs from its publication receipt",
+            ));
+        }
+        Ok((set, receipt))
+    }
+
+    /// Open the exact publication named by the receipt, verifying its bytes before exposing any records to admission.
+    pub fn open_for_admission(
+        manifest: &Path,
+        manifest_digest: &str,
+    ) -> Result<(Self, FactSetReceipt), LibraryManifestError> {
+        let (mut set, receipt) = Self::open_for_read(manifest, manifest_digest)?;
         let data = manifest.with_extension(FACT_SET_EXTENSION);
         let read = |source| LibraryManifestError::Read {
             path: data.clone(),
@@ -150,44 +184,95 @@ impl PublishedFactSet {
 
     /// List logical addresses in byte order without opening their values.
     pub fn keys(&self) -> impl ExactSizeIterator<Item = &str> {
-        self.entries.iter().map(|(key, ..)| key.as_str())
+        self.entries.iter().map(|entry| entry.key.as_str())
     }
 
     /// Read the exact encoded record selected by `key`, leaving unrelated values unread.
     pub fn read(&mut self, key: &str) -> io::Result<Option<Vec<u8>>> {
-        let Ok(index) = self.entries.binary_search_by(|(found, ..)| found.as_str().cmp(key)) else {
+        self.read_record(key, None)
+    }
+
+    /// Honor a verified named lookup's revision, then verify the selected byte range once.
+    pub(super) fn read_at_revision(&mut self, key: &str, revision: &str) -> io::Result<Option<Vec<u8>>> {
+        self.read_record(key, Some(revision))
+    }
+
+    /// Use the same authenticated range for each address or caller-supplied revision.
+    fn read_record(&mut self, key: &str, revision: Option<&str>) -> io::Result<Option<Vec<u8>>> {
+        let Ok(index) = self.entries.binary_search_by(|entry| entry.key.as_str().cmp(key)) else {
             return Ok(None);
         };
-        let (_, _, start, length) = self.entries[index];
-        read_range(&mut self.file, start, length).map(Some)
+        let entry = &self.entries[index];
+        if let Some(revision) = revision {
+            let mut expected = [0; 32];
+            if hex::decode_to_slice(revision, &mut expected).is_err() || expected != entry.digest {
+                return Err(io::Error::other(format!(
+                    "compiler record `{key}` differs from its selected revision"
+                )));
+            }
+        }
+        entry.read(&mut self.file).map(Some)
     }
 
     /// Consume every range in physical order at the admission boundary, transferring each value to its owner.
     pub fn into_records(mut self) -> impl Iterator<Item = io::Result<(String, Vec<u8>)>> {
         self.entries
             .into_iter()
-            .map(move |(key, _, offset, length)| read_range(&mut self.file, offset, length).map(|value| (key, value)))
+            .map(move |entry| entry.read(&mut self.file).map(|value| (entry.key, value)))
+    }
+}
+
+impl PublishedEntry {
+    /// Match the exact fetched bytes against the admitted directory before any reader interprets the value.
+    fn read(&self, file: &mut File) -> io::Result<Vec<u8>> {
+        let bytes = read_range(file, self.start, self.length)?;
+        if <[u8; 32]>::from(Sha256::digest(&bytes)) != self.digest {
+            return Err(io::Error::other(format!(
+                "compiler record `{}` differs from its byte digest",
+                self.key
+            )));
+        }
+        Ok(bytes)
     }
 }
 
 /// Refuse duplicated keys, aliasing ranges, gaps, and payload extents outside the data section.
-fn validate_entries(entries: &[LibraryIndexEntry], end: u64) -> Result<(), String> {
-    let mut previous = "";
+fn validate_entries(entries: Vec<LibraryIndexEntry>, end: u64) -> Result<Vec<PublishedEntry>, String> {
+    let mut checked: Vec<PublishedEntry> = Vec::with_capacity(entries.len());
     let mut next = 0_u64;
-    for (key, block, offset, length) in entries {
-        if previous >= key.as_str() || *block != 0 || *offset != next || *length == 0 {
+    for (mut key, block, offset, length) in entries {
+        let (address, hash) = key
+            .rsplit_once('/')
+            .ok_or_else(|| format!("compiler record `{key}` has no revision"))?;
+        let mut digest = [0; 32];
+        if !hash
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            || hex::decode_to_slice(hash, &mut digest).is_err()
+            || address.is_empty()
+            || checked.last().is_some_and(|previous| previous.key.as_str() >= address)
+            || block != 0
+            || offset != next
+            || length == 0
+        {
             return Err(format!("invalid address for compiler record `{key}`"));
         }
         next = next
-            .checked_add(*length)
+            .checked_add(length)
             .filter(|next| *next <= end)
             .ok_or_else(|| format!("compiler record `{key}` extends beyond the data section"))?;
-        previous = key;
+        key.truncate(address.len());
+        checked.push(PublishedEntry {
+            key,
+            digest,
+            start: offset,
+            length,
+        });
     }
     if next != end {
         return Err("unaddressed bytes in the compiler record set".into());
     }
-    Ok(())
+    Ok(checked)
 }
 
 /// Read a validated byte range without streaming or materializing other values.
