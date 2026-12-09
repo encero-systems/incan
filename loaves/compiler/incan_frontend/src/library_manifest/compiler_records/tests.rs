@@ -14,7 +14,7 @@ use crate::registry_metadata::{
     CHECKED_REGISTRY_METADATA_SCHEMA_VERSION, CheckedRegistryMetadataPackage, CheckedRegistryPackageIdentity,
 };
 use crate::{lexer, parser, typechecker};
-use std::{fs, sync::Arc};
+use std::{fs, path::Path, sync::Arc};
 
 /// The manifest a library publishing `source` as version `version` would carry, with its checked API.
 fn manifest(source: &str, version: &str) -> Result<LibraryManifest, String> {
@@ -140,9 +140,14 @@ fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std
         .ok_or("indexed path lost its admitted row")?;
     assert!(Arc::ptr_eq(&read, &repeated));
 
-    let mut corrupted = published;
-    corrupted["path_named_records"] = serde_json::Value::String("{}".into());
-    fs::write(&sidecar, serde_json::to_vec(&corrupted)?)?;
+    let archive_path = path.with_extension(FACT_SET_EXTENSION);
+    replace_record_set(
+        &archive_path,
+        &sidecar,
+        &converted.records,
+        &published,
+        RecordFamily::DeclarationSignature,
+    )?;
     let fresh = open()?;
     assert!(
         fresh.install_record("pricing").is_err(),
@@ -153,8 +158,13 @@ fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std
         "the named API refusal was not retained"
     );
 
-    corrupted["install_record"]["value"] = serde_json::Value::String("00".into());
-    fs::write(&sidecar, serde_json::to_vec(&corrupted)?)?;
+    replace_record_set(
+        &archive_path,
+        &sidecar,
+        &converted.records,
+        &published,
+        RecordFamily::InstallRecord,
+    )?;
     let fresh = open()?;
     assert!(fresh.install_record("pricing").is_err(), "corrupt value was admitted");
     assert!(fresh.validate_demands().is_err(), "the refusal was not retained");
@@ -163,6 +173,28 @@ fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std
         open().and_then(|index| index.install_record("pricing")).is_err(),
         "declared but missing sidecar was admitted"
     );
+    Ok(())
+}
+
+/// Rewrite the outer directory evidence to test the install row's independent binding to named records.
+fn replace_record_set(
+    archive_path: &Path,
+    receipt_path: &Path,
+    records: &[super::CompilerRecord],
+    published: &serde_json::Value,
+    omitted: RecordFamily,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let changed = records
+        .iter()
+        .filter(|record| record.family != omitted)
+        .cloned()
+        .collect();
+    let (archive, directory) = crate::library_manifest::fact_set::encode(changed)?;
+    let mut receipt = published.clone();
+    receipt["record_directory"] = directory.into();
+    receipt["record_set_payload"] = sha256_hex(&archive).into();
+    fs::write(archive_path, archive)?;
+    fs::write(receipt_path, serde_json::to_vec(&receipt)?)?;
     Ok(())
 }
 

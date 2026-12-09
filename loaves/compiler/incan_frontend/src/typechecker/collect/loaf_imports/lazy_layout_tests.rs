@@ -583,7 +583,6 @@ fn compare_layouts(
     digest: &str,
     differences: &mut Vec<String>,
 ) -> TestResult<(usize, usize)> {
-    use crate::library_manifest::LibraryManifest;
     use crate::library_manifest::compiler_records::RecordFamily;
     use crate::symbols::{SymbolKind, TypeInfo};
     use crate::typechecker::TypeChecker;
@@ -636,7 +635,7 @@ fn compare_layouts(
             .iter()
             .find(|record| record.name == *name && record.family == family)
             .ok_or_else(|| format!("{}::{name} has no {} record", manifest.name, family.as_str()))?;
-        let value = crate::library_manifest::fact_value::decode(&record.value)?;
+        let value = crate::library_manifest::fact_value::decode_named(family.as_str(), name, &record.value)?;
         let mut actual = checker.layout_from_root_record(family, &value).ok_or_else(|| {
             format!(
                 "{}::{name} does not restore a {} layout",

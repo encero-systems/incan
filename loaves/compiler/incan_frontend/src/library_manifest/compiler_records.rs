@@ -36,7 +36,8 @@ use sha2::{Digest, Sha256};
 
 use super::declaration_records::{DeclarationFacet, declaration_facts};
 use super::executable_surface::{own_public_identities, runtime_bindings};
-use super::install_record::{LOAF_FACTS_SCHEMA, LoafInstallRecord, PublishedInstallRecord, encode_path_lookup};
+use super::fact_set::named_records_digest;
+use super::install_record::{LOAF_FACTS_SCHEMA, LoafInstallRecord};
 use super::type_scope::module_type_scopes;
 use super::{LibraryManifest, LibraryManifestError};
 
@@ -309,7 +310,6 @@ pub struct PreparedLoafFacts {
 pub struct PreparedInstallRecord {
     record: CompilerRecord,
     named: PreparedNamedRecords,
-    lookup: String,
 }
 
 struct PreparedNamedRecords {
@@ -331,10 +331,11 @@ impl LibraryManifest {
         path: &std::path::Path,
         declarations: Vec<CompilerRecord>,
     ) -> Result<(), LibraryManifestError> {
-        let marker = self.encode_publication_marker()?;
+        let version = crate::rust_abi_cache::RUST_ABI_CACHE_VERSION.to_le_bytes();
+        let marker = self.marker_with_native_cache_header(Some(hex::encode(version)))?;
         let digest = sha256_hex(marker.as_bytes());
         let records = self.compiler_records_with_named_install(&digest, None, None, declarations, None)?;
-        let facts = seal_loaf_facts(records, digest, None, None)?;
+        let facts = seal_loaf_facts(records, digest)?;
         Self::write_prepared_interface(path, &marker, &facts)
     }
 
@@ -407,11 +408,7 @@ impl LibraryManifest {
             api: api_records(&self.contract_metadata, &self.name)?,
             executable: self.executable_records()?,
         };
-        let executable = named
-            .executable
-            .iter()
-            .filter(|row| row.family != RecordFamily::RuntimeBinding);
-        let lookup = encode_path_lookup(named.api.iter().chain(executable))?;
+        let path_lookup_digest = named_records_digest(named.api.iter().chain(&named.executable));
         let indexed_namespaces = self
             .contract_metadata
             .api
@@ -419,14 +416,14 @@ impl LibraryManifest {
             .is_some_and(|api| !api.public_namespaces.is_empty());
         let value = InstallValue {
             install,
-            path_lookup_digest: sha256_hex(lookup.as_bytes()),
+            path_lookup_digest,
             indexed_rust_reexports,
             rust_reexport_manifest_format: (indexed_rust_reexports && indexed_namespaces)
                 .then_some(self.publication_format()),
         };
         let record = record(RecordFamily::InstallRecord, 0, &self.name, &value)?;
         self.contract_metadata.install_record_digest = Some(sha256_hex(&record.value));
-        Ok(PreparedInstallRecord { record, named, lookup })
+        Ok(PreparedInstallRecord { record, named })
     }
 
     /// Publish the same fact set and receipt as the compiler for an in-process fixture's generated Loaf.
@@ -466,25 +463,16 @@ impl LibraryManifest {
         >,
     ) -> Result<PreparedLoafFacts, LibraryManifestError> {
         let manifest_digest = sha256_hex(encoded.as_bytes());
-        let (record, published, named, lookup) = match install {
-            Some(install) => {
-                let published = PublishedInstallRecord::new(&install.record);
-                (
-                    Some(install.record),
-                    Some(published),
-                    Some(install.named),
-                    Some(install.lookup),
-                )
-            }
-            None => (None, None, None, None),
-        };
+        let (record, named) = install
+            .map(|install| (Some(install.record), Some(install.named)))
+            .unwrap_or_default();
         let transport = surface
             .map(|surface| super::executable_ranges::prepare_ranges(self, &manifest_digest, surface))
             .transpose()
             .map_err(|error| LibraryManifestError::Serialize(error.to_string()))?
             .unwrap_or_default();
         let set = self.compiler_records_with_named_install(&manifest_digest, record, named, transport, reached)?;
-        seal_loaf_facts(set, manifest_digest, published, lookup)
+        seal_loaf_facts(set, manifest_digest)
     }
 
     /// Split this validated manifest into its installed compiler records; `manifest_digest` names the manifest file.
@@ -760,25 +748,14 @@ impl LibraryManifest {
     }
 }
 
-/// Bind the publisher's record-content hashes, exact archive ranges and optional install inventory in one receipt.
-fn seal_loaf_facts(
-    set: CompilerRecordSet,
-    manifest_digest: String,
-    install: Option<PublishedInstallRecord>,
-    lookup: Option<String>,
-) -> Result<PreparedLoafFacts, LibraryManifestError> {
+/// Bind the publisher's record-content hashes and exact archive ranges in one receipt.
+fn seal_loaf_facts(set: CompilerRecordSet, manifest_digest: String) -> Result<PreparedLoafFacts, LibraryManifestError> {
     let mut facts = Map::from_iter([
         ("schema".to_owned(), LOAF_FACTS_SCHEMA.into()),
         ("manifest_digest".to_owned(), manifest_digest.into()),
         ("semantic_facts".to_owned(), json!(set.digests.semantic_facts)),
         ("record_content".to_owned(), json!(set.digests.record_content)),
     ]);
-    if let Some(record) = install {
-        facts.insert("install_record".to_owned(), json!(record));
-    }
-    if let Some(lookup) = lookup {
-        facts.insert("path_named_records".to_owned(), Value::String(lookup));
-    }
     let (records, directory) = super::fact_set::encode(set.records)?;
     facts.insert("record_directory".to_owned(), json!(directory));
     facts.insert("record_set_payload".to_owned(), json!(sha256_hex(&records)));
